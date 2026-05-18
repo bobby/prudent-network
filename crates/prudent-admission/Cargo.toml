@@ -1,0 +1,55 @@
+[package]
+name         = "prudent-admission"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0"
+description  = "Prudent admission-layer control plane: credential verifier state machine, OID4VCI issuer, Rekor v2 transparency-log client, did:web resolver, and consumer-agent drivers (Nebula / Yggdrasil / MeshCore / Tor). Phase 1A lands the verifier core + transparency client + did:web resolver per ROADMAP §5.1; issuer (Phase 1B), agents (Phase 1C), and federation (Phase 1D) modules land in later batches."
+
+[lib]
+name = "prudent_admission"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Phase 1C consumer-agent features (placeholders for now; the modules
+# are empty until their respective sub-batches land).
+agent-nebula     = []
+agent-yggdrasil  = []
+agent-meshcore   = []
+agent-tor        = []
+
+[dependencies]
+# Algorithms + wire types + identity primitives — all the L4/L7/L11/L15
+# discipline from Phase 0 flows in through here.
+prudent-core = { path = "../prudent-core", features = ["crypto"] }
+thiserror    = { workspace = true }
+
+# Phase 1A admission-layer deps (consumed by did_resolver in 1A.3,
+# transparency in 1A.4, verifier in 1A.5). Pinned at workspace level
+# per ADR-0010.
+did-web         = { workspace = true }
+flate2          = { workspace = true }
+lru             = { workspace = true }
+reqwest         = { workspace = true }
+sigstore-merkle = { workspace = true }
+sigstore-rekor  = { workspace = true }
+signed_note     = { workspace = true }
+ssi             = { workspace = true }
+tlog_tiles      = { workspace = true }
+url             = { workspace = true }
+
+# `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
+# async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)
+# so the cfg(madsim) lane gets the deterministic runtime; the multi-
+# seed coverage (ADR-0009) then exercises every async test path 20
+# times per CI run.
+[target.'cfg(not(madsim))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+
+[target.'cfg(madsim)'.dependencies]
+tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
+madsim = { workspace = true }
+
+[lints]
+workspace = true

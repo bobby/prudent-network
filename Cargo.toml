@@ -1,8 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/prudent-core",
+    "crates/prudent-admission",
     "crates/prudent-conformance",
+    "crates/prudent-core",
     "crates/prudent-sim",
 ]
 
@@ -79,6 +80,19 @@ minisketch-rs     = { version = "0.1.9" }   # vendored; pin to git rev in mesh-r
 # G. DID / VC
 ssi               = { version = "0.16.0", default-features = false, features = ["w3c"] }
 did-web           = { version = "0.5.0",  default-features = false }
+
+# H. Phase 1A admission-layer deps (ADR-0010). HTTP client + Sigstore v2
+# composition primitives + bitstring gzip. All Apache-2.0 / MIT compatible
+# per ADR-0001 audit boundary. `reqwest 0.13` matches the version pinned
+# by `sigstore-rekor 0.7.0`'s manifest (verified during 1A.0 scoping).
+reqwest           = { version = "0.13", default-features = false, features = ["rustls"] }
+sigstore-rekor    = { version = "0.7.0", default-features = false, features = ["rustls"] }
+sigstore-merkle   = { version = "0.7.0" }
+tlog_tiles        = { version = "0.2.0" }
+signed_note       = { version = "0.2.0" }
+url               = { version = "2", default-features = false }
+flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
+lru               = { version = "0.12", default-features = false }
 
 # H. Simulation (dev / cfg(madsim) only)
 madsim            = { version = "0.2.34" }
