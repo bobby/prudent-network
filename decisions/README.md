@@ -53,3 +53,4 @@ Sections (omit if N/A):
 | [0008](ADR-0008-prudent-core-no-std-migration.md) | `prudent-core` `no_std + alloc` migration (Phase 0.I) | Accepted | 2026-05-18 |
 | [0009](ADR-0009-madsim-multi-seed-coverage.md) | Madsim multi-seed test coverage (Phase 0.J) | Accepted | 2026-05-18 |
 | [0010](ADR-0010-prudent-admission-crate-scaffold.md) | `prudent-admission` crate scaffold (Phase 1A.0) | Accepted | 2026-05-18 |
+| [0011](ADR-0011-credentials-wire-types.md) | `prudent_core::credentials` + `capability` (Phase 1A.1) | Accepted | 2026-05-18 |

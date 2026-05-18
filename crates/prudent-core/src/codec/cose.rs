@@ -392,7 +392,7 @@ fn check_inner_alg(sig: &CoseSignature, index: usize, expected: i64) -> Result<(
 /// (which are not used by the algs we care about) round-trip as
 /// `Assigned` if known, otherwise PrivateUse — coset's encoder
 /// handles both.
-fn alg_label(alg: i64) -> RegisteredLabelWithPrivate<iana::Algorithm> {
+pub(crate) fn alg_label(alg: i64) -> RegisteredLabelWithPrivate<iana::Algorithm> {
     // -8 is EdDSA; the rest of the hybrid algs are private-use until
     // IANA allocates real codepoints (see PROTOCOLS §3.1).
     match alg {
@@ -402,7 +402,7 @@ fn alg_label(alg: i64) -> RegisteredLabelWithPrivate<iana::Algorithm> {
 }
 
 /// Project a `coset::Algorithm` back to a plain i64 codepoint.
-fn alg_int(alg: &Algorithm) -> Option<i64> {
+pub(crate) fn alg_int(alg: &Algorithm) -> Option<i64> {
     match alg {
         RegisteredLabelWithPrivate::PrivateUse(i) => Some(*i),
         // `iana::Algorithm` is a `#[repr(i32)]` enum of IANA-assigned

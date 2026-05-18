@@ -50,6 +50,11 @@ pub mod cbor;
 // dCBOR decoding without dragging in the COSE envelope surface.
 #[cfg(feature = "crypto")]
 pub mod cose;
+// `codec::cose_sign1` is the Ed25519-only single-signature variant used
+// by short-validity artifacts (RAC, status bucket sigs, did.json.sig).
+// Also requires `crypto` for the same reason as `codec::cose`.
+#[cfg(feature = "crypto")]
+pub mod cose_sign1;
 
 pub use cbor::{ByteString, CodecError, MAX_DECODE_BYTES};
 #[cfg(feature = "crypto")]

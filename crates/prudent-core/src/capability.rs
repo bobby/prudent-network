@@ -1,0 +1,356 @@
+//! Capability scope grammar (ADMISSION.md §11).
+//!
+//! Two scope shapes per the spec:
+//!
+//! - **Admission-layer scopes** — lowercase dot-separated identifiers
+//!   in an implicit namespace: `mesh.peer`, `admin.site`, `audit.read`.
+//! - **Site-namespaced scopes** — `site:example.com/scope-name` — opaque
+//!   to the admission-layer protocol; only the issuing Site interprets
+//!   them.
+//!
+//! On the wire a scope is a single CBOR text string. Verifiers do
+//! exact string matching; hierarchical semantics (e.g., `admin`
+//! implies `admin.site`) are NOT defined at the protocol layer.
+//!
+//! # Why this lives in `prudent-core`
+//!
+//! The verifier (Phase 1A.5, `prudent-admission::verifier`) needs
+//! [`ScopeSet::is_subset_of`] for L8 enforcement at every X-Site TC
+//! chain hop. The credential wire types (Phase 1A.1, `credentials::*`)
+//! carry `ScopeSet` fields. Both live in or consume `prudent-core`, so
+//! the scope grammar lives here, available unconditionally regardless
+//! of the `crypto` feature.
+//!
+//! # L7 size cap
+//!
+//! [`MAX_SCOPE_LEN`] caps an individual scope string at 256 bytes;
+//! [`MAX_SCOPES_PER_SET`] caps a `ScopeSet` at 64 entries. Both are
+//! enforced at decode time per L7. The defaults are sized to fit
+//! realistic capability vocabularies (~12 admission-layer scopes in
+//! `ADMISSION.md §11` v1; site-namespaced scopes are expected to be
+//! similarly bounded per-Site).
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::fmt;
+use core::str::FromStr;
+
+use thiserror::Error;
+
+/// Maximum length in bytes of a single scope string. L7.
+pub const MAX_SCOPE_LEN: usize = 256;
+/// Maximum number of scopes in a single [`ScopeSet`]. L7.
+pub const MAX_SCOPES_PER_SET: usize = 64;
+
+/// A capability scope per `ADMISSION.md §11`.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
+pub enum Scope {
+    /// Admission-layer scope: lowercase dot-separated identifier in the
+    /// implicit admission namespace. E.g., `mesh.peer`, `admin.site`,
+    /// `audit.read`.
+    Admission(String),
+    /// Site-namespaced scope: `site:<domain>/<name>`. Opaque to the
+    /// admission-layer protocol; only the issuing Site interprets it.
+    Site { domain: String, name: String },
+}
+
+/// Errors returned when parsing a scope string.
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ScopeError {
+    /// Scope string was empty.
+    #[error("scope is empty")]
+    Empty,
+    /// Scope exceeded [`MAX_SCOPE_LEN`] bytes (L7).
+    #[error("scope exceeds {MAX_SCOPE_LEN} bytes: {0} bytes")]
+    TooLong(usize),
+    /// Admission-layer scope contained invalid characters. Permitted:
+    /// lowercase ASCII letters, digits, dots, hyphens, underscores.
+    #[error("admission scope contains invalid character at position {0}")]
+    InvalidAdmissionChar(usize),
+    /// Site-namespaced scope was malformed (missing domain, missing
+    /// `/`, etc.).
+    #[error("site-namespaced scope malformed: {0}")]
+    MalformedSiteScope(&'static str),
+}
+
+impl Scope {
+    /// Construct an admission-layer scope. Validates that every character
+    /// is a lowercase ASCII letter, digit, dot, hyphen, or underscore.
+    pub fn admission(s: impl Into<String>) -> Result<Self, ScopeError> {
+        let s = s.into();
+        validate_admission(&s)?;
+        Ok(Self::Admission(s))
+    }
+
+    /// Construct a site-namespaced scope from `(domain, name)`.
+    pub fn site(domain: impl Into<String>, name: impl Into<String>) -> Result<Self, ScopeError> {
+        let domain = domain.into();
+        let name = name.into();
+        if domain.is_empty() {
+            return Err(ScopeError::MalformedSiteScope("empty domain"));
+        }
+        if name.is_empty() {
+            return Err(ScopeError::MalformedSiteScope("empty name"));
+        }
+        // Belt-and-suspenders length cap on the assembled string.
+        let assembled_len = "site:".len() + domain.len() + 1 + name.len();
+        if assembled_len > MAX_SCOPE_LEN {
+            return Err(ScopeError::TooLong(assembled_len));
+        }
+        Ok(Self::Site { domain, name })
+    }
+
+    /// Render the scope as the canonical wire-string. Inverse of
+    /// [`FromStr`].
+    pub fn as_string(&self) -> String {
+        match self {
+            Scope::Admission(s) => s.clone(),
+            Scope::Site { domain, name } => format!("site:{domain}/{name}"),
+        }
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scope::Admission(s) => f.write_str(s),
+            Scope::Site { domain, name } => write!(f, "site:{domain}/{name}"),
+        }
+    }
+}
+
+impl FromStr for Scope {
+    type Err = ScopeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.is_empty() {
+            return Err(ScopeError::Empty);
+        }
+        if s.len() > MAX_SCOPE_LEN {
+            return Err(ScopeError::TooLong(s.len()));
+        }
+        if let Some(rest) = s.strip_prefix("site:") {
+            let (domain, name) = rest
+                .split_once('/')
+                .ok_or(ScopeError::MalformedSiteScope("missing '/' separator"))?;
+            return Scope::site(domain, name);
+        }
+        validate_admission(s)?;
+        Ok(Scope::Admission(s.to_string()))
+    }
+}
+
+fn is_valid_admission_char(c: char) -> bool {
+    // Lowercase ASCII letters + digits + dots + hyphens + underscores.
+    matches!(c, 'a'..='z' | '0'..='9' | '.' | '-' | '_')
+}
+
+fn validate_admission(s: &str) -> Result<(), ScopeError> {
+    if let Some((i, _)) = s.char_indices().find(|(_, c)| !is_valid_admission_char(*c)) {
+        return Err(ScopeError::InvalidAdmissionChar(i));
+    }
+    Ok(())
+}
+
+/// Errors returned when constructing or operating on a [`ScopeSet`].
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ScopeSetError {
+    /// Set exceeded [`MAX_SCOPES_PER_SET`] entries (L7).
+    #[error("scope set exceeds {MAX_SCOPES_PER_SET} entries: {0} entries")]
+    TooMany(usize),
+    /// One of the contained scopes failed to parse.
+    #[error("invalid scope at position {position}: {source}")]
+    InvalidScope { position: usize, source: ScopeError },
+}
+
+/// A set of capability scopes. Internally `Vec<Scope>` (NOT a `HashSet`
+/// — wire encoding is a CBOR array, order matters for the canonical
+/// deterministic encoding under dCBOR).
+///
+/// Per `ADMISSION.md §11` the wire-format is a flat array; the
+/// verifier does exact string matching.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScopeSet {
+    scopes: Vec<Scope>,
+}
+
+impl ScopeSet {
+    /// Empty scope set.
+    pub fn new() -> Self {
+        Self { scopes: Vec::new() }
+    }
+
+    /// Construct from a vector of pre-parsed scopes. Enforces the L7
+    /// count cap.
+    pub fn from_vec(scopes: Vec<Scope>) -> Result<Self, ScopeSetError> {
+        if scopes.len() > MAX_SCOPES_PER_SET {
+            return Err(ScopeSetError::TooMany(scopes.len()));
+        }
+        Ok(Self { scopes })
+    }
+
+    /// Parse from a vector of strings. Convenience helper for
+    /// `ADMISSION.md §11`-shaped inputs.
+    pub fn from_strings<I, S>(iter: I) -> Result<Self, ScopeSetError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut scopes = Vec::new();
+        for (position, raw) in iter.into_iter().enumerate() {
+            let scope = Scope::from_str(raw.as_ref())
+                .map_err(|source| ScopeSetError::InvalidScope { position, source })?;
+            scopes.push(scope);
+            if scopes.len() > MAX_SCOPES_PER_SET {
+                return Err(ScopeSetError::TooMany(scopes.len()));
+            }
+        }
+        Ok(Self { scopes })
+    }
+
+    /// Borrow the underlying slice.
+    pub fn as_slice(&self) -> &[Scope] {
+        &self.scopes
+    }
+
+    /// Number of scopes.
+    pub fn len(&self) -> usize {
+        self.scopes.len()
+    }
+
+    /// True if the set is empty.
+    pub fn is_empty(&self) -> bool {
+        self.scopes.is_empty()
+    }
+
+    /// True if `scope` is present.
+    pub fn contains(&self, scope: &Scope) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+
+    /// **L8 enforcement primitive.** Returns true if every scope in
+    /// `self` is also present in `parent`. The verifier calls this at
+    /// each X-Site Trust Credential chain hop to enforce "authority
+    /// chain ⊆ parent capability" per lesson L8 — a TC's recognised
+    /// capabilities must be a subset of the issuing Site's own
+    /// capabilities at that chain link.
+    pub fn is_subset_of(&self, parent: &ScopeSet) -> bool {
+        self.scopes.iter().all(|s| parent.contains(s))
+    }
+
+    /// Union of two scope sets. Used for the capability-delta
+    /// resolution path: VC capabilities ∪ active deltas.
+    pub fn union(&self, other: &ScopeSet) -> Self {
+        let mut out = self.scopes.clone();
+        for s in &other.scopes {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        Self { scopes: out }
+    }
+}
+
+impl Default for ScopeSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_scope_roundtrips() {
+        let s: Scope = "mesh.peer".parse().expect("valid");
+        assert_eq!(s, Scope::Admission("mesh.peer".into()));
+        assert_eq!(s.to_string(), "mesh.peer");
+    }
+
+    #[test]
+    fn site_scope_roundtrips() {
+        let s: Scope = "site:example.com/admin".parse().expect("valid");
+        assert_eq!(
+            s,
+            Scope::Site {
+                domain: "example.com".into(),
+                name: "admin".into()
+            }
+        );
+        assert_eq!(s.to_string(), "site:example.com/admin");
+    }
+
+    #[test]
+    fn empty_scope_rejected() {
+        assert_eq!("".parse::<Scope>(), Err(ScopeError::Empty));
+    }
+
+    #[test]
+    fn oversize_scope_rejected() {
+        let huge = "a".repeat(MAX_SCOPE_LEN + 1);
+        assert_eq!(
+            huge.parse::<Scope>(),
+            Err(ScopeError::TooLong(MAX_SCOPE_LEN + 1))
+        );
+    }
+
+    #[test]
+    fn uppercase_admission_rejected() {
+        // L11 visibility: bad input gets a discriminated error variant,
+        // not silent coercion.
+        let err = "Mesh.Peer".parse::<Scope>().unwrap_err();
+        assert!(matches!(err, ScopeError::InvalidAdmissionChar(0)));
+    }
+
+    #[test]
+    fn site_scope_missing_slash_rejected() {
+        let err = "site:example.com".parse::<Scope>().unwrap_err();
+        assert!(matches!(err, ScopeError::MalformedSiteScope(_)));
+    }
+
+    #[test]
+    fn scope_set_subset_admin_chain() {
+        // The L8 archetype: issuer recognises {mesh.peer, audit.read};
+        // a downstream subject scope of {audit.read} is a valid subset.
+        let parent = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let child = ScopeSet::from_strings(["audit.read"]).unwrap();
+        assert!(child.is_subset_of(&parent));
+    }
+
+    #[test]
+    fn scope_set_not_subset_when_extra_present() {
+        let parent = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let child = ScopeSet::from_strings(["audit.read", "admin.site"]).unwrap();
+        assert!(!child.is_subset_of(&parent));
+    }
+
+    #[test]
+    fn scope_set_oversize_rejected() {
+        let many: Vec<String> = (0..=MAX_SCOPES_PER_SET)
+            .map(|i| format!("scope.{i}"))
+            .collect();
+        let err = ScopeSet::from_strings(many.iter().map(|s| s.as_str())).unwrap_err();
+        assert!(matches!(err, ScopeSetError::TooMany(_)));
+    }
+
+    #[test]
+    fn scope_set_union_dedups() {
+        let a = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let b = ScopeSet::from_strings(["audit.read", "admin.site"]).unwrap();
+        let u = a.union(&b);
+        assert_eq!(u.len(), 3);
+        assert!(u.contains(&"mesh.peer".parse().unwrap()));
+        assert!(u.contains(&"audit.read".parse().unwrap()));
+        assert!(u.contains(&"admin.site".parse().unwrap()));
+    }
+
+    #[test]
+    fn empty_set_is_subset_of_anything() {
+        let empty = ScopeSet::new();
+        let any = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        assert!(empty.is_subset_of(&any));
+        assert!(empty.is_subset_of(&ScopeSet::new()));
+    }
+}
