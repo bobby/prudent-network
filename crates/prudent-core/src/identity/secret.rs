@@ -14,7 +14,7 @@
 //! `#[derive(ZeroizeOnDrop)]` is the load-bearing guarantee: dropping a
 //! [`SecretKeyBundle`] scrubs every byte of every contained secret key.
 //! The inner types from the four keygen crates already implement
-//! [`Zeroize`] via the workspace-pinned `zeroize` feature
+//! `zeroize::Zeroize` via the workspace-pinned `zeroize` feature
 //! (`DEPENDENCIES.md §4`), so the derive composes correctly — there is
 //! no manual `Drop` impl and no `Zeroize` derive (which would zero
 //! without dropping).

@@ -17,7 +17,8 @@
 //! 1. Both inner signatures MUST verify against `msg` under the
 //!    corresponding public key.
 //! 2. Single-signature acceptance is rejected at this layer (the
-//!    [`HybridSignature*`] type cannot be constructed with one missing).
+//!    [`HybridSignature44`] / [`HybridSignature65`] types cannot be
+//!    constructed with one missing).
 //! 3. The outer-`alg`-mismatch and inner-`alg`-mismatch rules from
 //!    PROTOCOLS §3.1 verification rules 1, 2, 4 live in the future
 //!    `codec::cose` envelope wrapping — those rules are about the COSE

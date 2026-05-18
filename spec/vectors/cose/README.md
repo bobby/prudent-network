@@ -7,7 +7,7 @@ the crypto-layer 5-case test set deferred).
 
 ## Generation
 
-All ten files are produced verbatim by:
+All eleven files (5 positive + 6 negative) are produced verbatim by:
 
 ```bash
 cargo run --example gen-cose-vectors -p prudent-core --all-features
@@ -34,19 +34,22 @@ spec/vectors/cose/
     ├── stripping-ed25519-removed.cbor     `signatures.len() == 1` (ML-DSA only) → WrongSignatureCount(1)
     ├── wrong-outer-alg.cbor               outer alg = -65538 in a 44-inner envelope → UnknownHybridAlg(-65538)
     ├── inner-alg-mismatch.cbor            outer = -65537 but signatures[1].alg = -49 → WrongInnerAlg
-    └── wrong-inner-sig-length.cbor        signatures[1] truncated by one byte → WrongSigLength
+    ├── wrong-inner-sig-length.cbor        signatures[1] truncated by one byte → WrongSigLength
+    └── detached-payload.cbor              `COSE_Sign.payload = nil` (detached) → DetachedPayloadRejected
 ```
 
 ## Per-vector verification
 
-The integration test `crates/prudent-core/tests/codec_cose.rs` loads
-every file by name and asserts:
+The integration test
+`crates/prudent-conformance/tests/codec_vectors.rs` loads every file
+by named `prudent_conformance::vectors::COSE_*` constant and asserts:
 
 - **Positive**: decode succeeds; re-encode produces identical bytes;
-  the inner signature verifies cryptographically against the
-  derived public keys for the pinned seed (closing the full
-  encode → decode → verify loop).
-- **Negative**: decode fails with the EnvelopeError variant named
+  the dCBOR canonicality oracle (`codec::cbor::roundtrip_check`)
+  accepts the bytes; the inner signature verifies cryptographically
+  against the derived public keys for the pinned seed. Closes the
+  full encode → decode → verify loop (L5, L12).
+- **Negative**: decode fails with the `EnvelopeError` variant named
   in the table above; no cryptographic verification is reached.
 
 ## Cross-language plan

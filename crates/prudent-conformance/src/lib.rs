@@ -12,13 +12,18 @@
 //! 3. **Be the single home for the pqcrypto-* dev-deps** so
 //!    `prudent-core` stays lean. ADR-0004 §"KAT-oracle strategy"
 //!    captured that the pqcrypto-* presence in `prudent-core` dev-deps
-//!    was temporary until this crate landed.
+//!    was temporary until this crate landed. The pqcrypto-* crates are
+//!    `[dev-dependencies]` here too — only the `kat_oracle` integration
+//!    test consumes them, and library consumers of the loader + harness
+//!    types don't pay the FFI compilation cost.
 //!
 //! # Modules
 //!
 //! - [`loader`] — workspace-root-relative vector paths + a read helper.
-//! - [`harness`] — assertion helpers (`assert_roundtrip`,
-//!   `assert_oracle_byte_equality`) shared across the test set.
+//! - [`harness`] — assertion helpers ([`harness::assert_bytes_eq`],
+//!   [`harness::assert_roundtrip`]) shared across the test set. The
+//!   byte-equality helper is the one that downstream cross-language
+//!   gates (Go reference impl, future implementations) will call into.
 //! - [`vectors`] — `pub const` paths for every locked vector, so test
 //!   code refers to a name not a path string.
 //!

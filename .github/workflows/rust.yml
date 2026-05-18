@@ -131,7 +131,47 @@ jobs:
       - name: cargo check
         run: cargo check --workspace --all-features
 
-  # Lane 5: docs build cleanly with no broken intra-doc links.
+  # Lane 5: CDDL parse-check. L1 anti-drift — the CDDL is the wire
+  # contract per `PROTOCOLS §2`/§6 and CLAUDE.md "Wire format". This
+  # lane installs the `cddl` CLI (anweiss/cddl, RFC 8610 reference
+  # impl) and runs `cddl compile-cddl` over every `.cddl` file in
+  # `spec/cddl/` to catch syntax drift per PR.
+  #
+  # Vector-level validation (binding a vector to a specific rule like
+  # `hybrid_envelope_44`) is deferred: the CLI selects the *first*
+  # rule in the CDDL file as its validation root, so per-vector
+  # validation needs either reordered/split CDDL files or a small
+  # harness that drives the cddl library API with an explicit rule.
+  # The Prudent CDDL profile also intentionally tightens COSE on
+  # things CDDL alone can't express (e.g., outer-alg pinning lives
+  # inside a `bstr`-encoded header_map; detached-payload rejection is
+  # a profile rule, not a CDDL constraint). Captured as a Phase-1
+  # follow-up.
+  cddl:
+    name: cddl compile-cddl
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cddl
+      - name: install cddl CLI
+        run: cargo install --locked cddl
+      - name: parse-check every .cddl file
+        run: |
+          set -euo pipefail
+          fail=0
+          while IFS= read -r -d '' f; do
+            echo "== $f =="
+            if ! cddl compile-cddl --cddl "$f"; then
+              echo "::error file=$f::CDDL parse failed"
+              fail=1
+            fi
+          done < <(find spec/cddl -name '*.cddl' -print0)
+          exit $fail
+
+  # Lane 6: docs build cleanly with no broken intra-doc links.
   docs:
     name: cargo doc
     runs-on: ubuntu-24.04

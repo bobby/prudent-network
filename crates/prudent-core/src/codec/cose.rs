@@ -10,24 +10,31 @@
 //!
 //! # Decoder rejection rules (`PROTOCOLS §3.1`)
 //!
-//! Per the four rules enumerated in `PROTOCOLS §3.1`, [`decode_envelope_44`]
-//! and [`decode_envelope_65`] reject (in order):
+//! Per the rules enumerated in `PROTOCOLS §3.1`,
+//! [`HybridEnvelope44::decode`] and [`HybridEnvelope65::decode`]
+//! reject (in order):
 //!
-//! 1. **Outer `alg` not the hybrid identifier** → [`CodecError::UnknownHybridAlg`].
-//! 2. **`signatures` array length not 2** → [`CodecError::WrongSignatureCount`].
+//! 1. **Outer `alg` not the hybrid identifier** → [`EnvelopeError::UnknownHybridAlg`].
+//! 2. **`signatures` array length not 2** → [`EnvelopeError::WrongSignatureCount`].
 //!    This catches the envelope-level stripping attack (single-entry
 //!    `COSE_Sign`) and closes the 6th L6 case deferred from the crypto
 //!    layer.
-//! 3. **Inner-sig `alg` mismatch** (signatures[0] not `-8`, or
-//!    signatures[1] not `-48`/`-49`) → [`CodecError::WrongInnerAlg`].
-//! 4. **Inner-sig wrong length** → [`CodecError::WrongSigLength`].
+//! 3. **Inner-sig `alg` mismatch** (`signatures[0]` not `-8`, or
+//!    `signatures[1]` not `-48`/`-49`) → [`EnvelopeError::WrongInnerAlg`].
+//! 4. **Inner-sig wrong length** → [`EnvelopeError::WrongSigLength`].
+//! 5. **Detached payload (`payload = nil`)** → [`EnvelopeError::DetachedPayloadRejected`].
+//!    The COSE spec permits `nil` payloads for detached signatures;
+//!    Prudent's profile rejects them at the structural layer. Every
+//!    signed Prudent artifact carries its payload inline — a detached
+//!    envelope is stripping-adjacent (a relying party that ignores
+//!    `nil` and re-attaches the wrong payload trivially forges a
+//!    "valid" signature over different content).
 //!
-//! All four rules fire on **structural** properties before any
-//! cryptographic verification runs. Crypto verification happens
-//! afterwards via [`HybridEnvelope44::verify`] / [`HybridEnvelope65::verify`],
-//! which delegates to the existing
-//! [`crate::crypto::hybrid::verify_hybrid_44`] /
-//! [`crate::crypto::hybrid::verify_hybrid_65`] functions.
+//! All rules fire on **structural** properties before any cryptographic
+//! verification runs. Crypto verification is performed downstream by
+//! calling [`crate::crypto::hybrid::verify_hybrid_44`] /
+//! [`crate::crypto::hybrid::verify_hybrid_65`] with the decoded
+//! envelope's `payload` and `signature` fields.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -85,8 +92,9 @@ pub enum EnvelopeError {
     WrongSignatureCount(usize),
 
     /// Inner signature `alg` did not match the expected slot. For
-    /// hybrid-44: signatures[0].alg must be -8 and signatures[1].alg
-    /// must be -48; for hybrid-65 the second must be -49.
+    /// hybrid-44: `signatures[0].alg` must be `-8` and
+    /// `signatures[1].alg` must be `-48`; for hybrid-65 the second
+    /// must be `-49`.
     #[error("inner signature {index} has unexpected alg: expected {expected}, got {actual:?}")]
     WrongInnerAlg {
         index: usize,
@@ -101,6 +109,16 @@ pub enum EnvelopeError {
         expected: usize,
         actual: usize,
     },
+
+    /// `COSE_Sign.payload` was `nil` (detached signature). The Prudent
+    /// profile rejects detached signatures: every signed artifact must
+    /// carry its payload inline. A relying party that re-attaches the
+    /// wrong payload to a `nil`-payload envelope would forge a "valid"
+    /// signature over different content — a stripping-adjacent attack.
+    /// Note the asymmetry from "empty payload": `Some(vec![])` is a
+    /// well-formed zero-byte payload and decodes normally.
+    #[error("COSE_Sign with detached payload (payload = nil) is rejected by the Prudent profile")]
+    DetachedPayloadRejected,
 
     /// `coset` failed to parse the bytes as a `COSE_Sign` structure.
     /// Distinct from [`CodecError::Decode`] — that's CBOR-level; this
@@ -137,13 +155,18 @@ pub enum EnvelopeError {
 ///   decoder).
 /// - `signatures` array has exactly 2 entries (envelope-level L6
 ///   case 6).
-/// - signatures[0].alg = -8 (Ed25519), signatures[1].alg = -48 (ML-DSA-44).
+/// - `signatures[0].alg = -8` (Ed25519), `signatures[1].alg = -48` (ML-DSA-44).
+/// - `payload` is always inline (`Some` at COSE level). Detached
+///   signatures (COSE `payload = nil`) are rejected at decode time
+///   with [`EnvelopeError::DetachedPayloadRejected`]. An empty
+///   payload — `Vec::new()` — is still well-formed and encodes as
+///   `Some(bstr "")` on the wire.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HybridEnvelope44 {
     /// Bytes being signed. dCBOR-encoded credential or wire artifact.
-    /// `None` is permitted by COSE spec for detached payloads but
-    /// rejected at the envelope layer for our profile (every signed
-    /// artifact carries its payload).
+    /// Always inline at the COSE layer; detached envelopes are
+    /// rejected at decode (see [`EnvelopeError::DetachedPayloadRejected`]).
+    /// `Vec::new()` is permitted and represents a zero-byte payload.
     pub payload: Vec<u8>,
     /// The hybrid signature pair. Type-enforced two-entry shape from
     /// the crypto layer.
@@ -338,7 +361,12 @@ fn decode_envelope<E>(
         });
     }
 
-    let payload = cose_sign.payload.unwrap_or_default();
+    // Rule 5: detached payload (COSE `payload = nil`) rejected. See
+    // EnvelopeError::DetachedPayloadRejected for the rationale. Note
+    // `Some(vec![])` (empty inline payload) flows through unchanged.
+    let payload = cose_sign
+        .payload
+        .ok_or(EnvelopeError::DetachedPayloadRejected)?;
     let ed_sig_arr: [u8; ED25519_SIG_LEN] = ed_sig_bytes
         .as_slice()
         .try_into()
@@ -377,6 +405,9 @@ fn alg_label(alg: i64) -> RegisteredLabelWithPrivate<iana::Algorithm> {
 fn alg_int(alg: &Algorithm) -> Option<i64> {
     match alg {
         RegisteredLabelWithPrivate::PrivateUse(i) => Some(*i),
+        // `iana::Algorithm` is a `#[repr(i32)]` enum of IANA-assigned
+        // COSE alg codepoints; the `as i64` widening is lossless and
+        // can't overflow.
         RegisteredLabelWithPrivate::Assigned(a) => Some(*a as i64),
         RegisteredLabelWithPrivate::Text(_) => None,
     }
@@ -509,6 +540,43 @@ mod tests {
             ),
             "inner alg mismatch must reject; got {err:?}"
         );
+    }
+
+    #[test]
+    fn envelope44_rejects_detached_payload() {
+        let env = sample_envelope_44();
+        let mut cose_sign = build_cose_sign(
+            COSE_ALG_HYBRID_ED25519_MLDSA44,
+            &env.payload,
+            COSE_ALG_ED25519,
+            &env.signature.ed25519,
+            COSE_ALG_MLDSA44,
+            &env.signature.mldsa,
+        );
+        // Detach the payload — COSE-spec-permitted, Prudent-rejected.
+        cose_sign.payload = None;
+        let bytes = cose_sign.to_vec().expect("encodes");
+        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
+        assert!(
+            matches!(err, EnvelopeError::DetachedPayloadRejected),
+            "detached-payload envelope must reject; got {err:?}"
+        );
+    }
+
+    #[test]
+    fn envelope44_accepts_empty_inline_payload() {
+        // The asymmetry from DetachedPayloadRejected: a zero-byte inline
+        // payload (`Some(vec![])`) is well-formed and decodes normally.
+        let (_ks, sks) = derive_keyset_from_seed([99u8; 32]);
+        let payload: Vec<u8> = Vec::new();
+        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let env = HybridEnvelope44 {
+            payload,
+            signature: sig,
+        };
+        let bytes = env.encode().expect("encodes");
+        let decoded = HybridEnvelope44::decode(&bytes).expect("empty inline payload decodes");
+        assert!(decoded.payload.is_empty());
     }
 
     #[test]

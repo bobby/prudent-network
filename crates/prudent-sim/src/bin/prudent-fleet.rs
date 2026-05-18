@@ -4,7 +4,9 @@
 //! runtime, suitable for scale runs measuring actual wall-clock
 //! convergence behavior. Under `--cfg madsim` the same binary runs in
 //! deterministic virtual time — useful for repro of a specific failure
-//! seed but not for scale benchmarking.
+//! seed but not for scale benchmarking. A startup banner (stderr +
+//! tracing) declares which runtime is active so the operator never
+//! has to guess (L11).
 //!
 //! PORT_ADAPT from sylvan's `sylvan-fleet.rs` (524 LoC). Adaptations:
 //! - Dropped `--tier` / `--ae-symbols-per-tick` / `--peer-selection`
@@ -125,6 +127,27 @@ fn main() -> ExitCode {
     // single-threaded deterministic by design and only exposes
     // `new_current_thread`. Both branches go through `.enable_all()`
     // + `.build()` to keep the rest of main() identical.
+    //
+    // Operator-visible runtime banner per L11 — same binary,
+    // semantically different runtime under each lane; never surprise
+    // an operator about which one is in play.
+    #[cfg(not(madsim))]
+    {
+        tracing::info!(runtime = "tokio-multi-thread", "prudent-fleet starting");
+        eprintln!(
+            "prudent-fleet: runtime = tokio multi-threaded (parallel-scale, real wall-clock)"
+        );
+    }
+    #[cfg(madsim)]
+    {
+        tracing::info!(
+            runtime = "madsim-tokio-current-thread",
+            "prudent-fleet starting"
+        );
+        eprintln!(
+            "prudent-fleet: runtime = madsim-tokio current-thread (deterministic virtual time)"
+        );
+    }
     #[cfg(not(madsim))]
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     #[cfg(madsim)]

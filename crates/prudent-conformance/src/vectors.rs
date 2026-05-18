@@ -18,6 +18,7 @@ pub const COSE_NEGATIVE_STRIPPING_ED25519: &str = "cose/negative/stripping-ed255
 pub const COSE_NEGATIVE_WRONG_OUTER_ALG: &str = "cose/negative/wrong-outer-alg.cbor";
 pub const COSE_NEGATIVE_INNER_ALG_MISMATCH: &str = "cose/negative/inner-alg-mismatch.cbor";
 pub const COSE_NEGATIVE_WRONG_INNER_SIG_LEN: &str = "cose/negative/wrong-inner-sig-length.cbor";
+pub const COSE_NEGATIVE_DETACHED_PAYLOAD: &str = "cose/negative/detached-payload.cbor";
 
 /// Convenience array of the five positive COSE vectors.
 pub const COSE_POSITIVE_ALL: &[&str] = &[

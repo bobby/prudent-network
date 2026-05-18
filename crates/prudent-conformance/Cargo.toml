@@ -13,20 +13,21 @@ path = "src/lib.rs"
 [dependencies]
 prudent-core = { path = "../prudent-core", features = ["crypto"] }
 
-# pqcrypto PQClean FFI as the second-implementation byte-equality oracle.
-# Migrated here from prudent-core dev-deps per ADR-0006 §"Moves from
-# prudent-core" — the prudent-core dev-deps activation was always
-# documented as temporary (ADR-0004 §"KAT-oracle strategy"). This crate
-# is the right home: it has no production runtime role, just hosts the
-# byte-equality harness + the vectors it loads.
-pqcrypto-mldsa  = { workspace = true }
-pqcrypto-mlkem  = { workspace = true }
-pqcrypto-traits = { workspace = true }
-
 # Thiserror for the loader's error enum.
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# pqcrypto PQClean FFI as the second-implementation byte-equality oracle.
+# Migrated here from prudent-core dev-deps per ADR-0006 §"Moves from
+# prudent-core". Only the kat_oracle integration test references these;
+# they belong in [dev-dependencies] so library consumers (the loader +
+# harness types) don't pay the PQClean FFI compilation cost. Earlier
+# they were in [dependencies] alongside prudent-core; that misplacement
+# was caught in the Phase-0.I review and corrected here.
+pqcrypto-mldsa  = { workspace = true }
+pqcrypto-mlkem  = { workspace = true }
+pqcrypto-traits = { workspace = true }
+
 # The kat_oracle test (migrated from prudent-core dev-deps per ADR-0006)
 # constructs concrete crypto-crate types directly to exercise byte-format
 # interop with the pqcrypto-* oracles. These are dev-only.

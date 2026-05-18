@@ -16,37 +16,54 @@
 //! | Module | Role | Phase |
 //! |--------|------|-------|
 //! | [`identity`] | Four-pubkey KeySet + `PubkeyThumbprint` (`PROTOCOLS §4.1`) | **Landed** (Phase 0.A→0.D) |
-//! | `codec::cbor` | dCBOR strict subset (L1–L3) | Phase 0 |
-//! | `codec::cose` | COSE_Sign / COSE_Sign1 with hybrid envelope rejection (L4) | Phase 0 |
-//! | `crypto::primitives` | Ed25519, ML-DSA, X25519, ML-KEM wrappers (L10) | Phase 0 |
-//! | `crypto::hybrid` | Hybrid sign/verify, 5-case cross-verify (L6) | Phase 0 |
-//! | `address` | RFC 4193 IID + ORCHIDv2 + CGA Sec | Phase 0 |
+//! | [`codec::cbor`] | dCBOR strict subset (L1–L3) | **Landed** (Phase 0.F / ADR-0005) |
+//! | [`codec::cose`] | `COSE_Sign` hybrid envelope rejection rules (L4) | **Landed** (Phase 0.F / ADR-0005) |
+//! | [`crypto::primitives`] | Ed25519, ML-DSA, X25519, ML-KEM wrappers (L10) | **Landed** (Phase 0.E / ADR-0004) |
+//! | [`crypto::hybrid`] | Hybrid sign/verify, 5-case cross-verify (L6) | **Landed** (Phase 0.E / ADR-0004) |
+//! | `address` | RFC 4193 IID + ORCHIDv2 + CGA Sec | Phase 1 |
 //! | `credentials` | VC, X-Site TC, RAC, Capability Delta, Federation Group wire types | Phase 1 |
 //! | `status_list` | Bitstring Status List 2025 wire format + bucket math | Phase 1 |
 //! | `capability` | ACE-OAuth scope grammar | Phase 1 |
 //!
-//! The non-`identity` modules are stubs awaiting Phase-0.E onward.
+//! Phase 0 closed at 0.I (no_std + alloc migration, ADR-0008). The
+//! `address` / `credentials` / `status_list` / `capability` rows are
+//! still empty until Phase 1A.
 //!
 //! # Feature flags
 //!
 //! - `crypto` (default on) — pulls in the four crypto crates
 //!   (`ed25519-dalek`, `ml-dsa`, `x25519-dalek`, `ml-kem`) plus
 //!   `rand_chacha`/`rand_core` for the deterministic four-keygen
-//!   pipeline. Parser-only consumers and embedded targets can disable.
+//!   pipeline. Also gates [`codec::cose`], which wraps
+//!   the hybrid signature types from [`crypto::hybrid`].
+//!   Parser-only consumers (no_std + alloc + no crypto) disable this
+//!   and still get [`codec::cbor`] for dCBOR decoding.
+//! - `std` (default on) — additively layers std on the codec deps
+//!   (`dcbor/std`, `coset/std`, `thiserror/std`) and the classical
+//!   crypto deps (`ed25519-dalek/std`, `rand_core/std`, `rand_chacha/std`).
+//!   See `no_std posture` below.
 //!
 //! The `--no-default-features` CI lane (L22) stays green: with the
 //! `crypto` feature off, the [`identity`] module still exposes
 //! `KeySetBytes` and `PubkeyThumbprint`, but the typed-key surface
-//! (`KeySetTyped`, `derive_keyset_from_seed`) is unavailable.
+//! (`KeySetTyped`, `derive_keyset_from_seed`) and the [`codec::cose`]
+//! module are unavailable.
 //!
 //! # `no_std` posture
 //!
-//! Today this crate is `std`. The `no_std + alloc` migration is a
-//! Phase-0 follow-up captured in `ROADMAP §4.3` — the module structure
-//! does not foreclose it. Embedded consumers (LoRa gateways via
-//! MeshCore) are the primary motivator.
+//! This crate is `no_std + alloc` capable per Phase 0.I / ADR-0008.
+//! With the default `std` feature on, behaviour is byte-for-byte
+//! identical to the pre-migration crate: std types are available, the
+//! `std::error::Error` impl on `ThumbprintError` is active, and the
+//! codec + classical-crypto deps pull in their std features. With
+//! `--no-default-features --features crypto` the crate compiles for
+//! embedded targets — LoRa gateways via MeshCore are the primary
+//! motivator (see `CLAUDE.md` "What Prudent does not do"). The
+//! `cargo check -p prudent-core --no-default-features --features crypto`
+//! step in the CI `test-no-default-features` lane gates the embedded
+//! build per PR.
 
-// no_std + alloc migration (Phase 0.I / ADR-0008). With the `std`
+// no_std + alloc capable per Phase 0.I / ADR-0008. With the `std`
 // feature off, the crate compiles for embedded targets (LoRa gateways
 // via MeshCore per CLAUDE.md). With it on (default), behaviour is
 // identical to pre-migration — std types are available, the

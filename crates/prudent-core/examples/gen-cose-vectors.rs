@@ -168,7 +168,24 @@ fn main() {
         );
     }
 
-    println!("Generated 5 positive + 5 negative vectors under spec/vectors/cose/");
+    // 6. Detached payload — COSE_Sign with payload = nil. Permitted by
+    //    COSE proper, rejected by the Prudent profile (every signed
+    //    artifact carries its payload inline; relying-party
+    //    re-attachment of the wrong payload is stripping-adjacent).
+    {
+        let mut cs = build_cose_sign_for_tests(
+            COSE_ALG_HYBRID_ED25519_MLDSA44,
+            payload,
+            COSE_ALG_ED25519,
+            &sig44.ed25519,
+            COSE_ALG_MLDSA44,
+            &sig44.mldsa,
+        );
+        cs.payload = None;
+        write_bytes(negative_dir, "detached-payload.cbor", &coset_to_bytes(cs));
+    }
+
+    println!("Generated 5 positive + 6 negative vectors under spec/vectors/cose/");
 }
 
 fn write_positive_44(dir: &Path, name: &str, seed: [u8; 32], payload: &[u8]) {
