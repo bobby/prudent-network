@@ -77,6 +77,15 @@ pub enum VerifyError {
         expected: usize,
         actual: usize,
     },
+    /// Signature buffer was the correct length but failed structural
+    /// decoding (e.g. an ML-DSA hint coefficient out of range). Kept
+    /// distinct from the algorithm-named verify-failure variants so
+    /// downstream diagnostics can tell parse-failure apart from
+    /// cryptographic-failure per L11. Ed25519 has no separate parse
+    /// step — every 64-byte buffer is a structurally valid signature —
+    /// so this variant currently fires only from the ML-DSA verifiers.
+    #[error("signature has correct length but malformed structure (algorithm: {algorithm})")]
+    MalformedSignature { algorithm: &'static str },
 }
 
 /// Errors returned by ML-KEM-768 decapsulation.
@@ -149,8 +158,11 @@ pub fn verify_mldsa44(
             actual: sig.len(),
         });
     }
-    let parsed =
-        ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(sig).map_err(|_| VerifyError::MlDsa44)?;
+    let parsed = ml_dsa::Signature::<ml_dsa::MlDsa44>::try_from(sig).map_err(|_| {
+        VerifyError::MalformedSignature {
+            algorithm: "ML-DSA-44",
+        }
+    })?;
     pk.verify(msg, &parsed).map_err(|_| VerifyError::MlDsa44)
 }
 
@@ -178,8 +190,11 @@ pub fn verify_mldsa65(
             actual: sig.len(),
         });
     }
-    let parsed =
-        ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(sig).map_err(|_| VerifyError::MlDsa65)?;
+    let parsed = ml_dsa::Signature::<ml_dsa::MlDsa65>::try_from(sig).map_err(|_| {
+        VerifyError::MalformedSignature {
+            algorithm: "ML-DSA-65",
+        }
+    })?;
     pk.verify(msg, &parsed).map_err(|_| VerifyError::MlDsa65)
 }
 
@@ -298,6 +313,35 @@ mod tests {
             VerifyError::WrongLength {
                 algorithm: "ML-DSA-44",
                 ..
+            }
+        ));
+    }
+
+    #[test]
+    fn mldsa44_verify_rejects_malformed_structure() {
+        // A buffer of correct length (2420) but structurally invalid:
+        // all-0xFF fails ml-dsa's parse step (out-of-range hint
+        // encoding). Distinct from the cryptographic-failure variant.
+        let (ks, _sks) = derive_keyset_from_seed([25u8; 32]);
+        let err = verify_mldsa44(&ks.mldsa, b"msg", &[0xFFu8; MLDSA44_SIG_LEN]).unwrap_err();
+        assert!(matches!(
+            err,
+            VerifyError::MalformedSignature {
+                algorithm: "ML-DSA-44"
+            }
+        ));
+    }
+
+    #[test]
+    fn mldsa65_verify_rejects_malformed_structure() {
+        // Same probe at the ML-DSA-65 size (3309 bytes).
+        let sk = mldsa65_keypair_from_seed([35u8; 32]);
+        let pk = sk.verifying_key();
+        let err = verify_mldsa65(&pk, b"msg", &[0xFFu8; MLDSA65_SIG_LEN]).unwrap_err();
+        assert!(matches!(
+            err,
+            VerifyError::MalformedSignature {
+                algorithm: "ML-DSA-65"
             }
         ));
     }

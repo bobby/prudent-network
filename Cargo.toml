@@ -41,9 +41,17 @@ chacha20poly1305  = { version = "0.10.1", default-features = false, features = [
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
 rand_core         = { version = "0.10.1", default-features = false, features = ["os_rng"] }
 
-# C. Post-quantum crypto (zeroize ON; ml-dsa pinned EXACT — see §3)
+# C. Post-quantum crypto (zeroize ON; ml-dsa AND ml-kem pinned EXACT — see §3)
+# ml-kem is exact-pinned because the `Seed` representation (a 64-byte
+# `(d || z)` blob fed to `DecapsulationKey768::from_seed` in
+# `prudent_core::identity::derive::derive_keyset_from_seed`) is upstream-
+# observable: any minor-version change to that encoding would silently
+# shift every derived four-pubkey thumbprint, breaking L15 cross-protocol
+# binding without surfacing a compile error. The `derive_from_seed_is_deterministic`
+# unit test is the canary, but the exact pin is the primary guard. Any
+# upgrade requires explicit ADR action (same discipline as ml-dsa per ADR-0001).
 ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
-ml-kem            = { version = "0.3.2",  default-features = false, features = ["zeroize"] }
+ml-kem            = { version = "=0.3.2", default-features = false, features = ["zeroize"] }
 # Oracle-only, conformance crate only:
 pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
 pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
