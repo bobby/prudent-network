@@ -56,13 +56,25 @@ jobs:
   # #[cfg_attr(not(madsim), tokio::test)]`) ensures both lanes compile
   # from one source.
   #
+  # Phase 0.J (ADR-0009) added multi-seed coverage via env vars
+  # (madsim-macros 0.2.12):
+  #   MADSIM_TEST_SEED=1            fixed base seed (reproducible across CI runs)
+  #   MADSIM_TEST_NUM=10            each test runs at seeds 1, 2, …, 10
+  #   MADSIM_TEST_CHECK_DETERMINISM each run is repeated at the same seed
+  #                                 to detect non-determinism
+  # Effective coverage: 20 iterations per test, all under deterministic
+  # virtual time. Wall-clock cost is ~5s for the whole workspace.
+  #
   # Failing seeds reproduce byte-identically across machines and become
   # committable regression vectors at `spec/vectors/sim-regressions/`.
   test-madsim:
-    name: cargo test (deterministic madsim runtime)
+    name: cargo test (deterministic madsim runtime, multi-seed)
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "--cfg madsim"
+      MADSIM_TEST_SEED: "1"
+      MADSIM_TEST_NUM: "10"
+      MADSIM_TEST_CHECK_DETERMINISM: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

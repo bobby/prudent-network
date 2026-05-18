@@ -51,3 +51,4 @@ Sections (omit if N/A):
 | [0006](ADR-0006-prudent-conformance-crate.md) | `prudent-conformance` crate (Phase 0.G) | Accepted | 2026-05-18 |
 | [0007](ADR-0007-madsim-runtime-wiring.md) | Madsim Phase 0.X runtime wiring (Phase 0.H) | Accepted | 2026-05-18 |
 | [0008](ADR-0008-prudent-core-no-std-migration.md) | `prudent-core` `no_std + alloc` migration (Phase 0.I) | Accepted | 2026-05-18 |
+| [0009](ADR-0009-madsim-multi-seed-coverage.md) | Madsim multi-seed test coverage (Phase 0.J) | Accepted | 2026-05-18 |
