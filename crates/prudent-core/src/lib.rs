@@ -80,6 +80,12 @@ pub mod credentials;
 #[cfg(feature = "crypto")]
 pub mod crypto;
 pub mod identity;
+// `status_list` needs `std::io` via `flate2` (gzip-compressed
+// bitstring per W3C BSL 2025 + ADMISSION.md §3.3). Gate by `std` to
+// preserve the embedded `cargo check -p prudent-core
+// --no-default-features --features crypto` build path (ADR-0008).
+#[cfg(all(feature = "crypto", feature = "std"))]
+pub mod status_list;
 
 pub use identity::{
     KeySetBytes, PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN,

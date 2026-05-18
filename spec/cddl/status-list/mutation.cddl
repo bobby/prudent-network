@@ -1,0 +1,16 @@
+; Status mutation feed entry — ADMISSION.md §3.5.
+; Phase 1A.2 landing per ADR-0012.
+;
+; Monotonically-sequenced revocation event. Each entry wrapped in
+; COSE_Sign1 (Ed25519, site root key) and logged to Rekor.
+
+epoch_ms = uint .size 8
+
+status_mutation_claim = {
+  "v":         1,
+  "seq":       uint .size 8,
+  "bucket":    uint .size 4,
+  "index":     uint .size 4,
+  "new_value": bool,
+  "timestamp": epoch_ms
+}

@@ -3423,6 +3423,7 @@ dependencies = [
  "coset 0.4.2",
  "dcbor",
  "ed25519-dalek",
+ "flate2",
  "hex",
  "ml-dsa",
  "ml-kem",

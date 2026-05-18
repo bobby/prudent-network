@@ -1,0 +1,23 @@
+; Daily-signed status snapshot — ADMISSION.md §8.1.
+; Phase 1A.2 landing per ADR-0012.
+;
+; Wrapped in COSE_Sign1 on the wire.
+
+did_uri = tstr
+epoch_ms = uint .size 8
+
+bucket_index_entry = {
+  "bucket":      uint .size 4,
+  "frozen":      bool,
+  "merkle_root": bstr .size 32,
+  "url":         tstr
+}
+
+status_snapshot_claim = {
+  "v":               1,
+  "type":            "status_snapshot",
+  "issuer_did":      did_uri,
+  "buckets":         [* bucket_index_entry],
+  "snapshot_at":     epoch_ms,
+  "roughtime_proof": bstr
+}

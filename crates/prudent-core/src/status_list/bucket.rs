@@ -1,0 +1,325 @@
+//! Status list bucket (`ADMISSION.md §3.3`).
+//!
+//! A signed bitstring at a deterministic URL: bit `index` set to `true`
+//! means the credential with `status_list_ref = (this_bucket, index)`
+//! is revoked.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use std::io::Read as _;
+
+use dcbor::{CBORCase, Map, CBOR};
+use flate2::read::GzDecoder;
+use thiserror::Error;
+
+use crate::codec::cbor::CodecError;
+use crate::credentials::CredentialError;
+
+/// Maximum gzip-compressed bitstring size (L7). 32 KiB — twice the
+/// uncompressed default-bucket size of 16 KiB, defensively sized to
+/// reject decompression bombs.
+pub const MAX_BITSTRING_COMPRESSED: usize = 32 * 1024;
+
+/// Maximum uncompressed bucket size in credential slots (L7).
+/// 8 × max-compressed-bitstring-bits-per-byte = 1 MiB of slots
+/// = 8_388_608 entries. Default bucket size per §3.3 is 131_072
+/// entries; this cap is a defensive ceiling on what a verifier will
+/// accept from an issuer.
+pub const MAX_BUCKET_SIZE: u32 = 8 * 1024 * 1024 / 8;
+
+/// Errors specific to status list bucket decoding.
+#[derive(Debug, Error)]
+pub enum StatusListBucketError {
+    #[error("compressed bitstring exceeds {MAX_BITSTRING_COMPRESSED} bytes: {0} bytes")]
+    BitstringTooLarge(usize),
+
+    #[error(
+        "decompressed bitstring exceeds bucket size {bucket_size}: decompressed {actual} bytes"
+    )]
+    DecompressedTooLarge { bucket_size: u32, actual: usize },
+
+    #[error("decompressed bitstring shorter than declared bucket size: declared {bucket_size} entries, decompressed {actual_bytes} bytes ({actual_bits} bits)")]
+    DecompressedTooShort {
+        bucket_size: u32,
+        actual_bits: usize,
+        actual_bytes: usize,
+    },
+
+    #[error("bucket size {0} exceeds MAX_BUCKET_SIZE")]
+    BucketSizeTooLarge(u32),
+
+    #[error("gzip decode failed: {0}")]
+    GzipDecode(String),
+
+    #[error("status list index {index} exceeds bucket size {size}")]
+    IndexOutOfRange { index: u32, size: u32 },
+
+    #[error("credential layer rejected nested field: {0}")]
+    Credential(#[from] CredentialError),
+
+    #[error("CBOR layer rejected bucket bytes: {0}")]
+    Cbor(#[from] CodecError),
+}
+
+/// A status list bucket per `ADMISSION.md §3.3`.
+///
+/// The wire shape is the credential-map-then-envelope pattern: this
+/// struct holds the claim fields; the `site_sig` lives in the
+/// surrounding [`crate::codec::cose_sign1::Ed25519Envelope`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StatusListBucket {
+    /// Monotonic bucket identifier per issuer. Buckets fill in
+    /// issuance order; once a bucket reaches `size`, it freezes and
+    /// a new bucket becomes active.
+    pub bucket: u32,
+    /// DID of the issuing Site (e.g., `did:web:site.example`).
+    pub issuer_did: crate::credentials::DidUri,
+    /// Number of credential slots in this bucket (typically 131_072).
+    pub size: u32,
+    /// Once true, no new credentials are allocated to this bucket.
+    /// The bitstring remains mutable — bits can flip 0 → 1 (revocation)
+    /// but never 1 → 0.
+    pub frozen: bool,
+    /// Bucket issuance time (epoch ms).
+    pub issued_at: u64,
+    /// gzip-compressed bitstring bytes per W3C Bitstring Status
+    /// List 2025. Decompression cap: `size / 8` bytes.
+    pub bitstring: Vec<u8>,
+}
+
+impl StatusListBucket {
+    /// Serialize the claim map to canonical dCBOR.
+    pub fn encode_payload(&self) -> Vec<u8> {
+        let cbor: CBOR = self.to_map().into();
+        cbor.to_cbor_data()
+    }
+
+    /// Decode from raw payload bytes.
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusListBucketError> {
+        let map = crate::credentials::open_map(payload)?;
+        crate::credentials::extract_protocol_version(&map, 1)?;
+
+        let bucket_u64 = crate::credentials::extract_u64(&map, "bucket")?;
+        let bucket: u32 = bucket_u64
+            .try_into()
+            .map_err(|_| CredentialError::WrongField {
+                field: "bucket",
+                reason: "exceeds u32 range",
+            })?;
+        let issuer_did = crate::credentials::DidUri::new(crate::credentials::extract_string(
+            &map,
+            "issuer_did",
+        )?)?;
+        let size_u64 = crate::credentials::extract_u64(&map, "size")?;
+        let size: u32 = size_u64
+            .try_into()
+            .map_err(|_| CredentialError::WrongField {
+                field: "size",
+                reason: "exceeds u32 range",
+            })?;
+        if size > MAX_BUCKET_SIZE {
+            return Err(StatusListBucketError::BucketSizeTooLarge(size));
+        }
+        let frozen = extract_bool(&map, "frozen")?;
+        let issued_at = crate::credentials::extract_u64(&map, "issued_at")?;
+        let bitstring = crate::credentials::extract_bytes(&map, "bitstring", None)?;
+        if bitstring.len() > MAX_BITSTRING_COMPRESSED {
+            return Err(StatusListBucketError::BitstringTooLarge(bitstring.len()));
+        }
+
+        Ok(Self {
+            bucket,
+            issuer_did,
+            size,
+            frozen,
+            issued_at,
+            bitstring,
+        })
+    }
+
+    /// Query the revocation bit at `index`. Returns true if the
+    /// credential at `(this.bucket, index)` is revoked.
+    ///
+    /// Decompresses the gzip bitstring on every call; consumers
+    /// expecting many queries against the same bucket should
+    /// [`Self::decompressed_bits`] once and reuse.
+    pub fn is_revoked(&self, index: u32) -> Result<bool, StatusListBucketError> {
+        if index >= self.size {
+            return Err(StatusListBucketError::IndexOutOfRange {
+                index,
+                size: self.size,
+            });
+        }
+        let bits = self.decompressed_bits()?;
+        let byte_idx = (index / 8) as usize;
+        let bit_offset = (index % 8) as u8;
+        Ok(bits[byte_idx] & (1u8 << (7 - bit_offset)) != 0)
+    }
+
+    /// Decompress the gzip bitstring once, returning the raw byte
+    /// vector. Length is `ceil(size / 8)` bytes.
+    pub fn decompressed_bits(&self) -> Result<Vec<u8>, StatusListBucketError> {
+        let needed_bytes = (self.size as usize).div_ceil(8);
+        let cap_bytes = needed_bytes.min(MAX_BUCKET_SIZE as usize / 8);
+        let mut decoder = GzDecoder::new(&self.bitstring[..]);
+        // Read with a bounded buffer + size assertion to prevent
+        // decompression bombs.
+        let mut out = Vec::with_capacity(needed_bytes);
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = decoder
+                .read(&mut chunk)
+                .map_err(|e| StatusListBucketError::GzipDecode(format!("{e}")))?;
+            if n == 0 {
+                break;
+            }
+            if out.len() + n > cap_bytes {
+                return Err(StatusListBucketError::DecompressedTooLarge {
+                    bucket_size: self.size,
+                    actual: out.len() + n,
+                });
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        if out.len() < needed_bytes {
+            return Err(StatusListBucketError::DecompressedTooShort {
+                bucket_size: self.size,
+                actual_bits: out.len() * 8,
+                actual_bytes: out.len(),
+            });
+        }
+        // Truncate to exact size (padding bits at the tail are
+        // unspecified; ignore them).
+        out.truncate(needed_bytes);
+        Ok(out)
+    }
+
+    fn to_map(&self) -> Map {
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert("bucket", self.bucket as u64);
+        map.insert("issuer_did", self.issuer_did.as_str().to_string());
+        map.insert("size", self.size as u64);
+        map.insert("frozen", self.frozen);
+        map.insert("issued_at", self.issued_at);
+        crate::credentials::insert_bytes(&mut map, "bitstring", &self.bitstring);
+        map
+    }
+}
+
+fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {
+    let val: CBOR = map
+        .get::<&str, CBOR>(key)
+        .ok_or(CredentialError::MissingField(key))?;
+    match val.into_case() {
+        CBORCase::Simple(dcbor::Simple::True) => Ok(true),
+        CBORCase::Simple(dcbor::Simple::False) => Ok(false),
+        _ => Err(CredentialError::WrongField {
+            field: key,
+            reason: "expected boolean",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    /// Construct a gzip-compressed all-zero bitstring of the
+    /// requested bit length.
+    fn gzip_zeros(bits: usize) -> Vec<u8> {
+        let byte_len = bits.div_ceil(8);
+        let raw = vec![0u8; byte_len];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    /// Gzip a specific bitstring (caller-provided bytes).
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn sample_bucket() -> StatusListBucket {
+        StatusListBucket {
+            bucket: 0,
+            issuer_did: crate::credentials::DidUri::new("did:web:site.example").unwrap(),
+            size: 131_072,
+            frozen: false,
+            issued_at: 1_700_000_000_000,
+            bitstring: gzip_zeros(131_072),
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let b = sample_bucket();
+        let bytes = b.encode_payload();
+        let decoded = StatusListBucket::decode_payload(&bytes).expect("decode");
+        assert_eq!(decoded, b);
+    }
+
+    #[test]
+    fn is_revoked_returns_false_for_all_zero_bitstring() {
+        let b = sample_bucket();
+        for i in [0u32, 1, 100, 1000, 131_071] {
+            assert!(!b.is_revoked(i).unwrap());
+        }
+    }
+
+    #[test]
+    fn is_revoked_returns_true_for_set_bit() {
+        // Set bit at index 42 (byte 5, MSB-first offset 2).
+        let mut raw = vec![0u8; 131_072 / 8];
+        let idx: u32 = 42;
+        let byte_idx = (idx / 8) as usize;
+        let bit_offset = (idx % 8) as u8;
+        raw[byte_idx] |= 1u8 << (7 - bit_offset);
+        let b = StatusListBucket {
+            bitstring: gzip_bytes(&raw),
+            ..sample_bucket()
+        };
+        assert!(b.is_revoked(42).unwrap());
+        assert!(!b.is_revoked(41).unwrap());
+        assert!(!b.is_revoked(43).unwrap());
+    }
+
+    #[test]
+    fn is_revoked_rejects_out_of_range() {
+        let b = sample_bucket();
+        let err = b.is_revoked(131_072).unwrap_err();
+        assert!(matches!(err, StatusListBucketError::IndexOutOfRange { .. }));
+    }
+
+    #[test]
+    fn decode_rejects_oversize_bitstring() {
+        let mut b = sample_bucket();
+        b.bitstring = vec![0xAA; MAX_BITSTRING_COMPRESSED + 1];
+        let bytes = b.encode_payload();
+        let err = StatusListBucket::decode_payload(&bytes).unwrap_err();
+        assert!(matches!(err, StatusListBucketError::BitstringTooLarge(_)));
+    }
+
+    #[test]
+    fn decode_rejects_oversize_bucket_size_field() {
+        let mut b = sample_bucket();
+        b.size = MAX_BUCKET_SIZE + 1;
+        let bytes = b.encode_payload();
+        let err = StatusListBucket::decode_payload(&bytes).unwrap_err();
+        assert!(matches!(err, StatusListBucketError::BucketSizeTooLarge(_)));
+    }
+
+    #[test]
+    fn decompressed_bits_returns_correct_length() {
+        let b = sample_bucket();
+        let bits = b.decompressed_bits().unwrap();
+        assert_eq!(bits.len(), 131_072 / 8);
+    }
+}

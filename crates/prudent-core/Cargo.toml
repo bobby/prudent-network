@@ -26,6 +26,7 @@ std = [
     "rand_core?/std",
     "rand_chacha?/std",
     "thiserror/std",
+    "dep:flate2",
 ]
 # `crypto` pulls the four keygen crates and exposes the deterministic
 # four-keygen pipeline (`derive_keyset_from_seed`) plus the typed
@@ -66,6 +67,10 @@ thiserror = { workspace = true }
 # §"dcbor feature-graph quirk").
 dcbor     = { workspace = true, features = ["no_std"] }
 coset     = { workspace = true }
+# `flate2` (gzip) is needed by `status_list::bucket` for W3C BSL 2025
+# bitstring decode. flate2 is std-only, so it's gated by the `std`
+# feature; status_list is also `std`-gated in `lib.rs`.
+flate2    = { workspace = true, optional = true }
 
 # Keygen + signing/verify surface gated behind the `crypto` feature.
 # Note (ADR-0002 §8 amendment + DEPENDENCIES.md §4): the four crypto crates
