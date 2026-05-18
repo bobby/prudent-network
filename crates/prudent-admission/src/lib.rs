@@ -53,12 +53,7 @@ pub mod _phase_1a_scaffold_marker {
 // Module declarations. Each gets an empty mod for now; sub-batches
 // 1A.3 → 1A.5 + Phase 1B/1C fill them in.
 
-/// `did:web` resolver with `did.json.sig` validation (Phase 1A.3).
-pub mod did_resolver {
-    // TODO(Phase 1A.3 / ADR-0013): fetch over reqwest; verify .sig as
-    // COSE_Sign1 over canonical JSON; expose typed service-entry
-    // accessors per ADMISSION.md §9; LRU cache with 24h/30d TTL.
-}
+pub mod did_resolver;
 
 /// Rekor v2 transparency-log client (Phase 1A.4).
 pub mod transparency {

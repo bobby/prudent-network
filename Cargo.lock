@@ -3386,12 +3386,15 @@ name = "prudent-admission"
 version = "0.1.0"
 dependencies = [
  "did-web",
+ "ed25519-dalek",
  "flate2",
  "lru",
  "madsim",
  "madsim-tokio",
  "prudent-core",
  "reqwest 0.13.3",
+ "serde",
+ "serde_json",
  "signed_note",
  "sigstore-merkle",
  "sigstore-rekor",
