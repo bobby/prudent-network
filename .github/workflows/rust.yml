@@ -1,0 +1,140 @@
+name: Rust
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+# Cancel in-flight runs for the same PR on new push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Lesson L18 — both runtimes per PR. Lesson L22 — no-default-features lane.
+
+jobs:
+  # Lane 1: standard tokio runtime, full features.
+  test-tokio:
+    name: cargo test (tokio)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace --release --all-features
+
+  # Lane 2: cfg(madsim) compile-check. Lesson L18.
+  #
+  # NOTE: this lane sets `--cfg madsim` so any `#[cfg(madsim)]`-gated
+  # code paths compile and any `#[cfg(madsim)]` tests run. It does NOT
+  # currently engage the madsim deterministic runtime — see the
+  # "Madsim deterministic-runtime integration (DEFERRED)" note in the
+  # workspace Cargo.toml for why and what is needed to close the gap.
+  #
+  # Once the per-crate `[target.'cfg(madsim)'.dependencies]` swap and
+  # `#[madsim::test]` migration land, this lane becomes the actual
+  # deterministic-simulation lane and failing seeds become committable
+  # regression vectors at `spec/vectors/sim-regressions/`.
+  test-madsim:
+    name: cargo test (cfg(madsim))
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "--cfg madsim"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: madsim
+      - name: cargo test (madsim)
+        id: cargo_test_madsim
+        # Tee to a file so the regression-vector capture step below
+        # can grep the failing seed(s). `set -o pipefail` so the step
+        # fails when the cargo invocation fails despite the tee.
+        run: |
+          set -o pipefail
+          cargo test --workspace --release 2>&1 | tee /tmp/madsim-test-output.log
+      # ADR-0002 §5 / lesson L18: on failure, the script captures every
+      # `FAIL seed=0x<hex>` line into spec/vectors/sim-regressions/seeds.txt
+      # alongside one shared output.log. Phase 0.C plumbing — the next
+      # iteration replaces this with per-seed bincode RegressionVector
+      # captures once a real failing seed is in hand.
+      - name: capture regression vectors on failure
+        if: failure() && steps.cargo_test_madsim.conclusion == 'failure'
+        run: dev/capture-madsim-regression.sh < /tmp/madsim-test-output.log
+      - name: upload regression vectors
+        if: failure() && steps.cargo_test_madsim.conclusion == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-regressions-${{ github.run_id }}
+          path: |
+            spec/vectors/sim-regressions/output.log
+            spec/vectors/sim-regressions/seeds.txt
+            spec/vectors/sim-regressions/SEED-*.bincode
+          if-no-files-found: ignore
+
+  # Lane 3: no-default-features build catches workspace feature unification bugs. Lesson L22.
+  test-no-default-features:
+    name: cargo test (no-default-features)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nodefaults
+      - name: cargo check (no-default-features)
+        run: cargo check --workspace --no-default-features
+      - name: cargo test (no-default-features)
+        run: cargo test --workspace --no-default-features
+
+  # Lane 4: msrv check — pinned to the workspace MSRV declared in rust-toolchain.toml.
+  msrv:
+    name: cargo check (MSRV)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0  # must match workspace.package.rust-version in Cargo.toml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: cargo check
+        run: cargo check --workspace --all-features
+
+  # Lane 5: docs build cleanly with no broken intra-doc links.
+  docs:
+    name: cargo doc
+    runs-on: ubuntu-24.04
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs
+      - name: cargo doc
+        run: cargo doc --workspace --no-deps --all-features

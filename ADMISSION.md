@@ -1,0 +1,751 @@
+# Prudent Admission — Federated, PQ-Aware Admission and Key-Rotation Layer
+
+**Status:** Design draft, v0.2
+**Scope:** Control plane only — issues, distributes, and revokes credentials consumed by existing data-plane overlays
+**Companion documents:** *Prudent Mesh* (data plane), *Prudent Protocols* (shared crypto IDs, phasing roadmap)
+
+## 1. What this is and what this is not
+
+**This specification defines the federated, partition-tolerant admission layer that no existing tool provides.** It issues credentials that downstream consumers — Nebula's CA, Yggdrasil's peering allowlist, MeshCore/Reticulum group keys, Tor v3 onion client auth — use to admit, authenticate, and revoke members across organisational boundaries. It is a control plane. It does not route, transport, or carry user traffic.
+
+**This specification does not** define an IP overlay (use Nebula or Yggdrasil), a transport (use QUIC), a LoRa edge protocol (gateway via MeshCore or community-Reticulum), or an anonymity overlay (use Tor v3 or Nym). It does not provide threshold post-quantum signatures (the primitive is not yet standardised; we substitute transparency-logged HSM-protected per-Site roots).
+
+**The genuinely novel hard problem.** Headscale needs an online controller for admission. Nebula's CA is per-deployment but cannot federate. SCION's TRC is federated but AS-scale and heavyweight. libp2p's PSK is symmetric. None of these solve disaster-mode admission across federated organisations with PQ-aware credentials. This specification does.
+
+## 2. Architecture
+
+A federation of independent Site Trust Roots, each a self-sovereign DID with transparency-logged credential history. **There is no global root.** Sites federate by mutual Cross-Site Trust Credentials; trust is many-to-many.
+
+```
+                      [Sigstore Rekor v2 — transparency log]
+                                     ↑ (all issuances logged)
+                                     |
+   +------------+         +------------+         +------------+
+   |  Site A    |◄───────►|  Site B    |◄───────►|  Site C    |
+   |  did:web   |  X-Site |  did:web   |  X-Site |  did:web   |
+   |  HSM-root  |   TCs   |  HSM-root  |   TCs   |  HSM-root  |
+   +------------+         +------------+         +------------+
+        │                       │                       │
+   Member VCs              Member VCs              Member VCs
+        │                       │                       │
+        ▼                       ▼                       ▼
+   ┌─────────────────────────────────────────────────────────┐
+   │ Consumers (each runs an admission-layer agent):         │
+   │  • Nebula CA → derives short-lived host certs           │
+   │  • Yggdrasil peering allowlist → regenerated from VCs   │
+   │  • MeshCore/Reticulum gateways → group PSK rotation     │
+   │  • Tor v3 onion services → client auth keys             │
+   │  • (Optional) Nym credentials → anonymous service auth  │
+   └─────────────────────────────────────────────────────────┘
+```
+
+## 3. Trust model
+
+### 3.1 Per-Site DID roots, no global root
+
+Each Site is identified by a W3C DID 1.1 (CR March 2026). Recommended method:
+
+- **`did:web` for v1.** Operationally trivial; signing keys published at a well-known HTTPS URL; rotation requires updating the DID Document.
+- **`did:plc`-style key-rotation log for v2.** Append-only log of key rotations published alongside the DID Document; rotation events are auditable without requiring a centralised registrar.
+
+There is no Org-root, no Federation root, no global signing ceremony. Federation is by mutual issuance, not hierarchical descent.
+
+### 3.2 Membership Verifiable Credentials
+
+Members hold W3C VC Data Model 2.0 credentials (May 2025) issued by their Site. Credentials use the **CWT-wrapped VC format** (RFC 9596) for binary efficiency on constrained links; JSON-LD VC format is supported for web-context consumers via the OpenID4VCI metadata endpoint (§6.1).
+
+A Member VC carries:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `vc_id` | UUIDv7 (16 B) | Unique credential identifier |
+| `issuer` | DID URI | Issuing Site DID (e.g., `did:web:site.example`) |
+| `subject_pubkey_thumbprint` | bytes(32) | SHA-256 over the member's hybrid pubkey concatenation `(ed25519_pub ‖ mldsa_pub ‖ x25519_pub ‖ mlkem_pub)` |
+| `subject_keys` | KeySet | The four public keys themselves (signing + KEM, classical + PQ) |
+| `capabilities` | Scope[] | Capability scopes per §11 |
+| `valid_from` | epoch ms | Issuance time |
+| `valid_until` | epoch ms | Expiry (typically issuance + 1 year) |
+| `status_list_ref` | StatusListRef | `(bucket_url, bucket_index)` tuple per §3.3 |
+| `transparency_proof` | InclusionProof | Sigstore Rekor entry + Merkle path + STH ref per §3.4 |
+
+The whole VC is COSE_Sign with the hybrid issuer signature per §4.1.
+
+### 3.3 Revocation: bitstring status list with bucket rollover
+
+**Primary mechanism: W3C Bitstring Status List 2025 with bucket rollover.**
+
+A single Bitstring Status List has practical limits (the spec recommends ~131,072 entries per list, ~16 KB compressed). For Sites exceeding this, status lists are **bucketed**:
+
+- Each VC is assigned a `(bucket, index)` tuple at issuance
+- Each bucket is a separate signed bitstring at a deterministic URL: `https://site.example/status/{bucket}.cbor`
+- Bucket size is configurable per Site; the recommended default is `2^17 = 131,072` entries per bucket
+- Buckets fill in issuance order; when the active bucket fills, a new bucket is created and becomes active
+- Frozen buckets are immutable in size (the index allocation is fixed) but the underlying bitstring remains mutable — revocation toggles bits, never unsets them
+- Verifiers cache frozen buckets aggressively; the active bucket is fetched fresh on each verification or via a published mutation feed (§3.5)
+
+**Bucket-rollover wire format:**
+
+```
+StatusListBucket = {
+  "v": 1,
+  "bucket": <uint, monotonic>,
+  "issuer_did": "did:web:site.example",
+  "size": <uint, number of entry slots>,
+  "frozen": <bool>,                 // true once the bucket can no longer accept new VCs
+  "issued_at": <epoch ms>,
+  "bitstring": <bstr, GZIP-compressed bitstring per Bitstring Status List 2025>,
+  "site_sig": <COSE_Sign1>
+}
+```
+
+**Partition tolerance: Re-Affirmation Credentials.** See §7 for the wire-level challenge-response protocol.
+
+### 3.4 Transparency log and inclusion proofs
+
+All Site-issued and Cross-Site credentials are logged to a Sigstore Rekor v2 instance operated by the federation. Sites SHOULD additionally maintain their own append-only log per Sigstore's split-trust model.
+
+**Inclusion proof embedded in VC.** Each VC's `transparency_proof` field contains:
+
+| Subfield | Type | Description |
+|----------|------|-------------|
+| `log_id` | bytes(32) | SHA-256 of the Rekor log's public key |
+| `log_index` | uint64 | Entry index in the log |
+| `merkle_path` | bytes(32)[] | Inclusion proof path |
+| `sth_ref` | STHRef | `(tree_size, root_hash, timestamp, sig)` Signed Tree Head snapshot at submission |
+
+**Verifier behaviour:**
+
+1. Validate the inclusion proof against `sth_ref.root_hash` (RFC 6962-style Merkle verification)
+2. Validate `sth_ref.sig` against the Rekor log's public key
+3. Compare `sth_ref` against the verifier's cached STH for this log:
+   - If cached STH has `tree_size ≥ sth_ref.tree_size`: validate the cached STH includes `sth_ref` via consistency proof (fetched from Rekor on miss)
+   - If cached STH has `tree_size < sth_ref.tree_size`: fetch a fresh STH, validate cached → fresh consistency proof, update cache
+4. Reject if any step fails
+
+**STH caching rules:**
+
+- Verifiers monotonically advance their cached STH (newer = larger tree)
+- Cached STHs older than 24 hours trigger a fresh STH fetch on next verification
+- Disaster Mode (§8) relaxes this to 30 days; during partition, any cached STH within the partition window is acceptable
+
+### 3.5 Status list distribution
+
+Status list buckets are published at predictable URLs. A Site MAY additionally publish a **mutation feed** — a separately-signed sequence of `(bucket, index, new_value, timestamp)` tuples — for low-latency revocation propagation:
+
+```
+StatusMutation = {
+  "v": 1,
+  "seq": <uint, monotonically increasing>,
+  "bucket": <uint>,
+  "index": <uint, 0..size-1>,
+  "new_value": <bool, true = revoked>,
+  "timestamp": <epoch ms>,
+  "site_sig": <COSE_Sign1>
+}
+```
+
+Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. The mutation feed itself is logged to Rekor (one feed entry per mutation) so revocation events are publicly auditable.
+
+## 4. Cryptography
+
+### 4.1 Signing
+
+| Role | Algorithm | Notes |
+|------|-----------|-------|
+| Site root (10-year) | **ML-DSA-65 + Ed25519 hybrid** | NIST Level 3 (~AES-192). Sized for long-lived roots. |
+| Per-member (1-year) | **ML-DSA-44 + Ed25519 hybrid** | Level 2 acceptable for credentials with bounded validity. |
+| Re-Affirmation (1–24 hour) | **Ed25519 only** | PQ resistance bounded by short validity; size matters at QR scale. |
+
+Algorithm identifiers (COSE registry) — see *Prudent Protocols* for current and proposed codepoints. **Verifiers MUST require both signatures to verify** for hybrid algorithms; single-signature acceptance is a stripping attack.
+
+### 4.2 KEM (for consumers)
+
+The admission layer does not establish sessions, but publishes member KEM keys for consumers:
+
+- **X25519 + ML-KEM-768 hybrid**, encoded per draft-ietf-tls-ecdhe-mlkem-04
+
+### 4.3 Symmetric and AEAD
+
+- ChaCha20-Poly1305 for any encrypted artifact (e.g., Site-private status-list mirrors)
+- WireGuard-style nonce discipline: per-issuer monotonic counter, never random, key-id field if multiple keys may verify
+- SHA-256 for transcript hashing
+
+### 4.4 What we deliberately do not do
+
+- **No threshold root signing.** Mis-issuance detection via transparency log replaces mis-issuance prevention via threshold cryptography until threshold ML-DSA is standardised and audited.
+- **No CGA-style hash-extension on identifiers.** Admission-layer identifiers are DIDs and VCs, not hash-of-pubkey addresses.
+
+## 5. Federation: cross-Site trust
+
+### 5.1 Cross-Site Trust Credentials (X-Site TCs)
+
+Two Sites federate by exchanging X-Site TCs. Site A issues "Site B is recognised by A for capabilities {x, y, z}" as a VC signed by A's root, logged to the federation transparency log, and published in A's DID Document `XSiteTrustBundle` service entry.
+
+X-Site TC contents:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `tc_id` | UUIDv7 (16 B) | Unique TC identifier |
+| `issuer` | DID URI | Issuing Site |
+| `subject` | DID URI | Recognised Site |
+| `subject_root_pubkeys` | KeySet | The recognised Site's current root signing keys (snapshot at issuance) |
+| `recognised_capabilities` | Scope[] | Subset of capabilities the issuer recognises from the subject |
+| `valid_from` / `valid_until` | epoch ms | Validity window (typically 1–2 years) |
+| `status_list_ref` | StatusListRef | Pointer to the issuer's TC-status list bucket |
+| `transparency_proof` | InclusionProof | Rekor inclusion |
+| `issuer_sig` | COSE_Sign | Hybrid signature, issuer Site root |
+
+### 5.2 Trust path resolution and chain discovery
+
+A member from Site C is recognised by Site A iff there is a published, non-revoked X-Site TC chain from A to C whose union of capability scopes includes the requested operation.
+
+**Chain discovery uses both push and pull, with verifier-side caching:**
+
+1. **Push path (faster):** the member presents an `XSiteTCBundle` inline with their VC during a peer authentication attempt. The bundle is a CBOR sequence of X-Site TCs in chain order: `[A→B, B→C]`.
+2. **Pull path (canonical):** the verifier validates each TC in the bundle by fetching the issuer's DID Document and confirming the TC is currently published in the `XSiteTrustBundle` service entry (§9). The verifier MUST validate at least one chain link via the pull path; the rest MAY be cache-validated.
+3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
+
+**No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
+
+### 5.3 Governance is out of scope
+
+Who can issue X-Site TCs within a Site, what review is required, how disputes resolve — these are operational policy decisions, not protocol decisions.
+
+## 6. VC issuance
+
+### 6.1 OpenID4VCI Pre-Authorized Code Flow (primary)
+
+Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.0, Final per OIDF January 2025) in Pre-Authorized Code Flow with CWT-formatted credentials:
+
+```
+1. Site admin authorizes a new member (out of band — admin already knows them).
+2. Site generates a Credential Offer:
+   {
+     "credential_issuer": "https://site.example",
+     "credential_configuration_ids": ["MeshMembershipCredential"],
+     "grants": {
+       "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
+         "pre-authorized_code": <32-byte random>,
+         "tx_code": { "length": 6, "input_mode": "numeric" }  // optional PIN
+       }
+     }
+   }
+3. Site encodes the Credential Offer as a URL-safe QR code or short URL.
+4. Member's device opens the QR/URL, fetches issuer metadata from
+   https://site.example/.well-known/openid-credential-issuer
+5. Member generates the hybrid keypair locally on device (Ed25519 + ML-DSA-44 signing;
+   X25519 + ML-KEM-768 KEM). Private keys never leave the device.
+6. Member POSTs a Credential Request including:
+   - Pre-authorized code (from step 2)
+   - tx_code (PIN, if required)
+   - Proof of key possession: COSE_Sign1 over the credential request, signed with member's
+     hybrid signing key
+7. Site validates the proof, signs the VC per §3.2/§4.1, submits to Rekor, embeds the
+   inclusion proof, and returns the VC to the member.
+```
+
+**OID4VCI compliance.** This is standard OID4VCI Pre-Authorized Code Flow; existing libraries (sd-jwt-js, walt.id, Sphereon SSI SDK) work with minor profile customisation for the CWT credential format.
+
+### 6.2 QR-bound Credential Offer (offline / disaster path)
+
+For deployments where the OID4VCI HTTPS endpoint is unreachable (offline event, disaster), Sites support a **fully-offline Credential Offer** carrying the issued VC directly:
+
+```
+OfflineCredentialOffer = {
+  "v": 1,
+  "type": "offline_credential_offer",
+  "issuer_did": "did:web:site.example",
+  "credential": <CWT-VC bytes>,            // pre-issued VC
+  "delivery_proof": <COSE_Sign1>,           // Site root signs the offer envelope
+  "offer_id": <16-byte UUIDv7>,
+  "expires_at": <epoch ms>
+}
+```
+
+The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
+
+### 6.3 Member key generation requirements
+
+Members SHOULD generate keys in hardware where available (Apple Secure Enclave, Android Keystore, TPM 2.0, YubiKey/Nitrokey). On Linux without a TPM, keys live in encrypted files under `~/.local/share/admission/keys/` with filesystem permission `0600`.
+
+Key generation is a single ceremony producing four keys:
+
+```
+ed25519_priv, ed25519_pub    ← Ed25519 keygen
+mldsa44_priv, mldsa44_pub    ← ML-DSA-44 keygen (FIPS 204)
+x25519_priv, x25519_pub      ← X25519 keygen
+mlkem768_priv, mlkem768_pub  ← ML-KEM-768 keygen (FIPS 203)
+
+pubkey_thumbprint = SHA-256(ed25519_pub ‖ mldsa44_pub ‖ x25519_pub ‖ mlkem768_pub)
+```
+
+**The `pubkey_thumbprint` is the member's stable identifier across all protocols in this stack** and feeds the companion routing protocol's address derivation (see *Prudent Mesh* §2.1; the same hybrid keypair is the single root of identity, used for both admission credentials and mesh-address derivation).
+
+## 7. Re-Affirmation Credential challenge-response
+
+### 7.1 Wire format
+
+Three messages, all CBOR-encoded with dCBOR deterministic profile:
+
+**Message 1 — Member → Site: Re-Affirmation Request**
+
+```
+ReAffirmRequest = {
+  "v": 1,                                  // protocol version
+  "type": "reaffirm_request",
+  "vc_id": <16 bytes>,                     // VC UUID
+  "subject_pubkey_thumbprint": <32 bytes>,
+  "member_timestamp": <epoch ms>,
+  "target_site_did": "did:web:..."         // verifier's expected DID
+}
+```
+
+**Message 2 — Site → Member: Challenge**
+
+```
+ReAffirmChallenge = {
+  "v": 1,
+  "type": "reaffirm_challenge",
+  "nonce": <16 bytes random>,
+  "site_timestamp": <epoch ms>,
+  "site_did": "did:web:site.example",
+  "valid_until": <site_timestamp + 300_000>,  // 5-minute window in ms
+  "challenge_id": <16 byte UUIDv7>,           // for replay-window correlation
+  "site_sig": <COSE_Sign1 over the above>     // Ed25519, site root key
+}
+```
+
+**Message 3 — Member → Site: Proof**
+
+```
+ReAffirmProof = {
+  "v": 1,
+  "type": "reaffirm_proof",
+  "challenge_id": <16 bytes>,              // echoes Message 2 challenge_id
+  "nonce_echo": <16 bytes>,                // echoes Message 2 nonce
+  "site_timestamp_echo": <epoch ms>,       // echoes Message 2 timestamp
+  "vc_id": <16 bytes>,
+  "member_sig": <Ed25519 signature>        // over SHA-256(nonce ‖ site_timestamp ‖ vc_id ‖ site_did)
+}
+```
+
+**On valid Message 3, Site issues:**
+
+```
+ReAffirmationCredential = {
+  "v": 1,
+  "type": "reaffirmation_credential",
+  "rac_id": <16 B UUIDv7>,
+  "vc_id_ref": <16 bytes>,                 // VC this affirms
+  "issued_at": <epoch ms>,
+  "valid_until": <issued_at + 3_600_000>,  // 1 hour default
+  "issuer_did": "did:web:site.example",
+  "site_sig": <COSE_Sign1>                 // Ed25519, site root key
+}
+```
+
+### 7.2 Replay protection
+
+- **Time window:** Member timestamp in Message 1 MUST be within ±60 seconds of Site's current time; else reject with `4.00 Bad Request`.
+- **Challenge validity:** Challenge in Message 2 is valid for 5 minutes (`valid_until` field). Site rejects Message 3 received after `valid_until`.
+- **Nonce uniqueness:** Site maintains a bloom filter of issued challenge nonces with 5-minute TTL. Rejects duplicate nonces. The bloom filter is sized for `10× peak issuance rate × 300 sec` at 0.1% FPR; rotated every 5 minutes.
+- **Challenge-ID single-use:** Site rejects Message 3 if its `challenge_id` has already been redeemed (small in-memory cache).
+- **VC liveness:** Site rejects Re-Affirmation Request if the VC is currently revoked in the active status list bucket. (A revoked VC cannot be re-affirmed.)
+
+### 7.3 Cross-Site Re-Affirmation
+
+Any Site holding a non-revoked X-Site TC chain to the member's home Site MAY issue Re-Affirmation Credentials. The cross-Site issuing Site validates:
+
+1. The member's VC chains to a home Site recognised by the issuing Site
+2. The home Site's revocation list, if reachable, does not list the VC
+3. If the home Site is unreachable: a cached status list bucket within Disaster Mode validity (§8) is acceptable
+
+The Re-Affirmation Credential names the issuing Site, not the home Site, so downstream verifiers can audit which Site issued the re-affirmation.
+
+## 8. Disaster mode
+
+The novel operational guarantee: **trust survives partition.**
+
+### 8.1 Pre-distributed status snapshots
+
+Each Site publishes a daily-signed snapshot of every current status list bucket:
+
+```
+StatusSnapshot = {
+  "v": 1,
+  "type": "status_snapshot",
+  "issuer_did": "did:web:site.example",
+  "buckets": [
+    { "bucket": 0, "frozen": true,  "merkle_root": <32 B>, "url": "..." },
+    { "bucket": 1, "frozen": true,  "merkle_root": <32 B>, "url": "..." },
+    { "bucket": 2, "frozen": false, "merkle_root": <32 B>, "url": "..." }
+  ],
+  "snapshot_at": <epoch ms>,
+  "roughtime_proof": <bytes>,              // Roughtime attestation per §8.2
+  "site_sig": <COSE_Sign1>
+}
+```
+
+Edge devices cache snapshots. During partition, an edge accepts a member iff the cached snapshot indicates the VC's bit is clear AND the snapshot is less than 30 days old (configurable).
+
+### 8.2 Time source
+
+Roughtime (draft-ietf-ntp-roughtime-19) provides the partition-tolerant timestamp. Each status snapshot embeds a Roughtime proof so verifiers without their own time source can validate freshness via the Roughtime ecology's signed responses.
+
+### 8.3 Out-of-band Re-Affirmation
+
+Members refresh Re-Affirmation Credentials by presenting Message 1 (§7.1) over QR code or NFC at any Site with a valid X-Site TC chain to their home Site. The challenge-response runs over the local out-of-band channel (member's device scans Site QR; Site scans member QR). The Re-Affirmation Credential is delivered as a final QR code from Site to member.
+
+### 8.4 Local-quorum disaster issuance: wire format
+
+A Site declares Disaster Mode when its Rekor mirror has been unreachable for >72 hours.
+
+**Officer co-signature structure:**
+
+```
+DisasterAuthorization = {
+  "v": 1,
+  "type": "disaster_authorization",
+  "issuance_id": <16 B UUIDv7>,
+  "target": {                             // what's being authorized
+    "subject_pubkey_thumbprint": <32 B>,
+    "subject_keys": <KeySet>,
+    "capabilities": [<scope strings>],
+    "valid_from": <epoch ms>,
+    "valid_until": <epoch ms>             // ≤ 30 days from valid_from
+  },
+  "site_did": "did:web:site.example",
+  "round_id": <8 B>,                      // disaster-round counter
+  "officer_signatures": [
+    { "officer_id": "alice", "ed25519_sig": <64 B> },
+    { "officer_id": "bob",   "ed25519_sig": <64 B> },
+    { "officer_id": "carol", "ed25519_sig": <64 B> },
+    { "officer_id": "david", "ed25519_sig": <64 B> }
+  ],                                       // N-of-M (here N=4, M=7)
+  "site_root_sig": <COSE_Sign1>           // Site root co-signs (still hybrid)
+}
+```
+
+Each officer signature is over `SHA-256(canonical(DisasterAuthorization without officer_signatures and site_root_sig))`. Officer identifiers and Ed25519 public keys are listed in the Site's `DisasterOfficerSet` service entry (§9).
+
+**Local append-only log structure:**
+
+```
+DisasterLogEntry = {
+  "seq": <uint, monotonically increasing per round>,
+  "prev_hash": <32 B>,                    // SHA-256 of canonical(previous entry)
+  "round_id": <8 B>,
+  "timestamp": <epoch ms>,
+  "roughtime_proof": <bytes>,
+  "entry_type": "round_open" | "officer_change" | "issuance" | "round_close",
+  "payload": <DisasterAuthorization or other>,
+  "site_root_sig": <COSE_Sign1>
+}
+```
+
+Genesis entry (`seq: 0`) has `prev_hash = SHA-256("disaster-log-v1-genesis")`. Subsequent entries chain by hash. The Site root signs every entry in addition to officer co-signatures on issuance entries.
+
+**Retroactive Rekor submission envelope:**
+
+When connectivity recovers, the Site bundles the disaster log for submission:
+
+```
+DisasterBatch = {
+  "v": 1,
+  "type": "disaster_batch",
+  "site_did": "did:web:site.example",
+  "round_id": <8 B>,
+  "round_opened_at": <epoch ms>,
+  "round_closed_at": <epoch ms>,
+  "log_entries": [<DisasterLogEntry>, ...],
+  "log_head_hash": <32 B>,                // hash of last entry
+  "site_root_sig": <COSE_Sign1>           // hybrid signature over the whole batch
+}
+```
+
+The batch is submitted to Rekor as a single entry of type `urn:admission:disaster_batch:v1`. Future verifiers fetch and validate the entire batch as a unit. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
+
+### 8.5 What we explicitly do not promise
+
+**No coordinated partition-mode root rotation.** If a Site root is compromised during partition, the federation accepts the loss until recovery; the transparency log provides the audit trail. This is a known limitation, documented honestly.
+
+## 9. did:web Document schema
+
+Each Site publishes its DID Document at `https://site.example/.well-known/did.json`. The document follows W3C DID Core 1.1 (CR March 2026) plus admission-layer service entries:
+
+```json
+{
+  "@context": [
+    "https://www.w3.org/ns/did/v1.1",
+    "https://example.com/admission-layer/v1"
+  ],
+  "id": "did:web:site.example",
+  "verificationMethod": [
+    {
+      "id": "did:web:site.example#root-sign-1",
+      "type": "HybridEd25519MLDSA65",
+      "controller": "did:web:site.example",
+      "publicKeyMultibase": "z<multibase ed25519 pub><multibase mldsa65 pub>"
+    },
+    {
+      "id": "did:web:site.example#root-kem-1",
+      "type": "HybridX25519MLKEM768",
+      "controller": "did:web:site.example",
+      "publicKeyMultibase": "z..."
+    }
+  ],
+  "assertionMethod":     ["did:web:site.example#root-sign-1"],
+  "authentication":      ["did:web:site.example#root-sign-1"],
+  "keyAgreement":        ["did:web:site.example#root-kem-1"],
+  "service": [
+    {
+      "id": "#status-list",
+      "type": "BitstringStatusList2025",
+      "serviceEndpoint": "https://site.example/status/"
+    },
+    {
+      "id": "#status-mutation-feed",
+      "type": "StatusMutationFeed2025",
+      "serviceEndpoint": "wss://site.example/status/feed"
+    },
+    {
+      "id": "#x-site-bundle",
+      "type": "XSiteTrustBundle",
+      "serviceEndpoint": "https://site.example/x-site/bundle.cbor"
+    },
+    {
+      "id": "#transparency-log",
+      "type": "RekorV2",
+      "serviceEndpoint": "https://rekor.federation.example"
+    },
+    {
+      "id": "#disaster-officers",
+      "type": "DisasterOfficerSet",
+      "serviceEndpoint": "https://site.example/disaster/officers.cbor"
+    },
+    {
+      "id": "#vc-issuance",
+      "type": "OID4VCIIssuer",
+      "serviceEndpoint": "https://site.example/.well-known/openid-credential-issuer"
+    },
+    {
+      "id": "#rotation-log",
+      "type": "KeyRotationLog2025",
+      "serviceEndpoint": "https://site.example/rotation-log/"
+    }
+  ]
+}
+```
+
+**Field requirements:**
+
+- `verificationMethod`: MUST include at least one signing key (hybrid Ed25519 + ML-DSA-65) and one KEM key (hybrid X25519 + ML-KEM-768). MAY include multiple (e.g., during a rotation overlap window).
+- `service`: MUST include `BitstringStatusList2025`, `XSiteTrustBundle`, `RekorV2`. SHOULD include `OID4VCIIssuer`. MAY include the others.
+- The `rotation-log` service entry is v1-optional / v2-required.
+- The `disaster-officers` service entry, when present, contains the current officer set as a signed CBOR document — see §8.4.
+
+**Document signing.** The DID Document is fetched over HTTPS (carrying TLS authenticity). Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification.
+
+**DisasterOfficerSet wire format:**
+
+```
+DisasterOfficerSet = {
+  "v": 1,
+  "site_did": "did:web:site.example",
+  "officers": [
+    {
+      "officer_id": "alice",
+      "ed25519_pub": <32 B>,
+      "valid_from": <epoch ms>,
+      "valid_until": <epoch ms>
+    },
+    ...
+  ],
+  "quorum_M": 7,                          // total officers
+  "quorum_N": 4,                          // required for issuance
+  "issued_at": <epoch ms>,
+  "site_root_sig": <COSE_Sign1>
+}
+```
+
+## 10. Consumer integration
+
+### 10.1 Nebula
+
+An admission-layer agent runs alongside the Nebula CA. The agent:
+- Receives VCs from the federation
+- Validates issuer chain, signatures, and revocation status
+- Issues short-lived (1–7 day) Nebula host certs from VC state
+- Manages Nebula's group memberships and firewall rules as a derived projection of admission-layer state
+
+Nebula remains the data-plane authority; this protocol replaces Nebula's static CA bootstrap.
+
+### 10.2 Yggdrasil
+
+Yggdrasil v0.5 supports peering allowlists by Ed25519 public key. An admission-layer agent maintains the allowlist from VC state. When a VC is issued, the agent adds the member's Yggdrasil pubkey; when a VC is revoked or expires, the agent removes it.
+
+### 10.3 MeshCore / Reticulum (LoRa edge)
+
+Each LoRa group is a single trust domain identified by a rotating group PSK. The admission-layer agent:
+- Generates a new group PSK on member churn
+- Distributes the new PSK to current members via their existing IP-overlay session, or out-of-band QR for offline members
+- Coordinates with the LoRa gateway node
+
+**Honest limitation.** Neither MeshCore nor Reticulum has first-class post-quantum primitives in 2026. The LoRa segment inherits whatever those protocols provide.
+
+### 10.4 Tor v3 onion services
+
+This protocol issues Tor v3 client authentication keys bound to member VCs. Sensitive Site-internal services run as v3 onions; only members with current X-Site TC chains to the service-operating Site can authenticate.
+
+### 10.5 Nym (optional, v1.5)
+
+For flows requiring GPA resistance, this protocol issues Coconut-style anonymous credentials redeemable at Nym-protected services. v1 defers; v1.5 scope.
+
+## 11. Capability scope registry
+
+Capabilities are strings; the v1 starter set is registered in `spec/registry/capabilities.cbor`. Scope strings follow URI-like syntax with admission-layer-namespaced and Site-namespaced variants.
+
+**v1 admission-layer-namespaced scopes** (lowercase, dot-separated; the namespace is implicit when no `:` is present):
+
+| Scope | Meaning |
+|-------|---------|
+| `mesh.peer` | Peer in the data-plane routing protocol |
+| `mesh.gateway` | Operate as an IP gateway / route exit for the overlay |
+| `mesh.relay` | Operate as a transit relay node |
+| `lora.member` | Member of a LoRa group |
+| `lora.gateway` | Operate a LoRa↔IP gateway |
+| `service.host` | Host a Tor v3 onion / Nym anonymous service |
+| `service.client` | Authenticate as a client to admission-layer-recognised services |
+| `admin.site` | Site administration (issue/revoke member VCs) |
+| `admin.officer` | Disaster Mode officer (co-sign disaster authorizations) |
+| `admin.issuer` | Delegated VC issuer (sub-authority within a Site) |
+| `admin.federation` | Issue/revoke X-Site Trust Credentials |
+| `audit.read` | Read access to Site audit logs and Rekor entries |
+
+**Site-namespaced scopes** use the form `site:site.example/scope-name`. These are opaque to the admission-layer protocol; only the issuing Site's services interpret them.
+
+**Composability.** A VC's capabilities are a flat list; the verifier matches the requested operation against the list. Hierarchical scope semantics (e.g., `admin` implies `admin.site` implies `mesh.peer`) are NOT defined at the protocol layer — verifiers MAY implement local expansion rules, but on-the-wire scopes are literal.
+
+**Scope updates without re-issuance.** A Site MAY issue a **Capability Delta Credential** that augments or restricts an existing VC's scope. The Delta references the original VC ID, names the change, and is itself a VC with normal validity and revocation semantics. Verifiers union the original VC's scope with active Deltas before evaluating.
+
+## 12. Wire formats and conformance
+
+All admission-layer artifacts are CBOR per RFC 8949 with **dCBOR deterministic encoding** (draft-mcnally-deterministic-cbor or equivalent canonical-form discipline). Signed artifacts are COSE_Sign / COSE_Sign1.
+
+### 12.1 CDDL schema files
+
+Normative wire contracts live at `spec/cddl/`:
+
+```
+spec/cddl/
+├── core/
+│   ├── types.cddl              # primitive types, UUIDs, timestamps, DIDs
+│   ├── cose.cddl               # COSE_Sign / COSE_Sign1 profiles
+│   └── multibase.cddl          # multibase / multikey encoding rules
+├── credentials/
+│   ├── member-vc.cddl          # Member Verifiable Credential
+│   ├── x-site-tc.cddl          # Cross-Site Trust Credential
+│   ├── reaffirmation.cddl      # Re-Affirmation Credential
+│   ├── capability-delta.cddl   # Capability Delta Credential
+│   └── federation-group.cddl   # Federation Group Credential
+├── enrolment/
+│   ├── oid4vci-cwt.cddl        # CWT-format OID4VCI credential
+│   └── offline-offer.cddl      # offline Credential Offer envelope
+├── reaffirmation/
+│   ├── request.cddl            # Message 1
+│   ├── challenge.cddl          # Message 2
+│   └── proof.cddl              # Message 3
+├── status/
+│   ├── bucket.cddl             # status list bucket
+│   ├── snapshot.cddl           # daily status snapshot
+│   └── mutation-feed.cddl      # mutation feed entry
+├── transparency/
+│   ├── inclusion-proof.cddl    # Rekor inclusion proof
+│   └── sth-ref.cddl            # Signed Tree Head reference
+├── disaster/
+│   ├── authorization.cddl      # DisasterAuthorization
+│   ├── log-entry.cddl          # DisasterLogEntry
+│   ├── batch.cddl              # DisasterBatch (Rekor submission)
+│   └── officer-set.cddl        # Officer set service entry
+└── did-doc/
+    └── service-types.cddl      # admission-layer service entry types
+```
+
+### 12.2 Conformance vectors
+
+Test vectors at `spec/vectors/`:
+
+```
+spec/vectors/
+├── positive/                   # well-formed artifacts, expected to verify
+│   ├── member-vc-{001..050}.cbor
+│   ├── x-site-tc-{001..020}.cbor
+│   ├── reaffirmation-flow-{001..010}/  # multi-message flows
+│   ├── status-bucket-{001..010}.cbor
+│   ├── disaster-batch-{001..005}.cbor
+│   └── did-doc-{001..010}.json
+├── negative/                   # malformed or attack-shaped, expected to fail
+│   ├── stripping-attack-{001..010}.cbor   # missing ML-DSA half
+│   ├── non-canonical-{001..020}.cbor      # dCBOR violations
+│   ├── expired-vc-{001..010}.cbor
+│   ├── revoked-vc-{001..010}.cbor
+│   ├── replayed-nonce-{001..010}/         # multi-message flows
+│   ├── stale-sth-{001..010}.cbor
+│   └── cross-site-chain-break-{001..010}.cbor
+└── README.md                   # vector format conventions
+```
+
+**Status:** the CDDL files and conformance vectors enumerated above do not yet exist; they will be authored alongside the reference implementation. This document is the design specification; the CDDL is the wire contract; they ship together.
+
+### 12.3 Two-implementation gate
+
+v1 is not considered frozen until at least two independent implementations pass the conformance vectors byte-for-byte. The Rust reference implementation is primary; the second SHOULD be in a different language stack (Go, Python, or TypeScript) to surface determinism bugs.
+
+### 12.4 Versioning
+
+Every top-level CBOR map carries `v` at key 0. Map keys [0, 23] reserved for the spec; [24, 65535] for registered extensions; negative integers for vendor extensions.
+
+## 13. Addressing
+
+**This protocol does not define IPv6 addressing for the data plane.** Consumers handle addressing per their respective protocols. **There is no claim on `fd00::/8`, no claim on `fc00::/8`, no claim on any IPv6 prefix.**
+
+## 14. Threat model
+
+### 14.1 Provides
+
+- **Credential integrity and authenticity** against any adversary not holding a Site's signing keys
+- **Public auditability of mis-issuance** via the federation transparency log
+- **Federation-time-bounded blast radius** for Site compromise
+- **Operational continuity under partition** for up to 30 days via cached snapshots and Re-Affirmation Credentials
+- **Disaster-mode emergency issuance** via local-quorum officers with retroactive audit
+
+### 14.2 Does not provide
+
+- **Anonymity.** The federation knows who is in it.
+- **Data-plane confidentiality.** That is the consumer's responsibility.
+- **Resistance to single-Site root compromise.** Mitigated by transparency log audit, not prevented.
+- **PQ-secure threshold root signing.** Out of scope until threshold ML-DSA standardises.
+- **Coordinated key rotation under partition.** See §8.5.
+- **Resistance to officer-quorum compromise during partition.** Operational defence (geographic distribution of officers, hardware tokens, mandatory dual control) is a deployment concern.
+
+## 15. Known unknowns
+
+- **did:plc-style key-rotation log governance** for self-hosted federations is not standardised
+- **Re-Affirmation Credential cadence** under high-churn membership depends on deployment-specific hardware capacity
+- **Transparency-log operational governance** is a federation-bylaws decision
+- **Threshold ML-DSA standardisation timeline** is genuinely uncertain (2027–2029 range)
+- **OID4VCI CWT credential format adoption** in mainstream SSI wallets is partial as of 2026; deployment may require shipping a custom wallet alongside the protocol
+
+## 16. What we deferred
+
+- Threshold-PQ signing when standardised (v2)
+- Nym integration for anonymous service auth (v1.5)
+- MLS-based group key agreement for group-scoped member messaging (v1.5)
+- did:plc-style key-rotation log as upgrade path from did:web (v2)
+- Cross-federation trust (federation-of-federations) — indefinite
+
+## 17. Bottom line
+
+This specification fills the one genuinely unaddressed gap in the sovereign-mesh ecosystem: a federated, disaster-tolerant, PQ-aware admission and revocation layer that sits between identity and existing data-plane overlays. It composes with what works rather than reinventing it.
+
+The novel hard parts — DID-based per-Site roots, transparency-logged Site issuance, offline-mode key rotation under partition, VC-based revocation with Re-Affirmation under partition, disaster-mode quorum issuance with retroactive audit — are concentrated in one document and roughly 12–18 months of focused implementation work. Everything else (transport, routing, edge protocols) is someone else's problem already.

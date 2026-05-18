@@ -1,0 +1,3 @@
+# Outfox — Rial, Piotrowska, Halpin (WPES 2025; arXiv 2412.19937)
+
+Post-quantum packet format for mix networks that fixes the layered-onion construction by using a KEM-based design while preserving Sphinx-like bitwise indistinguishability and per-hop unlinkability. Supports Prudent `MESH_ROUTING.md §9.4` as the recommended-direction reference for the mesh's PQ-aware mixing layer, in contrast to Stainton's KEM-Sphinx (filed as the "do not implement" counter-example). Recent paper — the construction is well-specified but cryptanalysis is fresh; treat as the design target, not yet a deployable stack.

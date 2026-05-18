@@ -1,0 +1,217 @@
+# Prudent Protocols — Algorithm Registry and Phasing
+
+**Status:** Design draft, v0.2
+**Purpose:** Shared cryptographic algorithm registry and deployment-phasing roadmap for the *Prudent Admission* and *Prudent Mesh* specifications.
+
+## 1. Why this document exists
+
+Prudent Admission and Prudent Mesh share the same cryptographic primitives, the same CBOR/COSE profile, and the same hybrid-signature discipline. Duplicating algorithm identifiers across two specs is a known footgun: when one spec lags behind an IANA allocation update, implementations diverge. This document is the single source of truth for crypto codepoints and the deployment phasing that ties the two protocols together.
+
+Both companion specs reference this document by name where algorithm identifiers are needed.
+
+## 2. CBOR profile
+
+Both protocols use **CBOR per RFC 8949** with the **dCBOR deterministic encoding profile** (draft-mcnally-deterministic-cbor at the time of writing; track for RFC promotion).
+
+dCBOR requires, briefly:
+- Canonical map-key ordering (lengths-first, then bytewise)
+- Shortest-form integer encoding
+- No indefinite-length items
+- No floating-point NaN payload
+- UTF-8 strings rejected if invalid
+- Tags only where semantically required
+
+Non-conforming encoding causes signature verification to fail because the canonical hash differs from the original encoding. Implementations MUST enforce dCBOR at the type-system level (encoder-only enforcement is insufficient; round-trip verification catches encoder bugs but not decoder permissiveness).
+
+**Reference implementations:**
+- Rust: `dcbor` crate (Blockchain Commons, BSD-2-Clause-Patent)
+- Python: `dcbor-py` (Blockchain Commons)
+- Go: `dcbor-go` (Blockchain Commons)
+- Swift: `BCSwiftDCBOR`
+
+All four are byte-equivalent and are the recommended substrate for cross-implementation conformance.
+
+## 3. COSE algorithm registry
+
+The COSE registry for post-quantum algorithms is in flux as of mid-2026. The table below names the algorithms used by both protocols, indicates IANA status, and specifies the **private-use codepoints** to use until standard allocations are final. When an allocation is finalised, implementations MUST migrate (the wire incompatibility is intentional — a clean cutover is preferable to undefined behaviour during transition).
+
+### 3.1 Signing algorithms
+
+| Algorithm | Standard | IANA COSE alg | Status | Private-use until allocated |
+|-----------|----------|---------------|--------|-----------------------------|
+| Ed25519 | RFC 8032 | -8 (EdDSA over Ed25519) | Finalised | Use IANA value |
+| ML-DSA-44 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft, not yet IANA-allocated | `-48` |
+| ML-DSA-65 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft | `-49` |
+| Ed25519 + ML-DSA-44 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65010` |
+| Ed25519 + ML-DSA-65 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65011` |
+
+**Hybrid encoding rule.** A hybrid signature is a `COSE_Sign` (not `COSE_Sign1`) envelope with exactly two `COSE_Signature` entries:
+- Entry 1: Ed25519 signature, `alg = -8`
+- Entry 2: ML-DSA-44 or ML-DSA-65 signature, `alg` = `-48` or `-49` respectively
+
+The envelope's outer `alg` field is the hybrid algorithm identifier (`-65010` or `-65011`). Verifiers MUST:
+1. Reject if the outer `alg` does not match a recognised hybrid identifier
+2. Reject if either inner `COSE_Signature` is missing
+3. Reject if either inner `COSE_Signature` fails verification
+4. Reject if the inner `alg` values do not match the outer hybrid identifier's specification
+
+Single-signature acceptance is a **stripping attack** and is non-conformant.
+
+### 3.2 KEM (key encapsulation) algorithms
+
+| Algorithm | Standard | IANA TLS/COSE | Status | Notes |
+|-----------|----------|---------------|--------|-------|
+| X25519 | RFC 7748 | TLS 0x001D | Finalised | |
+| ML-KEM-768 | FIPS 203 | TBD via draft-ietf-cose-kyber | Draft | TLS allocation in draft-ietf-tls-ecdhe-mlkem |
+| X25519 + ML-KEM-768 hybrid | draft-ietf-tls-ecdhe-mlkem-04 | TLS 0x11EC (X25519MLKEM768) | Stable in TLS, draft in COSE | Use TLS codepoint; ~43% of Cloudflare human traffic uses this |
+
+Hybrid KEM follows the TLS construction: classical ECDH and PQ KEM run in parallel, shared secrets concatenated, HKDF-Extract feeds the key schedule.
+
+### 3.3 Symmetric algorithms
+
+| Algorithm | Standard | IANA COSE alg | Status |
+|-----------|----------|---------------|--------|
+| ChaCha20-Poly1305 | RFC 8439 | 24 (ChaCha20/Poly1305) | Finalised |
+| AES-256-GCM | NIST SP 800-38D | 3 (A256GCM) | Finalised, NOT used by these specs |
+| SHA-256 | FIPS 180-4 | -16 (SHA-256 in COSE hash registry) | Finalised |
+| HKDF-SHA-256 | RFC 5869 | N/A (used inline) | Finalised |
+
+**AEAD choice.** Both specs use ChaCha20-Poly1305 universally:
+- 3–4× faster than AES-256-GCM on non-AES-NI ARM cores
+- Side-channel safe in software implementations
+- Uniform behaviour across all node classes (edge to server)
+- No per-link cipher negotiation surface
+
+### 3.4 Nonce discipline
+
+For ChaCha20-Poly1305 at the protocols' signing/encryption surface:
+
+- **Per-issuer/per-session monotonic counter**, never random
+- 12-byte nonce: 4-byte salt (key-id discriminator) || 8-byte counter
+- Counter starts at 0 on session establishment, increments by 1 per AEAD operation
+- Implementations MUST refuse to encrypt with a counter that has wrapped (UB on counter reuse)
+- Receivers track the highest-received counter per session and reject duplicates within a sliding window of 64 (OSCORE-style replay window)
+
+## 4. Cross-protocol cryptographic identifiers
+
+### 4.1 Member identity is one keypair
+
+Both protocols bind to a single member identity. A member generates four keys exactly once:
+
+```
+ed25519_priv, ed25519_pub      ← Ed25519 keygen
+mldsa44_priv, mldsa44_pub      ← ML-DSA-44 keygen
+x25519_priv, x25519_pub        ← X25519 keygen
+mlkem768_priv, mlkem768_pub    ← ML-KEM-768 keygen
+```
+
+From these, the member derives one **pubkey thumbprint**:
+
+```
+pubkey_thumbprint = SHA-256(
+    ed25519_pub ‖ mldsa44_pub ‖ x25519_pub ‖ mlkem768_pub
+)
+```
+
+Where `‖` is bytewise concatenation in this fixed order. The pubkey thumbprint is:
+- The `subject_pubkey_thumbprint` field in admission-layer member VCs
+- The HKDF input (with network GID salt) that produces the mesh-routing IPv6 interface ID
+- The identifier in mesh-routing root election (lowest thumbprint wins)
+- The identifier in mesh-routing peer advertisements
+
+**A verifier holding a member's VC can derive the member's expected mesh-routing IPv6 address** without further information, and vice versa: the IPv6 address binds to the four public keys, which bind to the VC.
+
+### 4.2 Site identity is also one keypair
+
+Each admission-layer Site root generates one hybrid keypair:
+
+```
+site_ed25519_priv,  site_ed25519_pub      ← Ed25519 keygen
+site_mldsa65_priv,  site_mldsa65_pub      ← ML-DSA-65 keygen
+site_x25519_priv,   site_x25519_pub       ← X25519 keygen
+site_mlkem768_priv, site_mlkem768_pub     ← ML-KEM-768 keygen
+```
+
+The Site root pubkey thumbprint is computed the same way as the member thumbprint (SHA-256 over concatenated pubkeys), but Sites use ML-DSA-65 (Level 3) rather than ML-DSA-44 (Level 2) for the 10-year-lifetime signing key.
+
+### 4.3 No other identity types
+
+The protocols define exactly two identity types: members and Sites. There is no Org, no Federation, no Group. Federation between Sites is by mutual issuance of X-Site Trust Credentials; groups are derived from member capability scopes; there is no separately-rooted identity for collective entities.
+
+## 5. Phasing roadmap
+
+The two specifications are **independently deployable in either order**, but a clean operational sequence is:
+
+### 5.1 Phase 1: admission layer ships first (months 0–9)
+
+The admission layer can ship and provide value without the mesh-routing protocol existing yet. Deployments use:
+- The admission layer for federated member admission and revocation
+- **Nebula** or **Yggdrasil** as the data-plane IP overlay (admission-layer agents drive Nebula CA / Yggdrasil allowlists)
+- **MeshCore** or **community-Reticulum** at any LoRa edge (admission-layer agents drive group PSK rotation)
+- **Tor v3 onion services** for sensitive flows
+
+This phase tests the genuinely novel parts (DID-based federation, transparency log, disaster-mode quorum, Re-Affirmation Credentials) against real members on existing data-plane infrastructure. **Most of the design risk is concentrated here.**
+
+### 5.2 Phase 2: mesh routing ships in TOFU mode (months 6–15)
+
+Once admission-layer fundamentals are stable, the mesh-routing protocol ships **independently of admission-layer integration**. Deployments use:
+- The mesh-routing protocol with TOFU-pinned peer keys
+- Operator-configured bootstrap lists
+- No federated admission (operators manage membership out-of-band)
+
+This phase tests the routing fundamentals (tree election, greedy + snake forwarding, PinSketch/Negentropy anti-entropy, QUIC hybrid handshake) without the additional moving parts of admission. **Sybil resistance is acknowledged absent in this phase.**
+
+### 5.3 Phase 3: integrated deployment (months 12–21)
+
+The mesh-routing protocol's admission-layer-integration mode is enabled. Members carry admission-layer VCs; mesh-routing peers verify VCs during the QUIC handshake; admission-layer revocations propagate via mesh-routing anti-entropy. Sybil resistance becomes a property of the integrated system.
+
+### 5.4 Phase 4: scale validation and v2 (months 18+)
+
+Empirical validation of each protocol at the 1,000-node tier. v2 spec drafts begin only after v1 conformance vectors pass on two independent implementations and one deployment reaches 100 active nodes. Candidate v2 features:
+
+- Threshold ML-DSA when standardised (admission-layer Site roots become threshold-PQ-secure)
+- DHT-based bootstrap (mesh-routing)
+- Admission-layer-attested root election (mesh-routing)
+- did:plc-style rotation log (admission-layer)
+- Nym integration (admission-layer)
+- MLS for group messaging (admission-layer + apps)
+
+### 5.5 Operating modes summary
+
+| Mode | Admission Layer | Mesh Routing | Sybil resistance |
+|------|----------------|--------------|------------------|
+| **A: Admission only** | Deployed | Not deployed (use Nebula/Yggdrasil) | Via admission VCs |
+| **B: Mesh only, TOFU** | Not deployed | Deployed in TOFU mode | None at network level |
+| **C: Mesh only, allowlist** | Not deployed | Deployed in TOFU mode + operator allowlist | Allowlist-bounded |
+| **D: Integrated** | Deployed | Deployed in admission-integration mode | Federated VC-based |
+
+Each mode is internally consistent. Operators MAY upgrade A → D or B/C → D when ready.
+
+## 6. dCBOR profile compliance notes
+
+dCBOR is a subset of CBOR; the deviations from default CBOR are small but matter for signature verification:
+
+| Permissive CBOR | dCBOR rule |
+|-----------------|------------|
+| Multiple integer encodings (e.g., `1` as `0x01` or `0x1801`) | Shortest form only |
+| Map keys in any order | Canonical order: shorter encoding first, then bytewise lexicographic |
+| Indefinite-length arrays/maps | Definite-length only |
+| NaN with payload bits set | NaN normalised to canonical NaN; any NaN equality semantics MUST be agnostic to payload |
+| Floats stored at wider precision than needed | Smallest float type that exactly represents the value |
+| Tag wrapping where unnecessary | Tags only where the receiver needs them for semantics |
+
+Implementations MUST round-trip-verify their encoder output during conformance testing: encode → decode → re-encode → bytewise compare. Mismatch is a determinism bug.
+
+## 7. What this document does not include
+
+- **CDDL schemas:** see each spec's §12.1 / §10.1 (admission and mesh respectively). The CDDL files are the wire contract; this document is the algorithm contract.
+- **Conformance vectors:** see each spec's vectors directory. This document does not enumerate vectors.
+- **Wire layouts:** see each spec for protocol-specific message shapes.
+- **Threat model:** see each spec for protocol-specific threat models. The cryptographic primitives in this document are assumed secure per NIST PQC, RFC 8439 (ChaCha20-Poly1305), RFC 8032 (Ed25519), and the hybrid composition arguments in draft-ietf-pquip-hybrid-signature-spectrums.
+
+## 8. Known unknowns
+
+- **COSE PQ algorithm allocations** are likely to land between 2026 and 2027; the private-use codepoints above are operational placeholders. When IANA values are allocated, a coordinated wire-format bump is required (both protocols cut to new codepoints simultaneously).
+- **draft-ietf-tls-ecdhe-mlkem** is stable in TLS (multiple production deployments) but the COSE codepoint allocations for the underlying primitives are still draft. The TLS handshake works either way; only the COSE encoding of stored credentials depends on COSE allocations.
+- **dCBOR draft promotion to RFC** is on the IETF agenda but not yet scheduled. If dCBOR fails to promote, implementations MUST migrate to whichever deterministic profile reaches RFC status (likely a small variant); the cross-implementation conformance vector suite is the migration safety net.
+- **Threshold ML-DSA** is a 2027–2029 candidate for standardisation; until it exists, neither spec attempts threshold-PQ signing, by deliberate choice.

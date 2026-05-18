@@ -1,0 +1,210 @@
+# Prudent — Joint Threat Model
+
+**Status:** Design draft, v0.1
+**Scope:** The combined system formed by *Prudent Admission* + *Prudent Mesh* + *Prudent Protocols*. Each spec carries its own per-layer threat-model section; this document covers the interactions between layers and the integrated-deployment surface that no single spec owns.
+
+## 1. What this document is for
+
+A reader of one spec — `ADMISSION.md` §14 or `MESH_ROUTING.md` §12 — sees only that spec's local threat surface. The genuinely dangerous threats live at the seams: a Verifiable Credential that authenticates a QUIC peer whose IPv6 address derives from a *different* key pair; a Disaster-Mode-issued credential propagated via mesh anti-entropy faster than the issuing Site's retroactive Rekor batch; a revocation mutation visible in the mesh but not yet validated against an inclusion proof.
+
+This document enumerates those seams, names the mitigations that already exist in the specs, and flags the residual risks the federation has explicitly chosen to accept. It is normative for Phase 3 (integrated deployment); the integrated-system gates in `ROADMAP §7` must reject attacks named here.
+
+## 2. Adversary model
+
+Prudent defends against adversaries up to and including A4 (compromised Site root, time-bounded by audit). It does not claim to defend against A6, A7, or A10 in the absolute sense; mitigations exist but are stated as bounds, not guarantees.
+
+| ID | Adversary | Capability | Defended? |
+|----|-----------|-----------|-----------|
+| A0 | Passive network observer | Sees ciphertext + metadata on path | **Yes** — QUIC payload confidentiality |
+| A1 | Active on-path | Can modify, drop, inject, reorder; holds no keys | **Yes** — hybrid sigs, TLS 1.3 hybrid KEX, replay windows |
+| A2 | Compromised member device | Holds one member's hybrid keypair | **Time-bounded** — revocation + Re-Affirmation cadence |
+| A3 | Compromised Disaster officer (single) | Holds one officer's Ed25519 key | **Yes** — N-of-M quorum (default 4-of-7) |
+| A4 | Compromised Site root | Holds Site's hybrid signing key | **Detect, not prevent** — transparency log audit, federation revocation |
+| A5 | Sybil attacker | Generates unlimited identities cheaply | **Conditional** — defended under admission integration; *not* defended under TOFU mode |
+| A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Hybrid-bounded** — ML-DSA / ML-KEM half holds; hash primitives assumed PQ-secure under Grover-bound margins |
+| A7 | Global Passive Adversary | Sees all traffic everywhere | **No** — out of scope per Anonymity Trilemma |
+| A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Time-bounded** — non-transitive trust, capability subsetting, audit log, X-Site TC revocation |
+| A9 | Disaster-quorum compromise | ≥N of M officers under partition | **Operational** — geographic distribution, hardware tokens, dual control |
+| A10 | Rekor / transparency log operator | Forges inclusion proofs or hides entries | **Split-trust mitigation** — Sites maintain own logs; cross-witnessing in v2 |
+
+## 3. Trust assumptions
+
+Stated explicitly so future ADRs can revisit them.
+
+- **The verifier's clock is monotonic and within Roughtime bounds.** Verifiers without a Roughtime source MUST treat all `valid_until` checks as `unknown` and reject by default.
+- **HTTPS to a `did:web` URL authenticates the Site DID Document.** Compromise of the Site's TLS certificate is equivalent to compromise of the Site's HTTPS identity provider; v2's `did:plc`-style rotation log mitigates this.
+- **The pubkey thumbprint hash function (SHA-256) is preimage- and collision-resistant.** Quantum adversaries reduce this via Grover to ~2¹²⁸ work for preimage and BHT to ~2⁸⁵ for collision; both remain out of reach under the v1 horizon.
+- **ML-KEM-768 and ML-DSA-44/65 are IND-CCA2 / EUF-CMA secure** per FIPS 203 / 204 and the security reductions cited therein. Hybrid composition with X25519 / Ed25519 is secure as long as **either** half remains unbroken.
+- **The federation transparency log is publicly auditable.** Any party can fetch the log, verify Signed Tree Heads, and detect mis-issuance retroactively.
+- **The dCBOR profile is canonical and decoder-permissive parsing is rejected at the type level** (lesson L2). Any decoder that accepts non-canonical encodings invalidates the signature-binding argument.
+
+## 4. Per-layer threat surfaces
+
+Each subsection names threats, the named mitigation, and the spec section that defines the mitigation. Mitigations marked with **L#** trace to a lesson in `ROADMAP §2`.
+
+### 4.1 Identity layer
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| Member key theft from device | Hardware key storage SHOULD; `ZeroizeOnDrop` on in-memory private keys (L10) | ADMISSION §6.3 |
+| Key rotation under partition | Explicitly not promised; documented as residual | ADMISSION §8.5 |
+| Pubkey-thumbprint preimage attack | SHA-256 + four-pubkey IKM raises preimage cost to PQ-bounded margins | PROTOCOLS §4.1 |
+
+### 4.2 Credential layer (Prudent Admission)
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| Stripping attack (single-sig acceptance) | `COSE_Sign` two-entry envelope, rejected at type level (L4) | PROTOCOLS §3.1, ADMISSION §4.1 |
+| Hybrid envelope confusion (e.g., `COSE_Sign1` accepted where `COSE_Sign` required) | Distinct outer `alg` codepoints (`-65010`, `-65011`); verifier rejects mismatch | PROTOCOLS §3.1 |
+| Replayed Re-Affirmation Credential | 5-minute challenge window + nonce uniqueness bloom + challenge-ID single-use | ADMISSION §7.2 |
+| Status-list staleness causing accepted-revoked VC | 24-hour cache TTL nominal; mutation feed for low-latency push | ADMISSION §3.5 |
+| Capability-scope overreach by issuing Site | Authority chain ⊆ parent capability at each link (L8); capability scopes are literal, not hierarchically expanded by default | ADMISSION §11 |
+| Forged inclusion proof | Verifier validates proof against cached STH; consistency proof required when advancing STH (L11 — make miss visible) | ADMISSION §3.4 |
+| Status-bucket index confusion | `(bucket, index)` tuple is bound to the VC at issuance; verifier checks bit in named bucket only | ADMISSION §3.3 |
+| Adversary-decoded oversized credential | Decode-time size caps on every `Vec<u8>` / `Vec<T>` / `String` (L7) | ADMISSION §12 |
+
+### 4.3 Federation layer
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| X-Site TC chain forgery | Each chain link is a separate signed VC; verifier validates at least one link via pull path from issuer's DID Doc | ADMISSION §5.2 |
+| Transitive trust abuse (A → B → C interpreted as A → C) | No transitive trust by default; explicit Federation Group Credential required | ADMISSION §5.2 |
+| Stale X-Site TC accepted post-revocation | Verifier cache TTL 24h nominal, 30 days under Disaster Mode | ADMISSION §5.2 |
+| Cross-Site Re-Affirmation by hostile Site | Issuing Site is named in the RAC; downstream verifiers can audit and revoke | ADMISSION §7.3 |
+| Federation Group Credential overreach | FGC is itself a VC with normal validity + revocation; capability set is bounded explicitly | ADMISSION §5.2 |
+
+### 4.4 Disaster Mode
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| Single-officer compromise (A3) | N-of-M quorum, default 4-of-7 | ADMISSION §8.4 |
+| Quorum compromise (A9) | Geographic distribution, hardware tokens, dual control — **operational, not cryptographic** | ADMISSION §14.2 |
+| Retroactive log injection | Disaster log is hash-chained; genesis pins; each entry signed by Site root + officer quorum | ADMISSION §8.4 |
+| Disaster-issued credential overreach | ≤30-day validity, no renewal until normal operation; "disaster" marker in the VC | ADMISSION §8.4 |
+| Round-replay across partitions | `round_id` is monotonic 8-byte counter; conflicting rounds are detected at reconciliation | ADMISSION §8.4 |
+| Officer-set rotation abuse | `DisasterOfficerSet` is itself signed by Site root and published in the DID Document; rotation is auditable | ADMISSION §9 |
+
+### 4.5 Mesh routing
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| Address collision (birthday) | ~2⁴⁰ resistance acknowledged; ORCHIDv2 (~100-bit) and CGA Sec≥3 (~2¹⁰⁷) optional for federations | MESH_ROUTING §2.1, §2.2 |
+| Root grinding (low-thumbprint attacker) | v1 accepted risk; v2 admission-attested root election (`admin.federation` capability gate) | MESH_ROUTING §3.4 |
+| Snake-fallback path through hostile node | Cuckoo demerit on >5% drop rate over 60s; sustained demerit → disconnect | MESH_ROUTING §6.4 |
+| Source-routing amplification | **Source routing explicitly rejected**; each hop makes a local forwarding decision | MESH_ROUTING §3.5 |
+| Tree-coordinate poisoning | PeerAdvertisement hybrid-signed; receivers validate against the peer's pinned thumbprint | MESH_ROUTING §3.3 |
+| RootAnnouncement replay | `root_sequence` monotonicity per root; announcements older than 60s rejected | MESH_ROUTING §3.4 |
+| Re-election storm | Hysteresis: 60s suppression after a re-election; >10 re-elections/hour triggers operator alert (L11) | MESH_ROUTING §6.4 |
+
+### 4.6 Transport (QUIC + TLS 1.3 hybrid)
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| 0-RTT replay | RFC 9001 anti-replay semantics; application-layer idempotency required for 0-RTT data | MESH_ROUTING §4 |
+| Hybrid KEX downgrade | TLS allocation `0x11EC` (X25519MLKEM768) is the *only* accepted group; classical-only groups rejected | PROTOCOLS §3.2, MESH_ROUTING §4.1 |
+| Hybrid signature downgrade | Verifier MUST require both Ed25519 + ML-DSA-44 signatures; single-sig rejected at type level (L4) | PROTOCOLS §3.1 |
+| Connection migration spoofing | QUIC path validation per RFC 9000 §8 | MESH_ROUTING §4.2 |
+| Self-signed cert / address binding bypass | Subject CN MUST equal the IPv6 address derived from the cert's hybrid public key per MESH_ROUTING §2.1 | MESH_ROUTING §4.1 |
+
+### 4.7 Anti-entropy
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| PinSketch amplification | Per-peer 1 attempt / 30 s; capacity hard cap 1,024 elements | MESH_ROUTING §6.4 |
+| Negentropy batch amplification | Per-round 64 KB hard cap; sessions exceeding aborted | MESH_ROUTING §6.4 |
+| Cuckoo FPR exploitation (black-hole) | Drop-rate demerit at 5%/60s; sustained demerit → disconnect (L11 visibility) | MESH_ROUTING §6.4 |
+| Mutation feed forgery | Each mutation `COSE_Sign1`-signed by Site root; feed entries logged to Rekor | ADMISSION §3.5 |
+| Reconciliation desync between Rekor and anti-entropy | Cross-validation gate: mutation must match Rekor inclusion proof before action | (Phase 3B gate) ROADMAP §7.1 |
+| Sketch element truncation collision exploited at security gate | Truncated `pubkey_thumbprint` (64 bits) used for reconciliation **only**; security decisions check full pubkey (L9) | MESH_ROUTING §6.2 |
+
+### 4.8 Bootstrap
+
+| Threat | Mitigation | Spec |
+|--------|-----------|------|
+| mDNS poisoning | mDNS is unauthenticated; the QUIC handshake (hybrid sig) is the authentication boundary | MESH_ROUTING §5.1 |
+| Hostile bootstrap list | Operator-trusted source; admission-served bootstrap is signed by the Site | MESH_ROUTING §5.2, §5.3 |
+| Discovery exhaustion | 10 new QUIC handshakes / minute per source IP; exponential backoff on failure | MESH_ROUTING §6.4 |
+
+## 5. Combined-system surfaces (Phase 3)
+
+These are the genuinely new threats that arise when both protocols are deployed together. None are addressed by either spec in isolation; all are normative for Phase 3 integration tests.
+
+### 5.1 VC ↔ address mismatch at handshake
+
+A peer presents a VC during the QUIC handshake whose `subject_keys` do **not** produce, via `MESH_ROUTING §2.1` IID derivation, the IPv6 source address the peer connected from. This is the canonical cross-protocol attack: a stolen-but-revoked-elsewhere VC re-used by an adversary whose only success path is the address never being checked.
+
+**Mitigation.** Mesh-routing trust plane requires four independent checks before connection succeeds (`MESH_ROUTING §7.2`), and the Phase-3A integration test enumerates this attack with five negative vectors covering: (a) wrong KEM key, (b) wrong signing key, (c) swapped X25519 / ML-KEM ordering, (d) HKDF salt mismatch, (e) `network_GID` mismatch.
+
+### 5.2 Revocation skew between anti-entropy and Rekor
+
+A revocation mutation propagates through mesh anti-entropy faster than the issuing Site's mutation-feed entry is included in Rekor. A mesh peer accepts the revocation locally but cannot prove it against the transparency log; an audit-only verifier may reject the revocation as un-witnessed.
+
+**Mitigation.** `ROADMAP §7.1` (Phase 3B) explicitly gates revocation propagation on Rekor inclusion proof match. Mesh anti-entropy carries the mutation **and** its inclusion proof together; receivers that cannot validate the proof treat the mutation as advisory until proof arrives. The Phase-3B test gate measures p95 < 90 s end-to-end across a 1k-node federation.
+
+### 5.3 Disaster-issued VC propagating outside the partition window
+
+A Site declares Disaster Mode and issues credentials. Before retroactive Rekor reconciliation completes, a mesh peer in a non-partitioned region of the federation receives the Disaster VC via anti-entropy. The peer's local Rekor cache cannot verify the inclusion proof (it doesn't exist yet); the peer's revocation-cache TTL is the *nominal* 24 hours, not the *Disaster* 30 days.
+
+**Mitigation.** Disaster-issued VCs carry the `"disaster"` marker (ADMISSION §8.4). Mesh-side verifiers extend cache TTL to 30 days **only** when the VC's issuing Site has declared Disaster Mode in a signed snapshot the verifier has received. Cache-TTL alignment is enumerated as a Phase-3D conformance test.
+
+### 5.4 Sybil escalation across mode transitions
+
+A network deployed in TOFU mode for an extended period accumulates ad-hoc identities. When the network upgrades to admission-integrated mode, those identities must rotate cleanly. An attacker who established TOFU pinning under multiple Sybil identities could leverage the pinning to delay or confuse the rotation, retaining mesh presence after admission would have rejected.
+
+**Mitigation.** Operators MUST issue rotation events as a coordinated step: TOFU pins are flushed and replaced with VC-derived bindings during an upgrade window. The Phase-3A test gate includes a "TOFU → admission" transition scenario with a known-Sybil set; all Sybils must be evicted within 24 hours of admission activation.
+
+### 5.5 Cache-TTL alignment between layers
+
+Admission cache TTL (24h nominal) and mesh cache TTL (24h nominal) are configurable independently. An operator who misconfigures one without the other creates a window where admission state and mesh state disagree: a revoked VC may still authenticate a peer in the mesh, or a revoked peer may still appear in the mesh routing table after admission has dropped it.
+
+**Mitigation.** Configuration validation: the runtime refuses to start if admission cache TTL > mesh cache TTL. The runtime logs a warning if the two differ by more than 50%. Documented in operator runbook (Phase 1D / Phase 2F deliverable).
+
+### 5.6 Disaster Mode officer-quorum + Sybil
+
+Under partition, an attacker who controls N of M officers (A9) AND has access to TOFU pinning (no admission integration on this partition) can issue Disaster credentials and have them accepted without further cross-verification. This is the strict worst case for the integrated system.
+
+**Mitigation.** Operational only: geographic distribution of officers, hardware tokens, dual-control gates. **No cryptographic mitigation exists in v1.** Documented in `ADMISSION §14.2` and `ROADMAP §11`. Threshold-PQ signatures would convert this to a cryptographic guarantee in v2.
+
+## 6. Explicit non-goals
+
+Stated so future contributors do not propose extensions that violate them.
+
+- **Anonymity.** Use Tor v3 or Nym carried as applications over Prudent Mesh. The on-path confidentiality story is the QUIC payload only.
+- **Global Passive Adversary resistance.** Per the Anonymity Trilemma, low-latency low-bandwidth source-suppression cannot give GPA resistance.
+- **IP-address hiding from network observers.** This is the Internet's design, not a protocol failure.
+- **LoRa coverage.** LoRa is reached via explicit gateways; this protocol does not run on LoRa radio frames.
+- **Single-Site root compromise prevention.** Mitigated by transparency log audit, not prevented. Threshold-PQ signing in v2 narrows but does not close this.
+- **Coordinated key rotation under partition.** Trying to coordinate cryptographic root rotation under partition has no clean solution we trust.
+- **Traffic-analysis resistance beyond Maybenot.** Maybenot v2 padding machines are the integration point; custom padding is not in scope.
+- **Sybil resistance in TOFU mode at the network layer.** A patient attacker is not rate-limit-bounded. Strong Sybil resistance requires admission-layer integration.
+
+## 7. Residual risks the federation explicitly accepts
+
+These are not bugs to fix; they are bounds that have been weighed against the cost of closing them.
+
+- **Yggdrasil-class scaling ceiling.** v1 100-node target is conservative; v2 1,000-node target requires empirical validation; v3 10,000+ is open research. Documented in `MESH_ROUTING §11`.
+- **Quantum-adversary timeline uncertainty.** Hybrid sigs hedge against both classical and PQ breaks. If ML-DSA / ML-KEM are broken before threshold-PQ standardises, the classical halves still provide perfect-forward-secrecy against quantum capture-now-decrypt-later for any session whose classical half held at session time.
+- **Disaster-quorum operational, not cryptographic.** N-of-M officer signing is co-signature, not threshold cryptography. A compromised quorum issues valid credentials; defence is operational.
+- **`did:web` ties identity to HTTPS/DNS authority.** TLS-CA compromise or DNS hijack equals Site DID compromise. v2 `did:plc`-style rotation log narrows this.
+- **Truncated thumbprint in PinSketch is non-binding.** A 2³² birthday is reachable today; mitigated by always checking full pubkey at security gates (L9). The reconciliation outcome may be incomplete on collision; reconciliation re-runs on the next cycle.
+- **2⁴⁰ birthday on the bare IPv6 IID** (without ORCHIDv2 / CGA). Federations that need stronger collision resistance opt in to the optional addressing modes per `MESH_ROUTING §2.2`.
+
+## 8. Threat-modelling discipline going forward
+
+- **Every ADR that adds behaviour to a threat-surface MUST update this document.** No exceptions; the diff demonstrates the threat-modelling pass happened.
+- **Every Phase exit gate includes a threat-modelling review.** Specifically: Phase 1D, Phase 2F, Phase 3A, Phase 3B, Phase 3C, Phase 3D in `ROADMAP §5–§7`. A gate cannot pass with unresolved STRIDE items.
+- **Conformance vectors include a negative case for each named attack.** Stripping, replay, downgrade, capability overreach, chain break, mismatched binding, stale STH, oversized decode, root grinding, snake exploitation, cuckoo black-hole, mutation forgery. The `spec/vectors/negative/` directory is the canonical inventory.
+- **"Make unknown visible" (L11) is a security control.** Every silent-drop path (cuckoo FP, status-list miss, parse truncation, unknown sender) becomes a metric. Counters drifting from reality is the precondition for the next class of attacks; surfacing them is half the defence.
+- **A red-team pass precedes each public spec freeze.** v1 freeze of `ADMISSION.md` and `MESH_ROUTING.md` requires an external red-team review whose findings are folded into this document.
+
+## 9. Cross-references
+
+- Per-layer threat models: `ADMISSION.md §14`, `MESH_ROUTING.md §12`
+- Cryptographic primitives and codepoints: `PROTOCOLS.md §3`, §4
+- Lessons learned governing security behaviour: `ROADMAP §2.2` (L7–L12), `ROADMAP §2.4` (L18 madsim seeds as regression vectors)
+- Adversary capability assumptions in cryptographic primitives: FIPS 203 §5, FIPS 204 §5, RFC 8032 §8 (in `research/`)
+- Anti-pattern reference (do not implement): `research/stainton-kem-sphinx-2023/`
+
+## 10. Bottom line
+
+Prudent does not claim novel cryptographic security results. It claims that **the composition** of well-understood primitives, with disciplined cross-protocol identity binding, transparency-logged credential issuance, partition-tolerant revocation, and explicit boundaries around what the system does *not* protect, produces an open-source admission-and-routing stack that is honest about its threat model. The integrated-system seams enumerated in §5 are the parts no individual spec owns; closing them is the work of Phase 3.

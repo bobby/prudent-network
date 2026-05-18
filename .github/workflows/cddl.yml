@@ -1,0 +1,84 @@
+name: CDDL
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "spec/cddl/**"
+      - "spec/vectors/**"
+      - ".github/workflows/cddl.yml"
+  pull_request:
+    paths:
+      - "spec/cddl/**"
+      - "spec/vectors/**"
+      - ".github/workflows/cddl.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Validate every positive conformance vector against its CDDL schema.
+  # Lesson L1 — CDDL is the wire contract; this lane keeps it true.
+  validate-vectors:
+    name: cddl validate (positive vectors)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cddl
+      - name: install cddl
+        run: cargo install cddl --locked
+      - name: validate positive vectors
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail=0
+          for cddl_file in spec/cddl/**/*.cddl; do
+            schema_name="$(basename "${cddl_file}" .cddl)"
+            for vector in spec/vectors/positive/"${schema_name}"-*.cbor; do
+              echo "validating ${vector} against ${cddl_file}"
+              cddl "${cddl_file}" validate "${vector}" || fail=1
+            done
+          done
+          exit "${fail}"
+
+  # Negative vectors MUST fail CDDL validation (or pass and fail at the type-level reject).
+  # We assert here that the CDDL is *not* permissive enough to accept negative shapes.
+  validate-negatives:
+    name: cddl reject (negative vectors)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cddl
+      - name: install cddl
+        run: cargo install cddl --locked
+      - name: assert negative vectors are rejected
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail=0
+          for cddl_file in spec/cddl/**/*.cddl; do
+            schema_name="$(basename "${cddl_file}" .cddl)"
+            # Negative vectors targeting non-canonical CBOR shapes belong here.
+            # Vectors targeting type-system-level rejection (stripping attacks,
+            # truncated identifiers used at security gates) live in the Rust
+            # conformance harness, not here.
+            for vector in spec/vectors/negative/"${schema_name}"-non-canonical-*.cbor; do
+              echo "asserting ${vector} is rejected by ${cddl_file}"
+              if cddl "${cddl_file}" validate "${vector}"; then
+                echo "FAIL: ${vector} unexpectedly validated"
+                fail=1
+              fi
+            done
+          done
+          exit "${fail}"

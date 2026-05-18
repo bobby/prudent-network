@@ -1,0 +1,3 @@
+# Maybenot v2 (maybenot-io/maybenot)
+
+Framework for traffic-analysis defences expressed as a pair of small probabilistic state machines (one padding-action, one blocking-action) that the integrator's transport stack drives. The captured top-level README and `crates/maybenot/README.md` (the spec-bearing one) cover the machine model, event vocabulary, and integration contract. Supports Prudent `MESH_ROUTING.md §9.3`, where maybenot is the chosen framework for per-link padding and timing-blur defences against passive observers. Active, used in production by Mullvad's Daita; v2 is the current shape.

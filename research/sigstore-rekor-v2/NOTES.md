@@ -1,0 +1,3 @@
+# Sigstore Rekor — transparency log overview (with rekor-tiles v2 README)
+
+Rekor is Sigstore's append-only transparency log for signed software artefacts; the captured `overview.html` is the docs.sigstore.dev landing page and `README-rekor-tiles.md` is the Rekor v2 ("tiles") implementation README (tile-based Merkle log on the trillian-tessera storage layer, witness-cosigned checkpoints). Supports Prudent `ADMISSION.md §3.4`, where a Rekor-style tiled transparency log is the model for publishing admission credential issuance and revocation events. Rekor v2 is the active deployment target; v1 is being phased out.

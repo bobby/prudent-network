@@ -1,0 +1,65 @@
+name: Conformance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/conformance/**"
+      - "crates/reference-impl-go/**"
+      - "spec/vectors/**"
+      - ".github/workflows/conformance.yml"
+  pull_request:
+    paths:
+      - "crates/conformance/**"
+      - "crates/reference-impl-go/**"
+      - "spec/vectors/**"
+      - ".github/workflows/conformance.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  GO_VERSION: "1.23"
+
+jobs:
+  # The two-implementation gate (ADMISSION.md §12.3, MESH_ROUTING.md §10.3).
+  # Both implementations parse every vector; outputs must be byte-identical.
+  # Lesson L5 — vectors enforce the gate, not prose.
+  byte-equality:
+    name: Rust ↔ Go byte equality
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-rust
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: crates/reference-impl-go/go.sum
+
+      # Rust side encodes/decodes/re-encodes every positive vector, asserts byte identity.
+      - name: Rust conformance harness
+        run: cargo test -p conformance --release -- --include-ignored
+
+      # Go side does the same on the same vectors.
+      - name: Go conformance harness
+        working-directory: crates/reference-impl-go
+        run: go test ./conformance/... -count=1 -race
+
+      # Cross-stack: Rust encodes, Go decodes + re-encodes, byte-compare.
+      # The harness binary is built once and consumed by both sides.
+      - name: cross-stack byte equality
+        run: |
+          set -euo pipefail
+          cargo build -p conformance --release --bin xstack
+          (cd crates/reference-impl-go && go build -o ../../target/release/xstack-go ./conformance/cmd/xstack)
+          ./target/release/xstack roundtrip \
+            --vectors spec/vectors/positive \
+            --peer ./target/release/xstack-go

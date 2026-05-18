@@ -1,0 +1,30 @@
+# cargo-deny configuration for Prudent.
+# Authoritative reference: decisions/ADR-0001-license-and-dependency-baseline.md
+# §License-audit posture.
+
+[licenses]
+# Hard-allow list. Anything outside this set fails the check.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-2-Clause-Patent",
+    "ISC",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.93
+
+[advisories]
+# Default advisory denylist posture: deny known-vulnerable, allow ignored
+# (Phase 0 has no ignores yet). Yanked crates surface as warnings.
+yanked = "warn"
+
+[bans]
+multiple-versions = "allow"  # rand_core 0.6 / 0.10 split is real and tracked
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

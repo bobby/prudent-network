@@ -1,0 +1,274 @@
+# CLAUDE.md — Prudent
+
+## Project Overview
+
+**Prudent is two composable open-source protocols** for sovereign, partition-tolerant, post-quantum-aware networking, packaged as a single implementation effort:
+
+1. **Prudent Admission** — a federated, PQ-aware admission and key-rotation control plane. Issues credentials that downstream consumers (Nebula CA, Yggdrasil peering allowlists, MeshCore/Reticulum group keys, Tor v3 onion client auth) use to admit, authenticate, and revoke members across organisational boundaries. This is the genuinely novel artifact — no existing tool ships federated PQ-aware admission with disaster tolerance.
+2. **Prudent Mesh** — a single-tier IP overlay mesh routing protocol (Yggdrasil-class) that exercises Prudent Admission end-to-end. Production-validated primitives only: tree routing + snake fallback, PinSketch + Negentropy anti-entropy, QUIC + TLS 1.3 hybrid handshake, RFC 4193 ULA addressing.
+
+A third document, **Prudent Protocols**, is the shared cryptographic algorithm registry and phasing roadmap that both specs reference. A fourth, **ROADMAP.md**, is the implementation plan (24 lessons learned + crate layout + phased delivery + research index).
+
+The project name and branding were chosen via the clearance analysis in `BRAND.md`. The crate family ships as `prudent-*`; GitHub org is `@prudent` (pending claim); primary domain is `prudent.rs`.
+
+## Status
+
+**Design-draft stage, no code yet.** As of mid-2026, the four design documents are at v0.1/v0.2. The CDDL schemas, conformance vectors, and Rust/Go reference implementations enumerated in the specs do not yet exist; they are Phase-0 deliverables per `ROADMAP §4`. Do not attempt `cargo build` against this directory until Phase-0 crates land.
+
+The companion **sylvan** project (`../sylvan/`) is the prior-art implementation whose Phase 1–5.3 work surfaced the lessons distilled in `ROADMAP §2`. Sylvan is **the source of lessons**, not the source of code: do not copy sylvan code into prudent without re-deriving it against the prudent specs. (Cross-binding identity, addressing semantics, and the strict-subset CBOR discipline differ in non-obvious ways between the two projects.)
+
+## Document Map
+
+| File | Role | Read when… |
+|------|------|------------|
+| `ADMISSION.md` | Prudent Admission spec, v0.2 | Working on credentials, DIDs, status lists, transparency log, Disaster Mode, federation |
+| `MESH_ROUTING.md` | Prudent Mesh spec, v0.2 | Working on addressing, tree routing, anti-entropy, QUIC transport, bootstrap |
+| `PROTOCOLS.md` | Shared crypto registry + phasing, v0.2 | Picking algorithm codepoints; consulting the cross-protocol identity binding (`§4`); planning a phase cutover |
+| `ROADMAP.md` | Implementation plan + 24 lessons-learned, v0.1 | Starting any implementation work; reviewing a PR; deciding whether a behaviour matches a load-bearing lesson |
+| `BRAND.md` | Trademark/namespace clearance for the "Prudent" name | Anything that touches naming, public-facing copy, USPTO drafting, or the GitHub org |
+| `research/` | 38 reference papers, RFCs, drafts, specs | Citing prior art in an ADR; verifying wire-format details against the actual standard |
+| `research/README.md` | Index mapping each reference → which spec section cites it | Locating the canonical source for a given protocol decision |
+
+## Architecture
+
+```
+                ┌──────────────────────────┐
+                │   Prudent Admission      │     control plane
+                │   (federated CA + VCs +  │     — credentials, revocation,
+                │    Disaster Mode +       │       partition tolerance, governance
+                │    transparency log)     │
+                └────────────┬─────────────┘
+                             │
+                  consumed by│
+                             ▼
+   ┌─────────────────────────────────────────────────────────┐
+   │ Consumers (one admission-agent per data-plane tool):    │
+   │  Nebula CA  •  Yggdrasil  •  MeshCore  •  Tor v3        │
+   │                  -- and --                              │
+   │  Prudent Mesh    (the reference data plane)             │
+   └─────────────────────────────────────────────────────────┘
+                             │
+                             ▼
+                ┌──────────────────────────┐
+                │   Prudent Mesh           │     data plane
+                │   (tree routing +        │     — single tier, IP-only,
+                │    QUIC hybrid +         │       Yggdrasil-class
+                │    PinSketch/Negentropy) │
+                └──────────────────────────┘
+```
+
+**The two protocols share one identity.** Per `PROTOCOLS.md §4.1`, each member generates one hybrid keypair set (Ed25519 + ML-DSA-44 signing, X25519 + ML-KEM-768 KEM); the SHA-256 over the four pubkeys is the `pubkey_thumbprint`. This thumbprint is:
+
+- The VC subject identifier in Prudent Admission
+- The HKDF input that produces the Prudent Mesh IPv6 interface ID
+- The root-election identifier
+- The peer-advertisement identifier
+
+**A verifier holding a member's VC can derive the member's expected IPv6 address** without further information. This binding is load-bearing (lesson L15); any drift between admission and mesh on the four-pubkey concatenation order, the HKDF salt, or the thumbprint hash function breaks cross-protocol verification.
+
+## Planned crate layout
+
+Per `ROADMAP §3`. The repository root is `prudent/`; crates live under `crates/`. Published names take a `prudent-` prefix; internal directory names omit it (workspace already names the family).
+
+```
+prudent/
+├── ADMISSION.md            MESH_ROUTING.md   PROTOCOLS.md
+├── ROADMAP.md              BRAND.md          CLAUDE.md           (this file)
+├── research/               (38 reference items)
+├── spec/
+│   ├── cddl/               (normative wire contracts, Phase 0)
+│   ├── vectors/            (positive + negative conformance vectors, Phase 0)
+│   └── registry/           (capability scopes, COSE codepoints)
+├── decisions/              (ADR-NNNN.md per spec — lesson L23)
+└── crates/
+    ├── codec-cbor          codec-cose         crypto-primitives    crypto-hybrid
+    ├── identity            address            credentials          status-list
+    ├── transparency        disaster           did-resolver         oid4vci
+    ├── admission-core      admission-agent-{nebula,yggdrasil,meshcore,tor}
+    ├── mesh-routing-{core,quic,aem,bootstrap,trust}
+    ├── sim-actor           conformance
+    └── reference-impl-go   (sibling Go workspace — conformance canary)
+```
+
+## Tech Stack (planned)
+
+- **Core:** Rust (2021 edition), tokio async runtime
+- **Determinism testing:** `madsim` (compile-time switch via `RUSTFLAGS="--cfg madsim"`)
+- **Serialization:** dCBOR (`dcbor` crate from Blockchain Commons) + COSE (`coset` or hand-rolled strict subset)
+- **Crypto:** `ed25519-dalek`, `ml-dsa`, `x25519-dalek`, `ml-kem` — all with `zeroize` feature pinned on at workspace level
+- **Anti-entropy:** `minisketch-rs` for PinSketch; **Negentropy is built from spec to Prudent's discipline** (see `NEGENTROPY.md`) — a maintained Rust crate exists (`yukibtc/rust-negentropy`, MIT) but its C++-idiom API and lack of Prudent's size caps / dual-license make a from-spec build the right call. Conformance vectors captured byte-for-byte from Hoyte's C++ reference; spot-check against the existing Rust crate for tricky cases.
+- **QUIC:** `quinn` with `rustls` configured for the hybrid TLS 1.3 handshake per draft-ietf-tls-ecdhe-mlkem-04
+- **DID resolution:** custom (did:web is straightforward; `did.json.sig` validation is hand-rolled)
+- **Sigstore client:** `sigstore-rs` for Rekor v2 interaction
+- **Second implementation:** Go on `quic-go` + `dcbor-go` (Blockchain Commons) for the byte-equality gate
+
+## Build & Run
+
+**Currently:** there is nothing to build. Phase 0 of `ROADMAP §4` will populate `crates/codec-cbor`, `crates/codec-cose`, `crates/crypto-primitives`, `crates/identity`, `crates/address`, and the CDDL skeleton first. Until then, this directory holds specs only.
+
+**When Phase 0 lands, the expected commands will be:**
+
+```bash
+# Standard test (parallel tokio)
+cargo test --release
+
+# Deterministic simulation test (madsim)
+RUSTFLAGS="--cfg madsim" cargo test --release
+
+# No-default-features build (catches workspace feature unification bugs — lesson L22)
+cargo test --no-default-features
+
+# Conformance vectors against both implementations
+cargo test -p conformance
+( cd reference-impl-go && go test ./conformance/... )
+
+# CDDL schema validation
+cddl spec/cddl/credentials/member-vc.cddl validate spec/vectors/positive/member-vc-001.cbor
+```
+
+Both madsim and tokio CI lanes run per PR. Failing madsim seeds become deterministic regression vectors at `spec/vectors/sim-regressions/SEED-{hex}.bincode` (lesson L18).
+
+## Design Discipline — load-bearing rules
+
+These are the rules that exist because their absence cost sylvan real time. Each cites the lesson number in `ROADMAP §2`. PRs that touch the relevant area must demonstrate they comply.
+
+**Wire format**
+- **L1 — CDDL first.** Schema before Rust types. `bstr .size 32` is contract; "32-byte identifier" is intent.
+- **L2 — Strict-subset parser, never permissive.** Do not import a permissive CBOR parser of the full standard and hope encoder discipline is enough. (Sylvan ADR-0005 → ADR-0008.)
+- **L3 — `dcbor::ByteString` explicit at every byte-string field.** Bare `Vec<u8>` encodes as `Array<uint>` under dCBOR. Make the encoder require `ByteString` at the type level.
+- **L4 — Hybrid signatures are `COSE_Sign` with two entries, never `COSE_Sign1`.** Single-signature acceptance is a stripping attack. Reject single-entry envelopes at the type system level, not at runtime.
+
+**Security**
+- **L7 — Adversary size caps on every decoded `Vec<u8>` / `Vec<T>` / `String`.** Bound both count and byte-size. Bound nesting depth. At decode time, not after.
+- **L8 — Authority chain ⊆ parent capability at each link.** A capability-bearing chain is not the same as a signature chain.
+- **L9 — Never authorise on a truncated identifier.** PinSketch elements truncate `pubkey_thumbprint` to 64 bits for bandwidth — fine for reconciliation, **not** for security gates. Check the full pubkey.
+- **L10 — `Zeroize` wrappers on every key-bearing struct.** Derive `ZeroizeOnDrop` on private-key holders; wrap transient buffers in `Zeroizing<T>`; enable the `zeroize` feature on every PQ crate at the workspace pin. (PQ crates ship with `zeroize` off by default.)
+- **L11 — Make silent failures visible.** Every silent-drop path (parse truncation, unknown sender, status-list miss, cuckoo FP) becomes an error or a metric. Counters drifting from reality is worse than a noisy error log.
+- **L12 — Integration tests round-trip through the production API.** Hand-constructed intermediate state (`let _foo = …`) is the canonical tell that a test is skipping the surface it claims to exercise.
+
+**Architecture**
+- **L13 — Anti-entropy is push/pull, not flood.** PinSketch first, Negentropy fallback. (Sylvan Phase 3 found flood does not scale past ~1k nodes.)
+- **L14 — Tier-aware peer selection from day one.** The trait shape (RoundRobin / RandomReachable / SignalStrengthTopK) goes in early; retrofitting per-tier policies after the fact is painful.
+- **L15 — Cross-protocol identity binding is load-bearing.** Same hybrid keypair → same `pubkey_thumbprint` → admission VC subject + mesh IPv6 IID + root election ID. Any divergence breaks the verifier's ability to cross-bind.
+
+**Testing**
+- **L18 — Actor-based simulation: madsim for determinism, tokio for scale.** Real production code under both runtimes. Failing seeds become deterministic regressions.
+- **L19 — Per-fixture parallel indexes in sims are an O(N²) trap.** Audit sim-side complexity before blaming the algorithm-under-test for not converging.
+- **L20 — On macOS, use `vmmap --summary` Physical-footprint, not `ps RSS`.** They diverge by 3×+ under pressure.
+- **L21 — 10k+ node sims need EC2 c8g.4xlarge (32 GB Graviton).** Local M1 swap-thrashes.
+
+The full 24-lesson list lives in `ROADMAP §2`. When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
+
+## Testing strategy summary
+
+| Layer | Tool | When |
+|-------|------|------|
+| Unit | `cargo test` | Per crate, per commit |
+| Integration | `cargo test` (workspace) | Per PR |
+| Negative vectors | Vector-driven harness in `crates/conformance` | Per PR — covers stripping, non-canonical, expired, revoked, replayed-nonce, stale-STH, cross-Site chain break |
+| Determinism | `RUSTFLAGS="--cfg madsim" cargo test` | Per PR; failing seed → regression vector |
+| Parallel scale | Tokio actor-sim | Per sub-phase exit gate |
+| EC2 scale | `dev/ec2-benchmark-launch.sh` (adapt from sylvan) | Phase-2F + Phase-3 gates |
+| Two-implementation byte equality | Rust + Go conformance suites | Pre-merge to main |
+| Soak | 24-hour madsim + 7-day in-cluster | Phase exit only |
+
+## Key Constants
+
+- **Pubkey thumbprint:** `SHA-256(ed25519_pub ‖ mldsa_pub ‖ x25519_pub ‖ mlkem_pub)`. Concatenation order is fixed and load-bearing.
+- **IPv6 IID derivation:** `HKDF-SHA256(salt = network_GID ‖ "mesh-routing-v1-iid", ikm = same four-pubkey concatenation, info = b"", L = 80 bits)`.
+- **Member VC validity:** typically 1 year.
+- **Site root validity:** 10 years (ML-DSA-65 + Ed25519 hybrid; Level 3).
+- **Re-Affirmation Credential validity:** 1 hour default (Ed25519 only — short validity bounds the PQ risk).
+- **Disaster Mode threshold:** 72 hours of Rekor mirror unreachability triggers declaration.
+- **Disaster-issued credential validity:** ≤ 30 days, no renewal until normal operation.
+- **Officer quorum:** M=7 N=4 default (configurable per Site).
+- **Status list bucket size:** 2¹⁷ = 131,072 entries per bucket (recommended).
+- **Status list cache validity:** 24 hours nominal, 30 days under Disaster Mode.
+- **Anti-entropy interval:** 30 s ± 5 s jitter per peer (steady state).
+- **PinSketch initial capacity:** 128 elements; hard cap 1,024.
+- **Cuckoo filter target FPR:** 1%, 8 hash entries per bucket.
+- **QUIC handshake rate limit:** 10 / minute per source IP.
+- **Re-election hysteresis:** 60 s suppression after a re-election.
+- **Roughtime timestamp tolerance:** ±60 s on member-side requests.
+
+## What Prudent does not do
+
+Boundaries chosen deliberately. Future-session sessions: do not propose extending into these areas unless explicitly asked.
+
+- **No anonymity overlay.** Use Tor v3 or Nym carried as applications over Prudent Mesh.
+- **No native LoRa routing.** LoRa is reached via explicit gateway nodes running MeshCore or Reticulum.
+- **No IPv6 multicast.** Group communication uses MLS (RFC 9420) at the application layer.
+- **No threshold-PQ signing.** Mis-issuance detection via transparency log replaces mis-issuance prevention via threshold cryptography until threshold ML-DSA standardises (2027–2029 estimate).
+- **No global trust root.** Federation is by mutual Cross-Site Trust Credentials, many-to-many.
+- **No custom session protocol on top of QUIC.** QUIC streams are the session abstraction.
+- **No source routing.** Each hop makes a local forwarding decision.
+- **No DHT-based bootstrap in v1.** Deferred to v2 once admission-layer maturity supports Sybil-resistant DHT participation.
+- **No claim on `fd00::/8` or `fc00::/8`.** Networks use their own pseudorandom `/48` per RFC 4193.
+
+## Relationship to Sylvan
+
+`../sylvan/` is the prior implementation that informed prudent's design. Its Phase 1–5.3 work (commits `b63d7a5..f13c7b5`) surfaced the 24 lessons in `ROADMAP §2`. Several of its ADRs (0005, 0008, 0011, 0016, 0017, 0018) are cited by lesson number.
+
+**Sylvan is the lesson source, not the code source.** Do not blanket-port sylvan crates into prudent. Specific differences that prevent direct reuse:
+
+- Prudent's `pubkey_thumbprint` is over four pubkeys (signing + KEM, classical + PQ); sylvan's NodeID is over signing only.
+- Prudent collapses sylvan's tier abstraction to a single tier per `MESH_ROUTING §1`. Multi-tier code does not apply.
+- Prudent uses Yggdrasil-style tree routing; sylvan attempted RIBLT + BFF first and pivoted in Phase 5.0.
+- Prudent's admission layer is a separable control plane; sylvan's was integrated.
+
+When a sylvan pattern *is* worth reusing (e.g., the tier-aware peer selection trait from sylvan commit `7d4900c`, or the Hello-time `accepted_sig_algs` negotiation from sylvan ADR-0011), re-derive it against the prudent specs — do not copy-paste.
+
+## Lessons-Learned discipline
+
+`ROADMAP §2` enumerates 24 lessons named `L1` through `L24`. The pattern for adding a new one:
+
+1. The lesson must come from a *specific cost incurred*. Speculative "best practices" do not earn a number.
+2. The lesson body has three parts: the rule, why (often a past incident), and how to apply.
+3. New lessons get the next `L##` number; numbering is append-only — never reuse.
+4. PRs that touch a load-bearing area cite the relevant `L#` in the commit body.
+5. When an ADR (`decisions/ADR-NNNN.md`) supersedes a prior decision, mark the prior ADR `Superseded by ADR-NNNN` and update the lesson if the underlying rule changed.
+
+## Research references
+
+`research/` contains 38 reference items (RFCs, IETF drafts, FIPS standards, academic papers, W3C/OIDF/Sigstore specs, and GitHub-hosted protocol references). Each subdirectory has a `NOTES.md` recording which spec section cites it and any caveats. The master index is `research/README.md`.
+
+Known stale-reference caveats already captured in NOTES:
+- `draft-cose-kyber` saved as `draft-steele-cose-kyber-00`; the WG draft doesn't exist (work migrated to LAMPS/CMS). Expect codepoint churn.
+- `draft-tls-ecdhe-mlkem-04` is the highest archive revision currently.
+- Stainton "KEM-Sphinx 2023" resolved to IACR ePrint 2023/1960 ("Post Quantum Sphinx") — saved as a "do not implement" reference for `MESH_ROUTING §9.4`.
+- `sigstore-rekor-v2` is a composite (Sigstore docs + `rekor-tiles` README); no single canonical Rekor v2 spec exists yet.
+
+## Conventions
+
+**Rust**
+- Async-first: all I/O via tokio (or madsim-tokio under the determinism cfg).
+- Strong types for `DestHash`, `PubkeyThumbprint`, `NetworkGid`, capability scopes — no stringly-typed APIs.
+- Errors: `thiserror` per crate; propagate; never `unwrap` in library code.
+- `Zeroize` derives on key-bearing structs; `Zeroizing<T>` on transient secret buffers.
+
+**Wire format**
+- All artifacts: CBOR per RFC 8949 with dCBOR deterministic profile.
+- Signed artifacts: `COSE_Sign` for hybrid, `COSE_Sign1` for single-algorithm only where validity is bounded to ≤ 24 h (Re-Affirmation Credentials, status mutations).
+- Every top-level CBOR map carries `v` at key 0. Map keys [0, 23] reserved for the spec; [24, 65535] for registered extensions; negative integers for vendor extensions.
+- Every adversary-decoded `Vec`/`String` has an explicit decode-time size cap.
+
+**Documentation**
+- Specs are markdown with embedded CBOR/CDDL fragments fenced as ` ```cddl ` or ` ```cbor `.
+- ADRs live in `decisions/ADR-NNNN.md`, statused `Proposed` / `Accepted` / `Superseded by ADR-NNNN`.
+- Cross-document references use italic short names: `*Prudent Admission*`, `*Prudent Mesh*`, `*Prudent Protocols*`.
+
+**Branding**
+- Repo + crate family + GitHub org + docs all use "Prudent" per `BRAND.md`.
+- USPTO drafting (when it happens) must confine goods identification to "encrypted mesh networking software; computer software for federated credential management; computer software for routing data over decentralized peer-to-peer networks" — **no drift into financial, fintech, payments, insurance, or asset-management terminology** (Prudential Financial dilution-shadow concern).
+- Defensive registrations: `prudent.rs` (primary), `prudentmesh.com`, GitHub `@prudent` org.
+
+## Important notes for future sessions
+
+- **The four spec documents are the source of truth.** When prose in CLAUDE.md and a spec disagree, the spec wins; update CLAUDE.md.
+- **The 24 lessons in `ROADMAP §2` are append-only history.** Do not re-number, do not delete, do not soften. New lessons append.
+- **The two-implementation gate is non-negotiable.** v1 freeze requires Rust + Go byte-equality on every conformance vector. Plan for it from Phase 0.
+- **Madsim and tokio CI lanes both run per PR.** Semantic divergence between them is a blocker.
+- **Prudent's value is concentrated in admission, not routing.** When prioritising work, admission ships first per `PROTOCOLS §5.1`. Routing is the reference data plane; the genuine novelty is the federated, partition-tolerant, PQ-aware admission layer.
+- **Do not invent crypto.** The PQ algorithms (ML-DSA, ML-KEM) are FIPS-finalised; the hybrid construction follows draft-ietf-pquip-hybrid-signature-spectrums; the deterministic encoding follows dCBOR. Composing these correctly is the work — designing new primitives is not.
+- **When in doubt about a wire-format decision, write the CDDL first** (lesson L1). The CDDL forces the question of what's actually on the wire.
+- **When in doubt about a security boundary, look for the truncation, the size cap, or the chain-walk** (lessons L7–L9). Three of sylvan's reviewed-and-fixed security regressions were in those three patterns.

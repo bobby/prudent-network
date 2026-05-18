@@ -1,0 +1,102 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/identity",
+    "crates/sim-actor",
+]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.85"
+license      = "Apache-2.0"
+authors      = []
+repository   = "https://github.com/evident-systems/prudent"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# `--cfg madsim` is the lesson L18 deterministic-replay lane; rustc's
+# check-cfg lint doesn't know about it intrinsically. Register it
+# workspace-wide so `#![cfg(madsim)]` test gates and any future
+# `#[cfg(madsim)]` source paths don't trip `-D warnings`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(madsim)'] }
+
+[workspace.lints.clippy]
+# Modest baseline; we expand once the workspace has more than one crate
+# and we can characterise the noise floor.
+all = { level = "warn", priority = -1 }
+
+# Normative pin block from DEPENDENCIES.md §4.
+[workspace.dependencies]
+# A. CBOR / COSE
+dcbor             = { version = "0.25.2", default-features = false, features = ["std"] }
+coset             = { version = "0.4.2",  default-features = false, features = ["std"] }
+
+# B. Classical crypto (zeroize ON at the workspace pin — L10)
+ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["std", "zeroize", "rand_core"] }
+x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
+sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
+hkdf              = { version = "0.13.0", default-features = false }
+chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc", "zeroize"] }
+zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
+rand_core         = { version = "0.10.1", default-features = false, features = ["os_rng"] }
+
+# C. Post-quantum crypto (zeroize ON; ml-dsa pinned EXACT — see §3)
+ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
+ml-kem            = { version = "0.3.2",  default-features = false, features = ["zeroize"] }
+# Oracle-only, conformance crate only:
+pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
+pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
+pqcrypto-traits   = { version = "0.3" }
+
+# D. Transport
+quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
+rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
+tokio             = { version = "1.52",   default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+
+# E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency
+sigstore          = { version = "0.13.0", default-features = false }
+
+# F. Set reconciliation
+minisketch-rs     = { version = "0.1.9" }   # vendored; pin to git rev in mesh-routing-aem
+
+# G. DID / VC
+ssi               = { version = "0.16.0", default-features = false, features = ["w3c"] }
+did-web           = { version = "0.5.0",  default-features = false }
+
+# H. Simulation (dev / cfg(madsim) only)
+madsim            = { version = "0.2.34" }
+# `madsim-tokio` deliberately omitted here — see the DEFERRED block
+# at the bottom of this file for the integration plan.
+
+# I. Testing
+proptest          = { version = "1.11.0", default-features = false, features = ["std"] }
+insta             = { version = "1.47.2", default-features = false, features = ["yaml"] }
+# `cddl` CLI is installed via `cargo install cddl`, not a workspace dep.
+
+# Other
+thiserror         = { version = "2" }
+serde             = { version = "1", features = ["derive"] }
+serde_bytes       = { version = "0.11" }
+
+# --- Madsim deterministic-runtime integration (DEFERRED — Phase 0.X) ---
+#
+# The intent at workspace bring-up was to swap real tokio for madsim-tokio
+# under `RUSTFLAGS="--cfg madsim"` via `[patch.crates-io]`. That doesn't
+# work: cargo's patch system enforces semver, and madsim-tokio 0.2.x is
+# NOT semver-compatible with tokio 1.x. The supported pattern is per-crate:
+#
+#   [target.'cfg(madsim)'.dependencies]
+#   tokio = { version = "0.2", package = "madsim-tokio", features = [...] }
+#
+#   [target.'cfg(not(madsim))'.dependencies]
+#   tokio = { workspace = true, features = [...] }
+#
+# Adopting it also requires migrating `#[tokio::test]` → `#[madsim::test]`
+# in every integration test (madsim's runtime can't honor multi-threaded
+# `#[tokio::test(flavor = "multi_thread")]`) and dropping the
+# `rt-multi-thread` feature under cfg(madsim).
+#
+# Until that lands, the `test-madsim` CI lane is a *compile-check* only
+# under `--cfg madsim` — it does NOT exercise the deterministic runtime
+# (real tokio is still linked). Tracked as a Phase 0.X follow-up.

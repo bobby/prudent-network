@@ -1,0 +1,47 @@
+# Architecture Decision Records
+
+This directory holds the project's ADRs — the working notes that prose specs cannot carry. Per `ROADMAP §2.5` lesson **L23**: one ADR per non-obvious decision, numbered, statused, and append-only.
+
+## Format
+
+Each ADR lives in its own file named `ADR-NNNN-short-kebab-case-title.md`. Numbering is **strictly append-only**; numbers are never reused, even for superseded or rejected ADRs.
+
+Required frontmatter at the top of every ADR:
+
+```markdown
+# ADR-NNNN — Short Title
+
+**Status:** Proposed | Accepted | Superseded by ADR-MMMM | Rejected
+**Date:** YYYY-MM-DD
+**Deciders:** Names or roles
+**Related:** ADR-XXXX, ADR-YYYY (if any)
+```
+
+Sections (omit if N/A):
+
+1. **Context** — what problem prompted this decision, what constraints applied
+2. **Decision** — what we chose, stated as a declarative claim
+3. **Consequences** — positive outcomes, negative outcomes, residual risks
+4. **Alternatives considered** — what else was on the table and why it was rejected
+5. **Implementation notes** — pointers to code, specs, or follow-up ADRs
+6. **References** — cited research papers (in `research/`), spec sections, prior art
+
+## Status transitions
+
+- `Proposed` → `Accepted`: when consensus is reached and the decision is normative
+- `Accepted` → `Superseded by ADR-MMMM`: when a later ADR replaces this one. **Never delete a superseded ADR**; its history is part of the record
+- `Proposed` → `Rejected`: when the proposal is dropped without a replacement (rare; usually a different ADR supersedes)
+
+## Cross-references
+
+- An ADR that changes a lesson in `ROADMAP §2` must cite the lesson by number (`L#`)
+- An ADR that changes a threat surface must update `THREAT_MODEL.md`
+- An ADR that changes wire format must update the corresponding CDDL file in `spec/cddl/` and the conformance vectors in `spec/vectors/`
+- An ADR that pins a dependency must update `DEPENDENCIES.md` and the workspace `Cargo.toml`
+
+## Index
+
+| # | Title | Status | Date |
+|---|-------|--------|------|
+| [0001](ADR-0001-license-and-dependency-baseline.md) | License and dependency baseline | Accepted | 2026-05-17 |
+| [0002](ADR-0002-sim-actor-port.md) | Porting sylvan/sim-actor into `crates/sim-actor/` | Accepted | 2026-05-17 |
