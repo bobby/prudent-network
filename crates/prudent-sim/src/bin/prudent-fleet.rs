@@ -29,12 +29,12 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use prudent_sim_actor::aggregator::AggregatorConfig;
-use prudent_sim_actor::fleet::{Fleet, FleetConfig};
-use prudent_sim_actor::link::LinkKind;
-use prudent_sim_actor::runner::{StubTreeRunner, StubTreeRunnerConfig};
-use prudent_sim_actor::topology::random_mesh;
-use prudent_sim_actor::PubkeyThumbprint;
+use prudent_sim::aggregator::AggregatorConfig;
+use prudent_sim::fleet::{Fleet, FleetConfig};
+use prudent_sim::link::LinkKind;
+use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig};
+use prudent_sim::topology::random_mesh;
+use prudent_sim::PubkeyThumbprint;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
@@ -297,7 +297,7 @@ async fn run_converge(args: ConvergeArgs) -> anyhow::Result<()> {
         let mut elected_set: BTreeSet<Option<PubkeyThumbprint>> = BTreeSet::new();
         for thumb in &comp_thumbs {
             if let Some(snap) = fleet.snapshot(*thumb) {
-                use prudent_sim_actor::runner::TreeSnapshotLike;
+                use prudent_sim::runner::TreeSnapshotLike;
                 let root = snap.elected_root();
                 let key = root
                     .map(|r| format!("0x{}", hex::encode(r.0)))
@@ -361,7 +361,7 @@ async fn run_converge(args: ConvergeArgs) -> anyhow::Result<()> {
 
     if let Err(ref e) = result {
         let distinct = match e {
-            prudent_sim_actor::fleet::AwaitConvergenceError::Timeout { distinct_roots } => {
+            prudent_sim::fleet::AwaitConvergenceError::Timeout { distinct_roots } => {
                 *distinct_roots
             }
         };

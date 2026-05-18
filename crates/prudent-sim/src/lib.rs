@@ -34,7 +34,7 @@
 //! Sim-actor carries [`PubkeyThumbprint`] as the node identifier — the
 //! 32-byte SHA-256 over the four-pubkey concatenation per
 //! `PROTOCOLS §4.1`. The four-keygen pipeline and the thumbprint type
-//! both live in [`prudent_identity`]; sim-actor re-exports the common
+//! both live in [`prudent_core`]; sim-actor re-exports the common
 //! identity surface at the crate root for ergonomics. The earlier
 //! `identity_stub` module (Phase 0.A inline stub) was extracted into
 //! `crates/identity/` and is no longer present.
@@ -60,11 +60,11 @@ pub mod topology;
 pub mod transport;
 
 // Re-export the identity surface so existing call sites (and the test
-// suite) can refer to `prudent_sim_actor::PubkeyThumbprint` etc.
-// without depending directly on `prudent-identity`. The four-pubkey
+// suite) can refer to `prudent_sim::PubkeyThumbprint` etc.
+// without depending directly on `prudent-core`. The four-pubkey
 // thumbprint, the keyset shapes, and the canonical pubkey lengths all
-// live in [`prudent_identity`]; this re-export is the L15 binding point.
-pub use prudent_identity::{
+// live in [`prudent_core`]; this re-export is the L15 binding point.
+pub use prudent_core::{
     derive_keyset_from_seed, KeySetBytes, KeySetTyped, PubkeyThumbprint, ThumbprintError,
     ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN,
     PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS, X25519_PUBKEY_LEN,

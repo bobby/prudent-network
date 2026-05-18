@@ -66,9 +66,11 @@ The companion **sylvan** project (`../sylvan/`) is the prior-art implementation 
 
 **A verifier holding a member's VC can derive the member's expected IPv6 address** without further information. This binding is load-bearing (lesson L15); any drift between admission and mesh on the four-pubkey concatenation order, the HKDF salt, or the thumbprint hash function breaks cross-protocol verification.
 
+This is why `prudent-core` is one crate, not three (ADR-0003): every type that participates in the L15 binding — `identity::PubkeyThumbprint`, `address::Ipv6Iid`, `credentials::VcSubject`, `codec::cose::HybridEnvelope` — lives in the same crate, so the binding is enforced by module structure rather than by cross-crate coordination.
+
 ## Planned crate layout
 
-Per `ROADMAP §3`. The repository root is `prudent/`; crates live under `crates/`. Published names take a `prudent-` prefix; internal directory names omit it (workspace already names the family).
+Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Six Rust crates grouped by **deployable artifact** + the sibling Go workspace.
 
 ```
 prudent/
@@ -81,14 +83,30 @@ prudent/
 │   └── registry/           (capability scopes, COSE codepoints)
 ├── decisions/              (ADR-NNNN.md per spec — lesson L23)
 └── crates/
-    ├── codec-cbor          codec-cose         crypto-primitives    crypto-hybrid
-    ├── identity            address            credentials          status-list
-    ├── transparency        disaster           did-resolver         oid4vci
-    ├── admission-core      admission-agent-{nebula,yggdrasil,meshcore,tor}
-    ├── mesh-routing-{core,quic,aem,bootstrap,trust}
-    ├── sim-actor           conformance
-    └── reference-impl-go   (sibling Go workspace — conformance canary)
+    ├── prudent-core/       no-I/O algorithms + wire types + identity (modules:
+    │                       codec::{cbor,cose}, crypto::{primitives,hybrid},
+    │                       identity, address, credentials, status_list, capability)
+    ├── prudent-admission/  control-plane runtime (modules: verifier,
+    │                       issuer::oid4vci, transparency, disaster,
+    │                       did_resolver, agents::{nebula,yggdrasil,
+    │                       meshcore,tor} — feature-gated)
+    ├── prudent-mesh/       data-plane runtime (modules: routing, quic,
+    │                       aem, bootstrap, trust)
+    ├── prudent-sim/        actor sim framework (madsim/tokio dual-mode, L18)
+    ├── prudent-conformance/ vector loader + byte-equality harness (L5, L6)
+    ├── rbsr/               Negentropy (Apache-2.0 OR MIT dual; extractable
+    │                       per NEGENTROPY.md)
+    └── reference-impl-go/  sibling Go workspace — second-implementation
+                            byte-equality canary
 ```
+
+**`prudent-core`** is the L15 cross-binding anchor: identity, addressing, credentials, COSE envelopes, and the status-list math all live in one crate so drift between admission and mesh on the four-pubkey concatenation order or the HKDF salt is a compile-time impossibility rather than a coordination problem. Feature `crypto` (default on) toggles the heavy PQ deps; parser-only consumers and the no-default-features lane (L22) can disable.
+
+**`prudent-admission`** ships consumer agents as feature-gated modules (`agent-nebula`, `agent-yggdrasil`, `agent-meshcore`, `agent-tor`), not separate crates. A Nebula-only deployment compiles only the Nebula agent.
+
+**`prudent-mesh`** is single-crate by design: routing, QUIC transport, anti-entropy, bootstrap, and the TOFU/admission-integrated trust modes are tightly coupled — the natural unit of reuse is the whole runtime.
+
+**`prudent-sim`** stays separate because of its compile-time `cfg(madsim)` surface and dev-dep posture. **`prudent-conformance`** stays separate so the harness can depend on `prudent-core` and reference-impl-go outputs without circularity. **`rbsr`** stays separate by deliberate plan (NEGENTROPY.md): dual-licensed and extractable.
 
 ## Tech Stack (planned)
 
@@ -96,7 +114,7 @@ prudent/
 - **Determinism testing:** `madsim` (compile-time switch via `RUSTFLAGS="--cfg madsim"`)
 - **Serialization:** dCBOR (`dcbor` crate from Blockchain Commons) + COSE (`coset` or hand-rolled strict subset)
 - **Crypto:** `ed25519-dalek`, `ml-dsa`, `x25519-dalek`, `ml-kem` — all with `zeroize` feature pinned on at workspace level
-- **Anti-entropy:** `minisketch-rs` for PinSketch; **Negentropy is built from spec to Prudent's discipline** (see `NEGENTROPY.md`) — a maintained Rust crate exists (`yukibtc/rust-negentropy`, MIT) but its C++-idiom API and lack of Prudent's size caps / dual-license make a from-spec build the right call. Conformance vectors captured byte-for-byte from Hoyte's C++ reference; spot-check against the existing Rust crate for tricky cases.
+- **Anti-entropy:** `minisketch-rs` for PinSketch (consumed by `prudent-mesh::aem`); **Negentropy is built from spec to Prudent's discipline** as the separate `rbsr` crate (see `NEGENTROPY.md`) — a maintained Rust crate exists (`yukibtc/rust-negentropy`, MIT) but its C++-idiom API and lack of Prudent's size caps / dual-license make a from-spec build the right call. Conformance vectors captured byte-for-byte from Hoyte's C++ reference; spot-check against the existing Rust crate for tricky cases.
 - **QUIC:** `quinn` with `rustls` configured for the hybrid TLS 1.3 handshake per draft-ietf-tls-ecdhe-mlkem-04
 - **DID resolution:** custom (did:web is straightforward; `did.json.sig` validation is hand-rolled)
 - **Sigstore client:** `sigstore-rs` for Rekor v2 interaction
@@ -104,7 +122,7 @@ prudent/
 
 ## Build & Run
 
-**Currently:** there is nothing to build. Phase 0 of `ROADMAP §4` will populate `crates/codec-cbor`, `crates/codec-cose`, `crates/crypto-primitives`, `crates/identity`, `crates/address`, and the CDDL skeleton first. Until then, this directory holds specs only.
+**Currently:** two Phase-0 crates have landed — `crates/prudent-core` (currently exposes the `identity` module; the `codec`, `crypto`, `address`, `credentials`, `status_list`, and `capability` modules land across the remainder of Phase 0) and `crates/prudent-sim` (actor sim framework). The CDDL skeleton and conformance vectors arrive alongside the `codec` and `crypto` module landings.
 
 **When Phase 0 lands, the expected commands will be:**
 

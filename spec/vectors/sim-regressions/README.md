@@ -30,7 +30,7 @@ SEED-{64-hex-chars}.bincode
 
 The 32-byte `top_seed` from the failing test, lowercase-hex-encoded,
 no `0x` prefix. Payload is a bincode-serialised `RegressionVector` —
-see `crates/sim-actor/tests/sim_regression_capture.rs` for the canonical
+see `crates/prudent-sim/tests/sim_regression_capture.rs` for the canonical
 schema:
 
 ```rust
@@ -62,7 +62,7 @@ FAIL seed=0x{hex} {... other fields ...}
 ```
 
 (emitted by every madsim test that wraps `await_convergence` in
-`unwrap_or_else` — see `crates/sim-actor/tests/converge_madsim_scale.rs`
+`unwrap_or_else` — see `crates/prudent-sim/tests/converge_madsim_scale.rs`
 and `tests/heterogeneous_links.rs`), then writes:
 
 - `output.log` — the full test-output blob, captured once.
@@ -76,7 +76,7 @@ pinning long-term.
 
 If a developer hits a flaky madsim test:
 
-1. Re-run with `RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim-actor`
+1. Re-run with `RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim`
    to reproduce. The seed is printed on the `FAIL seed=0x...` line.
 2. Build a one-off binary that constructs the failing fleet at the
    same seed and writes a `RegressionVector` to
@@ -84,12 +84,12 @@ If a developer hits a flaky madsim test:
 3. Commit the file alongside the test that pins the seed.
 
 The `sim_regression_capture` test in
-`crates/sim-actor/tests/sim_regression_capture.rs` is the worked
+`crates/prudent-sim/tests/sim_regression_capture.rs` is the worked
 example of step 2 — it serialises a `RegressionVector` via bincode
 and verifies the round-trip. Run it explicitly with:
 
 ```bash
-RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim-actor \
+RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim \
     --test sim_regression_capture -- --ignored
 ```
 

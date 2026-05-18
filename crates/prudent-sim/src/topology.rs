@@ -16,6 +16,13 @@ use sha2::{Digest, Sha256};
 /// at the same `(top_seed, idx)` yields different per-fixture seeds.
 /// That separation is intentional: identical seeds across implementations
 /// would let test failures cross-contaminate.
+///
+/// **Stability across the ADR-0003 rename.** The crate was renamed from
+/// `prudent-sim-actor` to `prudent-sim` in the six-crate consolidation,
+/// but this domain-separator byte string is **preserved verbatim**.
+/// Changing it would shift every node identity in every test and
+/// invalidate any captured `spec/vectors/sim-regressions/` entries.
+/// The string is now a historical token, not a crate-name expression.
 pub fn mix_seed(top_seed: [u8; 32], idx: u32) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(top_seed);

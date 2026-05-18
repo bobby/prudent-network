@@ -27,7 +27,7 @@ use crate::aggregator::{TickReport, TickReportEvent};
 use crate::peer::{TransportEvent, TransportRegistry};
 use crate::runner::{TreeRunnerLike, TreeSnapshotLike};
 use crate::transport::{FrameSize, VirtualTransport};
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// Construction-time parameters for one simulated node.
 pub struct NodeActorConfig<R: TreeRunnerLike> {

@@ -6,8 +6,8 @@
 //! canonical four-keygen pipeline (Ed25519 → ML-DSA-44 → X25519 →
 //! ML-KEM-768). The pipeline itself — including the load-bearing
 //! RNG-consumption order and the L5 locked-vector canary — lives in
-//! [`prudent_identity::derive_keyset_from_seed`]. Do not duplicate its
-//! contract here: audit `prudent_identity::derive` before changing any
+//! [`prudent_core::derive_keyset_from_seed`]. Do not duplicate its
+//! contract here: audit `prudent_core::derive` before changing any
 //! keygen order.
 //!
 //! Wiring a bidirectional link is `wire_link(a, b, kind)` which clones
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use prudent_identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
+use prudent_core::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -322,7 +322,7 @@ where
 }
 
 /// Thin test-only shim: `mix_seed(top_seed, idx)` →
-/// [`prudent_identity::derive_keyset_from_seed`] → project to
+/// [`prudent_core::derive_keyset_from_seed`] → project to
 /// [`KeySetBytes`] + compute thumbprint. Retained for the unit tests
 /// below that pin the determinism + length invariants; production
 /// callers (`spawn_node`, `derive_directory`) inline the same call
@@ -341,7 +341,7 @@ fn derive_keyset(top_seed: [u8; 32], idx: u32) -> (PubkeyThumbprint, KeySetBytes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_identity::{
+    use prudent_core::{
         ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN, X25519_PUBKEY_LEN,
     };
 

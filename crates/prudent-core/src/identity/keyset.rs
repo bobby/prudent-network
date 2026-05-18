@@ -1,4 +1,4 @@
-//! Four-pubkey [`KeySetBytes`] and (under feature `derive-keys`)
+//! Four-pubkey [`KeySetBytes`] and (under feature `crypto`)
 //! [`KeySetTyped`].
 //!
 //! # Two shapes — both are public surface
@@ -7,7 +7,7 @@
 //!   `Vec<u8>` buffers in the canonical concatenation order. Every
 //!   consumer that does not call the keygen crates directly can hold
 //!   this shape.
-//! * [`KeySetTyped`] is gated behind `derive-keys` and holds the four
+//! * [`KeySetTyped`] is gated behind `crypto` and holds the four
 //!   crypto crates' verifying / public key types. It is the natural
 //!   shape for consumers that already parse keys through those crates.
 //!
@@ -27,7 +27,7 @@
 //! `typed_and_bytes_produce_identical_thumbprint` asserts this; it is
 //! the L15 invariant for the typed/bytes split.
 
-use crate::thumbprint::{PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, X25519_PUBKEY_LEN};
+use super::thumbprint::{PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, X25519_PUBKEY_LEN};
 
 /// The four-pubkey member identity as raw byte buffers, in the canonical
 /// concatenation order from `PROTOCOLS §4.1`.
@@ -53,7 +53,7 @@ impl KeySetBytes {
     ///
     /// Returns an error if any pubkey buffer has the wrong length
     /// (lesson L7). For keysets that were constructed inside this
-    /// crate's [`derive_keyset_from_seed`](crate::derive_keyset_from_seed)
+    /// module's [`derive_keyset_from_seed`](super::derive_keyset_from_seed)
     /// pipeline, the lengths are guaranteed correct; for keysets built
     /// by external code, the validation runs at the boundary.
     pub fn thumbprint(&self) -> Result<PubkeyThumbprint, ThumbprintError> {
@@ -62,10 +62,10 @@ impl KeySetBytes {
 }
 
 /// Four-pubkey member identity carrying the crypto crates' typed
-/// public/verifying-key structs. Only available with the `derive-keys`
+/// public/verifying-key structs. Only available with the `crypto`
 /// feature, because constructing these requires the underlying crypto
 /// crates to be in the dependency graph.
-#[cfg(feature = "derive-keys")]
+#[cfg(feature = "crypto")]
 #[derive(Clone)]
 pub struct KeySetTyped {
     /// Ed25519 verifying key.
@@ -78,7 +78,7 @@ pub struct KeySetTyped {
     pub mlkem: ml_kem::EncapsulationKey768,
 }
 
-#[cfg(feature = "derive-keys")]
+#[cfg(feature = "crypto")]
 impl KeySetTyped {
     /// Project to four byte buffers and compute the thumbprint.
     ///
@@ -98,10 +98,10 @@ impl KeySetTyped {
     }
 }
 
-#[cfg(feature = "derive-keys")]
+#[cfg(feature = "crypto")]
 impl From<&KeySetTyped> for KeySetBytes {
     fn from(typed: &KeySetTyped) -> Self {
-        use crate::thumbprint::{MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
+        use super::thumbprint::{MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
         use ml_kem::KeyExport as _;
         let ed25519: [u8; ED25519_PUBKEY_LEN] = typed.ed25519.to_bytes();
         let mldsa: Vec<u8> = typed.mldsa.encode().as_slice().to_vec();
@@ -120,8 +120,8 @@ impl From<&KeySetTyped> for KeySetBytes {
 
 #[cfg(test)]
 mod tests {
+    use super::super::thumbprint::{MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
     use super::*;
-    use crate::thumbprint::{MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
 
     #[test]
     fn bytes_thumbprint_matches_locked_vector() {
@@ -134,7 +134,7 @@ mod tests {
         let thumb = ks.thumbprint().expect("canonical lengths");
         assert_eq!(
             thumb.0,
-            crate::thumbprint::PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS
+            super::super::thumbprint::PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS
         );
     }
 
@@ -149,12 +149,12 @@ mod tests {
         assert!(ks.thumbprint().is_err());
     }
 
-    #[cfg(feature = "derive-keys")]
+    #[cfg(feature = "crypto")]
     #[test]
     fn typed_and_bytes_produce_identical_thumbprint() {
         // L15 canary: the typed and byte paths must produce the same
         // SHA-256 input for the same key material.
-        let typed = crate::derive_keyset_from_seed([42u8; 32]);
+        let typed = super::super::derive_keyset_from_seed([42u8; 32]);
         let from_typed: PubkeyThumbprint = typed.thumbprint();
         let bytes: KeySetBytes = KeySetBytes::from(&typed);
         let from_bytes: PubkeyThumbprint = bytes.thumbprint().expect("canonical lengths");

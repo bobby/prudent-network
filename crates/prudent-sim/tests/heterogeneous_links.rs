@@ -38,11 +38,11 @@
 
 use std::time::Duration;
 
-use prudent_sim_actor::aggregator::AggregatorConfig;
-use prudent_sim_actor::fleet::{Fleet, FleetConfig};
-use prudent_sim_actor::link::LinkKind;
-use prudent_sim_actor::runner::{StubTreeRunner, StubTreeRunnerConfig};
-use prudent_sim_actor::PubkeyThumbprint;
+use prudent_sim::aggregator::AggregatorConfig;
+use prudent_sim::fleet::{Fleet, FleetConfig};
+use prudent_sim::link::LinkKind;
+use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig};
+use prudent_sim::PubkeyThumbprint;
 
 fn zone_for(idx: u32) -> LinkKind {
     match idx {

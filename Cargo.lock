@@ -685,7 +685,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "prudent-identity"
+name = "prudent-core"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
@@ -700,7 +700,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "prudent-sim-actor"
+name = "prudent-sim"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -709,7 +709,7 @@ dependencies = [
  "clap",
  "hex",
  "humantime",
- "prudent-identity",
+ "prudent-core",
  "rand",
  "rand_chacha",
  "rand_core 0.6.4",

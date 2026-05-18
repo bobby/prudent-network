@@ -1,13 +1,13 @@
 [package]
-name        = "prudent-sim-actor"
+name        = "prudent-sim"
 version     = "0.1.0"
 edition     = "2021"
 rust-version = "1.85"
 license     = "Apache-2.0"
-description = "Actor-based simulator for the Prudent mesh: one tokio task per simulated node running real production code against a VirtualTransport. Default build uses tokio for parallel scale; RUSTFLAGS=\"--cfg madsim\" switches to madsim deterministic virtual-time replay."
+description = "Actor-based simulator for the Prudent mesh: one tokio task per simulated node running real production code against a VirtualTransport. Default build uses tokio for parallel scale; RUSTFLAGS=\"--cfg madsim\" switches to madsim deterministic virtual-time replay. (Renamed from `prudent-sim-actor` per ADR-0003.)"
 
 [lib]
-name = "prudent_sim_actor"
+name = "prudent_sim"
 path = "src/lib.rs"
 
 [[bin]]
@@ -21,14 +21,15 @@ default = ["cli"]
 cli = ["dep:clap", "dep:humantime", "dep:serde_json", "dep:tracing-subscriber", "dep:anyhow", "dep:hex"]
 
 [dependencies]
-# Identity primitives. The four-keygen pipeline + PubkeyThumbprint live
-# in `prudent-identity`; sim-actor pulls in the `derive-keys` feature so
-# `derive_keyset_from_seed` is available. The four crypto crates and
-# sha2 are NOT direct sim-actor deps anymore — they flow in transitively
-# via `prudent-identity` under the feature gate. See
-# `crates/identity/src/derive.rs` for the rand_core 0.6/0.10 split
-# discussion.
-prudent-identity = { path = "../identity", features = ["derive-keys"] }
+# Identity + algorithm primitives. The four-keygen pipeline +
+# PubkeyThumbprint live in `prudent-core::identity` (consolidated from
+# `prudent-identity` per ADR-0003); sim pulls in the `crypto` feature
+# so `derive_keyset_from_seed` is available. The four crypto crates and
+# sha2 are NOT direct sim deps anymore — they flow in transitively via
+# `prudent-core` under the feature gate. See
+# `crates/prudent-core/src/identity/derive.rs` for the rand_core 0.6/0.10
+# split discussion.
+prudent-core = { path = "../prudent-core", features = ["crypto"] }
 
 # `mix_seed` in `topology.rs` uses SHA-256 directly for the per-fixture
 # seed derivation; nothing else in sim-actor takes a hash. Pinned at the

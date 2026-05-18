@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use crate::fleet::Fleet;
 use crate::runner::TreeRunnerLike;
 use crate::transport::FrameSize;
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// Per-second event rates for the churn driver. Each rate is a Poisson
 /// λ — at λ=0.1 a kill event happens on average once every 10 seconds.

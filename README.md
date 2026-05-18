@@ -66,15 +66,15 @@ The data-plane novelty is more modest: Prudent Mesh is "Yggdrasil-with-conforman
 
 ## Current state
 
-Two Phase 0 crates have landed end-to-end:
+Two Phase 0 crates have landed end-to-end (consolidated per [ADR-0003](decisions/ADR-0003-crate-consolidation.md)):
 
-- **`crates/sim-actor`** — actor-based simulation framework. One tokio task per simulated node, each running real production code (currently a `StubTreeRunner`; real `mesh-routing-core::TreeRunner` slots in at Phase 1) against a `VirtualTransport` trait. Generic over `R: TreeRunnerLike`, so the framework survives the eventual real-runner landing without changes to actor / aggregator / fleet / transport / peer. Multi-node convergence verified to N=200 mesh-degree-32. 40 tests across unit + integration.
+- **`crates/prudent-sim`** (formerly `crates/sim-actor`) — actor-based simulation framework. One tokio task per simulated node, each running real production code (currently a `StubTreeRunner`; real `mesh-routing-core::TreeRunner` slots in at Phase 1) against a `VirtualTransport` trait. Generic over `R: TreeRunnerLike`, so the framework survives the eventual real-runner landing without changes to actor / aggregator / fleet / transport / peer. Multi-node convergence verified to N=200 mesh-degree-32. 40 tests across unit + integration.
 
-- **`crates/identity`** — typed `KeySet` + `PubkeyThumbprint` primitives. The locked all-zero-stand-ins thumbprint vector `0x8ce8ba8e726ee892…` is pinned as a `pub const` with an external Python witness in [`crates/identity/tests/witness_check.md`](crates/identity/tests/witness_check.md) per the cross-language conformance discipline. 15 tests with all-features.
+- **`crates/prudent-core`** (formerly `crates/identity`) — the no-I/O algorithms-and-wire-types layer. Today exposes the `identity` module (typed `KeySet` + `PubkeyThumbprint` primitives); future modules (`codec`, `crypto`, `address`, `credentials`, `status_list`, `capability`) sit alongside it. The locked all-zero-stand-ins thumbprint vector `0x8ce8ba8e726ee892…` is pinned as a `pub const` with an external Python witness in [`crates/prudent-core/tests/witness_check.md`](crates/prudent-core/tests/witness_check.md) per the cross-language conformance discipline. 15 tests with all-features.
 
 Plus the foundation: workspace `Cargo.toml` with the normative dependency pinset, `rust-toolchain.toml` at 1.85, `deny.toml` for cargo-deny Apache-2.0-compatible-only licence enforcement, and `.github/workflows/` carrying five workflows (Rust build/test with five lanes, CDDL schema validation, Rust ↔ Go conformance harness skeleton, security audit, plus a PR template).
 
-The next Phase 0 crate is `crates/crypto-primitives`, which will close [follow-up item #1](ROADMAP.md#43-phase-0-follow-up-items-discovered-during-landing) (secret-bundle return type for identity's `derive_keyset_from_seed`).
+The next Phase 0 module is `prudent_core::crypto`, which will close [follow-up item #1](ROADMAP.md#43-phase-0-follow-up-items-discovered-during-landing) (secret-bundle return type for `prudent_core::identity::derive_keyset_from_seed`).
 
 ## Build and test
 
@@ -88,11 +88,11 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 # Deterministic-simulation compile-check (runtime wiring is Phase 0.X work).
-RUSTFLAGS="--cfg madsim" cargo check -p prudent-sim-actor
+RUSTFLAGS="--cfg madsim" cargo check -p prudent-sim
 
 # Single-crate test runs.
-cargo test -p prudent-identity --all-features
-cargo test -p prudent-sim-actor
+cargo test -p prudent-core --all-features
+cargo test -p prudent-sim
 ```
 
 [`.github/workflows/rust.yml`](.github/workflows/rust.yml) is the canonical CI surface. Five lanes: tokio test, madsim compile-check, no-default-features, MSRV check (Rust 1.85), and doc build with `-D warnings`.
@@ -107,7 +107,7 @@ ADR conventions are in [`decisions/README.md`](decisions/README.md): one ADR per
 
 ## Provenance
 
-Prudent grew out of two prior design passes (codenames *sylvan* and *Reticulum v2*) that explored the same problem space at smaller scope. Those projects surfaced the 24 lessons distilled in [`ROADMAP.md §2`](ROADMAP.md#2-lessons-learned-from-prior-work). Sylvan is the *lesson source*, not the *code source*: a portion of `crates/sim-actor` ports patterns proven at the 1k-node convergence regime in sylvan's Phase 5.3 work; all wire-format and protocol surface starts fresh against Prudent's specs.
+Prudent grew out of two prior design passes (codenames *sylvan* and *Reticulum v2*) that explored the same problem space at smaller scope. Those projects surfaced the 24 lessons distilled in [`ROADMAP.md §2`](ROADMAP.md#2-lessons-learned-from-prior-work). Sylvan is the *lesson source*, not the *code source*: a portion of `crates/prudent-sim` ports patterns proven at the 1k-node convergence regime in sylvan's Phase 5.3 work; all wire-format and protocol surface starts fresh against Prudent's specs.
 
 ## License
 

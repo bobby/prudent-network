@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::link::LinkKind;
 use crate::runner::TreeSnapshotLike;
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// CSV header for the optional `csv_out` sink.
 const CSV_HEADER: &str = "elapsed_ms,active_nodes,distinct_roots,reports_received\n";

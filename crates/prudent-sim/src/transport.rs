@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::link::{LinkKind, LinkParams};
 use crate::peer::{PeerTransport, TransportError, TransportEvent, TransportRegistry};
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// One half of a wired link. Held inside `VirtualTransport`'s internal
 /// per-peer table (keyed by peer thumbprint). The `tx` is a clone of

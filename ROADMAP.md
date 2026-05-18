@@ -97,47 +97,56 @@ Key properties:
 
 ## 3. Crate and repository layout
 
+Per `decisions/ADR-0003-crate-consolidation.md`, prudent ships **six Rust crates** grouped by deployable artifact, plus the sibling Go workspace. The earlier per-concern 25-crate layout (one crate per protocol module) was sylvan-shaped and incurred coordination cost that did not match prudent's deployment model — see ADR-0003 §"Context" for the rationale and alternatives.
+
 ```
 prudent/
 ├── ADMISSION.md
 ├── MESH_ROUTING.md
 ├── PROTOCOLS.md
 ├── ROADMAP.md                           (this file)
-├── research/                            (downloaded reference papers, see §7)
+├── research/                            (downloaded reference papers, see §10)
 ├── spec/
 │   ├── cddl/                            (normative wire contracts)
 │   ├── vectors/                         (conformance test vectors)
 │   └── registry/                        (capability scopes, COSE codepoints)
 ├── decisions/                           (ADR-NNNN.md per spec)
 └── crates/
-    ├── codec-cbor/                      (strict dCBOR — L2, L3)
-    ├── codec-cose/                      (COSE_Sign / COSE_Sign1, hybrid envelope — L4)
-    ├── crypto-primitives/               (Ed25519, ML-DSA-44/65, X25519, ML-KEM-768 — L10)
-    ├── crypto-hybrid/                   (hybrid sign/verify, stripping defence — L4)
-    ├── identity/                        (KeySet, pubkey_thumbprint — L15)
-    ├── address/                         (RFC 4193 IID + ORCHIDv2 + CGA Sec)
-    ├── credentials/                     (VC, X-Site TC, RAC, Capability Delta, Federation Group)
-    ├── status-list/                     (Bitstring Status List 2025 + bucket rollover)
-    ├── transparency/                    (Rekor v2 client, inclusion proofs, STH cache)
-    ├── disaster/                        (Disaster Mode wire types and log chain)
-    ├── did-resolver/                    (did:web + did.json.sig + service lookup)
-    ├── oid4vci/                         (Pre-Authorized Code Flow + offline offer)
-    ├── admission-core/                  (verifier state machine, status + chain caching)
-    ├── admission-agent-nebula/          (Nebula CA driver)
-    ├── admission-agent-yggdrasil/       (Yggdrasil allowlist driver)
-    ├── admission-agent-meshcore/        (LoRa group PSK rotation)
-    ├── admission-agent-tor/             (Tor v3 client auth keys)
-    ├── mesh-routing-core/               (tree coord, root election, peer advert, forwarding)
-    ├── mesh-routing-quic/               (QUIC + hybrid TLS handshake — L16)
-    ├── mesh-routing-aem/                (anti-entropy: PinSketch + Negentropy — L13)
-    ├── mesh-routing-bootstrap/          (mDNS + static + admission-served bootstrap)
-    ├── mesh-routing-trust/              (TOFU + admission-integration mode — L8, L9)
-    ├── sim-actor/                       (actor sim framework, madsim/tokio dual-mode — L18)
-    ├── conformance/                     (vector loader, byte-equality harness — L5, L6)
-    └── reference-impl-go/               (second implementation, separate workspace)
+    ├── prudent-core/                    no-I/O algorithms + wire types + identity
+    │   ├── src/codec/{cbor,cose}.rs     strict dCBOR + COSE hybrid envelope — L1–L4
+    │   ├── src/crypto/{primitives,hybrid}.rs  Ed25519 / ML-DSA / X25519 / ML-KEM
+    │   │                                + 5-case hybrid cross-verify — L6, L10
+    │   ├── src/identity/                KeySet + PubkeyThumbprint — L15
+    │   ├── src/address/                 RFC 4193 IID + ORCHIDv2 + CGA Sec
+    │   ├── src/credentials/             VC, X-Site TC, RAC, Capability Delta,
+    │   │                                Federation Group wire types
+    │   ├── src/status_list/             Bitstring Status List 2025 + bucket math
+    │   └── src/capability/              ACE-OAuth scope grammar
+    ├── prudent-admission/               control-plane runtime
+    │   ├── src/verifier/                verifier state machine, status + chain caching
+    │   ├── src/issuer/oid4vci/          Pre-Authorized Code Flow + offline offer
+    │   ├── src/transparency/            Rekor v2 client, inclusion proofs, STH cache
+    │   ├── src/disaster/                Disaster Mode wire types + local log chain
+    │   ├── src/did_resolver/            did:web + did.json.sig + service lookup
+    │   └── src/agents/{nebula,yggdrasil,meshcore,tor}/  feature-gated consumer drivers
+    ├── prudent-mesh/                    data-plane runtime
+    │   ├── src/routing/                 tree coord, root election, peer advert, forwarding
+    │   ├── src/quic/                    QUIC + hybrid TLS handshake — L16
+    │   ├── src/aem/                     anti-entropy: PinSketch + Negentropy — L13
+    │   ├── src/bootstrap/               mDNS + static + admission-served
+    │   └── src/trust/                   TOFU + admission-integration — L8, L9
+    ├── prudent-sim/                     actor sim framework, madsim/tokio dual-mode — L18
+    ├── prudent-conformance/             vector loader + byte-equality harness — L5, L6
+    ├── rbsr/                            Negentropy (Apache-2.0 OR MIT; extractable
+    │                                    per NEGENTROPY.md)
+    └── reference-impl-go/               second implementation, sibling Go workspace
 ```
 
 The Go second implementation (`reference-impl-go/`) is intentionally a sibling workspace, not a sub-module: it lives in the same repo to make conformance-vector PRs atomic across the two implementations, but builds independently.
+
+**Feature-flag posture.** `prudent-core`'s `crypto` feature (default on) toggles the heavy PQ deps so parser-only consumers and the `--no-default-features` CI lane (L22) stay cheap. `prudent-admission`'s `agent-{nebula,yggdrasil,meshcore,tor}` features each opt into one consumer driver — a Nebula-only deployment compiles only the Nebula agent. See ADR-0003 §"Feature-flag posture" for the full matrix.
+
+**L15 enforcement.** Identity, addressing, credentials, COSE envelopes, and status-list math all live in `prudent-core` as siblings — drift between admission and mesh on the four-pubkey concatenation order, HKDF salt, or thumbprint hash function would require editing files in one directory, not coordinating four crate releases. ADR-0003 §"Grouping rationale" walks through why this matters more than per-concern semver granularity.
 
 ## 4. Phase 0: Foundations
 
@@ -145,42 +154,49 @@ Goal: every primitive crate has its CDDL schema, locked test vectors, and round-
 
 ### 4.1 Deliverables
 
-| Item | Owner crate | Gate |
-|------|-------------|------|
-| dCBOR encoder/decoder, strict subset | `codec-cbor` | Round-trip vectors against dcbor-py |
-| COSE_Sign / COSE_Sign1 with hybrid envelope rejection | `codec-cose` | Stripping-attack negative vectors fail |
-| Ed25519, ML-DSA-44, ML-DSA-65 wrappers with zeroize | `crypto-primitives` | NIST KAT vectors |
-| X25519, ML-KEM-768 wrappers | `crypto-primitives` | NIST KAT vectors |
-| Hybrid sign/verify (both algs required) | `crypto-hybrid` | 5-case cross-verify (L6) |
-| `KeySet` and `pubkey_thumbprint` (PROTOCOLS §4.1) | `identity` | Byte-exact thumbprint vector |
-| RFC 4193 IID derivation | `address` | 20 known-key → known-address vectors |
-| Capability scope grammar (ACE-OAuth subset) | `credentials` | Parse/serialize negative vectors |
+Per ADR-0003, Phase-0 deliverables are **modules within `prudent-core`** rather than separate crates. The byte-level conformance gates are unchanged.
+
+| Item | Owner module | Gate |
+|------|--------------|------|
+| dCBOR encoder/decoder, strict subset | `prudent_core::codec::cbor` | Round-trip vectors against dcbor-py |
+| COSE_Sign / COSE_Sign1 with hybrid envelope rejection | `prudent_core::codec::cose` | Stripping-attack negative vectors fail |
+| Ed25519, ML-DSA-44, ML-DSA-65 wrappers with zeroize | `prudent_core::crypto::primitives` | NIST KAT vectors |
+| X25519, ML-KEM-768 wrappers | `prudent_core::crypto::primitives` | NIST KAT vectors |
+| Hybrid sign/verify (both algs required) | `prudent_core::crypto::hybrid` | 5-case cross-verify (L6) |
+| `KeySet` and `pubkey_thumbprint` (PROTOCOLS §4.1) | `prudent_core::identity` **[landed]** | Byte-exact thumbprint vector |
+| RFC 4193 IID derivation | `prudent_core::address` | 20 known-key → known-address vectors |
+| Capability scope grammar (ACE-OAuth subset) | `prudent_core::capability` | Parse/serialize negative vectors |
 | CDDL schemas for all v1 wire types | `spec/cddl/` | `cddl` tool validates every locked vector |
+| Conformance harness skeleton (vector loader + byte-equality) | `prudent-conformance` crate | Loads at least one positive vector under both Rust + Go |
 | Initial ADRs (0001–0010) | `decisions/` | Each non-obvious decision in §3 has one |
 
 ### 4.2 Exit criteria
 
-- All Phase-0 crates pass `cargo test --release` *and* `RUSTFLAGS="--cfg madsim" cargo test --release` (no protocol logic runs under madsim yet — but the build mode is wired and CI green from day one, L18).
-- `cargo test --no-default-features` green for every crate (L22).
-- The two-implementation gate has working harness skeleton: vector loader + byte-equality harness in `conformance/`, and `reference-impl-go/codec-cbor` parses at least one vector (L5).
+- `prudent-core` and `prudent-sim` pass `cargo test --release` *and* `RUSTFLAGS="--cfg madsim" cargo test --release` (no protocol logic runs under madsim yet — but the build mode is wired and CI green from day one, L18).
+- `cargo test --workspace --no-default-features` green (L22), including `prudent-core --no-default-features` as the parser-only build.
+- The two-implementation gate has working harness skeleton: vector loader + byte-equality harness in `prudent-conformance`, and `reference-impl-go/codec-cbor` (or its Go-side equivalent module) parses at least one vector (L5).
 - Zeroize feature flags audited on all PQ crates (L10).
+- `prudent-core` `no_std + alloc` migration complete (ADR-0003 §"Negative consequences").
 
 Phase 0 is foundation, not protocol. Resist the temptation to start admission state machines before the byte-level conformance harness is green.
 
 ### 4.3 Phase 0 follow-up items (discovered during landing)
 
-Items surfaced while landing sim-actor (Phase 0.A through 0.C), the two review-followup passes that closed seventeen items between them, and `crates/identity`. Each names the target gate that closes it.
+Items surfaced while landing sim-actor (Phase 0.A through 0.C), the two review-followup passes that closed seventeen items between them, `crates/identity`, and the Phase-0.D crate consolidation (ADR-0003). Each names the target gate that closes it.
 
 | Item | Origin | Target | Status |
 |------|--------|--------|--------|
-| **Secret-bundle return type for `prudent_identity::derive_keyset_from_seed`** | identity port; ADR-0002 §1 pseudocode promised `(KeySetTyped, SecretKeyBundle)` | Before `mesh-routing-core` ships its first signed `PeerAdvertisement`/`RootAnnouncement` (Phase 1). Must derive `ZeroizeOnDrop` on every secret-key field (L10). | OPEN |
+| **Secret-bundle return type for `prudent_core::identity::derive_keyset_from_seed`** | identity port; ADR-0002 §1 pseudocode promised `(KeySetTyped, SecretKeyBundle)` | Before `prudent_mesh::routing` ships its first signed `PeerAdvertisement`/`RootAnnouncement` (Phase 1). Must derive `ZeroizeOnDrop` on every secret-key field (L10). Closes alongside the `prudent_core::crypto` module landing. | OPEN |
 | **Madsim runtime wiring (Phase 0.X)** | first review followup — the `[patch.crates-io]` approach claimed in ADR-0001 doesn't work (cargo semver enforcement; `madsim-tokio 0.2.x` is not semver-compatible with `tokio 1.x`). Supported pattern is per-crate `[target.'cfg(madsim)'.dependencies]` + `#[madsim::test]` migration | Phase 0 close (before Phase 1 brings new actor-sim scenarios into the dependency surface). Until then `RUSTFLAGS="--cfg madsim"` is a compile-check only, not a deterministic-runtime lane | OPEN |
 | **Madsim prose-doc cleanup across CLAUDE / ROADMAP / ADR-0001 / ADR-0002** | the review passes cleaned `Cargo.toml`, `.github/workflows/rust.yml`, `lib.rs`, and the `aggregator.rs` `wall_ms` doc. Prose docs still claim deterministic-runtime semantics | Same gate as the madsim wiring fix above — when Phase 0.X lands, the prose either matches the runtime reality or the deferral is honest | OPEN |
-| **MESH_ROUTING §3.4 ghost-root re-election freshness signal** | sim-actor Phase 0.B Stub protocol exhibited a ghost-root gossip cascade; MESH_ROUTING §3.4 admits PeerAdvertisements (signed by peer, not root) as freshness signals and inherits the same dynamic | First `mesh-routing-core` ADR (Phase 1). Three options on the table: (A) only RootAnnouncements reset timer with peer-forwarding intact; (B) PeerAdvertisements embed signed RootAnnouncement; (C) Yggdrasil v0.5 forwarding semantics by normative reference | OPEN |
-| **L5 external-witness format for the locked `pubkey_thumbprint` vector** | identity port — the witness lives in `crates/identity/tests/witness_check.md` as a replayable shell command; should generalise to a CI hook that re-derives the constant from a Python source on every push | Phase 0 conformance-harness work (alongside the two-implementation Go side) | OPEN |
-| **Pre-Phase-1 `crypto-primitives` crate** | needed to land the secret-bundle return type for identity, and also the L4 hybrid envelope discipline at the right layer | Phase 0.D | NEXT |
+| **MESH_ROUTING §3.4 ghost-root re-election freshness signal** | sim-actor Phase 0.B Stub protocol exhibited a ghost-root gossip cascade; MESH_ROUTING §3.4 admits PeerAdvertisements (signed by peer, not root) as freshness signals and inherits the same dynamic | First `prudent_mesh::routing` ADR (Phase 1). Three options on the table: (A) only RootAnnouncements reset timer with peer-forwarding intact; (B) PeerAdvertisements embed signed RootAnnouncement; (C) Yggdrasil v0.5 forwarding semantics by normative reference | OPEN |
+| **L5 external-witness format for the locked `pubkey_thumbprint` vector** | identity port — the witness lives in `crates/prudent-core/tests/witness_check.md` as a replayable shell command; should generalise to a CI hook that re-derives the constant from a Python source on every push | Phase 0 conformance-harness work (lands with `prudent-conformance`, alongside the two-implementation Go side) | OPEN |
+| **`prudent_core::crypto::primitives` + `crypto::hybrid` modules** | Phase 0.D landing — needed for the secret-bundle return type, the L4 hybrid envelope discipline at the right layer, and the 5-case cross-verify (L6) | Phase 0.E | NEXT |
+| **`prudent-core` no_std + alloc migration** | ADR-0003 §"Negative consequences" — `prudent-core` ships as `std` today; the `no_std + alloc` target stays the design intent for embedded consumers (LoRa gateways via MeshCore). Re-pin `sha2`, `dcbor`, `coset`, `zeroize`, `hkdf` with `default-features = false`; gate `std`-requiring surface behind a `std` feature; verify PQ deps compile under `no_std + alloc` | Phase 0 close. Module structure already supports the migration | OPEN |
+| **`prudent-conformance` crate creation** | ADR-0003 §"Implementation notes" — nothing to consolidate yet; the harness crate is created when the first `prudent_core::codec` module lands and produces a vector worth loading | Phase 0.E (alongside `codec::cbor`) | OPEN |
+| **CI matrix: per-crate `--no-default-features` builds and per-agent-feature builds for `prudent-admission`** | ADR-0003 §"Residual risks" — with consumer agents as features rather than crates (L22) feature unification becomes more important to test | Phase 0 close for the `prudent-core` no-default-features lane; per-agent expansion lands during Phase 1A as the agents land | OPEN |
 
-The OPEN rows are good entry points for first contributions; converting them to repository issues with the same five descriptions is a small, useful starter task in its own right.
+The OPEN rows are good entry points for first contributions; converting them to repository issues with the same descriptions is a small, useful starter task in its own right.
 
 ## 5. Phase 1: Admission Layer ships first
 
@@ -188,28 +204,28 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 
 ### 5.1 Sub-phases
 
-**1A — Verifier core**
-- `credentials` (VC + X-Site TC + RAC types)
-- `status-list` (bucket + snapshot + mutation feed)
-- `transparency` (Rekor v2 client, STH cache, inclusion verification)
-- `did-resolver` (did:web fetch, `did.json.sig` validation, service entry lookup)
-- `admission-core` verifier state machine with full revocation + chain validation
+**1A — Verifier core** (modules in `prudent-core` + `prudent-admission`)
+- `prudent_core::credentials` (VC + X-Site TC + RAC wire types)
+- `prudent_core::status_list` (bucket + snapshot + mutation feed)
+- `prudent_admission::transparency` (Rekor v2 client, STH cache, inclusion verification)
+- `prudent_admission::did_resolver` (did:web fetch, `did.json.sig` validation, service entry lookup)
+- `prudent_admission::verifier` state machine with full revocation + chain validation
 - **Gate:** end-to-end positive + 50 negative vectors pass; stripping attacks rejected at type level (L4); adversary size caps in place (L7); chain capability subsetting enforced (L8).
 
-**1B — Issuer core** (overlaps 1A)
-- `oid4vci` Pre-Authorized Code Flow issuance
+**1B — Issuer core** (overlaps 1A — modules in `prudent-admission`)
+- `prudent_admission::issuer::oid4vci` Pre-Authorized Code Flow issuance
 - Offline Credential Offer wire path
-- Disaster Mode local-quorum issuance (`disaster` crate)
+- Disaster Mode local-quorum issuance (`prudent_admission::disaster`)
 - Capability Delta issuance
 - Re-Affirmation challenge-response server (3-message flow per `ADMISSION.md §7`)
 - **Gate:** OID4VCI interop with at least one third-party wallet (walt.id reference); offline-offer QR round-trip; Disaster log → Rekor batch retroactive submission validated end-to-end (L11 metrics for partition events).
 
-**1C — Consumer agents**
-- `admission-agent-nebula` (drives Nebula CA from VC state)
-- `admission-agent-yggdrasil` (allowlist driver)
-- `admission-agent-meshcore` (LoRa group PSK rotation; gateway driver)
-- `admission-agent-tor` (v3 client auth key issuance)
-- **Gate:** each agent validated against the upstream tool's existing test suite; revocation propagation latency p95 < 60s within a federation; a 5-Site federation runs in a test harness for 7 days continuous.
+**1C — Consumer agents** (feature-gated modules under `prudent_admission::agents` per ADR-0003)
+- `prudent_admission::agents::nebula` (feature `agent-nebula`) — drives Nebula CA from VC state
+- `prudent_admission::agents::yggdrasil` (feature `agent-yggdrasil`) — allowlist driver
+- `prudent_admission::agents::meshcore` (feature `agent-meshcore`) — LoRa group PSK rotation; gateway driver
+- `prudent_admission::agents::tor` (feature `agent-tor`) — v3 client auth key issuance
+- **Gate:** each agent validated against the upstream tool's existing test suite; revocation propagation latency p95 < 60s within a federation; a 5-Site federation runs in a test harness for 7 days continuous; CI per-feature-flag build matrix green (L22, ADR-0003 §"Residual risks").
 
 **1D — Federation and operations**
 - X-Site Trust Credential issuance + push/pull chain discovery
@@ -221,11 +237,11 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 
 ### 5.2 Phase 1 testing pattern
 
-- **Unit:** every credential type round-trips through `codec-cbor` + `codec-cose` with byte equality.
+- **Unit:** every credential type round-trips through `prudent_core::codec::cbor` + `prudent_core::codec::cose` with byte equality.
 - **Integration:** end-to-end OID4VCI issuance + verifier acceptance + revocation + Re-Affirmation, all through the production API (L12).
-- **Simulation:** `sim-actor` runs 100-Site, 10k-member federations under madsim with seed-driven Site outages, partition events, and Disaster Mode declarations. Each seed is a deterministic regression (L18).
+- **Simulation:** `prudent-sim` runs 100-Site, 10k-member federations under madsim with seed-driven Site outages, partition events, and Disaster Mode declarations. Each seed is a deterministic regression (L18).
 - **Negative:** the `spec/vectors/negative/` set is comprehensive; stripping-attack, non-canonical, expired, revoked, replayed-nonce, stale-STH, cross-Site chain break — every category from `ADMISSION.md §12.2` has 10+ vectors and the test harness rejects all of them.
-- **Conformance gate:** `cargo test -p conformance` runs the full vector set across both Rust and Go implementations; PR cannot merge unless byte-identical.
+- **Conformance gate:** `cargo test -p prudent-conformance` runs the full vector set across both Rust and Go implementations; PR cannot merge unless byte-identical.
 
 ## 6. Phase 2: Mesh Routing ships in TOFU mode
 
@@ -233,27 +249,27 @@ Goal: deployable mesh routing without admission-layer integration. Per `PROTOCOL
 
 ### 6.1 Sub-phases
 
-**2A — Address and identity**
-- `address` crate finalised (RFC 4193 IID, ORCHIDv2 option, CGA Sec ≥ 3 option)
+**2A — Address and identity** (modules in `prudent-core`)
+- `prudent_core::address` finalised (RFC 4193 IID, ORCHIDv2 option, CGA Sec ≥ 3 option)
 - Cross-binding validation: derive expected IPv6 from `KeySet`, compare with QUIC peer address (L15)
 - **Gate:** address derivation vectors round-trip; explicit cross-protocol binding test (admission VC → mesh address).
 
-**2B — Routing primitive**
-- `mesh-routing-core`: TreeCoordinate, RootAnnouncement, PeerAdvertisement, root election with sequence + epoch
+**2B — Routing primitive** (modules in `prudent-mesh`)
+- `prudent_mesh::routing`: TreeCoordinate, RootAnnouncement, PeerAdvertisement, root election with sequence + epoch
 - Greedy + snake forwarding decisions
 - Root grinding detection (operator alert on >10 re-elections/hour per `MESH_ROUTING.md §6.4`)
 - Tier-aware peer selection policy from day one (L14)
 - **Gate:** 100-node madsim convergence in <60s; root-grinding detector fires on adversarial seed; snake fallback exercised on coordinate-collision seed.
 
 **2C — Transport**
-- `mesh-routing-quic` on `quinn` with TLS 1.3 hybrid handshake (X25519+ML-KEM-768)
+- `prudent_mesh::quic` on `quinn` with TLS 1.3 hybrid handshake (X25519+ML-KEM-768)
 - Self-signed end-entity certificate with IPv6 address as Subject CN
 - Hybrid signature verification (Ed25519 + ML-DSA-44 both required)
 - Connection migration validated under simulated path flap
 - **Gate:** QUIC handshake transcripts in `spec/vectors/interop/` byte-match across Rust + Go; migration p99 < 2× steady-state RTT.
 
 **2D — Anti-entropy and DoS**
-- `mesh-routing-aem`: PinSketch (`minisketch-rs`) + Negentropy
+- `prudent_mesh::aem`: PinSketch (`minisketch-rs`) + Negentropy (via the separate `rbsr` crate)
 - **Negentropy in Rust:** a maintained MIT-licensed crate exists (`yukibtc/rust-negentropy`), but its C++-idiom API and lack of Prudent-discipline size caps make a from-spec build the right call. We publish as the `rbsr` crate (Apache-2.0 OR MIT dual), with byte-for-byte conformance vectors captured from Hoyte's C++ reference at a pinned commit. Build inside `crates/rbsr/`; extract to standalone repo at Phase-2D exit. See `NEGENTROPY.md` for the full scoping.
 - Schedule + backoff per `MESH_ROUTING.md §6.3`
 - Cuckoo-filter FPR demerit (`MESH_ROUTING.md §6.4`)

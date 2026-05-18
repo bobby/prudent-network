@@ -9,8 +9,8 @@
 
 use std::time::Duration;
 
-use prudent_sim_actor::fleet::{Fleet, FleetConfig};
-use prudent_sim_actor::runner::{StubTreeRunner, StubTreeRunnerConfig};
+use prudent_sim::fleet::{Fleet, FleetConfig};
+use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig};
 
 #[tokio::test]
 async fn one_node_spawn_tick_shutdown() {

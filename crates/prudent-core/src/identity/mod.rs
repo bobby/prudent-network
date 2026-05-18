@@ -1,6 +1,6 @@
-//! Identity primitives for Prudent.
+//! Four-pubkey hybrid identity surface for Prudent.
 //!
-//! This crate owns the four-key hybrid identity surface:
+//! This module owns:
 //!
 //! * [`PubkeyThumbprint`] — the 32-byte SHA-256 over the canonical
 //!   four-pubkey concatenation defined in `PROTOCOLS §4.1`. This is the
@@ -9,10 +9,10 @@
 //!   and the peer-advertisement ID all derive from the same value.
 //! * [`KeySetBytes`] — the wire-format-equivalent four-pubkey shape that
 //!   every consumer needs. No keygen-crate dependency on this path.
-//! * [`KeySetTyped`] (feature `derive-keys`) — typed wrappers around the
+//! * [`KeySetTyped`] (feature `crypto`) — typed wrappers around the
 //!   underlying crypto crates, available when the consumer already
 //!   operates on parsed pubkeys.
-//! * [`derive_keyset_from_seed`] (feature `derive-keys`) — deterministic
+//! * [`derive_keyset_from_seed`] (feature `crypto`) — deterministic
 //!   four-keygen pipeline driven by a single `ChaCha20Rng`.
 //!
 //! # The canonical pubkey concatenation order (`PROTOCOLS §4.1`)
@@ -32,12 +32,14 @@
 //! # Source pedigree
 //!
 //! Extracted from `crates/sim-actor/src/identity_stub.rs` at Phase 0.A's
-//! close (sim-actor commit `2a443bf`). The stub carried raw pubkey bytes
-//! because the four crypto crates split across two `rand_core` trait
-//! versions and the keygen call site lived in sim-actor itself. Now that
-//! the keygen pipeline is concentrated here behind the `derive-keys`
-//! feature, the typed surface lives alongside the byte surface without
-//! forcing the split onto downstream verifiers.
+//! close (sim-actor commit `2a443bf`); promoted from a standalone
+//! `prudent-identity` crate into a [`crate`] module at Phase 0.D's
+//! crate consolidation (ADR-0003, 2026-05-18). The stub carried raw
+//! pubkey bytes because the four crypto crates split across two
+//! `rand_core` trait versions and the keygen call site lived in
+//! sim-actor itself. Now that the keygen pipeline is concentrated here
+//! behind the `crypto` feature, the typed surface lives alongside the
+//! byte surface without forcing the split onto downstream verifiers.
 //!
 //! # `Zeroize` posture (lesson L10)
 //!
@@ -45,7 +47,7 @@
 //! only** — there is no `Zeroize` derive on either, by design.
 //!
 //! Secret-key material (`SigningKey`, `StaticSecret`, `DecapsulationKey`)
-//! is **not** carried by this crate's public surface in Phase 0. Inside
+//! is **not** carried by this module's public surface in Phase 0. Inside
 //! [`derive_keyset_from_seed`] the secret keys are constructed
 //! transiently, their public projections are captured, and the secret
 //! material drops out of scope at function exit — relying on the
@@ -65,7 +67,7 @@ pub use thumbprint::{
     PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS, X25519_PUBKEY_LEN,
 };
 
-#[cfg(feature = "derive-keys")]
+#[cfg(feature = "crypto")]
 pub use derive::derive_keyset_from_seed;
-#[cfg(feature = "derive-keys")]
+#[cfg(feature = "crypto")]
 pub use keyset::KeySetTyped;

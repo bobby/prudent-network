@@ -53,7 +53,7 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::peer::{TransportEvent, TransportRegistry};
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// One simulated node's runtime. Sim-actor's [`super::actor::NodeActor`]
 /// owns one of these and pushes events into its mailbox; the runner

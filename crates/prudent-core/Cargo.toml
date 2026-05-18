@@ -1,22 +1,24 @@
 [package]
-name         = "prudent-identity"
+name         = "prudent-core"
 version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.85"
 license      = "Apache-2.0"
-description  = "Identity primitives for Prudent: four-key hybrid KeySet (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768) and PubkeyThumbprint = SHA-256 over the canonical four-pubkey concatenation per PROTOCOLS §4.1."
+description  = "Algorithms, primitives, and wire types for Prudent — the no-I/O algorithm-and-types layer consumed by both prudent-admission and prudent-mesh. Owns the four-pubkey hybrid identity (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768) and the PubkeyThumbprint that anchors PROTOCOLS §4.1 cross-protocol binding (lesson L15)."
 
 [lib]
-name = "prudent_identity"
+name = "prudent_core"
 path = "src/lib.rs"
 
 [features]
-default = []
-# `derive-keys` pulls the four keygen crates and exposes a deterministic
-# generator from a ChaCha20Rng. Off by default so wire-format / verifier
-# consumers don't need the keygen tail. Sim-actor opts in; future
-# admission verifiers that hold only public-key bytes do not.
-derive-keys = [
+default = ["crypto"]
+# `crypto` pulls the four keygen crates and exposes the deterministic
+# four-keygen pipeline (`derive_keyset_from_seed`) plus the typed
+# `KeySetTyped` shape. Off → parser-only / wire-format-only consumers
+# get `KeySetBytes` and `PubkeyThumbprint` without dragging in the heavy
+# PQ deps. ADR-0003 §"Feature-flag posture". The `--no-default-features`
+# CI lane (L22) stays green with this off.
+crypto = [
     "dep:ed25519-dalek",
     "dep:ml-dsa",
     "dep:x25519-dalek",
@@ -29,7 +31,7 @@ derive-keys = [
 sha2    = { workspace = true }
 zeroize = { workspace = true }
 
-# Keygen surface gated behind the `derive-keys` feature.
+# Keygen surface gated behind the `crypto` feature.
 # Note (ADR-0002 §8 amendment + DEPENDENCIES.md §4): the four crypto crates
 # split across `rand_core 0.6` (ed25519-dalek + x25519-dalek) and
 # `rand_core 0.10` (ml-dsa + ml-kem). `rand_core` is deliberately NOT in

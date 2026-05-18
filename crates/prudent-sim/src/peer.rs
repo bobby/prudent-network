@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use prudent_identity::PubkeyThumbprint;
+use prudent_core::PubkeyThumbprint;
 
 /// Inbound transport event delivered to a [`super::runner::TreeRunnerLike`]
 /// via its mailbox. Generic over the runner-chosen frame type so the

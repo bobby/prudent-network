@@ -29,11 +29,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use prudent_sim_actor::link::{LatencyDist, LinkKind, LinkParams};
-use prudent_sim_actor::peer::{PeerTransport, TransportError, TransportEvent, TransportRegistry};
-use prudent_sim_actor::runner::StubFrame;
-use prudent_sim_actor::transport::VirtualTransport;
-use prudent_sim_actor::PubkeyThumbprint;
+use prudent_sim::link::{LatencyDist, LinkKind, LinkParams};
+use prudent_sim::peer::{PeerTransport, TransportError, TransportEvent, TransportRegistry};
+use prudent_sim::runner::StubFrame;
+use prudent_sim::transport::VirtualTransport;
+use prudent_sim::PubkeyThumbprint;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 

@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/identity",
-    "crates/sim-actor",
+    "crates/prudent-core",
+    "crates/prudent-sim",
 ]
 
 [workspace.package]

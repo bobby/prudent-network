@@ -1,4 +1,4 @@
-//! Deterministic four-keygen pipeline (feature `derive-keys`).
+//! Deterministic four-keygen pipeline (feature `crypto`).
 //!
 //! The single entry point [`derive_keyset_from_seed`] takes a 32-byte
 //! seed, instantiates a `ChaCha20Rng` from it, and drives all four
@@ -17,7 +17,7 @@
 //! **Order is load-bearing.** Any reordering — or any keygen drawing
 //! fewer / more bytes than listed — produces a different RNG state and
 //! therefore a different thumbprint. The locked vector
-//! [`PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS`](crate::PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS)
+//! [`PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS`](super::PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS)
 //! catches the *concatenation-order* error; this module's source comment
 //! is the only place where the *RNG-consumption order* is normative. The
 //! `derive_from_seed_is_deterministic` unit test pins a known seed →
@@ -35,13 +35,13 @@
 //! workspace pin (DEPENDENCIES.md §4, lesson L10) so the secret bytes
 //! zero out on drop.
 
-#![cfg(feature = "derive-keys")]
+#![cfg(feature = "crypto")]
 
 use ml_dsa::Keypair as _;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
-use crate::keyset::KeySetTyped;
+use super::keyset::KeySetTyped;
 
 /// Drive the deterministic four-keygen pipeline from a 32-byte seed.
 ///
@@ -96,11 +96,11 @@ pub fn derive_keyset_from_seed(seed: [u8; 32]) -> KeySetTyped {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::keyset::KeySetBytes;
-    use crate::thumbprint::{
+    use super::super::keyset::KeySetBytes;
+    use super::super::thumbprint::{
         ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN, X25519_PUBKEY_LEN,
     };
+    use super::*;
 
     #[test]
     fn derive_from_seed_is_deterministic() {

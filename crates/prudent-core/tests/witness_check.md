@@ -48,8 +48,10 @@ circularity loop.
 
 This vector was originally pinned in `crates/sim-actor/src/identity_stub.rs`
 during the sim-actor Phase 0.A landing (2026-05-17). The constant moved
-verbatim to this crate when `identity_stub` was extracted into
-`crates/identity/`. Its value MUST NOT change across that move or any
-subsequent — the algorithm (SHA-256 over the four-pubkey concatenation)
-and the inputs (2560 zero bytes) are byte-identical, and the constant is
-the cross-language conformance canary per L5.
+verbatim to `crates/identity/` when `identity_stub` was extracted, then
+again to `crates/prudent-core/src/identity/` at the Phase-0.D crate
+consolidation (ADR-0003, 2026-05-18). Its value MUST NOT change across
+any of those moves or any subsequent — the algorithm (SHA-256 over the
+four-pubkey concatenation) and the inputs (2560 zero bytes) are
+byte-identical, and the constant is the cross-language conformance
+canary per L5.

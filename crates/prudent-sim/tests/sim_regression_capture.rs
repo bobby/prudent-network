@@ -14,7 +14,7 @@
 //!    three-island and `await_convergence` times out.
 //! 2. After the bounded convergence attempt fails, take a snapshot of
 //!    the fleet state's externally-observable shape (each node's
-//!    `elected_root` from its [`prudent_sim_actor::runner::TreeSnapshotLike`]
+//!    `elected_root` from its [`prudent_sim::runner::TreeSnapshotLike`]
 //!    projection).
 //! 3. Wrap that into a [`RegressionVector`] keyed on the original
 //!    `top_seed`, bincode-serialize it, deserialize, assert equality.
@@ -35,7 +35,7 @@
 //! routine CI gate. Run with:
 //!
 //! ```bash
-//! RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim-actor \
+//! RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim \
 //!   --test sim_regression_capture -- --ignored
 //! ```
 
@@ -43,11 +43,11 @@
 
 use std::time::Duration;
 
-use prudent_sim_actor::aggregator::AggregatorConfig;
-use prudent_sim_actor::fleet::{Fleet, FleetConfig};
-use prudent_sim_actor::link::LinkKind;
-use prudent_sim_actor::runner::{StubTreeRunner, StubTreeRunnerConfig, TreeSnapshotLike};
-use prudent_sim_actor::PubkeyThumbprint;
+use prudent_sim::aggregator::AggregatorConfig;
+use prudent_sim::fleet::{Fleet, FleetConfig};
+use prudent_sim::link::LinkKind;
+use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig, TreeSnapshotLike};
+use prudent_sim::PubkeyThumbprint;
 
 /// Phase-0.C regression-vector schema.
 ///
