@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/prudent-core",
+    "crates/prudent-conformance",
     "crates/prudent-sim",
 ]
 

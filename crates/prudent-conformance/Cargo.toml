@@ -1,0 +1,38 @@
+[package]
+name        = "prudent-conformance"
+version     = "0.1.0"
+edition     = "2021"
+rust-version = "1.89"
+license     = "Apache-2.0"
+description = "Vector loader + byte-equality harness for Prudent. Hosts the L5 locked-vector enforcement (per-primitive byte-exact test vectors) and the L6 enumerated-case coverage. Pulls the pqcrypto-* PQClean FFI as a second-implementation oracle for ML-DSA / ML-KEM byte interop. Scaffolds language-agnostic vector loading so the eventual reference-impl-go workspace can hook in without crate-level changes."
+
+[lib]
+name = "prudent_conformance"
+path = "src/lib.rs"
+
+[dependencies]
+prudent-core = { path = "../prudent-core", features = ["crypto"] }
+
+# pqcrypto PQClean FFI as the second-implementation byte-equality oracle.
+# Migrated here from prudent-core dev-deps per ADR-0006 §"Moves from
+# prudent-core" — the prudent-core dev-deps activation was always
+# documented as temporary (ADR-0004 §"KAT-oracle strategy"). This crate
+# is the right home: it has no production runtime role, just hosts the
+# byte-equality harness + the vectors it loads.
+pqcrypto-mldsa  = { workspace = true }
+pqcrypto-mlkem  = { workspace = true }
+pqcrypto-traits = { workspace = true }
+
+# Thiserror for the loader's error enum.
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The kat_oracle test (migrated from prudent-core dev-deps per ADR-0006)
+# constructs concrete crypto-crate types directly to exercise byte-format
+# interop with the pqcrypto-* oracles. These are dev-only.
+ed25519-dalek = { workspace = true }
+ml-dsa        = { workspace = true }
+ml-kem        = { workspace = true }
+
+[lints]
+workspace = true

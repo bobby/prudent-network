@@ -1,4 +1,8 @@
-//! Phase-0.E KAT conformance gate (L5).
+//! KAT oracle gate (L5). Originally landed in Phase 0.E
+//! (`crates/prudent-core/tests/kat_conformance.rs`); migrated here per
+//! ADR-0006 §"Moves from prudent-core" so the `pqcrypto-*` PQClean FFI
+//! oracles live in a single conformance crate, not as dev-deps of
+//! `prudent-core`.
 //!
 //! Two property bundles, each gated by deterministic byte equality:
 //!
@@ -14,12 +18,6 @@
 //!    decapsulates the same bytes. If the FIPS 204 / FIPS 203
 //!    encodings drift between implementations, this fires.
 //!
-//! Per DEPENDENCIES.md §4, the `pqcrypto-*` crates were scheduled to
-//! land in `prudent-conformance` when that crate exists. ADR-0004 §"KAT
-//! oracle strategy" activates them in `prudent-core` dev-deps now so
-//! the Phase-0.E exit gate is enforceable; the migration to
-//! `prudent-conformance` is tracked in ROADMAP §4.3.
-//!
 //! # Why not seed-keygen byte equality on pqcrypto?
 //!
 //! `pqcrypto-mldsa::keypair()` and `pqcrypto-mlkem::keypair()` use
@@ -29,10 +27,8 @@
 //! vice versa). That's what these tests assert. A seeded-keygen
 //! cross-impl byte-equality test (where both implementations derive
 //! the same key from the same seed and produce byte-identical
-//! signatures) waits for `prudent-conformance` to land NIST ACVP
-//! vectors as the source of truth.
-
-#![cfg(feature = "crypto")]
+//! signatures) waits for NIST ACVP vectors as the source of truth
+//! (ROADMAP §4.3 follow-up).
 
 use prudent_core::crypto::primitives::{
     mlkem768_decapsulate, sign_ed25519, sign_mldsa44, verify_ed25519, verify_mldsa44,

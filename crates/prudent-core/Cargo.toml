@@ -61,13 +61,11 @@ rand_core     = { version = "0.6", default-features = false, optional = true }
 rand_chacha   = { version = "0.3", default-features = false, features = ["std"], optional = true }
 [dev-dependencies]
 hex = "0.4"
-# Conformance oracles for the Phase-0.E KAT byte-equality gate. DEPENDENCIES.md §4
-# originally scheduled these for `prudent-conformance` when that crate lands;
-# ADR-0004 activates them in `prudent-core` dev-deps for the KAT test until then.
-# Oracle-only: never used in non-test code.
-pqcrypto-mldsa  = { workspace = true }
-pqcrypto-mlkem  = { workspace = true }
-pqcrypto-traits = { workspace = true }
+# Note: the `pqcrypto-mldsa`/`pqcrypto-mlkem`/`pqcrypto-traits` PQClean
+# FFI oracles previously lived here per ADR-0004 §"KAT-oracle strategy".
+# They migrated to `prudent-conformance` in Phase 0.G per ADR-0006; the
+# `kat_conformance` test moved with them to `crates/prudent-conformance/
+# tests/kat_oracle.rs`.
 
 [lints]
 workspace = true

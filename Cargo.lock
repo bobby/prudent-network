@@ -950,6 +950,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "prudent-conformance"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ml-dsa",
+ "ml-kem",
+ "pqcrypto-mldsa",
+ "pqcrypto-mlkem",
+ "pqcrypto-traits",
+ "prudent-core",
+ "thiserror",
+]
+
+[[package]]
 name = "prudent-core"
 version = "0.1.0"
 dependencies = [
@@ -959,9 +973,6 @@ dependencies = [
  "hex",
  "ml-dsa",
  "ml-kem",
- "pqcrypto-mldsa",
- "pqcrypto-mlkem",
- "pqcrypto-traits",
  "rand_chacha",
  "rand_core 0.6.4",
  "sha2 0.11.0",
