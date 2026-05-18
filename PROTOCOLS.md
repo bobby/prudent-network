@@ -42,14 +42,16 @@ The COSE registry for post-quantum algorithms is in flux as of mid-2026. The tab
 | Ed25519 | RFC 8032 | -8 (EdDSA over Ed25519) | Finalised | Use IANA value |
 | ML-DSA-44 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft, not yet IANA-allocated | `-48` |
 | ML-DSA-65 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft | `-49` |
-| Ed25519 + ML-DSA-44 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65010` |
-| Ed25519 + ML-DSA-65 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65011` |
+| Ed25519 + ML-DSA-44 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65537` |
+| Ed25519 + ML-DSA-65 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65538` |
+
+**Note on private-use range.** RFC 9053 §10 defines the COSE algorithm private-use range as `i < -65536` (codepoint integers strictly less than `-65536`). Earlier drafts of this spec proposed `-65010` / `-65011`; those values sit outside the COSE private-use range and would be rejected by any RFC-9053-conformant decoder (including `coset 0.4.2`, the Rust implementation we use). The actual codepoints for the hybrid algorithms are `-65537` (44) and `-65538` (65). Any future spec rev that introduces additional hybrid algs must allocate from `< -65536` to stay private-use-conformant until IANA assigns a real codepoint.
 
 **Hybrid encoding rule.** A hybrid signature is a `COSE_Sign` (not `COSE_Sign1`) envelope with exactly two `COSE_Signature` entries:
 - Entry 1: Ed25519 signature, `alg = -8`
 - Entry 2: ML-DSA-44 or ML-DSA-65 signature, `alg` = `-48` or `-49` respectively
 
-The envelope's outer `alg` field is the hybrid algorithm identifier (`-65010` or `-65011`). Verifiers MUST:
+The envelope's outer `alg` field is the hybrid algorithm identifier (`-65537` or `-65538`). Verifiers MUST:
 1. Reject if the outer `alg` does not match a recognised hybrid identifier
 2. Reject if either inner `COSE_Signature` is missing
 3. Reject if either inner `COSE_Signature` fails verification

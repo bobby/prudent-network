@@ -1,0 +1,68 @@
+; COSE_Sign hybrid envelope — Prudent profile per PROTOCOLS §3.1.
+; Phase 0.F initial landing per ADR-0005.
+;
+; Two envelope shapes parameterised by the inner ML-DSA variant:
+;   - hybrid_envelope_44: Ed25519 + ML-DSA-44 (outer alg -65537)
+;   - hybrid_envelope_65: Ed25519 + ML-DSA-65 (outer alg -65538)
+;
+; Codepoint note (RFC 9053 §10): COSE algorithm private-use range is
+; `alg < -65536`. -65537 and -65538 sit in private-use. Earlier
+; PROTOCOLS drafts proposed -65010 / -65011 which were outside the
+; range; see ADR-0005 §"Codepoint correction" for the rationale.
+;
+; Structure mirrors RFC 9052 §4.1 COSE_Sign:
+;
+;   COSE_Sign = [
+;     Headers,
+;     payload : bstr / nil,
+;     signatures : [+ COSE_Signature]
+;   ]
+;
+; where Headers = (protected: bstr .cbor header_map, unprotected: header_map).
+;
+; The Prudent profile constrains:
+;   - Outer alg is one of {-65537, -65538}
+;   - `signatures` array has exactly 2 entries (lesson L4)
+;   - signatures[0].alg is -8 (Ed25519)
+;   - signatures[1].alg is -48 (ML-DSA-44) or -49 (ML-DSA-65),
+;     matching the outer hybrid identifier
+
+; --- Headers -----------------------------------------------------------
+
+header_map = { ? 1 => algorithm_id, * any => any }
+
+; --- COSE_Signature entries --------------------------------------------
+
+cose_signature_ed25519 = [
+  protected: bstr,        ; CBOR-encoded header_map with alg = -8
+  unprotected: header_map,
+  signature: ed25519_signature
+]
+
+cose_signature_mldsa44 = [
+  protected: bstr,        ; CBOR-encoded header_map with alg = -48
+  unprotected: header_map,
+  signature: mldsa44_signature
+]
+
+cose_signature_mldsa65 = [
+  protected: bstr,        ; CBOR-encoded header_map with alg = -49
+  unprotected: header_map,
+  signature: mldsa65_signature
+]
+
+; --- Hybrid envelopes --------------------------------------------------
+
+hybrid_envelope_44 = [
+  protected: bstr,        ; CBOR-encoded header_map with alg = -65537
+  unprotected: header_map,
+  payload: bstr / null,
+  signatures: [cose_signature_ed25519, cose_signature_mldsa44]
+]
+
+hybrid_envelope_65 = [
+  protected: bstr,        ; CBOR-encoded header_map with alg = -65538
+  unprotected: header_map,
+  payload: bstr / null,
+  signatures: [cose_signature_ed25519, cose_signature_mldsa65]
+]

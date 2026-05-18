@@ -2,7 +2,7 @@
 name         = "prudent-core"
 version      = "0.1.0"
 edition      = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license      = "Apache-2.0"
 description  = "Algorithms, primitives, and wire types for Prudent — the no-I/O algorithm-and-types layer consumed by both prudent-admission and prudent-mesh. Owns the four-pubkey hybrid identity (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768) and the PubkeyThumbprint that anchors PROTOCOLS §4.1 cross-protocol binding (lesson L15)."
 
@@ -25,12 +25,25 @@ crypto = [
     "dep:ml-kem",
     "dep:rand_chacha",
     "dep:rand_core",
-    "dep:thiserror",
 ]
 
 [dependencies]
-sha2    = { workspace = true }
-zeroize = { workspace = true }
+sha2      = { workspace = true }
+zeroize   = { workspace = true }
+# `thiserror` is unconditional (was previously crypto-feature-gated);
+# Phase 0.F's `codec::CodecError` plus the existing
+# `crypto::VerifyError`/`HybridVerifyError` share the same dep. thiserror
+# 2.x is no_std + alloc compatible (Rust 1.81+), so the upcoming Phase
+# 0.I no_std migration is unaffected.
+thiserror = { workspace = true }
+
+# Codec layer (Phase 0.F / ADR-0005). `dcbor` is the strict-subset
+# canonicality oracle (L2); `coset` provides the COSE_Sign multi-entry
+# envelope structure that `crypto::hybrid::HybridSignature44/65` plugs
+# into (L4). Both are unconditional deps because the codec is part of
+# the wire-format core regardless of the `crypto` feature.
+dcbor     = { workspace = true }
+coset     = { workspace = true }
 
 # Keygen + signing/verify surface gated behind the `crypto` feature.
 # Note (ADR-0002 §8 amendment + DEPENDENCIES.md §4): the four crypto crates
@@ -46,11 +59,6 @@ x25519-dalek  = { workspace = true, optional = true }
 ml-kem        = { workspace = true, optional = true }
 rand_core     = { version = "0.6", default-features = false, optional = true }
 rand_chacha   = { version = "0.3", default-features = false, features = ["std"], optional = true }
-# Error enums for crypto::primitives + crypto::hybrid live behind the
-# `crypto` feature; thiserror rides along under that gate so the
-# parser-only build stays free of it.
-thiserror     = { workspace = true, optional = true }
-
 [dev-dependencies]
 hex = "0.4"
 # Conformance oracles for the Phase-0.E KAT byte-equality gate. DEPENDENCIES.md §4

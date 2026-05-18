@@ -1,0 +1,27 @@
+; Prudent core wire-format types — minimal CDDL primitives shared
+; across the admission and mesh-routing specs. Phase 0.F initial
+; landing per ADR-0005; expands as more credential and routing types
+; land in Phases 1+.
+;
+; Discipline (lesson L1): the CDDL is the normative wire contract;
+; the Rust types in `crates/prudent-core/src/` implement this contract.
+; When prose and CDDL disagree, the CDDL wins.
+
+algorithm_id = int        ; COSE alg codepoint (RFC 9053 + draft extensions)
+
+; Signature byte budgets per FIPS 204 + RFC 8032.
+ed25519_signature  = bstr .size 64
+mldsa44_signature  = bstr .size 2420
+mldsa65_signature  = bstr .size 3309
+
+; Pubkey byte budgets per FIPS 203/204 + RFC 7748/8032 (used downstream).
+ed25519_public_key = bstr .size 32
+mldsa44_public_key = bstr .size 1312
+mldsa65_public_key = bstr .size 1952
+x25519_public_key  = bstr .size 32
+mlkem768_public_key = bstr .size 1184
+
+; The four-pubkey thumbprint per PROTOCOLS §4.1 — SHA-256 over the
+; canonical ed25519 || mldsa44 || x25519 || mlkem768 concatenation
+; (lesson L15).
+pubkey_thumbprint = bstr .size 32

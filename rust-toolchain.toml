@@ -1,3 +1,8 @@
 [toolchain]
-channel    = "1.85"
+# Bumped from 1.85 to 1.89 during Phase 0.F landing (ADR-0005). The
+# dcbor 0.25.2 workspace pin (chosen as the strict-subset dCBOR oracle
+# per ADR-0005 §"Why dcbor") uses `let-chains` (RFC 2497), stabilised
+# in Rust 1.88. The earlier 1.85 pin was sized for tokio 1.52 + quinn
+# 0.11.9 + dcbor's edition 2024 (ADR-0001); 1.89 is a strict super-set.
+channel    = "1.89"
 components = ["rustfmt", "clippy"]

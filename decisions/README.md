@@ -47,3 +47,4 @@ Sections (omit if N/A):
 | [0002](ADR-0002-sim-actor-port.md) | Porting sylvan/sim-actor into `crates/sim-actor/` (path now `crates/prudent-sim/` per ADR-0003) | Accepted | 2026-05-17 |
 | [0003](ADR-0003-crate-consolidation.md) | Crate consolidation: six crates grouped by deployable artifact | Accepted | 2026-05-18 |
 | [0004](ADR-0004-crypto-primitives-and-hybrid.md) | Crypto primitives, hybrid signatures, and secret-bundle return type (Phase 0.E) | Accepted | 2026-05-18 |
+| [0005](ADR-0005-codec-cbor-and-cose-envelope.md) | `prudent_core::codec::cbor` + `codec::cose` (Phase 0.F) | Accepted | 2026-05-18 |

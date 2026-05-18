@@ -2,7 +2,7 @@
 name        = "prudent-sim"
 version     = "0.1.0"
 edition     = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 license     = "Apache-2.0"
 description = "Actor-based simulator for the Prudent mesh: one tokio task per simulated node running real production code against a VirtualTransport. Default build uses tokio for parallel scale; RUSTFLAGS=\"--cfg madsim\" switches to madsim deterministic virtual-time replay. (Renamed from `prudent-sim-actor` per ADR-0003.)"
 

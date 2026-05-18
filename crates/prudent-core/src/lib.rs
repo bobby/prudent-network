@@ -46,6 +46,7 @@
 //! does not foreclose it. Embedded consumers (LoRa gateways via
 //! MeshCore) are the primary motivator.
 
+pub mod codec;
 #[cfg(feature = "crypto")]
 pub mod crypto;
 pub mod identity;
