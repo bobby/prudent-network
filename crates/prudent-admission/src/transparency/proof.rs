@@ -86,6 +86,14 @@ pub enum ProofError {
     /// verifier logs need.
     #[error("merkle inclusion-proof verification failed: {0}")]
     VerificationFailed(String),
+
+    /// The checkpoint note's `origin` did not match the verifier's
+    /// expectation. Defends against operator misconfiguration where
+    /// the same C2SP `vkey` is (re-)used across logs with different
+    /// origins; the signature would verify against the wrong log
+    /// without this check.
+    #[error("checkpoint origin mismatch: expected {expected:?}, got {actual:?}")]
+    CheckpointOriginMismatch { expected: String, actual: String },
 }
 
 /// Wraps `sigstore-merkle::proof::verify_inclusion_proof` with L7 caps
@@ -134,14 +142,24 @@ pub fn verify_inclusion_proof(
 /// parameter is the C2SP "vkey" string the Rekor log publishes
 /// (origin name + base64 key blob + key-type tag).
 ///
+/// If `expected_origin` is `Some`, the parsed checkpoint's origin
+/// field MUST equal it; otherwise [`ProofError::CheckpointOriginMismatch`]
+/// is returned. This is the operator-misconfiguration guard: a C2SP
+/// `vkey` re-used across logs would otherwise verify a checkpoint
+/// for the wrong log silently. Pass `None` only when the caller has
+/// pinned the origin elsewhere (e.g., during ingest_checkpoint testing).
+///
 /// On success returns a `SignedCheckpoint` whose `tree_size`,
 /// `root_hash`, and `origin` were extracted from the verified note
 /// body. The note's raw bytes are preserved in `note_bytes` so a
 /// cache can persist + re-verify offline without round-tripping the
-/// parse.
+/// parse. `observed_at` records the wall-clock time the caller
+/// observed the bytes — NOT any timestamp embedded in the checkpoint
+/// body (C2SP notes don't carry one).
 pub fn verify_signed_checkpoint(
     note_bytes: &[u8],
     verifier_key: &str,
+    expected_origin: Option<&str>,
     now_secs: u64,
 ) -> Result<SignedCheckpoint, ProofError> {
     if note_bytes.len() > MAX_CHECKPOINT_BYTES {
@@ -159,6 +177,15 @@ pub fn verify_signed_checkpoint(
     let checkpoint =
         Checkpoint::from_bytes(note.text()).map_err(|_| ProofError::CheckpointMalformed)?;
 
+    if let Some(expected) = expected_origin {
+        if checkpoint.origin() != expected {
+            return Err(ProofError::CheckpointOriginMismatch {
+                expected: expected.to_string(),
+                actual: checkpoint.origin().to_string(),
+            });
+        }
+    }
+
     Ok(SignedCheckpoint {
         origin: checkpoint.origin().to_string(),
         tree_size: checkpoint.size(),
@@ -171,6 +198,16 @@ pub fn verify_signed_checkpoint(
 /// Helper for callers that have the raw Rekor V2 `root_hash` /
 /// `tree_size` and want to cross-check a proof against a cached STH
 /// before invoking `verify_inclusion_proof`.
+///
+/// Note: the embedded `proof.sth_ref.sig` and `proof.sth_ref.timestamp`
+/// fields are **deliberately not** validated here. The authenticated
+/// STH is the cached [`SignedCheckpoint`] (whose `note_bytes` carry a
+/// `signed_note`-verified Rekor signature); the embedded `sth_ref.sig`
+/// is preserved for offline-replay use cases where a verifier wants
+/// to re-prove a credential without a live cache (Phase 1D). Treating
+/// the embedded sig as authoritative here would let a credential that
+/// embeds a forged STH bypass the cache check — the cache lookup
+/// is the security boundary, the embedded ref is opaque metadata.
 pub fn check_proof_matches_sth(
     proof: &InclusionProof,
     sth: &SignedCheckpoint,
@@ -205,9 +242,12 @@ pub fn leaf_hash(data: &[u8]) -> [u8; 32] {
 /// Surfaces L11-discriminated errors so callers don't paper over a
 /// malformed response.
 pub fn parse_base64_root_hash(s: &str) -> Result<[u8; 32], ProofError> {
+    // A base64-decode failure is a format error, not a signature
+    // error — emit `CheckpointMalformed` so the discriminator matches
+    // the wrong-length branch below.
     let bytes = BASE64
         .decode(s)
-        .map_err(|e| ProofError::CheckpointSignature(format!("root_hash base64: {e}")))?;
+        .map_err(|_| ProofError::CheckpointMalformed)?;
     if bytes.len() != 32 {
         return Err(ProofError::CheckpointMalformed);
     }
@@ -385,15 +425,91 @@ mod tests {
     #[test]
     fn verify_signed_checkpoint_rejects_oversize_note() {
         let huge = vec![b'A'; MAX_CHECKPOINT_BYTES + 1];
-        let err = verify_signed_checkpoint(&huge, "ignored", 0).unwrap_err();
+        let err = verify_signed_checkpoint(&huge, "ignored", None, 0).unwrap_err();
         assert!(matches!(err, ProofError::CheckpointTooLarge(_)));
     }
 
     #[test]
     fn verify_signed_checkpoint_rejects_garbage_note() {
         let bad = b"not-a-note";
-        let err = verify_signed_checkpoint(bad, "ignored", 0).unwrap_err();
+        let err = verify_signed_checkpoint(bad, "ignored", None, 0).unwrap_err();
         assert!(matches!(err, ProofError::CheckpointSignature(_)));
+    }
+
+    /// Build a deterministic `(skey, vkey)` pair for tests without
+    /// needing an RNG. `signed_note::generate_key` takes a
+    /// `CryptoRngCore` from `rand_core 0.6`, while the workspace pins
+    /// `rand_core 0.10`; constructing the C2SP-format strings by hand
+    /// avoids the cross-version conflict and keeps the test
+    /// deterministic.
+    fn deterministic_signed_note_key(origin: &str, seed: u8) -> (String, String) {
+        // ALG_ED25519 = 1 (signed_note constant — public C2SP framing).
+        const ALG_ED25519: u8 = 1;
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let pubkey: Vec<u8> = std::iter::once(ALG_ED25519)
+            .chain(signing_key.verifying_key().to_bytes())
+            .collect();
+        let privkey: Vec<u8> = std::iter::once(ALG_ED25519)
+            .chain(signing_key.to_bytes())
+            .collect();
+        let id = signed_note::key_id(origin, &pubkey);
+        let skey = format!(
+            "PRIVATE+KEY+{}+{:08x}+{}",
+            origin,
+            id,
+            BASE64.encode(&privkey)
+        );
+        let vkey = signed_note::new_ed25519_verifier_key(origin, &signing_key.verifying_key());
+        (skey, vkey)
+    }
+
+    #[test]
+    fn verify_signed_checkpoint_happy_path_and_origin_mismatch() {
+        // Round-trip a hand-built ed25519 signed note through
+        // verify_signed_checkpoint with both correct and wrong
+        // expected_origin values.
+        let origin = "rekor.example.com/log-1";
+        let (skey, vkey) = deterministic_signed_note_key(origin, 0x07);
+        let signer = signed_note::StandardSigner::new(&skey).expect("signer parses");
+
+        // Build a synthetic checkpoint body. tlog_tiles encodes
+        // `<origin>\n<size>\n<base64-root-hash>\n` (no extension here).
+        let tree_size = 42u64;
+        let root_hash = [0x77u8; 32];
+        let body = format!("{origin}\n{tree_size}\n{}\n", BASE64.encode(root_hash));
+        let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("note new");
+        note.add_sigs(&[&signer]).expect("sign note");
+        let note_bytes = note.to_bytes();
+
+        // Happy path: expected_origin matches.
+        let sc = verify_signed_checkpoint(&note_bytes, &vkey, Some(origin), 1_700_000_000)
+            .expect("happy-path verify");
+        assert_eq!(sc.origin, origin);
+        assert_eq!(sc.tree_size, tree_size);
+        assert_eq!(sc.root_hash, root_hash);
+        assert_eq!(sc.note_bytes, note_bytes);
+        assert_eq!(sc.observed_at, 1_700_000_000);
+
+        // No origin pin: still verifies.
+        let sc2 = verify_signed_checkpoint(&note_bytes, &vkey, None, 0).expect("no-pin verify");
+        assert_eq!(sc2.origin, origin);
+
+        // Origin mismatch: rejected with the new L11 discriminator.
+        let err =
+            verify_signed_checkpoint(&note_bytes, &vkey, Some("wrong-origin"), 0).unwrap_err();
+        assert!(matches!(
+            err,
+            ProofError::CheckpointOriginMismatch { ref actual, ref expected }
+                if actual == origin && expected == "wrong-origin"
+        ));
+    }
+
+    #[test]
+    fn parse_base64_root_hash_rejects_malformed_base64() {
+        // A base64-decode failure should now surface as CheckpointMalformed,
+        // not CheckpointSignature (review fix).
+        let err = parse_base64_root_hash("!!!not-base64!!!").unwrap_err();
+        assert!(matches!(err, ProofError::CheckpointMalformed));
     }
 
     #[test]

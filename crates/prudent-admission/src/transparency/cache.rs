@@ -110,21 +110,55 @@ pub struct CacheStats {
     pub disaster_mode: bool,
 }
 
+/// Result of an [`STHCache::lookup`] call.
+///
+/// Distinguishes the two cache-miss reasons the verifier (1A.5) needs
+/// to surface differently per L11: an expired entry signals "log
+/// connectivity recently lost — refresh and retry" whereas a missing
+/// entry signals "never observed this log — first-fetch path."
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum STHLookup {
+    /// A non-expired STH for the log was found.
+    Fresh(SignedCheckpoint),
+    /// A cached STH exists but has expired against the active TTL.
+    /// The cached entry is not auto-evicted; the next successful
+    /// `advance()` will replace it.
+    Stale,
+    /// No STH has ever been observed for the log.
+    Missing,
+}
+
 /// Trait the verifier consumes to look up + advance an STH per log.
 ///
 /// The surface is small so a future implementation backing onto disk
 /// or an external KV store can replace [`MemorySTHCache`] without
 /// touching verifier code.
 pub trait STHCache: Send + Sync {
-    /// Latest cached STH for the given log, if any.
+    /// Look up the STH for the given log, distinguishing "expired"
+    /// from "never fetched" per L11.
     ///
-    /// Returns `None` if no STH has been observed OR if the cached
-    /// entry has expired against the active TTL (nominal vs disaster).
-    /// Expired entries are NOT auto-evicted; the next `advance()` will
-    /// replace them. This deliberate choice lets a verifier surface
-    /// "cache miss because expired" vs "cache miss because never
-    /// fetched" via the entry count.
-    fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint>;
+    /// Returns [`STHLookup::Fresh`] if a non-expired entry exists,
+    /// [`STHLookup::Stale`] if a cached entry has aged past the
+    /// active TTL (nominal vs. disaster), and [`STHLookup::Missing`]
+    /// if no entry has ever been observed. Expired entries are NOT
+    /// auto-evicted; the next successful `advance()` replaces them.
+    ///
+    /// The verifier (1A.5) uses the discriminator to decide whether
+    /// to attempt a refresh (`Stale` → fetch + retry) or to surface a
+    /// hard error (`Missing` → first-fetch path).
+    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup;
+
+    /// Backwards-compatible convenience over [`STHCache::lookup`].
+    ///
+    /// Returns the cached STH only when it is fresh against the active
+    /// TTL. Use [`STHCache::lookup`] when the "stale vs. never fetched"
+    /// distinction matters.
+    fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint> {
+        match self.lookup(log, now_secs) {
+            STHLookup::Fresh(s) => Some(s),
+            STHLookup::Stale | STHLookup::Missing => None,
+        }
+    }
 
     /// Insert a new STH for the log, enforcing monotonic advance.
     ///
@@ -181,10 +215,12 @@ impl Default for MemorySTHCache {
 }
 
 impl STHCache for MemorySTHCache {
-    fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint> {
+    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
         let ttl = self.ttl_secs();
         let guard = self.inner.lock().expect("STH cache mutex poisoned");
-        let entry = guard.get(log)?;
+        let Some(entry) = guard.get(log) else {
+            return STHLookup::Missing;
+        };
         // Saturating arithmetic so a wall-clock skew that pushes
         // `now_secs` below `observed_at` doesn't produce a spuriously-
         // huge age. If `now_secs < observed_at`, treat as zero-age
@@ -192,9 +228,9 @@ impl STHCache for MemorySTHCache {
         // to invalidate a still-valid STH due to clock drift).
         let age = now_secs.saturating_sub(entry.observed_at);
         if age > ttl {
-            None
+            STHLookup::Stale
         } else {
-            Some(entry.clone())
+            STHLookup::Fresh(entry.clone())
         }
     }
 
@@ -250,6 +286,38 @@ mod tests {
     fn latest_returns_none_when_empty() {
         let c = MemorySTHCache::new();
         assert!(c.latest(&LOG, 0).is_none());
+    }
+
+    #[test]
+    fn lookup_distinguishes_missing_from_stale() {
+        let c = MemorySTHCache::new();
+        // Never observed → Missing.
+        assert_eq!(c.lookup(&LOG, 0), STHLookup::Missing);
+
+        // After advance, fresh until TTL elapses.
+        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
+        assert!(matches!(
+            c.lookup(&LOG, NOMINAL_TTL_SECS),
+            STHLookup::Fresh(_)
+        ));
+
+        // Past nominal TTL → Stale (NOT Missing). Distinguishes
+        // "log connectivity recently lost — refresh and retry" from
+        // "never observed this log — first-fetch path" per L11.
+        assert_eq!(c.lookup(&LOG, NOMINAL_TTL_SECS + 1), STHLookup::Stale);
+    }
+
+    #[test]
+    fn lookup_disaster_mode_extends_freshness() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
+        assert_eq!(c.lookup(&LOG, NOMINAL_TTL_SECS + 1), STHLookup::Stale);
+        c.set_disaster_mode(true);
+        assert!(matches!(
+            c.lookup(&LOG, NOMINAL_TTL_SECS + 1),
+            STHLookup::Fresh(_)
+        ));
+        assert_eq!(c.lookup(&LOG, DISASTER_TTL_SECS + 1), STHLookup::Stale);
     }
 
     #[test]

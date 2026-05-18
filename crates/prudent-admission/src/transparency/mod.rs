@@ -49,6 +49,8 @@ pub mod cache;
 pub mod client;
 pub mod proof;
 
-pub use cache::{CacheStats, LogId, MemorySTHCache, STHCache, STHError, SignedCheckpoint};
+pub use cache::{
+    CacheStats, LogId, MemorySTHCache, STHCache, STHError, STHLookup, SignedCheckpoint,
+};
 pub use client::{RekorClient, RekorClientBuilder, RekorError};
 pub use proof::{verify_inclusion_proof, verify_signed_checkpoint, ProofError};

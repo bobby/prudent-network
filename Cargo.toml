@@ -85,14 +85,24 @@ did-web           = { version = "0.5.0",  default-features = false }
 # composition primitives + bitstring gzip. All Apache-2.0 / MIT compatible
 # per ADR-0001 audit boundary. `reqwest 0.13` matches the version pinned
 # by `sigstore-rekor 0.7.0`'s manifest (verified during 1A.0 scoping).
-reqwest           = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest           = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 sigstore-rekor    = { version = "0.7.0", default-features = false, features = ["rustls"] }
 sigstore-merkle   = { version = "0.7.0" }
+# `sigstore-types` is the source of the `Sha256Hash` newtype consumed
+# by `sigstore-merkle`'s verify API. Pinned at the same workspace
+# version as `sigstore-rekor` (transitively 0.7.0) so the major-version
+# contract stays aligned and a future bump moves all three together.
+sigstore-types    = { version = "0.7.0" }
 tlog_tiles        = { version = "0.2.0" }
 signed_note       = { version = "0.2.0" }
 url               = { version = "2", default-features = false }
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
 lru               = { version = "0.12", default-features = false }
+base64            = { version = "0.22", default-features = false, features = ["std"] }
+# `futures-util` brings `StreamExt` for the bounded-streaming body cap
+# in `transparency::client::refresh_sth` (L7 — enforce
+# MAX_RESPONSE_BYTES *before* the body is fully buffered).
+futures-util      = { version = "0.3", default-features = false, features = ["std"] }
 
 # H. Simulation (dev / cfg(madsim) only)
 madsim            = { version = "0.2.34" }

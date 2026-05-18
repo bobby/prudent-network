@@ -50,18 +50,20 @@ sigstore-merkle = { workspace = true }
 sigstore-rekor  = { workspace = true }
 # `sigstore-types` is sigstore-merkle's hash newtype source. We use it
 # directly to wrap our `[u8; 32]` digests when calling the merkle
-# verifier. Pinned at the same workspace version as sigstore-rekor
-# (transitively 0.7.0) so the major-version contract stays aligned.
-sigstore-types  = { version = "0.7.0" }
+# verifier. Workspace-pinned alongside sigstore-rekor / sigstore-merkle
+# so a future bump moves all three together.
+sigstore-types  = { workspace = true }
 signed_note     = { workspace = true }
 ssi             = { workspace = true }
 tlog_tiles      = { workspace = true }
 url             = { workspace = true }
 # `base64` is consumed by `transparency::proof::parse_base64_root_hash`
-# (Rekor V2 API serialises root_hash as base64). Transitively brought
-# in by sigstore-rekor but we depend on it directly so the API
-# surface doesn't leak the transitive path.
-base64          = { version = "0.22", default-features = false, features = ["std"] }
+# (Rekor V2 API serialises root_hash as base64). Workspace-pinned per
+# ADR-0010 dependency discipline.
+base64          = { workspace = true }
+# `futures-util` brings `StreamExt` for the bounded-streaming response
+# body cap in `transparency::client::refresh_sth` (L7).
+futures-util    = { workspace = true }
 
 # `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
 # async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)

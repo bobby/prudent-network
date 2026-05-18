@@ -41,11 +41,12 @@
 //! - **Consistency proof check** between cached and new STH. Phase 1D.
 //! - **Witness cosignature quorum.** Phase 1D.
 
+use futures_util::StreamExt;
 use prudent_core::credentials::InclusionProof;
 use thiserror::Error;
 use url::Url;
 
-use super::cache::{LogId, STHCache, STHError, SignedCheckpoint};
+use super::cache::{LogId, STHCache, STHError, STHLookup, SignedCheckpoint};
 use super::proof::{
     check_proof_matches_sth, verify_inclusion_proof, verify_signed_checkpoint, ProofError,
 };
@@ -88,13 +89,15 @@ pub enum RekorError {
     #[error("inclusion-proof log_id mismatch: client log {client:?} vs proof {proof:?}")]
     LogIdMismatch { client: [u8; 32], proof: [u8; 32] },
 
-    /// No cached STH for the pinned log. The verifier must call
-    /// `refresh_sth()` (or its own equivalent) before retrying.
+    /// No cached STH for the pinned log — the verifier has never
+    /// observed it. First-fetch path: call `refresh_sth()` before
+    /// retrying.
     #[error("no cached STH available for the pinned Rekor log")]
     NoCachedSTH,
 
     /// The cached STH expired against the active TTL. Verifier must
-    /// refresh before retrying.
+    /// refresh before retrying. Distinct from `NoCachedSTH` per L11:
+    /// "log connectivity recently lost" vs. "never observed."
     #[error("cached STH expired against TTL; refresh required")]
     STHStale,
 
@@ -118,6 +121,7 @@ pub struct RekorClientBuilder<'a, C: STHCache> {
     base_url: Url,
     log_id: LogId,
     verifier_key: String,
+    expected_origin: Option<String>,
     cache: &'a C,
 }
 
@@ -130,12 +134,26 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
             base_url,
             log_id,
             verifier_key,
+            expected_origin: None,
             cache,
         }
     }
 
+    /// Pin the expected checkpoint origin. When set, every ingested
+    /// checkpoint must carry exactly this `origin` field or it is
+    /// rejected with [`ProofError::CheckpointOriginMismatch`] (per
+    /// L11). Defends against the operator-misconfiguration case
+    /// where the same C2SP `vkey` ends up bound to multiple logs.
+    pub fn expected_origin(mut self, origin: impl Into<String>) -> Self {
+        self.expected_origin = Some(origin.into());
+        self
+    }
+
     /// Build the client. Constructs a `reqwest::Client` with HTTPS-
-    /// only, the L7 body cap, and the bounded timeout.
+    /// only, the L7 body cap, and the bounded timeout. Also normalises
+    /// `base_url` to end in `/` so `Url::join` against a relative
+    /// path doesn't silently drop the last segment of a deployment-
+    /// hosted prefix (e.g., `https://logs.example/prudent`).
     pub fn build(self) -> Result<RekorClient<'a, C>, RekorError> {
         let http = reqwest::Client::builder()
             .https_only(true)
@@ -143,13 +161,28 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
             .build()
             .map_err(|e| RekorError::ClientBuildFailed(e.to_string()))?;
         Ok(RekorClient {
-            base_url: self.base_url,
+            base_url: normalise_base_url(self.base_url),
             log_id: self.log_id,
             verifier_key: self.verifier_key,
+            expected_origin: self.expected_origin,
             cache: self.cache,
             http,
         })
     }
+}
+
+/// Ensure the base URL's path ends in `/` so `Url::join` against a
+/// relative path appends rather than replaces the last segment. A
+/// deployment that publishes `https://logs.example/prudent` (no
+/// trailing slash) would otherwise see `refresh_sth("checkpoint")`
+/// resolve against `https://logs.example/checkpoint` instead of
+/// `https://logs.example/prudent/checkpoint`.
+fn normalise_base_url(mut url: Url) -> Url {
+    if !url.path().ends_with('/') {
+        let new_path = format!("{}/", url.path());
+        url.set_path(&new_path);
+    }
+    url
 }
 
 /// A Rekor v2 client bound to a single log + STH cache.
@@ -162,9 +195,13 @@ pub struct RekorClient<'a, C: STHCache> {
     base_url: Url,
     log_id: LogId,
     verifier_key: String,
+    expected_origin: Option<String>,
     cache: &'a C,
-    #[allow(dead_code)]
-    // exercised by fetch_signed_checkpoint when network paths are tested in 1A.5
+    // The `reqwest::Client` is consumed exclusively by the async
+    // `refresh_sth` path. The synchronous `verify_inclusion` and
+    // `ingest_checkpoint` methods are deterministic / side-effect
+    // free (madsim lane). Behavioural HTTP coverage lands with the
+    // 1A.5 wiremock surface.
     http: reqwest::Client,
 }
 
@@ -184,6 +221,12 @@ impl<C: STHCache> RekorClient<'_, C> {
         &self.verifier_key
     }
 
+    /// The pinned expected `origin` field for ingested checkpoints,
+    /// if one was set via [`RekorClientBuilder::expected_origin`].
+    pub fn expected_origin(&self) -> Option<&str> {
+        self.expected_origin.as_deref()
+    }
+
     /// Verify a credential's inclusion proof against the cached STH.
     ///
     /// The verifier (1A.5) calls this synchronously inside the
@@ -196,12 +239,11 @@ impl<C: STHCache> RekorClient<'_, C> {
     /// 1. **log_id match.** Proof must reference the client's pinned
     ///    log. Otherwise [`RekorError::LogIdMismatch`].
     /// 2. **STH freshness.** Cache must have a non-expired entry for
-    ///    the log. Otherwise [`RekorError::NoCachedSTH`] /
-    ///    [`RekorError::STHStale`] (the cache itself returns `None`
-    ///    in both cases; we surface a single `NoCachedSTH` since the
-    ///    cache doesn't currently distinguish never-fetched from
-    ///    expired — that distinction is the operator-stat path via
-    ///    `cache_stats().entries`).
+    ///    the log. Distinguishes [`RekorError::NoCachedSTH`]
+    ///    (never observed) from [`RekorError::STHStale`] (observed
+    ///    but past TTL) via the cache's [`STHLookup`] surface — the
+    ///    verifier surfaces "log not yet contacted" differently from
+    ///    "log connectivity recently lost."
     /// 3. **Proof / STH cross-check.** `tree_size` and `root_hash`
     ///    must match. Otherwise
     ///    [`ProofError::CheckpointSizeMismatch`] /
@@ -222,10 +264,11 @@ impl<C: STHCache> RekorClient<'_, C> {
                 proof: proof.log_id,
             });
         }
-        let sth = self
-            .cache
-            .latest(&self.log_id, now_secs)
-            .ok_or(RekorError::NoCachedSTH)?;
+        let sth = match self.cache.lookup(&self.log_id, now_secs) {
+            STHLookup::Fresh(s) => s,
+            STHLookup::Stale => return Err(RekorError::STHStale),
+            STHLookup::Missing => return Err(RekorError::NoCachedSTH),
+        };
         check_proof_matches_sth(proof, &sth)?;
         verify_inclusion_proof(leaf_hash, proof, &sth.root_hash)?;
         Ok(())
@@ -236,26 +279,38 @@ impl<C: STHCache> RekorClient<'_, C> {
     ///
     /// This is the synchronous half of `refresh_sth`: callers that
     /// already hold the bytes (e.g., from a wiremock test or from a
-    /// disaster-mode offline mirror) use this directly.
+    /// disaster-mode offline mirror) use this directly. The
+    /// pinned `expected_origin` (if any) is forwarded to
+    /// `verify_signed_checkpoint`.
     pub fn ingest_checkpoint(
         &self,
         note_bytes: &[u8],
         now_secs: u64,
     ) -> Result<SignedCheckpoint, RekorError> {
-        let checkpoint = verify_signed_checkpoint(note_bytes, &self.verifier_key, now_secs)?;
+        let checkpoint = verify_signed_checkpoint(
+            note_bytes,
+            &self.verifier_key,
+            self.expected_origin.as_deref(),
+            now_secs,
+        )?;
         self.cache.advance(&self.log_id, checkpoint.clone())?;
         Ok(checkpoint)
     }
 
     /// Fetch the log's current signed checkpoint, verify the note
     /// signature, advance the cache. Async because it performs an
-    /// HTTPS GET; deferred to verifier e2e tests in 1A.5 for
-    /// integration coverage.
+    /// HTTPS GET; behavioural integration coverage lands with the
+    /// 1A.5 wiremock surface.
     ///
     /// `path` is appended to `base_url`. The Sigstore Rekor v2
     /// convention is `/api/v2/log/checkpoint`; we don't hard-code it
     /// because admission deployments may host the log at a different
     /// well-known path.
+    ///
+    /// The response body is bounded by [`MAX_RESPONSE_BYTES`] via a
+    /// streaming accumulator (per L7) so an adversarial server
+    /// cannot make us buffer an unbounded chunked / no-content-length
+    /// response before the cap fires.
     pub async fn refresh_sth(
         &self,
         path: &str,
@@ -277,6 +332,8 @@ impl<C: STHCache> RekorClient<'_, C> {
                 resp.status()
             )));
         }
+        // Reject early on a misbehaved server that *does* advertise a
+        // body bigger than our cap, before any bytes are pulled.
         if let Some(len) = resp.content_length() {
             if len as usize > MAX_RESPONSE_BYTES {
                 return Err(RekorError::Transport(format!(
@@ -284,17 +341,21 @@ impl<C: STHCache> RekorClient<'_, C> {
                 )));
             }
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| RekorError::Transport(e.to_string()))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(RekorError::Transport(format!(
-                "response body too large: {} bytes",
-                bytes.len()
-            )));
+        // Stream-accumulate so we hit the cap before the full body is
+        // ever buffered. content-length is advisory; chunked transfers
+        // and lying servers are the case this guards against.
+        let mut buf = Vec::with_capacity(4 * 1024);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| RekorError::Transport(e.to_string()))?;
+            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(RekorError::Transport(format!(
+                    "response body too large: would exceed {MAX_RESPONSE_BYTES} bytes"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
         }
-        self.ingest_checkpoint(&bytes, now_secs)
+        self.ingest_checkpoint(&buf, now_secs)
     }
 
     /// Borrow the cache for callers that want to inspect stats /
@@ -483,20 +544,15 @@ mod tests {
     }
 
     #[test]
-    fn verify_inclusion_surfaces_stale_sth() {
-        // Past nominal TTL with disaster mode off → cache returns
-        // None → client surfaces NoCachedSTH. The "stale vs never
-        // fetched" distinction is documented as cache-stats-derived
-        // per the method docstring.
+    fn verify_inclusion_surfaces_stale_sth_distinctly_from_missing() {
+        // Two arms: never-fetched → NoCachedSTH; observed-but-expired
+        // → STHStale. The verifier (1A.5) drives different recovery
+        // for the two (refresh-and-retry vs. first-fetch-path).
         let cache = MemorySTHCache::new();
         let client = make_client(0xAA, &cache);
 
         let l0 = rfc6962_leaf(b"leaf-0");
-        cache
-            .advance(&LogId([0xAA; 32]), good_sth(1, l0, 0))
-            .unwrap();
-
-        let proof = InclusionProof {
+        let proof_template = InclusionProof {
             log_id: [0xAA; 32],
             log_index: 0,
             merkle_path: vec![],
@@ -507,11 +563,22 @@ mod tests {
                 sig: vec![],
             },
         };
-        let stale_time = crate::transparency::cache::NOMINAL_TTL_SECS + 10;
+
+        // Arm 1: never-fetched.
         let err = client
-            .verify_inclusion(&l0, &proof, stale_time)
+            .verify_inclusion(&l0, &proof_template, 0)
             .unwrap_err();
         assert!(matches!(err, RekorError::NoCachedSTH));
+
+        // Arm 2: observed-but-expired.
+        cache
+            .advance(&LogId([0xAA; 32]), good_sth(1, l0, 0))
+            .unwrap();
+        let stale_time = crate::transparency::cache::NOMINAL_TTL_SECS + 10;
+        let err = client
+            .verify_inclusion(&l0, &proof_template, stale_time)
+            .unwrap_err();
+        assert!(matches!(err, RekorError::STHStale));
     }
 
     #[test]
@@ -521,6 +588,141 @@ mod tests {
         assert_eq!(client.log_id().0, [0xCC; 32]);
         assert_eq!(client.base_url().as_str(), "https://rekor.example/");
         assert_eq!(client.verifier_key(), "test-log+abcdef00+AAAAAA");
+        assert_eq!(client.expected_origin(), None);
+        assert_eq!(client.cache().cache_stats().entries, 0);
+    }
+
+    #[test]
+    fn base_url_normalised_to_trailing_slash() {
+        // A deployment that publishes its base URL without a trailing
+        // slash would otherwise see Url::join silently drop the last
+        // segment. Builder must normalise.
+        let cache = MemorySTHCache::new();
+        let client = RekorClientBuilder::new(
+            Url::parse("https://logs.example/prudent").unwrap(),
+            LogId([0xAA; 32]),
+            "test-log+abcdef00+AAAAAA".into(),
+            &cache,
+        )
+        .build()
+        .expect("client builds");
+        assert_eq!(client.base_url().as_str(), "https://logs.example/prudent/");
+        let joined = client.base_url().join("checkpoint").unwrap();
+        assert_eq!(joined.as_str(), "https://logs.example/prudent/checkpoint");
+    }
+
+    #[test]
+    fn builder_propagates_expected_origin() {
+        let cache = MemorySTHCache::new();
+        let client = RekorClientBuilder::new(
+            Url::parse("https://rekor.example/").unwrap(),
+            LogId([0xAA; 32]),
+            "test-log+abcdef00+AAAAAA".into(),
+            &cache,
+        )
+        .expected_origin("rekor.example.com/log-1")
+        .build()
+        .expect("client builds");
+        assert_eq!(client.expected_origin(), Some("rekor.example.com/log-1"));
+    }
+
+    /// Deterministic ed25519 vkey/skey pair for round-trip tests —
+    /// duplicated from `proof.rs` tests so each module's test surface
+    /// is self-contained. See the comment in `proof.rs::tests` for
+    /// why we hand-build the C2SP strings instead of using
+    /// `signed_note::generate_key` (rand_core 0.6 vs. 0.10).
+    fn deterministic_signed_note_key(origin: &str, seed: u8) -> (String, String) {
+        const ALG_ED25519: u8 = 1;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine;
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let pubkey: Vec<u8> = std::iter::once(ALG_ED25519)
+            .chain(signing_key.verifying_key().to_bytes())
+            .collect();
+        let privkey: Vec<u8> = std::iter::once(ALG_ED25519)
+            .chain(signing_key.to_bytes())
+            .collect();
+        let id = signed_note::key_id(origin, &pubkey);
+        let skey = format!(
+            "PRIVATE+KEY+{}+{:08x}+{}",
+            origin,
+            id,
+            BASE64.encode(&privkey)
+        );
+        let vkey = signed_note::new_ed25519_verifier_key(origin, &signing_key.verifying_key());
+        (skey, vkey)
+    }
+
+    /// Build a signed checkpoint note for `origin / tree_size /
+    /// root_hash` and return the wire bytes plus the matching vkey.
+    fn build_signed_checkpoint(
+        origin: &str,
+        tree_size: u64,
+        root_hash: [u8; 32],
+    ) -> (Vec<u8>, String) {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine;
+        let (skey, vkey) = deterministic_signed_note_key(origin, 0x11);
+        let signer = signed_note::StandardSigner::new(&skey).expect("signer parses");
+        let body = format!("{origin}\n{tree_size}\n{}\n", BASE64.encode(root_hash));
+        let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("note new");
+        note.add_sigs(&[&signer]).expect("sign note");
+        (note.to_bytes(), vkey)
+    }
+
+    #[test]
+    fn ingest_checkpoint_happy_path_advances_cache() {
+        let origin = "rekor.example.com/log-1";
+        let root = [0x99u8; 32];
+        let (note_bytes, vkey) = build_signed_checkpoint(origin, 7, root);
+
+        let cache = MemorySTHCache::new();
+        let client = RekorClientBuilder::new(
+            Url::parse("https://rekor.example/").unwrap(),
+            LogId([0xAA; 32]),
+            vkey,
+            &cache,
+        )
+        .expected_origin(origin)
+        .build()
+        .expect("client builds");
+
+        let sc = client
+            .ingest_checkpoint(&note_bytes, 1_700_000_000)
+            .expect("ingest succeeds");
+        assert_eq!(sc.tree_size, 7);
+        assert_eq!(sc.root_hash, root);
+        // Cache should now hold the STH.
+        let cached = client
+            .cache()
+            .latest(&LogId([0xAA; 32]), 1_700_000_000)
+            .unwrap();
+        assert_eq!(cached.tree_size, 7);
+    }
+
+    #[test]
+    fn ingest_checkpoint_rejects_origin_mismatch() {
+        let signed_origin = "rekor.example.com/log-1";
+        let (note_bytes, vkey) = build_signed_checkpoint(signed_origin, 7, [0x99u8; 32]);
+
+        let cache = MemorySTHCache::new();
+        let client = RekorClientBuilder::new(
+            Url::parse("https://rekor.example/").unwrap(),
+            LogId([0xAA; 32]),
+            vkey,
+            &cache,
+        )
+        // Pin a DIFFERENT origin than what the note carries.
+        .expected_origin("rekor.example.com/log-2")
+        .build()
+        .expect("client builds");
+
+        let err = client.ingest_checkpoint(&note_bytes, 0).unwrap_err();
+        assert!(matches!(
+            err,
+            RekorError::Proof(ProofError::CheckpointOriginMismatch { .. })
+        ));
+        // Cache must NOT have been advanced.
         assert_eq!(client.cache().cache_stats().entries, 0);
     }
 }

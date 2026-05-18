@@ -245,6 +245,52 @@ across helpers). Workspace lane count grows by one test group
   verifier e2e tests where the full pipeline is exercised against a
   fixture Rekor mock.
 
+## Post-merge review follow-ups (2026-05-18)
+
+Applied in the immediate review-fix commit, before 1A.5:
+
+- **Streaming response-body cap.** `refresh_sth` now accumulates
+  via `bytes_stream()` and aborts mid-stream once
+  `MAX_RESPONSE_BYTES` would be exceeded — the cap fires before
+  the body is fully buffered, closing the prior gap where
+  chunked / unknown-content-length responses could be fully
+  realised before the post-fetch check.
+- **`STHCache::lookup` distinguishes Stale from Missing.** The
+  trait now returns `STHLookup::{Fresh, Stale, Missing}`;
+  `RekorClient::verify_inclusion` surfaces the previously-dead
+  `STHStale` variant. `latest()` is kept as a defaulted
+  convenience for callers that don't need the distinction.
+- **Checkpoint origin pinning.** `RekorClientBuilder::expected_origin`
+  ties the client to a single `origin` field; mismatched
+  checkpoints are rejected with the new
+  `ProofError::CheckpointOriginMismatch` discriminator before
+  reaching the cache.
+- **`Url::join` foot-gun normalised.** `RekorClientBuilder::build`
+  appends a trailing `/` to `base_url` if absent, so a deployment
+  publishing `https://logs.example/prudent` resolves
+  `refresh_sth("checkpoint")` against the intended prefix.
+- **`parse_base64_root_hash` discriminator.** Base64-decode errors
+  now emit `CheckpointMalformed`, matching the wrong-length
+  branch in the same function.
+- **Happy-path tests landed.** `verify_signed_checkpoint` and
+  `ingest_checkpoint` are now exercised end-to-end with hand-
+  built ed25519 signed notes (the C2SP strings are constructed
+  directly to avoid the `rand_core 0.6` vs. `0.10` cross-version
+  dependency). Origin-mismatch rejection is exercised on both
+  layers.
+- **Embedded `sth_ref.sig` opacity documented inline** in
+  `check_proof_matches_sth` — the cached `SignedCheckpoint`'s
+  `signed_note` signature is authoritative; the embedded
+  `sth_ref.sig` is opaque metadata reserved for the Phase 1D
+  offline-replay path.
+- **`sigstore-types`, `base64`, `futures-util`** moved to
+  `[workspace.dependencies]` so future sigstore-family bumps
+  move together. `reqwest`'s `stream` feature is enabled
+  workspace-wide for the bounded-streaming body cap.
+
+Tests after these fixes: 58 lib unit tests in prudent-admission
+(up from 50). All seven CI lanes green.
+
 ## References
 
 - ADMISSION.md §3.4 — Rekor inclusion-proof embedding (the wire
