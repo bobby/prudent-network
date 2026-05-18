@@ -49,7 +49,8 @@ fn base_config(top_seed: [u8; 32]) -> FleetConfig<StubTreeRunner> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn ten_node_full_mesh_converges_to_lex_min_root() {
     let top_seed = [0xACu8; 32];
     let mut fleet = Fleet::<StubTreeRunner>::spawn(base_config(top_seed));
@@ -107,7 +108,8 @@ async fn ten_node_full_mesh_converges_to_lex_min_root() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn ten_node_sparse_mesh_per_component_lex_min() {
     // Seed chosen so the resulting degree-3 mesh is one connected
     // component (the assertion logic supports the multi-component

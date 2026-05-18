@@ -46,7 +46,8 @@ use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig};
 use prudent_sim::topology::random_mesh;
 use prudent_sim::PubkeyThumbprint;
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn two_hundred_node_degree_thirty_two_converges_to_lex_min_root() {
     let top_seed = [0xACu8; 32];
     let n: u32 = 200;
@@ -121,7 +122,8 @@ async fn two_hundred_node_degree_thirty_two_converges_to_lex_min_root() {
     let _ = fleet.shutdown().await;
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn fifty_node_degree_eight_converges_to_lex_min_root() {
     // Distinct top_seed from the N=200 axis so neighbour RNG draws
     // and identity derivation are independent — a regression in

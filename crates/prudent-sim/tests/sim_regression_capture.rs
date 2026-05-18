@@ -73,7 +73,8 @@ struct RegressionVector {
     elected_roots: Vec<([u8; 32], Option<[u8; 32]>)>,
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 #[ignore]
 async fn regression_vector_roundtrips_bincode() {
     let top_seed = [0xDEu8; 32];

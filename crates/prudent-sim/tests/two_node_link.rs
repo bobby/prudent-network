@@ -88,7 +88,8 @@ async fn setup_pair(
     (a, b, rx_a, rx_b, id_a, id_b)
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn send_delivers_frame_via_peer_transport_trait() {
     let (a, _b, _rx_a, mut rx_b, id_a, id_b) =
         setup_pair(LinkKind::Loopback, LinkKind::Loopback.default_params()).await;
@@ -112,7 +113,8 @@ async fn send_delivers_frame_via_peer_transport_trait() {
     }
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn connected_peers_lists_wired_peers() {
     let (a, b, _rx_a, _rx_b, id_a, id_b) =
         setup_pair(LinkKind::Loopback, LinkKind::Loopback.default_params()).await;
@@ -122,7 +124,8 @@ async fn connected_peers_lists_wired_peers() {
     assert_eq!(trait_b.connected_peers(), vec![id_a]);
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn mtu_gate_rejects_oversize_frame() {
     let params = LinkParams {
         latency: LatencyDist::Fixed(Duration::ZERO),
@@ -151,7 +154,8 @@ async fn mtu_gate_rejects_oversize_frame() {
     );
 }
 
-#[tokio::test]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
 async fn full_drop_rate_silently_swallows_frame() {
     let params = LinkParams {
         latency: LatencyDist::Fixed(Duration::ZERO),

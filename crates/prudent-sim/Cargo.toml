@@ -36,8 +36,11 @@ prudent-core = { path = "../prudent-core", features = ["crypto"] }
 # workspace level.
 sha2          = { workspace = true }
 
-# Runtime
-tokio         = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+# Runtime — cfg-split per ADR-0007. The default build uses real tokio
+# (parallel-scale lane, multi-threaded, wall-clock); `cfg(madsim)`
+# swaps in madsim-tokio (single-threaded deterministic, virtual time,
+# seed-reproducible). Both branches share the rest of this manifest;
+# only the tokio dependency line differs.
 async-trait   = "0.1"
 
 # RNG — rand_chacha 0.3 / rand_core 0.6 to match ed25519-dalek + x25519-dalek.
@@ -58,6 +61,30 @@ serde_json          = { version = "1", optional = true }
 tracing-subscriber  = { version = "0.3", optional = true, features = ["env-filter"] }
 anyhow              = { version = "1", optional = true }
 hex                 = { version = "0.4", optional = true }
+
+[target.'cfg(not(madsim))'.dependencies]
+# `rt-multi-thread` includes `rt`, so `tokio::spawn` is available
+# regardless of which feature pulls it in. The madsim variant adds
+# `rt` explicitly since it can't take `rt-multi-thread`.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+
+[target.'cfg(madsim)'.dependencies]
+# madsim's runtime is single-threaded deterministic by design (L18);
+# we deliberately drop `rt-multi-thread` from the feature list. Tests
+# with `flavor = "multi_thread"` get vanilla `#[madsim::test]` under
+# cfg(madsim) via the conditional-attr pattern in tests/.
+#
+# We renaming with `package = "madsim-tokio"` rather than using
+# `workspace = true` because cargo's `[workspace.dependencies]` block
+# doesn't let a single workspace key (`madsim-tokio`) be imported under
+# a different local name (`tokio`) when `package` is specified — the
+# workspace entry IS the canonical name. Inline the version (kept in
+# sync with the workspace pin via the prose comment in `Cargo.toml`
+# §"H. Simulation").
+tokio = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "net", "io-util", "sync", "time"] }
+# `madsim` itself is needed for the `#[madsim::test]` proc macro that
+# the conditional-attr test attribute pattern uses.
+madsim = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

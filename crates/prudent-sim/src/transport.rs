@@ -281,7 +281,8 @@ mod tests {
     use super::*;
     use crate::runner::StubFrame;
 
-    #[tokio::test]
+    #[cfg_attr(madsim, madsim::test)]
+    #[cfg_attr(not(madsim), tokio::test)]
     async fn wire_link_delivers_peer_up_to_own_mailbox() {
         let (tx_a, mut rx_a) = mpsc::channel::<TransportEvent<StubFrame>>(8);
         let (tx_b, _rx_b) = mpsc::channel::<TransportEvent<StubFrame>>(8);
@@ -300,7 +301,8 @@ mod tests {
         assert!(matches!(evt, TransportEvent::PeerUp(p) if p == peer_thumb));
     }
 
-    #[tokio::test]
+    #[cfg_attr(madsim, madsim::test)]
+    #[cfg_attr(not(madsim), tokio::test)]
     async fn wire_link_populates_registry() {
         let (tx_a, _rx_a) = mpsc::channel::<TransportEvent<StubFrame>>(8);
         let (tx_b, _rx_b) = mpsc::channel::<TransportEvent<StubFrame>>(8);
@@ -326,7 +328,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[cfg_attr(madsim, madsim::test)]
+    #[cfg_attr(not(madsim), tokio::test)]
     async fn oversize_record_is_a_returned_error() {
         let (tx_a, _rx_a) = mpsc::channel::<TransportEvent<StubFrame>>(8);
         let (tx_b, _rx_b) = mpsc::channel::<TransportEvent<StubFrame>>(8);

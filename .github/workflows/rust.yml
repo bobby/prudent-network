@@ -46,20 +46,20 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --release --all-features
 
-  # Lane 2: cfg(madsim) compile-check. Lesson L18.
+  # Lane 2: deterministic-runtime simulation via madsim. Lesson L18.
   #
-  # NOTE: this lane sets `--cfg madsim` so any `#[cfg(madsim)]`-gated
-  # code paths compile and any `#[cfg(madsim)]` tests run. It does NOT
-  # currently engage the madsim deterministic runtime — see the
-  # "Madsim deterministic-runtime integration (DEFERRED)" note in the
-  # workspace Cargo.toml for why and what is needed to close the gap.
+  # Phase 0.H (ADR-0007) wired this lane end-to-end. `RUSTFLAGS=--cfg madsim`
+  # swaps real tokio for madsim-tokio via the per-crate
+  # `[target.'cfg(madsim)'.dependencies]` block in prudent-sim's Cargo.toml.
+  # The conditional-attr pattern on every async test
+  # (`#[cfg_attr(madsim, madsim::test)]
+  # #[cfg_attr(not(madsim), tokio::test)]`) ensures both lanes compile
+  # from one source.
   #
-  # Once the per-crate `[target.'cfg(madsim)'.dependencies]` swap and
-  # `#[madsim::test]` migration land, this lane becomes the actual
-  # deterministic-simulation lane and failing seeds become committable
-  # regression vectors at `spec/vectors/sim-regressions/`.
+  # Failing seeds reproduce byte-identically across machines and become
+  # committable regression vectors at `spec/vectors/sim-regressions/`.
   test-madsim:
-    name: cargo test (cfg(madsim))
+    name: cargo test (deterministic madsim runtime)
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "--cfg madsim"

@@ -120,10 +120,16 @@ fn main() -> ExitCode {
         .try_init();
 
     let cli = Cli::parse();
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    // Runtime builder selection cfg-split per ADR-0007: real tokio gets
+    // multi-threaded for parallel-scale fleet runs; madsim-tokio is
+    // single-threaded deterministic by design and only exposes
+    // `new_current_thread`. Both branches go through `.enable_all()`
+    // + `.build()` to keep the rest of main() identical.
+    #[cfg(not(madsim))]
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(madsim)]
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    let rt = match builder.enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("prudent-fleet: failed to build tokio runtime: {e:#}");

@@ -32,7 +32,8 @@ use prudent_sim::topology::random_mesh;
 use prudent_sim::PubkeyThumbprint;
 use tokio::sync::Mutex;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn thirty_node_mesh_recovers_after_twenty_percent_churn() {
     let top_seed = [0xC4u8; 32];
     let n: u32 = 30;

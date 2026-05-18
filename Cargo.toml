@@ -75,8 +75,11 @@ did-web           = { version = "0.5.0",  default-features = false }
 
 # H. Simulation (dev / cfg(madsim) only)
 madsim            = { version = "0.2.34" }
-# `madsim-tokio` deliberately omitted here — see the DEFERRED block
-# at the bottom of this file for the integration plan.
+# madsim-tokio is the per-crate swap-in for real tokio under cfg(madsim).
+# Activated in Phase 0.H per ADR-0007. Aligned with madsim 0.2.34 in the
+# 0.2.x line (madsim-tokio versions independently from tokio 1.x; 0.2.30
+# is the latest 0.2.x compatible with the madsim 0.2.34 pin).
+madsim-tokio      = { version = "0.2.30", default-features = false }
 
 # I. Testing
 proptest          = { version = "1.11.0", default-features = false, features = ["std"] }
@@ -88,24 +91,33 @@ thiserror         = { version = "2" }
 serde             = { version = "1", features = ["derive"] }
 serde_bytes       = { version = "0.11" }
 
-# --- Madsim deterministic-runtime integration (DEFERRED — Phase 0.X) ---
+# --- Madsim deterministic-runtime integration (LANDED — Phase 0.H / ADR-0007) ---
 #
-# The intent at workspace bring-up was to swap real tokio for madsim-tokio
-# under `RUSTFLAGS="--cfg madsim"` via `[patch.crates-io]`. That doesn't
-# work: cargo's patch system enforces semver, and madsim-tokio 0.2.x is
-# NOT semver-compatible with tokio 1.x. The supported pattern is per-crate:
+# The supported pattern is per-crate `[target.'cfg(madsim)'.dependencies]`:
 #
 #   [target.'cfg(madsim)'.dependencies]
-#   tokio = { version = "0.2", package = "madsim-tokio", features = [...] }
+#   tokio = { workspace = true, package = "madsim-tokio", features = [...] }
 #
 #   [target.'cfg(not(madsim))'.dependencies]
 #   tokio = { workspace = true, features = [...] }
 #
-# Adopting it also requires migrating `#[tokio::test]` → `#[madsim::test]`
-# in every integration test (madsim's runtime can't honor multi-threaded
-# `#[tokio::test(flavor = "multi_thread")]`) and dropping the
-# `rt-multi-thread` feature under cfg(madsim).
+# Tests use the conditional-attr pattern so both lanes compile from one source:
 #
-# Until that lands, the `test-madsim` CI lane is a *compile-check* only
-# under `--cfg madsim` — it does NOT exercise the deterministic runtime
-# (real tokio is still linked). Tracked as a Phase 0.X follow-up.
+#   #[cfg_attr(madsim, madsim::test)]
+#   #[cfg_attr(not(madsim), tokio::test)]
+#   async fn ...
+#
+# Multi-threaded tests retain `flavor = "multi_thread", worker_threads = 4`
+# in the cfg(not(madsim)) attr but get vanilla `#[madsim::test]` in the
+# cfg(madsim) attr — madsim's runtime is single-threaded deterministic
+# by design (lesson L18); the parallel-scale lane handles the multi-
+# threaded coverage separately.
+#
+# The `test-madsim` CI lane (`.github/workflows/rust.yml`) now exercises
+# the deterministic-runtime — failing seeds reproduce byte-identically
+# and become regression vectors per L18.
+#
+# Why `[patch.crates-io]` didn't work (kept for archaeology): madsim-tokio
+# 0.2.x is NOT semver-compatible with tokio 1.x, so cargo's patch system
+# refuses the swap. The per-crate target dependency table is the right
+# tool for this kind of compile-time switch.

@@ -60,7 +60,8 @@ fn kind_index(k: LinkKind) -> usize {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 4))]
 async fn thirty_node_mixed_zone_converges_across_link_kinds() {
     let top_seed = [0xE7u8; 32];
     let n: u32 = 30;

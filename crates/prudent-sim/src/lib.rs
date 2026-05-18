@@ -7,27 +7,28 @@
 //! [`aggregator::TickReport`]s and detects convergence with a stability
 //! window.
 //!
-//! # Two runtime modes from one source — *aspirational*
+//! # Two runtime modes from one source
 //!
-//! - **Default build (`cargo build`)** — uses real tokio with
+//! Phase 0.H (ADR-0007) wired both lanes end-to-end:
+//!
+//! - **Default build (`cargo build`)** — real tokio with
 //!   `rt-multi-thread`. Parallel execution across cores, wall-clock
-//!   timers, non-deterministic interleaving. Use for scale runs. **This
-//!   is the only build mode currently wired up end-to-end.**
+//!   timers, non-deterministic interleaving. Use for scale runs.
 //! - **Replay build (`RUSTFLAGS="--cfg madsim" cargo build`)** —
-//!   *deferred to Phase 0.X*. The intended pattern is a per-crate
-//!   `[target.'cfg(madsim)'.dependencies]` switch that swaps real tokio
-//!   for `madsim-tokio` and a `#[tokio::test]` → `#[madsim::test]`
-//!   migration. The workspace-level `[patch.crates-io]` shortcut that
-//!   was tried at workspace bring-up does NOT work — see the
-//!   "DEFERRED" block in the workspace Cargo.toml for why. Until that
-//!   lands, `--cfg madsim` is a compile-check only — `tokio::time::Instant`
-//!   is still wall-clock and cross-actor interleaving is still
-//!   non-deterministic.
+//!   `madsim-tokio` swapped in via `[target.'cfg(madsim)'.dependencies]`
+//!   in this crate's `Cargo.toml`. Single-threaded deterministic
+//!   scheduler, virtual time, byte-reproducible cross-actor
+//!   interleaving for the same `top_seed`. Tests use the conditional-
+//!   attr pattern (`#[cfg_attr(madsim, madsim::test)]
+//!   #[cfg_attr(not(madsim), tokio::test)]`) so both lanes compile
+//!   from one source.
 //!
-//! Per-actor RNG is seed-deterministic in both modes today (each actor
-//! seeds its own `ChaCha20Rng` from the workspace top seed + node index).
-//! Cross-actor event interleaving will only become deterministic once
-//! the Phase 0.X madsim wiring above is complete.
+//! Per-actor RNG is seed-deterministic in both modes (each actor
+//! seeds its own `ChaCha20Rng` from the workspace top seed + node
+//! index). Cross-actor event interleaving is now also deterministic
+//! under cfg(madsim): a failing seed reproduces byte-identically
+//! across machines and toolchain versions, becoming a regression
+//! vector per L18.
 //!
 //! # Identity
 //!
