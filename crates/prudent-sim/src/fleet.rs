@@ -127,7 +127,11 @@ where
     pub fn derive_directory(&self, n: u32) -> Arc<HashMap<PubkeyThumbprint, KeySetBytes>> {
         let mut map = HashMap::with_capacity(n as usize);
         for idx in 0..n {
-            let typed = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
+            // ADR-0004: derive_keyset_from_seed now returns the secret
+            // bundle alongside the public keyset. Sim-actor still does
+            // no signing, so we destructure-and-drop the secrets here;
+            // ZeroizeOnDrop scrubs them at end of iteration.
+            let (typed, _secrets) = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
             let thumb = typed.thumbprint();
             map.insert(thumb, KeySetBytes::from(&typed));
         }
@@ -145,8 +149,9 @@ where
         // does NOT need `KeySetBytes` per spawn (the runner does not
         // verify signatures). Skipping the bytes projection saves
         // ~2.6 KB of allocation+memcpy per node — meaningful at the
-        // N=200 madsim scale.
-        let typed = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
+        // N=200 madsim scale. ADR-0004: secrets dropped on scope exit
+        // (ZeroizeOnDrop).
+        let (typed, _secrets) = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
         let thumb = typed.thumbprint();
 
         let mut actor_cfg = NodeActorConfig::<R>::for_test(thumb, self.cfg.runner_cfg.clone());
@@ -332,7 +337,7 @@ where
 #[cfg(test)]
 fn derive_keyset(top_seed: [u8; 32], idx: u32) -> (PubkeyThumbprint, KeySetBytes) {
     let seed = mix_seed(top_seed, idx);
-    let typed = derive_keyset_from_seed(seed);
+    let (typed, _secrets) = derive_keyset_from_seed(seed);
     let bytes = KeySetBytes::from(&typed);
     let thumb = typed.thumbprint();
     (thumb, bytes)

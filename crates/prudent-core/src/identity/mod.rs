@@ -59,6 +59,8 @@
 
 pub mod derive;
 pub mod keyset;
+#[cfg(feature = "crypto")]
+pub mod secret;
 pub mod thumbprint;
 
 pub use keyset::KeySetBytes;
@@ -71,3 +73,5 @@ pub use thumbprint::{
 pub use derive::derive_keyset_from_seed;
 #[cfg(feature = "crypto")]
 pub use keyset::KeySetTyped;
+#[cfg(feature = "crypto")]
+pub use secret::SecretKeyBundle;

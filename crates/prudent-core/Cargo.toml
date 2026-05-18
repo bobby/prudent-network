@@ -25,13 +25,14 @@ crypto = [
     "dep:ml-kem",
     "dep:rand_chacha",
     "dep:rand_core",
+    "dep:thiserror",
 ]
 
 [dependencies]
 sha2    = { workspace = true }
 zeroize = { workspace = true }
 
-# Keygen surface gated behind the `crypto` feature.
+# Keygen + signing/verify surface gated behind the `crypto` feature.
 # Note (ADR-0002 §8 amendment + DEPENDENCIES.md §4): the four crypto crates
 # split across `rand_core 0.6` (ed25519-dalek + x25519-dalek) and
 # `rand_core 0.10` (ml-dsa + ml-kem). `rand_core` is deliberately NOT in
@@ -45,9 +46,20 @@ x25519-dalek  = { workspace = true, optional = true }
 ml-kem        = { workspace = true, optional = true }
 rand_core     = { version = "0.6", default-features = false, optional = true }
 rand_chacha   = { version = "0.3", default-features = false, features = ["std"], optional = true }
+# Error enums for crypto::primitives + crypto::hybrid live behind the
+# `crypto` feature; thiserror rides along under that gate so the
+# parser-only build stays free of it.
+thiserror     = { workspace = true, optional = true }
 
 [dev-dependencies]
 hex = "0.4"
+# Conformance oracles for the Phase-0.E KAT byte-equality gate. DEPENDENCIES.md §4
+# originally scheduled these for `prudent-conformance` when that crate lands;
+# ADR-0004 activates them in `prudent-core` dev-deps for the KAT test until then.
+# Oracle-only: never used in non-test code.
+pqcrypto-mldsa  = { workspace = true }
+pqcrypto-mlkem  = { workspace = true }
+pqcrypto-traits = { workspace = true }
 
 [lints]
 workspace = true

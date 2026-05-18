@@ -46,6 +46,8 @@
 //! does not foreclose it. Embedded consumers (LoRa gateways via
 //! MeshCore) are the primary motivator.
 
+#[cfg(feature = "crypto")]
+pub mod crypto;
 pub mod identity;
 
 pub use identity::{
@@ -54,4 +56,4 @@ pub use identity::{
 };
 
 #[cfg(feature = "crypto")]
-pub use identity::{derive_keyset_from_seed, KeySetTyped};
+pub use identity::{derive_keyset_from_seed, KeySetTyped, SecretKeyBundle};

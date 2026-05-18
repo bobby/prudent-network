@@ -154,7 +154,7 @@ mod tests {
     fn typed_and_bytes_produce_identical_thumbprint() {
         // L15 canary: the typed and byte paths must produce the same
         // SHA-256 input for the same key material.
-        let typed = super::super::derive_keyset_from_seed([42u8; 32]);
+        let (typed, _secrets) = super::super::derive_keyset_from_seed([42u8; 32]);
         let from_typed: PubkeyThumbprint = typed.thumbprint();
         let bytes: KeySetBytes = KeySetBytes::from(&typed);
         let from_bytes: PubkeyThumbprint = bytes.thumbprint().expect("canonical lengths");
