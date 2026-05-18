@@ -29,6 +29,11 @@
 //! [`crate::crypto::hybrid::verify_hybrid_44`] /
 //! [`crate::crypto::hybrid::verify_hybrid_65`] functions.
 
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use coset::{
     iana, Algorithm, CborSerializable, CoseSign, CoseSignature, CoseSignatureBuilder, Header,
     HeaderBuilder, ProtectedHeader, RegisteredLabelWithPrivate,

@@ -46,6 +46,16 @@
 //! does not foreclose it. Embedded consumers (LoRa gateways via
 //! MeshCore) are the primary motivator.
 
+// no_std + alloc migration (Phase 0.I / ADR-0008). With the `std`
+// feature off, the crate compiles for embedded targets (LoRa gateways
+// via MeshCore per CLAUDE.md). With it on (default), behaviour is
+// identical to pre-migration — std types are available, the
+// std::error::Error impl on ThumbprintError is active, and dcbor/coset
+// pull in their std features.
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
 pub mod codec;
 #[cfg(feature = "crypto")]
 pub mod crypto;

@@ -37,6 +37,8 @@
 //! `x25519_dalek` types via [`crate::identity::SecretKeyBundle`] for
 //! direct use.
 
+use alloc::vec::Vec;
+
 use thiserror::Error;
 
 /// Length in bytes of an Ed25519 signature (RFC 8032).

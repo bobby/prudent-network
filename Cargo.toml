@@ -29,18 +29,25 @@ all = { level = "warn", priority = -1 }
 
 # Normative pin block from DEPENDENCIES.md §4.
 [workspace.dependencies]
-# A. CBOR / COSE
-dcbor             = { version = "0.25.2", default-features = false, features = ["std"] }
-coset             = { version = "0.4.2",  default-features = false, features = ["std"] }
+# A. CBOR / COSE — base pin is alloc-only (no std feature). The
+# prudent-core `std` feature re-enables `dcbor/std` + `coset/std` for
+# downstream consumers that want them; embedded targets (LoRa gateways
+# via MeshCore per CLAUDE.md "What Prudent does not do") build with
+# `--no-default-features --features crypto` to skip std.
+dcbor             = { version = "0.25.2", default-features = false }
+coset             = { version = "0.4.2",  default-features = false }
 
-# B. Classical crypto (zeroize ON at the workspace pin — L10)
-ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["std", "zeroize", "rand_core"] }
+# B. Classical crypto (zeroize ON at the workspace pin — L10).
+# `ed25519-dalek` `std` is re-enabled via the prudent-core `std`
+# feature; same posture as the CBOR/COSE deps above.
+ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["zeroize", "rand_core"] }
 x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
 hkdf              = { version = "0.13.0", default-features = false }
 chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc", "zeroize"] }
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
-rand_core         = { version = "0.10.1", default-features = false, features = ["os_rng"] }
+# `os_rng` requires std; re-enabled by the prudent-core `std` feature.
+rand_core         = { version = "0.10.1", default-features = false }
 
 # C. Post-quantum crypto (zeroize ON; ml-dsa AND ml-kem pinned EXACT — see §3)
 # ml-kem is exact-pinned because the `Seed` representation (a 64-byte

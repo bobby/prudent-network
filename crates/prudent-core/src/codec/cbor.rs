@@ -28,6 +28,13 @@
 //!    `dcbor::ByteString` directly and accidentally bypass our
 //!    [`CodecError`] surface.
 
+// `Vec`/`String` come from `alloc` under no_std; via the std prelude
+// when std is on. The explicit import works in both modes — std
+// re-exports the same types — and is mandatory for the `--no-default-
+// features` build to compile per ADR-0008.
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
 pub use dcbor::ByteString;
 use thiserror::Error;
 

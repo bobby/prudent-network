@@ -97,6 +97,10 @@ jobs:
           if-no-files-found: ignore
 
   # Lane 3: no-default-features build catches workspace feature unification bugs. Lesson L22.
+  # Also gates the Phase 0.I no_std + alloc migration (ADR-0008): the
+  # second step builds `prudent-core` with `--features crypto` but
+  # without `std`, exercising the embedded-target code path that
+  # LoRa gateways via MeshCore will use.
   test-no-default-features:
     name: cargo test (no-default-features)
     runs-on: ubuntu-24.04
@@ -110,6 +114,9 @@ jobs:
         run: cargo check --workspace --no-default-features
       - name: cargo test (no-default-features)
         run: cargo test --workspace --no-default-features
+      # The embedded target: no_std + alloc + crypto, no std. ADR-0008.
+      - name: cargo check (prudent-core no_std + alloc + crypto)
+        run: cargo check -p prudent-core --no-default-features --features crypto
 
   # Lane 4: msrv check — pinned to the workspace MSRV declared in rust-toolchain.toml.
   msrv:
@@ -117,7 +124,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0  # must match workspace.package.rust-version in Cargo.toml
+      - uses: dtolnay/rust-toolchain@1.89.0  # must match workspace.package.rust-version in Cargo.toml
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv

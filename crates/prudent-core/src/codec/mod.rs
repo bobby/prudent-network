@@ -44,9 +44,15 @@
 //! `dev/gen-cose-vectors.rs` generator and pinned verbatim.
 
 pub mod cbor;
+// `codec::cose` wraps `crypto::hybrid::HybridSignature44/65`, so it's
+// only meaningful when the `crypto` feature is on. Pure parser-only
+// consumers (no_std + alloc + no crypto) still get `codec::cbor` for
+// dCBOR decoding without dragging in the COSE envelope surface.
+#[cfg(feature = "crypto")]
 pub mod cose;
 
 pub use cbor::{ByteString, CodecError, MAX_DECODE_BYTES};
+#[cfg(feature = "crypto")]
 pub use cose::{
     HybridEnvelope44, HybridEnvelope65, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
     COSE_ALG_HYBRID_ED25519_MLDSA65, COSE_ALG_MLDSA44, COSE_ALG_MLDSA65,

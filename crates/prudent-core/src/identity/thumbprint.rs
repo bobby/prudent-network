@@ -20,6 +20,8 @@
 //! the bottom of this module is the L5 cross-language canary for this
 //! order.
 
+use alloc::format;
+use alloc::string::String;
 use core::fmt;
 
 use sha2::{Digest, Sha256};
@@ -115,6 +117,7 @@ impl fmt::Display for ThumbprintError {
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for ThumbprintError {}
 
 /// Tag for which pubkey slot mismatched length.

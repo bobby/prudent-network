@@ -27,6 +27,8 @@
 //! `typed_and_bytes_produce_identical_thumbprint` asserts this; it is
 //! the L15 invariant for the typed/bytes split.
 
+use alloc::vec::Vec;
+
 use super::thumbprint::{PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, X25519_PUBKEY_LEN};
 
 /// The four-pubkey member identity as raw byte buffers, in the canonical

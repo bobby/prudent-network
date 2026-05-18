@@ -30,6 +30,8 @@
 //! failures visible") — the future `codec::cose` envelope error path
 //! maps each variant to a precise COSE-level diagnostic.
 
+use alloc::vec::Vec;
+
 use thiserror::Error;
 
 use super::primitives::{
