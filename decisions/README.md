@@ -55,3 +55,4 @@ Sections (omit if N/A):
 | [0010](ADR-0010-prudent-admission-crate-scaffold.md) | `prudent-admission` crate scaffold (Phase 1A.0) | Accepted | 2026-05-18 |
 | [0011](ADR-0011-credentials-wire-types.md) | `prudent_core::credentials` + `capability` (Phase 1A.1) | Accepted | 2026-05-18 |
 | [0012](ADR-0012-status-list.md) | `prudent_core::status_list` (Phase 1A.2) | Accepted | 2026-05-18 |
+| [0013](ADR-0013-did-resolver.md) | `prudent_admission::did_resolver` (Phase 1A.3) | Accepted | 2026-05-18 |
