@@ -53,6 +53,20 @@ struct CachedDocument {
     fetched_at: Instant,
 }
 
+/// Combined return from [`DidResolver::resolve_with_body`]: the parsed
+/// document alongside the raw bytes the document parsed from. Callers
+/// that need to validate `did.json.sig` should use this rather than
+/// the two-step `resolve` + `cached_body` dance, which is racy against
+/// LRU eviction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDocument {
+    /// Parsed DID Document.
+    pub document: DidDocument,
+    /// Raw bytes the document parsed from (canonical JSON). Pass to
+    /// `verify_did_sig` alongside a matching `did.json.sig`.
+    pub body: Vec<u8>,
+}
+
 /// `did:web` resolver with HTTPS fetching and LRU caching.
 ///
 /// Construct with [`DidResolver::new`]; resolve URIs via
@@ -106,12 +120,34 @@ impl DidResolver {
     /// Resolve `did:web:host` → `DidDocument`. Returns cached entry
     /// if present and within TTL; otherwise fetches over HTTPS,
     /// parses, caches, and returns.
+    ///
+    /// Callers that also need the raw body (for `did.json.sig`
+    /// validation) should call [`Self::resolve_with_body`] instead —
+    /// the two-step `resolve` + `cached_body` dance is racy against
+    /// LRU eviction.
     pub async fn resolve(&self, did_uri: &str) -> Result<DidDocument, ResolverError> {
+        self.resolve_with_body(did_uri).await.map(|r| r.document)
+    }
+
+    /// Resolve `did:web:host` → ([`DidDocument`], raw body bytes).
+    /// Returns cached entry if fresh; otherwise fetches over HTTPS,
+    /// parses, caches, and returns. Stale entries are evicted before
+    /// the re-fetch so `cache_stats()` reflects real freshness (L11).
+    pub async fn resolve_with_body(
+        &self,
+        did_uri: &str,
+    ) -> Result<ResolvedDocument, ResolverError> {
         // Cache check first.
         if let Some(cached) = self.cache_get(did_uri) {
             if cached.fetched_at.elapsed() <= self.ttl {
-                return Ok(cached.document);
+                return Ok(ResolvedDocument {
+                    document: cached.document,
+                    body: cached.body,
+                });
             }
+            // Stale: evict before re-fetch so `cache_stats()` doesn't
+            // count entries that will be replaced anyway.
+            self.cache_pop(did_uri);
         }
 
         let url = did_web_to_url(did_uri)?;
@@ -142,19 +178,27 @@ impl DidResolver {
             return Err(ResolverError::BodyTooLarge);
         }
         let document = DidDocument::parse(&body)?;
+        let body_vec = body.to_vec();
         self.cache_put(
             did_uri.to_string(),
             CachedDocument {
                 document: document.clone(),
-                body: body.to_vec(),
+                body: body_vec.clone(),
                 fetched_at: Instant::now(),
             },
         );
-        Ok(document)
+        Ok(ResolvedDocument {
+            document,
+            body: body_vec,
+        })
     }
 
     /// Borrow the cached raw `did.json` body bytes (for use with
     /// `verify_did_sig`). Returns `None` if not in cache or stale.
+    ///
+    /// Prefer [`Self::resolve_with_body`] for new code — it returns
+    /// the document and body atomically and isn't racy against LRU
+    /// eviction between the two calls.
     pub fn cached_body(&self, did_uri: &str) -> Option<Vec<u8>> {
         self.cache_get(did_uri).and_then(|cached| {
             if cached.fetched_at.elapsed() <= self.ttl {
@@ -191,6 +235,50 @@ impl DidResolver {
             .lock()
             .expect("did-resolver cache mutex poisoned");
         cache.put(did_uri, entry);
+    }
+
+    fn cache_pop(&self, did_uri: &str) {
+        let mut cache = self
+            .cache
+            .lock()
+            .expect("did-resolver cache mutex poisoned");
+        cache.pop(did_uri);
+    }
+
+    /// Test-only: prime the cache with a synthetic entry whose
+    /// `fetched_at` the caller controls. Used by the TTL-expiry test
+    /// to drive the cache into a stale state without sleeping.
+    #[cfg(test)]
+    pub(crate) fn prime_cache_for_test(
+        &self,
+        did_uri: String,
+        document: DidDocument,
+        body: Vec<u8>,
+        fetched_at: Instant,
+    ) {
+        self.cache_put(
+            did_uri,
+            CachedDocument {
+                document,
+                body,
+                fetched_at,
+            },
+        );
+    }
+
+    /// Test-only: query whether `did_uri` is currently *fresh* in the
+    /// cache (present and within TTL). Returns the cached document if
+    /// fresh, `None` otherwise. The production resolve path uses the
+    /// same predicate internally.
+    #[cfg(test)]
+    pub(crate) fn lookup_fresh(&self, did_uri: &str) -> Option<DidDocument> {
+        self.cache_get(did_uri).and_then(|c| {
+            if c.fetched_at.elapsed() <= self.ttl {
+                Some(c.document)
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -260,5 +348,44 @@ mod tests {
         let s = r.cache_stats();
         assert_eq!(s.entries, 0);
         assert_eq!(s.capacity, DEFAULT_CACHE_CAPACITY);
+    }
+
+    /// Prime the cache with a synthetic entry whose `fetched_at` is
+    /// in the past beyond the TTL; `lookup_fresh` must report `None`.
+    #[test]
+    fn ttl_expiry_marks_entry_stale() {
+        // Construct a resolver with a tight 60s TTL.
+        let r = DidResolver::with_config(DEFAULT_FETCH_TIMEOUT, 16, Duration::from_secs(60))
+            .expect("resolver builds");
+        let doc = super::super::document::DidDocument::parse(b"{\"id\":\"did:web:site.example\"}")
+            .expect("parses");
+        // fetched_at = now - 120s ⇒ outside the 60s TTL.
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .expect("subtracting 120s from now stays representable");
+        r.prime_cache_for_test(
+            "did:web:site.example".to_string(),
+            doc,
+            b"{\"id\":\"did:web:site.example\"}".to_vec(),
+            stale_at,
+        );
+        assert!(
+            r.lookup_fresh("did:web:site.example").is_none(),
+            "stale entry must report as not fresh"
+        );
+
+        // A freshly-primed entry (just-now timestamp) IS fresh.
+        let doc2 = super::super::document::DidDocument::parse(b"{\"id\":\"did:web:site.example\"}")
+            .expect("parses");
+        r.prime_cache_for_test(
+            "did:web:site.example".to_string(),
+            doc2,
+            b"{\"id\":\"did:web:site.example\"}".to_vec(),
+            Instant::now(),
+        );
+        assert!(
+            r.lookup_fresh("did:web:site.example").is_some(),
+            "just-primed entry must report as fresh"
+        );
     }
 }

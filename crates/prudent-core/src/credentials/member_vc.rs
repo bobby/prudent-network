@@ -11,9 +11,10 @@ use alloc::vec::Vec;
 use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use super::{
-    extract_bytes, extract_bytes16, extract_bytes32, extract_protocol_version, extract_scope_set,
-    extract_string, extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri,
-    InclusionProof, StatusListRef, SthRef, MAX_MERKLE_PATH_LEN,
+    extract_bytes, extract_bytes16, extract_bytes32, extract_bytes_capped,
+    extract_protocol_version, extract_scope_set, extract_string_capped, extract_u64, insert_bytes,
+    scope_set_strings, CredentialError, DidUri, InclusionProof, StatusListRef, SthRef,
+    MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN, MAX_MERKLE_PATH_LEN, MAX_STH_SIG_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -88,10 +89,26 @@ impl MemberVC {
         extract_protocol_version(&map, 1)?;
 
         let vc_id = extract_bytes16(&map, "vc_id")?;
-        let issuer = DidUri::new(extract_string(&map, "issuer")?)?;
+        let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
         let subject_pubkey_thumbprint =
             PubkeyThumbprint(extract_bytes32(&map, "subject_pubkey_thumbprint")?);
-        let subject_keys = decode_keyset(&map)?;
+        let subject_keys = decode_keyset(&map, "subject_keys")?;
+
+        // L15: subject_pubkey_thumbprint MUST be SHA-256 over the four
+        // concatenated subject pubkeys per PROTOCOLS §4.1. The same
+        // value derives the mesh-routing IPv6 IID; any drift here
+        // breaks cross-protocol verifier identity binding.
+        let computed_thumbprint =
+            subject_keys
+                .thumbprint()
+                .map_err(|_| CredentialError::WrongField {
+                    field: "subject_keys",
+                    reason: "pubkey length invariant violated",
+                })?;
+        if computed_thumbprint != subject_pubkey_thumbprint {
+            return Err(CredentialError::L15ThumbprintMismatch);
+        }
+
         let capabilities = extract_scope_set(&map, "capabilities")?;
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
@@ -165,13 +182,16 @@ impl MemberVC {
 
 // --- shared decode helpers (used by other credential types too) -------
 
-pub(crate) fn decode_keyset(map: &Map) -> Result<KeySetBytes, CredentialError> {
+/// Decode a [`KeySetBytes`] from the nested map at `key` within `map`.
+/// `MemberVC` passes `"subject_keys"`; `XSiteTC` passes
+/// `"subject_root_pubkeys"`.
+pub(crate) fn decode_keyset(map: &Map, key: &'static str) -> Result<KeySetBytes, CredentialError> {
     let keys_cbor = map
-        .get::<&str, CBOR>("subject_keys")
-        .ok_or(CredentialError::MissingField("subject_keys"))?;
+        .get::<&str, CBOR>(key)
+        .ok_or(CredentialError::MissingField(key))?;
     let keys_map = match keys_cbor.into_case() {
         CBORCase::Map(m) => m,
-        _ => return Err(CredentialError::NotAMap("subject_keys not a map")),
+        _ => return Err(CredentialError::NotAMap("keyset field not a map")),
     };
     let ed25519 = extract_bytes32(&keys_map, "ed25519")?;
     let x25519 = extract_bytes32(&keys_map, "x25519")?;
@@ -193,7 +213,7 @@ pub(crate) fn decode_status_list_ref(map: &Map) -> Result<StatusListRef, Credent
         CBORCase::Map(m) => m,
         _ => return Err(CredentialError::NotAMap("status_list_ref not a map")),
     };
-    let bucket_url = extract_string(&slr_map, "bucket_url")?;
+    let bucket_url = extract_string_capped(&slr_map, "bucket_url", MAX_BUCKET_URL_LEN)?;
     let bucket_index_u64 = extract_u64(&slr_map, "bucket_index")?;
     let bucket_index: u32 =
         bucket_index_u64
@@ -252,7 +272,7 @@ pub(crate) fn decode_inclusion_proof(map: &Map) -> Result<InclusionProof, Creden
         tree_size: extract_u64(&sth_map, "tree_size")?,
         root_hash: extract_bytes32(&sth_map, "root_hash")?,
         timestamp: extract_u64(&sth_map, "timestamp")?,
-        sig: extract_bytes(&sth_map, "sig", None)?,
+        sig: extract_bytes_capped(&sth_map, "sig", MAX_STH_SIG_LEN)?,
     };
 
     Ok(InclusionProof {
@@ -345,5 +365,55 @@ mod tests {
         let bytes = cbor.to_cbor_data();
         let err = MemberVC::decode_payload(&bytes).unwrap_err();
         assert!(matches!(err, CredentialError::DidUriMissingPrefix));
+    }
+
+    #[test]
+    fn decode_rejects_l15_thumbprint_mismatch() {
+        // Lie about the thumbprint while keeping the keyset honest.
+        // Must be rejected at decode (L15), not silently accepted for
+        // the verifier (1A.5) to catch later.
+        let mut vc = sample_vc();
+        vc.subject_pubkey_thumbprint = PubkeyThumbprint([0xFF; 32]);
+        let bytes = vc.encode_payload();
+        let err = MemberVC::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(err, CredentialError::L15ThumbprintMismatch),
+            "expected L15ThumbprintMismatch, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_oversize_sth_sig() {
+        // Pack the SthRef.sig field with > MAX_STH_SIG_LEN bytes.
+        let mut vc = sample_vc();
+        vc.transparency_proof.sth_ref.sig = vec![0u8; super::super::MAX_STH_SIG_LEN + 1];
+        let bytes = vc.encode_payload();
+        let err = MemberVC::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(err, CredentialError::BytesTooLong { field: "sig", .. }),
+            "expected BytesTooLong for sig, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_oversize_issuer_string() {
+        // Bypass DidUri::new (which enforces the cap on construction)
+        // by inserting a too-long string directly into the map.
+        let huge = "did:web:".to_string() + &"a".repeat(super::super::MAX_DID_URI_LEN);
+        let mut map = sample_vc().to_map();
+        map.insert("issuer", huge);
+        let cbor: CBOR = map.into();
+        let bytes = cbor.to_cbor_data();
+        let err = MemberVC::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CredentialError::StringTooLong {
+                    field: "issuer",
+                    ..
+                }
+            ),
+            "expected StringTooLong for issuer, got {err:?}"
+        );
     }
 }

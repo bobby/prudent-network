@@ -13,11 +13,11 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use dcbor::{CBORCase, Map, CBOR};
+use dcbor::{Map, CBOR};
 
 use super::{
-    extract_bytes16, extract_protocol_version, extract_string, extract_u64, insert_bytes,
-    CredentialError, DidUri,
+    extract_bytes16, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
+    CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
 use crate::crypto::primitives::ED25519_SIG_LEN;
@@ -62,7 +62,7 @@ impl Rac {
         // `"reaffirmation_credential"`. We validate it for discriminator
         // purposes — a verifier that gets a request-shaped message
         // here should reject (L11 visibility, no silent coercion).
-        let ty = extract_string(&map, "type")?;
+        let ty = extract_string_capped(&map, "type", MAX_TYPE_DISCRIMINATOR_LEN)?;
         if ty != "reaffirmation_credential" {
             return Err(CredentialError::WrongField {
                 field: "type",
@@ -74,7 +74,7 @@ impl Rac {
         let vc_id_ref = extract_bytes16(&map, "vc_id_ref")?;
         let issued_at = extract_u64(&map, "issued_at")?;
         let valid_until = extract_u64(&map, "valid_until")?;
-        let issuer_did = DidUri::new(extract_string(&map, "issuer_did")?)?;
+        let issuer_did = DidUri::new(extract_string_capped(&map, "issuer_did", MAX_DID_URI_LEN)?)?;
 
         Ok(Self {
             rac_id,
@@ -97,13 +97,6 @@ impl Rac {
         map
     }
 }
-
-// Suppress unused-import warning under cfg(not(test)) builds; the
-// CBORCase + Map come into scope via `super::open_map` indirectly.
-const _: fn() = || {
-    let _: Option<CBORCase> = None;
-    let _: Option<Map> = None;
-};
 
 #[cfg(test)]
 mod tests {

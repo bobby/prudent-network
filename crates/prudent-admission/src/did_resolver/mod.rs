@@ -45,5 +45,5 @@ pub mod fetch;
 pub mod signature;
 
 pub use document::{DidDocument, DidParseError, ServiceEntry, VerificationMethod};
-pub use fetch::{DidResolver, ResolverError};
+pub use fetch::{DidResolver, ResolvedDocument, ResolverError};
 pub use signature::{verify_did_sig, DidSigError};

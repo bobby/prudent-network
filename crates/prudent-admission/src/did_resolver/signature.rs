@@ -128,4 +128,27 @@ mod tests {
         let err = verify_did_sig(&huge, b"", &ks.ed25519).unwrap_err();
         assert!(matches!(err, DidSigError::TooLarge(_)));
     }
+
+    /// `verify_did_sig` does not itself enforce
+    /// `MAX_DID_DOCUMENT_BYTES` on the payload — that's the resolver's
+    /// job at fetch time. An internally-consistent envelope whose
+    /// payload exceeds the document cap but fits under the envelope
+    /// cap (64 KiB < payload < 96 KiB) verifies cleanly here. The
+    /// test exists to lock that boundary so a future refactor doesn't
+    /// silently add (or drop) a redundant payload-size check.
+    #[test]
+    fn verify_passes_envelope_with_larger_than_document_cap_payload() {
+        use super::super::document::MAX_DID_DOCUMENT_BYTES;
+        let (ks, sks) = derive_keyset_from_seed([0xD6; 32]);
+        let huge_body = vec![b'A'; MAX_DID_DOCUMENT_BYTES + 4096];
+        let signature = sign_ed25519(&sks.ed25519, &huge_body);
+        let envelope = Ed25519Envelope {
+            payload: huge_body.clone(),
+            signature,
+        };
+        let sig_bytes = envelope.encode().expect("encodes");
+        assert!(sig_bytes.len() < MAX_DID_SIG_BYTES);
+        verify_did_sig(&sig_bytes, &huge_body, &ks.ed25519)
+            .expect("oversize-document but internally-consistent envelope verifies");
+    }
 }

@@ -28,6 +28,12 @@ pub const MAX_BITSTRING_COMPRESSED: usize = 32 * 1024;
 /// accept from an issuer.
 pub const MAX_BUCKET_SIZE: u32 = 8 * 1024 * 1024 / 8;
 
+/// Per-artifact L7 cap on a [`StatusListBucket`] CBOR payload (after
+/// envelope unwrap). The bitstring itself is bounded by
+/// [`MAX_BITSTRING_COMPRESSED`] (32 KiB); we leave 32 KiB of framing
+/// headroom for `issuer_did`, `frozen`, `issued_at`, and CBOR overhead.
+pub const MAX_BUCKET_PAYLOAD: usize = 64 * 1024;
+
 /// Errors specific to status list bucket decoding.
 #[derive(Debug, Error)]
 pub enum StatusListBucketError {
@@ -97,7 +103,7 @@ impl StatusListBucket {
 
     /// Decode from raw payload bytes.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusListBucketError> {
-        let map = crate::credentials::open_map(payload)?;
+        let map = crate::credentials::open_map_with_limit(payload, MAX_BUCKET_PAYLOAD)?;
         crate::credentials::extract_protocol_version(&map, 1)?;
 
         let bucket_u64 = crate::credentials::extract_u64(&map, "bucket")?;
@@ -107,10 +113,12 @@ impl StatusListBucket {
                 field: "bucket",
                 reason: "exceeds u32 range",
             })?;
-        let issuer_did = crate::credentials::DidUri::new(crate::credentials::extract_string(
-            &map,
-            "issuer_did",
-        )?)?;
+        let issuer_did =
+            crate::credentials::DidUri::new(crate::credentials::extract_string_capped(
+                &map,
+                "issuer_did",
+                crate::credentials::MAX_DID_URI_LEN,
+            )?)?;
         let size_u64 = crate::credentials::extract_u64(&map, "size")?;
         let size: u32 = size_u64
             .try_into()
@@ -123,10 +131,14 @@ impl StatusListBucket {
         }
         let frozen = extract_bool(&map, "frozen")?;
         let issued_at = crate::credentials::extract_u64(&map, "issued_at")?;
-        let bitstring = crate::credentials::extract_bytes(&map, "bitstring", None)?;
-        if bitstring.len() > MAX_BITSTRING_COMPRESSED {
-            return Err(StatusListBucketError::BitstringTooLarge(bitstring.len()));
-        }
+        let bitstring =
+            crate::credentials::extract_bytes_capped(&map, "bitstring", MAX_BITSTRING_COMPRESSED)
+                .map_err(|e| match e {
+                CredentialError::BytesTooLong { actual, .. } => {
+                    StatusListBucketError::BitstringTooLarge(actual)
+                }
+                other => StatusListBucketError::Credential(other),
+            })?;
 
         Ok(Self {
             bucket,
@@ -141,27 +153,36 @@ impl StatusListBucket {
     /// Query the revocation bit at `index`. Returns true if the
     /// credential at `(this.bucket, index)` is revoked.
     ///
-    /// Decompresses the gzip bitstring on every call; consumers
-    /// expecting many queries against the same bucket should
-    /// [`Self::decompressed_bits`] once and reuse.
+    /// **Footgun warning.** This re-inflates the gzip bitstring on
+    /// every call. Verifiers walking a chain of N VCs against the same
+    /// bucket MUST call [`Self::decompress`] once and re-use the
+    /// resulting [`DecompressedBucket`] handle (O(1) bit lookups).
     pub fn is_revoked(&self, index: u32) -> Result<bool, StatusListBucketError> {
-        if index >= self.size {
-            return Err(StatusListBucketError::IndexOutOfRange {
-                index,
-                size: self.size,
-            });
-        }
+        self.decompress()?.is_revoked(index)
+    }
+
+    /// Decompress the gzip bitstring once and return a
+    /// [`DecompressedBucket`] handle for O(1) bit lookups. This is the
+    /// preferred API for batch revocation checks.
+    pub fn decompress(&self) -> Result<DecompressedBucket, StatusListBucketError> {
         let bits = self.decompressed_bits()?;
-        let byte_idx = (index / 8) as usize;
-        let bit_offset = (index % 8) as u8;
-        Ok(bits[byte_idx] & (1u8 << (7 - bit_offset)) != 0)
+        Ok(DecompressedBucket {
+            bits,
+            size: self.size,
+        })
     }
 
     /// Decompress the gzip bitstring once, returning the raw byte
     /// vector. Length is `ceil(size / 8)` bytes.
+    ///
+    /// Prefer [`Self::decompress`] for use with [`DecompressedBucket`];
+    /// this lower-level accessor exists for callers that need to hand
+    /// the raw bytes to a Merkle hasher or similar.
     pub fn decompressed_bits(&self) -> Result<Vec<u8>, StatusListBucketError> {
         let needed_bytes = (self.size as usize).div_ceil(8);
-        let cap_bytes = needed_bytes.min(MAX_BUCKET_SIZE as usize / 8);
+        // `self.size > MAX_BUCKET_SIZE` already rejected at decode
+        // (BucketSizeTooLarge), so `needed_bytes` ≤ MAX_BUCKET_SIZE/8.
+        let cap_bytes = needed_bytes;
         let mut decoder = GzDecoder::new(&self.bitstring[..]);
         // Read with a bounded buffer + size assertion to prevent
         // decompression bombs.
@@ -205,6 +226,43 @@ impl StatusListBucket {
         map.insert("issued_at", self.issued_at);
         crate::credentials::insert_bytes(&mut map, "bitstring", &self.bitstring);
         map
+    }
+}
+
+/// Cached, decompressed view of a [`StatusListBucket`]'s bitstring.
+///
+/// Produced by [`StatusListBucket::decompress`]. Use for batch
+/// revocation queries against the same bucket — `is_revoked` is O(1)
+/// against the already-inflated byte buffer rather than re-inflating
+/// the gzip stream on each call.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecompressedBucket {
+    bits: Vec<u8>,
+    size: u32,
+}
+
+impl DecompressedBucket {
+    /// O(1) revocation check at the given bit index.
+    pub fn is_revoked(&self, index: u32) -> Result<bool, StatusListBucketError> {
+        if index >= self.size {
+            return Err(StatusListBucketError::IndexOutOfRange {
+                index,
+                size: self.size,
+            });
+        }
+        let byte_idx = (index / 8) as usize;
+        let bit_offset = (index % 8) as u8;
+        Ok(self.bits[byte_idx] & (1u8 << (7 - bit_offset)) != 0)
+    }
+
+    /// Declared bucket size (number of credential slots).
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Borrow the underlying byte buffer (length `ceil(size / 8)`).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bits
     }
 }
 
@@ -321,5 +379,64 @@ mod tests {
         let b = sample_bucket();
         let bits = b.decompressed_bits().unwrap();
         assert_eq!(bits.len(), 131_072 / 8);
+    }
+
+    /// Exercises bit positions that straddle byte boundaries — the
+    /// MSB-first `7 - (idx % 8)` math is exactly where an off-by-one
+    /// would only surface here.
+    #[test]
+    fn is_revoked_handles_byte_boundary_bits() {
+        for idx in [0u32, 1, 6, 7, 8, 9, 62, 63, 64, 65, 131_070, 131_071] {
+            let mut raw = vec![0u8; 131_072 / 8];
+            let byte_idx = (idx / 8) as usize;
+            let bit_offset = (idx % 8) as u8;
+            raw[byte_idx] |= 1u8 << (7 - bit_offset);
+            let b = StatusListBucket {
+                bitstring: gzip_bytes(&raw),
+                ..sample_bucket()
+            };
+            assert!(
+                b.is_revoked(idx).unwrap(),
+                "set bit at idx={idx} should read revoked"
+            );
+            if idx > 0 {
+                assert!(
+                    !b.is_revoked(idx - 1).unwrap(),
+                    "neighbour idx-1={} should NOT be revoked",
+                    idx - 1
+                );
+            }
+            if idx + 1 < 131_072 {
+                assert!(
+                    !b.is_revoked(idx + 1).unwrap(),
+                    "neighbour idx+1={} should NOT be revoked",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decompressed_bucket_handle_is_o1_after_first_inflate() {
+        // Functional test for DecompressedBucket: repeated queries
+        // against the same handle hit the cached bitstring without
+        // re-inflating.
+        let mut raw = vec![0u8; 131_072 / 8];
+        raw[10] |= 0b1000_0000; // index 80 set
+        raw[200] |= 0b0000_0001; // index 200*8+7 = 1607 set
+        let b = StatusListBucket {
+            bitstring: gzip_bytes(&raw),
+            ..sample_bucket()
+        };
+        let handle = b.decompress().expect("decompress");
+        assert!(handle.is_revoked(80).unwrap());
+        assert!(handle.is_revoked(1607).unwrap());
+        assert!(!handle.is_revoked(0).unwrap());
+        assert!(!handle.is_revoked(131_071).unwrap());
+        assert_eq!(handle.size(), 131_072);
+        assert_eq!(handle.as_bytes().len(), 131_072 / 8);
+        // Out-of-range index still rejected by the handle.
+        let err = handle.is_revoked(131_072).unwrap_err();
+        assert!(matches!(err, StatusListBucketError::IndexOutOfRange { .. }));
     }
 }

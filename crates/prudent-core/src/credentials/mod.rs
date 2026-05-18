@@ -30,6 +30,13 @@
 //! [`MAX_DID_URI_LEN`] (256 B), [`MAX_BUCKET_URL_LEN`] (512 B),
 //! [`MAX_MERKLE_PATH_LEN`] (32 entries — log₂(CTL) for a multi-billion-
 //! entry log per RFC 6962), all enforced at decode time.
+//!
+//! Per-artifact payload caps live on the artifact module (e.g.,
+//! [`MAX_CREDENTIAL_PAYLOAD`] here; the `status_list` module declares
+//! its own snapshot / bucket / mutation caps because their natural
+//! sizes differ by orders of magnitude). The (crate-internal)
+//! `open_map_with_limit` helper is the canonical decode-boundary
+//! entry point — each artifact passes its own cap.
 
 use alloc::format;
 use alloc::string::String;
@@ -62,7 +69,27 @@ pub const MAX_BUCKET_URL_LEN: usize = 512;
 /// Maximum length of the Merkle inclusion path. log₂(2^32) = 32. L7.
 pub const MAX_MERKLE_PATH_LEN: usize = 32;
 /// Maximum credential-payload size (after envelope unwrap). L7.
+///
+/// Sized for the five credential shapes (`MemberVC`, `XSiteTC`,
+/// `Rac`, `CapabilityDelta`, `FederationGroup`) at their maximum
+/// realistic encoded length: 4 pubkeys (~2.6 KB) + capabilities
+/// (~16 KB at MAX_SCOPES_PER_SET × MAX_SCOPE_LEN) + transparency
+/// proof (~1 KB) + framing. 64 KiB leaves comfortable headroom.
+///
+/// Status-list artifacts use their own caps because a populated
+/// `StatusSnapshot` near `MAX_BUCKETS_PER_SNAPSHOT` legitimately
+/// exceeds this bound.
 pub const MAX_CREDENTIAL_PAYLOAD: usize = 64 * 1024;
+
+/// Maximum length of a credential's `type` discriminator field (e.g.,
+/// `reaffirmation_credential`, `status_snapshot`). L7. Short by design —
+/// the discriminator is a fixed enum of literals, not user data.
+pub const MAX_TYPE_DISCRIMINATOR_LEN: usize = 64;
+
+/// Maximum length of a Signed Tree Head signature field (L7).
+/// Sized for hybrid Ed25519+ML-DSA-65 combined sigs (~3.4 KB) with
+/// headroom; today Rekor v2 emits Ed25519 only (64 B).
+pub const MAX_STH_SIG_LEN: usize = 4096;
 
 // --- DID URI -----------------------------------------------------------
 
@@ -208,6 +235,47 @@ pub enum CredentialError {
         actual: usize,
     },
 
+    /// String field exceeded the per-field byte cap (L7).
+    #[error("string field `{field}` exceeds cap: max {max} bytes, got {actual} bytes")]
+    StringTooLong {
+        field: &'static str,
+        max: usize,
+        actual: usize,
+    },
+
+    /// Byte field exceeded the per-field byte cap (L7).
+    #[error("byte field `{field}` exceeds cap: max {max} bytes, got {actual} bytes")]
+    BytesTooLong {
+        field: &'static str,
+        max: usize,
+        actual: usize,
+    },
+
+    /// `MemberVC.subject_pubkey_thumbprint` did not equal the SHA-256
+    /// over the four concatenated `subject_keys` pubkeys (`PROTOCOLS
+    /// §4.1`). This is the L15 cross-protocol identity-binding check —
+    /// any drift means a verifier could not derive the same IPv6 IID a
+    /// mesh peer derives from the same VC.
+    #[error("L15 binding violation: subject_pubkey_thumbprint != SHA-256(four-pubkey concat)")]
+    L15ThumbprintMismatch,
+
+    /// `FederationGroup.member_sites` listed more than
+    /// [`federation_group::MAX_GROUP_MEMBERS`] members (L7).
+    #[error("federation group lists {0} members, exceeds MAX_GROUP_MEMBERS")]
+    TooManyGroupMembers(usize),
+
+    /// `FederationGroup.member_sites` contained a duplicate DID. The
+    /// verifier (1A.5) treats this as a malformed credential rather
+    /// than silently dedup.
+    #[error("federation group lists duplicate member `{0}`")]
+    DuplicateGroupMember(alloc::string::String),
+
+    /// `XSiteTC.issuer == subject`. A self-issued cross-Site TC is
+    /// semantically nonsensical (a Site recognising itself) and the
+    /// chain walker (1A.5) would loop on it.
+    #[error("X-Site TC is self-issued: issuer == subject == `{0}`")]
+    SelfIssuedXSiteTC(alloc::string::String),
+
     // --- forwarding ---
     #[error("CBOR layer rejected credential payload: {0}")]
     Cbor(#[from] CodecError),
@@ -224,13 +292,29 @@ pub enum CredentialError {
 // --- helpers used by credential modules --------------------------------
 
 /// Open a credential's payload bytes into a typed dcbor [`Map`],
-/// enforcing the L7 size cap and the top-level map shape.
-pub(crate) fn open_map(payload: &[u8]) -> Result<Map, CredentialError> {
-    let cbor = decode_with_limit(payload, MAX_CREDENTIAL_PAYLOAD)?;
+/// enforcing a caller-supplied L7 size cap and the top-level map shape.
+///
+/// Each artifact passes its own cap because realistic sizes range from
+/// ~1 KiB (`StatusMutation`) to ~1 MiB (`StatusSnapshot` near max
+/// buckets). A single shared `MAX_CREDENTIAL_PAYLOAD` would either
+/// reject legitimate snapshots or leave mutations far too permissive.
+pub(crate) fn open_map_with_limit(
+    payload: &[u8],
+    max_bytes: usize,
+) -> Result<Map, CredentialError> {
+    let cbor = decode_with_limit(payload, max_bytes)?;
     match cbor.into_case() {
         CBORCase::Map(m) => Ok(m),
         _ => Err(CredentialError::NotAMap("credential top-level not a map")),
     }
+}
+
+/// Open a credential payload with the standard credential cap
+/// ([`MAX_CREDENTIAL_PAYLOAD`]). Convenience for the five credential
+/// shapes; status-list artifacts call [`open_map_with_limit`] directly
+/// with their own per-artifact caps.
+pub(crate) fn open_map(payload: &[u8]) -> Result<Map, CredentialError> {
+    open_map_with_limit(payload, MAX_CREDENTIAL_PAYLOAD)
 }
 
 /// Extract a `u64` field from a credential map.
@@ -242,13 +326,33 @@ pub(crate) fn extract_u64(map: &Map, key: &'static str) -> Result<u64, Credentia
         })
 }
 
-/// Extract a UTF-8 string field.
-pub(crate) fn extract_string(map: &Map, key: &'static str) -> Result<String, CredentialError> {
-    map.extract::<&str, String>(key)
-        .map_err(|e| match map.get::<&str, CBOR>(key) {
-            None => CredentialError::MissingField(key),
-            Some(_) => CredentialError::Dcbor(format!("field `{key}`: {e}")),
-        })
+/// Extract a UTF-8 string field bounded by a per-field byte cap (L7).
+///
+/// Every call site MUST pass a meaningful `max_len` — the dcbor decoder
+/// itself doesn't enforce a string-length bound, so an adversary can
+/// pack the per-artifact payload budget into a single field unless the
+/// caller draws a tighter line. Use [`MAX_DID_URI_LEN`],
+/// [`MAX_BUCKET_URL_LEN`], [`MAX_TYPE_DISCRIMINATOR_LEN`], or a
+/// caller-defined constant as appropriate.
+pub(crate) fn extract_string_capped(
+    map: &Map,
+    key: &'static str,
+    max_len: usize,
+) -> Result<String, CredentialError> {
+    let s: String =
+        map.extract::<&str, String>(key)
+            .map_err(|e| match map.get::<&str, CBOR>(key) {
+                None => CredentialError::MissingField(key),
+                Some(_) => CredentialError::Dcbor(format!("field `{key}`: {e}")),
+            })?;
+    if s.len() > max_len {
+        return Err(CredentialError::StringTooLong {
+            field: key,
+            max: max_len,
+            actual: s.len(),
+        });
+    }
+    Ok(s)
 }
 
 /// Extract a byte-string field. Validates length if `expected_len` is
@@ -273,6 +377,33 @@ pub(crate) fn extract_bytes(
                 actual: bytes.len(),
             });
         }
+    }
+    Ok(bytes)
+}
+
+/// Extract a byte-string field bounded by a per-field byte cap (L7).
+///
+/// Use when the field has variable but bounded length (e.g.,
+/// signatures of unknown algorithm, opaque-to-v1 Roughtime proofs).
+/// For exact-length fields use [`extract_bytes`] with `Some(len)`.
+pub(crate) fn extract_bytes_capped(
+    map: &Map,
+    key: &'static str,
+    max_len: usize,
+) -> Result<Vec<u8>, CredentialError> {
+    let bs: ByteString =
+        map.extract::<&str, ByteString>(key)
+            .map_err(|e| match map.get::<&str, CBOR>(key) {
+                None => CredentialError::MissingField(key),
+                Some(_) => CredentialError::Dcbor(format!("field `{key}`: {e}")),
+            })?;
+    let bytes = bs.data().to_vec();
+    if bytes.len() > max_len {
+        return Err(CredentialError::BytesTooLong {
+            field: key,
+            max: max_len,
+            actual: bytes.len(),
+        });
     }
     Ok(bytes)
 }

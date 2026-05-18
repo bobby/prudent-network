@@ -14,13 +14,29 @@ use dcbor::{CBORCase, Map, CBOR};
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
-use crate::credentials::CredentialError;
-use crate::status_list::bucket::MAX_BUCKET_SIZE;
+use crate::credentials::{CredentialError, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN};
 
 /// Maximum number of buckets per snapshot (L7). 1024 buckets ×
 /// 131_072 default bucket size = ~134M VCs per snapshot generation.
 /// Larger snapshots are out of scope for v1.
 pub const MAX_BUCKETS_PER_SNAPSHOT: usize = 1024;
+
+/// Per-artifact L7 cap on a [`StatusSnapshot`] CBOR payload (after
+/// envelope unwrap). At [`MAX_BUCKETS_PER_SNAPSHOT`] entries with
+/// ~550 B per entry plus framing, a populated snapshot can reach
+/// ~600 KiB; 1 MiB leaves comfortable headroom.
+pub const MAX_SNAPSHOT_PAYLOAD: usize = 1024 * 1024;
+
+/// Defensive L7 cap on the opaque `roughtime_proof` field. Verifiers
+/// MAY validate the proof externally per ADR-0012; the bytes are
+/// transit-only for v1 but still bounded to refuse adversarial bloat.
+/// Typical Roughtime responses are a few hundred bytes; 8 KiB
+/// accommodates large hybrid signatures or extensions.
+pub const MAX_ROUGHTIME_PROOF_LEN: usize = 8 * 1024;
+
+/// Maximum length of the snapshot's `type` discriminator (L7). The
+/// only valid value is the literal `"status_snapshot"`.
+const MAX_SNAPSHOT_TYPE_LEN: usize = crate::credentials::MAX_TYPE_DISCRIMINATOR_LEN;
 
 /// Errors specific to status snapshot decoding.
 #[derive(Debug, Error)]
@@ -85,18 +101,17 @@ impl StatusSnapshot {
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusSnapshotError> {
-        let map = crate::credentials::open_map(payload)?;
+        let map = crate::credentials::open_map_with_limit(payload, MAX_SNAPSHOT_PAYLOAD)?;
         crate::credentials::extract_protocol_version(&map, 1)?;
 
-        let ty = crate::credentials::extract_string(&map, "type")?;
+        let ty = crate::credentials::extract_string_capped(&map, "type", MAX_SNAPSHOT_TYPE_LEN)?;
         if ty != "status_snapshot" {
             return Err(StatusSnapshotError::WrongType(ty));
         }
 
-        let issuer_did = crate::credentials::DidUri::new(crate::credentials::extract_string(
-            &map,
-            "issuer_did",
-        )?)?;
+        let issuer_did = crate::credentials::DidUri::new(
+            crate::credentials::extract_string_capped(&map, "issuer_did", MAX_DID_URI_LEN)?,
+        )?;
 
         let buckets_cbor = map
             .get::<&str, CBOR>("buckets")
@@ -128,8 +143,8 @@ impl StatusSnapshot {
                 })?;
             let frozen = extract_bool(&entry_map, "frozen")?;
             let merkle_root = crate::credentials::extract_bytes32(&entry_map, "merkle_root")?;
-            let url = crate::credentials::extract_string(&entry_map, "url")?;
-            let _ = MAX_BUCKET_SIZE; // suppress unused import lint outside test cfg
+            let url =
+                crate::credentials::extract_string_capped(&entry_map, "url", MAX_BUCKET_URL_LEN)?;
             buckets.push(BucketIndexEntry {
                 bucket,
                 frozen,
@@ -139,7 +154,11 @@ impl StatusSnapshot {
         }
 
         let snapshot_at = crate::credentials::extract_u64(&map, "snapshot_at")?;
-        let roughtime_proof = crate::credentials::extract_bytes(&map, "roughtime_proof", None)?;
+        let roughtime_proof = crate::credentials::extract_bytes_capped(
+            &map,
+            "roughtime_proof",
+            MAX_ROUGHTIME_PROOF_LEN,
+        )?;
 
         Ok(Self {
             issuer_did,
@@ -246,5 +265,49 @@ mod tests {
         let bytes = CBOR::from(map).to_cbor_data();
         let err = StatusSnapshot::decode_payload(&bytes).unwrap_err();
         assert!(matches!(err, StatusSnapshotError::WrongType(_)));
+    }
+
+    #[test]
+    fn decode_rejects_oversize_roughtime_proof() {
+        let mut s = sample_snapshot();
+        s.roughtime_proof = vec![0u8; MAX_ROUGHTIME_PROOF_LEN + 1];
+        let bytes = s.encode_payload();
+        let err = StatusSnapshot::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StatusSnapshotError::Credential(CredentialError::BytesTooLong {
+                    field: "roughtime_proof",
+                    ..
+                })
+            ),
+            "expected BytesTooLong for roughtime_proof, got {err:?}"
+        );
+    }
+
+    /// Confirms the per-artifact cap is sized for the documented
+    /// max-scale snapshot: 1024 buckets × per-entry overhead. The
+    /// 64 KiB credential cap that previously powered `open_map` would
+    /// silently fail this case.
+    #[test]
+    fn decodes_at_max_buckets_per_snapshot() {
+        let buckets: Vec<BucketIndexEntry> = (0..MAX_BUCKETS_PER_SNAPSHOT as u32)
+            .map(|i| BucketIndexEntry {
+                bucket: i,
+                frozen: i % 2 == 0,
+                merkle_root: [i as u8; 32],
+                url: alloc::format!("https://site.example/status/{i}.cbor"),
+            })
+            .collect();
+        let s = StatusSnapshot {
+            issuer_did: crate::credentials::DidUri::new("did:web:site.example").unwrap(),
+            buckets,
+            snapshot_at: 1_700_000_000_000,
+            roughtime_proof: vec![0xCC; 96],
+        };
+        let bytes = s.encode_payload();
+        // Must round-trip — this is the HIGH finding from the review.
+        let decoded = StatusSnapshot::decode_payload(&bytes).expect("max-buckets must decode");
+        assert_eq!(decoded.buckets.len(), MAX_BUCKETS_PER_SNAPSHOT);
     }
 }

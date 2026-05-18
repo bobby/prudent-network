@@ -8,12 +8,13 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use dcbor::{CBORCase, Map, CBOR};
+use dcbor::{Map, CBOR};
 
 use super::member_vc::{decode_inclusion_proof, decode_keyset, decode_status_list_ref};
 use super::{
-    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string, extract_u64,
-    insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof, StatusListRef,
+    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
+    StatusListRef, MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -70,9 +71,19 @@ impl XSiteTC {
         extract_protocol_version(&map, 1)?;
 
         let tc_id = extract_bytes16(&map, "tc_id")?;
-        let issuer = DidUri::new(extract_string(&map, "issuer")?)?;
-        let subject = DidUri::new(extract_string(&map, "subject")?)?;
-        let subject_root_pubkeys = decode_keyset_at(&map, "subject_root_pubkeys")?;
+        let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
+        let subject = DidUri::new(extract_string_capped(&map, "subject", MAX_DID_URI_LEN)?)?;
+
+        // A self-issued X-Site TC is semantically meaningless (a Site
+        // recognising itself) and the chain walker (1A.5) would loop
+        // on it. Reject at decode rather than dispatch to the verifier.
+        if issuer == subject {
+            return Err(CredentialError::SelfIssuedXSiteTC(
+                issuer.as_str().to_string(),
+            ));
+        }
+
+        let subject_root_pubkeys = decode_keyset(&map, "subject_root_pubkeys")?;
         let recognised_capabilities = extract_scope_set(&map, "recognised_capabilities")?;
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
@@ -144,35 +155,6 @@ impl XSiteTC {
     }
 }
 
-/// Decode a `KeySetBytes` from a nested map under `key`. Mirrors
-/// `member_vc::decode_keyset` but allows the caller to specify the
-/// key (the X-Site TC uses `"subject_root_pubkeys"` instead of
-/// `"subject_keys"`).
-fn decode_keyset_at(map: &Map, key: &'static str) -> Result<KeySetBytes, CredentialError> {
-    let keys_cbor = map
-        .get::<&str, CBOR>(key)
-        .ok_or(CredentialError::MissingField(key))?;
-    let keys_map = match keys_cbor.into_case() {
-        CBORCase::Map(m) => m,
-        _ => return Err(CredentialError::NotAMap("keyset field not a map")),
-    };
-    // Reuse the inner-fields portion of `decode_keyset` by manually
-    // walking the four pubkey fields.
-    use super::extract_bytes;
-    use crate::identity::{MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
-    let ed25519 = super::extract_bytes32(&keys_map, "ed25519")?;
-    let x25519 = super::extract_bytes32(&keys_map, "x25519")?;
-    let mldsa = extract_bytes(&keys_map, "mldsa", Some(MLDSA44_PUBKEY_LEN))?;
-    let mlkem = extract_bytes(&keys_map, "mlkem", Some(MLKEM768_PUBKEY_LEN))?;
-    let _ = decode_keyset; // suppress unused-import lint when key matches default
-    Ok(KeySetBytes {
-        ed25519,
-        mldsa,
-        x25519,
-        mlkem,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +193,75 @@ mod tests {
         let bytes = tc.encode_payload();
         let decoded = XSiteTC::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, tc);
+    }
+
+    #[test]
+    fn decode_rejects_self_issued_tc() {
+        // issuer == subject is rejected at decode — the chain walker
+        // (1A.5) would otherwise loop on it.
+        let mut tc = sample_tc();
+        tc.issuer = DidUri::new("did:web:b.example").unwrap();
+        // tc.subject is already did:web:b.example in sample_tc.
+        let bytes = tc.encode_payload();
+        let err = XSiteTC::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(err, CredentialError::SelfIssuedXSiteTC(ref d) if d == "did:web:b.example"),
+            "expected SelfIssuedXSiteTC, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn chain_three_tcs_subset_at_each_hop() {
+        // L8 archetype: a three-link X-Site TC chain where each link
+        // restricts the parent's recognised capabilities. The verifier
+        // (1A.5) walks this chain with `ScopeSet::is_subset_of` at
+        // each hop; lock the shape here.
+        let (ks_a, _) = crate::identity::derive_keyset_from_seed([0xA1; 32]);
+        let (ks_b, _) = crate::identity::derive_keyset_from_seed([0xB2; 32]);
+        let (ks_c, _) = crate::identity::derive_keyset_from_seed([0xC3; 32]);
+        let bytes_b = KeySetBytes::from(&ks_b);
+        let bytes_c = KeySetBytes::from(&ks_c);
+
+        // A → B with {mesh.peer, audit.read, service.host}
+        let tc_ab = XSiteTC {
+            tc_id: [0x01; 16],
+            issuer: DidUri::new("did:web:a.example").unwrap(),
+            subject: DidUri::new("did:web:b.example").unwrap(),
+            subject_root_pubkeys: bytes_b.clone(),
+            recognised_capabilities: ScopeSet::from_strings([
+                "mesh.peer",
+                "audit.read",
+                "service.host",
+            ])
+            .unwrap(),
+            ..sample_tc()
+        };
+        // B → C with {mesh.peer, audit.read}   ⊂ A→B
+        let tc_bc = XSiteTC {
+            tc_id: [0x02; 16],
+            issuer: DidUri::new("did:web:b.example").unwrap(),
+            subject: DidUri::new("did:web:c.example").unwrap(),
+            subject_root_pubkeys: bytes_c.clone(),
+            recognised_capabilities: ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap(),
+            ..sample_tc()
+        };
+        // Round-trip + invariant check.
+        let round_ab = XSiteTC::decode_payload(&tc_ab.encode_payload()).unwrap();
+        let round_bc = XSiteTC::decode_payload(&tc_bc.encode_payload()).unwrap();
+        assert!(round_bc
+            .recognised_capabilities
+            .is_subset_of(&round_ab.recognised_capabilities));
+
+        // Negative: a third hop that ADDS a scope must NOT be a subset.
+        let tc_cd_bad = XSiteTC {
+            recognised_capabilities: ScopeSet::from_strings(["mesh.peer", "admin.site"]).unwrap(),
+            ..tc_bc.clone()
+        };
+        let round_cd = XSiteTC::decode_payload(&tc_cd_bad.encode_payload()).unwrap();
+        assert!(!round_cd
+            .recognised_capabilities
+            .is_subset_of(&round_bc.recognised_capabilities));
+
+        let _ = ks_a; // capability set sample doesn't need ks_a's bytes
     }
 }

@@ -13,8 +13,9 @@ use dcbor::{Map, CBOR};
 
 use super::member_vc::decode_inclusion_proof;
 use super::{
-    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string, extract_u64,
-    insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
+    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
+    MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -70,7 +71,7 @@ impl CapabilityDelta {
         let removed_capabilities = extract_scope_set(&map, "removed_capabilities")?;
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
-        let issuer = DidUri::new(extract_string(&map, "issuer")?)?;
+        let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
         let transparency_proof = decode_inclusion_proof(&map)?;
 
         Ok(Self {

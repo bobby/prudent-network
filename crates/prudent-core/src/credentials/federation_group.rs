@@ -13,8 +13,9 @@ use dcbor::{Map, CBOR};
 
 use super::member_vc::decode_inclusion_proof;
 use super::{
-    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string, extract_u64,
-    insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
+    extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
+    MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -73,19 +74,22 @@ impl FederationGroup {
                 Some(_) => CredentialError::Dcbor(alloc::format!("member_sites: {e}")),
             })?;
         if member_dids_raw.len() > MAX_GROUP_MEMBERS {
-            return Err(CredentialError::WrongField {
-                field: "member_sites",
-                reason: "exceeds MAX_GROUP_MEMBERS",
-            });
+            return Err(CredentialError::TooManyGroupMembers(member_dids_raw.len()));
         }
-        let mut member_sites = Vec::with_capacity(member_dids_raw.len());
+        let mut member_sites: Vec<DidUri> = Vec::with_capacity(member_dids_raw.len());
         for s in member_dids_raw {
-            member_sites.push(DidUri::new(s)?);
+            let did = DidUri::new(s)?;
+            if member_sites.iter().any(|m| m == &did) {
+                return Err(CredentialError::DuplicateGroupMember(
+                    did.as_str().to_string(),
+                ));
+            }
+            member_sites.push(did);
         }
         let unified_capabilities = extract_scope_set(&map, "unified_capabilities")?;
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
-        let issuer = DidUri::new(extract_string(&map, "issuer")?)?;
+        let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
         let transparency_proof = decode_inclusion_proof(&map)?;
 
         Ok(Self {
@@ -180,5 +184,35 @@ mod tests {
         let bytes = g.encode_payload();
         let decoded = FederationGroup::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, g);
+    }
+
+    #[test]
+    fn decode_rejects_duplicate_member_sites() {
+        let mut g = sample_group();
+        g.member_sites = vec![
+            DidUri::new("did:web:a.example").unwrap(),
+            DidUri::new("did:web:b.example").unwrap(),
+            DidUri::new("did:web:a.example").unwrap(), // dup
+        ];
+        let bytes = g.encode_payload();
+        let err = FederationGroup::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(err, CredentialError::DuplicateGroupMember(ref d) if d == "did:web:a.example"),
+            "expected DuplicateGroupMember, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_too_many_members() {
+        let mut g = sample_group();
+        g.member_sites = (0..=MAX_GROUP_MEMBERS)
+            .map(|i| DidUri::new(format!("did:web:m{i}.example")).unwrap())
+            .collect();
+        let bytes = g.encode_payload();
+        let err = FederationGroup::decode_payload(&bytes).unwrap_err();
+        assert!(
+            matches!(err, CredentialError::TooManyGroupMembers(_)),
+            "expected TooManyGroupMembers, got {err:?}"
+        );
     }
 }

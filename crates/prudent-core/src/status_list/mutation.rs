@@ -13,6 +13,11 @@ use thiserror::Error;
 use crate::codec::cbor::CodecError;
 use crate::credentials::CredentialError;
 
+/// Per-artifact L7 cap on a [`StatusMutation`] CBOR payload (after
+/// envelope unwrap). Mutations carry 5 small fields (3× u64 + 2× u32
+/// + bool); 1 KiB is generous framing headroom.
+pub const MAX_MUTATION_PAYLOAD: usize = 1024;
+
 /// Errors specific to status mutation decoding.
 #[derive(Debug, Error)]
 pub enum StatusMutationError {
@@ -46,7 +51,7 @@ impl StatusMutation {
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusMutationError> {
-        let map = crate::credentials::open_map(payload)?;
+        let map = crate::credentials::open_map_with_limit(payload, MAX_MUTATION_PAYLOAD)?;
         crate::credentials::extract_protocol_version(&map, 1)?;
 
         let seq = crate::credentials::extract_u64(&map, "seq")?;
@@ -123,10 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_preserves_seq_monotonicity_check() {
-        // Encode a sequence of mutations and confirm seq comes back
-        // in order — the verifier (1A.5) uses this to detect
-        // mutation-feed reordering attacks.
+    fn round_trip_preserves_seq_field() {
+        // Encode a sequence of mutations and confirm each `seq` field
+        // round-trips through encode/decode. This is purely a wire-
+        // format byte-stability check; the verifier (1A.5) is
+        // responsible for the actual monotonicity / gap-detection
+        // semantic — see `gap_in_seq_is_visible_to_caller` for the
+        // shape the verifier consumes.
         let muts: Vec<StatusMutation> = (0..5)
             .map(|i| StatusMutation {
                 seq: i,
@@ -140,5 +148,31 @@ mod tests {
         for (i, m) in decoded.iter().enumerate() {
             assert_eq!(m.seq, i as u64);
         }
+    }
+
+    #[test]
+    fn gap_in_seq_is_visible_to_caller() {
+        // Construct a sequence with a deliberate gap. The decoder
+        // surfaces the raw `seq` fields verbatim; the caller (1A.5
+        // verifier) is responsible for the windowed gap check.
+        // Locking the wire-level shape here so the verifier has a
+        // stable contract to consume.
+        let m0 = StatusMutation {
+            seq: 5,
+            ..sample_mutation()
+        };
+        let m1 = StatusMutation {
+            seq: 7, // gap: should have been 6
+            ..sample_mutation()
+        };
+        let d0 = StatusMutation::decode_payload(&m0.encode_payload()).unwrap();
+        let d1 = StatusMutation::decode_payload(&m1.encode_payload()).unwrap();
+        assert_eq!(d0.seq, 5);
+        assert_eq!(d1.seq, 7);
+        assert_ne!(
+            d1.seq,
+            d0.seq + 1,
+            "gap must be visible — verifier reject path depends on it"
+        );
     }
 }
