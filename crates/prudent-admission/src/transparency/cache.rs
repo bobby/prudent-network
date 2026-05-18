@@ -1,0 +1,376 @@
+//! Signed Tree Head (STH) cache for the Rekor v2 client.
+//!
+//! Caches the most-recently-fetched signed checkpoint per log,
+//! enforcing monotonic-advance (`tree_size` strictly non-decreasing)
+//! at insert time. Freshness is governed by a 24h nominal TTL and a
+//! 30d disaster TTL — the latter is selected by a per-instance
+//! `disaster_mode` flag the verifier flips when Disaster Mode is
+//! declared (`ADMISSION.md §10`).
+//!
+//! # What this cache does NOT do (Phase-1A scope)
+//!
+//! - No consistency-proof check between the previously-cached STH and
+//!   the new STH. Trusts monotonic advance + the Rekor log's
+//!   signature. Phase 1D adds the proof check.
+//! - No witness cosignature quorum. Phase 1D adds N-of-M witness
+//!   verification per `ADMISSION.md §3.4`.
+//! - No multi-log federation. The cache is keyed by `LogId` so the
+//!   surface accommodates federation, but the verifier is
+//!   single-log-aware.
+//!
+//! # L11 visibility
+//!
+//! `cache_stats()` returns the count + capacity so the verifier can
+//! surface cache-miss patterns to operators. Every silent-drop path
+//! (stale advance rejected, expired entry returned) becomes an error
+//! or stat counter rather than vanishing.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use thiserror::Error;
+
+/// Nominal STH cache TTL: 24 hours.
+///
+/// Matches the `ADMISSION.md §5.2` X-Site TC cache window and the
+/// did:web resolver TTL. A verifier that hasn't refreshed an STH in
+/// over 24h must fetch a new one before accepting fresh inclusion
+/// proofs.
+pub const NOMINAL_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Disaster-mode STH cache TTL: 30 days.
+///
+/// Per `ADMISSION.md §10` Disaster Mode, transparency-log
+/// connectivity is presumed lost; verifiers fall back to extended
+/// caching so credentials issued before the partition continue to
+/// validate.
+pub const DISASTER_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// SHA-256 over the Rekor log's public key. The verifier (1A.5)
+/// derives this from the issuer Site's `did:web` `RekorV2` service
+/// entry; the credential's [`prudent_core::credentials::InclusionProof`]
+/// embeds the same value at `log_id`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LogId(pub [u8; 32]);
+
+impl LogId {
+    /// Construct a `LogId` from a 32-byte SHA-256 digest.
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+/// A successfully-verified signed checkpoint plus the wall-clock time
+/// the cache observed it.
+///
+/// `note_bytes` preserves the original `signed_note` envelope so a
+/// downstream consumer can persist + re-verify offline. The
+/// `origin / tree_size / root_hash` fields are extracted from the
+/// verified note body for O(1) cache lookups.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedCheckpoint {
+    /// The C2SP "origin" — typically the log's base URL or DNS name.
+    pub origin: String,
+    /// The number of entries the log has committed to at this STH.
+    pub tree_size: u64,
+    /// SHA-256 Merkle root over those entries.
+    pub root_hash: [u8; 32],
+    /// Raw `signed_note` bytes (the wire format Rekor returned).
+    /// Capped at [`super::proof::MAX_CHECKPOINT_BYTES`] at the verify
+    /// boundary.
+    pub note_bytes: Vec<u8>,
+    /// Unix seconds when the cache observed this STH. The TTL window
+    /// is measured against this, not against any timestamp embedded
+    /// in the checkpoint body — that lets the verifier and the log
+    /// disagree about wall-clock without invalidating fresh STHs.
+    pub observed_at: u64,
+}
+
+/// Errors returned by `STHCache::advance`.
+#[derive(Debug, Error)]
+pub enum STHError {
+    /// New STH's `tree_size` was strictly less than the cached entry's.
+    /// Rekor v2 logs are append-only; a downward advance is a split-
+    /// view / rollback / oracle failure. Reject with L11 visibility.
+    #[error("non-monotonic STH advance: new tree_size {new} < cached tree_size {cached}")]
+    NonMonotonicAdvance { new: u64, cached: u64 },
+
+    /// New STH had the same `tree_size` as the cached entry but the
+    /// `root_hash` differed. Indicates either a buggy log or a split-
+    /// view attack. Reject with L11 visibility.
+    #[error("STH same-size split: tree_size {tree_size} root_hash differs from cached")]
+    SameSizeRootMismatch { tree_size: u64 },
+}
+
+/// Cache-stat snapshot for L11 operator visibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CacheStats {
+    pub entries: usize,
+    pub disaster_mode: bool,
+}
+
+/// Trait the verifier consumes to look up + advance an STH per log.
+///
+/// The surface is small so a future implementation backing onto disk
+/// or an external KV store can replace [`MemorySTHCache`] without
+/// touching verifier code.
+pub trait STHCache: Send + Sync {
+    /// Latest cached STH for the given log, if any.
+    ///
+    /// Returns `None` if no STH has been observed OR if the cached
+    /// entry has expired against the active TTL (nominal vs disaster).
+    /// Expired entries are NOT auto-evicted; the next `advance()` will
+    /// replace them. This deliberate choice lets a verifier surface
+    /// "cache miss because expired" vs "cache miss because never
+    /// fetched" via the entry count.
+    fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint>;
+
+    /// Insert a new STH for the log, enforcing monotonic advance.
+    ///
+    /// Returns `Ok(())` on first-insert OR on a valid forward advance.
+    /// Returns `Err(STHError::NonMonotonicAdvance)` if `tree_size`
+    /// would decrease, or `Err(STHError::SameSizeRootMismatch)` if
+    /// `tree_size` matches but `root_hash` differs.
+    ///
+    /// A re-insert of the exact same STH (same tree_size + root_hash)
+    /// is accepted as a no-op (just updates `observed_at`).
+    fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError>;
+
+    /// Snapshot of operator-visible cache state.
+    fn cache_stats(&self) -> CacheStats;
+
+    /// Toggle the disaster-TTL behaviour. Once `true`, `latest()`
+    /// returns STHs up to 30d old; once `false`, it falls back to 24h.
+    fn set_disaster_mode(&self, on: bool);
+}
+
+/// Process-local STH cache backed by a `HashMap`.
+///
+/// Suitable for the verifier's in-memory operation. A daemon-style
+/// admission gateway that wants STHs to survive restart should
+/// implement [`STHCache`] over RocksDB / SQLite / etc.
+#[derive(Debug)]
+pub struct MemorySTHCache {
+    inner: Mutex<HashMap<LogId, SignedCheckpoint>>,
+    disaster_mode: AtomicBool,
+}
+
+impl MemorySTHCache {
+    /// Construct an empty cache, disaster mode off.
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            disaster_mode: AtomicBool::new(false),
+        }
+    }
+
+    fn ttl_secs(&self) -> u64 {
+        if self.disaster_mode.load(Ordering::Acquire) {
+            DISASTER_TTL_SECS
+        } else {
+            NOMINAL_TTL_SECS
+        }
+    }
+}
+
+impl Default for MemorySTHCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl STHCache for MemorySTHCache {
+    fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint> {
+        let ttl = self.ttl_secs();
+        let guard = self.inner.lock().expect("STH cache mutex poisoned");
+        let entry = guard.get(log)?;
+        // Saturating arithmetic so a wall-clock skew that pushes
+        // `now_secs` below `observed_at` doesn't produce a spuriously-
+        // huge age. If `now_secs < observed_at`, treat as zero-age
+        // (the entry is presumed fresh — better to be lenient than
+        // to invalidate a still-valid STH due to clock drift).
+        let age = now_secs.saturating_sub(entry.observed_at);
+        if age > ttl {
+            None
+        } else {
+            Some(entry.clone())
+        }
+    }
+
+    fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError> {
+        let mut guard = self.inner.lock().expect("STH cache mutex poisoned");
+        if let Some(existing) = guard.get(log) {
+            if new.tree_size < existing.tree_size {
+                return Err(STHError::NonMonotonicAdvance {
+                    new: new.tree_size,
+                    cached: existing.tree_size,
+                });
+            }
+            if new.tree_size == existing.tree_size && new.root_hash != existing.root_hash {
+                return Err(STHError::SameSizeRootMismatch {
+                    tree_size: new.tree_size,
+                });
+            }
+        }
+        guard.insert(*log, new);
+        Ok(())
+    }
+
+    fn cache_stats(&self) -> CacheStats {
+        let guard = self.inner.lock().expect("STH cache mutex poisoned");
+        CacheStats {
+            entries: guard.len(),
+            disaster_mode: self.disaster_mode.load(Ordering::Acquire),
+        }
+    }
+
+    fn set_disaster_mode(&self, on: bool) {
+        self.disaster_mode.store(on, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sth(tree_size: u64, root_hash_byte: u8, observed_at: u64) -> SignedCheckpoint {
+        SignedCheckpoint {
+            origin: "test-log".into(),
+            tree_size,
+            root_hash: [root_hash_byte; 32],
+            note_bytes: vec![],
+            observed_at,
+        }
+    }
+
+    const LOG: LogId = LogId([0xAB; 32]);
+
+    #[test]
+    fn latest_returns_none_when_empty() {
+        let c = MemorySTHCache::new();
+        assert!(c.latest(&LOG, 0).is_none());
+    }
+
+    #[test]
+    fn advance_then_latest_round_trips() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 100)).unwrap();
+        let got = c.latest(&LOG, 100).expect("cached");
+        assert_eq!(got.tree_size, 5);
+        assert_eq!(got.root_hash, [0x11; 32]);
+    }
+
+    #[test]
+    fn forward_advance_replaces_cached() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 100)).unwrap();
+        c.advance(&LOG, sth(10, 0x22, 200)).unwrap();
+        let got = c.latest(&LOG, 200).unwrap();
+        assert_eq!(got.tree_size, 10);
+        assert_eq!(got.root_hash, [0x22; 32]);
+    }
+
+    #[test]
+    fn same_size_same_root_is_noop_refresh() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 100)).unwrap();
+        // Same size + same root → accept, refresh observed_at.
+        c.advance(&LOG, sth(5, 0x11, 500)).unwrap();
+        let got = c.latest(&LOG, 500).unwrap();
+        assert_eq!(got.observed_at, 500);
+    }
+
+    #[test]
+    fn non_monotonic_advance_rejected() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(10, 0x22, 100)).unwrap();
+        let err = c.advance(&LOG, sth(5, 0x11, 200)).unwrap_err();
+        assert!(matches!(
+            err,
+            STHError::NonMonotonicAdvance { new: 5, cached: 10 }
+        ));
+        // Cached entry not corrupted.
+        assert_eq!(c.latest(&LOG, 200).unwrap().tree_size, 10);
+    }
+
+    #[test]
+    fn same_size_different_root_rejected() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 100)).unwrap();
+        let err = c.advance(&LOG, sth(5, 0x22, 200)).unwrap_err();
+        assert!(matches!(
+            err,
+            STHError::SameSizeRootMismatch { tree_size: 5 }
+        ));
+    }
+
+    #[test]
+    fn nominal_ttl_expires_after_24h() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS - 1).is_some());
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS).is_some());
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_none());
+    }
+
+    #[test]
+    fn disaster_ttl_extends_window() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
+        // After nominal expiry, normally None …
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_none());
+        // … but in disaster mode, still cached up to 30d.
+        c.set_disaster_mode(true);
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_some());
+        assert!(c.latest(&LOG, DISASTER_TTL_SECS).is_some());
+        assert!(c.latest(&LOG, DISASTER_TTL_SECS + 1).is_none());
+    }
+
+    #[test]
+    fn cache_stats_reports_entries() {
+        let c = MemorySTHCache::new();
+        assert_eq!(
+            c.cache_stats(),
+            CacheStats {
+                entries: 0,
+                disaster_mode: false
+            }
+        );
+        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
+        assert_eq!(
+            c.cache_stats(),
+            CacheStats {
+                entries: 1,
+                disaster_mode: false
+            }
+        );
+        c.set_disaster_mode(true);
+        assert!(c.cache_stats().disaster_mode);
+    }
+
+    #[test]
+    fn multi_log_isolation() {
+        let c = MemorySTHCache::new();
+        let log_a = LogId([0xAA; 32]);
+        let log_b = LogId([0xBB; 32]);
+        c.advance(&log_a, sth(5, 0x11, 100)).unwrap();
+        c.advance(&log_b, sth(10, 0x22, 100)).unwrap();
+        assert_eq!(c.latest(&log_a, 100).unwrap().tree_size, 5);
+        assert_eq!(c.latest(&log_b, 100).unwrap().tree_size, 10);
+        // Non-monotonic on log_b doesn't affect log_a.
+        c.advance(&log_b, sth(15, 0x33, 200)).unwrap();
+        assert_eq!(c.latest(&log_a, 200).unwrap().tree_size, 5);
+        assert_eq!(c.latest(&log_b, 200).unwrap().tree_size, 15);
+    }
+
+    #[test]
+    fn clock_skew_does_not_invalidate_fresh_sth() {
+        // observed_at = 1000, but now_secs = 500 (caller's clock is
+        // behind). Saturating sub should keep the entry valid.
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 1000)).unwrap();
+        let got = c.latest(&LOG, 500);
+        assert!(got.is_some(), "negative-age STH should still be returned");
+    }
+}

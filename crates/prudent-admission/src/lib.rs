@@ -54,16 +54,7 @@ pub mod _phase_1a_scaffold_marker {
 // 1A.3 → 1A.5 + Phase 1B/1C fill them in.
 
 pub mod did_resolver;
-
-/// Rekor v2 transparency-log client (Phase 1A.4).
-pub mod transparency {
-    // TODO(Phase 1A.4 / ADR-0014): submit via sigstore-rekor; fetch
-    // tiles via tlog_tiles; reconstruct inclusion proofs and verify
-    // via sigstore-merkle (RFC 6962); STH cache with 24h/30d
-    // freshness. Phase-1A-gate-minimum scope: single Rekor, no
-    // federation, no consistency proofs, no witness cosignatures.
-    // Those go to Phase 1D.
-}
+pub mod transparency;
 
 /// Credential verifier state machine (Phase 1A.5).
 pub mod verifier {

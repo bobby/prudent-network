@@ -10,6 +10,13 @@ description  = "Prudent admission-layer control plane: credential verifier state
 name = "prudent_admission"
 path = "src/lib.rs"
 
+[dev-dependencies]
+# `sha2` is used in transparency tests to hand-build RFC 6962 trees
+# for verifying the inclusion-proof wrapper end-to-end without
+# round-tripping through Rekor. Workspace-pinned (zeroize ON per L10
+# discipline).
+sha2 = { workspace = true, features = ["default"] }
+
 [features]
 default = []
 # Phase 1C consumer-agent features (placeholders for now; the modules
@@ -41,10 +48,20 @@ lru             = { workspace = true }
 reqwest         = { workspace = true }
 sigstore-merkle = { workspace = true }
 sigstore-rekor  = { workspace = true }
+# `sigstore-types` is sigstore-merkle's hash newtype source. We use it
+# directly to wrap our `[u8; 32]` digests when calling the merkle
+# verifier. Pinned at the same workspace version as sigstore-rekor
+# (transitively 0.7.0) so the major-version contract stays aligned.
+sigstore-types  = { version = "0.7.0" }
 signed_note     = { workspace = true }
 ssi             = { workspace = true }
 tlog_tiles      = { workspace = true }
 url             = { workspace = true }
+# `base64` is consumed by `transparency::proof::parse_base64_root_hash`
+# (Rekor V2 API serialises root_hash as base64). Transitively brought
+# in by sigstore-rekor but we depend on it directly so the API
+# surface doesn't leak the transitive path.
+base64          = { version = "0.22", default-features = false, features = ["std"] }
 
 # `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
 # async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)
