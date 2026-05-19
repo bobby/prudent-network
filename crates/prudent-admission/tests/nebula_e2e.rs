@@ -10,63 +10,16 @@
 
 #![cfg(feature = "agent-nebula")]
 
+mod common;
+
 use std::collections::HashSet;
-use std::io::Write;
 use std::sync::Arc;
 
-use flate2::write::GzEncoder;
-use flate2::Compression;
 use prudent_admission::agents::nebula::{NebulaAgent, NebulaAgentConfig, NebulaAgentOutput};
-use prudent_admission::agents::{Agent, MemberView, PollerConfig, RevocationPoller, SystemClock};
+use prudent_admission::agents::{Agent, PollerConfig, RevocationPoller, SystemClock};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
-use prudent_core::capability::ScopeSet;
-use prudent_core::credentials::{DidUri, StatusListRef};
-use prudent_core::identity::{KeySetBytes, PubkeyThumbprint};
-use prudent_core::status_list::StatusListBucket;
 
-fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
-    let bytes_needed = (size as usize).div_ceil(8);
-    let mut bits = vec![0u8; bytes_needed];
-    for idx in revoked {
-        let byte = (*idx / 8) as usize;
-        let bit_in_byte = 7 - (*idx % 8) as u8;
-        bits[byte] |= 1 << bit_in_byte;
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&bits).expect("encode");
-    enc.finish().expect("gzip finalise")
-}
-
-fn bucket(url: &str, revoked: &[u32]) -> (String, StatusListBucket) {
-    (
-        url.to_string(),
-        StatusListBucket {
-            bucket: 0,
-            issuer_did: DidUri::new("did:web:site.example").unwrap(),
-            size: 1024,
-            frozen: false,
-            issued_at: 1_700_000_000_000,
-            bitstring: gzip_bitstring(1024, revoked),
-        },
-    )
-}
-
-fn view(thumb: u8, caps: &[&str], idx: u32) -> MemberView {
-    MemberView {
-        vc_id: [thumb; 16],
-        issuer: DidUri::new("did:web:site.example").unwrap(),
-        subject_pubkey_thumbprint: PubkeyThumbprint([thumb; 32]),
-        subject_keys: KeySetBytes {
-            ed25519: [thumb; 32],
-            mldsa: vec![thumb; 1312],
-            x25519: [thumb ^ 0xFF; 32],
-            mlkem: vec![thumb; 1184],
-        },
-        capabilities: ScopeSet::from_strings(caps.iter().map(|s| (*s).to_string())).unwrap(),
-        valid_until: 1_900_000_000_000,
-        status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", idx).unwrap(),
-    }
-}
+use common::{bucket, view};
 
 #[test]
 fn poller_state_drives_nebula_manifests() {
@@ -199,7 +152,7 @@ fn upstream_nebula_cert_accepts_manifest() {
     // 2. Project a manifest via the agent.
     let agent = NebulaAgent::new(NebulaAgentConfig::new(workdir.path()));
     let m = view(0xEE, &["mesh.peer", "mesh.gateway"], 0);
-    let manifest = agent.manifest_for(&m, 1_700_000_000_000);
+    let manifest = agent.manifest_for(&m, 1_700_000_000_000).expect("manifest");
 
     // 3. Write the manifest's host_pubkey_x25519_hex to a .pub file
     // (raw 32-byte X25519 pubkey).

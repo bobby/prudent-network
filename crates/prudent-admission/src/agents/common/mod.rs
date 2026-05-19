@@ -37,6 +37,48 @@ pub mod poller;
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use poller::{PollerConfig, RevocationPoller};
 
+/// Atomic file write: write `bytes` to a sibling `.tmp` file, then
+/// rename onto `path`. `rename(2)` is atomic within a filesystem on
+/// POSIX, so a crash between create and rename leaves either the
+/// previous content or no file — never a partially-written manifest
+/// the operator's deploy script might consume. Used by every Phase
+/// 1C agent that emits a config artifact.
+pub fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp_path = std::path::PathBuf::from(tmp_os);
+    // Best-effort cleanup of a stale tmp from a prior crash. Ignore
+    // the result — if it doesn't exist, fine; if removal fails, the
+    // `File::create` below will overwrite.
+    let _ = std::fs::remove_file(&tmp_path);
+    {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp_path, path)
+}
+
+// --- shared encoding helpers ------------------------------------------------
+
+/// Lowercase hex encoding of a byte slice. Every Phase 1C agent
+/// encodes thumbprints / per-tool pubkeys / VC ids as lowercase hex
+/// for emission; centralising the helper here keeps the byte-level
+/// output identical across agents (L15-adjacent: the thumbprint is
+/// the same identity across protocols, so its hex encoding must be
+/// the same string too).
+pub fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        // `write!` to a pre-sized `String` avoids the per-byte
+        // `format!` allocation the early Phase 1C agents shipped.
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 // --- L7 caps ----------------------------------------------------------------
 
 /// Caller-iteration cap on [`AgentState::members`]. Sized for a

@@ -33,7 +33,7 @@ The operator's deploy script reads each manifest and runs `nebula-cert sign -nam
 - **No process-lifecycle ownership.** If the agent shelled out, it would own subprocess management, error mapping for every CLI flag, and a hard dependency on `nebula-cert` version compatibility. The manifest shape decouples projection from invocation.
 - **Operator flexibility.** The same manifest format works with `nebula-cert` v1.x or v2.x (the CLI flags this agent uses are stable across versions). It also lets operators add their own pre-sign hooks (audit logging, additional firewall-rule emission, multi-CA-region replication) without modifying the agent.
 
-### 2. Capability → group projection
+### 2. Capability → group projection + member-level gate (L11)
 
 Default mapping (overridable in a future Phase 1D `NebulaAgentConfig::extra_scope_map` refinement):
 
@@ -46,7 +46,9 @@ Default mapping (overridable in a future Phase 1D `NebulaAgentConfig::extra_scop
 
 Admission-namespaced scopes outside the three `mesh.*` defaults don't project (the agent skips them). Site-namespaced scopes always project, with `:` and `/` replaced by `-` since Nebula group names disallow them.
 
-The projection is deterministic: groups are collected into a `BTreeSet` and emitted in sorted order, so the same input always produces the same manifest bytes regardless of `HashSet` iteration order in the rest of the codebase.
+**Member-level gate:** if the projection produces **zero** groups for a member, the agent skips emission entirely rather than writing an empty-groups manifest. This aligns with the Yggdrasil agent's `mesh.peer`-only gate (ADR-0026) and matches L11's discipline that silent drops must be visible — the skip is counted in `NebulaAgentOutput::skipped.no_mappable_capabilities` so operator dashboards can monitor for drift between admitted-member count and emitted-manifest count.
+
+The projection is deterministic: groups are collected into a `BTreeSet`, manifests are collected into a `BTreeMap` keyed by name and emitted in sorted order. The same input always produces the same manifest bytes regardless of `HashSet`/`Vec` iteration order in the rest of the codebase.
 
 ### 3. Cert subject = thumbprint hex, NOT a hostname
 
@@ -58,7 +60,7 @@ The projection is deterministic: groups are collected into a `BTreeSet` and emit
 
 Operators that want human-readable names can post-process the manifest (e.g., look up the thumbprint in the issuance log and rename the cert at deploy time).
 
-### 4. Validity discipline: 7-day cap + per-member tightening
+### 4. Validity discipline: 7-day cap + per-member tightening + expired-member error (L11)
 
 `ADMISSION.md §10.1` mandates short-lived (1–7 day) Nebula host certs. The agent computes:
 
@@ -68,9 +70,11 @@ duration_secs = min(config.max_duration_secs, (view.valid_until - now_ms) / 1000
 
 Default `max_duration_secs = 7 * 86_400`. Operators that want a 24h cycle pass `NebulaAgentConfig::with_max_duration_secs(86_400)`. Short-lived certs + revocation-on-removal-of-manifest is the operational discipline; there is no Nebula CRL (and Nebula doesn't ship one).
 
-### 5. Revocation propagation: emit `*.revoked.yaml` markers, NOT silent file deletion
+**Expired-member surface (L11).** If `view.valid_until <= now_ms`, the agent returns `NebulaError::ExpiredMember { thumbprint_hex }` rather than silently emitting a `duration_secs: 0` manifest. The poller's contract is to cull expired members before publishing the state (`RevocationPoller::tick` drops members with `valid_until <= now_ms` and surfaces them in `revoked_thumbprints`), so reaching the agent in an expired state is a poller-contract violation that should never silently produce an unusable manifest — the operator's deploy script would feed `0s` to `nebula-cert sign` and get a runtime error far from the actual cause.
 
-When a member transitions from active → revoked between consecutive `apply_state` calls (the `state.revoked_thumbprints` delta surfaced by the poller), the agent emits a `<thumbprint>.revoked.yaml` marker:
+### 5. Revocation propagation: emit `*.revoked.yaml` markers + unlink stale active manifest
+
+When a member transitions from active → revoked between consecutive `apply_state` calls (the `state.revoked_thumbprints` delta surfaced by the poller — which covers both explicit status-list revocations and `valid_until`-driven expirations, because the poller computes the delta as `previous_active.difference(current_active)`), the agent emits a `<thumbprint>.revoked.yaml` marker:
 
 ```yaml
 name: <hex of thumbprint>
@@ -83,9 +87,17 @@ The operator's deploy script then removes the corresponding `*.crt` from Nebula'
 - **Operator workflow flexibility.** Some operators want a delay between observing revocation and dropping the cert (e.g., to catch false-positive revocations from a misconfigured Status List). The marker is a notification; the operator's policy decides timing.
 - **Idempotency.** Re-applying the same state writes the same marker. Re-applying after the operator removed the manifest doesn't re-create it (the member is no longer in `members`, so no manifest is emitted).
 
+**Stale-manifest cleanup.** When emitting `<thumb>.revoked.yaml`, the agent also unlinks `<thumb>.yaml` if it exists. Without this, the operator's deploy script sees both files and has to cross-reference them to decide intent. `remove_file` returning `NotFound` is swallowed (first-tick revocation before any active emit); other IO errors surface as `NebulaError::WriteFailed`.
+
+**Concurrent-revocation race.** If a `MemberView` is in `state.members` AND its thumbprint is also in `state.revoked_thumbprints` on the same tick (a race the poller does not normally produce — its delta is `prev − current` so a thumbprint can't appear in both — but which the agent defends against), the active manifest is skipped and only the removal marker is emitted. The skip count surfaces in `NebulaAgentOutput::skipped.concurrent_revocation`.
+
 Removals are sorted by name in the projected output so the emit order is deterministic across runs.
 
-### 6. `apply_to_dir` AND `project` — separable for testbed + Site daemon
+### 6. Atomic file writes (tmp + rename)
+
+Every emission path uses `super::common::write_atomic`: write to `<path>.tmp`, `fsync`, then `rename(2)` onto the final path. POSIX `rename(2)` is atomic within a filesystem, so a crash between create and rename leaves either the previous file content or no file at all — never partial YAML the operator's deploy script might parse mid-write. Stale `<path>.tmp` files from a prior crash are removed on the next write attempt.
+
+### 7. `apply_to_dir` AND `project` — separable for testbed + Site daemon
 
 The `NebulaAgent` exposes two paths:
 

@@ -24,6 +24,8 @@
 use prudent_core::identity::PubkeyThumbprint;
 use serde::{Deserialize, Serialize};
 
+use super::super::common::hex_lower;
+
 /// One per-member manifest. The agent emits one of these per
 /// recognised member on each `apply_state` call. The operator's
 /// script is responsible for idempotency (writing only if the
@@ -90,13 +92,11 @@ impl NebulaRemovalMarker {
 }
 
 /// Lowercase hex of a 32-byte thumbprint. Stable encoding used as
-/// the Nebula cert Name AND the manifest filename slug.
+/// the Nebula cert Name AND the manifest filename slug. Delegates to
+/// the shared [`super::super::common::hex_lower`] so the encoding is
+/// byte-identical across every Phase 1C agent.
 pub fn thumbprint_to_hex(thumbprint: &PubkeyThumbprint) -> String {
-    let mut s = String::with_capacity(64);
-    for b in thumbprint.0.iter() {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    hex_lower(&thumbprint.0)
 }
 
 #[cfg(test)]

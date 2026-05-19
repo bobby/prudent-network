@@ -24,23 +24,59 @@
 //! `site-foo.example-admin` (the `:` and `/` are replaced with `-`
 //! since Nebula group names disallow them).
 //!
+//! # Member-level capability gate (L11)
+//!
+//! A `MemberView` whose capability projection produces zero groups
+//! is **skipped** entirely — the agent does not emit an empty-groups
+//! manifest. Operators that admit members for non-mesh roles
+//! (audit, OID4VCI issuance, federation governance) get no Nebula
+//! cert for those members, which matches the Yggdrasil agent's
+//! `mesh.peer`-only gate (ADR-0026). The skip is surfaced via
+//! [`NebulaAgentOutput::skipped`] so operator dashboards can monitor
+//! drift between admitted-member count and emitted-manifest count.
+//!
 //! # Validity discipline
 //!
 //! `ADMISSION.md §10.1` mandates short-lived (1–7 day) Nebula host
 //! certs. The agent computes `duration_secs = min(7d, valid_until - now)`
 //! per member. Operators that want shorter (e.g. 24h cycle) lower
 //! the cap via [`NebulaAgentConfig::max_duration_secs`].
+//!
+//! Members whose `valid_until <= now_ms` reach the agent only as a
+//! poller-contract violation — the poller is supposed to cull them
+//! before publishing the state. The agent surfaces this as
+//! [`NebulaError::ExpiredMember`] rather than silently emitting a
+//! `duration_secs: 0` manifest (L11).
+//!
+//! # Concurrent-revocation race
+//!
+//! If a `MemberView` is in `state.members` AND its thumbprint is in
+//! `state.revoked_thumbprints` on the same tick (a race the poller
+//! does not normally produce but which the agent defends against),
+//! the active manifest is skipped and only the removal marker is
+//! emitted. The skip count is surfaced via
+//! [`NebulaAgentOutput::skipped`].
+//!
+//! # Stale-manifest cleanup
+//!
+//! When the agent emits `<thumb>.revoked.yaml` it also unlinks any
+//! `<thumb>.yaml` that lingers from a prior tick. Without this, the
+//! operator's deploy script would see both files and have to
+//! cross-reference them to decide intent. Atomic via
+//! [`super::common::write_atomic`] (tmp + rename) so a crash mid-emit
+//! never leaves partial YAML on disk for the operator's script to
+//! parse.
 
 pub mod error;
 pub mod manifest;
 
-use std::collections::BTreeSet;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use prudent_core::capability::Scope;
+use prudent_core::identity::PubkeyThumbprint;
 
-use super::common::{Agent, AgentError, AgentState, MemberView};
+use super::common::{hex_lower, write_atomic, Agent, AgentError, AgentState, MemberView};
 
 pub use error::NebulaError;
 pub use manifest::{thumbprint_to_hex, NebulaCertManifest, NebulaRemovalMarker};
@@ -77,11 +113,32 @@ impl NebulaAgentConfig {
 
 /// Output of one `NebulaAgent::apply_state` call: the manifests
 /// emitted this tick + the removal markers written for revoked
-/// members since the previous tick.
+/// members since the previous tick + per-reason skip counters (L11
+/// observability — operator dashboards reconcile admitted-member
+/// count against `manifests.len()` and any drift surfaces as a
+/// non-zero skip counter).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NebulaAgentOutput {
     pub manifests: Vec<NebulaCertManifest>,
     pub removals: Vec<NebulaRemovalMarker>,
+    pub skipped: SkipCounters,
+}
+
+/// Per-reason counts of members the agent declined to emit a
+/// manifest for this tick. Non-zero values are an L11 observability
+/// signal (not necessarily an error — operators may have intentionally
+/// admitted members for non-mesh roles).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SkipCounters {
+    /// Member's capability projection produced zero Nebula groups.
+    /// E.g., a member admitted purely for `service.host` or
+    /// `audit.read` has no `mesh.*` scope and no `site:` scope.
+    pub no_mappable_capabilities: u32,
+    /// Member appeared in both `state.members` and
+    /// `state.revoked_thumbprints` on the same tick (concurrent
+    /// revocation race). Active manifest skipped; removal marker still
+    /// emitted via the removals path.
+    pub concurrent_revocation: u32,
 }
 
 /// The Nebula agent. Holds its configuration; otherwise stateless
@@ -100,25 +157,40 @@ impl NebulaAgent {
     /// Project a single `MemberView` to a manifest. `pub` so tests
     /// can exercise the projection without going through
     /// `apply_state`.
-    pub fn manifest_for(&self, view: &MemberView, now_ms: u64) -> NebulaCertManifest {
-        let duration_secs = compute_duration(view, now_ms, self.config.max_duration_secs);
+    ///
+    /// Returns [`NebulaError::ExpiredMember`] if `view.valid_until <=
+    /// now_ms`; the poller's contract is to cull expired members
+    /// before publishing the state, so this is a contract-violation
+    /// surface rather than a silent `duration_secs: 0` emission (L11).
+    pub fn manifest_for(
+        &self,
+        view: &MemberView,
+        now_ms: u64,
+    ) -> Result<NebulaCertManifest, NebulaError> {
+        let duration_secs = compute_duration(view, now_ms, self.config.max_duration_secs)?;
         let groups = project_groups(&view.capabilities);
         let host_pubkey_x25519_hex = hex_lower(&view.subject_keys.x25519);
         let name = thumbprint_to_hex(&view.subject_pubkey_thumbprint);
-        let vc_id = bytes16_hex(&view.vc_id);
-        NebulaCertManifest {
+        let vc_id = hex_lower(&view.vc_id);
+        Ok(NebulaCertManifest {
             name,
             vc_id,
             groups,
             host_pubkey_x25519_hex,
             duration_secs,
-        }
+        })
     }
 
     /// Write manifests + removal markers to the configured output
     /// directory. Returns the [`NebulaAgentOutput`] that was emitted.
+    ///
+    /// Side effects beyond writing the per-tick artifacts: for every
+    /// removal marker the agent also unlinks `<thumb>.yaml` (the
+    /// previous tick's active manifest, if any), so the operator's
+    /// deploy script never sees both an active manifest and a
+    /// removal marker for the same thumbprint.
     pub fn apply_to_dir(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
-        let output = self.project(state);
+        let output = self.project(state)?;
         let dir = &self.config.output_dir;
         std::fs::create_dir_all(dir).map_err(|source| NebulaError::WriteFailed {
             path: dir.display().to_string(),
@@ -126,11 +198,28 @@ impl NebulaAgent {
         })?;
         for m in &output.manifests {
             let path = dir.join(m.filename());
-            write_yaml(&path, m)?;
+            write_yaml_atomic(&path, m)?;
         }
         for r in &output.removals {
             let path = dir.join(r.filename());
-            write_yaml(&path, r)?;
+            write_yaml_atomic(&path, r)?;
+            // Best-effort: unlink the stale active manifest. The
+            // operator's deploy script then sees only the removal
+            // marker and removes the corresponding `*.crt`. If the
+            // active manifest doesn't exist (first-tick revocation
+            // before any active emit), `remove_file` returns NotFound
+            // which we swallow.
+            let active_path = dir.join(format!("{}.yaml", r.name));
+            match std::fs::remove_file(&active_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(NebulaError::WriteFailed {
+                        path: active_path.display().to_string(),
+                        source,
+                    });
+                }
+            }
         }
         Ok(output)
     }
@@ -139,24 +228,48 @@ impl NebulaAgent {
     /// `pub` so the agent's tests + the Phase 1C.5 federation
     /// testbed can capture the per-tick output without touching the
     /// filesystem.
-    pub fn project(&self, state: &AgentState) -> NebulaAgentOutput {
-        let manifests: Vec<NebulaCertManifest> = state
-            .members
-            .iter()
-            .map(|m| self.manifest_for(m, state.now_ms))
-            .collect();
-        let mut removals: Vec<NebulaRemovalMarker> = state
-            .revoked_thumbprints
+    ///
+    /// Filters:
+    /// - Members with empty groups projection are skipped (L11
+    ///   counter increments `no_mappable_capabilities`).
+    /// - Members whose thumbprint appears in
+    ///   `state.revoked_thumbprints` are skipped from the active
+    ///   manifest set (L11 counter increments `concurrent_revocation`).
+    ///   They still appear in the removals output.
+    ///
+    /// Manifests are sorted by `name` (thumbprint hex) so byte-emission
+    /// is deterministic at the agent boundary independent of upstream
+    /// poller iteration order.
+    pub fn project(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
+        let revoked: &std::collections::HashSet<PubkeyThumbprint> = &state.revoked_thumbprints;
+        let mut skipped = SkipCounters::default();
+        // Collect into a BTreeMap keyed by name so the emit order is
+        // structurally deterministic, not dependent on upstream
+        // iteration order.
+        let mut manifests_by_name: BTreeMap<String, NebulaCertManifest> = BTreeMap::new();
+        for view in state.members.iter() {
+            if revoked.contains(&view.subject_pubkey_thumbprint) {
+                skipped.concurrent_revocation += 1;
+                continue;
+            }
+            let manifest = self.manifest_for(view, state.now_ms)?;
+            if manifest.groups.is_empty() {
+                skipped.no_mappable_capabilities += 1;
+                continue;
+            }
+            manifests_by_name.insert(manifest.name.clone(), manifest);
+        }
+        let manifests: Vec<NebulaCertManifest> = manifests_by_name.into_values().collect();
+        let mut removals: Vec<NebulaRemovalMarker> = revoked
             .iter()
             .map(|t| NebulaRemovalMarker::for_thumbprint(t, state.now_ms))
             .collect();
-        // Sort removals by name so emitted output is deterministic
-        // across the iteration order of the underlying HashSet.
         removals.sort_by(|a, b| a.name.cmp(&b.name));
-        NebulaAgentOutput {
+        Ok(NebulaAgentOutput {
             manifests,
             removals,
-        }
+            skipped,
+        })
     }
 }
 
@@ -172,6 +285,9 @@ impl Agent for NebulaAgent {
             NebulaError::Common(inner) => inner,
             NebulaError::WriteFailed { path, source } => AgentError::EmitFailed { path, source },
             NebulaError::YamlEncode(msg) => AgentError::UpstreamRejected(msg),
+            NebulaError::ExpiredMember { thumbprint_hex } => AgentError::UpstreamRejected(format!(
+                "poller emitted expired member {thumbprint_hex}"
+            )),
         })
     }
 }
@@ -212,42 +328,30 @@ fn scope_to_group(scope: &Scope) -> Option<String> {
     }
 }
 
-fn compute_duration(view: &MemberView, now_ms: u64, max_secs: u64) -> u64 {
+fn compute_duration(view: &MemberView, now_ms: u64, max_secs: u64) -> Result<u64, NebulaError> {
     if view.valid_until <= now_ms {
-        // Should never happen — the poller already culls expired
-        // members. Defensive: emit duration=0 so any operator
-        // script reading the manifest sees a clearly-invalid value.
-        return 0;
+        // Poller contract violation — `valid_until <= now_ms` means
+        // the poller should have culled this member before publishing
+        // the state. Surface as a discriminated error (L11) rather
+        // than silently emitting a `duration_secs: 0` manifest.
+        return Err(NebulaError::ExpiredMember {
+            thumbprint_hex: thumbprint_to_hex(&view.subject_pubkey_thumbprint),
+        });
     }
     let remaining_ms = view.valid_until - now_ms;
     let remaining_secs = remaining_ms / 1000;
-    remaining_secs.min(max_secs)
+    Ok(remaining_secs.min(max_secs))
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-fn bytes16_hex(b: &[u8; 16]) -> String {
-    hex_lower(b)
-}
-
-fn write_yaml<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), NebulaError> {
+fn write_yaml_atomic<T: serde::Serialize>(
+    path: &std::path::Path,
+    value: &T,
+) -> Result<(), NebulaError> {
     let yaml = serde_yaml::to_string(value).map_err(|e| NebulaError::YamlEncode(e.to_string()))?;
-    let mut f = std::fs::File::create(path).map_err(|source| NebulaError::WriteFailed {
+    write_atomic(path, yaml.as_bytes()).map_err(|source| NebulaError::WriteFailed {
         path: path.display().to_string(),
         source,
-    })?;
-    f.write_all(yaml.as_bytes())
-        .map_err(|source| NebulaError::WriteFailed {
-            path: path.display().to_string(),
-            source,
-        })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -284,7 +388,7 @@ mod tests {
     fn projection_maps_mesh_scopes_to_groups() {
         let agent = NebulaAgent::new(NebulaAgentConfig::new("/tmp/test"));
         let m = view(0x11, vec!["mesh.peer", "mesh.gateway"], 1_900_000_000_000);
-        let manifest = agent.manifest_for(&m, 1_700_000_000_000);
+        let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
         assert_eq!(manifest.groups, vec!["gateways", "peers"]); // sorted
         assert_eq!(manifest.name.len(), 64);
         assert_eq!(manifest.host_pubkey_x25519_hex.len(), 64);
@@ -301,7 +405,7 @@ mod tests {
         .unwrap();
         let mut m = view(0x22, vec![], 1_900_000_000_000);
         m.capabilities = scope_set;
-        let manifest = agent.manifest_for(&m, 1_700_000_000_000);
+        let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
         assert!(manifest.groups.contains(&"peers".to_string()));
         assert!(manifest
             .groups
@@ -316,7 +420,7 @@ mod tests {
             vec!["mesh.peer"],
             1_700_000_000_000 + 30 * 86_400 * 1000,
         );
-        let manifest = agent.manifest_for(&m, 1_700_000_000_000);
+        let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
         assert_eq!(manifest.duration_secs, 7 * 86_400);
     }
 
@@ -328,8 +432,19 @@ mod tests {
             vec!["mesh.peer"],
             1_700_000_000_000 + 86_400 * 1000, // 1 day
         );
-        let manifest = agent.manifest_for(&m, 1_700_000_000_000);
+        let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
         assert_eq!(manifest.duration_secs, 86_400); // 1 day, not 7
+    }
+
+    #[test]
+    fn expired_member_surfaces_as_error_not_silent_zero_duration() {
+        // Poller-contract violation: valid_until <= now_ms. Agent must
+        // surface as ExpiredMember per L11, not silently emit a
+        // `duration_secs: 0` manifest.
+        let agent = NebulaAgent::new(NebulaAgentConfig::new("/tmp/test"));
+        let m = view(0x55, vec!["mesh.peer"], 1_600_000_000_000); // before now
+        let err = agent.manifest_for(&m, 1_700_000_000_000).unwrap_err();
+        assert!(matches!(err, NebulaError::ExpiredMember { .. }));
     }
 
     #[test]
@@ -346,9 +461,84 @@ mod tests {
             revoked_thumbprints: Arc::new(HashSet::new()),
             generation: 1,
         };
-        let out = agent.project(&state);
+        let out = agent.project(&state).unwrap();
         assert_eq!(out.manifests.len(), 3);
         assert!(out.removals.is_empty());
+        assert_eq!(out.skipped, SkipCounters::default());
+    }
+
+    #[test]
+    fn project_manifests_are_sorted_by_name() {
+        // Inputs in non-sorted order (HashSet iteration over the
+        // poller's storage could yield any order). Agent output must
+        // be deterministically sorted by name (thumbprint hex).
+        let agent = NebulaAgent::new(NebulaAgentConfig::new("/tmp/test"));
+        let members = vec![
+            view(0xFF, vec!["mesh.peer"], 1_900_000_000_000),
+            view(0x00, vec!["mesh.peer"], 1_900_000_000_000),
+            view(0x80, vec!["mesh.peer"], 1_900_000_000_000),
+        ];
+        let state = AgentState {
+            members: Arc::new(members),
+            now_ms: 1_700_000_000_000,
+            revoked_thumbprints: Arc::new(HashSet::new()),
+            generation: 1,
+        };
+        let out = agent.project(&state).unwrap();
+        let names: Vec<&str> = out.manifests.iter().map(|m| m.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(out.manifests[0].name, "00".repeat(32));
+        assert_eq!(out.manifests[2].name, "ff".repeat(32));
+    }
+
+    #[test]
+    fn project_skips_members_with_no_mappable_capabilities() {
+        // Member-level capability gate (L11): zero groups projection
+        // means no Nebula cert. The skip surfaces in
+        // `SkipCounters::no_mappable_capabilities` so operators can
+        // monitor for drift.
+        let agent = NebulaAgent::new(NebulaAgentConfig::new("/tmp/test"));
+        let members = vec![
+            view(0x11, vec!["mesh.peer"], 1_900_000_000_000),
+            view(0x22, vec!["service.host"], 1_900_000_000_000), // dropped
+            view(0x33, vec!["audit.read"], 1_900_000_000_000),   // dropped
+        ];
+        let state = AgentState {
+            members: Arc::new(members),
+            now_ms: 1_700_000_000_000,
+            revoked_thumbprints: Arc::new(HashSet::new()),
+            generation: 1,
+        };
+        let out = agent.project(&state).unwrap();
+        assert_eq!(out.manifests.len(), 1);
+        assert_eq!(out.manifests[0].name, "11".repeat(32));
+        assert_eq!(out.skipped.no_mappable_capabilities, 2);
+        assert_eq!(out.skipped.concurrent_revocation, 0);
+    }
+
+    #[test]
+    fn project_skips_active_when_thumbprint_also_in_revoked() {
+        // Concurrent-revocation race: same thumbprint in both
+        // members and revoked_thumbprints. Active manifest skipped;
+        // removal still emitted. Skip surfaces in
+        // `SkipCounters::concurrent_revocation`.
+        let agent = NebulaAgent::new(NebulaAgentConfig::new("/tmp/test"));
+        let m = view(0x77, vec!["mesh.peer"], 1_900_000_000_000);
+        let revoked: HashSet<PubkeyThumbprint> =
+            [m.subject_pubkey_thumbprint].into_iter().collect();
+        let state = AgentState {
+            members: Arc::new(vec![m]),
+            now_ms: 1_700_000_000_000,
+            revoked_thumbprints: Arc::new(revoked),
+            generation: 1,
+        };
+        let out = agent.project(&state).unwrap();
+        assert!(out.manifests.is_empty());
+        assert_eq!(out.removals.len(), 1);
+        assert_eq!(out.skipped.concurrent_revocation, 1);
+        assert_eq!(out.skipped.no_mappable_capabilities, 0);
     }
 
     #[test]
@@ -364,7 +554,7 @@ mod tests {
             revoked_thumbprints: Arc::new(revoked),
             generation: 2,
         };
-        let out = agent.project(&state);
+        let out = agent.project(&state).unwrap();
         assert!(out.manifests.is_empty());
         assert_eq!(out.removals.len(), 2);
         assert!(out
@@ -393,5 +583,41 @@ mod tests {
             .collect();
         assert_eq!(written.len(), 1);
         assert!(written[0].ends_with(".yaml"));
+    }
+
+    #[test]
+    fn removal_marker_unlinks_stale_active_manifest() {
+        // Tick 1 writes <thumb>.yaml. Tick 2 sees the thumbprint in
+        // revoked_thumbprints and emits <thumb>.revoked.yaml — the
+        // <thumb>.yaml from tick 1 must be removed so the operator's
+        // deploy script doesn't see contradictory artifacts.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()));
+        let member = view(0xE7, vec!["mesh.peer"], 1_900_000_000_000);
+        let thumb = member.subject_pubkey_thumbprint;
+        let state1 = AgentState {
+            members: Arc::new(vec![member.clone()]),
+            now_ms: 1_700_000_000_000,
+            revoked_thumbprints: Arc::new(HashSet::new()),
+            generation: 1,
+        };
+        agent.apply_to_dir(&state1).expect("tick 1");
+        let active_path = dir
+            .path()
+            .join(format!("{}.yaml", thumbprint_to_hex(&thumb)));
+        assert!(active_path.exists());
+
+        let state2 = AgentState {
+            members: Arc::new(vec![]),
+            now_ms: 1_700_000_600_000,
+            revoked_thumbprints: Arc::new([thumb].into_iter().collect()),
+            generation: 2,
+        };
+        agent.apply_to_dir(&state2).expect("tick 2");
+        assert!(!active_path.exists(), "stale active manifest must be gone");
+        let removal_path = dir
+            .path()
+            .join(format!("{}.revoked.yaml", thumbprint_to_hex(&thumb)));
+        assert!(removal_path.exists());
     }
 }

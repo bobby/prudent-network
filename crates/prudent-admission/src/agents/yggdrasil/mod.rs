@@ -39,12 +39,11 @@ pub mod emit;
 pub mod error;
 
 use std::collections::BTreeSet;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use prudent_core::capability::Scope;
 
-use super::common::{Agent, AgentError, AgentState, MemberView};
+use super::common::{hex_lower, write_atomic, Agent, AgentError, AgentState, MemberView};
 
 pub use emit::{RevokedAudit, YggdrasilAllowlist, ALLOWLIST_FILENAME};
 pub use error::YggdrasilError;
@@ -144,27 +143,23 @@ fn member_qualifies(view: &MemberView, mesh_peer: &Scope) -> bool {
     view.has_scope(mesh_peer)
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
-}
-
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), YggdrasilError> {
+fn write_json<T: serde::Serialize>(
+    path: &std::path::Path,
+    value: &T,
+) -> Result<(), YggdrasilError> {
+    // `to_string_pretty` (not `to_string`) is intentional. The
+    // emitted file is read by operators directly when debugging an
+    // allowlist mismatch; pretty-printing dwarfs the byte overhead
+    // for the operational gain. Determinism is preserved because the
+    // pretty-printer is stable on sorted input, and the agent sorts
+    // both `allowed_public_keys` and `revoked_this_tick` before
+    // serializing.
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| YggdrasilError::JsonEncode(e.to_string()))?;
-    let mut f = std::fs::File::create(path).map_err(|source| YggdrasilError::WriteFailed {
+    write_atomic(path, json.as_bytes()).map_err(|source| YggdrasilError::WriteFailed {
         path: path.display().to_string(),
         source,
-    })?;
-    f.write_all(json.as_bytes())
-        .map_err(|source| YggdrasilError::WriteFailed {
-            path: path.display().to_string(),
-            source,
-        })?;
-    Ok(())
+    })
 }
 
 #[cfg(test)]

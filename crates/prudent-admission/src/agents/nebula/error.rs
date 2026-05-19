@@ -29,4 +29,12 @@ pub enum NebulaError {
         #[source]
         source: std::io::Error,
     },
+
+    /// A `MemberView` reached the agent with `valid_until <= now_ms`.
+    /// The poller's contract is to cull expired members before
+    /// publishing an [`super::super::AgentState`]; surfacing this
+    /// variant (rather than silently emitting a `duration_secs: 0`
+    /// manifest) makes the poller-contract violation visible (L11).
+    #[error("nebula agent: member `{thumbprint_hex}` already expired at now_ms")]
+    ExpiredMember { thumbprint_hex: String },
 }
