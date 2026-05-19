@@ -177,6 +177,20 @@ These are the rules that exist because their absence cost sylvan real time. Each
 
 The full 24-lesson list lives in `ROADMAP §2`. When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
 
+### Crypto + state-machine design discipline (corollaries to L7–L11, L15, L18)
+
+Specific patterns the Phase 1B.0–1B.2 review (commit `0a48252`) caught after the initial commits shipped. Cite these when designing any new signing flow, single-use token store, capability composition, or wire-format type — at design time, not at PR review:
+
+- **Domain separation + length prefixes on signing inputs.** Because the same Ed25519 signing key is shared across Member VC / RAC Message 3 / OID4VCI PoP / peer handshake / AEM (L15 binding), every signed payload MUST be `b"prudent-<purpose>-v<n>\0" ‖ len_be(field1) ‖ field1 ‖ … ‖ len_be(fieldN) ‖ fieldN`. Bare `SHA-256(field1 ‖ field2)` is a cross-protocol forgery vector. The signing helper is `pub` and shared by signer + verifier. (Corollary to L15.)
+- **Constant-time secret-vs-secret equality.** Use `subtle::ConstantTimeEq::ct_eq(...).into()` for PINs, MAC tags, access tokens, c_nonces, challenge_ids, officer signatures. NEVER `==` / `String::eq` / `slice::eq` on a value that's part of the secret search space. (Corollary to L11 / L9.)
+- **Apply most-restrictive constraint LAST in capability composition.** Federation Group ceiling AFTER Capability Deltas, never before — otherwise a Delta's `union(added)` re-adds scope past the group's intersection. Order: chain-bounded base → Deltas → chain-tail re-intersect → Federation Group ceiling. (Corollary to L8.)
+- **Validate-before-consume on single-use stores.** Stores with `take` semantics MUST provide a non-consuming `get` too; engine calls `get → validate-everything → take`. Consuming before validation lets an attacker spraying invalid requests burn legitimate users' single-use allowances. (Corollary to L11.)
+- **L7 caps at every adversary-decoded field, not just body.** `#[serde(deserialize_with = "de_<category>_string")]` on every `String` field; `extract_string_capped` on every dCBOR string field; per-field `MAX_*` constants documented at module top. Body-level caps protect transport; per-field caps protect post-parse memory. (Sharpens L7.)
+- **Cap caller-controlled `Vec<T>` iteration.** Every public `pub fn` that iterates a `Vec<T>` / `&[T]` parameter needs a `MAX_*` const + length check + discriminated error variant. Decode caps protect parse; method-parameter caps protect iteration cost. (Sharpens L7.)
+- **No internal `getrandom` / `thread_rng` in library code exercised by the madsim lane.** Randomness is either caller-supplied per call (the `NonceMaterial` pattern) or comes from a seeded `RngCore` parameter. Internal `getrandom` breaks the L18 determinism-check (ADR-0009). (Corollary to L18.)
+
+When in doubt, walk the security-review checklist before pushing: `/Users/bobby/.claude/projects/-Users-bobby-code-github-bobby-prudent/memory/feedback_security_review_checklist.md`. The four critical bugs in commit `0a48252` would have been caught 4-for-4 by that checklist.
+
 ## Testing strategy summary
 
 | Layer | Tool | When |
