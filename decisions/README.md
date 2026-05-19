@@ -69,3 +69,4 @@ Sections (omit if N/A):
 | [0024](ADR-0024-agents-trait-and-poller.md) | Agents module scaffold: `Agent` trait + `RevocationPoller` (Phase 1C.0) | Accepted | 2026-05-19 |
 | [0025](ADR-0025-nebula-agent.md) | Nebula CA agent — file emission via per-member YAML manifests (Phase 1C.1) | Accepted | 2026-05-19 |
 | [0026](ADR-0026-yggdrasil-agent.md) | Yggdrasil peering-allowlist agent — full-list emission per tick (Phase 1C.2) | Accepted | 2026-05-19 |
+| [0027](ADR-0027-meshcore-agent.md) | MeshCore LoRa group PSK rotation agent — KEM-then-DEM + L25 day-one (Phase 1C.3) | Accepted | 2026-05-19 |

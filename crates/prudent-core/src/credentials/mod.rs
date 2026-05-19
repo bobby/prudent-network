@@ -51,6 +51,7 @@ use crate::codec::cbor::{decode_with_limit, CodecError};
 pub mod capability_delta;
 pub mod federation_group;
 pub mod member_vc;
+pub mod meshcore_psk;
 pub mod offline_offer;
 pub mod rac;
 pub mod x_site_tc;
@@ -58,6 +59,9 @@ pub mod x_site_tc;
 pub use capability_delta::CapabilityDelta;
 pub use federation_group::FederationGroup;
 pub use member_vc::MemberVC;
+pub use meshcore_psk::{
+    psk_envelope_signing_input, PskDistributionEnvelope, MESHCORE_PSK_DOMAIN_TAG,
+};
 pub use offline_offer::{offer_signing_input, OfflineCredentialOffer, OFFLINE_OFFER_DOMAIN_TAG};
 pub use rac::Rac;
 pub use x_site_tc::XSiteTC;

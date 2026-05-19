@@ -45,10 +45,15 @@ ed25519-dalek     = { version = "2.2.0",  default-features = false, features = [
 x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
 hkdf              = { version = "0.13.0", default-features = false }
-chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
 # `os_rng` requires std; re-enabled by the prudent-core `std` feature.
 rand_core         = { version = "0.10.1", default-features = false }
+# `rand_chacha` is the seeded ChaCha20 RNG tests pass into the
+# MeshCore agent's caller-supplied RNG slot (L26 discipline:
+# non-deterministic inputs are caller-supplied; tests get a seeded
+# ChaCha20Rng for reproducibility, production gets OsRng).
+rand_chacha       = { version = "0.10", default-features = false }
 
 # C. Post-quantum crypto (zeroize ON; ml-dsa AND ml-kem pinned EXACT — see §3)
 # ml-kem is exact-pinned because the `Seed` representation (a 64-byte

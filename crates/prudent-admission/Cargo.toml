@@ -18,6 +18,9 @@ path = "src/lib.rs"
 sha2 = { workspace = true, features = ["default"] }
 # Tempdir helpers for Phase 1C agent file-emission tests.
 tempfile = { workspace = true }
+# Seeded ChaCha20 RNG for the MeshCore agent tests (caller-supplied
+# randomness per L26).
+rand_chacha = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the
 # `run_loop_reads_supplied_clock_not_wall_clock` test under the
 # non-madsim lane. Under madsim, the `#[madsim::test]` macro takes
@@ -36,7 +39,7 @@ default = []
 # isolation.
 agent-nebula     = ["dep:serde_yaml"]
 agent-yggdrasil  = []  # serde_json is already a regular dep; no extra wiring
-agent-meshcore   = []
+agent-meshcore   = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core"]
 agent-tor        = []
 
 [dependencies]
@@ -86,6 +89,14 @@ subtle          = { workspace = true }
 # `serde_yaml` is the Nebula agent's config emitter (gated by
 # `agent-nebula` feature so the no-default-features lane stays cheap).
 serde_yaml      = { workspace = true, optional = true }
+# MeshCore PSK rotation (gated by `agent-meshcore`): KEM-then-DEM
+# construction needs HKDF + ChaCha20-Poly1305 + ML-KEM-768. All three
+# are workspace-pinned; the prudent-core crypto module already uses
+# ml-kem so the feature unification stays clean.
+hkdf            = { workspace = true, optional = true }
+chacha20poly1305 = { workspace = true, optional = true }
+ml-kem          = { workspace = true, optional = true }
+rand_core       = { workspace = true, optional = true }
 
 # `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
 # async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)
