@@ -61,3 +61,4 @@ Sections (omit if N/A):
 | [0016](ADR-0016-verifier-state-machine.md) | `prudent_admission::verifier` state machine + L8 chain walker (Phase 1A.5) | Accepted | 2026-05-18 |
 | [0017](ADR-0017-phase-1a-deferred-items.md) | Phase 1A deferred items: Capability Delta + Federation Group + signed status provider (Phase 1B.0) | Accepted | 2026-05-18 |
 | [0018](ADR-0018-rac-server.md) | RAC challenge-response server + verifier integration (Phase 1B.1) | Accepted | 2026-05-19 |
+| [0019](ADR-0019-oid4vci-issuer.md) | OID4VCI Pre-Authorized Code Flow issuer (Phase 1B.2) | Accepted | 2026-05-19 |

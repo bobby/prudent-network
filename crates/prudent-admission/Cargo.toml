@@ -67,6 +67,9 @@ futures-util    = { workspace = true }
 # Phase 1B.1 RAC server: nonce uniqueness bloom filter
 # (`ADMISSION.md §7.2`; ADR-0018).
 bloomfilter     = { workspace = true }
+# Phase 1B.2 OID4VCI issuer: SHA-256 over `c_nonce ‖ issuer_did` for
+# the proof-of-possession payload (ADMISSION.md §6.1; ADR-0019).
+sha2            = { workspace = true, features = ["default"] }
 
 # `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
 # async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)
