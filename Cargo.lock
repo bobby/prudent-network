@@ -362,16 +362,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bloomfilter"
-version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f6d7f06817e48ea4e17532fa61bc4e8b9a101437f0623f69d2ea54284f3a817"
-dependencies = [
- "getrandom 0.2.17",
- "siphasher",
-]
-
-[[package]]
 name = "bs58"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3396,7 +3386,6 @@ name = "prudent-admission"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "bloomfilter",
  "did-web",
  "ed25519-dalek",
  "flate2",
@@ -3414,6 +3403,7 @@ dependencies = [
  "sigstore-rekor",
  "sigstore-types",
  "ssi",
+ "subtle",
  "thiserror 2.0.18",
  "tlog_tiles",
  "tokio",
@@ -4473,12 +4463,6 @@ dependencies = [
  "num-traits",
  "thiserror 1.0.69",
 ]
-
-[[package]]
-name = "siphasher"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "sized-chunks"

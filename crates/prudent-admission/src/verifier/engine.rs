@@ -221,40 +221,70 @@ impl Verifier {
             });
         }
 
-        // Step 4: identify the issuer's authenticating pubkeys.
-        // Either (a) the credential's `issuer` is a trusted root, or
-        // (b) the X-Site TC chain ends with `subject == claim.issuer`
-        // and the chain walk succeeds.
-        let (issuer_pubkeys, effective_caps): (KeySetBytes, ScopeSet) =
-            if let Some(root) = self.trusted_roots.iter().find(|r| r.site == claim.issuer) {
-                // Direct trust. Capabilities are whatever the credential
-                // itself declares.
-                (root.root_pubkeys.clone(), claim.capabilities.clone())
-            } else if input.chain.is_empty() {
-                // Issuer not directly trusted AND no chain presented.
+        // Cap presented Delta + Group counts (L7). Catch oversize
+        // input before any decode work runs.
+        if input.active_deltas.len() > super::MAX_PRESENTED_DELTAS {
+            return Err(VerifierError::TooManyPresented {
+                kind: "active_deltas",
+                count: input.active_deltas.len(),
+            });
+        }
+        if input.federation_groups.len() > super::MAX_PRESENTED_GROUPS {
+            return Err(VerifierError::TooManyPresented {
+                kind: "federation_groups",
+                count: input.federation_groups.len(),
+            });
+        }
+
+        // Step 4: identify the issuer's authenticating pubkeys
+        // **and** the issuer's authority ceiling — the upper bound
+        // on what the issuer is allowed to grant. For a direct-trust
+        // issuer, that's `None` (a trusted root has unbounded
+        // authority). For a chained issuer, it's the chain-tail
+        // `recognised_capabilities` (L8: the chain tail recognises
+        // ≤ the chain root's caps; the issuer cannot grant outside).
+        //
+        // The ceiling is later applied AFTER Delta application so
+        // a Delta cannot widen scope past the chain bound.
+        let (issuer_pubkeys, effective_caps, chain_ceiling): (
+            KeySetBytes,
+            ScopeSet,
+            Option<ScopeSet>,
+        ) = if let Some(root) = self.trusted_roots.iter().find(|r| r.site == claim.issuer) {
+            // Direct trust. Capabilities are whatever the credential
+            // itself declares; no chain ceiling.
+            (root.root_pubkeys.clone(), claim.capabilities.clone(), None)
+        } else if input.chain.is_empty() {
+            // Issuer not directly trusted AND no chain presented.
+            return Err(VerifierError::ChainBreak(format!(
+                "issuer {} not directly trusted and no chain presented",
+                claim.issuer.as_str()
+            )));
+        } else {
+            let outcome: ChainOutcome =
+                walk_chain(&input.chain, &self.trusted_roots, input.now_ms)?;
+            if outcome.issuer != claim.issuer {
                 return Err(VerifierError::ChainBreak(format!(
-                    "issuer {} not directly trusted and no chain presented",
+                    "chain tail subject {} != credential issuer {}",
+                    outcome.issuer.as_str(),
                     claim.issuer.as_str()
                 )));
-            } else {
-                let outcome: ChainOutcome =
-                    walk_chain(&input.chain, &self.trusted_roots, input.now_ms)?;
-                if outcome.issuer != claim.issuer {
-                    return Err(VerifierError::ChainBreak(format!(
-                        "chain tail subject {} != credential issuer {}",
-                        outcome.issuer.as_str(),
-                        claim.issuer.as_str()
-                    )));
-                }
-                // Chain-derived effective capabilities are the
-                // intersection of (chain's recognised caps) with
-                // (credential's declared caps). A credential cannot
-                // grant more than the chain recognises.
-                let intersected = outcome
-                    .effective_capabilities
-                    .intersect(&claim.capabilities);
-                (outcome.issuer_root_pubkeys, intersected)
-            };
+            }
+            // Chain-derived effective capabilities are the
+            // intersection of (chain's recognised caps) with
+            // (credential's declared caps). A credential cannot
+            // grant more than the chain recognises.
+            let intersected = outcome
+                .effective_capabilities
+                .intersect(&claim.capabilities);
+            // Retain the chain-tail caps as the issuer's authority
+            // ceiling so post-Delta widening is bounded by L8.
+            (
+                outcome.issuer_root_pubkeys,
+                intersected,
+                Some(outcome.effective_capabilities),
+            )
+        };
 
         // Step 5: verify the credential's hybrid signature against
         // the identified issuer pubkeys. Pubkey-decode failures are
@@ -332,23 +362,14 @@ impl Verifier {
         let leaf = crate::transparency::leaf_hash(&claim.vc_id);
         verify_inclusion_proof(&leaf, proof, &sth.root_hash)?;
 
-        // Step 8a: Federation Group expansion (Phase 1B.0).
-        // Decode + verify each group envelope against the group
-        // admin's pubkeys (which must be a trusted root). Apply the
-        // group's `unified_capabilities` as an intersection on the
-        // effective caps. Groups whose admin isn't a trusted root
-        // are silently skipped — the verifier can't authenticate
-        // them. Per ADR-0017 / locked planning decision.
-        let groups = self.decode_and_verify_groups(&input.federation_groups, input.now_ms)?;
-        let effective_caps = expand_groups(
-            &claim.issuer,
-            &effective_caps,
-            &groups,
-            &self.trusted_roots,
-            input.now_ms,
-        );
-
-        // Step 8b: Capability Delta application (Phase 1B.0).
+        // Step 8a: Capability Delta application (Phase 1B.0).
+        // Deltas apply FIRST, against the chain-/issuer-bounded
+        // effective set, because Delta semantics are "the issuing
+        // Site re-adjusts scope it already granted." `apply_deltas`
+        // can re-add scopes via `union(added)` — that's allowed
+        // because the Delta is itself signed by the same Site whose
+        // capabilities `effective_caps` already reflects.
+        //
         // Decode + verify each delta envelope against the credential
         // issuer's pubkeys (must be the same Site that issued the
         // credential per the locked Phase 1B.0 discipline). Apply
@@ -360,6 +381,41 @@ impl Verifier {
             input.now_ms,
         )?;
         let effective_caps = apply_deltas(&effective_caps, &deltas);
+
+        // Step 8b: Re-bound by the chain-tail authority ceiling. A
+        // chained issuer cannot grant scopes outside what its chain
+        // recognises (L8). `apply_deltas` can re-add scopes via
+        // `union(added)`; that's fine relative to the credential's
+        // own `claim.capabilities` (Deltas are authoritative for the
+        // issuer) but NOT relative to the chain. The intersection
+        // here re-asserts L8 over the post-Delta set. Direct-trust
+        // issuers have no chain ceiling (unbounded authority).
+        let effective_caps = match &chain_ceiling {
+            Some(ceiling) => effective_caps.intersect(ceiling),
+            None => effective_caps,
+        };
+
+        // Step 8c: Federation Group intersection (Phase 1B.0).
+        // Groups apply LAST as a hard ceiling — a group admin's
+        // `unified_capabilities` bounds what any member of the group
+        // can be authorised for, regardless of what the issuing Site
+        // or its Deltas claim. Apply AFTER Steps 8a/8b so neither a
+        // Delta nor a chain-derived re-bound can re-add scope that a
+        // group has restricted.
+        //
+        // Decode + verify each group envelope against the group
+        // admin's pubkeys (which must be a trusted root). Groups
+        // whose admin isn't a trusted root are silently skipped —
+        // the verifier can't authenticate them. Per ADR-0017 /
+        // locked planning decision.
+        let groups = self.decode_and_verify_groups(&input.federation_groups, input.now_ms)?;
+        let effective_caps = expand_groups(
+            &claim.issuer,
+            &effective_caps,
+            &groups,
+            &self.trusted_roots,
+            input.now_ms,
+        );
 
         // Step 9: capability match.
         if !effective_caps.contains(&input.required_capability) {

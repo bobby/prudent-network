@@ -129,6 +129,14 @@ impl CapabilityDelta {
     }
 }
 
+/// Maximum number of Capability Deltas [`apply_deltas`] will process
+/// in a single call. L7 cap on caller-controlled iteration cost.
+/// Mirrors the verifier engine's `MAX_PRESENTED_DELTAS`. Callers
+/// presenting more than this many Deltas should pre-filter and
+/// truncate; this function silently clamps to the cap in release
+/// builds and panics in debug builds to surface the misuse.
+pub const MAX_DELTAS_PER_APPLY: usize = 32;
+
 /// Apply a sequence of Capability Deltas to a base scope set per
 /// `ADMISSION.md §11` Phase 1B semantics.
 ///
@@ -148,9 +156,26 @@ impl CapabilityDelta {
 ///
 /// Sorting is stable on equal `valid_from` so two Deltas issued at
 /// the same instant resolve deterministically by their input order.
+///
+/// # L7 cap
+///
+/// The input slice is clamped to [`MAX_DELTAS_PER_APPLY`] entries
+/// (taking the first `N` after sort). In debug builds, an oversize
+/// slice triggers a `debug_assert!` so misuse is loud during
+/// development. The verifier engine pre-caps `VerifierInput::active_deltas`
+/// at the same value, so production callers using the engine never
+/// hit the clamp; the cap exists to keep this primitive defensible
+/// against any future external caller.
 pub fn apply_deltas(base: &ScopeSet, deltas: &[CapabilityDelta]) -> ScopeSet {
+    debug_assert!(
+        deltas.len() <= MAX_DELTAS_PER_APPLY,
+        "apply_deltas called with {} > MAX_DELTAS_PER_APPLY ({}); pre-cap caller-controlled input",
+        deltas.len(),
+        MAX_DELTAS_PER_APPLY,
+    );
     let mut sorted: Vec<&CapabilityDelta> = deltas.iter().collect();
     sorted.sort_by_key(|d| d.valid_from);
+    sorted.truncate(MAX_DELTAS_PER_APPLY);
     let mut effective = base.clone();
     for d in sorted {
         effective = effective.union(&d.added_capabilities);

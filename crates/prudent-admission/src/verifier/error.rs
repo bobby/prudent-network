@@ -199,21 +199,19 @@ pub enum VerifierError {
     #[error("federation group envelope did not decode: {0}")]
     FederationGroupDecode(CredentialError),
 
-    /// A presented Federation Group was outside its temporal
-    /// validity window at `now`. The group is silently skipped by
-    /// `expand_groups`; this variant exists so a future strict-mode
-    /// caller that wants to error on temporally-invalid groups can
-    /// distinguish "skipped" from "applied" via the verifier's
-    /// outcome.
-    #[error("federation group {group_id:?} outside temporal validity")]
-    FederationGroupTemporal { group_id: [u8; 16] },
-
     /// A presented Federation Group's hybrid signature failed to
     /// verify against the group admin's pubkeys. Only fires when
     /// the admin DID matches a trusted-root entry — the verifier
     /// silently skips groups whose admin isn't trusted.
     #[error("federation group {group_id:?} signature failed to verify")]
     FederationGroupSignature { group_id: [u8; 16] },
+
+    /// The caller presented more than [`super::MAX_PRESENTED_DELTAS`]
+    /// active-Delta envelopes or more than [`super::MAX_PRESENTED_GROUPS`]
+    /// federation-Group envelopes. L7 cap on caller-controlled
+    /// iteration cost; mirrors `MAX_CHAIN_HOPS`.
+    #[error("too many presented {kind} envelopes: {count} > cap")]
+    TooManyPresented { kind: &'static str, count: usize },
 
     // --- Phase 1B.1 RAC verification --------------------------------
     /// The COSE_Sign1 envelope wrapping the RAC was malformed, had
@@ -252,3 +250,9 @@ pub enum VerifierError {
 // that was unreachable from the engine — removed to match the review
 // guidance against shipping dead discriminators (see the post-merge
 // review of d6b7bd5).
+//
+// Phase 1B.0 also dropped a `FederationGroupTemporal { group_id }`
+// arm for the same reason: temporally-invalid groups are silently
+// skipped by `expand_groups`, and no engine path emits the variant.
+// Strict-mode handling (return-on-skip) is left as a Phase 1C
+// follow-up tracked in ADR-0017.

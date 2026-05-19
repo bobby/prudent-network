@@ -105,14 +105,40 @@ pub(crate) fn open_message_with_limit(payload: &[u8]) -> Result<Map, ReAffirmErr
     }
 }
 
-/// Compute the canonical hash the member signs in Message 3:
-/// `SHA-256(nonce ‖ site_timestamp_be ‖ vc_id ‖ site_did)`.
+/// Domain-separation tag for the Message 3 signing input. Prefixed
+/// inside the hash so the member's Ed25519 signature over the
+/// resulting digest cannot collide with any other Prudent protocol
+/// that signs a 32-byte SHA-256 digest under the same member key
+/// (the Ed25519 key is shared across Member VC issuance, peer
+/// handshake, AEM adverts, RAC — L15 cross-protocol binding).
 ///
-/// `site_timestamp` is encoded big-endian u64 (8 bytes); `vc_id` is
-/// the 16-byte UUIDv7; `site_did` is the UTF-8 byte sequence of the
-/// site's DID URI. Both the member (when building Message 3) and
-/// the RAC server (when verifying Message 3) call this helper, so
-/// the canonical input is byte-identical on both sides.
+/// The trailing NUL byte makes the tag self-terminating so a future
+/// protocol that uses a longer tag (e.g. `prudent-rac-v2`) cannot
+/// be a prefix-of/suffix-of this one.
+pub const RAC_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v1\0";
+/// Compute the canonical hash the member signs in Message 3.
+///
+/// The hash input is
+/// `RAC_PROOF_DOMAIN_TAG ‖ len_be(nonce) ‖ nonce ‖
+///  site_timestamp_be ‖ len_be(vc_id) ‖ vc_id ‖
+///  len_be(site_did) ‖ site_did_bytes`.
+///
+/// All length prefixes are 4-byte big-endian; the domain tag is the
+/// constant [`RAC_PROOF_DOMAIN_TAG`]; `site_timestamp` is 8-byte
+/// big-endian u64; `vc_id` is the 16-byte UUIDv7; `site_did` is the
+/// UTF-8 byte sequence of the site's DID URI.
+///
+/// Both the member (when building Message 3) and the RAC server
+/// (when verifying Message 3) call this helper so the canonical
+/// input is byte-identical on both sides.
+///
+/// # Why length prefixes
+///
+/// Without them, `nonce=b"abc" ‖ ts=… ‖ vc_id=…` is indistinguishable
+/// on the wire from `nonce=b"ab" ‖ ts'=c…`. The lengths are fixed for
+/// `nonce` (16) / `site_timestamp` (8) / `vc_id` (16) today, but
+/// `site_did` is variable-length; prefixing every field defends
+/// against future schema additions that might also be variable-length.
 pub fn proof_signing_input(
     nonce: &[u8; 16],
     site_timestamp_ms: u64,
@@ -121,10 +147,15 @@ pub fn proof_signing_input(
 ) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
+    h.update(RAC_PROOF_DOMAIN_TAG);
+    h.update((nonce.len() as u32).to_be_bytes());
     h.update(nonce);
     h.update(site_timestamp_ms.to_be_bytes());
+    h.update((vc_id.len() as u32).to_be_bytes());
     h.update(vc_id);
-    h.update(site_did.as_str().as_bytes());
+    let site_did_bytes = site_did.as_str().as_bytes();
+    h.update((site_did_bytes.len() as u32).to_be_bytes());
+    h.update(site_did_bytes);
     let out = h.finalize();
     let mut a = [0u8; 32];
     a.copy_from_slice(&out);

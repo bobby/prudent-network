@@ -410,6 +410,39 @@ mod tests {
     }
 
     #[test]
+    fn scope_set_difference_drops_other_elements_only() {
+        let a = ScopeSet::from_strings(["mesh.peer", "audit.read", "service.host"]).unwrap();
+        let b = ScopeSet::from_strings(["audit.read"]).unwrap();
+        let d = a.difference(&b);
+        assert_eq!(d.len(), 2);
+        assert!(d.contains(&"mesh.peer".parse().unwrap()));
+        assert!(d.contains(&"service.host".parse().unwrap()));
+        assert!(!d.contains(&"audit.read".parse().unwrap()));
+    }
+
+    #[test]
+    fn scope_set_difference_with_disjoint_is_self() {
+        let a = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let b = ScopeSet::from_strings(["admin.site"]).unwrap();
+        let d = a.difference(&b);
+        assert_eq!(d.as_slice(), a.as_slice());
+    }
+
+    #[test]
+    fn scope_set_difference_preserves_self_order() {
+        let a = ScopeSet::from_strings(["mesh.peer", "audit.read", "service.host"]).unwrap();
+        let b = ScopeSet::from_strings(["audit.read"]).unwrap();
+        let d = a.difference(&b);
+        assert_eq!(
+            d.as_slice(),
+            &[
+                "mesh.peer".parse().unwrap(),
+                "service.host".parse().unwrap(),
+            ][..]
+        );
+    }
+
+    #[test]
     fn scope_set_intersect_preserves_self_order() {
         // Order of self determines order in result — convenient for
         // deterministic test assertions.

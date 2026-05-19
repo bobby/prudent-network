@@ -177,6 +177,64 @@ This sub-batch:
 - **Member enrolment surface** — typed API for the out-of-band registration step that populates `subject_pubkey_thumbprint → member_metadata`. Phase 1C operations work.
 - **OID4VCI batch issuance** (multiple credentials in one request). Out of scope until a deployment surfaces the need.
 
+## Post-merge review follow-ups (2026-05-19)
+
+Applied in the immediate review-fix commit:
+
+- **PoP signing input is now a real COSE_Sign1 payload.** The
+  wallet signs `POP_DOMAIN_TAG ‖ len_be(c_nonce) ‖ c_nonce ‖
+  len_be(issuer_did) ‖ issuer_did` (no SHA-256 wrap — the
+  Ed25519 inside `Ed25519Envelope` signs the payload bytes
+  directly). Domain separation + length prefixes defeat both
+  cross-protocol re-signing and the variable-length boundary
+  ambiguity the prior bare-concat layout admitted. Matches the
+  `proof_type = "cose_sign1_admission_vc"` claim that the prior
+  format drifted away from.
+- **PIN comparison uses `subtle::ConstantTimeEq`.** Length-prefix
+  check first (length leakage is already public via the offer's
+  `tx_code.length` field); constant-time byte compare on equal-
+  length inputs.
+- **Validate-before-take on /credential.** The access token is
+  read via the new `AccessTokenStore::get` first, every
+  validation runs (TTL, configuration_id, proof_type, L15
+  thumbprint, proof signature), and only then is the token
+  consumed via `take`. A wallet whose proof is rejected can
+  retry against the same token instead of having its allowance
+  burned by an attacker firing malformed /credential requests at
+  a guessed token. New regression test
+  `access_token_survives_failed_validation_for_retry`.
+- **L7 caps on every JSON `String` field** in `types.rs` via
+  `#[serde(deserialize_with)]` helpers + four size constants
+  (1 KiB / 4 KiB / 16 KiB / 16 entries). Defence in depth ahead
+  of the 1B.5 axum body cap.
+- **`RekorSubmitter::submit` trait surface cleaned.** Dropped
+  the `envelope_bytes: &[u8]` parameter (the leaf-hash input is
+  what determines inclusion per ADR-0016; the envelope wasn't
+  load-bearing). Issuer's `handle_credential_request` now
+  submits before building the envelope, removing the prior
+  placeholder-then-replace dance.
+- **Clock-skew tolerance** (`DEFAULT_CLOCK_SKEW_TOLERANCE_MS =
+  60_000`) added to pre-auth-code and access-token expiry
+  checks. Matches the Roughtime ±60s convention used elsewhere.
+- **`OID4VCIError::as_oauth_code()`** maps every variant to an
+  OAuth 2.0 / OID4VCI standard error code (`invalid_grant`,
+  `invalid_token`, `invalid_proof`, `unsupported_grant_type`,
+  `unsupported_credential_format`, `server_error`) for the
+  Phase 1B.5 HTTP wrapper.
+- **New `TxCodeUnexpected` discriminator** — wallet presents a
+  PIN against an offer that didn't require one (L11 visibility).
+- **New `AccessTokenExpired` discriminator** distinct from
+  `AccessTokenNotFound` so wallets can tell "expired → re-run
+  /token" from "never existed → give up."
+- **New e2e tests**: `access_token_survives_failed_validation_for_retry`,
+  `rejects_cross_issuer_proof_transplant`,
+  `rejects_expired_access_token_distinct_from_not_found`,
+  `tx_code_unexpected_surfaces_l11_discriminator`,
+  `oauth_error_codes_cover_expected_variants`.
+
+Tests: prudent-admission `oid4vci_e2e` 14 → 19 tests. All seven
+CI lanes green.
+
 ## References
 
 - ADMISSION.md §6.1 — OID4VCI Pre-Authorized Code Flow

@@ -6,7 +6,8 @@
 //! trips through walt.id-class wallets without surprises.
 
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// The pre-authorized-code grant type URI per RFC OID4VCI 1.0 §3.5.
 pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
@@ -16,6 +17,97 @@ pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pr
 /// this string; the wallet echoes it in `CredentialRequest`.
 pub const SUPPORTED_CREDENTIAL_CONFIGURATION_ID: &str = "MeshMembershipCredential";
 
+// --- L7 size caps for JSON String / Vec<String> fields -------------------
+//
+// Every adversary-decoded String/Vec field bounds its length at
+// deserialise time (per CLAUDE.md L7). The HTTP wrapper (1B.5) will
+// additionally cap the body byte-length at the axum layer; these
+// per-field caps are defence-in-depth against an adversary who sends
+// a body just under the body cap but with one giant field that OOMs
+// the parser.
+
+/// 1 KiB — short identifiers (`grant_type`, `proof_type`, `format`,
+/// `input_mode`, `token_type`, `description`, `credential_issuer`,
+/// `credential_configuration_id`, `tx_code`).
+pub const MAX_OID4VCI_SHORT_STRING_BYTES: usize = 1024;
+
+/// 4 KiB — opaque base64 tokens (`pre_authorized_code`, `access_token`,
+/// `c_nonce`) and individual pubkey base64 strings inside
+/// `SubjectKeysWire`. ML-DSA-44 pubkey base64 is ~1750 bytes; 4 KiB
+/// leaves headroom for any future PQ pubkey-size bump.
+pub const MAX_OID4VCI_TOKEN_STRING_BYTES: usize = 4 * 1024;
+
+/// 16 KiB — the full credential envelope (`CredentialResponse.credential`)
+/// and the proof envelope (`ProofOfPossession.cose_sign1`).
+/// `HybridEnvelope44` is ~6 KiB base64; 16 KiB caps the worst case.
+pub const MAX_OID4VCI_ENVELOPE_STRING_BYTES: usize = 16 * 1024;
+
+/// 16 entries — `credential_configuration_ids` array on a single
+/// offer. Realistic deployments cite one configuration; 16 is a
+/// generous cap against array-flood attacks.
+pub const MAX_OID4VCI_CONFIG_IDS: usize = 16;
+
+/// Internal helper: deserialize a `String` and reject if it exceeds
+/// `cap` bytes. Used via `#[serde(deserialize_with = …)]` per field.
+fn deserialize_bounded_string<'de, D>(d: D, cap: usize) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s = String::deserialize(d)?;
+    if s.len() > cap {
+        return Err(D::Error::custom(format!(
+            "OID4VCI field exceeds {cap}-byte L7 cap: {} bytes",
+            s.len()
+        )));
+    }
+    Ok(s)
+}
+
+/// L7-bounded variants of `deserialize_bounded_string` — one per cap
+/// constant so `#[serde(deserialize_with)]` can name them statically.
+fn de_short_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    deserialize_bounded_string(d, MAX_OID4VCI_SHORT_STRING_BYTES)
+}
+fn de_token_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    deserialize_bounded_string(d, MAX_OID4VCI_TOKEN_STRING_BYTES)
+}
+fn de_envelope_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    deserialize_bounded_string(d, MAX_OID4VCI_ENVELOPE_STRING_BYTES)
+}
+fn de_opt_short_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let opt = Option::<String>::deserialize(d)?;
+    if let Some(ref s) = opt {
+        if s.len() > MAX_OID4VCI_SHORT_STRING_BYTES {
+            return Err(D::Error::custom(format!(
+                "OID4VCI field exceeds {MAX_OID4VCI_SHORT_STRING_BYTES}-byte L7 cap: {} bytes",
+                s.len()
+            )));
+        }
+    }
+    Ok(opt)
+}
+
+/// L7-bounded `Vec<String>` for the offer's
+/// `credential_configuration_ids`. Caps both the vec length and each
+/// inner string.
+fn de_config_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = Vec::<String>::deserialize(d)?;
+    if v.len() > MAX_OID4VCI_CONFIG_IDS {
+        return Err(D::Error::custom(format!(
+            "credential_configuration_ids exceeds {MAX_OID4VCI_CONFIG_IDS}-entry L7 cap: {} entries",
+            v.len()
+        )));
+    }
+    for (i, s) in v.iter().enumerate() {
+        if s.len() > MAX_OID4VCI_SHORT_STRING_BYTES {
+            return Err(D::Error::custom(format!(
+                "credential_configuration_ids[{i}] exceeds {MAX_OID4VCI_SHORT_STRING_BYTES}-byte cap"
+            )));
+        }
+    }
+    Ok(v)
+}
+
 /// OID4VCI 1.0 §4.1 — `CredentialOffer` JSON object the issuer
 /// generates and the wallet receives out-of-band (typically a QR or
 /// deep-link).
@@ -23,9 +115,11 @@ pub const SUPPORTED_CREDENTIAL_CONFIGURATION_ID: &str = "MeshMembershipCredentia
 pub struct CredentialOffer {
     /// HTTPS URL of the credential issuer — the wallet uses this as
     /// the base for the `/token` and `/credential` endpoints.
+    #[serde(deserialize_with = "de_short_string")]
     pub credential_issuer: String,
     /// IDs of the credential configurations the wallet may request.
     /// Always `["MeshMembershipCredential"]` in Phase 1B.
+    #[serde(deserialize_with = "de_config_ids")]
     pub credential_configuration_ids: Vec<String>,
     /// Grant types the issuer accepts for this offer.
     pub grants: GrantConfig,
@@ -45,7 +139,7 @@ pub struct GrantConfig {
 pub struct GrantParams {
     /// 32-byte random code (base64url-encoded on the wire). Wallet
     /// echoes verbatim in the `/token` request.
-    #[serde(rename = "pre-authorized_code")]
+    #[serde(rename = "pre-authorized_code", deserialize_with = "de_token_string")]
     pub pre_authorized_code: String,
     /// Optional `tx_code` requirement. When present, the wallet must
     /// supply a PIN matching this shape in the `/token` request.
@@ -60,9 +154,14 @@ pub struct TxCodeConfig {
     /// Number of digits / characters.
     pub length: u8,
     /// `"numeric"` or `"text"`.
+    #[serde(deserialize_with = "de_short_string")]
     pub input_mode: String,
     /// Optional human-readable description for the wallet UI.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_short_string",
+        default
+    )]
     pub description: Option<String>,
 }
 
@@ -73,12 +172,17 @@ pub struct TxCodeConfig {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TokenRequest {
     /// MUST equal [`PRE_AUTHORIZED_CODE_GRANT`].
+    #[serde(deserialize_with = "de_short_string")]
     pub grant_type: String,
     /// The code from the offer's `grants` field.
-    #[serde(rename = "pre-authorized_code")]
+    #[serde(rename = "pre-authorized_code", deserialize_with = "de_token_string")]
     pub pre_authorized_code: String,
     /// PIN if the offer required one; absent otherwise.
-    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_short_string",
+        default
+    )]
     pub tx_code: Option<String>,
 }
 
@@ -86,13 +190,17 @@ pub struct TokenRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TokenResponse {
     /// Opaque bearer token the wallet presents to /credential.
+    #[serde(deserialize_with = "de_token_string")]
     pub access_token: String,
     /// Always `"Bearer"` per OID4VCI / RFC 6750.
+    #[serde(deserialize_with = "de_short_string")]
     pub token_type: String,
     /// Lifetime in seconds (Phase 1B: 300 = 5 min).
     pub expires_in: u64,
     /// Proof-of-possession challenge — the wallet signs
-    /// `SHA-256(c_nonce ‖ issuer_did)` with its Ed25519 key.
+    /// a domain-tagged, length-prefixed payload built from
+    /// `(c_nonce, issuer_did)` per `super::issuer::POP_DOMAIN_TAG`.
+    #[serde(deserialize_with = "de_token_string")]
     pub c_nonce: String,
     /// `c_nonce` lifetime in seconds (Phase 1B: 300 = 5 min).
     pub c_nonce_expires_in: u64,
@@ -107,6 +215,7 @@ pub struct TokenResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CredentialRequest {
     /// MUST equal [`SUPPORTED_CREDENTIAL_CONFIGURATION_ID`].
+    #[serde(deserialize_with = "de_short_string")]
     pub credential_configuration_id: String,
     /// Proof of possession — wallet demonstrates control of the
     /// keys the credential will bind to.
@@ -128,12 +237,16 @@ pub struct CredentialRequest {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SubjectKeysWire {
     /// 32-byte Ed25519 verifying key.
+    #[serde(deserialize_with = "de_token_string")]
     pub ed25519: String,
     /// 1312-byte ML-DSA-44 verifying key.
+    #[serde(deserialize_with = "de_token_string")]
     pub mldsa: String,
     /// 32-byte X25519 public key.
+    #[serde(deserialize_with = "de_token_string")]
     pub x25519: String,
     /// 1184-byte ML-KEM-768 encapsulation key.
+    #[serde(deserialize_with = "de_token_string")]
     pub mlkem: String,
 }
 
@@ -196,10 +309,14 @@ impl SubjectKeysWire {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProofOfPossession {
     /// `"cose_sign1_admission_vc"` for Phase 1B.
+    #[serde(deserialize_with = "de_short_string")]
     pub proof_type: String,
-    /// Base64url-encoded `Ed25519Envelope` bytes. Payload MUST equal
-    /// `SHA-256(c_nonce ‖ issuer_did)`; signature MUST be the
-    /// member's Ed25519 over the payload.
+    /// Base64url-encoded `Ed25519Envelope` bytes. The envelope's
+    /// payload MUST equal the domain-tagged, length-prefixed
+    /// `POP_DOMAIN_TAG ‖ len(c_nonce) ‖ c_nonce ‖ len(issuer_did) ‖
+    /// issuer_did` structure built by `super::issuer::proof_payload`;
+    /// signature MUST be the member's Ed25519 over those bytes.
+    #[serde(deserialize_with = "de_envelope_string")]
     pub cose_sign1: String,
 }
 
@@ -208,10 +325,12 @@ pub struct ProofOfPossession {
 pub struct CredentialResponse {
     /// `"cose_sign_admission_vc"` — our credential format. Tells the
     /// wallet the wire shape inside `credential`.
+    #[serde(deserialize_with = "de_short_string")]
     pub format: String,
     /// Base64url-encoded `HybridEnvelope44` bytes. The wallet stores
     /// these verbatim and presents them at relying parties (who
     /// verify via `prudent_admission::verifier::Verifier::verify`).
+    #[serde(deserialize_with = "de_envelope_string")]
     pub credential: String,
 }
 
@@ -220,12 +339,15 @@ pub struct CredentialResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct IssuerMetadata {
     /// HTTPS URL of this issuer.
+    #[serde(deserialize_with = "de_short_string")]
     pub credential_issuer: String,
     /// HTTPS URL of the OAuth2 token endpoint (typically
     /// `{credential_issuer}/token`).
+    #[serde(deserialize_with = "de_short_string")]
     pub token_endpoint: String,
     /// HTTPS URL of the credential issuance endpoint (typically
     /// `{credential_issuer}/credential`).
+    #[serde(deserialize_with = "de_short_string")]
     pub credential_endpoint: String,
     /// Map of `configuration_id → CredentialConfiguration`.
     pub credential_configurations_supported:
@@ -236,6 +358,7 @@ pub struct IssuerMetadata {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CredentialConfiguration {
     /// Format tag — `"cose_sign_admission_vc"`.
+    #[serde(deserialize_with = "de_short_string")]
     pub format: String,
     /// Free-form discovery-doc display fields (the spec encourages
     /// human-readable descriptions for wallets). Omitted in 1B.
@@ -243,6 +366,7 @@ pub struct CredentialConfiguration {
     pub display: Option<serde_json::Value>,
     /// Supported proof types — `["cose_sign1_admission_vc"]` in
     /// Phase 1B.
+    #[serde(deserialize_with = "de_config_ids")]
     pub proof_types_supported: Vec<String>,
 }
 

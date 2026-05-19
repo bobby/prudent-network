@@ -67,3 +67,16 @@ pub use status::{
     InMemoryRawStatusProvider, InMemoryStatusProvider, RawStatusBucketProvider,
     SignedStatusProvider, StatusBucketProvider, StatusError,
 };
+
+/// Maximum number of Capability Delta envelopes a single
+/// `VerifierInput` may carry. L7 cap on caller-controlled iteration
+/// cost; mirrors `chain::MAX_CHAIN_HOPS`. A single member's active
+/// Deltas in any realistic deployment is < 8 (per ADMISSION.md §11
+/// expected churn); 32 leaves room for unusual topologies while
+/// bounding adversarial cost.
+pub const MAX_PRESENTED_DELTAS: usize = 32;
+
+/// Maximum number of Federation Group envelopes a single
+/// `VerifierInput` may carry. Same rationale as
+/// [`MAX_PRESENTED_DELTAS`].
+pub const MAX_PRESENTED_GROUPS: usize = 32;

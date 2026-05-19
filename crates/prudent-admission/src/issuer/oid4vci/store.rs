@@ -122,10 +122,16 @@ pub struct AccessTokenEntry {
 }
 
 /// Trait the issuer uses to cache access tokens. Same single-use
-/// semantics as [`PreAuthCodeStore`].
+/// semantics as [`PreAuthCodeStore`] for [`Self::take`]; a non-
+/// consuming [`Self::get`] is also exposed so the issuer can
+/// validate-before-take (see `handle_credential_request` —
+/// peek-then-take means a wallet whose proof is malformed gets to
+/// retry against the same token rather than have it burned).
 pub trait AccessTokenStore: Send + Sync {
     /// Insert a fresh token.
     fn insert(&self, token: String, entry: AccessTokenEntry);
+    /// Non-consuming lookup. Returns a clone of the entry if present.
+    fn get(&self, token: &str) -> Option<AccessTokenEntry>;
     /// Atomically lookup + remove.
     fn take(&self, token: &str) -> Option<AccessTokenEntry>;
     /// Evict expired entries.
@@ -157,6 +163,14 @@ impl AccessTokenStore for InMemoryAccessTokenStore {
             .lock()
             .expect("access token store mutex poisoned")
             .insert(token, entry);
+    }
+
+    fn get(&self, token: &str) -> Option<AccessTokenEntry> {
+        self.inner
+            .lock()
+            .expect("access token store mutex poisoned")
+            .get(token)
+            .cloned()
     }
 
     fn take(&self, token: &str) -> Option<AccessTokenEntry> {

@@ -152,6 +152,33 @@ This sub-batch:
 - **Roughtime-based timestamp tolerance** — Phase 1C, when the Roughtime client lands.
 - **Member-key rotation flow.** Today the server uses whatever key is in the `MemberKeyStore`; a rotated member who hasn't updated the store sees their RAC requests fail. Phase 1C operations work.
 
+## Post-merge review follow-ups (2026-05-19)
+
+Applied in the immediate review-fix commit:
+
+- **Message 3 signing input is now domain-separated and length-
+  prefixed.** `proof_signing_input` prefixes a constant
+  `RAC_PROOF_DOMAIN_TAG = b"prudent-rac-proof-v1\0"` inside the
+  SHA-256 input, and each variable-length field (`nonce`, `vc_id`,
+  `site_did`) is 4-byte-big-endian length-prefixed. The member's
+  Ed25519 signature can no longer collide with any other Prudent
+  protocol that signs a 32-byte digest under the same member key
+  (the Ed25519 key is shared across Member VC, peer handshake,
+  AEM advertisement via the L15 binding).
+- **Nonce-replay bloom filter removed.** The single-use
+  `challenge_id` `take` on the cache already provides the replay
+  defence; the bloom added nothing the cache didn't already catch
+  (its only role was guarding against the caller-bug of reusing a
+  `nonce` across two `handle_request` calls). It also broke the
+  L18 madsim-determinism lane via `getrandom`-seeded internal
+  state. `RacError::NonceReplay` removed accordingly; the
+  `bloomfilter` workspace pin dropped.
+- **`RacNotYetValid` e2e test** added for symmetry with the
+  existing `RacExpired` coverage.
+
+Tests: prudent-admission `rac_e2e` 15 → 16 tests. All seven CI
+lanes green.
+
 ## References
 
 - ADMISSION.md §7 — Re-Affirmation Credential challenge-response

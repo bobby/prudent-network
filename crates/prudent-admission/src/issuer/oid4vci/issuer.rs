@@ -8,11 +8,11 @@ use base64::Engine;
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::crypto::primitives::verify_ed25519;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
-use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use super::error::OID4VCIError;
 use super::rekor::RekorSubmitter;
@@ -23,12 +23,25 @@ use super::types::{
     SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
 };
 
+/// Domain-separation tag for the Pre-Authorized Code Flow proof-of-
+/// possession payload. Prefixed inside the COSE_Sign1 payload so the
+/// member's Ed25519 signature cannot collide with any other Prudent
+/// protocol that signs an unrelated structure under the same Ed25519
+/// key (RAC Message 3, Member VC, peer handshake — the Ed25519 key is
+/// reused across the L15-bound four-key identity).
+pub const POP_DOMAIN_TAG: &[u8] = b"prudent-oid4vci-pop-v1\0";
+
 /// Default pre-authorized-code TTL: 10 minutes.
 pub const DEFAULT_PRE_AUTH_CODE_TTL_MS: u64 = 10 * 60 * 1000;
 /// Default access-token + c_nonce TTL: 5 minutes.
 pub const DEFAULT_ACCESS_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 /// Default issued-VC validity: 1 year per `ADMISSION.md §3.2`.
 pub const DEFAULT_VC_VALIDITY_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Default clock-skew tolerance (ms) applied to pre-auth code +
+/// access-token expiry checks. Matches the Roughtime ±60s
+/// convention used elsewhere in the crate.
+pub const DEFAULT_CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
 
 /// The result of a successful credential-request redemption: the
 /// freshly-built [`MemberVC`] plus the `HybridEnvelope44` wrapping
@@ -203,14 +216,32 @@ impl OID4VCIIssuer {
             .pre_auth_store
             .take(&req.pre_authorized_code)
             .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
-        if now_ms > pre_auth.expires_at_ms {
+        // Allow a small clock-skew window so a wallet running on a
+        // slightly fast clock isn't denied at the boundary.
+        if now_ms
+            > pre_auth
+                .expires_at_ms
+                .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+        {
             return Err(OID4VCIError::PreAuthCodeExpired);
         }
         match (&pre_auth.tx_code, &req.tx_code) {
-            (Some(expected), Some(presented)) if expected == presented => {}
-            (Some(_), Some(_)) => return Err(OID4VCIError::TxCodeMismatch),
+            (Some(expected), Some(presented)) => {
+                // Constant-time PIN compare. Length must match first
+                // (`ct_eq` requires equal-length inputs); a length
+                // mismatch leaks at most "wrong length," which is
+                // already visible via the offer's `length` field.
+                let expected_bytes = expected.as_bytes();
+                let presented_bytes = presented.as_bytes();
+                if expected_bytes.len() != presented_bytes.len()
+                    || expected_bytes.ct_eq(presented_bytes).unwrap_u8() == 0
+                {
+                    return Err(OID4VCIError::TxCodeMismatch);
+                }
+            }
             (Some(_), None) => return Err(OID4VCIError::TxCodeRequired),
-            (None, _) => {} // no PIN required; ignore presented value if any
+            (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
+            (None, None) => {}
         }
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
@@ -247,12 +278,23 @@ impl OID4VCIIssuer {
         vc_id: [u8; 16],
         now_ms: u64,
     ) -> Result<IssuedCredential, OID4VCIError> {
+        // VALIDATE-BEFORE-TAKE. Peek at the access token first and
+        // run every check that can fail BEFORE consuming the token.
+        // A wallet whose proof is rejected (wrong proof_type, bad
+        // sig, L15 mismatch) gets to retry against the same access
+        // token instead of having its credential allowance burned by
+        // an attacker who fired a malformed /credential at the same
+        // token. Only after every validation passes do we take + sign.
         let token_entry = self
             .access_token_store
-            .take(access_token)
+            .get(access_token)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
-        if now_ms > token_entry.expires_at_ms {
-            return Err(OID4VCIError::AccessTokenNotFound);
+        if now_ms
+            > token_entry
+                .expires_at_ms
+                .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+        {
+            return Err(OID4VCIError::AccessTokenExpired);
         }
         if req.credential_configuration_id != SUPPORTED_CREDENTIAL_CONFIGURATION_ID {
             return Err(OID4VCIError::UnsupportedConfiguration(
@@ -290,10 +332,19 @@ impl OID4VCIIssuer {
             .map_err(|_| OID4VCIError::SubjectKeysDecode("ed25519 not on curve"))?;
         verify_ed25519(&ed_pk, &proof_env.payload, &proof_env.signature)
             .map_err(|_| OID4VCIError::ProofSignatureFailed)?;
-        // Build credential. Stamp a placeholder transparency_proof
-        // first; we need the envelope bytes to compute the leaf,
-        // which depends on `vc_id` per the verifier convention.
-        let vc = MemberVC {
+        // Every validation passed. NOW consume the access token
+        // atomically. If `take` returns `None` here, a concurrent
+        // request beat us to the punch — surface as AccessTokenNotFound.
+        let token_entry = self
+            .access_token_store
+            .take(access_token)
+            .ok_or(OID4VCIError::AccessTokenNotFound)?;
+        // Build credential. The Rekor leaf is hashed over `vc_id`
+        // alone (per ADR-0016 leaf-hashing convention) so the
+        // submitter doesn't need the envelope bytes — we can submit
+        // before encoding the envelope.
+        let inclusion = self.rekor_submitter.submit(&vc_id, now_ms)?;
+        let final_vc = MemberVC {
             vc_id,
             issuer: self.issuer_did.clone(),
             subject_pubkey_thumbprint: token_entry.pre_auth.subject_pubkey_thumbprint,
@@ -302,23 +353,7 @@ impl OID4VCIIssuer {
             valid_from: token_entry.pre_auth.vc_valid_from_ms,
             valid_until: token_entry.pre_auth.vc_valid_until_ms,
             status_list_ref: token_entry.pre_auth.status_list_ref.clone(),
-            transparency_proof: rekor_proof_placeholder(),
-        };
-        // Submit to Rekor first to get the real InclusionProof,
-        // THEN re-build the credential with the actual proof and
-        // sign. The verifier's leaf-hashing convention is
-        // `leaf_hash(claim.vc_id)`, so the leaf doesn't depend on
-        // the envelope bytes — submission is one-shot.
-        let inclusion = self
-            .rekor_submitter
-            .submit(&vc_id, &[], now_ms)
-            .map_err(|e| match e {
-                OID4VCIError::Rekor(msg) => OID4VCIError::Rekor(msg),
-                other => OID4VCIError::Rekor(other.to_string()),
-            })?;
-        let final_vc = MemberVC {
             transparency_proof: inclusion,
-            ..vc
         };
         let payload = final_vc.encode_payload();
         let signature =
@@ -352,29 +387,43 @@ impl OID4VCIIssuer {
     }
 }
 
-/// Compute the canonical proof payload: `SHA-256(c_nonce ‖ issuer_did)`.
+/// Compute the canonical proof payload that the wallet's
+/// COSE_Sign1 Ed25519 signature covers.
+///
+/// Encoding (binary, sign-then-verify input):
+///
+/// ```text
+///   POP_DOMAIN_TAG
+///     ‖ 4-byte-be-len(c_nonce_utf8) ‖ c_nonce_utf8
+///     ‖ 4-byte-be-len(issuer_did_utf8) ‖ issuer_did_utf8
+/// ```
+///
+/// Why a structured payload rather than a bare `SHA-256(…)` digest:
+///
+/// - **Domain separation.** [`POP_DOMAIN_TAG`] is hashed-in so the
+///   Ed25519 signature cannot collide with any other Prudent protocol
+///   that signs under the same member key (the Ed25519 key is shared
+///   across Member VC / RAC / peer handshake via the L15 four-key
+///   binding).
+/// - **Length prefixes.** `c_nonce` and `issuer_did` are both
+///   variable-length; without explicit lengths, an adversary
+///   controlling either input can shift the boundary. With 4-byte
+///   big-endian prefixes the structure is unambiguous.
+/// - **Real COSE_Sign1.** The `proof_type` is
+///   `cose_sign1_admission_vc` — Ed25519 inside [`Ed25519Envelope`]
+///   signs the payload bytes directly (no separate hash step), so
+///   the payload IS the structured input rather than a digest of it.
 fn expected_proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(c_nonce.as_bytes());
-    h.update(issuer_did.as_str().as_bytes());
-    h.finalize().to_vec()
-}
-
-/// Placeholder `InclusionProof` used while building the credential
-/// before submission. Caller's [`RekorSubmitter`] returns the real
-/// one which replaces this before signing.
-fn rekor_proof_placeholder() -> InclusionProof {
-    InclusionProof {
-        log_id: [0u8; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: prudent_core::credentials::SthRef {
-            tree_size: 0,
-            root_hash: [0u8; 32],
-            timestamp: 0,
-            sig: vec![],
-        },
-    }
+    let c_nonce_bytes = c_nonce.as_bytes();
+    let issuer_bytes = issuer_did.as_str().as_bytes();
+    let mut buf =
+        Vec::with_capacity(POP_DOMAIN_TAG.len() + 4 + c_nonce_bytes.len() + 4 + issuer_bytes.len());
+    buf.extend_from_slice(POP_DOMAIN_TAG);
+    buf.extend_from_slice(&(c_nonce_bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(c_nonce_bytes);
+    buf.extend_from_slice(&(issuer_bytes.len() as u32).to_be_bytes());
+    buf.extend_from_slice(issuer_bytes);
+    buf
 }
 
 /// Decode a proof-of-possession envelope from the wire — exposed

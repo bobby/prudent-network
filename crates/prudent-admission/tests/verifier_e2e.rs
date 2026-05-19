@@ -1526,3 +1526,151 @@ fn rejects_federation_group_tampered_signature() {
         Err(VerifierError::FederationGroupSignature { .. })
     ));
 }
+
+// --- review follow-up: Delta cannot widen past Federation Group ceiling ---
+
+/// **Critical-review regression test.** With the prior Step 8a/8b
+/// ordering (Group intersect → Delta apply), a Delta from the
+/// credential's issuer could re-add a scope a Federation Group had
+/// restricted, smuggling capability past the group's ceiling. The
+/// follow-up commit reorders: Delta applies FIRST against the chain-
+/// /issuer-bounded set, THEN Group intersects as the final ceiling.
+/// This test exercises the regression path the prior design admitted.
+#[test]
+fn federation_group_ceiling_overrides_delta_added_scope() {
+    // World has the issuer trusted as a root.
+    let admin = Party::new(0xCA, "fed-admin-ceiling.example");
+    let mut w = World::happy();
+    w.verifier = Verifier::new(
+        vec![
+            TrustedRoot {
+                site: w.issuer.did.clone(),
+                root_pubkeys: w.issuer.bytes.clone(),
+            },
+            TrustedRoot {
+                site: admin.did.clone(),
+                root_pubkeys: admin.bytes.clone(),
+            },
+        ],
+        w.status.clone() as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        w.sth_cache.clone() as Arc<dyn STHCache>,
+        log_id(),
+    );
+    // Issuer's Delta adds `admin.site` — a scope outside the group
+    // ceiling.
+    let delta = build_capability_delta(
+        [0xDC; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::from_strings(["admin.site"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    // Group from a trusted admin including the issuer, restricting
+    // to `{mesh.peer}` — `admin.site` is NOT in the unified set.
+    let group = build_federation_group(
+        [0x90; 16],
+        &admin,
+        &[&w.issuer.did],
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    // Relying party demands `admin.site`. The Delta would re-add it
+    // (its `added_capabilities` includes it), but the Group ceiling
+    // intersects it back out. Result: CapabilityNotGranted.
+    let req = Scope::admission("admin.site").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![delta],
+        federation_groups: vec![group],
+    });
+    assert!(matches!(res, Err(VerifierError::CapabilityNotGranted(_))));
+}
+
+#[test]
+fn rejects_too_many_presented_deltas() {
+    // L7 cap: VerifierInput::active_deltas > MAX_PRESENTED_DELTAS
+    // is rejected before any decode work.
+    use prudent_admission::verifier::MAX_PRESENTED_DELTAS;
+    let w = World::happy();
+    let delta = build_capability_delta(
+        [0xDD; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let many: Vec<HybridEnvelope44> =
+        std::iter::repeat_n(delta, MAX_PRESENTED_DELTAS + 1).collect();
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: many,
+        federation_groups: vec![],
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::TooManyPresented {
+            kind: "active_deltas",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn rejects_too_many_presented_groups() {
+    use prudent_admission::verifier::MAX_PRESENTED_GROUPS;
+    let admin = Party::new(0xCB, "fed-admin-many.example");
+    let mut w = World::happy();
+    w.verifier = Verifier::new(
+        vec![
+            TrustedRoot {
+                site: w.issuer.did.clone(),
+                root_pubkeys: w.issuer.bytes.clone(),
+            },
+            TrustedRoot {
+                site: admin.did.clone(),
+                root_pubkeys: admin.bytes.clone(),
+            },
+        ],
+        w.status.clone() as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        w.sth_cache.clone() as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let group = build_federation_group(
+        [0x91; 16],
+        &admin,
+        &[&w.issuer.did],
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let many: Vec<HybridEnvelope44> =
+        std::iter::repeat_n(group, MAX_PRESENTED_GROUPS + 1).collect();
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: many,
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::TooManyPresented {
+            kind: "federation_groups",
+            ..
+        })
+    ));
+}

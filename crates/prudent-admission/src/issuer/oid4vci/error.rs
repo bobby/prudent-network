@@ -37,9 +37,16 @@ pub enum OID4VCIError {
     #[error("tx_code does not match")]
     TxCodeMismatch,
 
-    /// The pre-auth entry expired past its 10-minute TTL.
+    /// The pre-auth entry expired past its 10-minute TTL (plus
+    /// clock-skew tolerance).
     #[error("pre-authorized_code expired")]
     PreAuthCodeExpired,
+
+    /// The cached pre-auth entry did NOT require a `tx_code` but
+    /// the request presented one. L11 visibility — avoid silently
+    /// ignoring unsolicited PINs.
+    #[error("tx_code presented but offer did not require one")]
+    TxCodeUnexpected,
 
     // --- /credential request ---------------------------------------
     /// `Authorization: Bearer <token>` header missing or malformed.
@@ -47,8 +54,18 @@ pub enum OID4VCIError {
     MissingAccessToken,
 
     /// The Bearer token didn't match any cached access-token entry.
-    #[error("access_token not recognised or expired")]
+    /// Either never issued, already redeemed (single-use after a
+    /// successful issuance), or evicted after TTL.
+    #[error("access_token not recognised or already redeemed")]
     AccessTokenNotFound,
+
+    /// The access token was cached but past its 5-minute TTL
+    /// (plus clock-skew tolerance). Distinct discriminator from
+    /// [`Self::AccessTokenNotFound`] so the wallet knows whether to
+    /// re-run /token (expired) vs. give up (never existed / already
+    /// redeemed).
+    #[error("access_token expired")]
+    AccessTokenExpired,
 
     /// `credential_configuration_id` in the request didn't match
     /// our published config.
@@ -115,4 +132,32 @@ pub enum OID4VCIError {
     /// keep the trait surface pluggable.
     #[error("Rekor submission failed: {0}")]
     Rekor(String),
+}
+
+impl OID4VCIError {
+    /// Map the variant to an OAuth 2.0 / OID4VCI standard error
+    /// code per RFC 6749 §5.2 + OpenID4VCI 1.0 §6.3. The HTTP wrapper
+    /// (Phase 1B.5) populates the response body's `error` field with
+    /// this string so spec-compliant wallets can pattern-match on it.
+    pub fn as_oauth_code(&self) -> &'static str {
+        use OID4VCIError::*;
+        match self {
+            // Token-endpoint failures.
+            UnsupportedGrant(_) => "unsupported_grant_type",
+            PreAuthCodeNotFound | PreAuthCodeExpired => "invalid_grant",
+            TxCodeRequired | TxCodeMismatch | TxCodeUnexpected => "invalid_grant",
+            // Credential-endpoint failures.
+            MissingAccessToken | AccessTokenNotFound | AccessTokenExpired => "invalid_token",
+            UnsupportedConfiguration(_) => "unsupported_credential_format",
+            UnsupportedProofType(_) => "invalid_proof",
+            ProofBase64(_) | ProofEnvelope(_) | ProofPayloadMismatch | ProofSignatureFailed => {
+                "invalid_proof"
+            }
+            SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
+            // Server-side issuance failures — not the client's fault.
+            HybridSig(_) | CredentialBuild(_) | EnvelopeEncode(_) | Rekor(_) | Json(_) => {
+                "server_error"
+            }
+        }
+    }
 }

@@ -699,6 +699,56 @@ fn verifier_rejects_expired_rac() {
     assert!(matches!(err, VerifierError::RacExpired { .. }));
 }
 
+#[test]
+fn verifier_rejects_rac_not_yet_valid() {
+    // Symmetry with `verifier_rejects_expired_rac` — a `now_ms` in
+    // the past relative to `rac.issued_at` (caller's clock badly
+    // skewed or fabricated timestamp).
+    let site = Party::new(0x73, "vsite4.example");
+    let member = Party::new(0x74, "vmember4.example");
+    let vc_id = [0xDDu8; 16];
+    let (server, _) =
+        build_server_with_member(&site, vc_id, &member, "https://vsite4.example/0.cbor", 0);
+    let req = ReAffirmRequest {
+        vc_id,
+        subject_pubkey_thumbprint: member.thumbprint(),
+        member_timestamp: NOW_MS,
+        target_site_did: site.did.clone(),
+    };
+    let challenge_envelope = server
+        .handle_request(
+            &req.encode(),
+            NonceMaterial {
+                nonce: [0x77; 16],
+                challenge_id: [0x66; 16],
+            },
+            NOW_MS,
+        )
+        .unwrap();
+    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
+    let proof = build_proof(&member, &site, &challenge, vc_id);
+    let issued = server
+        .handle_proof(&proof.encode(), NOW_MS + 10, [0xAB; 16])
+        .unwrap();
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    let status = Arc::new(InMemoryStatusProvider::new());
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: site.did.clone(),
+            root_pubkeys: site.bytes.clone(),
+        }],
+        status as Arc<dyn StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        LogId([0u8; 32]),
+    );
+    // 1 hour BEFORE issuance — verifier's clock is behind.
+    let now_in_past = issued.rac.issued_at.saturating_sub(60 * 60 * 1000);
+    let err = verifier
+        .verify_rac(&issued.envelope, &vc_id, &site.did, now_in_past)
+        .unwrap_err();
+    assert!(matches!(err, VerifierError::RacNotYetValid { .. }));
+}
+
 // --- silence the linter on unused test helpers --------------------------
 
 #[allow(dead_code)]

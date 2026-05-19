@@ -172,12 +172,37 @@ This sub-batch:
 
 ## Follow-up items
 
-- **`MAX_ACTIVE_DELTAS` + `MAX_FEDERATION_GROUPS` caps** in the verifier engine. Add when first deployment surfaces unusually-large input counts.
 - **Discovery for Deltas + Federation Groups.** The verifier currently consumes pre-fetched envelopes; a Phase 1B/1C extension may add `did:web`-driven discovery via the issuer's service entries.
 - **Cross-Site Delta revocation.** Out of Phase 1B.0 scope. Revisit in Phase 1D if a deployment needs Site A to revoke a Delta on Site B's credential.
 - **Strict-mode error on untrusted-admin Federation Groups.** Out of 1B.0 scope; add when a deployment wants to enforce "every presented group must be admin-trusted."
+- **Operator-visible counter for silently-skipped Federation Groups.** L11 visibility for the "untrusted admin → skip" path. Add when first Phase 1C metric surface lands.
 - **RAC verification (item 3 of ADR-0016 follow-ups).** Phase 1B.1.
 - **Async refresh-on-miss (item 6).** Phase 1C operations.
+
+## Post-merge review follow-ups (2026-05-19)
+
+Applied in the immediate review-fix commit, addressing items
+surfaced by the post-4700fde/14cf2a2/075f967 review:
+
+- **Delta composition fix.** Reordered the engine's Step 8 so
+  Capability Delta apply runs FIRST against the chain-/issuer-
+  bounded set, THEN a chain-tail authority re-intersection
+  (L8 ceiling for chained issuers), THEN Federation Group
+  intersection LAST as the hard ceiling. A Delta can no longer
+  re-add scope past a group restriction. New e2e regression test
+  `federation_group_ceiling_overrides_delta_added_scope` asserts
+  the new ordering.
+- **L7 caps on presented Deltas / Groups.** `MAX_PRESENTED_DELTAS`
+  and `MAX_PRESENTED_GROUPS` (both 32) enforced in the engine at
+  `verify()` entry; `MAX_DELTAS_PER_APPLY` mirrors at the
+  prudent-core `apply_deltas` boundary. New `TooManyPresented {
+  kind, count }` discriminator + two regression tests.
+- **`FederationGroupTemporal` dead variant removed** (matches the
+  L15Mismatch removal pattern from `4cc60da` — no engine path
+  emits it; strict-mode handling deferred). A NOTE in error.rs
+  records the removal so future readers don't reintroduce it.
+- **`ScopeSet::difference` direct unit tests** (three: keeps
+  common-only, disjoint-is-self, preserves-self-order).
 
 ## References
 

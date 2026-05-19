@@ -621,6 +621,298 @@ fn rejects_unsupported_proof_type() {
     assert!(matches!(err, OID4VCIError::UnsupportedProofType(_)));
 }
 
+// --- review follow-up: validate-before-take + cross-issuer + access-token TTL --
+
+/// **Critical-review regression test.** With the prior take-then-
+/// validate flow, a wallet whose /credential request was rejected on
+/// any validation step (proof_type, L15, signature, payload) had its
+/// access token consumed — a DoS surface where an attacker who could
+/// fire a malformed /credential at a guessed/leaked access token
+/// burned the legit wallet's allowance. The follow-up commit reorders
+/// to read-only `get` → validate → atomic `take` → sign, so a
+/// validation failure leaves the token intact for retry. This test
+/// asserts the new behaviour.
+#[test]
+fn access_token_survives_failed_validation_for_retry() {
+    let fx = fixture(0x30, 0x40);
+    let offer = fx.issuer.generate_offer(
+        [0x42; 32],
+        fx.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        StatusListRef::new("https://test-issuer.example/status/0.cbor", 0).unwrap(),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None,
+        NOW_MS,
+    );
+    let token_resp = fx
+        .issuer
+        .handle_token_request(
+            &prudent_admission::issuer::oid4vci::TokenRequest {
+                grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0x55; 32],
+            [0x66; 32],
+            NOW_MS,
+        )
+        .unwrap();
+    // Attempt 1: malformed proof (unsupported proof_type). Should
+    // fail BEFORE the access token is consumed.
+    let bad_proof = prudent_admission::issuer::oid4vci::ProofOfPossession {
+        proof_type: "wrong".into(),
+        cose_sign1: B64URL.encode([0u8; 4]),
+    };
+    let bad_cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
+        credential_configuration_id:
+            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof: bad_proof,
+        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
+            &fx.member_bytes,
+        ),
+    };
+    let err = fx
+        .issuer
+        .handle_credential_request(
+            &token_resp.access_token,
+            &bad_cred_req,
+            [0; 16],
+            NOW_MS + 10,
+        )
+        .unwrap_err();
+    assert!(matches!(err, OID4VCIError::UnsupportedProofType(_)));
+    // Attempt 2: the SAME access token, now with a valid proof.
+    // Must succeed — the bad attempt did NOT burn the token.
+    let good_proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+        &token_resp.c_nonce,
+        &fx.issuer_did,
+        &fx.member_secrets.ed25519,
+    );
+    let good_cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
+        credential_configuration_id:
+            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof: good_proof,
+        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
+            &fx.member_bytes,
+        ),
+    };
+    fx.issuer
+        .handle_credential_request(
+            &token_resp.access_token,
+            &good_cred_req,
+            [0xAA; 16],
+            NOW_MS + 20,
+        )
+        .expect("retry against same token succeeds");
+    // After a successful issuance the token IS consumed; a third
+    // attempt now fails with AccessTokenNotFound.
+    let err = fx
+        .issuer
+        .handle_credential_request(
+            &token_resp.access_token,
+            &good_cred_req,
+            [0xBB; 16],
+            NOW_MS + 30,
+        )
+        .unwrap_err();
+    assert!(matches!(err, OID4VCIError::AccessTokenNotFound));
+}
+
+#[test]
+fn rejects_cross_issuer_proof_transplant() {
+    // Issuer A and Issuer B; wallet builds a proof against A's
+    // c_nonce + A's issuer_did, then tries to redeem it at B against
+    // a fresh access_token from B. The proof's payload differs from
+    // what B expects (different issuer_did baked in), so B rejects
+    // with ProofPayloadMismatch.
+    let fx_a = fixture(0x31, 0x41);
+    let fx_b = fixture(0x32, 0x42);
+
+    // Wallet redeems pre-auth at BOTH issuers.
+    let offer_a = fx_a.issuer.generate_offer(
+        [0x11; 32],
+        fx_a.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        StatusListRef::new("https://a/0.cbor", 0).unwrap(),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None,
+        NOW_MS,
+    );
+    let offer_b = fx_b.issuer.generate_offer(
+        [0x22; 32],
+        fx_b.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        StatusListRef::new("https://b/0.cbor", 0).unwrap(),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None,
+        NOW_MS,
+    );
+    let token_a = fx_a
+        .issuer
+        .handle_token_request(
+            &prudent_admission::issuer::oid4vci::TokenRequest {
+                grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer_a.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0x55; 32],
+            [0x66; 32],
+            NOW_MS,
+        )
+        .unwrap();
+    let token_b = fx_b
+        .issuer
+        .handle_token_request(
+            &prudent_admission::issuer::oid4vci::TokenRequest {
+                grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer_b.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0x77; 32],
+            [0x88; 32],
+            NOW_MS,
+        )
+        .unwrap();
+    // Build proof targeted at issuer A.
+    let proof_for_a = prudent_admission::issuer::oid4vci::issuer::build_proof(
+        &token_a.c_nonce,
+        &fx_a.issuer_did,
+        &fx_a.member_secrets.ed25519,
+    );
+    // Try to redeem at B with B's access token but A's proof.
+    let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
+        credential_configuration_id:
+            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof: proof_for_a,
+        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
+            &fx_b.member_bytes,
+        ),
+    };
+    let err = fx_b
+        .issuer
+        .handle_credential_request(&token_b.access_token, &cred_req, [0; 16], NOW_MS + 5)
+        .unwrap_err();
+    assert!(matches!(err, OID4VCIError::ProofPayloadMismatch));
+    // Cross-issuer transplant maps to the standard OAuth invalid_proof.
+    assert_eq!(err.as_oauth_code(), "invalid_proof");
+}
+
+#[test]
+fn rejects_expired_access_token_distinct_from_not_found() {
+    // The access token TTL is 5 min (300_000 ms). After expiry,
+    // /credential surfaces AccessTokenExpired — distinct from
+    // AccessTokenNotFound so the wallet knows whether to re-run
+    // /token (expired) vs. give up (never existed).
+    let fx = fixture(0x33, 0x43);
+    let offer = fx.issuer.generate_offer(
+        [0x99; 32],
+        fx.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        StatusListRef::new("https://x/0.cbor", 0).unwrap(),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None,
+        NOW_MS,
+    );
+    let token_resp = fx
+        .issuer
+        .handle_token_request(
+            &prudent_admission::issuer::oid4vci::TokenRequest {
+                grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0xAA; 32],
+            [0xBB; 32],
+            NOW_MS,
+        )
+        .unwrap();
+    let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+        &token_resp.c_nonce,
+        &fx.issuer_did,
+        &fx.member_secrets.ed25519,
+    );
+    let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
+        credential_configuration_id:
+            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof,
+        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
+            &fx.member_bytes,
+        ),
+    };
+    // 10 minutes later — well past the 5-minute token TTL plus 60s
+    // clock-skew tolerance.
+    let well_past = NOW_MS + 10 * 60 * 1000;
+    let err = fx
+        .issuer
+        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], well_past)
+        .unwrap_err();
+    assert!(matches!(err, OID4VCIError::AccessTokenExpired));
+    assert_eq!(err.as_oauth_code(), "invalid_token");
+}
+
+#[test]
+fn tx_code_unexpected_surfaces_l11_discriminator() {
+    // Wallet presents a PIN against an offer that didn't require one.
+    // L11: don't silently ignore.
+    let fx = fixture(0x34, 0x44);
+    let offer = fx.issuer.generate_offer(
+        [0xCC; 32],
+        fx.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        StatusListRef::new("https://x/0.cbor", 0).unwrap(),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None, // NO PIN required
+        NOW_MS,
+    );
+    let token_req = prudent_admission::issuer::oid4vci::TokenRequest {
+        grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+        pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+        tx_code: Some("unsolicited-pin".into()), // wallet supplies one anyway
+    };
+    let err = fx
+        .issuer
+        .handle_token_request(&token_req, [0; 32], [0; 32], NOW_MS)
+        .unwrap_err();
+    assert!(matches!(err, OID4VCIError::TxCodeUnexpected));
+    assert_eq!(err.as_oauth_code(), "invalid_grant");
+}
+
+#[test]
+fn oauth_error_codes_cover_expected_variants() {
+    // Smoke-test that the OID4VCIError → OAuth code mapping is
+    // wired for the variants the HTTP wrapper (Phase 1B.5) will
+    // pattern-match on.
+    assert_eq!(
+        OID4VCIError::UnsupportedGrant("foo".into()).as_oauth_code(),
+        "unsupported_grant_type"
+    );
+    assert_eq!(
+        OID4VCIError::PreAuthCodeNotFound.as_oauth_code(),
+        "invalid_grant"
+    );
+    assert_eq!(
+        OID4VCIError::PreAuthCodeExpired.as_oauth_code(),
+        "invalid_grant"
+    );
+    assert_eq!(
+        OID4VCIError::AccessTokenNotFound.as_oauth_code(),
+        "invalid_token"
+    );
+    assert_eq!(
+        OID4VCIError::UnsupportedProofType("foo".into()).as_oauth_code(),
+        "invalid_proof"
+    );
+    assert_eq!(
+        OID4VCIError::L15ThumbprintMismatch.as_oauth_code(),
+        "invalid_proof"
+    );
+}
+
 // --- silence dead-code warnings on test fixture fields --------------------
 
 #[allow(dead_code)]

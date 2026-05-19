@@ -22,22 +22,24 @@ use super::error::OID4VCIError;
 /// Trait the OID4VCI issuer consumes to log a freshly-built
 /// credential to a transparency log. The submitter returns the
 /// `InclusionProof` the issuer then stamps into the credential.
+///
+/// The trait surface is intentionally narrow: the only input needed
+/// to produce a verifier-acceptable `InclusionProof` is the canonical
+/// leaf-hash input. Per ADR-0016, the leaf is hashed over the
+/// credential's `vc_id` (not the envelope) so the envelope bytes are
+/// not load-bearing for the inclusion proof. An earlier draft of
+/// this trait carried an `envelope_bytes` parameter that callers
+/// would have to fill with a placeholder before signing (since the
+/// envelope doesn't exist yet) — removed to keep the contract honest.
 pub trait RekorSubmitter: Send + Sync {
-    /// Submit a credential envelope (the canonical `HybridEnvelope44`
-    /// bytes) and return an `InclusionProof` that the issuer can
-    /// embed in the credential's `transparency_proof` field.
-    ///
-    /// `now_ms` is the wall-clock the submitter may use for
+    /// Submit a credential leaf input and return an `InclusionProof`
+    /// the issuer embeds in the credential's `transparency_proof`
+    /// field. `now_ms` is the wall-clock the submitter may use for
     /// freshness checks. `leaf_input` is the canonical leaf-hash
     /// input — for Phase 1B Member VCs this is the credential's
     /// `vc_id` per the engine's leaf-hashing convention (see
     /// `verifier::engine` step 7 docs).
-    fn submit(
-        &self,
-        leaf_input: &[u8],
-        envelope_bytes: &[u8],
-        now_ms: u64,
-    ) -> Result<InclusionProof, OID4VCIError>;
+    fn submit(&self, leaf_input: &[u8], now_ms: u64) -> Result<InclusionProof, OID4VCIError>;
 }
 
 /// In-memory test submitter: returns a canned proof + records every
@@ -56,11 +58,10 @@ pub struct InMemoryRekorSubmitter {
 }
 
 /// One recorded submission — tests inspect this to confirm what
-/// envelope bytes the issuer logged.
+/// leaf input the issuer logged.
 #[derive(Clone, Debug)]
 pub struct Submission {
     pub leaf_input: Vec<u8>,
-    pub envelope_bytes: Vec<u8>,
     pub now_ms: u64,
 }
 
@@ -85,17 +86,11 @@ impl InMemoryRekorSubmitter {
 }
 
 impl RekorSubmitter for InMemoryRekorSubmitter {
-    fn submit(
-        &self,
-        leaf_input: &[u8],
-        envelope_bytes: &[u8],
-        now_ms: u64,
-    ) -> Result<InclusionProof, OID4VCIError> {
+    fn submit(&self, leaf_input: &[u8], now_ms: u64) -> Result<InclusionProof, OID4VCIError> {
         let mut subs = self.submissions.lock().expect("submissions mutex poisoned");
         let log_index = subs.len() as u64;
         subs.push(Submission {
             leaf_input: leaf_input.to_vec(),
-            envelope_bytes: envelope_bytes.to_vec(),
             now_ms,
         });
         // For a one-leaf-per-submission tree the root equals the

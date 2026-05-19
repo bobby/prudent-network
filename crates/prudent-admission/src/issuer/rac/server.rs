@@ -1,9 +1,8 @@
 //! `RacServer` — synchronous state machine for the three-message
 //! Re-Affirmation Credential flow.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use bloomfilter::Bloom;
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, Rac, StatusListRef};
@@ -68,46 +67,50 @@ pub struct IssuedRac {
 ///
 /// The server is `Clone` (all fields are `Arc`-shared). Multiple
 /// per-request workers can share one server instance.
+///
+/// # Replay defence
+///
+/// Single-use of a challenge is provided by [`ChallengeStore::take`]
+/// (atomic remove on the in-memory impl). The challenge cache holds
+/// `challenge_id` → cached state until `valid_until_ms` + an eviction
+/// pass via [`Self::tick_evict`]; a redeemed proof removes the entry,
+/// and a subsequent replay of the same Message 3 surfaces as
+/// `ChallengeNotFound`. An earlier revision of this server also held a
+/// nonce-replay Bloom filter; it was removed because (a) it defended
+/// nothing that the single-use `challenge_id` cache doesn't already
+/// catch (any successful replay collision required the caller to reuse
+/// a `nonce` across two `handle_request` calls, i.e. a caller bug, not
+/// an attacker primitive), and (b) its `getrandom`-seeded internal
+/// state broke the L18 madsim determinism lane.
 #[derive(Clone)]
 pub struct RacServer {
     site_did: DidUri,
     site_signing_key: Arc<SigningKey>,
     challenge_store: Arc<dyn ChallengeStore>,
     member_keys: Arc<dyn MemberKeyStore>,
-    nonce_filter: Arc<Mutex<Bloom<[u8; 16]>>>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
     challenge_validity_ms: u64,
     rac_validity_ms: u64,
     timestamp_tolerance_ms: u64,
 }
 
-/// Default bloom-filter capacity: ~10× peak issuance rate of 100
-/// RACs/sec over 300 s = 300_000 entries, sized for 0.1% FPR.
-/// Memory footprint at that sizing is ~4 MB per filter — bounded.
-const DEFAULT_BLOOM_CAPACITY: usize = 300_000;
-/// Default bloom-filter false-positive rate (0.1%).
-const DEFAULT_BLOOM_FPR: f64 = 0.001;
 /// Default timestamp tolerance: ±60 seconds = 60_000 ms.
 pub const DEFAULT_TIMESTAMP_TOLERANCE_MS: u64 = 60_000;
 
 impl RacServer {
     /// Construct a server with defaults: 5-min challenge validity,
-    /// 1-hr RAC validity, 60s timestamp tolerance, bloom at 300k
-    /// capacity / 0.1% FPR, no liveness check.
+    /// 1-hr RAC validity, 60s timestamp tolerance, no liveness check.
     pub fn new(
         site_did: DidUri,
         site_signing_key: SigningKey,
         challenge_store: Arc<dyn ChallengeStore>,
         member_keys: Arc<dyn MemberKeyStore>,
     ) -> Self {
-        let nonce_filter = Bloom::new_for_fp_rate(DEFAULT_BLOOM_CAPACITY, DEFAULT_BLOOM_FPR)
-            .expect("bloomfilter::Bloom::new_for_fp_rate with default sizing succeeds");
         Self {
             site_did,
             site_signing_key: Arc::new(site_signing_key),
             challenge_store,
             member_keys,
-            nonce_filter: Arc::new(Mutex::new(nonce_filter)),
             status_provider: None,
             challenge_validity_ms: DEFAULT_CHALLENGE_VALIDITY_MS,
             rac_validity_ms: DEFAULT_RAC_VALIDITY_MS,
@@ -247,17 +250,6 @@ impl RacServer {
         if proof.vc_id != cached.vc_id {
             return Err(RacError::VcIdMismatch);
         }
-        // Nonce bloom — replay defence even across the
-        // single-use cache (e.g., a nonce that was used in a
-        // request, redeemed in a proof, and is now being replayed
-        // after the cache evicted the challenge).
-        {
-            let mut filter = self.nonce_filter.lock().expect("nonce filter poisoned");
-            if filter.check(&proof.nonce_echo) {
-                return Err(RacError::NonceReplay);
-            }
-            filter.set(&proof.nonce_echo);
-        }
         // Verify member signature.
         let member_entry = self
             .member_keys
@@ -301,17 +293,6 @@ impl RacServer {
     pub fn tick_evict(&self, now_ms: u64) {
         self.challenge_store.evict_expired(now_ms);
     }
-
-    /// Replace the nonce bloom filter — call after a 5-minute roll
-    /// to keep false-positive rate bounded. The filter is sized for
-    /// 5-min worth of issuance; running indefinitely without a roll
-    /// degrades FPR. Production deployments wire this to a ticker.
-    pub fn rotate_nonce_filter(&self) {
-        let new_filter = Bloom::new_for_fp_rate(DEFAULT_BLOOM_CAPACITY, DEFAULT_BLOOM_FPR)
-            .expect("bloomfilter sizing succeeds");
-        let mut guard = self.nonce_filter.lock().expect("nonce filter poisoned");
-        *guard = new_filter;
-    }
 }
 
 #[cfg(test)]
@@ -344,24 +325,5 @@ mod tests {
         let sk = SigningKey::from_bytes(&[0xAA; 32]);
         let server = build_server(&did, sk);
         server.tick_evict(0);
-    }
-
-    #[test]
-    fn rotate_nonce_filter_clears_replay_history() {
-        let did = DidUri::new("did:web:site.example").unwrap();
-        let sk = SigningKey::from_bytes(&[0xAA; 32]);
-        let server = build_server(&did, sk);
-        // Manually exercise the filter — simulate a redemption.
-        let nonce = [0x42u8; 16];
-        {
-            let mut f = server.nonce_filter.lock().unwrap();
-            f.set(&nonce);
-            assert!(f.check(&nonce));
-        }
-        server.rotate_nonce_filter();
-        {
-            let f = server.nonce_filter.lock().unwrap();
-            assert!(!f.check(&nonce));
-        }
     }
 }

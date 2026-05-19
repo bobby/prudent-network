@@ -73,9 +73,9 @@ pub enum RacError {
 
     /// The proof's `nonce_echo` didn't match the cached challenge's
     /// nonce. Either the member built the proof against a different
-    /// challenge OR is replaying an old proof with a newly-fetched
-    /// challenge_id (defended against by nonce bloom filter on
-    /// Message 1 + single-use on Message 3).
+    /// challenge OR is replaying an old Message 3 against a re-issued
+    /// challenge (defended by the single-use `challenge_id` take on
+    /// the cache — see [`Self::ChallengeNotFound`]).
     #[error("nonce echo mismatch")]
     NonceEchoMismatch,
 
@@ -90,11 +90,6 @@ pub enum RacError {
     /// they requested re-affirmation for.
     #[error("vc_id mismatch between challenge and proof")]
     VcIdMismatch,
-
-    /// The proof's nonce was already seen by the bloom filter —
-    /// likely a replay of a prior Message 3.
-    #[error("nonce already seen — replay rejected")]
-    NonceReplay,
 
     /// The member's Ed25519 signature didn't verify against the
     /// stored member pubkey.
