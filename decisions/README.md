@@ -64,3 +64,4 @@ Sections (omit if N/A):
 | [0019](ADR-0019-oid4vci-issuer.md) | OID4VCI Pre-Authorized Code Flow issuer (Phase 1B.2) | Accepted | 2026-05-19 |
 | [0020](ADR-0020-offline-offer.md) | Offline (QR-bound) Credential Offer (Phase 1B.3) | Accepted | 2026-05-19 |
 | [0021](ADR-0021-disaster-wire-types.md) | Disaster Mode wire types + officer quorum + log chain (Phase 1B.4) | Accepted | 2026-05-19 |
+| [0022](ADR-0022-disaster-issuance-and-walt-id-gate.md) | Disaster Mode issuance + verifier acceptance + walt.id interop gate (Phase 1B.5 close-out) | Accepted | 2026-05-19 |

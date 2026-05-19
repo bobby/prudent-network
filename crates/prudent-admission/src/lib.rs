@@ -57,12 +57,12 @@ pub mod did_resolver;
 pub mod transparency;
 pub mod verifier;
 
-/// Disaster Mode local-quorum issuance + wire-types (Phase 1B).
-pub mod disaster {
-    // TODO(Phase 1B): wire-types here in 1A.5 stub form so the
-    // verifier can recognise disaster-issued credentials and honour
-    // the 30d extended cache window. Full issuance lands in 1B.
-}
+/// Disaster Mode local-quorum issuance + verifier acceptance
+/// (Phase 1B.5 / ADR-0022). The wire types and verification
+/// primitives live in [`prudent_core::disaster`]; this module
+/// provides the issuer state machine, the local append-only log,
+/// and the retroactive Rekor batch submitter.
+pub mod disaster;
 
 pub mod issuer;
 

@@ -104,6 +104,18 @@ pub struct Verifier {
 }
 
 impl Verifier {
+    /// Borrow the configured trusted-roots set. Used by Phase 1B.5
+    /// disaster-issued verification (`verify_disaster_issued`).
+    pub fn trusted_roots(&self) -> &[TrustedRoot] {
+        &self.trusted_roots
+    }
+
+    /// Borrow the STH cache. Used by Phase 1B.5 disaster-issued
+    /// verification to flip the cache into `disaster_mode`.
+    pub fn sth_cache(&self) -> &dyn STHCache {
+        &*self.sth_cache
+    }
+
     /// Construct a verifier.
     ///
     /// - `trusted_roots`: the Sites whose root pubkeys the verifier

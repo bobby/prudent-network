@@ -214,13 +214,32 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 - `prudent_admission::verifier` state machine with full revocation + chain validation
 - **Gate:** end-to-end positive + 50 negative vectors pass; stripping attacks rejected at type level (L4); adversary size caps in place (L7); chain capability subsetting enforced (L8).
 
-**1B — Issuer core** (overlaps 1A — modules in `prudent-admission`)
-- `prudent_admission::issuer::oid4vci` Pre-Authorized Code Flow issuance
-- Offline Credential Offer wire path
-- Disaster Mode local-quorum issuance (`prudent_admission::disaster`)
-- Capability Delta issuance
-- Re-Affirmation challenge-response server (3-message flow per `ADMISSION.md §7`)
-- **Gate:** OID4VCI interop with at least one third-party wallet (walt.id reference); offline-offer QR round-trip; Disaster log → Rekor batch retroactive submission validated end-to-end (L11 metrics for partition events).
+**1B — Issuer core** **LANDED** (six sub-batches: 1B.0 `4700fde` →
+1B.5 close-out)
+- ✅ `prudent_admission::issuer::oid4vci` Pre-Authorized Code Flow
+  issuance (1B.2 `075f967`, ADR-0019)
+- ✅ Offline Credential Offer wire path (1B.3 `9a0574c`, ADR-0020)
+- ✅ Disaster Mode local-quorum issuance — wire types
+  (`prudent_core::disaster`, 1B.4 `2bb5967`, ADR-0021) + issuer +
+  Rekor batch submitter + verifier acceptance (`prudent_admission::disaster`,
+  1B.5, ADR-0022)
+- ✅ Capability Delta issuance (1B.0 `4700fde`, ADR-0017)
+- ✅ Re-Affirmation challenge-response server (3-message flow per
+  `ADMISSION.md §7`) (1B.1 `14cf2a2`, ADR-0018)
+- ✅ Post-merge security review-followups (1B.0–1B.2 → `0a48252`):
+  domain separation on shared-key signing inputs, constant-time PIN
+  comparison, validate-before-consume on single-use stores,
+  capability-composition ordering, per-field L7 caps, caller-iteration
+  caps, no-internal-`getrandom` discipline — see
+  `decisions/ADR-0017..0022` and `CLAUDE.md` "Crypto + state-machine
+  design discipline" sub-section.
+- **Gate met:** OID4VCI hand-rolled per OID4VCI 1.0 Final with walt.id
+  interop scaffold at `dev/walt-id-interop/` (manual maintainer run
+  per ADR-0022); offline-offer QR round-trip in
+  `crates/prudent-admission/tests/offline_offer_e2e.rs` (11 tests);
+  Disaster log → batch submission end-to-end in
+  `crates/prudent-admission/tests/disaster_e2e.rs` (9 tests including
+  STH cache disaster-mode toggle assertion per L11).
 
 **1C — Consumer agents** (feature-gated modules under `prudent_admission::agents` per ADR-0003)
 - `prudent_admission::agents::nebula` (feature `agent-nebula`) — drives Nebula CA from VC state

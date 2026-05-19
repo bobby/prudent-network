@@ -1,0 +1,18 @@
+# Phase 1B.5 walt.id interop scaffold per ADR-0022.
+#
+# walt.id Wallet API + dashboard at http://localhost:7001.
+# The Prudent OID4VCI issuer is NOT containerised here — it runs
+# directly from the workspace via `cargo run` against localhost:8443
+# so a maintainer can iterate on the issuer code without rebuilding
+# an image each cycle.
+
+version: "3.9"
+
+services:
+  wallet:
+    image: waltid/wallet-api:latest
+    ports:
+      - "7001:7001"
+    environment:
+      # Force the Wallet API to trust localhost dev certs.
+      WALTID_DEV: "true"

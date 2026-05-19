@@ -240,6 +240,39 @@ pub enum VerifierError {
     /// timestamp.
     #[error("RAC not yet valid: now={now} < issued_at={issued_at}")]
     RacNotYetValid { now: u64, issued_at: u64 },
+
+    // --- Phase 1B.5: Disaster Mode (ADR-0022) ---------------------
+    /// Verifying a disaster-issued credential's officer quorum failed
+    /// — wrapping the underlying [`prudent_core::disaster::DisasterError`]
+    /// with a clear "disaster path" discriminator at the
+    /// verifier-engine layer.
+    #[error("disaster issuance failed officer quorum: {0}")]
+    DisasterQuorumFailed(prudent_core::disaster::DisasterError),
+
+    /// Verifying a disaster-issued credential's containing log chain
+    /// failed.
+    #[error("disaster log chain validation failed: {0}")]
+    DisasterLogChainBroken(prudent_core::disaster::DisasterError),
+
+    /// The supplied [`prudent_core::disaster::DisasterAuthorization`]
+    /// authorises a different subject than the credential the
+    /// verifier was asked to validate (different
+    /// `subject_pubkey_thumbprint`).
+    #[error("disaster authorization targets different subject than presented credential")]
+    DisasterSubjectMismatch,
+
+    /// `now` is outside `auth.target.valid_from ..= auth.target.valid_until`.
+    /// Same shape as `Expired` / `NotYetValid`, separate discriminator
+    /// so operators can distinguish "regular VC expired" from
+    /// "disaster authorisation expired" without parsing the message.
+    #[error(
+        "disaster authorization not within validity window: now={now}, valid_from={valid_from}, valid_until={valid_until}"
+    )]
+    DisasterAuthOutOfWindow {
+        now: u64,
+        valid_from: u64,
+        valid_until: u64,
+    },
 }
 
 // NOTE: there is no `L15Mismatch` variant. L15 (cross-protocol
