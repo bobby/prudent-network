@@ -16,6 +16,15 @@ path = "src/lib.rs"
 # round-tripping through Rekor. Workspace-pinned (zeroize ON per L10
 # discipline).
 sha2 = { workspace = true, features = ["default"] }
+# `test-util` enables `#[tokio::test(start_paused = true)]` for the
+# `run_loop_reads_supplied_clock_not_wall_clock` test under the
+# non-madsim lane. Under madsim, the `#[madsim::test]` macro takes
+# over via the conditional-attr pattern, so this feature is needed
+# only when `cfg(not(madsim))`. Cargo merges feature sets across
+# dep + dev-dep tokio entries, so the production target picks up
+# the same tokio crate either way.
+[target.'cfg(not(madsim))'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []

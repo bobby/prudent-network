@@ -12,7 +12,11 @@
 //! # Lifecycle
 //!
 //! ```text
-//! let (poller, rx) = RevocationPoller::new(provider, PollerConfig::default());
+//! let (poller, rx) = RevocationPoller::new(
+//!     provider,
+//!     PollerConfig::default(),
+//!     Arc::new(SystemClock::default()),
+//! );
 //! poller.register_member(view_a)?;
 //! poller.register_member(view_b)?;
 //! tokio::spawn(async move { poller.run().await });
@@ -29,9 +33,17 @@
 //! `prudent-admission` cfg-split (real `tokio::time` under
 //! `cfg(not(madsim))`; `madsim-tokio` under `cfg(madsim)`). The
 //! virtual clock drives the tick rate deterministically under the
-//! L18 madsim lane, so multi-seed coverage exercises the
-//! poll-tick → state-emit → agent-apply path without
-//! getrandom-flavoured non-determinism.
+//! L18 madsim lane.
+//!
+//! `now_ms` itself is read from a caller-supplied [`Clock`] —
+//! `std::time::SystemTime::now()` is NOT virtualized by madsim, so
+//! reading wall clock from inside the library would silently break
+//! the determinism check (ADR-0009). Production passes
+//! [`super::clock::SystemClock`]; tests + the madsim lane pass
+//! [`super::clock::FixedClock`].
+//! Same shape as the `NonceMaterial` discipline
+//! (`feedback_no_internal_random`): non-deterministic inputs to
+//! library code are always caller-supplied.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -42,6 +54,7 @@ use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::status_list::DecompressedBucket;
 use tokio::sync::watch;
 
+use super::clock::Clock;
 use super::{AgentError, AgentState, MemberView, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE};
 use crate::verifier::status::StatusBucketProvider;
 
@@ -79,6 +92,11 @@ pub struct RevocationPoller {
 struct RevocationPollerInner {
     provider: Arc<dyn StatusBucketProvider>,
     config: PollerConfig,
+    /// Caller-supplied source of epoch-ms (L18). `run()` calls
+    /// `clock.now_ms()` once per tick; tests + the madsim lane pass
+    /// [`super::clock::FixedClock`] so multi-seed runs are
+    /// deterministic.
+    clock: Arc<dyn Clock>,
     /// All registered members, keyed by their pubkey thumbprint so
     /// register/unregister is O(1).
     members: Mutex<HashMap<PubkeyThumbprint, MemberView>>,
@@ -97,13 +115,14 @@ impl RevocationPoller {
     /// Construct a new poller. Returns the poller AND a
     /// [`watch::Receiver`] that fires whenever a fresh snapshot is
     /// emitted. The initial snapshot is empty (no members yet, no
-    /// revocations); agents typically subscribe BEFORE registering
-    /// members.
+    /// revocations) and timestamped with `clock.now_ms()`; agents
+    /// typically subscribe BEFORE registering members.
     pub fn new(
         provider: Arc<dyn StatusBucketProvider>,
         config: PollerConfig,
-        now_ms: u64,
+        clock: Arc<dyn Clock>,
     ) -> (Self, watch::Receiver<AgentState>) {
+        let now_ms = clock.now_ms();
         let initial = AgentState {
             members: Arc::new(Vec::new()),
             now_ms,
@@ -114,6 +133,7 @@ impl RevocationPoller {
         let inner = RevocationPollerInner {
             provider,
             config,
+            clock,
             members: Mutex::new(HashMap::new()),
             previous_active: Mutex::new(HashSet::new()),
             generation: Mutex::new(0),
@@ -129,24 +149,39 @@ impl RevocationPoller {
 
     /// Subscribe a new agent. Returns a fresh `watch::Receiver`
     /// against the same channel as the one returned by [`Self::new`].
-    /// Agents that register late still get the current snapshot
-    /// without missing intermediate states.
+    /// Late subscribers see the current snapshot immediately;
+    /// intermediate states between two `recv()` calls are coalesced
+    /// (this is the standard `tokio::sync::watch` behaviour), so an
+    /// agent that falls behind sees only the latest snapshot when it
+    /// catches up.
     pub fn subscribe(&self) -> watch::Receiver<AgentState> {
         self.inner.state_tx.subscribe()
     }
 
     /// Add a member to the polled set. Idempotent: a re-register of
     /// the same thumbprint replaces the prior view. Errors if the
-    /// registered-issuer count would exceed
-    /// [`MAX_ISSUERS_PER_POLLER`].
+    /// member count would exceed [`MAX_MEMBERS_PER_STATE`] or the
+    /// distinct-issuer count would exceed [`MAX_ISSUERS_PER_POLLER`].
     pub fn register_member(&self, view: MemberView) -> Result<(), AgentError> {
         let thumbprint = view.subject_pubkey_thumbprint;
         let mut members = self.inner.members.lock().expect("poller members poisoned");
-        // Pre-check: count distinct issuers if we WERE to insert.
-        // Avoids the rollback-on-failure pattern (insert-then-undo)
-        // that would otherwise need to recover the prior value of
-        // the slot, if any. (Reinserting a thumbprint already in the
-        // map can't push the issuer count up.)
+        let is_reregister = members.contains_key(&thumbprint);
+
+        // Member-count cap: pre-check so a register that would push
+        // us past MAX_MEMBERS_PER_STATE fails loudly here rather
+        // than silently at the first tick. (Re-registering an
+        // existing thumbprint can't grow the map.)
+        if !is_reregister && members.len() >= MAX_MEMBERS_PER_STATE {
+            return Err(AgentError::TooManyMembers {
+                count: members.len() + 1,
+                max: MAX_MEMBERS_PER_STATE,
+            });
+        }
+
+        // Issuer-count cap: count distinct issuers AS IF we'd
+        // inserted. Avoids the rollback-on-failure pattern
+        // (insert-then-undo) that would otherwise need to recover
+        // the prior value of the slot, if any.
         let new_issuer_count = {
             let mut issuers: HashSet<&DidUri> = HashSet::new();
             for m in members.values() {
@@ -167,16 +202,19 @@ impl RevocationPoller {
         Ok(())
     }
 
-    /// Drop a member from the polled set. The next emitted snapshot
-    /// will include the thumbprint in `revoked_thumbprints` (since
-    /// the member is no longer in `members`) IF the member was in
-    /// the previous active set.
-    pub fn unregister_member(&self, thumbprint: &PubkeyThumbprint) {
+    /// Drop a member from the polled set. Returns `true` iff a
+    /// member was actually removed (so callers can log an L11
+    /// observability signal when asked to drop an unknown
+    /// thumbprint). The next emitted snapshot will include the
+    /// thumbprint in `revoked_thumbprints` IF the member was in the
+    /// previous active set.
+    pub fn unregister_member(&self, thumbprint: &PubkeyThumbprint) -> bool {
         self.inner
             .members
             .lock()
             .expect("poller members poisoned")
-            .remove(thumbprint);
+            .remove(thumbprint)
+            .is_some()
     }
 
     /// Number of currently registered members.
@@ -298,40 +336,20 @@ impl RevocationPoller {
         // poller emits a fresh snapshot as soon as `run()` starts.
         loop {
             interval.tick().await;
-            let now_ms = current_time_ms();
-            match self.tick(now_ms) {
-                Ok(_) => continue,
-                Err(e) => {
-                    // Transient: log + continue. Fatal: bubble out.
-                    // For Phase 1C, only TooManyMembers / TooManyIssuers
-                    // are fatal (they indicate caller misuse rather
-                    // than transient network failure).
-                    match &e {
-                        AgentError::TooManyMembers { .. } | AgentError::TooManyIssuers { .. } => {
-                            return Err(e);
-                        }
-                        _ => {
-                            // Transient — the watch channel keeps the
-                            // last good snapshot; agents continue
-                            // operating against it.
-                            continue;
-                        }
-                    }
+            let now_ms = self.inner.clock.now_ms();
+            // Fatal: caller misuse (cap overflows). Transient: log
+            // + continue — the watch channel keeps the last good
+            // snapshot, so agents keep operating against it.
+            if let Err(e) = self.tick(now_ms) {
+                if matches!(
+                    e,
+                    AgentError::TooManyMembers { .. } | AgentError::TooManyIssuers { .. }
+                ) {
+                    return Err(e);
                 }
             }
         }
     }
-}
-
-/// Wall-clock epoch milliseconds. Wrapped here so tests + the madsim
-/// lane can intercept via `tokio::time` (which madsim's virtual
-/// clock drives).
-fn current_time_ms() -> u64 {
-    use std::time::SystemTime;
-    SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -396,7 +414,7 @@ mod tests {
         let (poller, mut rx) = RevocationPoller::new(
             Arc::new(provider),
             PollerConfig::default(),
-            1_700_000_000_000,
+            Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
         );
         poller.register_member(sample_view(1, 0)).unwrap();
         poller.register_member(sample_view(2, 1)).unwrap();
@@ -414,7 +432,7 @@ mod tests {
         let (poller, _rx) = RevocationPoller::new(
             Arc::new(provider.clone()),
             PollerConfig::default(),
-            1_700_000_000_000,
+            Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
         );
         poller.register_member(sample_view(1, 0)).unwrap();
         poller.register_member(sample_view(2, 1)).unwrap();
@@ -445,7 +463,7 @@ mod tests {
         let (poller, _rx) = RevocationPoller::new(
             Arc::new(provider),
             PollerConfig::default(),
-            1_700_000_000_000,
+            Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
         );
         let mut expiring = sample_view(1, 0);
         expiring.valid_until = 1_700_000_001_000;
@@ -467,7 +485,7 @@ mod tests {
         let (poller, _rx) = RevocationPoller::new(
             Arc::new(provider),
             PollerConfig::default(),
-            1_700_000_000_000,
+            Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
         );
         poller.register_member(sample_view(1, 0)).unwrap();
         let _ = poller.tick(1_700_000_500_000).unwrap();

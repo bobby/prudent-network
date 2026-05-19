@@ -62,9 +62,11 @@ The watch channel is the right fit: it always carries the most recent value, lat
 
 The poller uses `tokio::time::Interval` via the existing `prudent-admission` cfg-split: real `tokio::time` under `cfg(not(madsim))`, `madsim-tokio` under `cfg(madsim)`. The virtual clock drives ticks deterministically under multi-seed madsim runs. The poller itself has no internal randomness — no `getrandom`, no `thread_rng`. The `previous_active` HashSet and the `members` HashMap are populated only from caller input.
 
+**`now_ms` is caller-supplied via a `Clock` trait** (`agents/common/clock.rs`). The first cut of this batch read `std::time::SystemTime::now()` from inside the `run()` loop; the post-batch review caught that madsim virtualizes `tokio::time` but NOT `std::time::SystemTime`, so a poll loop reading `SystemTime::now()` reads the host's real wall clock across seeded runs — silently breaking the determinism check (ADR-0009). The fix is the same shape as the `NonceMaterial` discipline (`feedback_no_internal_random`): non-deterministic inputs to library code are caller-supplied. Production passes `SystemClock`; tests + the madsim lane pass `FixedClock` (an `AtomicU64`-backed clock that test code drives via `set` / `advance`). The cross-lane `run_loop_reads_supplied_clock_not_wall_clock` integration test pins this — it spawns `run()`, advances `FixedClock` + virtual time together, and asserts emitted `AgentState::now_ms` tracks the `FixedClock`, not host wall time.
+
 ### 5. L7 caps + caller-iteration caps
 
-- `MAX_MEMBERS_PER_STATE = 65_536` — caps `AgentState::members.len()`. The poller refuses to publish a snapshot whose member count exceeds this (rare; sized for 50k-member federations with headroom).
+- `MAX_MEMBERS_PER_STATE = 65_536` — caps `AgentState::members.len()`. Enforced at both `register_member` (so the failure surfaces eagerly at the caller) and at `tick()` (defence in depth). Sized for 50k-member federations with headroom.
 - `MAX_ISSUERS_PER_POLLER = 256` — caps the distinct-issuer count `register_member` will accept. Pre-checked before insertion (avoiding the insert-then-rollback pattern that would otherwise be needed). Discriminated `AgentError::TooManyIssuers` per L11.
 
 Both caps documented at module top per `feedback_per_field_l7` + `feedback_cap_caller_iteration`.
@@ -116,8 +118,9 @@ Per-agent error variants land in the agent's own error enum and forward via `#[f
 
 - `crates/prudent-admission/src/agents/mod.rs` — top-level module surface + re-exports.
 - `crates/prudent-admission/src/agents/common/mod.rs` — `Agent` trait, `AgentState`, `MemberView`, `AgentError`, L7 caps.
-- `crates/prudent-admission/src/agents/common/poller.rs` — `RevocationPoller`, `PollerConfig`, the tick/run loop.
-- `crates/prudent-admission/tests/agents_common.rs` — 6 e2e tests (poller round-trip, revocation delta, multi-issuer fan-out, MAX_ISSUERS_PER_POLLER overflow rejected, idempotent re-registration, monotonic generation).
+- `crates/prudent-admission/src/agents/common/clock.rs` — `Clock` trait, `SystemClock`, `FixedClock`.
+- `crates/prudent-admission/src/agents/common/poller.rs` — `RevocationPoller`, `PollerConfig`, the tick/run loop (calls `clock.now_ms()` on each tick).
+- `crates/prudent-admission/tests/agents_common.rs` — 8 e2e tests (poller round-trip, revocation delta, multi-issuer fan-out, MAX_ISSUERS_PER_POLLER overflow rejected, idempotent re-registration, monotonic generation, unregister returns bool, cross-lane `run()` reads supplied clock).
 - `crates/prudent-admission/src/lib.rs` — replaced the empty `pub mod agents { /* TODO */ }` block with `pub mod agents;`.
 
 ## References

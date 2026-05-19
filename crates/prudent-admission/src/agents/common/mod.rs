@@ -31,8 +31,10 @@ use thiserror::Error;
 
 use crate::verifier::status::StatusError;
 
+pub mod clock;
 pub mod poller;
 
+pub use clock::{Clock, FixedClock, SystemClock};
 pub use poller::{PollerConfig, RevocationPoller};
 
 // --- L7 caps ----------------------------------------------------------------

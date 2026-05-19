@@ -12,7 +12,7 @@ use std::sync::{
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use prudent_admission::agents::{
-    Agent, AgentError, AgentState, MemberView, PollerConfig, RevocationPoller,
+    Agent, AgentError, AgentState, FixedClock, MemberView, PollerConfig, RevocationPoller,
     MAX_ISSUERS_PER_POLLER,
 };
 use prudent_admission::verifier::status::InMemoryStatusProvider;
@@ -108,7 +108,7 @@ fn poller_to_agent_round_trip() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     poller
         .register_member(view(1, "did:web:site.example", &url, 0))
@@ -139,7 +139,7 @@ fn revocation_delta_surfaces_to_agent() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     poller
         .register_member(view(1, "did:web:site.example", &url, 0))
@@ -181,7 +181,7 @@ fn multi_issuer_fan_out() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     poller
         .register_member(view(1, "did:web:a.example", &url_a, 0))
@@ -231,7 +231,7 @@ fn register_rejects_too_many_issuers() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     for i in 0..MAX_ISSUERS_PER_POLLER {
         let issuer = format!("did:web:s{i}.example");
@@ -258,7 +258,7 @@ fn idempotent_re_registration_of_same_thumbprint_does_not_inflate_issuer_count()
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     for _ in 0..3 {
         poller
@@ -285,7 +285,7 @@ fn generation_monotonic() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        1_700_000_000_000,
+        Arc::new(FixedClock::new(1_700_000_000_000)),
     );
     poller
         .register_member(view(1, "did:web:site.example", &url, 0))
@@ -295,4 +295,91 @@ fn generation_monotonic() {
     let s3 = poller.tick(1_700_000_700_000).unwrap();
     assert!(s2.generation > s1.generation);
     assert!(s3.generation > s2.generation);
+}
+
+#[test]
+fn unregister_member_returns_true_when_present_false_when_absent() {
+    // L11 observability signal: removing an unknown thumbprint
+    // surfaces `false` so callers can log it.
+    let provider = InMemoryStatusProvider::new();
+    let (poller, _rx) = RevocationPoller::new(
+        Arc::new(provider),
+        PollerConfig::default(),
+        Arc::new(FixedClock::new(1_700_000_000_000)),
+    );
+    poller
+        .register_member(view(
+            7,
+            "did:web:site.example",
+            "https://site.example/status/0.cbor",
+            0,
+        ))
+        .unwrap();
+    assert!(poller.unregister_member(&PubkeyThumbprint([7; 32])));
+    // Second remove returns false (no-op).
+    assert!(!poller.unregister_member(&PubkeyThumbprint([7; 32])));
+    // Unknown thumbprint returns false.
+    assert!(!poller.unregister_member(&PubkeyThumbprint([99; 32])));
+}
+
+/// Cross-lane test: spawns `run()`, drives both the FixedClock and
+/// the tokio (virtual under madsim, `pause()`d under non-madsim)
+/// time forward, and asserts the emitted `AgentState::now_ms`
+/// tracks the FixedClock rather than wall clock. Closes the L18
+/// determinism gap surfaced by the review of `6583863` — under
+/// madsim the multi-seed lane re-runs this test 20 times and
+/// `MADSIM_TEST_CHECK_DETERMINISM=1` rejects any deviation.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(start_paused = true))]
+async fn run_loop_reads_supplied_clock_not_wall_clock() {
+    use std::time::Duration;
+    let provider = InMemoryStatusProvider::new();
+    let (url, b) = bucket(
+        "https://site.example/status/0.cbor",
+        "did:web:site.example",
+        &[],
+    );
+    provider.insert(url.clone(), b);
+
+    let clock = FixedClock::new(1_700_000_000_000);
+    let (poller, mut rx) = RevocationPoller::new(
+        Arc::new(provider),
+        PollerConfig {
+            interval: Duration::from_secs(1),
+            tick_budget: Duration::from_secs(10),
+        },
+        Arc::new(clock.clone()),
+    );
+    poller
+        .register_member(view(1, "did:web:site.example", &url, 0))
+        .unwrap();
+
+    let poller_run = poller.clone();
+    let handle = tokio::spawn(async move { poller_run.run().await });
+
+    // First interval tick fires immediately on entering `run()`.
+    rx.changed().await.expect("first tick");
+    let s1 = rx.borrow_and_update().clone();
+    assert_eq!(s1.now_ms, 1_700_000_000_000);
+
+    // Advance both clocks by one interval. The FixedClock value is
+    // what `run()` MUST read for `now_ms`; if `run()` were still
+    // calling `SystemTime::now()` the emitted `now_ms` would be
+    // host-real-time instead.
+    clock.advance(1_000);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    rx.changed().await.expect("second tick");
+    let s2 = rx.borrow_and_update().clone();
+    assert_eq!(s2.now_ms, 1_700_000_001_000);
+    assert!(s2.generation > s1.generation);
+
+    // Advance once more to prove monotonic tracking.
+    clock.advance(1_000);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    rx.changed().await.expect("third tick");
+    let s3 = rx.borrow_and_update().clone();
+    assert_eq!(s3.now_ms, 1_700_000_002_000);
+    assert!(s3.generation > s2.generation);
+
+    handle.abort();
 }

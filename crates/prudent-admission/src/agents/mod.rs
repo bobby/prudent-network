@@ -18,6 +18,6 @@
 pub mod common;
 
 pub use common::{
-    Agent, AgentError, AgentState, MemberView, PollerConfig, RevocationPoller,
-    MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,
+    Agent, AgentError, AgentState, Clock, FixedClock, MemberView, PollerConfig, RevocationPoller,
+    SystemClock, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,
 };
