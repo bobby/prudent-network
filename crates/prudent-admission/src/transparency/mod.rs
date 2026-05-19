@@ -53,4 +53,7 @@ pub use cache::{
     CacheStats, LogId, MemorySTHCache, STHCache, STHError, STHLookup, SignedCheckpoint,
 };
 pub use client::{RekorClient, RekorClientBuilder, RekorError};
-pub use proof::{verify_inclusion_proof, verify_signed_checkpoint, ProofError};
+pub use proof::{
+    check_proof_matches_sth, leaf_hash, verify_inclusion_proof, verify_signed_checkpoint,
+    ProofError,
+};

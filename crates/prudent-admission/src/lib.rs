@@ -55,15 +55,7 @@ pub mod _phase_1a_scaffold_marker {
 
 pub mod did_resolver;
 pub mod transparency;
-
-/// Credential verifier state machine (Phase 1A.5).
-pub mod verifier {
-    // TODO(Phase 1A.5 / ADR-0015): 8-step orchestration per
-    // ADMISSION.md §3.2/§3.4/§5.2. Decode envelope → verify hybrid
-    // sigs → temporal → status → Rekor inclusion → resolve issuer
-    // DID → walk X-Site TC chain (L8) → identity binding (L15) →
-    // capability match. Discriminated VerifierError per step (L11).
-}
+pub mod verifier;
 
 /// Disaster Mode local-quorum issuance + wire-types (Phase 1B).
 pub mod disaster {

@@ -50,6 +50,31 @@ pub enum HybridSigError {
     WrongMlDsaLength { expected: usize, actual: usize },
 }
 
+/// Errors returned by the byte-buffer convenience verifier
+/// [`verify_hybrid_44_bytes`].
+///
+/// Distinct from [`HybridVerifyError`] so the caller can tell apart
+/// "verification math rejected the sig" (its variants) from
+/// "pubkey buffer decode failed before math could run" (these). The
+/// ML-DSA-65 counterpart will land alongside `verify_hybrid_65_bytes`
+/// when an admission-layer caller first needs to consume a Level-3
+/// (Site-root) signature from byte buffers — today only the
+/// member-VC + X-Site-TC paths consume from byte buffers, and both
+/// are Level-1 (ML-DSA-44).
+#[derive(Debug, Error)]
+pub enum HybridVerifyBytesError {
+    /// The Ed25519 pubkey buffer was not 32 bytes / not a valid point.
+    #[error("Ed25519 pubkey buffer rejected by ed25519_dalek decoder")]
+    Ed25519PubkeyDecode,
+    /// The ML-DSA pubkey buffer was the wrong length to be decoded
+    /// into an [`ml_dsa::VerifyingKey`] of the parameter set.
+    #[error("ML-DSA pubkey buffer wrong length: expected {expected}, got {actual}")]
+    MlDsaPubkeyDecode { expected: usize, actual: usize },
+    /// The cryptographic verification itself failed.
+    #[error(transparent)]
+    Verify(#[from] HybridVerifyError),
+}
+
 /// Errors returned by [`verify_hybrid_44`] / [`verify_hybrid_65`].
 ///
 /// Variants discriminate **which** inner signature failed so the
@@ -120,6 +145,40 @@ pub fn sign_hybrid_44(
     // the contract visible.
     HybridSignature44::new(ed_sig, ml_sig)
         .expect("sign_mldsa44 returns MLDSA44_SIG_LEN bytes by construction")
+}
+
+/// Byte-buffer convenience wrapper around [`verify_hybrid_44`].
+///
+/// Decodes `ed25519_pk_bytes` (32 bytes) and `mldsa_pk_bytes` (1312
+/// bytes) into their typed forms and forwards to the math verifier.
+/// Returns [`HybridVerifyBytesError::Ed25519PubkeyDecode`] /
+/// [`HybridVerifyBytesError::MlDsaPubkeyDecode`] when the buffers
+/// don't decode; otherwise the math error is wrapped in
+/// [`HybridVerifyBytesError::Verify`]. Discriminating these keeps
+/// L11 visibility into the failure cause across the crate boundary
+/// (`prudent-admission::verifier` consumes the byte-buffer surface).
+pub fn verify_hybrid_44_bytes(
+    ed25519_pk_bytes: &[u8; 32],
+    mldsa_pk_bytes: &[u8],
+    msg: &[u8],
+    sig: &HybridSignature44,
+) -> Result<(), HybridVerifyBytesError> {
+    let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(ed25519_pk_bytes)
+        .map_err(|_| HybridVerifyBytesError::Ed25519PubkeyDecode)?;
+    let expected = crate::identity::thumbprint::MLDSA44_PUBKEY_LEN;
+    if mldsa_pk_bytes.len() != expected {
+        return Err(HybridVerifyBytesError::MlDsaPubkeyDecode {
+            expected,
+            actual: mldsa_pk_bytes.len(),
+        });
+    }
+    let encoded = ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(mldsa_pk_bytes)
+        .map_err(|_| HybridVerifyBytesError::MlDsaPubkeyDecode {
+            expected,
+            actual: mldsa_pk_bytes.len(),
+        })?;
+    let ml_pk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded);
+    verify_hybrid_44(&ed_pk, &ml_pk, msg, sig).map_err(HybridVerifyBytesError::Verify)
 }
 
 /// Verify a [`HybridSignature44`]. **Both** inner signatures MUST

@@ -58,3 +58,4 @@ Sections (omit if N/A):
 | [0013](ADR-0013-did-resolver.md) | `prudent_admission::did_resolver` (Phase 1A.3) | Accepted | 2026-05-18 |
 | [0014](ADR-0014-phase-1a-review-followups.md) | Phase 1A.0–1A.3 review follow-ups (per-artifact caps, L15 at decode, capped extractors, `DecompressedBucket`, dedup, `resolve_with_body`) | Accepted | 2026-05-18 |
 | [0015](ADR-0015-transparency-rekor-v2.md) | `prudent_admission::transparency` Rekor v2 client (Phase 1A.4) | Accepted | 2026-05-18 |
+| [0016](ADR-0016-verifier-state-machine.md) | `prudent_admission::verifier` state machine + L8 chain walker (Phase 1A.5) | Accepted | 2026-05-18 |

@@ -1,0 +1,55 @@
+//! Credential verifier state machine (ADR-0016, Phase 1A.5).
+//!
+//! Decode → verify → admit. The verifier is the orchestrator that
+//! the 1A.0–1A.4 primitives feed into:
+//!
+//! - `prudent_core::codec::cose::HybridEnvelope44` decodes the wire
+//!   envelope (L4 stripping defence, L7 caps, detached-payload
+//!   rejection — Phase 0.F).
+//! - `prudent_core::credentials::MemberVC` extracts the typed claim
+//!   and enforces L15 at the decode boundary (Phase 1A.1 + ADR-0014).
+//! - `prudent_core::crypto::hybrid::verify_hybrid_44` validates the
+//!   envelope's hybrid Ed25519 + ML-DSA-44 signature.
+//! - `prudent_admission::did_resolver` resolves the issuer DID
+//!   (Phase 1A.3) — the verifier consumes pre-resolved roots in this
+//!   batch; the HTTP-bearing resolver path is exercised by the 1A.5
+//!   wiremock e2e tests.
+//! - `prudent_core::status_list::StatusListBucket` decompresses +
+//!   queries the revocation bit (Phase 1A.2).
+//! - `prudent_admission::transparency` verifies the Rekor v2
+//!   inclusion proof against a pre-warmed STH cache (Phase 1A.4).
+//! - `verifier::chain` walks the X-Site TC chain enforcing L8
+//!   capability subsetting at each hop (this module).
+//!
+//! # 1A.5 surface
+//!
+//! - [`Verifier`] holds trusted-root pubkeys, the status provider,
+//!   the STH cache, and the pinned Rekor `LogId`.
+//! - [`VerifierInput`] carries the credential envelope, optional
+//!   chain, required capability, and `now`.
+//! - [`Verifier::verify`] is the synchronous, deterministic
+//!   pipeline. All HTTP-bearing work happens before the call (cache
+//!   pre-warm + chain prefetch); the verifier itself is pure.
+//! - [`VerifierError`] discriminates every failure mode per L11 —
+//!   one variant per pipeline step.
+//!
+//! # Out of 1A.5 scope (deferred)
+//!
+//! - HTTP fetch of status buckets / DID Documents inside `verify()`.
+//!   The 1A.5 wiremock surface wires the pre-warm steps;
+//!   production-shaped fetch lives in the consumer caller.
+//! - Capability Delta resolution. Phase 1B (or whenever the first
+//!   deployment surfaces a Delta).
+//! - `Rac` (Re-Affirmation Credential) verification. Phase 1B —
+//!   ships with the RAC challenge-response flow.
+//! - Multi-log federation in the Rekor surface. Phase 1D.
+
+pub mod chain;
+pub mod engine;
+pub mod error;
+pub mod status;
+
+pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
+pub use engine::{VerifiedClaim, Verifier, VerifierInput};
+pub use error::VerifierError;
+pub use status::{InMemoryStatusProvider, StatusBucketProvider, StatusError};

@@ -1,0 +1,157 @@
+//! Discriminated [`VerifierError`] enum.
+//!
+//! Per L11, every silent-drop path in the 8-step verification
+//! pipeline gets its own variant so an operator log line answers
+//! "where in the chain did we fail" without re-tracing the
+//! verifier's path through code.
+
+use prudent_core::capability::Scope;
+use prudent_core::codec::cose::EnvelopeError;
+use prudent_core::credentials::CredentialError;
+use prudent_core::crypto::hybrid::HybridVerifyError;
+use prudent_core::status_list::StatusListBucketError;
+use thiserror::Error;
+
+use crate::did_resolver::{DidSigError, ResolverError};
+use crate::transparency::{ProofError, RekorError};
+
+use super::status::StatusError;
+
+/// Top-level error returned by [`super::Verifier::verify`].
+///
+/// Every variant maps 1:1 to a step in the 8-step algorithm
+/// documented at [`super::Verifier::verify`]. Discriminators are
+/// preserved across the conversion boundary (no `Box<dyn Error>`).
+#[derive(Debug, Error)]
+pub enum VerifierError {
+    // --- Step 1: envelope decode -------------------------------------
+    /// `HybridEnvelope44::decode` rejected the bytes — typically L4
+    /// stripping (single-entry COSE_Sign), non-canonical CBOR,
+    /// detached payload, or size cap.
+    #[error("envelope decode failed: {0}")]
+    EnvelopeDecode(#[from] EnvelopeError),
+
+    // --- Step 2: claim extraction ------------------------------------
+    /// `MemberVC::decode_from_envelope` rejected the payload — a
+    /// missing/malformed field, size-cap violation, or the L15
+    /// thumbprint mismatch fired at decode (per ADR-0014).
+    #[error("credential decode failed: {0}")]
+    CredentialDecode(#[from] CredentialError),
+
+    // --- Step 3: temporal validity -----------------------------------
+    /// `now < valid_from`.
+    #[error("credential not yet valid: now={now} < valid_from={valid_from}")]
+    NotYetValid { now: u64, valid_from: u64 },
+
+    /// `now > valid_until`.
+    #[error("credential expired: now={now} > valid_until={valid_until}")]
+    Expired { now: u64, valid_until: u64 },
+
+    // --- Step 4: issuer DID resolution -------------------------------
+    /// The did:web resolver failed (HTTP error, parse error, size
+    /// cap, etc.).
+    #[error("issuer DID resolution failed: {0}")]
+    DidResolve(#[from] ResolverError),
+
+    /// The resolved DID Document was missing the service entry the
+    /// verifier needs (`RekorV2`, `BitstringStatusList2025`, or
+    /// `XSiteTrustBundle` depending on the path).
+    #[error("issuer DID document missing service entry: {0}")]
+    MissingServiceEntry(&'static str),
+
+    /// The optional `did.json.sig` validation rejected the bytes.
+    /// Only fires when the verifier was constructed with a pinned
+    /// Site root key; without a pinned root, TLS authenticity is the
+    /// sole authentication mechanism per ADMISSION.md §9.
+    #[error("did.json.sig rejected: {0}")]
+    DidSigInvalid(#[from] DidSigError),
+
+    // --- Step 5: hybrid signature verification -----------------------
+    /// Hybrid Ed25519+ML-DSA-44 verification rejected the envelope
+    /// signature against the issuer-claimed pubkeys.
+    #[error("hybrid signature verification failed: {0}")]
+    HybridVerify(#[from] HybridVerifyError),
+
+    /// The envelope's claimed issuer pubkeys couldn't be authenticated
+    /// against the issuer DID Document's `verificationMethod` /
+    /// X-Site TC chain. Distinct from `HybridVerify` per L11 — this
+    /// is "we don't recognise these keys as the issuer's" vs.
+    /// "the math didn't add up."
+    #[error("issuer pubkeys not authenticated against did:web verificationMethod")]
+    IssuerPubkeysUnauthenticated,
+
+    // --- Step 6: status list ----------------------------------------
+    /// Status-bucket fetch failed (network, parse, signature,
+    /// non-monotonic, etc.).
+    #[error("status bucket fetch failed: {0}")]
+    StatusFetch(#[from] StatusError),
+
+    /// Decoded status bucket rejected the bit lookup (bucket index
+    /// out of range, gzip corruption, size cap, etc.).
+    #[error("status bucket bit lookup failed: {0}")]
+    StatusBucket(#[from] StatusListBucketError),
+
+    /// The credential's status-list bit is set — credential is
+    /// revoked.
+    #[error("credential revoked at status-list bucket {bucket_url}#{bucket_index}")]
+    Revoked {
+        bucket_url: String,
+        bucket_index: u32,
+    },
+
+    // --- Step 7: Rekor inclusion ------------------------------------
+    /// Rekor inclusion-proof rejection (`log_id` mismatch, cache
+    /// miss, stale STH, math failure, etc.).
+    #[error("Rekor inclusion-proof verification failed: {0}")]
+    Rekor(#[from] RekorError),
+
+    /// Bare `ProofError` from `transparency::proof::*` when the
+    /// verifier called the primitive directly instead of going
+    /// through `RekorClient`.
+    #[error("transparency proof verification failed: {0}")]
+    Proof(#[from] ProofError),
+
+    // --- Step 8: X-Site TC chain walk -------------------------------
+    /// The presented X-Site TC chain didn't terminate at a Site the
+    /// verifier trusts.
+    #[error("X-Site TC chain does not terminate at a trusted root: {0}")]
+    ChainBreak(String),
+
+    /// At some hop in the chain, the recognised capabilities did NOT
+    /// form a subset of the next-up issuer's recognised capabilities.
+    /// L8 enforcement: a Site cannot widen scope it received.
+    #[error(
+        "X-Site TC chain L8 violation at hop {hop}: recognised capabilities not a subset of parent's"
+    )]
+    L8SubsetViolation { hop: usize },
+
+    /// A hop in the chain has its `issuer` not equal to the previous
+    /// hop's `subject`. The chain links don't compose.
+    #[error("X-Site TC chain discontinuity at hop {hop}: issuer != prior subject")]
+    ChainDiscontinuity { hop: usize },
+
+    /// A hop's hybrid signature failed to verify under the
+    /// previous hop's claimed `subject_root_pubkeys`.
+    #[error("X-Site TC chain signature failed at hop {hop}")]
+    ChainSignature { hop: usize },
+
+    /// A hop in the chain is outside its temporal validity window.
+    #[error("X-Site TC chain hop {hop} outside temporal validity")]
+    ChainTemporal { hop: usize },
+
+    // --- Step 9: L15 cross-protocol identity binding ----------------
+    /// The credential's `subject_pubkey_thumbprint` didn't equal the
+    /// SHA-256 over the credential's `subject_keys` concatenation.
+    /// L15 is also enforced at decode (per ADR-0014); this variant
+    /// is here for any future code path that constructs claims
+    /// without going through `decode_payload`.
+    #[error("L15 cross-protocol thumbprint mismatch")]
+    L15Mismatch,
+
+    // --- Step 10: capability check ----------------------------------
+    /// The relying party demanded a capability the credential
+    /// doesn't grant (neither directly nor via the X-Site TC chain
+    /// union).
+    #[error("required capability {0:?} not granted by credential or chain")]
+    CapabilityNotGranted(Scope),
+}
