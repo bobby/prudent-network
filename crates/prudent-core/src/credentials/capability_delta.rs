@@ -129,6 +129,36 @@ impl CapabilityDelta {
     }
 }
 
+/// Apply a sequence of Capability Deltas to a base scope set per
+/// `ADMISSION.md §11` Phase 1B semantics.
+///
+/// The formula is `effective = (base ∪ added) \ removed`, applied
+/// per Delta in `valid_from` ascending order so a Delta that re-adds
+/// a scope a previous Delta removed wins (and vice versa). The
+/// caller is responsible for pre-filtering Deltas to ones that:
+///
+/// - Have `delta.vc_id_ref == base_vc_id` (the Delta targets THIS VC)
+/// - Have `delta.issuer == base_issuer` (only the issuing Site may
+///   modify scope it granted — Phase 1B discipline)
+/// - Are temporally valid (`valid_from ≤ now ≤ valid_until`)
+/// - Have their hybrid signatures already verified against the
+///   issuer's pubkeys (the verifier engine does this before passing
+///   the typed `CapabilityDelta` here)
+/// - Are not themselves revoked
+///
+/// Sorting is stable on equal `valid_from` so two Deltas issued at
+/// the same instant resolve deterministically by their input order.
+pub fn apply_deltas(base: &ScopeSet, deltas: &[CapabilityDelta]) -> ScopeSet {
+    let mut sorted: Vec<&CapabilityDelta> = deltas.iter().collect();
+    sorted.sort_by_key(|d| d.valid_from);
+    let mut effective = base.clone();
+    for d in sorted {
+        effective = effective.union(&d.added_capabilities);
+        effective = effective.difference(&d.removed_capabilities);
+    }
+    effective
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +193,84 @@ mod tests {
         let bytes = d.encode_payload();
         let decoded = CapabilityDelta::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, d);
+    }
+
+    fn delta_with(valid_from: u64, added: &[&str], removed: &[&str]) -> CapabilityDelta {
+        CapabilityDelta {
+            added_capabilities: ScopeSet::from_strings(added.iter().copied()).unwrap(),
+            removed_capabilities: ScopeSet::from_strings(removed.iter().copied()).unwrap(),
+            valid_from,
+            ..sample_delta()
+        }
+    }
+
+    #[test]
+    fn apply_deltas_empty_returns_base() {
+        let base = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let effective = apply_deltas(&base, &[]);
+        assert_eq!(effective, base);
+    }
+
+    #[test]
+    fn apply_deltas_pure_add() {
+        let base = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let d = delta_with(1_000, &["audit.read", "service.host"], &[]);
+        let effective = apply_deltas(&base, &[d]);
+        assert!(effective.contains(&"mesh.peer".parse().unwrap()));
+        assert!(effective.contains(&"audit.read".parse().unwrap()));
+        assert!(effective.contains(&"service.host".parse().unwrap()));
+    }
+
+    #[test]
+    fn apply_deltas_pure_remove() {
+        let base = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let d = delta_with(1_000, &[], &["audit.read"]);
+        let effective = apply_deltas(&base, &[d]);
+        assert!(effective.contains(&"mesh.peer".parse().unwrap()));
+        assert!(!effective.contains(&"audit.read".parse().unwrap()));
+    }
+
+    #[test]
+    fn apply_deltas_add_then_remove_in_same_delta_resolves_to_removed() {
+        // Spec discipline: order is add-then-remove within a single
+        // Delta, so a scope appearing in BOTH added and removed
+        // resolves to removed.
+        let base = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let d = delta_with(1_000, &["admin.site"], &["admin.site"]);
+        let effective = apply_deltas(&base, &[d]);
+        assert!(!effective.contains(&"admin.site".parse().unwrap()));
+    }
+
+    #[test]
+    fn apply_deltas_later_delta_wins_over_earlier() {
+        // Sorted by valid_from; later Delta is applied last.
+        let base = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let earlier = delta_with(1_000, &["admin.site"], &[]);
+        let later = delta_with(2_000, &[], &["admin.site"]);
+        let effective = apply_deltas(&base, &[earlier, later]);
+        assert!(!effective.contains(&"admin.site".parse().unwrap()));
+
+        // Reverse order in the input: result is the same (sort is
+        // deterministic by valid_from, not input order).
+        let earlier = delta_with(1_000, &["admin.site"], &[]);
+        let later = delta_with(2_000, &[], &["admin.site"]);
+        let effective = apply_deltas(&base, &[later, earlier]);
+        assert!(!effective.contains(&"admin.site".parse().unwrap()));
+    }
+
+    #[test]
+    fn apply_deltas_input_order_breaks_ties_on_equal_valid_from() {
+        // When two Deltas share valid_from, the input order is the
+        // tiebreak (Rust's sort is stable on equal keys).
+        let base = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let a = delta_with(1_000, &["admin.site"], &[]);
+        let b = delta_with(1_000, &[], &["admin.site"]);
+        // Input [a, b] → a applied first (adds), then b (removes).
+        let effective = apply_deltas(&base, &[a.clone(), b.clone()]);
+        assert!(!effective.contains(&"admin.site".parse().unwrap()));
+        // Input [b, a] → b applied first (removes nothing yet), then
+        // a (adds).
+        let effective = apply_deltas(&base, &[b, a]);
+        assert!(effective.contains(&"admin.site".parse().unwrap()));
     }
 }

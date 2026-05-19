@@ -10,10 +10,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use prudent_core::codec::cose_sign1::Ed25519Envelope;
+use prudent_core::credentials::DidUri;
 use prudent_core::status_list::StatusListBucket;
 use thiserror::Error;
 
-/// Errors returned by [`StatusBucketProvider::fetch`].
+/// Errors returned by [`StatusBucketProvider::fetch`] and the
+/// signed-provider stack.
 #[derive(Debug, Error)]
 pub enum StatusError {
     /// The provider has no bucket at the requested URL.
@@ -25,6 +28,15 @@ pub enum StatusError {
     /// keep the provider implementation pluggable.
     #[error("status bucket transport failed: {0}")]
     Transport(String),
+
+    /// The signed-provider wrapper rejected the bucket envelope's
+    /// signature — either no pinned issuer root key was registered
+    /// for `bucket.issuer_did`, or the Ed25519 signature didn't
+    /// verify against the registered key. Discriminator preserved
+    /// per L11 so a verifier can distinguish forgery from network
+    /// transport failures.
+    #[error("status bucket signature rejected: {0}")]
+    SignatureRejected(String),
 }
 
 /// Trait the verifier consumes to fetch + cache W3C BSL 2025 buckets.
@@ -115,6 +127,124 @@ impl StatusBucketProvider for InMemoryStatusProvider {
     }
 }
 
+/// Trait the [`SignedStatusProvider`] wrapper consumes: returns the
+/// raw [`Ed25519Envelope`] bytes that wrap a serialized
+/// [`StatusListBucket`], so the wrapper can verify the bucket's
+/// site signature before exposing the typed bucket.
+///
+/// Implementations choose their own caching strategy. A production
+/// HTTP-backed impl fetches `bucket_url` via reqwest, reads the body
+/// (with an L7 size cap), and returns the envelope bytes parsed into
+/// an `Ed25519Envelope`.
+pub trait RawStatusBucketProvider: Send + Sync {
+    /// Fetch the envelope bytes wrapping the bucket at `bucket_url`.
+    fn fetch_envelope(&self, bucket_url: &str) -> Result<Ed25519Envelope, StatusError>;
+}
+
+/// Wraps a [`RawStatusBucketProvider`] with site-signature
+/// verification. Closes the Phase 1A.5 deferral noted in ADR-0016:
+/// the original `StatusBucketProvider` trait documented "MUST verify
+/// bucket signature" as an implementor contract, but in-tree there
+/// was no type-system guard. This wrapper enforces it.
+///
+/// Construct with [`SignedStatusProvider::new`] and a map of pinned
+/// `(issuer DID → Ed25519 verifying key)`. On each `fetch`:
+///
+/// 1. The inner provider returns an `Ed25519Envelope`.
+/// 2. The wrapper decodes the envelope's payload as a `StatusListBucket`
+///    so the issuer DID is known.
+/// 3. The wrapper looks up the pinned root key for the bucket's
+///    `issuer_did`. Missing key → [`StatusError::SignatureRejected`].
+/// 4. The wrapper calls `Ed25519Envelope::verify` against the pinned
+///    key. Failure → [`StatusError::SignatureRejected`].
+/// 5. On success, the typed bucket is returned to the verifier.
+pub struct SignedStatusProvider<R: RawStatusBucketProvider> {
+    inner: R,
+    issuer_root_keys: HashMap<DidUri, ed25519_dalek::VerifyingKey>,
+}
+
+impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
+    /// Construct with the pinned issuer-root key map.
+    pub fn new(inner: R, issuer_root_keys: HashMap<DidUri, ed25519_dalek::VerifyingKey>) -> Self {
+        Self {
+            inner,
+            issuer_root_keys,
+        }
+    }
+
+    /// Number of pinned issuer roots — operator visibility (L11).
+    pub fn pinned_issuer_count(&self) -> usize {
+        self.issuer_root_keys.len()
+    }
+}
+
+impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R> {
+    fn fetch(&self, bucket_url: &str) -> Result<StatusListBucket, StatusError> {
+        let envelope = self.inner.fetch_envelope(bucket_url)?;
+        // Decode the bucket from the envelope payload to learn the
+        // issuer DID. The decode itself enforces L7 caps; the
+        // signature check below proves the bytes are authentic.
+        let bucket = StatusListBucket::decode_payload(&envelope.payload)
+            .map_err(|e| StatusError::Transport(format!("bucket decode: {e}")))?;
+        let key = self
+            .issuer_root_keys
+            .get(&bucket.issuer_did)
+            .ok_or_else(|| {
+                StatusError::SignatureRejected(format!(
+                    "no pinned root key for bucket issuer {}",
+                    bucket.issuer_did
+                ))
+            })?;
+        envelope
+            .verify(key)
+            .map_err(|e| StatusError::SignatureRejected(format!("bucket envelope verify: {e}")))?;
+        Ok(bucket)
+    }
+}
+
+/// In-memory raw provider for tests + the Phase-1B.0 / 1B.5 wiremock
+/// surface. Holds pre-built `Ed25519Envelope` instances keyed by URL.
+#[derive(Clone, Debug, Default)]
+pub struct InMemoryRawStatusProvider {
+    envelopes: Arc<Mutex<HashMap<String, Ed25519Envelope>>>,
+}
+
+impl InMemoryRawStatusProvider {
+    /// Construct empty.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert (or replace) the envelope at `url`.
+    pub fn insert(&self, url: impl Into<String>, envelope: Ed25519Envelope) {
+        self.envelopes
+            .lock()
+            .expect("raw status provider mutex poisoned")
+            .insert(url.into(), envelope);
+    }
+
+    /// Remove the envelope at `url`.
+    pub fn remove(&self, url: &str) -> Option<Ed25519Envelope> {
+        self.envelopes
+            .lock()
+            .expect("raw status provider mutex poisoned")
+            .remove(url)
+    }
+}
+
+impl RawStatusBucketProvider for InMemoryRawStatusProvider {
+    fn fetch_envelope(&self, bucket_url: &str) -> Result<Ed25519Envelope, StatusError> {
+        let guard = self
+            .envelopes
+            .lock()
+            .expect("raw status provider mutex poisoned");
+        guard
+            .get(bucket_url)
+            .cloned()
+            .ok_or_else(|| StatusError::NotFound(bucket_url.to_string()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,5 +299,95 @@ mod tests {
         let _ = provider.remove("u");
         assert!(provider.is_empty());
         assert!(matches!(provider.fetch("u"), Err(StatusError::NotFound(_))));
+    }
+
+    // --- SignedStatusProvider tests ---
+
+    use prudent_core::crypto::primitives::sign_ed25519;
+    use prudent_core::identity::derive_keyset_from_seed;
+
+    fn signed_envelope_for(
+        bucket: &StatusListBucket,
+        seed: u8,
+    ) -> (Ed25519Envelope, ed25519_dalek::VerifyingKey) {
+        let (typed, secrets) = derive_keyset_from_seed([seed; 32]);
+        let payload = bucket.encode_payload();
+        let signature = sign_ed25519(&secrets.ed25519, &payload);
+        let envelope = Ed25519Envelope { payload, signature };
+        (envelope, typed.ed25519)
+    }
+
+    #[test]
+    fn signed_provider_accepts_valid_envelope() {
+        let bucket = sample_bucket();
+        let (envelope, root_pk) = signed_envelope_for(&bucket, 0xA1);
+        let raw = InMemoryRawStatusProvider::new();
+        raw.insert("https://issuer.example/status/0.cbor", envelope);
+
+        let mut keys = HashMap::new();
+        keys.insert(bucket.issuer_did.clone(), root_pk);
+        let signed = SignedStatusProvider::new(raw, keys);
+
+        let got = signed
+            .fetch("https://issuer.example/status/0.cbor")
+            .expect("fetch verifies");
+        assert_eq!(got.bucket, 0);
+        assert_eq!(signed.pinned_issuer_count(), 1);
+    }
+
+    #[test]
+    fn signed_provider_rejects_unknown_issuer() {
+        let bucket = sample_bucket();
+        let (envelope, _root_pk) = signed_envelope_for(&bucket, 0xA2);
+        let raw = InMemoryRawStatusProvider::new();
+        raw.insert("u", envelope);
+        // No pinned key for the bucket's issuer.
+        let signed = SignedStatusProvider::new(raw, HashMap::new());
+        let err = signed.fetch("u").unwrap_err();
+        assert!(
+            matches!(err, StatusError::SignatureRejected(ref s) if s.contains("no pinned root key"))
+        );
+    }
+
+    #[test]
+    fn signed_provider_rejects_tampered_envelope() {
+        let bucket = sample_bucket();
+        let (envelope, root_pk) = signed_envelope_for(&bucket, 0xA3);
+        // Sign with seed 0xA3 but pin a DIFFERENT key under the same
+        // issuer DID. The signature won't verify.
+        let (other_typed, _) = derive_keyset_from_seed([0xA4; 32]);
+        let raw = InMemoryRawStatusProvider::new();
+        raw.insert("u", envelope);
+        let mut keys = HashMap::new();
+        keys.insert(bucket.issuer_did.clone(), other_typed.ed25519);
+        let signed = SignedStatusProvider::new(raw, keys);
+        let err = signed.fetch("u").unwrap_err();
+        assert!(
+            matches!(err, StatusError::SignatureRejected(ref s) if s.contains("envelope verify"))
+        );
+
+        // Reference unused-binding so clippy doesn't complain.
+        let _ = root_pk;
+    }
+
+    #[test]
+    fn signed_provider_propagates_not_found() {
+        let raw = InMemoryRawStatusProvider::new();
+        let signed = SignedStatusProvider::new(raw, HashMap::new());
+        let err = signed.fetch("nope").unwrap_err();
+        assert!(matches!(err, StatusError::NotFound(_)));
+    }
+
+    #[test]
+    fn raw_provider_remove_clears_url() {
+        let raw = InMemoryRawStatusProvider::new();
+        let bucket = sample_bucket();
+        let (envelope, _) = signed_envelope_for(&bucket, 0xA5);
+        raw.insert("u", envelope);
+        let _ = raw.remove("u");
+        assert!(matches!(
+            raw.fetch_envelope("u"),
+            Err(StatusError::NotFound(_))
+        ));
     }
 }

@@ -14,12 +14,14 @@ use std::sync::Arc;
 
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, MemberVC};
+use prudent_core::credentials::capability_delta::apply_deltas;
+use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC};
 use prudent_core::crypto::hybrid::{verify_hybrid_44_bytes, HybridVerifyBytesError};
 use prudent_core::identity::KeySetBytes;
 
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
+use super::federation::expand_groups;
 use super::status::StatusBucketProvider;
 use crate::transparency::{
     check_proof_matches_sth, verify_inclusion_proof, LogId, STHCache, STHLookup,
@@ -34,11 +36,48 @@ use crate::transparency::{
 /// the relying party wants to authorise; verification succeeds only
 /// if the credential (with chain) grants it. `now_ms` is the
 /// current epoch milliseconds (injectable for testing).
+///
+/// # Phase 1B.0 fields (ADR-0017)
+///
+/// `active_deltas` carries Capability Delta envelopes the caller
+/// believes apply to the credential — typically pre-fetched from
+/// the issuer's Delta feed. The verifier decodes + verifies each
+/// envelope against the credential issuer's pubkeys before applying
+/// `(base ∪ added) \ removed` semantics. Deltas that don't target
+/// THIS VC (wrong `vc_id_ref`) or aren't from the credential's
+/// issuer surface as discriminated errors per L11.
+///
+/// `federation_groups` carries Federation Group envelopes the
+/// caller believes apply to the credential's issuer. The verifier
+/// decodes + verifies each against the group admin's pubkeys
+/// (which must be a trusted root) and intersects the credential's
+/// effective scope with the group's `unified_capabilities`. Groups
+/// whose admin is not a trusted root are silently skipped (the
+/// verifier cannot authenticate them).
 pub struct VerifierInput {
     pub envelope: HybridEnvelope44,
     pub chain: Vec<ChainLink>,
     pub required_capability: Scope,
     pub now_ms: u64,
+    /// Phase 1B.0: Capability Deltas the caller wants applied.
+    pub active_deltas: Vec<HybridEnvelope44>,
+    /// Phase 1B.0: Federation Groups the caller wants considered.
+    pub federation_groups: Vec<HybridEnvelope44>,
+}
+
+impl VerifierInput {
+    /// Convenience constructor for the simple case — no Deltas, no
+    /// Federation Groups, no chain. Matches the pre-1B.0 ergonomics.
+    pub fn new(envelope: HybridEnvelope44, required_capability: Scope, now_ms: u64) -> Self {
+        Self {
+            envelope,
+            chain: vec![],
+            required_capability,
+            now_ms,
+            active_deltas: vec![],
+            federation_groups: vec![],
+        }
+    }
 }
 
 /// Successful verification result.
@@ -293,7 +332,36 @@ impl Verifier {
         let leaf = crate::transparency::leaf_hash(&claim.vc_id);
         verify_inclusion_proof(&leaf, proof, &sth.root_hash)?;
 
-        // Step 8: capability match.
+        // Step 8a: Federation Group expansion (Phase 1B.0).
+        // Decode + verify each group envelope against the group
+        // admin's pubkeys (which must be a trusted root). Apply the
+        // group's `unified_capabilities` as an intersection on the
+        // effective caps. Groups whose admin isn't a trusted root
+        // are silently skipped — the verifier can't authenticate
+        // them. Per ADR-0017 / locked planning decision.
+        let groups = self.decode_and_verify_groups(&input.federation_groups, input.now_ms)?;
+        let effective_caps = expand_groups(
+            &claim.issuer,
+            &effective_caps,
+            &groups,
+            &self.trusted_roots,
+            input.now_ms,
+        );
+
+        // Step 8b: Capability Delta application (Phase 1B.0).
+        // Decode + verify each delta envelope against the credential
+        // issuer's pubkeys (must be the same Site that issued the
+        // credential per the locked Phase 1B.0 discipline). Apply
+        // `(base ∪ added) \ removed` in valid_from order.
+        let deltas = self.decode_and_verify_deltas(
+            &input.active_deltas,
+            &claim,
+            &issuer_pubkeys,
+            input.now_ms,
+        )?;
+        let effective_caps = apply_deltas(&effective_caps, &deltas);
+
+        // Step 9: capability match.
         if !effective_caps.contains(&input.required_capability) {
             return Err(VerifierError::CapabilityNotGranted(
                 input.required_capability,
@@ -306,5 +374,94 @@ impl Verifier {
             effective_capabilities: effective_caps,
             issuer,
         })
+    }
+
+    /// Decode + verify the presented FederationGroup envelopes.
+    /// Returns the typed values; groups whose admin isn't a trusted
+    /// root are silently dropped because they're authenticated only
+    /// by `expand_groups`'s own admin-must-be-trusted check.
+    fn decode_and_verify_groups(
+        &self,
+        envelopes: &[HybridEnvelope44],
+        now_ms: u64,
+    ) -> Result<Vec<FederationGroup>, VerifierError> {
+        let mut out = Vec::with_capacity(envelopes.len());
+        for env in envelopes {
+            // Re-encode/decode for L4 + L7 discipline (matches the
+            // step-1 round-trip in `verify`).
+            let env = HybridEnvelope44::decode(&env.encode()?)?;
+            let group = FederationGroup::decode_from_envelope(&env)
+                .map_err(VerifierError::FederationGroupDecode)?;
+            // Skip groups whose admin isn't a trusted root — we
+            // can't authenticate them.
+            let Some(admin) = self.trusted_roots.iter().find(|r| r.site == group.issuer) else {
+                continue;
+            };
+            // Temporal: groups outside their validity window are
+            // skipped (matches expand_groups's own check, but
+            // surfacing here lets the verifier reject explicitly if
+            // a future strict mode wants that).
+            if now_ms < group.valid_from || now_ms > group.valid_until {
+                continue;
+            }
+            // Signature must verify against the group admin's pubkeys.
+            verify_hybrid_44_bytes(
+                &admin.root_pubkeys.ed25519,
+                &admin.root_pubkeys.mldsa,
+                &env.payload,
+                &env.signature,
+            )
+            .map_err(|_| VerifierError::FederationGroupSignature {
+                group_id: group.group_id,
+            })?;
+            out.push(group);
+        }
+        Ok(out)
+    }
+
+    /// Decode + verify the presented Capability Delta envelopes
+    /// against the credential's issuer pubkeys. Deltas not targeting
+    /// THIS VC (wrong `vc_id_ref`) or issued by a different Site
+    /// surface as discriminated errors. Temporally-invalid Deltas
+    /// also error so the caller knows their input was stale.
+    fn decode_and_verify_deltas(
+        &self,
+        envelopes: &[HybridEnvelope44],
+        base: &MemberVC,
+        issuer_pubkeys: &KeySetBytes,
+        now_ms: u64,
+    ) -> Result<Vec<CapabilityDelta>, VerifierError> {
+        let mut out = Vec::with_capacity(envelopes.len());
+        for env in envelopes {
+            let env = HybridEnvelope44::decode(&env.encode()?)?;
+            let delta =
+                CapabilityDelta::decode_from_envelope(&env).map_err(VerifierError::DeltaDecode)?;
+            if delta.vc_id_ref != base.vc_id {
+                return Err(VerifierError::DeltaWrongVcId {
+                    delta_id: delta.delta_id,
+                });
+            }
+            if delta.issuer != base.issuer {
+                return Err(VerifierError::DeltaIssuerMismatch {
+                    delta_id: delta.delta_id,
+                });
+            }
+            if now_ms < delta.valid_from || now_ms > delta.valid_until {
+                return Err(VerifierError::DeltaTemporal {
+                    delta_id: delta.delta_id,
+                });
+            }
+            verify_hybrid_44_bytes(
+                &issuer_pubkeys.ed25519,
+                &issuer_pubkeys.mldsa,
+                &env.payload,
+                &env.signature,
+            )
+            .map_err(|_| VerifierError::DeltaSignature {
+                delta_id: delta.delta_id,
+            })?;
+            out.push(delta);
+        }
+        Ok(out)
     }
 }

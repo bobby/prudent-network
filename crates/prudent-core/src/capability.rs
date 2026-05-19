@@ -269,6 +269,23 @@ impl ScopeSet {
             .collect();
         Self { scopes }
     }
+
+    /// Set difference: scopes in `self` that are NOT in `other`. Used
+    /// by [`crate::credentials::capability_delta::apply_deltas`] to
+    /// implement the Phase 1B Capability Delta semantics
+    /// `(base ∪ added) \ removed`.
+    ///
+    /// Both inputs satisfy the L7 cap; the difference cannot exceed
+    /// `self`, so no allocation-from-strings round trip is needed.
+    pub fn difference(&self, other: &ScopeSet) -> Self {
+        let scopes = self
+            .scopes
+            .iter()
+            .filter(|s| !other.contains(s))
+            .cloned()
+            .collect();
+        Self { scopes }
+    }
 }
 
 impl Default for ScopeSet {

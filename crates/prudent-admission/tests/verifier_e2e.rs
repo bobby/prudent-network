@@ -321,6 +321,8 @@ impl World {
             chain: vec![],
             required_capability: required,
             now_ms: NOW_MS,
+            active_deltas: vec![],
+            federation_groups: vec![],
         })
     }
 }
@@ -387,6 +389,8 @@ fn accepts_happy_path_one_hop_chain() {
             chain,
             required_capability: req.clone(),
             now_ms: NOW_MS,
+            active_deltas: vec![],
+            federation_groups: vec![],
         })
         .expect("one-hop verify");
     assert_eq!(verified.issuer, chain_b.did);
@@ -448,6 +452,8 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
             chain: vec![l_ab, l_bc],
             required_capability: req.clone(),
             now_ms: NOW_MS,
+            active_deltas: vec![],
+            federation_groups: vec![],
         })
         .expect("A→B→C verify");
     assert_eq!(verified.issuer, issuer_c.did);
@@ -467,6 +473,8 @@ fn rejects_expired_credential() {
         chain: vec![],
         required_capability: req,
         now_ms: VALID_UNTIL + 1,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::Expired { .. })));
 }
@@ -480,6 +488,8 @@ fn rejects_not_yet_valid_credential() {
         chain: vec![],
         required_capability: req,
         now_ms: VALID_FROM - 1,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::NotYetValid { .. })));
 }
@@ -573,6 +583,8 @@ fn rejects_log_id_mismatch() {
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -602,6 +614,8 @@ fn rejects_missing_sth() {
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -640,6 +654,8 @@ fn rejects_stale_sth_distinct_from_missing() {
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -677,6 +693,8 @@ fn rejects_untrusted_issuer_with_no_chain() {
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -735,6 +753,8 @@ fn rejects_chain_l8_subset_violation() {
         chain: vec![l1, l2],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -784,6 +804,8 @@ fn rejects_chain_tail_subject_mismatch() {
         chain: vec![l1],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -802,6 +824,8 @@ fn rejects_envelope_bytes_corrupted_via_payload_mutation() {
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     // Envelope decode may reject if the bytes are no longer valid
     // CBOR; if they are, hybrid verify will reject. Both are valid
@@ -908,6 +932,8 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
         chain: vec![spoof_link],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainSignature { hop: 0 })));
 }
@@ -956,6 +982,8 @@ fn rejects_chain_link_outside_temporal_validity() {
         chain: vec![link],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainTemporal { hop: 0 })));
 }
@@ -1019,6 +1047,8 @@ fn rejects_chain_link_garbage_envelope_payload() {
         chain: vec![garbage_link],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1057,6 +1087,8 @@ fn rejects_issuer_pubkeys_unauthenticated_when_trusted_root_pubkey_buffer_malfor
         chain: vec![],
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1109,6 +1141,388 @@ fn rejects_chain_too_long() {
         chain: oversize_chain,
         required_capability: req,
         now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainTooLong(_))));
+}
+
+// --- Phase 1B.0: Capability Delta + Federation Group + signed status -----
+
+use prudent_core::credentials::{CapabilityDelta, FederationGroup};
+
+#[allow(clippy::too_many_arguments)]
+fn build_capability_delta(
+    delta_id: [u8; 16],
+    vc_id_ref: [u8; 16],
+    issuer: &Party,
+    added: ScopeSet,
+    removed: ScopeSet,
+    valid_from: u64,
+    valid_until: u64,
+) -> HybridEnvelope44 {
+    let delta = CapabilityDelta {
+        delta_id,
+        vc_id_ref,
+        added_capabilities: added,
+        removed_capabilities: removed,
+        valid_from,
+        valid_until,
+        issuer: issuer.did.clone(),
+        transparency_proof: prudent_core::credentials::InclusionProof {
+            log_id: [LOG_BYTE; 32],
+            log_index: 0,
+            merkle_path: vec![],
+            sth_ref: prudent_core::credentials::SthRef {
+                tree_size: 1,
+                root_hash: [0u8; 32],
+                timestamp: NOW_MS,
+                sig: vec![],
+            },
+        },
+    };
+    let payload = delta.encode_payload();
+    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &payload);
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
+}
+
+fn build_federation_group(
+    group_id: [u8; 16],
+    admin: &Party,
+    members: &[&DidUri],
+    unified: ScopeSet,
+    valid_from: u64,
+    valid_until: u64,
+) -> HybridEnvelope44 {
+    let group = FederationGroup {
+        group_id,
+        member_sites: members.iter().map(|d| (*d).clone()).collect(),
+        unified_capabilities: unified,
+        valid_from,
+        valid_until,
+        issuer: admin.did.clone(),
+        transparency_proof: prudent_core::credentials::InclusionProof {
+            log_id: [LOG_BYTE; 32],
+            log_index: 0,
+            merkle_path: vec![],
+            sth_ref: prudent_core::credentials::SthRef {
+                tree_size: 1,
+                root_hash: [0u8; 32],
+                timestamp: NOW_MS,
+                sig: vec![],
+            },
+        },
+    };
+    let payload = group.encode_payload();
+    let sig = sign_hybrid_44(&admin.secret.ed25519, &admin.secret.mldsa, &payload);
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
+}
+
+#[test]
+fn accepts_capability_delta_pure_add_grants_extra_scope() {
+    // Base VC grants mesh.peer; a Delta from the same issuer adds
+    // audit.read. The relying party demands audit.read — accepted.
+    let w = World::happy();
+    let delta = build_capability_delta(
+        [0xD1; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let req = Scope::admission("audit.read").unwrap();
+    let verified = w
+        .verifier
+        .verify(VerifierInput {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            required_capability: req.clone(),
+            now_ms: NOW_MS,
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        })
+        .expect("delta-augmented verify");
+    assert!(verified.effective_capabilities.contains(&req));
+}
+
+#[test]
+fn rejects_capability_delta_removes_required_scope() {
+    // Base VC grants mesh.peer; a Delta from the same issuer removes
+    // mesh.peer. Relying party demands mesh.peer — capability not
+    // granted.
+    let w = World::happy();
+    let delta = build_capability_delta(
+        [0xD2; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::new(),
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![delta],
+        federation_groups: vec![],
+    });
+    assert!(matches!(res, Err(VerifierError::CapabilityNotGranted(_))));
+}
+
+#[test]
+fn rejects_capability_delta_wrong_vc_id() {
+    let w = World::happy();
+    let delta = build_capability_delta(
+        [0xD3; 16],
+        [0xFF; 16], // wrong vc_id_ref
+        &w.issuer,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![delta],
+        federation_groups: vec![],
+    });
+    assert!(matches!(res, Err(VerifierError::DeltaWrongVcId { .. })));
+}
+
+#[test]
+fn rejects_capability_delta_issuer_mismatch() {
+    // Delta signed by a different Site than the credential's issuer.
+    let w = World::happy();
+    let other = Party::new(0xCE, "other.example");
+    let delta = build_capability_delta(
+        [0xD4; 16],
+        w.vc.vc_id,
+        &other,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![delta],
+        federation_groups: vec![],
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::DeltaIssuerMismatch { .. })
+    ));
+}
+
+#[test]
+fn rejects_capability_delta_outside_temporal() {
+    let w = World::happy();
+    let delta = build_capability_delta(
+        [0xD5; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_FROM + 100, // expires almost immediately
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS, // now is well past valid_until
+        active_deltas: vec![delta],
+        federation_groups: vec![],
+    });
+    assert!(matches!(res, Err(VerifierError::DeltaTemporal { .. })));
+}
+
+#[test]
+fn rejects_capability_delta_tampered_signature() {
+    let w = World::happy();
+    let mut delta = build_capability_delta(
+        [0xD6; 16],
+        w.vc.vc_id,
+        &w.issuer,
+        ScopeSet::from_strings(["audit.read"]).unwrap(),
+        ScopeSet::new(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    // Flip a byte in the ed25519 sig.
+    let mut ed = delta.signature.ed25519;
+    ed[0] ^= 0xFF;
+    delta.signature = HybridSignature44::new(ed, delta.signature.mldsa).unwrap();
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![delta],
+        federation_groups: vec![],
+    });
+    assert!(matches!(res, Err(VerifierError::DeltaSignature { .. })));
+}
+
+#[test]
+fn federation_group_with_trusted_admin_restricts_effective_scope() {
+    // The issuer is itself a trusted root in this test setup. Build
+    // a separate "group admin" trusted root that publishes a
+    // FederationGroup including the issuer as a member, with a
+    // unified scope that does NOT include audit.read. Even if we
+    // add audit.read via a Delta, the group restricts it back out.
+    let admin = Party::new(0xF0, "fed-admin.example");
+    let mut w = World::happy();
+    // Add `admin` to trusted roots by reconstructing the verifier.
+    let trusted = vec![
+        TrustedRoot {
+            site: w.issuer.did.clone(),
+            root_pubkeys: w.issuer.bytes.clone(),
+        },
+        TrustedRoot {
+            site: admin.did.clone(),
+            root_pubkeys: admin.bytes.clone(),
+        },
+    ];
+    w.verifier = Verifier::new(
+        trusted,
+        w.status.clone() as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        w.sth_cache.clone() as Arc<dyn STHCache>,
+        log_id(),
+    );
+
+    let group = build_federation_group(
+        [0x6F; 16],
+        &admin,
+        &[&w.issuer.did],
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(), // restricts to mesh.peer only
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    // Member VC's base caps include both mesh.peer and audit.read.
+    // Group intersects to just mesh.peer.
+    let req_mesh = Scope::admission("mesh.peer").unwrap();
+    let res_mesh = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req_mesh.clone(),
+        now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![group.clone()],
+    });
+    let verified = res_mesh.expect("group accepts mesh.peer");
+    assert!(verified.effective_capabilities.contains(&req_mesh));
+
+    let req_audit = Scope::admission("audit.read").unwrap();
+    let res_audit = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req_audit,
+        now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![group],
+    });
+    assert!(matches!(
+        res_audit,
+        Err(VerifierError::CapabilityNotGranted(_))
+    ));
+}
+
+#[test]
+fn federation_group_with_untrusted_admin_silently_skipped() {
+    // A group whose admin isn't a trusted root is silently skipped
+    // by `expand_groups` — verify the base scope still applies.
+    let untrusted_admin = Party::new(0xF1, "rogue-admin.example");
+    let w = World::happy();
+    let group = build_federation_group(
+        [0x70; 16],
+        &untrusted_admin,
+        &[&w.issuer.did],
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    // The verifier was constructed with only `w.issuer` as a
+    // trusted root, so untrusted_admin is unknown. The group should
+    // be skipped — the verifier accepts audit.read from the base.
+    let req = Scope::admission("audit.read").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req.clone(),
+        now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![group],
+    });
+    let verified = res.expect("untrusted group skipped, base accepts");
+    assert!(verified.effective_capabilities.contains(&req));
+}
+
+#[test]
+fn rejects_federation_group_tampered_signature() {
+    // A group from a TRUSTED admin but with a bad signature is
+    // rejected explicitly (not silently skipped — discriminator).
+    let admin = Party::new(0xF2, "fed-admin2.example");
+    let mut w = World::happy();
+    w.verifier = Verifier::new(
+        vec![
+            TrustedRoot {
+                site: w.issuer.did.clone(),
+                root_pubkeys: w.issuer.bytes.clone(),
+            },
+            TrustedRoot {
+                site: admin.did.clone(),
+                root_pubkeys: admin.bytes.clone(),
+            },
+        ],
+        w.status.clone() as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        w.sth_cache.clone() as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let mut group = build_federation_group(
+        [0x71; 16],
+        &admin,
+        &[&w.issuer.did],
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let mut ed = group.signature.ed25519;
+    ed[0] ^= 0xFF;
+    group.signature = HybridSignature44::new(ed, group.signature.mldsa).unwrap();
+
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = w.verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+        active_deltas: vec![],
+        federation_groups: vec![group],
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::FederationGroupSignature { .. })
+    ));
 }

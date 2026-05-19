@@ -162,6 +162,57 @@ pub enum VerifierError {
     /// union).
     #[error("required capability {0:?} not granted by credential or chain")]
     CapabilityNotGranted(Scope),
+
+    // --- Phase 1B.0 Capability Delta ---------------------------------
+    /// A presented Capability Delta envelope did not decode.
+    #[error("capability delta envelope did not decode: {0}")]
+    DeltaDecode(CredentialError),
+
+    /// A presented Capability Delta's `vc_id_ref` did not match the
+    /// base credential's `vc_id`. Per the Phase 1B.0 discipline,
+    /// Deltas target a single VC by UUID — mismatched ones are an
+    /// integration bug, not a security event, but we surface them
+    /// for L11 visibility instead of silent skip.
+    #[error("capability delta {delta_id:?} vc_id_ref does not match base credential vc_id")]
+    DeltaWrongVcId { delta_id: [u8; 16] },
+
+    /// A presented Capability Delta's `issuer` did not match the
+    /// base credential's `issuer`. Per the Phase 1B.0 discipline,
+    /// only the issuing Site may modify scope it granted. A Delta
+    /// from any other Site is rejected.
+    #[error("capability delta {delta_id:?} issuer does not match base credential issuer")]
+    DeltaIssuerMismatch { delta_id: [u8; 16] },
+
+    /// A presented Capability Delta was outside its temporal
+    /// validity window at `now`.
+    #[error("capability delta {delta_id:?} outside temporal validity")]
+    DeltaTemporal { delta_id: [u8; 16] },
+
+    /// A presented Capability Delta's hybrid signature failed to
+    /// verify against the issuer's pubkeys.
+    #[error("capability delta {delta_id:?} signature failed to verify")]
+    DeltaSignature { delta_id: [u8; 16] },
+
+    // --- Phase 1B.0 Federation Group ---------------------------------
+    /// A presented Federation Group envelope did not decode.
+    #[error("federation group envelope did not decode: {0}")]
+    FederationGroupDecode(CredentialError),
+
+    /// A presented Federation Group was outside its temporal
+    /// validity window at `now`. The group is silently skipped by
+    /// `expand_groups`; this variant exists so a future strict-mode
+    /// caller that wants to error on temporally-invalid groups can
+    /// distinguish "skipped" from "applied" via the verifier's
+    /// outcome.
+    #[error("federation group {group_id:?} outside temporal validity")]
+    FederationGroupTemporal { group_id: [u8; 16] },
+
+    /// A presented Federation Group's hybrid signature failed to
+    /// verify against the group admin's pubkeys. Only fires when
+    /// the admin DID matches a trusted-root entry — the verifier
+    /// silently skips groups whose admin isn't trusted.
+    #[error("federation group {group_id:?} signature failed to verify")]
+    FederationGroupSignature { group_id: [u8; 16] },
 }
 
 // NOTE: there is no `L15Mismatch` variant. L15 (cross-protocol

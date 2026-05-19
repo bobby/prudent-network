@@ -38,18 +38,32 @@
 //! - HTTP fetch of status buckets / DID Documents inside `verify()`.
 //!   The 1A.5 wiremock surface wires the pre-warm steps;
 //!   production-shaped fetch lives in the consumer caller.
-//! - Capability Delta resolution. Phase 1B (or whenever the first
-//!   deployment surfaces a Delta).
 //! - `Rac` (Re-Affirmation Credential) verification. Phase 1B —
 //!   ships with the RAC challenge-response flow.
 //! - Multi-log federation in the Rekor surface. Phase 1D.
+//!
+//! # 1B.0 additions (ADR-0017)
+//!
+//! - Capability Delta consumption in `VerifierInput::active_deltas`,
+//!   applied via `prudent_core::credentials::capability_delta::apply_deltas`
+//!   with `(base ∪ added) \ removed` semantics in `valid_from` order.
+//! - Federation Group transitive expansion in
+//!   `VerifierInput::federation_groups`, applied via
+//!   [`federation::expand_groups`] (one-way declaration).
+//! - [`status::SignedStatusProvider`] wrapper enforcing bucket
+//!   site-signature verify at the provider boundary.
 
 pub mod chain;
 pub mod engine;
 pub mod error;
+pub mod federation;
 pub mod status;
 
 pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 pub use engine::{VerifiedClaim, Verifier, VerifierInput};
 pub use error::VerifierError;
-pub use status::{InMemoryStatusProvider, StatusBucketProvider, StatusError};
+pub use federation::expand_groups;
+pub use status::{
+    InMemoryRawStatusProvider, InMemoryStatusProvider, RawStatusBucketProvider,
+    SignedStatusProvider, StatusBucketProvider, StatusError,
+};
