@@ -107,6 +107,13 @@ futures-util      = { version = "0.3", default-features = false, features = ["st
 # OID4VCI issuer for the user-supplied PIN check (defends against
 # the per-byte timing oracle that `String::eq` exposes).
 subtle            = { version = "2.6", default-features = false }
+# `serde_yaml` powers the Phase 1C Nebula agent's config emitter
+# (Nebula's `nebula-cert sign` consumes YAML). Per-agent feature-gated
+# in `prudent-admission` so the no-default-features lane stays cheap.
+serde_yaml        = { version = "0.9" }
+# `tempfile` provides tmp-dir helpers used by the Phase 1C agents' file-
+# emission tests. Dev-dependency only.
+tempfile          = { version = "3" }
 
 # H. Simulation (dev / cfg(madsim) only)
 madsim            = { version = "0.2.34" }

@@ -1,0 +1,138 @@
+//! Per-member Nebula manifest types — the agent's emission target
+//! (Phase 1C.1 / ADR-0025).
+//!
+//! Each `MemberView` projects to a `NebulaCertManifest` (the
+//! authoritative description of what `nebula-cert sign` should mint
+//! for the member) and zero or more removal markers
+//! (`NebulaRemovalMarker`) on revocation. The operator's deploy
+//! script reads these YAML files and calls `nebula-cert sign`
+//! (mint) / removes the corresponding artifact (revocation).
+//!
+//! # Why a manifest, not a direct `nebula-cert sign` invocation
+//!
+//! `nebula-cert sign` is CLI-only; there is no library API. We
+//! could shell out from inside the agent, but then the agent owns
+//! process lifecycle, error mapping for every flag, and a hard
+//! dependency on `nebula-cert` being on `$PATH`. The manifest
+//! shape decouples projection from invocation: the agent emits the
+//! manifest deterministically (testable with `Vec<u8>` buffers, no
+//! external binaries) and the operator's script is a thin shell
+//! wrapper around `nebula-cert sign -name $name -groups
+//! $(IFS=,;echo "${groups[*]}") -in-pub $pubkey.pub -duration
+//! $duration -out-crt $name.crt`.
+
+use prudent_core::identity::PubkeyThumbprint;
+use serde::{Deserialize, Serialize};
+
+/// One per-member manifest. The agent emits one of these per
+/// recognised member on each `apply_state` call. The operator's
+/// script is responsible for idempotency (writing only if the
+/// content changed; re-invoking `nebula-cert sign` only when
+/// inputs changed).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NebulaCertManifest {
+    /// Nebula cert `Name` field — set to the hex of the member's
+    /// `subject_pubkey_thumbprint` so each cert's subject is the
+    /// stable identity from `ADMISSION.md §3` rather than an
+    /// allocated hostname.
+    pub name: String,
+    /// Hex of the underlying VC's UUIDv7. Lets the operator trace a
+    /// cert back to its issuance event.
+    pub vc_id: String,
+    /// Groups the cert should carry. Projected from capability
+    /// scopes per ADR-0025 §3.
+    pub groups: Vec<String>,
+    /// X25519 public-key bytes (the half of the four-key set Nebula
+    /// uses for noise IK handshakes), hex-encoded so the operator
+    /// can pipe them straight into a `*.pub` file for
+    /// `nebula-cert sign -in-pub`.
+    pub host_pubkey_x25519_hex: String,
+    /// Cert validity in seconds from issuance. Capped per
+    /// `ADMISSION.md §10.1` at 7 days; tightened to the VC's own
+    /// `valid_until - now` if that's shorter.
+    pub duration_secs: u64,
+}
+
+/// Emitted alongside the manifest when a member transitions from
+/// active → revoked between consecutive `apply_state` calls. The
+/// operator's script reads this and removes the corresponding
+/// `*.crt` from Nebula's CA directory (Nebula does not have a CRL
+/// surface; the operational discipline is "short-lived certs +
+/// remove the source files on revocation").
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NebulaRemovalMarker {
+    /// Hex of the revoked member's `subject_pubkey_thumbprint`.
+    pub name: String,
+    /// Wall-clock time (epoch ms) the revocation was observed.
+    pub revoked_at_ms: u64,
+}
+
+impl NebulaCertManifest {
+    /// Filename slug for the manifest: lowercased hex of the
+    /// thumbprint plus the `.yaml` extension.
+    pub fn filename(&self) -> String {
+        format!("{}.yaml", self.name)
+    }
+}
+
+impl NebulaRemovalMarker {
+    /// Filename slug for the removal marker.
+    pub fn filename(&self) -> String {
+        format!("{}.revoked.yaml", self.name)
+    }
+
+    pub fn for_thumbprint(thumbprint: &PubkeyThumbprint, now_ms: u64) -> Self {
+        Self {
+            name: thumbprint_to_hex(thumbprint),
+            revoked_at_ms: now_ms,
+        }
+    }
+}
+
+/// Lowercase hex of a 32-byte thumbprint. Stable encoding used as
+/// the Nebula cert Name AND the manifest filename slug.
+pub fn thumbprint_to_hex(thumbprint: &PubkeyThumbprint) -> String {
+    let mut s = String::with_capacity(64);
+    for b in thumbprint.0.iter() {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_yaml_round_trip() {
+        let m = NebulaCertManifest {
+            name: "aabbccdd".repeat(8),
+            vc_id: "f0f0f0f0".to_string(),
+            groups: vec!["peers".to_string(), "gateways".to_string()],
+            host_pubkey_x25519_hex: "11".repeat(32),
+            duration_secs: 7 * 86_400,
+        };
+        let yaml = serde_yaml::to_string(&m).expect("encode");
+        let back: NebulaCertManifest = serde_yaml::from_str(&yaml).expect("decode");
+        assert_eq!(back, m);
+    }
+
+    #[test]
+    fn removal_marker_yaml_round_trip() {
+        let r = NebulaRemovalMarker {
+            name: "abcd".repeat(16),
+            revoked_at_ms: 1_700_500_000_000,
+        };
+        let yaml = serde_yaml::to_string(&r).expect("encode");
+        let back: NebulaRemovalMarker = serde_yaml::from_str(&yaml).expect("decode");
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn thumbprint_hex_is_lowercase_64_chars() {
+        let t = PubkeyThumbprint([0xFE; 32]);
+        let h = thumbprint_to_hex(&t);
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, "fe".repeat(32));
+    }
+}

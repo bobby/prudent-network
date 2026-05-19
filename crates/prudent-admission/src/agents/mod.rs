@@ -17,6 +17,9 @@
 
 pub mod common;
 
+#[cfg(feature = "agent-nebula")]
+pub mod nebula;
+
 pub use common::{
     Agent, AgentError, AgentState, Clock, FixedClock, MemberView, PollerConfig, RevocationPoller,
     SystemClock, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,

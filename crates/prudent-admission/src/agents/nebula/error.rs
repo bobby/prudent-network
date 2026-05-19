@@ -1,0 +1,32 @@
+//! Discriminated [`NebulaError`] enum (L11).
+
+use super::super::AgentError;
+use thiserror::Error;
+
+/// Errors specific to the Nebula agent. Wraps the cross-cutting
+/// [`AgentError`] for shared variants; carries Nebula-specific
+/// failure modes here.
+#[derive(Debug, Error)]
+pub enum NebulaError {
+    /// Forwarded from the cross-agent surface.
+    #[error("agent error: {0}")]
+    Common(#[from] AgentError),
+
+    /// YAML serialization of a manifest failed. Surfaces if the
+    /// manifest types ever pick up a non-serializable field via a
+    /// refactor.
+    #[error("nebula manifest YAML encode failed: {0}")]
+    YamlEncode(String),
+
+    /// The IO write of a manifest or removal file failed. The
+    /// underlying error gets wrapped here AND in
+    /// [`AgentError::EmitFailed`] from the caller's perspective;
+    /// keeping the Nebula-shape error here lets the per-agent tests
+    /// match against the specific variant.
+    #[error("nebula agent failed to write `{path}`: {source}")]
+    WriteFailed {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+}

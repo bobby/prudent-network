@@ -16,6 +16,8 @@ path = "src/lib.rs"
 # round-tripping through Rekor. Workspace-pinned (zeroize ON per L10
 # discipline).
 sha2 = { workspace = true, features = ["default"] }
+# Tempdir helpers for Phase 1C agent file-emission tests.
+tempfile = { workspace = true }
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the
 # `run_loop_reads_supplied_clock_not_wall_clock` test under the
 # non-madsim lane. Under madsim, the `#[madsim::test]` macro takes
@@ -28,9 +30,11 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
-# Phase 1C consumer-agent features (placeholders for now; the modules
-# are empty until their respective sub-batches land).
-agent-nebula     = []
+# Phase 1C consumer-agent features. Each per-agent module under
+# `prudent_admission::agents` is gated by its own feature so the
+# `--no-default-features` lane (L22) confirms each compiles in
+# isolation.
+agent-nebula     = ["dep:serde_yaml"]
 agent-yggdrasil  = []
 agent-meshcore   = []
 agent-tor        = []
@@ -79,6 +83,9 @@ sha2            = { workspace = true, features = ["default"] }
 # Constant-time PIN comparison for the OID4VCI pre-auth code flow
 # (defends against the per-byte timing oracle that `String::eq` exposes).
 subtle          = { workspace = true }
+# `serde_yaml` is the Nebula agent's config emitter (gated by
+# `agent-nebula` feature so the no-default-features lane stays cheap).
+serde_yaml      = { workspace = true, optional = true }
 
 # `tokio` is needed at runtime for async HTTP (reqwest) + the verifier's
 # async surface. Cfg-split to match the prudent-sim pattern (ADR-0007)
