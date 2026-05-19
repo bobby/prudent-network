@@ -66,12 +66,5 @@ pub mod disaster;
 
 pub mod issuer;
 
-/// Consumer-agent drivers, each feature-gated (Phase 1C).
-pub mod agents {
-    // TODO(Phase 1C / ADR-0003 §"Decision" / §"Grouping rationale"):
-    // each agent is a module under here, gated by its own feature:
-    // - `agents::nebula` (feature `agent-nebula`) — Nebula CA driver
-    // - `agents::yggdrasil` (feature `agent-yggdrasil`) — allowlist
-    // - `agents::meshcore` (feature `agent-meshcore`) — LoRa PSK rotation
-    // - `agents::tor` (feature `agent-tor`) — v3 client auth keys
-}
+/// Consumer-agent drivers, each feature-gated (Phase 1C / ADR-0024).
+pub mod agents;

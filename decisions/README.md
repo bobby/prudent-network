@@ -66,3 +66,4 @@ Sections (omit if N/A):
 | [0021](ADR-0021-disaster-wire-types.md) | Disaster Mode wire types + officer quorum + log chain (Phase 1B.4) | Accepted | 2026-05-19 |
 | [0022](ADR-0022-disaster-issuance-and-walt-id-gate.md) | Disaster Mode issuance + verifier acceptance + walt.id interop gate (Phase 1B.5 close-out) | Accepted | 2026-05-19 |
 | [0023](ADR-0023-phase-1b-review-followups.md) | Phase 1B.3–1B.5 review follow-ups (domain separation, site_root_sig, verifier auth, atomic log append) | Accepted | 2026-05-19 |
+| [0024](ADR-0024-agents-trait-and-poller.md) | Agents module scaffold: `Agent` trait + `RevocationPoller` (Phase 1C.0) | Accepted | 2026-05-19 |
