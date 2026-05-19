@@ -35,7 +35,7 @@ default = []
 # `--no-default-features` lane (L22) confirms each compiles in
 # isolation.
 agent-nebula     = ["dep:serde_yaml"]
-agent-yggdrasil  = []
+agent-yggdrasil  = []  # serde_json is already a regular dep; no extra wiring
 agent-meshcore   = []
 agent-tor        = []
 
