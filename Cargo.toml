@@ -54,6 +54,11 @@ rand_core         = { version = "0.10.1", default-features = false }
 # non-deterministic inputs are caller-supplied; tests get a seeded
 # ChaCha20Rng for reproducibility, production gets OsRng).
 rand_chacha       = { version = "0.10", default-features = false }
+# `base32` is the Tor v3 agent's encoding for the `descriptor:x25519:`
+# auth-client file format (Tor uses RFC 4648 base32, uppercase, no
+# padding). Feature-gated under `agent-tor` so the no-default-features
+# lane stays cheap.
+base32            = { version = "0.5" }
 
 # C. Post-quantum crypto (zeroize ON; ml-dsa AND ml-kem pinned EXACT — see §3)
 # ml-kem is exact-pinned because the `Seed` representation (a 64-byte

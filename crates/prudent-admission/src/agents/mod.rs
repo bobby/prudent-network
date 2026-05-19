@@ -26,6 +26,9 @@ pub mod yggdrasil;
 #[cfg(feature = "agent-meshcore")]
 pub mod meshcore;
 
+#[cfg(feature = "agent-tor")]
+pub mod tor;
+
 pub use common::{
     hex_lower, write_atomic, Agent, AgentError, AgentState, Clock, FixedClock, MemberView,
     PollerConfig, RevocationPoller, SystemClock, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,
