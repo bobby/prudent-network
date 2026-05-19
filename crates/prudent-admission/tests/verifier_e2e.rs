@@ -237,7 +237,7 @@ fn build_chain_link(
         payload,
         signature: sig,
     };
-    ChainLink { tc, envelope }
+    ChainLink { envelope }
 }
 
 /// One bucket at `url` whose bitstring marks each index in
@@ -337,8 +337,9 @@ fn accepts_happy_path_direct_trusted_root() {
 }
 
 #[test]
-fn accepts_happy_path_two_hop_chain() {
-    // Root A trusts B (chain hop 1); B issued the credential.
+fn accepts_happy_path_one_hop_chain() {
+    // Trusted root A, one chain link A→B (the issuer). One real
+    // chain hop, plus the implicit direct-trust at the root.
     let root = Party::new(0x30, "root.example");
     let chain_b = Party::new(0x40, "chain-b.example");
     let subject = Party::new(0x50, "subject2.example");
@@ -380,7 +381,6 @@ fn accepts_happy_path_two_hop_chain() {
         VALID_UNTIL,
     )];
     let req = Scope::admission("audit.read").unwrap();
-    let _ = envelope.clone(); // exercised below
     let verified = verifier
         .verify(VerifierInput {
             envelope,
@@ -388,12 +388,72 @@ fn accepts_happy_path_two_hop_chain() {
             required_capability: req.clone(),
             now_ms: NOW_MS,
         })
-        .expect("two-hop verify");
+        .expect("one-hop verify");
     assert_eq!(verified.issuer, chain_b.did);
     assert!(verified.effective_capabilities.contains(&req));
     // chain restricted to caps_vc ∩ caps_ab = caps_vc
     assert_eq!(verified.effective_capabilities, caps_vc);
-    let _ = vc;
+}
+
+#[test]
+fn accepts_happy_path_two_hop_chain_a_b_c() {
+    // Genuine A→B→C chain: A is the trusted root, B is a delegate
+    // Site, C is the credential issuer. Exercises the prior-subject-
+    // keys carry-forward inside the walker (B's keys flow from
+    // hop-1 into hop-2's signature verification).
+    let root_a = Party::new(0x31, "a.example");
+    let site_b = Party::new(0x41, "b.example");
+    let issuer_c = Party::new(0x51, "c.example");
+    let subject = Party::new(0x61, "subj.example");
+
+    let caps_ab = ScopeSet::from_strings(["mesh.peer", "audit.read", "service.host"]).unwrap();
+    let caps_bc = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+    let caps_vc = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+    let bucket_url = "https://c.example/status/0.cbor";
+
+    let (vc, envelope) = build_vc(
+        &subject,
+        &issuer_c,
+        caps_vc.clone(),
+        bucket_url,
+        11,
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    warm_sth(
+        &sth_cache,
+        vc.transparency_proof.sth_ref.root_hash,
+        NOW_MS / 1000,
+    );
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(bucket_url, make_bucket(&issuer_c, 128, &[]));
+
+    // Hop 1: A→B with caps_ab. Hop 2: B→C with caps_bc ⊆ caps_ab.
+    let l_ab = build_chain_link(&root_a, &site_b, caps_ab, VALID_FROM, VALID_UNTIL);
+    let l_bc = build_chain_link(&site_b, &issuer_c, caps_bc.clone(), VALID_FROM, VALID_UNTIL);
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: root_a.did.clone(),
+            root_pubkeys: root_a.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("audit.read").unwrap();
+    let verified = verifier
+        .verify(VerifierInput {
+            envelope,
+            chain: vec![l_ab, l_bc],
+            required_capability: req.clone(),
+            now_ms: NOW_MS,
+        })
+        .expect("A→B→C verify");
+    assert_eq!(verified.issuer, issuer_c.did);
+    assert!(verified.effective_capabilities.contains(&req));
+    // Effective = (B→C tail caps) ∩ (vc caps) = caps_bc ∩ caps_vc = caps_vc.
+    assert_eq!(verified.effective_capabilities, caps_vc);
 }
 
 // --- attack scenarios (negative paths) ----------------------------------
@@ -752,4 +812,303 @@ fn rejects_envelope_bytes_corrupted_via_payload_mutation() {
         | Err(VerifierError::HybridVerify(_)) => {}
         other => panic!("expected decode or hybrid-verify rejection, got {other:?}"),
     }
+}
+
+// --- chain-walker coverage added by the post-d6b7bd5 review --------------
+
+/// **Critical-review regression test.** With the prior typed-`tc`-
+/// in-`ChainLink` API, a presenter could pair a real
+/// `(envelope, sig)` from one hop with a fabricated typed TC and
+/// have the walker authorise against the fabricated values. The
+/// follow-up commit drops the typed `tc` field and re-decodes the
+/// TC from the signed envelope — this test wires a chain hop whose
+/// signature is by an attacker (not by the trusted root), so the
+/// signature check (which now reads its caps / pubkeys from the
+/// decoded signed bytes) must reject with `ChainSignature` rather
+/// than authorise the attacker's claimed scope.
+#[test]
+fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
+    let root_a = Party::new(0x71, "ar.example");
+    let site_b = Party::new(0x81, "br.example");
+    let attacker = Party::new(0x91, "attacker.example");
+    let subject = Party::new(0xA1, "subjr.example");
+    let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let bucket_url = "https://br.example/status/0.cbor";
+
+    let (vc, envelope) = build_vc(
+        &subject,
+        &site_b,
+        caps.clone(),
+        bucket_url,
+        13,
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    warm_sth(
+        &sth_cache,
+        vc.transparency_proof.sth_ref.root_hash,
+        NOW_MS / 1000,
+    );
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+
+    // The "spoof" chain link claims issuer = root_a (the trusted
+    // root) and grants caps to site_b, but is signed by the
+    // ATTACKER, not by root_a. The walker decodes the TC from the
+    // signed bytes — issuer reads as root_a → trusted-root lookup
+    // succeeds → then signature is verified against root_a's
+    // pubkeys but was actually produced by the attacker → reject.
+    let spoof_tc = XSiteTC {
+        tc_id: [0xAA; 16],
+        issuer: root_a.did.clone(),
+        subject: site_b.did.clone(),
+        subject_root_pubkeys: site_b.bytes.clone(),
+        recognised_capabilities: caps,
+        valid_from: VALID_FROM,
+        valid_until: VALID_UNTIL,
+        status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
+        transparency_proof: InclusionProof {
+            log_id: [LOG_BYTE; 32],
+            log_index: 0,
+            merkle_path: vec![],
+            sth_ref: SthRef {
+                tree_size: 1,
+                root_hash: [0u8; 32],
+                timestamp: NOW_MS,
+                sig: vec![],
+            },
+        },
+    };
+    let spoof_payload = spoof_tc.encode_payload();
+    let spoof_sig = sign_hybrid_44(
+        &attacker.secret.ed25519,
+        &attacker.secret.mldsa,
+        &spoof_payload,
+    );
+    let spoof_link = ChainLink {
+        envelope: HybridEnvelope44 {
+            payload: spoof_payload,
+            signature: spoof_sig,
+        },
+    };
+
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: root_a.did.clone(),
+            root_pubkeys: root_a.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = verifier.verify(VerifierInput {
+        envelope,
+        chain: vec![spoof_link],
+        required_capability: req,
+        now_ms: NOW_MS,
+    });
+    assert!(matches!(res, Err(VerifierError::ChainSignature { hop: 0 })));
+}
+
+#[test]
+fn rejects_chain_link_outside_temporal_validity() {
+    // A→B hop expired before NOW_MS — surfaces as ChainTemporal.
+    let root_a = Party::new(0x72, "at.example");
+    let site_b = Party::new(0x82, "bt.example");
+    let subject = Party::new(0xA2, "subjt.example");
+    let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let bucket_url = "https://bt.example/status/0.cbor";
+
+    let (vc, envelope) = build_vc(
+        &subject,
+        &site_b,
+        caps.clone(),
+        bucket_url,
+        14,
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    warm_sth(
+        &sth_cache,
+        vc.transparency_proof.sth_ref.root_hash,
+        NOW_MS / 1000,
+    );
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+
+    // Expired chain hop: valid_until before NOW_MS.
+    let link = build_chain_link(&root_a, &site_b, caps, VALID_FROM, NOW_MS - 1);
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: root_a.did.clone(),
+            root_pubkeys: root_a.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = verifier.verify(VerifierInput {
+        envelope,
+        chain: vec![link],
+        required_capability: req,
+        now_ms: NOW_MS,
+    });
+    assert!(matches!(res, Err(VerifierError::ChainTemporal { hop: 0 })));
+}
+
+#[test]
+fn rejects_chain_link_garbage_envelope_payload() {
+    // A chain link whose envelope payload is not a decodable XSiteTC
+    // surfaces as ChainDecode with the hop tagged.
+    let root_a = Party::new(0x73, "ad.example");
+    let subject = Party::new(0xA3, "subjd.example");
+    let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let bucket_url = "https://ad.example/status/0.cbor";
+
+    let (vc, envelope) = build_vc(
+        &subject,
+        &root_a,
+        caps,
+        bucket_url,
+        15,
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    warm_sth(
+        &sth_cache,
+        vc.transparency_proof.sth_ref.root_hash,
+        NOW_MS / 1000,
+    );
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(bucket_url, make_bucket(&root_a, 128, &[]));
+
+    // Build a "chain link" whose payload is garbage. Sign it with
+    // root_a's keys so the failure is strictly the decode step,
+    // not the signature step.
+    let garbage_payload = b"this is not a TC".to_vec();
+    let sig = sign_hybrid_44(
+        &root_a.secret.ed25519,
+        &root_a.secret.mldsa,
+        &garbage_payload,
+    );
+    let garbage_link = ChainLink {
+        envelope: HybridEnvelope44 {
+            payload: garbage_payload,
+            signature: sig,
+        },
+    };
+
+    let other_root = Party::new(0xFF, "elsewhere.example");
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: other_root.did.clone(),
+            root_pubkeys: other_root.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = verifier.verify(VerifierInput {
+        envelope,
+        chain: vec![garbage_link],
+        required_capability: req,
+        now_ms: NOW_MS,
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::ChainDecode { hop: 0, .. })
+    ));
+}
+
+#[test]
+fn rejects_issuer_pubkeys_unauthenticated_when_trusted_root_pubkey_buffer_malformed() {
+    // Construct a TrustedRoot whose ML-DSA pubkey buffer is the
+    // wrong length. The credential decode + temporal + chain skip
+    // all pass; engine step 5 tries to verify the hybrid sig against
+    // the malformed pubkey, which fails at pubkey-buffer-decode —
+    // surfaced as IssuerPubkeysUnauthenticated, not HybridVerify
+    // (per L11: "we don't recognise these keys" ≠ "math didn't add
+    // up").
+    let w = World::happy();
+    let bad_root_pubkeys = prudent_core::identity::KeySetBytes {
+        ed25519: w.issuer.bytes.ed25519,
+        mldsa: vec![0u8; 10], // wrong length
+        x25519: w.issuer.bytes.x25519,
+        mlkem: w.issuer.bytes.mlkem.clone(),
+    };
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: w.issuer.did.clone(),
+            root_pubkeys: bad_root_pubkeys,
+        }],
+        w.status.clone() as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        w.sth_cache.clone() as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = verifier.verify(VerifierInput {
+        envelope: w.envelope.clone(),
+        chain: vec![],
+        required_capability: req,
+        now_ms: NOW_MS,
+    });
+    assert!(matches!(
+        res,
+        Err(VerifierError::IssuerPubkeysUnauthenticated)
+    ));
+}
+
+#[test]
+fn rejects_chain_too_long() {
+    // A chain longer than MAX_CHAIN_HOPS is bounded at the L7 cap.
+    use prudent_admission::verifier::chain::MAX_CHAIN_HOPS;
+    let root_a = Party::new(0x74, "ax.example");
+    let site_b = Party::new(0x84, "bx.example");
+    let subject = Party::new(0xA4, "subjx.example");
+    let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let bucket_url = "https://bx.example/status/0.cbor";
+
+    let (vc, envelope) = build_vc(
+        &subject,
+        &site_b,
+        caps.clone(),
+        bucket_url,
+        16,
+        VALID_FROM,
+        VALID_UNTIL,
+    );
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    warm_sth(
+        &sth_cache,
+        vc.transparency_proof.sth_ref.root_hash,
+        NOW_MS / 1000,
+    );
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+
+    let link = build_chain_link(&root_a, &site_b, caps, VALID_FROM, VALID_UNTIL);
+    let oversize_chain: Vec<ChainLink> = std::iter::repeat_n(link, MAX_CHAIN_HOPS + 1).collect();
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: root_a.did.clone(),
+            root_pubkeys: root_a.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    );
+    let req = Scope::admission("mesh.peer").unwrap();
+    let res = verifier.verify(VerifierInput {
+        envelope,
+        chain: oversize_chain,
+        required_capability: req,
+        now_ms: NOW_MS,
+    });
+    assert!(matches!(res, Err(VerifierError::ChainTooLong(_))));
 }

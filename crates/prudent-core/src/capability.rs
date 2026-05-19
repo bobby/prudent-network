@@ -250,6 +250,25 @@ impl ScopeSet {
         }
         Self { scopes: out }
     }
+
+    /// Intersection of two scope sets. Used by the verifier when a
+    /// credential is admitted via an X-Site TC chain: the effective
+    /// capabilities are `chain_caps ∩ vc_caps` (a credential cannot
+    /// grant more than the chain recognises, AND a chain cannot
+    /// grant capabilities the credential didn't claim).
+    ///
+    /// Both inputs satisfy the L7 cap (≤ `MAX_SCOPES_PER_SET`); the
+    /// intersection cannot exceed either, so it is also valid by
+    /// construction — no allocation-from-strings round trip needed.
+    pub fn intersect(&self, other: &ScopeSet) -> Self {
+        let scopes = self
+            .scopes
+            .iter()
+            .filter(|s| other.contains(s))
+            .cloned()
+            .collect();
+        Self { scopes }
+    }
 }
 
 impl Default for ScopeSet {
@@ -352,5 +371,37 @@ mod tests {
         let any = ScopeSet::from_strings(["mesh.peer"]).unwrap();
         assert!(empty.is_subset_of(&any));
         assert!(empty.is_subset_of(&ScopeSet::new()));
+    }
+
+    #[test]
+    fn scope_set_intersect_keeps_common_elements_only() {
+        let a = ScopeSet::from_strings(["mesh.peer", "audit.read", "service.host"]).unwrap();
+        let b = ScopeSet::from_strings(["audit.read", "admin.site", "mesh.peer"]).unwrap();
+        let i = a.intersect(&b);
+        assert_eq!(i.len(), 2);
+        assert!(i.contains(&"mesh.peer".parse().unwrap()));
+        assert!(i.contains(&"audit.read".parse().unwrap()));
+        assert!(!i.contains(&"admin.site".parse().unwrap()));
+        assert!(!i.contains(&"service.host".parse().unwrap()));
+    }
+
+    #[test]
+    fn scope_set_intersect_with_disjoint_is_empty() {
+        let a = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let b = ScopeSet::from_strings(["admin.site"]).unwrap();
+        assert!(a.intersect(&b).is_empty());
+    }
+
+    #[test]
+    fn scope_set_intersect_preserves_self_order() {
+        // Order of self determines order in result — convenient for
+        // deterministic test assertions.
+        let a = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let b = ScopeSet::from_strings(["audit.read", "mesh.peer"]).unwrap();
+        let i = a.intersect(&b);
+        assert_eq!(
+            i.as_slice(),
+            &["mesh.peer".parse().unwrap(), "audit.read".parse().unwrap(),][..]
+        );
     }
 }

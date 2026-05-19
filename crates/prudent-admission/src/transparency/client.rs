@@ -21,14 +21,13 @@
 //!   This is the synchronous, deterministic surface the verifier
 //!   (1A.5) calls; it does not perform HTTP.
 //! - `MAX_RESPONSE_BYTES`, `RESPONSE_TIMEOUT_SECS` — the L7 caps used
-//!   when an HTTP fetch is performed (currently only the
-//!   `fetch_signed_checkpoint` + `refresh_sth` paths exercise them).
-//! - `fetch_signed_checkpoint` — fetch the log's latest signed
-//!   checkpoint over HTTPS, verify the note signature, return a
-//!   `SignedCheckpoint`. Used by the verifier when the cache is cold
-//!   or stale.
-//! - `refresh_sth` — convenience: fetch + advance the cache in one
-//!   call, surfacing both transport and cache-monotonic errors.
+//!   by `refresh_sth` (the only HTTP-bearing path on the client
+//!   today).
+//! - `ingest_checkpoint` — synchronous: signature-verify a raw
+//!   checkpoint note (with optional `expected_origin` pin) and
+//!   advance the cache. Used by wiremock-driven tests in 1A.5.
+//! - `refresh_sth` — async: fetch + ingest in one call, with a
+//!   bounded-streaming response-body cap.
 //!
 //! # What does NOT live here (deferred)
 //!

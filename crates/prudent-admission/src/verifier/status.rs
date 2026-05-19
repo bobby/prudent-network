@@ -32,10 +32,25 @@ pub enum StatusError {
 /// Implementations choose their own caching strategy. The verifier
 /// calls `fetch` once per `(bucket_url)` per `verify()` call; the
 /// provider is responsible for any cross-call caching.
+///
+/// # Implementor contract — MUST verify bucket signature
+///
+/// The verifier engine consumes the returned [`StatusListBucket`]
+/// **without re-verifying its signature**. Every implementation of
+/// `fetch` MUST authenticate the bucket against the issuer's
+/// published status-list verifier key before returning it. A
+/// provider that returns an unauthenticated bucket lets a network
+/// attacker forge revocation state. The in-tree
+/// [`InMemoryStatusProvider`] is exempt only because it's a test
+/// injection point — its callers control bucket provenance.
+///
+/// A future `SignedStatusProvider` wrapper (Phase 1B) may enforce
+/// this at the type system level for production deployments. For
+/// now, the contract is documented and the engine depends on it.
 pub trait StatusBucketProvider: Send + Sync {
     /// Resolve `bucket_url` → typed `StatusListBucket`. The provider
-    /// is responsible for HTTP fetch + size cap + signature
-    /// verification before returning.
+    /// MUST have verified the bucket's signature before returning;
+    /// see the trait-level "Implementor contract" note.
     fn fetch(&self, bucket_url: &str) -> Result<StatusListBucket, StatusError>;
 }
 

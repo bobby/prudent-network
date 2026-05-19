@@ -22,6 +22,17 @@
 //! intersection equals the final hop's set, but expressing it that
 //! way keeps the contract explicit.)
 //!
+//! # Binding discipline
+//!
+//! Every authorisation-relevant field (`issuer`, `subject`,
+//! `recognised_capabilities`, `subject_root_pubkeys`, `valid_from`,
+//! `valid_until`) is decoded from the hop's *signed envelope
+//! payload*, NOT taken from a caller-supplied typed value. A
+//! presenter cannot pair a real `(envelope, sig)` from one X-Site
+//! TC with a fabricated typed TC and have the walker authorise
+//! against the fabricated values — the walker re-decodes the TC
+//! from the bytes the signature actually covers.
+//!
 //! # What this walker does NOT do
 //!
 //! - **No transparency-proof verification on each TC.** Each TC
@@ -42,6 +53,14 @@ use prudent_core::identity::KeySetBytes;
 
 use super::error::VerifierError;
 
+/// Maximum number of hops the chain walker will iterate. L7 cap on
+/// caller-controlled iteration cost. Mirrors
+/// `prudent_core::credentials::MAX_MERKLE_PATH_LEN` for the same
+/// rationale (a single Site's federation depth in any realistic
+/// deployment is < 8; 32 leaves room for unusual topologies while
+/// bounding adversarial cost).
+pub const MAX_CHAIN_HOPS: usize = 32;
+
 /// A trusted-root entry: a Site DID + that Site's hybrid root keys.
 /// The verifier is constructed with a `Vec<TrustedRoot>` — the set
 /// of Sites whose root keys it accepts as chain anchors.
@@ -51,13 +70,26 @@ pub struct TrustedRoot {
     pub root_pubkeys: KeySetBytes,
 }
 
-/// One link of an X-Site TC chain, paired with the envelope it was
-/// presented inside so the signature verifier can re-check the
-/// hybrid sig over the original payload bytes.
+/// One link of an X-Site TC chain: the signed envelope.
+///
+/// The walker re-decodes the typed `XSiteTC` from the envelope's
+/// payload on every walk. Earlier revisions of this type also
+/// carried a `tc: XSiteTC` field; that was dropped because a caller
+/// could pair a real `(envelope, sig)` with a fabricated typed TC,
+/// and the walker would use the fabricated values for composition /
+/// L8 / pubkey-carry-forward decisions while the signature check
+/// passed against the unrelated envelope. Decoding the TC from the
+/// signed bytes is the only correct discipline.
 #[derive(Clone, Debug)]
 pub struct ChainLink {
-    pub tc: XSiteTC,
     pub envelope: HybridEnvelope44,
+}
+
+impl ChainLink {
+    /// Convenience: construct a link from an envelope.
+    pub fn new(envelope: HybridEnvelope44) -> Self {
+        Self { envelope }
+    }
 }
 
 /// Result of a successful chain walk: the cumulative recognised
@@ -77,8 +109,13 @@ pub struct ChainOutcome {
     pub issuer: DidUri,
 }
 
-/// Walk the chain. `now` is epoch milliseconds (credential validity
-/// is in ms per `ADMISSION.md §3.2`).
+/// Walk the chain. `now_ms` is epoch milliseconds (credential
+/// validity is in ms per `ADMISSION.md §3.2`).
+///
+/// All authorisation-relevant fields are decoded from each hop's
+/// signed envelope payload — the walker does not trust any
+/// caller-supplied typed representation of a TC. See the binding-
+/// discipline note in the module docstring.
 pub fn walk_chain(
     chain: &[ChainLink],
     trusted_roots: &[TrustedRoot],
@@ -89,72 +126,92 @@ pub fn walk_chain(
             "empty chain presented".to_string(),
         ));
     }
+    if chain.len() > MAX_CHAIN_HOPS {
+        return Err(VerifierError::ChainTooLong(chain.len()));
+    }
 
-    // Step 1: the first hop's issuer must be a trusted root, and the
-    // first hop's signature must verify against that root's pubkeys.
+    // Decode the first hop FROM ITS SIGNED ENVELOPE so we can name
+    // its issuer to look up the trusted-root entry. (The decode
+    // also re-runs L4 / L7 envelope discipline on the bytes.)
+    let first_tc = decode_link(&chain[0], 0)?;
     let root = trusted_roots
         .iter()
-        .find(|r| r.site == chain[0].tc.issuer)
+        .find(|r| r.site == first_tc.issuer)
         .ok_or_else(|| {
             VerifierError::ChainBreak(format!(
                 "first hop issuer {} not in trusted-root set",
-                chain[0].tc.issuer.as_str()
+                first_tc.issuer.as_str()
             ))
         })?;
 
     let mut prior_subject_pubkeys: KeySetBytes = root.root_pubkeys.clone();
+    let mut prior_tc: Option<XSiteTC> = None;
+    let mut tail_tc: Option<XSiteTC> = None;
 
     for (idx, link) in chain.iter().enumerate() {
+        // Re-decode each hop from the signed envelope. (At idx==0
+        // we've decoded once above to find the issuer; re-decoding
+        // is cheap and keeps the loop body uniform.)
+        let tc = decode_link(link, idx)?;
+
         // Temporal.
-        if now_ms < link.tc.valid_from || now_ms > link.tc.valid_until {
+        if now_ms < tc.valid_from || now_ms > tc.valid_until {
             return Err(VerifierError::ChainTemporal { hop: idx });
         }
 
         // Composition: issuer of this hop must equal the prior hop's
         // subject. (Skip the very first hop; we handled it via the
         // trusted-root lookup.)
-        if idx > 0 && link.tc.issuer != chain[idx - 1].tc.subject {
-            return Err(VerifierError::ChainDiscontinuity { hop: idx });
+        if let Some(prior) = &prior_tc {
+            if tc.issuer != prior.subject {
+                return Err(VerifierError::ChainDiscontinuity { hop: idx });
+            }
         }
 
-        // Signature.
-        verify_hop_signature(link, &prior_subject_pubkeys, idx)?;
+        // Signature. The bytes signed are the envelope's payload,
+        // which is what we decoded `tc` from — so the signed bytes
+        // and the authorisation-relevant typed fields are guaranteed
+        // to agree.
+        verify_hybrid_44_bytes(
+            &prior_subject_pubkeys.ed25519,
+            &prior_subject_pubkeys.mldsa,
+            &link.envelope.payload,
+            &link.envelope.signature,
+        )
+        .map_err(|_| VerifierError::ChainSignature { hop: idx })?;
 
         // L8 capability subset: for hop ≥ 1, recognised_capabilities
         // must be a subset of the prior hop's recognised_capabilities.
-        if idx > 0 {
-            let prior_caps = &chain[idx - 1].tc.recognised_capabilities;
-            if !link.tc.recognised_capabilities.is_subset_of(prior_caps) {
+        if let Some(prior) = &prior_tc {
+            if !tc
+                .recognised_capabilities
+                .is_subset_of(&prior.recognised_capabilities)
+            {
                 return Err(VerifierError::L8SubsetViolation { hop: idx });
             }
         }
 
         // Carry forward this hop's subject_root_pubkeys as the
         // signing authority for the next hop.
-        prior_subject_pubkeys = link.tc.subject_root_pubkeys.clone();
+        prior_subject_pubkeys = tc.subject_root_pubkeys.clone();
+        prior_tc = Some(tc.clone());
+        tail_tc = Some(tc);
     }
 
-    let tail = chain.last().expect("chain non-empty guard above");
+    let tail = tail_tc.expect("chain non-empty guard above");
     Ok(ChainOutcome {
-        effective_capabilities: tail.tc.recognised_capabilities.clone(),
-        issuer_root_pubkeys: tail.tc.subject_root_pubkeys.clone(),
-        issuer: tail.tc.subject.clone(),
+        effective_capabilities: tail.recognised_capabilities,
+        issuer_root_pubkeys: tail.subject_root_pubkeys,
+        issuer: tail.subject,
     })
 }
 
-fn verify_hop_signature(
-    link: &ChainLink,
-    signer_pubkeys: &KeySetBytes,
-    hop: usize,
-) -> Result<(), VerifierError> {
-    verify_hybrid_44_bytes(
-        &signer_pubkeys.ed25519,
-        &signer_pubkeys.mldsa,
-        &link.envelope.payload,
-        &link.envelope.signature,
-    )
-    .map_err(|_| VerifierError::ChainSignature { hop })?;
-    Ok(())
+/// Decode a single hop's typed TC from its signed envelope. Wraps
+/// the underlying credential decode error in a hop-tagged
+/// [`VerifierError::ChainDecode`] for L11 visibility.
+fn decode_link(link: &ChainLink, hop: usize) -> Result<XSiteTC, VerifierError> {
+    XSiteTC::decode_from_envelope(&link.envelope)
+        .map_err(|source| VerifierError::ChainDecode { hop, source })
 }
 
 #[cfg(test)]
@@ -179,14 +236,14 @@ mod tests {
         }
     }
 
-    fn build_tc(
+    fn build_link(
         issuer: &str,
         subject: &str,
         subject_keys: &KeySetBytes,
         caps: ScopeSet,
         valid_until: u64,
         signer: &SecretKeyBundle,
-    ) -> ChainLink {
+    ) -> (ChainLink, XSiteTC) {
         let tc = XSiteTC {
             tc_id: [0u8; 16],
             issuer: DidUri::new(issuer).unwrap(),
@@ -204,7 +261,7 @@ mod tests {
             payload,
             signature: sig,
         };
-        ChainLink { tc, envelope }
+        (ChainLink { envelope }, tc)
     }
 
     fn site(seed: u8) -> (DidUri, KeySetTyped, SecretKeyBundle, KeySetBytes) {
@@ -228,11 +285,32 @@ mod tests {
     }
 
     #[test]
+    fn oversize_chain_rejected_with_cap_discriminator() {
+        // Build a fake chain of MAX_CHAIN_HOPS + 1 links. The link
+        // contents don't matter — the cap check fires before decode.
+        let (did_a, _t_a, sec_a, keys_a) = site(0xAA);
+        let (did_b, _t_b, _sec_b, keys_b) = site(0xBB);
+        let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let (link, _) = build_link(
+            did_a.as_str(),
+            did_b.as_str(),
+            &keys_b,
+            caps,
+            1_800_000_000_000,
+            &sec_a,
+        );
+        let chain: Vec<ChainLink> = std::iter::repeat_n(link, MAX_CHAIN_HOPS + 1).collect();
+        let err =
+            walk_chain(&chain, &[trusted_root(&did_a, &keys_a)], 1_700_500_000_000).unwrap_err();
+        assert!(matches!(err, VerifierError::ChainTooLong(n) if n == MAX_CHAIN_HOPS + 1));
+    }
+
+    #[test]
     fn single_hop_chain_terminates_at_trusted_root() {
         let (did_a, _t_a, sec_a, keys_a) = site(0xA1);
         let (did_b, _t_b, _sec_b, keys_b) = site(0xB2);
         let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-        let link = build_tc(
+        let (link, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -255,7 +333,7 @@ mod tests {
         let (did_c, _t_c, _sec_c, keys_c) = site(0x30);
         let caps_ab = ScopeSet::from_strings(["mesh.peer", "audit.read", "service.host"]).unwrap();
         let caps_bc = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
-        let l_ab = build_tc(
+        let (l_ab, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -263,7 +341,7 @@ mod tests {
             1_800_000_000_000,
             &sec_a,
         );
-        let l_bc = build_tc(
+        let (l_bc, _) = build_link(
             did_b.as_str(),
             did_c.as_str(),
             &keys_c,
@@ -290,7 +368,7 @@ mod tests {
         let caps_ab = ScopeSet::from_strings(["mesh.peer"]).unwrap();
         // Widens scope — B grants C "admin.site" which A never gave B.
         let caps_bc = ScopeSet::from_strings(["mesh.peer", "admin.site"]).unwrap();
-        let l_ab = build_tc(
+        let (l_ab, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -298,7 +376,7 @@ mod tests {
             1_800_000_000_000,
             &sec_a,
         );
-        let l_bc = build_tc(
+        let (l_bc, _) = build_link(
             did_b.as_str(),
             did_c.as_str(),
             &keys_c,
@@ -322,7 +400,7 @@ mod tests {
         let (did_b, _, _, keys_b) = site(0x80);
         let (did_c, _, _, keys_c) = site(0x90); // unrelated trusted root
         let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-        let link = build_tc(
+        let (link, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -342,7 +420,7 @@ mod tests {
         let (did_c, _, sec_c, _keys_c) = site(0xC0);
         let (did_d, _, _, keys_d) = site(0xD0);
         let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-        let l_ab = build_tc(
+        let (l_ab, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -350,10 +428,10 @@ mod tests {
             1_800_000_000_000,
             &sec_a,
         );
-        // Discontinuity: hop 2 says issuer = C (not B). We need C to
-        // actually sign so the signature step is the discontinuity
-        // failure path, not the signature path.
-        let l_cd = build_tc(
+        // Discontinuity: hop 2 says issuer = C (not B). C signs its
+        // own envelope so the signature check passes; the failure is
+        // strictly the composition step.
+        let (l_cd, _) = build_link(
             did_c.as_str(),
             did_d.as_str(),
             &keys_d,
@@ -375,7 +453,7 @@ mod tests {
         let (did_a, _, sec_a, keys_a) = site(0x11);
         let (did_b, _, _, keys_b) = site(0x22);
         let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-        let link = build_tc(
+        let (link, _) = build_link(
             did_a.as_str(),
             did_b.as_str(),
             &keys_b,
@@ -392,26 +470,70 @@ mod tests {
         assert!(matches!(err, VerifierError::ChainTemporal { hop: 0 }));
     }
 
+    /// Adversarial test: a presenter substitutes the envelope from a
+    /// legitimate hop with envelope bytes signed under
+    /// **different** keys. The composition / L8 / pubkey-carry-
+    /// forward decisions are made against the decoded TC inside
+    /// those substituted bytes, but the signature must verify
+    /// against the *prior hop's* `subject_root_pubkeys`. Without
+    /// the binding discipline (typed `tc` separate from envelope)
+    /// a presenter could fake authorisation; with the discipline,
+    /// the substitution must be detected by signature failure.
     #[test]
-    fn chain_rejects_bad_signature() {
-        let (did_a, _, _sec_a, keys_a) = site(0x33);
-        let (_did_b, _, _, keys_b) = site(0x44);
-        let (_did_x, _, sec_x, _keys_x) = site(0x55); // forger
+    fn chain_rejects_substituted_envelope_signed_under_unrelated_keys() {
+        let (did_a, _, sec_a, keys_a) = site(0x33);
+        let (did_b, _, _sec_b, keys_b) = site(0x44);
+        let (did_attacker, _, sec_attacker, _keys_attacker) = site(0xEE);
         let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-        // Build a TC that *claims* issuer = A, but is signed by X's
-        // keys instead of A's. Chain walker should reject with
-        // ChainSignature at hop 0 (the trusted-root pubkeys are A's,
-        // the envelope's hybrid sig is X's — verify fails).
-        let link = build_tc(
+        // Build a legit hop A→B signed by A.
+        let (legit_link, _) = build_link(
             did_a.as_str(),
-            "did:web:b.example",
+            did_b.as_str(),
+            &keys_b,
+            caps.clone(),
+            1_800_000_000_000,
+            &sec_a,
+        );
+        // Build a "spoof" hop with the SAME issuer/subject/caps but
+        // signed by an attacker. With the typed-tc-from-envelope
+        // discipline, the walker decodes the spoof TC from the
+        // signed bytes (good — issuer matches the trusted root)
+        // and then tries to verify the attacker's signature against
+        // the trusted root's pubkeys → ChainSignature failure.
+        let (spoof_link, _) = build_link(
+            did_a.as_str(), // claims same issuer
+            did_attacker.as_str(),
             &keys_b,
             caps,
             1_800_000_000_000,
-            &sec_x,
+            &sec_attacker, // but signed by attacker's secret
         );
-        let err =
-            walk_chain(&[link], &[trusted_root(&did_a, &keys_a)], 1_700_500_000_000).unwrap_err();
+        let err = walk_chain(
+            &[spoof_link],
+            &[trusted_root(&did_a, &keys_a)],
+            1_700_500_000_000,
+        )
+        .unwrap_err();
         assert!(matches!(err, VerifierError::ChainSignature { hop: 0 }));
+        let _ = legit_link;
+    }
+
+    /// Adversarial test: present an envelope whose payload is NOT a
+    /// well-formed XSiteTC. Decode fails with `ChainDecode`.
+    #[test]
+    fn chain_rejects_garbage_envelope_payload() {
+        let (did_a, _, sec_a, keys_a) = site(0x55);
+        let sig = sign_hybrid_44(&sec_a.ed25519, &sec_a.mldsa, b"not a TC");
+        let envelope = HybridEnvelope44 {
+            payload: b"not a TC".to_vec(),
+            signature: sig,
+        };
+        let err = walk_chain(
+            &[ChainLink { envelope }],
+            &[trusted_root(&did_a, &keys_a)],
+            1_700_500_000_000,
+        )
+        .unwrap_err();
+        assert!(matches!(err, VerifierError::ChainDecode { hop: 0, .. }));
     }
 }

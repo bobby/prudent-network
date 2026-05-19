@@ -323,7 +323,6 @@ land in Phase 1B and beyond per the deferred-items list above.
 
 ## Follow-up items
 
-- **`MAX_CHAIN_HOPS` cap** in the chain walker (Phase 1B).
 - **Capability Delta consumption.** Phase 1B.
 - **RAC challenge-response verification.** Phase 1B.
 - **Federation Group transitive-trust expansion.** Phase 1B.
@@ -331,6 +330,60 @@ land in Phase 1B and beyond per the deferred-items list above.
   the provider boundary. Phase 1B.
 - **Phase 1D**: tile-based offline verification, consistency-proof
   checks, witness cosignature quorum, multi-log federation.
+
+## Post-merge review follow-ups (2026-05-18)
+
+Applied in the immediate review-fix commit, after the
+post-d6b7bd5 review surfaced the chain-walker binding issue:
+
+- **Chain walker now binds typed `tc` to the signed envelope.**
+  `ChainLink` lost its `tc: XSiteTC` field; the walker calls
+  `XSiteTC::decode_from_envelope(&link.envelope)` on every hop so
+  every authorisation-relevant field (`issuer`, `subject`,
+  `subject_root_pubkeys`, `recognised_capabilities`, temporal
+  bounds) is read from the bytes the signature actually covers. A
+  `rejects_chain_link_envelope_signed_under_unrelated_keys`
+  regression test in the e2e suite exercises the attack the prior
+  design admitted.
+- **`MAX_CHAIN_HOPS = 32` (L7) enforced in `walk_chain`.** A
+  longer chain returns `VerifierError::ChainTooLong(n)` before any
+  decode work. Mirrors `MAX_MERKLE_PATH_LEN`. New e2e test
+  `rejects_chain_too_long` exercises the cap; new chain-level test
+  `oversize_chain_rejected_with_cap_discriminator` exercises the
+  walker primitive.
+- **`VerifierError::ChainDecode { hop, source }`** discriminator
+  surfaces hop-tagged credential-decode failures from the walker's
+  envelope→TC re-decode.
+- **`VerifierError::L15Mismatch` removed.** It was unreachable
+  through the engine (L15 enforcement is at decode per ADR-0014),
+  matching the dead-discriminator pattern the prior round called
+  out. The error module carries a comment naming the removed
+  variant so future readers don't reintroduce it.
+- **`ScopeSet::intersect` lifted onto the wire type.** Replaces
+  the engine-local `scope_set_intersection` helper that round-
+  tripped through string formatting and carried a panic-on-
+  canonical-drift `expect`. Three new tests cover the intersect
+  semantics.
+- **`Verifier::new`** carries a `debug_assert!` on empty
+  `trusted_roots` and the trait-level doc on `StatusBucketProvider`
+  is strengthened: implementations **MUST** verify the bucket
+  signature before returning, since the engine consumes it without
+  re-checking. The encode→decode round-trip in engine step 1 is
+  now documented inline as the deliberate strict-validation pass
+  for a literal-constructed `HybridEnvelope44`.
+- **Coverage additions:** `rejects_chain_link_outside_temporal_validity`,
+  `rejects_chain_link_garbage_envelope_payload`,
+  `rejects_issuer_pubkeys_unauthenticated_when_trusted_root_pubkey_buffer_malformed`,
+  plus the existing one-hop test renamed and a genuine A→B→C
+  two-hop happy-path test added (`accepts_happy_path_two_hop_chain_a_b_c`)
+  that exercises the prior-subject-keys carry-forward.
+- **Stale `fetch_signed_checkpoint` bullet** removed from
+  `transparency::client` module preamble (carried over from the
+  ADR-0015 follow-up; the surface never landed).
+
+Tests after these fixes: prudent-admission `verifier_e2e` 16 →
+22 integration tests; chain-walker unit tests 7 → 9; engine /
+status unchanged. All seven CI lanes green.
 
 ## References
 

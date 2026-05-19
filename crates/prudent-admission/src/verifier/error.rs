@@ -117,6 +117,23 @@ pub enum VerifierError {
     #[error("X-Site TC chain does not terminate at a trusted root: {0}")]
     ChainBreak(String),
 
+    /// The presented chain exceeded [`super::chain::MAX_CHAIN_HOPS`].
+    /// L7 cap on caller-controlled iteration cost.
+    #[error("X-Site TC chain too long: {0} hops")]
+    ChainTooLong(usize),
+
+    /// A hop's envelope payload did not decode to a well-formed
+    /// `XSiteTC`. The walker decodes each hop's TC from its signed
+    /// envelope (see the binding-discipline note in
+    /// `verifier::chain`); decode failures surface here with the
+    /// underlying [`CredentialError`] preserved per L11.
+    #[error("X-Site TC chain hop {hop} envelope did not decode: {source}")]
+    ChainDecode {
+        hop: usize,
+        #[source]
+        source: CredentialError,
+    },
+
     /// At some hop in the chain, the recognised capabilities did NOT
     /// form a subset of the next-up issuer's recognised capabilities.
     /// L8 enforcement: a Site cannot widen scope it received.
@@ -139,19 +156,19 @@ pub enum VerifierError {
     #[error("X-Site TC chain hop {hop} outside temporal validity")]
     ChainTemporal { hop: usize },
 
-    // --- Step 9: L15 cross-protocol identity binding ----------------
-    /// The credential's `subject_pubkey_thumbprint` didn't equal the
-    /// SHA-256 over the credential's `subject_keys` concatenation.
-    /// L15 is also enforced at decode (per ADR-0014); this variant
-    /// is here for any future code path that constructs claims
-    /// without going through `decode_payload`.
-    #[error("L15 cross-protocol thumbprint mismatch")]
-    L15Mismatch,
-
-    // --- Step 10: capability check ----------------------------------
+    // --- Step 9: capability check ----------------------------------
     /// The relying party demanded a capability the credential
     /// doesn't grant (neither directly nor via the X-Site TC chain
     /// union).
     #[error("required capability {0:?} not granted by credential or chain")]
     CapabilityNotGranted(Scope),
 }
+
+// NOTE: there is no `L15Mismatch` variant. L15 (cross-protocol
+// thumbprint binding) is enforced inside
+// `prudent_core::credentials::MemberVC::decode_payload` per ADR-0014;
+// any mismatch surfaces here as `CredentialDecode(CredentialError::…)`.
+// Earlier drafts of this enum carried a reserved `L15Mismatch` arm
+// that was unreachable from the engine — removed to match the review
+// guidance against shipping dead discriminators (see the post-merge
+// review of d6b7bd5).

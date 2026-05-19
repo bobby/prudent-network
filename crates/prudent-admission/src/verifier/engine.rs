@@ -1,4 +1,4 @@
-//! `Verifier::verify` orchestrator: the 8-step state machine that
+//! `Verifier::verify` orchestrator: an 8-step state machine that
 //! turns a presented `HybridEnvelope44` + optional X-Site TC chain
 //! into either an accepted `VerifiedClaim` or a discriminated
 //! `VerifierError`.
@@ -69,8 +69,19 @@ impl Verifier {
     ///
     /// - `trusted_roots`: the Sites whose root pubkeys the verifier
     ///   accepts as chain anchors. A credential issued directly by a
-    ///   trusted-root Site needs no chain.
+    ///   trusted-root Site needs no chain. An empty list is permitted
+    ///   only when EVERY accepted credential will arrive with an
+    ///   X-Site TC chain — without a trusted-root entry to anchor the
+    ///   first hop, `walk_chain` always emits `ChainBreak`. A
+    ///   debug-build assertion fires on empty input to catch the
+    ///   typical "forgot to seed the roots" caller bug early; in
+    ///   release builds the verifier still compiles but every
+    ///   `verify()` call will fail until at least one root is added.
     /// - `status_provider`: source of W3C BSL 2025 status buckets.
+    ///   Implementations MUST verify the bucket signature against
+    ///   the issuer's published status-list verifier key before
+    ///   returning (the verifier engine consumes the bucket without
+    ///   re-checking the signature here).
     /// - `sth_cache`: pre-warmed Rekor STH cache for inclusion-proof
     ///   verification.
     /// - `rekor_log_id`: SHA-256 over the pinned Rekor log's public
@@ -83,6 +94,12 @@ impl Verifier {
         sth_cache: Arc<dyn STHCache>,
         rekor_log_id: LogId,
     ) -> Self {
+        debug_assert!(
+            !trusted_roots.is_empty(),
+            "Verifier::new called with empty trusted_roots: every verify() call will fail \
+             ChainBreak until at least one TrustedRoot is added. Disable this assert if you \
+             genuinely want a chain-only deployment.",
+        );
         Self {
             trusted_roots,
             status_provider,
@@ -91,25 +108,29 @@ impl Verifier {
         }
     }
 
-    /// Verify a credential presentation. The 8 (now 10, with the
-    /// L15 + capability steps pulled out as explicit discriminators
-    /// per L11) ordered steps:
+    /// Verify a credential presentation. Ordered 8-step pipeline;
+    /// each step short-circuits with one of ~20 discriminated
+    /// `VerifierError` variants per L11:
     ///
     /// 1. **Envelope decode.** `HybridEnvelope44::decode` enforces L4
     ///    stripping defence + L7 size caps + detached-payload
     ///    rejection. → [`VerifierError::EnvelopeDecode`].
     /// 2. **Claim decode.** `MemberVC::decode_from_envelope` extracts
     ///    typed fields, enforces L7 caps, and (per ADR-0014) checks
-    ///    L15 at the decode boundary. →
-    ///    [`VerifierError::CredentialDecode`] or
-    ///    [`VerifierError::L15Mismatch`].
+    ///    L15 at the decode boundary. → [`VerifierError::CredentialDecode`]
+    ///    (a thumbprint mismatch surfaces here as the underlying
+    ///    `CredentialError`).
     /// 3. **Temporal validity.** `now ∈ [valid_from, valid_until]`. →
     ///    [`VerifierError::NotYetValid`] /
     ///    [`VerifierError::Expired`].
     /// 4. **Chain walk.** If the issuer is a trusted root, skip;
     ///    otherwise walk the presented X-Site TC chain, enforcing
     ///    composition + signatures + L8 subset + temporal at each
-    ///    hop. → [`VerifierError::ChainBreak`] /
+    ///    hop. Each hop's TC is decoded from its signed envelope
+    ///    (see `verifier::chain` binding discipline). →
+    ///    [`VerifierError::ChainBreak`] /
+    ///    [`VerifierError::ChainTooLong`] /
+    ///    [`VerifierError::ChainDecode`] /
     ///    [`VerifierError::ChainDiscontinuity`] /
     ///    [`VerifierError::ChainSignature`] /
     ///    [`VerifierError::L8SubsetViolation`] /
@@ -120,7 +141,8 @@ impl Verifier {
     ///    chain) or the chain's final hop's
     ///    `subject_root_pubkeys`. Authenticate the envelope's
     ///    hybrid signature against those keys. →
-    ///    [`VerifierError::HybridVerify`].
+    ///    [`VerifierError::HybridVerify`] /
+    ///    [`VerifierError::IssuerPubkeysUnauthenticated`].
     /// 6. **Status bucket lookup.** Fetch the issuer's status bucket
     ///    via the provider and check that
     ///    `claim.status_list_ref.bucket_index` is unset. →
@@ -135,8 +157,14 @@ impl Verifier {
     ///    effective_capabilities`. →
     ///    [`VerifierError::CapabilityNotGranted`].
     pub fn verify(&self, input: VerifierInput) -> Result<VerifiedClaim, VerifierError> {
-        // Step 1 + 2: envelope decode + claim decode (L4 + L15 + L7
-        // discipline lives in the called primitives).
+        // Step 1 + 2: re-run envelope decode on the caller-provided
+        // typed value, then extract the claim. The re-encode-decode
+        // round-trip is deliberate: `HybridEnvelope44` exposes a
+        // public `payload: Vec<u8>` field, so a literal-constructed
+        // value can bypass the L4 stripping / L7 size-cap /
+        // detached-payload rejection that `decode` enforces. The
+        // round-trip forces those checks to run on every verify
+        // call regardless of how the caller built the value.
         let envelope = HybridEnvelope44::decode(&input.envelope.encode()?)?;
         let claim = MemberVC::decode_from_envelope(&envelope)?;
 
@@ -183,8 +211,9 @@ impl Verifier {
                 // intersection of (chain's recognised caps) with
                 // (credential's declared caps). A credential cannot
                 // grant more than the chain recognises.
-                let chain_caps = &outcome.effective_capabilities;
-                let intersected = scope_set_intersection(chain_caps, &claim.capabilities);
+                let intersected = outcome
+                    .effective_capabilities
+                    .intersect(&claim.capabilities);
                 (outcome.issuer_root_pubkeys, intersected)
             };
 
@@ -278,22 +307,4 @@ impl Verifier {
             issuer,
         })
     }
-}
-
-/// Intersect two `ScopeSet`s. Exposed-as-helper because `ScopeSet`
-/// itself only ships `is_subset_of` today; we don't need a general
-/// intersection on the wire type. Lives here as a verifier-local
-/// utility.
-fn scope_set_intersection(a: &ScopeSet, b: &ScopeSet) -> ScopeSet {
-    let intersect: Vec<Scope> = a
-        .as_slice()
-        .iter()
-        .filter(|s| b.contains(s))
-        .cloned()
-        .collect();
-    // Constructing a ScopeSet from a Vec<Scope> goes via the strings
-    // path. The `Scope::Display` round-trip is canonical.
-    let strs: Vec<String> = intersect.iter().map(|s| s.to_string()).collect();
-    ScopeSet::from_strings(strs.iter().map(|s| s.as_str()))
-        .expect("intersection of two ScopeSets is itself a valid ScopeSet")
 }
