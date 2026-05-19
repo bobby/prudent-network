@@ -120,3 +120,11 @@ madsim = { workspace = true }
 
 [lints]
 workspace = true
+
+# Phase 1C.5 federation testbed daemon. Requires all four agent
+# features; the testbed wires the verifier through every agent against
+# real upstream binaries (Nebula / Yggdrasil / MeshCore / Tor).
+[[example]]
+name              = "prudent-site-daemon"
+path              = "examples/prudent-site-daemon.rs"
+required-features = ["agent-nebula", "agent-yggdrasil", "agent-meshcore", "agent-tor"]

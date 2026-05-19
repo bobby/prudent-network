@@ -1,0 +1,103 @@
+# Phase 1C.5 federation testbed (ADR-0029).
+#
+# 5 Site containers each running the prudent-site-daemon against a
+# per-Site config + the shared chaos.json revocation feed. The
+# admin-host container drives the chaos + measurement scripts against
+# the Site daemons' log streams.
+#
+# Build the image first:
+#   docker build -t prudent/site:1c -f dev/federation-testbed/Dockerfile.site .
+#
+# Then bring up the stack:
+#   ./scripts/bootstrap.sh                          # generates per-Site configs
+#   docker compose -f dev/federation-testbed/docker-compose.yml up -d
+#   ./scripts/run-smoke.sh                          # ~1-hour smoke (CI-callable)
+# OR
+#   ./scripts/run-7-day.sh                          # full gate (manual)
+
+version: "3.9"
+
+x-site: &site-defaults
+  image: prudent/site:1c
+  volumes:
+    - chaos:/shared
+    - logs:/var/log/prudent
+  networks:
+    - testbed
+  restart: unless-stopped
+
+services:
+  site0:
+    <<: *site-defaults
+    container_name: prudent-site0
+    volumes:
+      - chaos:/shared
+      - logs:/var/log/prudent
+      - ./configs/site0:/etc/prudent:ro
+      - site0-state:/var/lib/prudent
+    environment:
+      SITE_DID: did:web:site0.testbed
+      TICK_INTERVAL_SECS: "30"
+
+  site1:
+    <<: *site-defaults
+    container_name: prudent-site1
+    volumes:
+      - chaos:/shared
+      - logs:/var/log/prudent
+      - ./configs/site1:/etc/prudent:ro
+      - site1-state:/var/lib/prudent
+    environment:
+      SITE_DID: did:web:site1.testbed
+      TICK_INTERVAL_SECS: "30"
+
+  site2:
+    <<: *site-defaults
+    container_name: prudent-site2
+    volumes:
+      - chaos:/shared
+      - logs:/var/log/prudent
+      - ./configs/site2:/etc/prudent:ro
+      - site2-state:/var/lib/prudent
+    environment:
+      SITE_DID: did:web:site2.testbed
+      TICK_INTERVAL_SECS: "30"
+
+  site3:
+    <<: *site-defaults
+    container_name: prudent-site3
+    volumes:
+      - chaos:/shared
+      - logs:/var/log/prudent
+      - ./configs/site3:/etc/prudent:ro
+      - site3-state:/var/lib/prudent
+    environment:
+      SITE_DID: did:web:site3.testbed
+      TICK_INTERVAL_SECS: "30"
+
+  site4:
+    <<: *site-defaults
+    container_name: prudent-site4
+    volumes:
+      - chaos:/shared
+      - logs:/var/log/prudent
+      - ./configs/site4:/etc/prudent:ro
+      - site4-state:/var/lib/prudent
+    environment:
+      SITE_DID: did:web:site4.testbed
+      TICK_INTERVAL_SECS: "30"
+
+networks:
+  testbed:
+    driver: bridge
+    # WAN-latency emulation per ADR-0029 §3 — tc qdisc applied per
+    # container at run-smoke.sh / run-7-day.sh startup.
+
+volumes:
+  chaos:
+  logs:
+  site0-state:
+  site1-state:
+  site2-state:
+  site3-state:
+  site4-state:

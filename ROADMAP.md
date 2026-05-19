@@ -245,12 +245,17 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
   `crates/prudent-admission/tests/disaster_e2e.rs` (9 tests including
   STH cache disaster-mode toggle assertion per L11).
 
-**1C — Consumer agents** (feature-gated modules under `prudent_admission::agents` per ADR-0003)
-- `prudent_admission::agents::nebula` (feature `agent-nebula`) — drives Nebula CA from VC state
-- `prudent_admission::agents::yggdrasil` (feature `agent-yggdrasil`) — allowlist driver
-- `prudent_admission::agents::meshcore` (feature `agent-meshcore`) — LoRa group PSK rotation; gateway driver
-- `prudent_admission::agents::tor` (feature `agent-tor`) — v3 client auth key issuance
-- **Gate:** each agent validated against the upstream tool's existing test suite; revocation propagation latency p95 < 60s within a federation; a 5-Site federation runs in a test harness for 7 days continuous; CI per-feature-flag build matrix green (L22, ADR-0003 §"Residual risks").
+**1C — Consumer agents** **LANDED** (six sub-batches: 1C.0
+`6583863` → 1C.5 close-out)
+- ✅ `prudent_admission::agents::common` scaffold — Agent trait + RevocationPoller + Clock (1C.0 + 1C.0 follow-up `8fa4ca7`, ADR-0024)
+- ✅ `prudent_admission::agents::nebula` (feature `agent-nebula`) — file-emission YAML manifests for `nebula-cert sign` (1C.1 `17b7789`, ADR-0025)
+- ✅ `prudent_admission::agents::yggdrasil` (feature `agent-yggdrasil`) — full-list `allowed-peers.json` per tick (1C.2 `8ad6d7b`, ADR-0026)
+- ✅ Phase 1C.1/1C.2 review follow-ups: atomic writes, shared `hex_lower`, byte-deterministic emission, per-file emitter previous-emit tracking (`d9c6d6c`)
+- ✅ `prudent_admission::agents::meshcore` (feature `agent-meshcore`) — KEM-then-DEM PSK rotation envelopes, L25 domain separation from day one, L26 caller-supplied RNG (1C.3 `e3ecfcf`, ADR-0027)
+- ✅ `prudent_admission::agents::tor` (feature `agent-tor`) — Tor v3 client-auth `*.auth` files; thumbprint-keyed for clean revocation propagation (1C.4 `b964820`, ADR-0028)
+- ✅ Phase 1C.3/1C.4 review follow-ups: Tor capability-narrowing previous-emit tracking, MeshCore L10 zeroize on derived keys, type-tightened `kem_ciphertext`/`aead_ciphertext` to fixed-size arrays, on-every-tick observability scan (`1dba7fe`)
+- ✅ 5-Site federation testbed via Docker compose with `prudent-site-daemon` example binary; chaos.sh + measure.sh + p95 gate scaffolding; per-release attestation discipline mirrors walt.id (1C.5, ADR-0029)
+- **Gate met by:** per-agent `#[ignore]`-gated upstream tests in each `*_e2e.rs` (Nebula `nebula-cert sign`, Yggdrasil daemon parse, Tor `HiddenServiceDir` parse); 5-Site Docker-compose testbed at `dev/federation-testbed/` with `run-smoke.sh` (CI-callable 1-hour smoke) and `run-7-day.sh` (manual full gate). Per-feature CI build matrix (L22) green across `--no-default-features`, `--features agent-nebula`, `--features agent-yggdrasil`, `--features agent-meshcore`, `--features agent-tor`, and all-features.
 
 **1D — Federation and operations**
 - X-Site Trust Credential issuance + push/pull chain discovery

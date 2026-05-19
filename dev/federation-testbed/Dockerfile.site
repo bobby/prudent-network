@@ -1,0 +1,75 @@
+# Phase 1C.5 federation-testbed Site image (ADR-0029).
+#
+# One image, five containers — each container runs the
+# `prudent-site-daemon` example binary against a per-Site config
+# mounted as a volume, alongside the four real upstream binaries
+# (Nebula, Yggdrasil, MeshCore, Tor) which the operator's deploy
+# scripts pick up the agent's emitted files.
+#
+# Build:  docker build -t prudent/site:1c -f dev/federation-testbed/Dockerfile.site .
+# Run:    via docker-compose.yml at the same directory.
+
+# --- Build stage ------------------------------------------------------
+FROM rust:1.89-bookworm AS build
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY spec ./spec
+
+RUN cargo build --release --example prudent-site-daemon \
+    -p prudent-admission \
+    --features agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor
+
+# --- Runtime stage ----------------------------------------------------
+FROM debian:bookworm-slim
+
+# Upstream binaries:
+# - nebula-cert + nebula           (from nebula's bookworm package or release tarball)
+# - yggdrasil                       (apt: yggdrasil)
+# - tor                             (apt: tor)
+# - MeshCore: no official Debian package; the testbed uses a stub
+#   `meshcore-apply` shell script that reads the agent's emitted
+#   psk/<thumb>.envelope.cbor files and logs ingestion events. A real
+#   MeshCore binary integration is a Phase 1D follow-up tracked in
+#   ADR-0029 §"Upstream coverage."
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    jq \
+    tor \
+    yggdrasil \
+ && rm -rf /var/lib/apt/lists/*
+
+# Nebula: install from upstream release tarball (apt has only an
+# outdated version on bookworm).
+ARG NEBULA_VERSION=1.9.5
+ARG TARGETARCH=arm64
+RUN curl -fsSL "https://github.com/slackhq/nebula/releases/download/v${NEBULA_VERSION}/nebula-linux-${TARGETARCH}.tar.gz" \
+    | tar -xz -C /usr/local/bin nebula nebula-cert
+
+COPY --from=build /src/target/release/examples/prudent-site-daemon /usr/local/bin/
+
+# Operator deploy scripts. The agent emits files; these scripts call
+# the upstream tools. Phase 1C.5 ships them as stubs that LOG ingestion
+# events to /var/log/prudent/<agent>.log instead of actually invoking
+# the upstream tool — sufficient for measuring the agent's emission
+# latency under the testbed's chaos model. A Phase 1D refinement
+# wires real invocation.
+COPY dev/federation-testbed/scripts/apply-nebula.sh    /usr/local/bin/
+COPY dev/federation-testbed/scripts/apply-yggdrasil.sh /usr/local/bin/
+COPY dev/federation-testbed/scripts/apply-meshcore.sh  /usr/local/bin/
+COPY dev/federation-testbed/scripts/apply-tor.sh       /usr/local/bin/
+COPY dev/federation-testbed/scripts/site-entrypoint.sh /usr/local/bin/
+
+RUN chmod +x /usr/local/bin/apply-*.sh /usr/local/bin/site-entrypoint.sh
+
+# Volumes:
+#   /etc/prudent/config.json   — per-Site config (mounted from host)
+#   /shared/chaos.json         — shared chaos-injection file
+#   /var/lib/prudent           — per-Site agent output
+#   /var/log/prudent           — per-Site daemon + upstream logs
+VOLUME ["/etc/prudent", "/shared", "/var/lib/prudent", "/var/log/prudent"]
+
+ENTRYPOINT ["/usr/local/bin/site-entrypoint.sh"]

@@ -71,3 +71,4 @@ Sections (omit if N/A):
 | [0026](ADR-0026-yggdrasil-agent.md) | Yggdrasil peering-allowlist agent — full-list emission per tick (Phase 1C.2) | Accepted | 2026-05-19 |
 | [0027](ADR-0027-meshcore-agent.md) | MeshCore LoRa group PSK rotation agent — KEM-then-DEM + L25 day-one (Phase 1C.3) | Accepted | 2026-05-19 |
 | [0028](ADR-0028-tor-agent.md) | Tor v3 client-auth agent — pure projection, thumbprint-keyed filenames (Phase 1C.4) | Accepted | 2026-05-19 |
+| [0029](ADR-0029-federation-testbed.md) | 5-Site federation testbed + Phase 1C close-out (Phase 1C.5) | Accepted | 2026-05-19 |
