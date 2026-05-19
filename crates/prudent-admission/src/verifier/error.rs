@@ -7,6 +7,7 @@
 
 use prudent_core::capability::Scope;
 use prudent_core::codec::cose::EnvelopeError;
+use prudent_core::codec::cose_sign1::CoseSign1Error;
 use prudent_core::credentials::CredentialError;
 use prudent_core::crypto::hybrid::HybridVerifyError;
 use prudent_core::status_list::StatusListBucketError;
@@ -213,6 +214,34 @@ pub enum VerifierError {
     /// silently skips groups whose admin isn't trusted.
     #[error("federation group {group_id:?} signature failed to verify")]
     FederationGroupSignature { group_id: [u8; 16] },
+
+    // --- Phase 1B.1 RAC verification --------------------------------
+    /// The COSE_Sign1 envelope wrapping the RAC was malformed, had
+    /// a wrong size cap, detached payload, or its Ed25519 signature
+    /// didn't verify. Surfaces the underlying `CoseSign1Error` per
+    /// L11 so the operator log distinguishes encode/decode failures
+    /// from sig math failures.
+    #[error("RAC envelope rejected: {0}")]
+    CoseSign1(#[from] CoseSign1Error),
+
+    /// The RAC's `vc_id_ref` field did not match the `vc_id` the
+    /// caller wanted re-affirmed.
+    #[error("RAC vc_id_ref mismatch")]
+    RacWrongVcId,
+
+    /// The RAC's `issuer_did` did not match the Site DID the caller
+    /// expected to have issued the re-affirmation.
+    #[error("RAC issuer mismatch: expected {expected}, got {actual}")]
+    RacIssuerMismatch { expected: String, actual: String },
+
+    /// `now > rac.valid_until` — the 1-hour validity window elapsed.
+    #[error("RAC expired: now={now} > valid_until={valid_until}")]
+    RacExpired { now: u64, valid_until: u64 },
+
+    /// `now < rac.issued_at` — clock skew or a fabricated future
+    /// timestamp.
+    #[error("RAC not yet valid: now={now} < issued_at={issued_at}")]
+    RacNotYetValid { now: u64, issued_at: u64 },
 }
 
 // NOTE: there is no `L15Mismatch` variant. L15 (cross-protocol

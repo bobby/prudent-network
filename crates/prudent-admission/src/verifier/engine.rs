@@ -376,6 +376,72 @@ impl Verifier {
         })
     }
 
+    /// Verify a Re-Affirmation Credential as proof-of-liveness for a
+    /// previously-issued Member VC (Phase 1B.1 / ADR-0018).
+    ///
+    /// A relying party uses this when a fresh status-list fetch isn't
+    /// available — e.g., a few hours into a partition before Disaster
+    /// Mode is formally declared. The RAC's 1-hour validity bounds
+    /// the trust window; the site-root signature is the authenticator.
+    ///
+    /// Pre-conditions:
+    /// - `rac_envelope` is an [`prudent_core::codec::cose_sign1::Ed25519Envelope`]
+    ///   over a canonical [`prudent_core::credentials::Rac`] payload.
+    /// - `expected_vc_id` is the `vc_id` of the Member VC the RP
+    ///   wants liveness for.
+    /// - `expected_issuer_did` is the Site DID the RP expects to have
+    ///   issued the RAC. The RP looks up that Site's root Ed25519 key
+    ///   from its trusted-roots set; if absent, returns
+    ///   `IssuerPubkeysUnauthenticated`.
+    /// - `now_ms` is the current epoch milliseconds.
+    pub fn verify_rac(
+        &self,
+        rac_envelope: &prudent_core::codec::cose_sign1::Ed25519Envelope,
+        expected_vc_id: &[u8; 16],
+        expected_issuer_did: &DidUri,
+        now_ms: u64,
+    ) -> Result<prudent_core::credentials::Rac, VerifierError> {
+        // Re-decode for L7 + canonical-form discipline (matches the
+        // verify() step-1 round-trip).
+        let env = prudent_core::codec::cose_sign1::Ed25519Envelope::decode(
+            &rac_envelope.encode().map_err(VerifierError::CoseSign1)?,
+        )
+        .map_err(VerifierError::CoseSign1)?;
+        let rac = prudent_core::credentials::Rac::decode_from_envelope(&env)?;
+        // Cross-checks.
+        if &rac.vc_id_ref != expected_vc_id {
+            return Err(VerifierError::RacWrongVcId);
+        }
+        if &rac.issuer_did != expected_issuer_did {
+            return Err(VerifierError::RacIssuerMismatch {
+                expected: expected_issuer_did.as_str().to_string(),
+                actual: rac.issuer_did.as_str().to_string(),
+            });
+        }
+        if now_ms > rac.valid_until {
+            return Err(VerifierError::RacExpired {
+                now: now_ms,
+                valid_until: rac.valid_until,
+            });
+        }
+        if now_ms < rac.issued_at {
+            return Err(VerifierError::RacNotYetValid {
+                now: now_ms,
+                issued_at: rac.issued_at,
+            });
+        }
+        // Look up issuer root key.
+        let root = self
+            .trusted_roots
+            .iter()
+            .find(|r| &r.site == expected_issuer_did)
+            .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
+        let pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
+            .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
+        env.verify(&pk).map_err(VerifierError::CoseSign1)?;
+        Ok(rac)
+    }
+
     /// Decode + verify the presented FederationGroup envelopes.
     /// Returns the typed values; groups whose admin isn't a trusted
     /// root are silently dropped because they're authenticated only

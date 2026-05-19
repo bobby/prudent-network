@@ -103,6 +103,9 @@ base64            = { version = "0.22", default-features = false, features = ["s
 # in `transparency::client::refresh_sth` (L7 — enforce
 # MAX_RESPONSE_BYTES *before* the body is fully buffered).
 futures-util      = { version = "0.3", default-features = false, features = ["std"] }
+# Phase 1B.1 RAC server: bloom filter for nonce uniqueness tracking
+# (ADMISSION.md §7.2 replay protection; ADR-0018).
+bloomfilter       = { version = "3.0", default-features = false, features = ["random"] }
 
 # H. Simulation (dev / cfg(madsim) only)
 madsim            = { version = "0.2.34" }

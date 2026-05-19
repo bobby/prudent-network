@@ -64,12 +64,7 @@ pub mod disaster {
     // the 30d extended cache window. Full issuance lands in 1B.
 }
 
-/// OID4VCI Pre-Authorized Code Flow issuer + offline-offer + RAC
-/// challenge-response server (Phase 1B).
-pub mod issuer {
-    // TODO(Phase 1B): OID4VCI per ADMISSION.md §6; offline offer
-    // per §7; RAC 3-message flow per §7.1.
-}
+pub mod issuer;
 
 /// Consumer-agent drivers, each feature-gated (Phase 1C).
 pub mod agents {
