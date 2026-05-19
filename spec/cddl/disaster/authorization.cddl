@@ -1,18 +1,32 @@
 ; DisasterAuthorization — ADMISSION.md §8.4.
-; Phase 1B.4 landing per ADR-0021.
+; Phase 1B.4 landing per ADR-0021, with the 1B.5 follow-up adding
+; the inline `site_root_sig` field (review C-1) and the explicit
+; domain tag on the officer signing input (review H-3).
 ;
 ; N-of-M officer-co-signed authorisation to issue a member credential
 ; locally during Disaster Mode. Each officer signs
-; SHA-256(canonical(disaster_authorization_claim without officer_signatures))
-; per ADMISSION.md §8.4. The Site root co-signs with a hybrid
-; (Ed25519 + ML-DSA-44) COSE_Sign envelope wrapping the canonical
-; encoding INCLUDING the officer_signatures field.
+;   SHA-256(DISASTER_AUTH_DOMAIN_TAG || len_be(canonical) ||
+;           canonical(disaster_authorization_claim without
+;                     officer_signatures AND site_root_sig))
+; per ADMISSION.md §8.4 line 429. The Site root countersigns the
+; same authorization, either:
+;   (a) inline via the `site_root_sig` field (a HybridSignature44
+;       over SHA-256(DISASTER_AUTH_DOMAIN_TAG || len_be(payload) ||
+;       canonical(auth without `site_root_sig`)) — the
+;       officer_signatures ARE included), or
+;   (b) by wrapping the whole canonical encoding (including the
+;       optional `site_root_sig` if set) in a COSE_Sign hybrid
+;       envelope.
+; A verifier MUST validate at least one of (a) / (b).
 ;
-; Domain separation: the "type": "disaster_authorization" discriminator
-; inside the canonical encoding distinguishes the officer signing input
-; from any other typed CBOR artifact under the same officer key — see
-; ADR-0021 §4. The officer ed25519_pub keys are dedicated (separate
-; from member keys) so cross-protocol replay surface is narrow.
+; Domain separation: the explicit DISASTER_AUTH_DOMAIN_TAG prefix
+; (`b"prudent-disaster-auth-v1\0"`) plus the 4-byte big-endian length
+; prefix make the signing input structurally distinct from any other
+; Prudent artifact signed under the same officer or Site root key,
+; per the project's crypto-design discipline (CLAUDE.md "Crypto +
+; state-machine design discipline"). The "type":
+; "disaster_authorization" discriminator inside the CBOR remains as a
+; secondary defense.
 ;
 ; L7 caps (enforced at decode):
 ;   officer_signatures list: ≤ 64 entries (MAX_OFFICERS_PER_AUTH)
@@ -53,6 +67,12 @@ officer_signature = {
   "ed25519_sig": bstr .size 64
 }
 
+; HybridSignature44 wire shape (Ed25519 + ML-DSA-44). See PROTOCOLS §3.1.
+site_root_hybrid_sig = {
+  "ed25519": bstr .size 64,
+  "mldsa":   bstr .size 2420
+}
+
 disaster_authorization_claim = {
   "v":                  1,
   "type":               "disaster_authorization",
@@ -60,5 +80,9 @@ disaster_authorization_claim = {
   "target":             issuance_target,
   "site_did":           did_uri,
   "round_id":           bstr .size 8,
-  "officer_signatures": [* officer_signature]
+  "officer_signatures": [* officer_signature],
+  ? "site_root_sig":    site_root_hybrid_sig   ; optional inline
+                                              ; countersignature
+                                              ; per ADMISSION.md §8.4
+                                              ; line 429
 }

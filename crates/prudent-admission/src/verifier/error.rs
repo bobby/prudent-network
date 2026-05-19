@@ -254,13 +254,6 @@ pub enum VerifierError {
     #[error("disaster log chain validation failed: {0}")]
     DisasterLogChainBroken(prudent_core::disaster::DisasterError),
 
-    /// The supplied [`prudent_core::disaster::DisasterAuthorization`]
-    /// authorises a different subject than the credential the
-    /// verifier was asked to validate (different
-    /// `subject_pubkey_thumbprint`).
-    #[error("disaster authorization targets different subject than presented credential")]
-    DisasterSubjectMismatch,
-
     /// `now` is outside `auth.target.valid_from ..= auth.target.valid_until`.
     /// Same shape as `Expired` / `NotYetValid`, separate discriminator
     /// so operators can distinguish "regular VC expired" from
@@ -273,6 +266,50 @@ pub enum VerifierError {
         valid_from: u64,
         valid_until: u64,
     },
+
+    /// Verifier was asked to verify a disaster-issued credential but
+    /// the presented authorization's inline `site_root_sig` was
+    /// missing OR failed verification against the trusted-root
+    /// hybrid keys. Surfaced as its own variant so operators can
+    /// distinguish "officer quorum was the failure" (above) from
+    /// "Site root countersignature was the failure" (here).
+    ///
+    /// Per ADMISSION.md §8.4 line 429: a disaster authorization is
+    /// authenticated by BOTH an N-of-M officer quorum AND a Site root
+    /// hybrid countersignature; the verifier requires both.
+    #[error("disaster authorization site_root_sig invalid: {0}")]
+    DisasterSiteRootSigFailed(prudent_core::disaster::DisasterError),
+
+    /// The [`prudent_core::disaster::DisasterOfficerSet`] envelope
+    /// presented to the verifier failed signature verification
+    /// against the issuing Site's trusted-root Ed25519 key. The
+    /// officer set is published as a signed CBOR document in the
+    /// Site DID Document (`#disaster-officers` service entry, see
+    /// ADMISSION.md §9 line 545); the verifier requires the caller
+    /// to present that signed envelope and re-verifies it against the
+    /// pinned trusted-root pubkey before consuming the typed roster.
+    #[error("disaster officer-set envelope signature failed: {0}")]
+    DisasterOfficerSetSigFailed(CoseSign1Error),
+
+    /// The decoded [`prudent_core::disaster::DisasterOfficerSet`]
+    /// inside the envelope did not name the same Site as the
+    /// authorization it backs (`officer_set.site_did !=
+    /// auth.site_did`). Defends against an attacker pairing a real
+    /// auth with a hostile officer set.
+    #[error("disaster officer set is for a different Site than the authorization")]
+    DisasterOfficerSetSiteMismatch,
+
+    /// The supplied "round open" log entry (the evidence that the
+    /// Site has formally declared a disaster round) failed signature
+    /// verification, OR its decoded `entry_type` was not
+    /// [`prudent_core::disaster::EntryType::RoundOpen`], OR its
+    /// `round_id` did not match the authorization's. Without this
+    /// evidence the verifier refuses to flip its STH cache into
+    /// disaster mode — a single isolated disaster-issued credential
+    /// is not sufficient grounds to extend the staleness ceiling for
+    /// every other verification.
+    #[error("disaster round_open log entry rejected: {reason}")]
+    DisasterRoundOpenInvalid { reason: &'static str },
 }
 
 // NOTE: there is no `L15Mismatch` variant. L15 (cross-protocol

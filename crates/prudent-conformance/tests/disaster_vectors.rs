@@ -81,6 +81,7 @@ fn build_quorum_authorized_round() -> (DisasterOfficerSet, Vec<DisasterLogEntry>
         site_did: DidUri::new("did:web:site.example").unwrap(),
         round_id: [0xAA; 8],
         officer_signatures: vec![],
+        site_root_sig: None,
     };
     let signing_input = officer_signing_input(&auth);
     auth.officer_signatures = vec![

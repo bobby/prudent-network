@@ -24,8 +24,9 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use ed25519_dalek::VerifyingKey;
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, OfflineCredentialOffer};
+use prudent_core::codec::cose_sign1::{CoseSign1Error, Ed25519Envelope};
+use prudent_core::credentials::{offer_signing_input, DidUri, OfflineCredentialOffer};
+use prudent_core::crypto::primitives::verify_ed25519;
 
 use super::error::OfferError;
 
@@ -133,7 +134,15 @@ pub fn validate_offer(
         return Err(OfferError::Replayed);
     }
 
-    env.verify(expected_issuer_root_pubkey)?;
+    // Verify the signature against the domain-separated digest, NOT
+    // the raw envelope payload (see `offer_signing_input` for why).
+    // `Ed25519Envelope::verify` signs over `payload` directly and is
+    // therefore the WRONG verifier for this artifact — calling it
+    // here would accept any signature produced over the bare payload
+    // (the pre-domain-tag posture).
+    let signing_input = offer_signing_input(&env.payload);
+    verify_ed25519(expected_issuer_root_pubkey, &signing_input, &env.signature)
+        .map_err(|e| OfferError::EnvelopeDecode(CoseSign1Error::Verify(e)))?;
 
     replay_cache.record(offer.offer_id);
     Ok(ValidatedOffer { offer })

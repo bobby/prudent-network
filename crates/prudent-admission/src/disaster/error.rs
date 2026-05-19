@@ -6,14 +6,17 @@ use thiserror::Error;
 
 /// Errors returned by [`super::DisasterIssuer`] /
 /// [`super::DisasterLog`] / [`super::build_batch`].
+///
+/// The 1B.5 follow-up pruned three speculative variants —
+/// `WrongRound`, `SiteDidMismatch`, `AuthRoundMismatch` — that the
+/// review (L11 reverse-check, security-review checklist item 17)
+/// found were defined but never emitted by any code path. The
+/// issuer constructs every authorization's `site_did` and `round_id`
+/// from its own state, so by construction no mismatch can arise; if
+/// a future API exposes caller-supplied versions of those fields,
+/// re-add the variants then.
 #[derive(Debug, Error)]
 pub enum DisasterIssuerError {
-    /// The supplied `round_id` did not match the log's current
-    /// round. Round transitions are explicit — the issuer rejects
-    /// out-of-band reassignments.
-    #[error("round_id mismatch: log is on round {current}, caller supplied {supplied}")]
-    WrongRound { current: String, supplied: String },
-
     /// The caller invoked `record_issuance` / `close_round` against
     /// a log that hasn't had `open_round` called yet.
     #[error("disaster log is in pre-genesis state: open_round must be called first")]
@@ -31,27 +34,18 @@ pub enum DisasterIssuerError {
     #[error("disaster issuance officer quorum invalid: {0}")]
     QuorumInvalid(DisasterError),
 
-    /// The authorization's `target.site_did` doesn't match the
-    /// issuer's configured `site_did`. Defends against a caller
-    /// importing an authorization from a different Site.
-    #[error("site_did mismatch on authorization: issuer={issuer}, authorization={authorization}")]
-    SiteDidMismatch {
-        issuer: String,
-        authorization: String,
-    },
-
-    /// The authorization's `round_id` doesn't match the log's
-    /// current round.
-    #[error("authorization round_id mismatch: log round={log_round}, auth round={auth_round}")]
-    AuthRoundMismatch {
-        log_round: String,
-        auth_round: String,
-    },
-
     /// `build_batch` called against a log that has not been closed
     /// (the last entry is not a `RoundClose`).
     #[error("cannot build disaster batch: round is still open")]
     RoundNotClosed,
+
+    /// `build_batch` called against an empty log (no `open_round`
+    /// has been recorded yet — the batch would have no genesis).
+    /// Distinct from `RoundNotClosed`: a closed batch has at least a
+    /// `RoundOpen` and `RoundClose`, an empty batch has nothing at
+    /// all.
+    #[error("cannot build disaster batch: log is empty")]
+    EmptyLog,
 
     /// Forwarded from `prudent_core::disaster` (canonical encoding
     /// failures, byte-length mismatches, etc.).

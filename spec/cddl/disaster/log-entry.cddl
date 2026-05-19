@@ -1,11 +1,26 @@
 ; DisasterLogEntry — ADMISSION.md §8.4.
-; Phase 1B.4 landing per ADR-0021.
+; Phase 1B.4 landing per ADR-0021, with the 1B.5 follow-up adding
+; the explicit DISASTER_LOG_ENTRY_DOMAIN_TAG-prefixed signing input
+; (review H-2).
 ;
 ; One step in the Site's local append-only Disaster Mode log.
 ; Hash-chained to the previous entry, signed by the Site root with
 ; an Ed25519 COSE_Sign1 envelope (short-validity operational record;
 ; the retroactive batch in Rekor provides the hybrid integrity over
 ; the whole sequence).
+;
+; The Site root signature inside the COSE_Sign1 envelope is over
+;   SHA-256(DISASTER_LOG_ENTRY_DOMAIN_TAG || len_be(canonical) ||
+;           canonical(this map))
+; NOT over the raw canonical bytes (which would be vulnerable to
+; cross-protocol replay under the L15-shared Ed25519 root key).
+; Verifiers — including the chain verifier — MUST compute the same
+; domain-separated digest before calling Ed25519 verify.
+;
+; The chain-linkage `prev_hash` field is the SHA-256 of the raw
+; canonical bytes (no domain tag) — that's deliberate: the chain
+; hash is for linkage only, not for signature verification, so it
+; stays domain-tag-free.
 ;
 ; Genesis (`seq: 0`) carries `prev_hash = SHA-256("disaster-log-v1-genesis")`.
 ; Each subsequent entry's `prev_hash` MUST equal

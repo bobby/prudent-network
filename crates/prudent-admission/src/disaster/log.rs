@@ -22,12 +22,30 @@ use prudent_core::disaster::DisasterLogEntry;
 
 /// Append-only storage of disaster log entries paired with their
 /// Site-root Ed25519 envelopes.
+///
+/// # TOCTOU note
+///
+/// Pre-1B.5-follow-up the trait exposed `next_seq()` /
+/// `last_canonical_hash()` / `append()` as three separate methods,
+/// each acquiring its own lock — a concurrent caller could observe a
+/// stale `next_seq` and then double-append at the same sequence. The
+/// trait now exposes [`Self::append_with_links`] as the atomic
+/// append primitive: it acquires the log lock once, samples
+/// next-seq + last-canonical-hash, passes them to a caller-supplied
+/// closure that produces the entry + envelope, and commits the pair.
+/// The three sampling methods remain on the trait for read-only
+/// callers (snapshot consumers, externally-driven verifiers) but
+/// MUST NOT be used to construct the next entry by hand — go through
+/// `append_with_links`.
 pub trait DisasterLog: Send + Sync {
     /// Next `seq` value to assign. Returns `0` for an empty log.
+    /// Read-only; not safe to compose with [`Self::append`] across
+    /// threads — use [`Self::append_with_links`] for that.
     fn next_seq(&self) -> u64;
 
     /// Canonical-CBOR hash of the most recently appended entry, or
     /// [`DisasterLogEntry::genesis_prev_hash`] when the log is empty.
+    /// Read-only; same TOCTOU caveat as [`Self::next_seq`].
     fn last_canonical_hash(&self) -> [u8; 32];
 
     /// Round identifier the log is currently bookkeeping. `None`
@@ -41,10 +59,20 @@ pub trait DisasterLog: Send + Sync {
 
     /// Append an entry. The caller is responsible for ensuring the
     /// entry's `seq`/`prev_hash`/`round_id` are coherent with the
-    /// log's current state — this method does no validation beyond
-    /// length-of-log bookkeeping. The issuer state machine is the
-    /// usual caller and enforces the invariants.
+    /// log's current state — this method does no validation. Used
+    /// for restoring a snapshot or in tests; the issuer state machine
+    /// goes through [`Self::append_with_links`].
     fn append(&self, entry: DisasterLogEntry, envelope: Ed25519Envelope);
+
+    /// Atomic append: read `(next_seq, last_canonical_hash)` under
+    /// the log lock, pass them to `builder` (which produces the
+    /// `(entry, envelope)` pair using those links), and commit the
+    /// result before any other writer can observe the same `seq`.
+    /// Returns the appended `seq`.
+    fn append_with_links(
+        &self,
+        builder: &mut dyn FnMut(u64, [u8; 32]) -> (DisasterLogEntry, Ed25519Envelope),
+    ) -> u64;
 
     /// Borrow every `(entry, envelope)` pair appended to date.
     /// Returned in append order. Used by [`super::build_batch`] when
@@ -105,6 +133,24 @@ impl DisasterLog for InMemoryDisasterLog {
 
     fn append(&self, entry: DisasterLogEntry, envelope: Ed25519Envelope) {
         self.inner.lock().expect("poisoned").push((entry, envelope));
+    }
+
+    fn append_with_links(
+        &self,
+        builder: &mut dyn FnMut(u64, [u8; 32]) -> (DisasterLogEntry, Ed25519Envelope),
+    ) -> u64 {
+        // One lock acquisition spans: sample → build → commit. No
+        // other writer can observe the same (next_seq,
+        // last_canonical_hash) pair between sampling and commit.
+        let mut guard = self.inner.lock().expect("poisoned");
+        let seq = guard.len() as u64;
+        let prev_hash = match guard.last() {
+            Some((entry, _)) => entry.canonical_hash(),
+            None => DisasterLogEntry::genesis_prev_hash(),
+        };
+        let (entry, envelope) = builder(seq, prev_hash);
+        guard.push((entry, envelope));
+        seq
     }
 
     fn snapshot(&self) -> Vec<(DisasterLogEntry, Ed25519Envelope)> {

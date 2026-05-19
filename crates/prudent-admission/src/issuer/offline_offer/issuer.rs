@@ -15,16 +15,19 @@
 //! 4. Renders the resulting envelope via [`super::qr::encode_qr`] for
 //!    QR / DataMatrix transport.
 //!
-//! The signing input is the same canonical-CBOR bytes that
-//! [`OfflineCredentialOffer::encode_payload`] produces, with the
-//! `"type": "offline_credential_offer"` discriminator providing
-//! domain separation from other Site-signed artifacts (the Rac, the
-//! status snapshot, etc. — each has its own type tag inside the
-//! signed payload).
+//! The signing input is the SHA-256 digest of
+//! `OFFLINE_OFFER_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`
+//! (computed by
+//! [`prudent_core::credentials::offer_signing_input`]). The explicit
+//! domain tag puts the cross-protocol replay defense at the signing
+//! layer, not at the decode-and-check-type layer — important because
+//! the Site root Ed25519 key signs many other Prudent artifacts
+//! (Member VCs, RACs, status mutations, disaster log entries) under
+//! the L15 cross-protocol binding.
 
 use ed25519_dalek::SigningKey;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::OfflineCredentialOffer;
+use prudent_core::credentials::{offer_signing_input, OfflineCredentialOffer};
 use prudent_core::crypto::primitives::sign_ed25519;
 
 /// Sign an offer payload with the Site root Ed25519 signing key and
@@ -34,6 +37,7 @@ pub fn build_offer(
     site_signing_key: &SigningKey,
 ) -> Ed25519Envelope {
     let payload = offer.encode_payload();
-    let signature = sign_ed25519(site_signing_key, &payload);
+    let signing_input = offer_signing_input(&payload);
+    let signature = sign_ed25519(site_signing_key, &signing_input);
     Ed25519Envelope { payload, signature }
 }

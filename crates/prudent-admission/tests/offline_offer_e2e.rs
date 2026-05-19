@@ -209,6 +209,55 @@ fn validate_rejects_offer_with_swapped_credential_bytes() {
 }
 
 #[test]
+fn validate_rejects_cross_protocol_signed_payload() {
+    // Cross-protocol replay regression: feed an Ed25519Envelope whose
+    // payload is a *different* artifact (here: arbitrary CBOR bytes)
+    // signed under the same Site Ed25519 key, and assert the offer
+    // validator rejects.
+    //
+    // The defense rests on two layers:
+    //   (a) The domain-tag on the offer signing input (ADR-0020 §4 +
+    //       `offer_signing_input`) — a signature produced over a bare
+    //       canonical payload (no `OFFLINE_OFFER_DOMAIN_TAG ‖
+    //       len_be(payload)` prefix) cannot verify here, even if the
+    //       bytes themselves happen to decode as an offline-offer map.
+    //   (b) The `"type": "offline_credential_offer"` discriminator
+    //       inside the decoded payload — a different artifact's bytes
+    //       (e.g. RAC, status mutation) won't carry the right
+    //       discriminator at decode time.
+    //
+    // This test exercises layer (a): we sign over the bare payload
+    // (the pre-1B.3-follow-up posture) and confirm the validator
+    // rejects.
+    use prudent_core::crypto::primitives::sign_ed25519;
+
+    let (did, root_pk, sk) = site_keys();
+    let offer = sample_offer();
+
+    // Sign the payload WITHOUT the domain tag — the pre-domain-tag
+    // signing posture from before the 1B.3 follow-up.
+    let payload = offer.encode_payload();
+    let raw_sig = sign_ed25519(&sk, &payload);
+
+    let env = Ed25519Envelope {
+        payload,
+        signature: raw_sig,
+    };
+    let envelope_bytes = env.encode().expect("envelope encodes");
+
+    let replay = InMemoryReplayCache::new();
+    let err = validate_offer(&envelope_bytes, &did, &root_pk, NOW_MS, &replay).unwrap_err();
+    assert!(
+        matches!(err, OfferError::EnvelopeDecode(_)),
+        "bare-payload signature must be rejected by the domain-separated verifier; got {err:?}"
+    );
+    assert!(
+        replay.is_empty(),
+        "cross-protocol-replayed offer must not burn replay slot"
+    );
+}
+
+#[test]
 fn validate_accepts_at_exact_expiry() {
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();

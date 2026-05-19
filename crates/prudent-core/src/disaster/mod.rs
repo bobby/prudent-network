@@ -54,8 +54,13 @@
 //! - [`MAX_OFFICER_SET_PAYLOAD`] = 8 KiB
 //! - [`MAX_DISASTER_AUTH_PAYLOAD`] = 16 KiB
 //! - [`MAX_DISASTER_LOG_ENTRY_PAYLOAD`] = 24 KiB
-//! - [`MAX_LOG_ENTRIES_PER_BATCH`] = 4096
-//! - [`MAX_DISASTER_BATCH_PAYLOAD`] = 1 MiB
+//! - [`MAX_LOG_ENTRIES_PER_BATCH`] = 160
+//! - [`MAX_DISASTER_BATCH_PAYLOAD`] = 4 MiB
+//!
+//! The pair `(MAX_LOG_ENTRIES_PER_BATCH, MAX_DISASTER_BATCH_PAYLOAD)`
+//! is jointly satisfiable: `160 × 24 KiB ≈ 3.84 MiB < 4 MiB`. An
+//! adversary cannot pack the worst-case per-element × max-entries
+//! product past the outer cap.
 
 use alloc::string::String;
 
@@ -74,7 +79,10 @@ pub mod log_entry;
 pub mod officer_set;
 pub mod quorum;
 
-pub use authorization::{officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig};
+pub use authorization::{
+    officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
+    DISASTER_AUTH_DOMAIN_TAG,
+};
 pub use batch::DisasterBatch;
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
@@ -113,12 +121,25 @@ pub const MAX_DISASTER_LOG_ENTRY_PAYLOAD: usize = 24 * 1024;
 
 /// Maximum [`DisasterLogEntry`] count in a single [`DisasterBatch`].
 /// L7 caller-iteration cap (per `feedback_cap_caller_iteration`).
-pub const MAX_LOG_ENTRIES_PER_BATCH: usize = 4096;
+///
+/// Pinned at 160 — jointly satisfiable with
+/// [`MAX_DISASTER_LOG_ENTRY_PAYLOAD`] (24 KiB) and
+/// [`MAX_DISASTER_BATCH_PAYLOAD`] (4 MiB): `160 × 24 KiB = 3.84 MiB
+/// < 4 MiB`, so the per-element ceiling × max-entries product cannot
+/// exceed the outer-payload cap (pre-1B.5-follow-up, the constants
+/// advertised `4096 × 24 KiB = 96 MiB` of capacity while the outer
+/// cap bound at 1 MiB — see the 1B.5 follow-up review). 160 entries
+/// covers a 30-day disaster round with ~5 issuances/day; rounds with
+/// higher issuance velocity need to be split into multiple batches.
+pub const MAX_LOG_ENTRIES_PER_BATCH: usize = 160;
 
 /// Outer payload cap for [`DisasterBatch`] (after envelope unwrap).
-/// Larger than [`MAX_OFFICER_SET_PAYLOAD`] because a batch can carry
-/// thousands of log entries.
-pub const MAX_DISASTER_BATCH_PAYLOAD: usize = 1024 * 1024;
+/// Sized to jointly satisfy the per-element ceiling
+/// ([`MAX_DISASTER_LOG_ENTRY_PAYLOAD`] = 24 KiB) ×
+/// [`MAX_LOG_ENTRIES_PER_BATCH`] (= 160) with headroom for the
+/// batch's framing (site_did, round_id, opened/closed timestamps,
+/// log_head_hash): `160 × 24 KiB + 1 KiB framing ≈ 3.85 MiB`.
+pub const MAX_DISASTER_BATCH_PAYLOAD: usize = 4 * 1024 * 1024;
 
 /// Maximum [`DisasterAuthorization`] validity window in milliseconds
 /// (30 days per `ADMISSION.md §8.4`). Verifiers reject authorizations
@@ -129,6 +150,20 @@ pub const MAX_DISASTER_AUTH_VALIDITY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The genesis entry (`seq: 0`) carries `prev_hash =
 /// SHA-256("disaster-log-v1-genesis")`. Pre-computed at module load.
 pub const DISASTER_LOG_GENESIS_TAG: &[u8] = b"disaster-log-v1-genesis";
+
+/// Domain-separation tag prefixed onto the canonical CBOR before
+/// hashing for Site-root signatures on a [`DisasterLogEntry`].
+///
+/// Even though the entry's canonical encoding carries `"type":
+/// "disaster_log_entry"`, the project's crypto-design discipline
+/// (CLAUDE.md "Crypto + state-machine design discipline") requires an
+/// explicit length-prefixed domain tag whenever a key is shared
+/// across protocols. The Site root Ed25519 key signs Member VCs,
+/// RACs, status mutations, offline offers, AND disaster log entries
+/// (L15 cross-protocol binding); the tag puts the replay defense at
+/// the signing-input layer rather than at the decode-and-check-type
+/// layer.
+pub const DISASTER_LOG_ENTRY_DOMAIN_TAG: &[u8] = b"prudent-disaster-log-v1\0";
 
 // --- error type --------------------------------------------------------
 
@@ -233,4 +268,20 @@ pub enum DisasterError {
     /// batches).
     #[error("disaster artifact hybrid envelope decode failed: {0}")]
     EnvelopeHybrid(#[from] EnvelopeError),
+
+    /// The verifier required an inline Site root signature on the
+    /// [`authorization::DisasterAuthorization`] (per ADMISSION.md §8.4)
+    /// but `site_root_sig` was `None`. Surfaced separately from
+    /// [`Self::SiteRootSigFailed`] so the operator can distinguish
+    /// "no signature presented" from "signature presented but failed
+    /// crypto verification."
+    #[error("disaster authorization missing inline site_root_sig")]
+    SiteRootSigMissing,
+
+    /// The inline Site root hybrid signature on a
+    /// [`authorization::DisasterAuthorization`] failed verification.
+    #[error("disaster authorization site_root_sig failed: {source}")]
+    SiteRootSigFailed {
+        source: crate::crypto::hybrid::HybridVerifyBytesError,
+    },
 }

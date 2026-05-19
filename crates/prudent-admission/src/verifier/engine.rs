@@ -110,10 +110,21 @@ impl Verifier {
         &self.trusted_roots
     }
 
-    /// Borrow the STH cache. Used by Phase 1B.5 disaster-issued
-    /// verification to flip the cache into `disaster_mode`.
-    pub fn sth_cache(&self) -> &dyn STHCache {
-        &*self.sth_cache
+    /// Crate-internal helper: flip the verifier's STH cache into
+    /// Disaster Mode after a fully-verified disaster issuance.
+    ///
+    /// `pub(crate)` not `pub`: pre-1B.5-follow-up the verifier
+    /// exposed a `pub fn sth_cache() -> &dyn STHCache` accessor and
+    /// the disaster-mode flip happened through it, which meant any
+    /// caller holding a `&Verifier` could drive the process-global
+    /// flip without ever producing a valid disaster credential. The
+    /// follow-up routes the flip through this helper so the only
+    /// path is `verify_disaster_issued() → flip(...) → set_disaster_mode(true)`.
+    /// External callers that need to read STH cache state for
+    /// diagnostics should construct the cache themselves and clone
+    /// the `Arc` before handing it to the verifier.
+    pub(crate) fn flip_disaster_mode_after_verified_issuance(&self) {
+        self.sth_cache.set_disaster_mode(true);
     }
 
     /// Construct a verifier.

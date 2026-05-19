@@ -88,18 +88,20 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         if self.log.is_round_open() {
             return Err(DisasterIssuerError::RoundAlreadyOpen);
         }
-        let seq = self.log.next_seq();
-        let prev_hash = self.log.last_canonical_hash();
-        let entry = DisasterLogEntry {
-            seq,
-            prev_hash,
-            round_id,
-            timestamp: timestamp_ms,
-            roughtime_proof,
-            entry_type: EntryType::RoundOpen,
-            payload: vec![],
-        };
-        self.append_signed(entry);
+        let secrets = self.site_secrets.clone();
+        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
+            let entry = DisasterLogEntry {
+                seq,
+                prev_hash,
+                round_id,
+                timestamp: timestamp_ms,
+                roughtime_proof: roughtime_proof.clone(),
+                entry_type: EntryType::RoundOpen,
+                payload: vec![],
+            };
+            let envelope = sign_entry_envelope(&entry, &secrets);
+            (entry, envelope)
+        });
         Ok(seq)
     }
 
@@ -130,29 +132,47 @@ impl<L: DisasterLog> DisasterIssuer<L> {
             .log
             .current_round_id()
             .ok_or(DisasterIssuerError::RoundNotOpen)?;
-        let authorization = DisasterAuthorization {
+        let mut authorization = DisasterAuthorization {
             issuance_id,
             target,
             site_did: self.site_did.clone(),
             round_id,
             officer_signatures,
+            site_root_sig: None,
         };
         verify_officer_quorum(&authorization, &self.officer_set, now_ms)
             .map_err(DisasterIssuerError::QuorumInvalid)?;
 
+        // Per ADMISSION.md §8.4 line 429: after the officer quorum
+        // attests, the Site root countersigns the authorization. The
+        // verifier (`verify_disaster_issued`) requires this inline
+        // signature for cryptographic Site authentication — the
+        // officer quorum alone is not a substitute (officers are
+        // resolved out-of-band; the inline Site root sig binds the
+        // issuer Site directly).
+        let digest = authorization.site_root_signing_input();
+        let hybrid = prudent_core::crypto::hybrid::sign_hybrid_44(
+            &self.site_secrets.ed25519,
+            &self.site_secrets.mldsa,
+            &digest,
+        );
+        authorization.site_root_sig = Some(hybrid);
+
         let payload = authorization.encode_payload();
-        let seq = self.log.next_seq();
-        let prev_hash = self.log.last_canonical_hash();
-        let entry = DisasterLogEntry {
-            seq,
-            prev_hash,
-            round_id,
-            timestamp: timestamp_ms,
-            roughtime_proof,
-            entry_type: EntryType::Issuance,
-            payload,
-        };
-        self.append_signed(entry);
+        let secrets = self.site_secrets.clone();
+        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
+            let entry = DisasterLogEntry {
+                seq,
+                prev_hash,
+                round_id,
+                timestamp: timestamp_ms,
+                roughtime_proof: roughtime_proof.clone(),
+                entry_type: EntryType::Issuance,
+                payload: payload.clone(),
+            };
+            let envelope = sign_entry_envelope(&entry, &secrets);
+            (entry, envelope)
+        });
         Ok((authorization, seq))
     }
 
@@ -169,25 +189,33 @@ impl<L: DisasterLog> DisasterIssuer<L> {
             .log
             .current_round_id()
             .ok_or(DisasterIssuerError::RoundNotOpen)?;
-        let seq = self.log.next_seq();
-        let prev_hash = self.log.last_canonical_hash();
-        let entry = DisasterLogEntry {
-            seq,
-            prev_hash,
-            round_id,
-            timestamp: timestamp_ms,
-            roughtime_proof,
-            entry_type: EntryType::RoundClose,
-            payload: vec![],
-        };
-        self.append_signed(entry);
+        let secrets = self.site_secrets.clone();
+        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
+            let entry = DisasterLogEntry {
+                seq,
+                prev_hash,
+                round_id,
+                timestamp: timestamp_ms,
+                roughtime_proof: roughtime_proof.clone(),
+                entry_type: EntryType::RoundClose,
+                payload: vec![],
+            };
+            let envelope = sign_entry_envelope(&entry, &secrets);
+            (entry, envelope)
+        });
         Ok(seq)
     }
+}
 
-    fn append_signed(&self, entry: DisasterLogEntry) {
-        let payload = entry.encode_payload();
-        let signature = sign_ed25519(&self.site_secrets.ed25519, &payload);
-        let envelope = Ed25519Envelope { payload, signature };
-        self.log.append(entry, envelope);
-    }
+/// Sign a [`DisasterLogEntry`] under the Site root Ed25519 key
+/// against its domain-separated [`DisasterLogEntry::signing_input`]
+/// (see `DISASTER_LOG_ENTRY_DOMAIN_TAG`).
+fn sign_entry_envelope(
+    entry: &DisasterLogEntry,
+    site_secrets: &prudent_core::identity::SecretKeyBundle,
+) -> Ed25519Envelope {
+    let payload = entry.encode_payload();
+    let signing_input = entry.signing_input();
+    let signature = sign_ed25519(&site_secrets.ed25519, &signing_input);
+    Ed25519Envelope { payload, signature }
 }

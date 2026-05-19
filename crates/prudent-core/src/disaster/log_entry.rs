@@ -172,6 +172,40 @@ impl DisasterLogEntry {
         a
     }
 
+    /// Compute the canonical 32-byte SHA-256 digest the Site root
+    /// Ed25519 key signs for this log entry per `ADMISSION.md §8.4`.
+    ///
+    /// The hash input is
+    /// `DISASTER_LOG_ENTRY_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
+    ///
+    /// Distinct from [`Self::canonical_hash`]: the chain-linkage hash
+    /// covers ONLY the canonical bytes (so a verifier can recompute
+    /// `prev_hash` deterministically without knowing about signing
+    /// inputs), whereas the *signing* input is domain-separated so a
+    /// log-entry signature cannot be cross-replayed as another
+    /// Site-signed artifact (Member VC, RAC, status mutation, etc.)
+    /// under the L15-shared Ed25519 root key.
+    pub fn signing_input(&self) -> [u8; 32] {
+        signing_input_over(&self.encode_payload())
+    }
+}
+
+/// Compute the disaster-log-entry signing input over an already-
+/// encoded canonical payload. Shared between the chain verifier (which
+/// reads `envelope.payload` directly) and entry callers that have a
+/// typed [`DisasterLogEntry`] in hand.
+pub(crate) fn signing_input_over(canonical_payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(super::DISASTER_LOG_ENTRY_DOMAIN_TAG);
+    h.update((canonical_payload.len() as u32).to_be_bytes());
+    h.update(canonical_payload);
+    let out = h.finalize();
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&out);
+    a
+}
+
+impl DisasterLogEntry {
     /// The expected `prev_hash` of the genesis entry per
     /// `ADMISSION.md §8.4`: `SHA-256(DISASTER_LOG_GENESIS_TAG)`.
     pub fn genesis_prev_hash() -> [u8; 32] {

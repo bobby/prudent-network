@@ -57,6 +57,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
+use sha2::{Digest, Sha256};
 
 use super::{
     extract_bytes16, extract_bytes_capped, extract_protocol_version, extract_string_capped,
@@ -65,6 +66,14 @@ use super::{
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
 use crate::crypto::primitives::ED25519_SIG_LEN;
+
+/// Domain-separation tag for the Site root Ed25519 signature on an
+/// [`OfflineCredentialOffer`]. Prefixed in [`offer_signing_input`] so a
+/// payload signed under this tag cannot be reinterpreted as a payload
+/// for any other Site-signed artifact under the same Ed25519 root key
+/// (L15 cross-protocol binding). The trailing NUL makes the tag
+/// self-terminating against any future `prudent-offline-offer-v2`.
+pub const OFFLINE_OFFER_DOMAIN_TAG: &[u8] = b"prudent-offline-offer-v1\0";
 
 /// Maximum length of an embedded credential envelope inside an offer.
 /// Sized for a `MemberVC` wrapped in [`crate::codec::cose::HybridEnvelope44`]
@@ -99,16 +108,19 @@ pub struct OfflineCredentialOffer {
 }
 
 impl OfflineCredentialOffer {
-    /// Canonical dCBOR encoding of the offer fields. This is the byte
-    /// sequence the Site root's Ed25519 key signs.
+    /// Canonical dCBOR encoding of the offer fields. NOT the bytes
+    /// signed by the Site root key — see [`offer_signing_input`].
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
     /// Wrap into a signed envelope using the supplied Ed25519 signature.
-    /// The caller is responsible for computing the signature over the
-    /// output of [`Self::encode_payload`].
+    /// The caller MUST compute the signature over the 32-byte digest
+    /// returned by [`offer_signing_input`] (NOT directly over
+    /// [`Self::encode_payload`]). The envelope's `payload` carries the
+    /// canonical CBOR so receivers can decode the typed offer, but the
+    /// signature is over the domain-separated digest.
     pub fn encode_to_envelope(&self, signature: [u8; ED25519_SIG_LEN]) -> Ed25519Envelope {
         Ed25519Envelope {
             payload: self.encode_payload(),
@@ -161,6 +173,36 @@ impl OfflineCredentialOffer {
         map.insert("expires_at", self.expires_at);
         map
     }
+}
+
+/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
+/// key signs for an offer per `ADMISSION.md §6.2`.
+///
+/// The hash input is
+/// `OFFLINE_OFFER_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
+///
+/// Why a domain tag, given that the canonical CBOR already carries a
+/// `"type": "offline_credential_offer"` discriminator: the L15
+/// cross-protocol binding shares the same Ed25519 root key across the
+/// Member VC issuance, Re-Affirmation Credentials, status mutations,
+/// disaster log entries, and now this offer. An explicit length-prefixed
+/// domain tag puts the cross-protocol replay defense at the *signing
+/// input* layer, not at the "decode-and-check-type" layer; a future
+/// Site-signed artifact whose canonical encoding happens to share a
+/// byte prefix with an offer cannot be cross-replayed.
+///
+/// Both the issuer (when signing) and the validator (when verifying)
+/// call this helper so the canonical input is byte-identical on both
+/// sides.
+pub fn offer_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(OFFLINE_OFFER_DOMAIN_TAG);
+    h.update((canonical_payload.len() as u32).to_be_bytes());
+    h.update(canonical_payload);
+    let out = h.finalize();
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&out);
+    a
 }
 
 #[cfg(test)]
@@ -222,21 +264,51 @@ mod tests {
 
     #[test]
     fn round_trip_through_envelope() {
-        use crate::crypto::primitives::sign_ed25519;
+        use crate::crypto::primitives::{sign_ed25519, verify_ed25519};
         use crate::identity::derive_keyset_from_seed;
 
         let (ks, sks) = derive_keyset_from_seed([7u8; 32]);
         let offer = sample_offer();
         let payload = offer.encode_payload();
-        let sig = sign_ed25519(&sks.ed25519, &payload);
+        // Sign the domain-separated digest, NOT the raw payload — the
+        // verifier checks the same digest, so a bare-payload signature
+        // (the pre-domain-tag posture) would fail to verify here.
+        let signing_input = offer_signing_input(&payload);
+        let sig = sign_ed25519(&sks.ed25519, &signing_input);
         let env = offer.encode_to_envelope(sig);
-        env.verify(&ks.ed25519).expect("sig must verify");
+        verify_ed25519(&ks.ed25519, &signing_input, &env.signature)
+            .expect("sig must verify against domain-separated input");
 
         let envelope_bytes = env.encode().expect("envelope encodes");
         let env2 = Ed25519Envelope::decode(&envelope_bytes).expect("envelope decodes");
-        env2.verify(&ks.ed25519).expect("sig still verifies");
         let decoded = OfflineCredentialOffer::decode_from_envelope(&env2).expect("offer decodes");
+        let recomputed = offer_signing_input(&env2.payload);
+        verify_ed25519(&ks.ed25519, &recomputed, &env2.signature).expect("sig still verifies");
         assert_eq!(decoded, offer);
+    }
+
+    #[test]
+    fn signing_input_is_deterministic() {
+        let offer = sample_offer();
+        let payload = offer.encode_payload();
+        assert_eq!(offer_signing_input(&payload), offer_signing_input(&payload));
+    }
+
+    #[test]
+    fn signing_input_distinguishes_bare_payload() {
+        // The signing input MUST differ from the bare canonical payload
+        // — i.e. a verifier that incorrectly checks the signature
+        // against the raw payload bytes would reject every valid
+        // signature.
+        let offer = sample_offer();
+        let payload = offer.encode_payload();
+        let digest = offer_signing_input(&payload);
+        // Sanity: 32 bytes, nonzero, different from any prefix of
+        // payload (we don't strict-compare since payload starts with a
+        // CBOR map header, but we do check the constant.)
+        assert_eq!(digest.len(), 32);
+        assert_ne!(digest, [0u8; 32]);
+        assert_ne!(&digest[..], &payload[..32.min(payload.len())]);
     }
 
     #[test]

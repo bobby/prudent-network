@@ -32,7 +32,7 @@ pub fn build_batch<L: DisasterLog>(
 ) -> Result<(DisasterBatch, HybridEnvelope44), DisasterIssuerError> {
     let entries: Vec<_> = log.snapshot().into_iter().map(|(e, _env)| e).collect();
     if entries.is_empty() {
-        return Err(DisasterIssuerError::RoundNotOpen);
+        return Err(DisasterIssuerError::EmptyLog);
     }
     let last_is_close = matches!(entries.last().unwrap().entry_type, EntryType::RoundClose);
     if !last_is_close {

@@ -167,6 +167,7 @@ mod tests {
             site_did: DidUri::new("did:web:site.example").unwrap(),
             round_id: [0xAA; 8],
             officer_signatures: vec![],
+            site_root_sig: None,
         };
 
         let signing_input = officer_signing_input(&auth);

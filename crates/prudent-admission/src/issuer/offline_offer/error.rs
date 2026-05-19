@@ -34,8 +34,27 @@ pub enum OfferError {
 
     /// `offer_id` has already been redeemed against the caller's
     /// replay cache. Defends against capture-and-replay of the QR.
+    ///
+    /// Note: this variant fires on the FIRST replay-cache lookup that
+    /// matches, which runs BEFORE the cryptographic signature verify
+    /// (the validator deliberately checks `contains` early so that
+    /// repeated valid replays fail fast without burning Ed25519 verify
+    /// cycles). An attacker can therefore trigger `Replayed` by
+    /// presenting a captured `offer_id` inside a structurally valid
+    /// but signature-invalid envelope; operators should treat
+    /// `Replayed` as "this `offer_id` has been seen before by THIS
+    /// validator," not as proof that the original Site-signed offer
+    /// has been redeemed.
     #[error("offer replayed: offer_id already redeemed")]
     Replayed,
+
+    /// The QR / DataMatrix string handed to [`super::qr::decode_qr`]
+    /// exceeded [`super::qr::MAX_QR_STRING_LEN`]. Defends against an
+    /// adversary feeding a multi-megabyte base64url string whose
+    /// decoded length would inflate to ~75% of the input before any
+    /// inner cap can fire. (Sharpens L7 at the QR boundary.)
+    #[error("QR string too large: {actual} bytes (max {max})")]
+    QrTooLarge { actual: usize, max: usize },
 
     /// QR base64url decode failed (malformed character set, bad
     /// padding, etc.).

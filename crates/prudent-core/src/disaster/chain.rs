@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use ed25519_dalek::VerifyingKey;
 
-use super::log_entry::DisasterLogEntry;
+use super::log_entry::{signing_input_over, DisasterLogEntry};
 use super::{DisasterError, MAX_LOG_ENTRIES_PER_BATCH};
 use crate::codec::cose_sign1::Ed25519Envelope;
 use crate::crypto::primitives::verify_ed25519;
@@ -64,9 +64,14 @@ pub fn verify_log_chain(
         return Err(DisasterError::LogGenesisWrong);
     }
 
-    // Verify each entry's envelope sig and the chain step.
-    let mut prev_hash = first.canonical_hash();
+    // Verify the genesis entry's envelope BEFORE consuming its
+    // canonical hash for chain linkage — otherwise an unsigned (or
+    // wrong-keyed) entry could feed `prev_hash` to the rest of the
+    // loop. The current control flow already returns on failure
+    // before `prev_hash` is used, but ordering the verify first
+    // makes the invariant load-bearing rather than incidental.
     verify_envelope(&entries[0], &envelopes[0], site_root_pk)?;
+    let mut prev_hash = first.canonical_hash();
 
     for idx in 1..entries.len() {
         let cur = &entries[idx];
@@ -79,10 +84,13 @@ pub fn verify_log_chain(
                 actual: cur.seq,
             });
         }
+        // Same discipline as the genesis path: verify the envelope
+        // BEFORE the current entry's canonical_hash is propagated
+        // into `prev_hash` for the next iteration.
+        verify_envelope(cur, &envelopes[idx], site_root_pk)?;
         if cur.prev_hash != prev_hash {
             return Err(DisasterError::LogChainBroken { at_seq: cur.seq });
         }
-        verify_envelope(cur, &envelopes[idx], site_root_pk)?;
         prev_hash = cur.canonical_hash();
     }
 
@@ -90,7 +98,8 @@ pub fn verify_log_chain(
 }
 
 /// Verify that `envelope.payload` re-encodes to `entry`'s canonical
-/// bytes and that `envelope.signature` verifies under `site_root_pk`.
+/// bytes and that `envelope.signature` verifies under `site_root_pk`
+/// against the domain-separated signing input.
 fn verify_envelope(
     entry: &DisasterLogEntry,
     envelope: &Ed25519Envelope,
@@ -100,7 +109,11 @@ fn verify_envelope(
     if envelope.payload != expected {
         return Err(DisasterError::LogChainBroken { at_seq: entry.seq });
     }
-    verify_ed25519(site_root_pk, &envelope.payload, &envelope.signature).map_err(|source| {
+    // Signature is over the domain-separated digest, NOT the raw
+    // envelope payload. See `DISASTER_LOG_ENTRY_DOMAIN_TAG` /
+    // `DisasterLogEntry::signing_input`.
+    let digest = signing_input_over(&envelope.payload);
+    verify_ed25519(site_root_pk, &digest, &envelope.signature).map_err(|source| {
         DisasterError::LogEntrySigFailed {
             at_seq: entry.seq,
             source,
@@ -110,16 +123,17 @@ fn verify_envelope(
 }
 
 /// Convenience: sign the canonical encoding of an entry under the
-/// Site root Ed25519 signing key and return a paired
-/// (entry, envelope) tuple. Useful in tests + the future
-/// `prudent_admission::disaster` log builder.
+/// Site root Ed25519 signing key (against the domain-separated
+/// signing input) and return a paired (entry, envelope) tuple.
+/// Useful in tests + the `prudent_admission::disaster` log builder.
 pub fn sign_entry(
     entry: DisasterLogEntry,
     site_root_sk: &ed25519_dalek::SigningKey,
 ) -> (DisasterLogEntry, Ed25519Envelope) {
     use crate::crypto::primitives::sign_ed25519;
     let payload = entry.encode_payload();
-    let sig = sign_ed25519(site_root_sk, &payload);
+    let digest = signing_input_over(&payload);
+    let sig = sign_ed25519(site_root_sk, &digest);
     let envelope = Ed25519Envelope {
         payload,
         signature: sig,

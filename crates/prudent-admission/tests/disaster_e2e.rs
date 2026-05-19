@@ -12,11 +12,12 @@ use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_admission::verifier::{TrustedRoot, Verifier, VerifierError};
 use prudent_core::capability::ScopeSet;
+use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::disaster::{
-    officer_signing_input, verify_log_chain, DisasterAuthorization, DisasterOfficerSet,
-    IssuanceTarget, Officer, OfficerSig,
+    officer_signing_input, verify_log_chain, DisasterAuthorization, DisasterLogEntry,
+    DisasterOfficerSet, EntryType, IssuanceTarget, Officer, OfficerSig,
 };
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 
@@ -108,6 +109,53 @@ fn officer_sigs_two_of_three(
     ]
 }
 
+/// Sign a `DisasterOfficerSet` under the Site root Ed25519 key,
+/// producing the [`Ed25519Envelope`] the verifier requires (it
+/// re-checks this signature against the trusted-root pubkey before
+/// trusting the decoded roster).
+fn sign_officer_set_envelope(
+    set: &DisasterOfficerSet,
+    site_ed25519_sk: &ed25519_dalek::SigningKey,
+) -> Ed25519Envelope {
+    let payload = set.encode_payload();
+    let signature = sign_ed25519(site_ed25519_sk, &payload);
+    Ed25519Envelope { payload, signature }
+}
+
+/// Extract the `RoundOpen` log-entry envelope from a log. Verifier
+/// inputs require this evidence to flip into disaster mode.
+fn round_open_envelope<L: DisasterLog>(log: &L) -> Ed25519Envelope {
+    let entries = log.snapshot();
+    entries
+        .into_iter()
+        .find(|(e, _)| matches!(e.entry_type, EntryType::RoundOpen))
+        .map(|(_, env)| env)
+        .expect("log must contain a round_open entry")
+}
+
+/// Synthesize a signed `RoundOpen` log-entry envelope outside of the
+/// issuer (useful in negative-path tests that don't actually open a
+/// round but still need to satisfy the verifier's API).
+fn synthesize_round_open_envelope(
+    site_secrets: &SecretKeyBundle,
+    round_id: [u8; 8],
+    timestamp_ms: u64,
+) -> Ed25519Envelope {
+    let entry = DisasterLogEntry {
+        seq: 0,
+        prev_hash: DisasterLogEntry::genesis_prev_hash(),
+        round_id,
+        timestamp: timestamp_ms,
+        roughtime_proof: vec![0xCC; 64],
+        entry_type: EntryType::RoundOpen,
+        payload: vec![],
+    };
+    let payload = entry.encode_payload();
+    let signing_input = entry.signing_input();
+    let signature = sign_ed25519(&site_secrets.ed25519, &signing_input);
+    Ed25519Envelope { payload, signature }
+}
+
 #[test]
 fn happy_path_round_issuance_batch_and_verify() {
     let SiteSetup {
@@ -139,6 +187,7 @@ fn happy_path_round_issuance_batch_and_verify() {
         site_did: site_did.clone(),
         round_id,
         officer_signatures: vec![],
+        site_root_sig: None,
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
 
@@ -183,8 +232,10 @@ fn happy_path_round_issuance_batch_and_verify() {
     // Cache starts in normal mode.
     assert!(!cache.cache_stats().disaster_mode);
 
+    let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open_env = round_open_envelope(&*log);
     let claim = verifier
-        .verify_disaster_issued(&auth, &officer_set, NOW_MS)
+        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, NOW_MS)
         .expect("verify_disaster_issued");
     assert_eq!(
         claim.subject_pubkey_thumbprint,
@@ -205,7 +256,11 @@ fn happy_path_round_issuance_batch_and_verify() {
 
 #[test]
 fn verifier_rejects_disaster_auth_from_unknown_site() {
-    let SiteSetup { officer_set, .. } = site_setup();
+    let SiteSetup {
+        officer_set,
+        site_secrets,
+        ..
+    } = site_setup();
     let cache = Arc::new(MemorySTHCache::new());
     let (other_ks, _) = derive_keyset_from_seed([0x99; 32]);
     let unrelated_root = TrustedRoot {
@@ -225,10 +280,16 @@ fn verifier_rejects_disaster_auth_from_unknown_site() {
         site_did: DidUri::new("did:web:site.example").unwrap(),
         round_id: [0xAA; 8],
         officer_signatures: vec![],
+        site_root_sig: None,
     };
 
+    // The verifier should reject before any envelope is examined,
+    // so the contents of these envelopes don't matter — but the API
+    // requires them.
+    let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&placeholder, &officer_set, NOW_MS)
+        .verify_disaster_issued(&placeholder, &officer_set_env, &round_open_env, NOW_MS)
         .unwrap_err();
     assert!(matches!(err, VerifierError::IssuerPubkeysUnauthenticated));
 }
@@ -237,11 +298,14 @@ fn verifier_rejects_disaster_auth_from_unknown_site() {
 fn verifier_rejects_officer_set_for_different_site() {
     let SiteSetup {
         site_did,
+        site_secrets,
         officer_signing,
         ..
     } = site_setup();
 
-    // Build an officer_set claiming a DIFFERENT site.
+    // Build an officer_set claiming a DIFFERENT site, then sign it
+    // under the genuine Site root (so the envelope verifies but the
+    // decoded site_did mismatches).
     let evil_set = DisasterOfficerSet {
         site_did: DidUri::new("did:web:attacker.example").unwrap(),
         officers: vec![Officer {
@@ -261,6 +325,7 @@ fn verifier_rejects_officer_set_for_different_site() {
         site_did,
         round_id: [0xAA; 8],
         officer_signatures: vec![],
+        site_root_sig: None,
     };
 
     let (ks, _) = derive_keyset_from_seed([0x77; 32]);
@@ -276,19 +341,21 @@ fn verifier_rejects_officer_set_for_different_site() {
         LogId::new([0xAA; 32]),
     );
 
+    let evil_env = sign_officer_set_envelope(&evil_set, &site_secrets.ed25519);
+    let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&auth, &evil_set, NOW_MS)
+        .verify_disaster_issued(&auth, &evil_env, &round_open_env, NOW_MS)
         .unwrap_err();
-    assert!(matches!(err, VerifierError::DisasterSubjectMismatch));
+    assert!(matches!(err, VerifierError::DisasterOfficerSetSiteMismatch));
 }
 
 #[test]
 fn verifier_rejects_out_of_window_authorization() {
     let SiteSetup {
         site_did,
+        site_secrets,
         officer_set,
         officer_signing,
-        ..
     } = site_setup();
     let placeholder = DisasterAuthorization {
         issuance_id: [0x55; 16],
@@ -296,12 +363,22 @@ fn verifier_rejects_out_of_window_authorization() {
         site_did: site_did.clone(),
         round_id: [0xAA; 8],
         officer_signatures: vec![],
+        site_root_sig: None,
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
-    let auth = DisasterAuthorization {
+    let mut auth = DisasterAuthorization {
         officer_signatures: sigs,
         ..placeholder
     };
+    // Populate the inline Site root sig so the verifier doesn't
+    // reject the auth before it gets to the temporal check.
+    let digest = auth.site_root_signing_input();
+    let hybrid = prudent_core::crypto::hybrid::sign_hybrid_44(
+        &site_secrets.ed25519,
+        &site_secrets.mldsa,
+        &digest,
+    );
+    auth.site_root_sig = Some(hybrid);
 
     let (ks, _) = derive_keyset_from_seed([0x77; 32]);
     let root = TrustedRoot {
@@ -318,8 +395,10 @@ fn verifier_rejects_out_of_window_authorization() {
 
     // Now is BEFORE the auth's valid_from.
     let too_early = auth.target.valid_from - 1;
+    let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&auth, &officer_set, too_early)
+        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, too_early)
         .unwrap_err();
     assert!(matches!(err, VerifierError::DisasterAuthOutOfWindow { .. }));
 }
@@ -352,6 +431,7 @@ fn issuer_rejects_authorization_with_below_quorum_sigs() {
         site_did: site_did.clone(),
         round_id,
         officer_signatures: vec![],
+        site_root_sig: None,
     };
     let signing_input = officer_signing_input(&placeholder);
     // ONLY 1 signature — below 2-of-3 quorum.
@@ -401,6 +481,7 @@ fn batch_submission_captures_canonical_envelope_bytes() {
         site_did: site_did.clone(),
         round_id,
         officer_signatures: vec![],
+        site_root_sig: None,
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
     issuer
@@ -460,6 +541,180 @@ fn issuer_rejects_double_open_round() {
         .open_round([0xBB; 8], NOW_MS, vec![0xCC; 64])
         .unwrap_err();
     assert!(matches!(err, DisasterIssuerError::RoundAlreadyOpen));
+}
+
+#[test]
+fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
+    // The verifier MUST authenticate the officer-set envelope before
+    // trusting its decoded fields. An attacker who hands the
+    // verifier a hostile (but structurally valid) set signed by the
+    // WRONG key must be rejected with DisasterOfficerSetSigFailed.
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let log = Arc::new(InMemoryDisasterLog::new());
+    let issuer = DisasterIssuer::new(
+        site_did.clone(),
+        site_secrets.clone(),
+        officer_set.clone(),
+        log.clone(),
+    );
+    let round_id = [0xAA; 8];
+    issuer
+        .open_round(round_id, NOW_MS - 1000, vec![0xCC; 64])
+        .unwrap();
+    let target = build_target(NOW_MS);
+    let placeholder = DisasterAuthorization {
+        issuance_id: [0x55; 16],
+        target: target.clone(),
+        site_did: site_did.clone(),
+        round_id,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
+    let (auth, _) = issuer
+        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .unwrap();
+
+    let (ks, _) = derive_keyset_from_seed([0x77; 32]);
+    let root = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: (&ks).into(),
+    };
+    let cache = Arc::new(MemorySTHCache::new());
+    let verifier = Verifier::new(
+        vec![root],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        LogId::new([0xAA; 32]),
+    );
+
+    // Sign the officer set under the WRONG key.
+    let (_, attacker_sks) = derive_keyset_from_seed([0xEE; 32]);
+    let bad_env = sign_officer_set_envelope(&officer_set, &attacker_sks.ed25519);
+    let round_open_env = round_open_envelope(&*log);
+
+    let err = verifier
+        .verify_disaster_issued(&auth, &bad_env, &round_open_env, NOW_MS)
+        .unwrap_err();
+    assert!(
+        matches!(err, VerifierError::DisasterOfficerSetSigFailed(_)),
+        "expected officer-set sig failure; got {err:?}"
+    );
+    // Disaster mode MUST NOT be flipped on the failure path.
+    assert!(!cache.cache_stats().disaster_mode);
+}
+
+#[test]
+fn verifier_rejects_round_open_with_wrong_round_id() {
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let log = Arc::new(InMemoryDisasterLog::new());
+    let issuer = DisasterIssuer::new(
+        site_did.clone(),
+        site_secrets.clone(),
+        officer_set.clone(),
+        log.clone(),
+    );
+    let round_id = [0xAA; 8];
+    issuer
+        .open_round(round_id, NOW_MS - 1000, vec![0xCC; 64])
+        .unwrap();
+    let target = build_target(NOW_MS);
+    let placeholder = DisasterAuthorization {
+        issuance_id: [0x55; 16],
+        target: target.clone(),
+        site_did: site_did.clone(),
+        round_id,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
+    let (auth, _) = issuer
+        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .unwrap();
+
+    let (ks, _) = derive_keyset_from_seed([0x77; 32]);
+    let root = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: (&ks).into(),
+    };
+    let cache = Arc::new(MemorySTHCache::new());
+    let verifier = Verifier::new(
+        vec![root],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        LogId::new([0xAA; 32]),
+    );
+
+    let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    // round_open for a DIFFERENT round_id than the auth claims.
+    let mismatched = synthesize_round_open_envelope(&site_secrets, [0xBB; 8], NOW_MS - 500);
+    let err = verifier
+        .verify_disaster_issued(&auth, &officer_set_env, &mismatched, NOW_MS)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        VerifierError::DisasterRoundOpenInvalid { .. }
+    ));
+    assert!(!cache.cache_stats().disaster_mode);
+}
+
+#[test]
+fn verifier_rejects_authorization_missing_inline_site_root_sig() {
+    // An auth assembled outside the issuer with site_root_sig = None
+    // MUST be rejected with DisasterSiteRootSigFailed.
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let placeholder = DisasterAuthorization {
+        issuance_id: [0x55; 16],
+        target: build_target(NOW_MS),
+        site_did: site_did.clone(),
+        round_id: [0xAA; 8],
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
+    let auth = DisasterAuthorization {
+        officer_signatures: sigs,
+        ..placeholder
+    };
+
+    let (ks, _) = derive_keyset_from_seed([0x77; 32]);
+    let root = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: (&ks).into(),
+    };
+    let cache = Arc::new(MemorySTHCache::new());
+    let verifier = Verifier::new(
+        vec![root],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        LogId::new([0xAA; 32]),
+    );
+
+    let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
+    let err = verifier
+        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, NOW_MS)
+        .unwrap_err();
+    assert!(
+        matches!(err, VerifierError::DisasterSiteRootSigFailed(_)),
+        "expected site_root_sig failure; got {err:?}"
+    );
+    assert!(!cache.cache_stats().disaster_mode);
 }
 
 #[test]

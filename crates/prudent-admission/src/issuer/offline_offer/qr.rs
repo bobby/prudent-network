@@ -18,6 +18,22 @@ use base64::Engine;
 
 use super::error::OfferError;
 
+/// Maximum permitted length of a base64url-no-pad QR / DataMatrix
+/// string presented to [`decode_qr`]. Sized at 96 KiB — comfortably
+/// larger than the worst-case encoding of a [`MAX_OFFER_PAYLOAD`]-sized
+/// offer envelope (48 KiB × 4/3 ≈ 64 KiB), with headroom for the
+/// envelope's COSE_Sign1 framing.
+///
+/// Without this cap an attacker can hand `decode_qr` an arbitrarily
+/// large ASCII string; the base64 decoder allocates ~75% of the input
+/// as the decoded `Vec<u8>` before any inner cap on
+/// [`prudent_core::codec::cose_sign1::Ed25519Envelope::decode`] (1 MiB)
+/// or [`prudent_core::credentials::offline_offer::MAX_OFFER_PAYLOAD`]
+/// (48 KiB) can fire. Sharpens L7 at the QR boundary.
+///
+/// [`MAX_OFFER_PAYLOAD`]: prudent_core::credentials::offline_offer::MAX_OFFER_PAYLOAD
+pub const MAX_QR_STRING_LEN: usize = 96 * 1024;
+
 /// Encode the envelope bytes to a base64url-no-pad ASCII string
 /// ready for QR/DataMatrix rendering.
 pub fn encode_qr(envelope_bytes: &[u8]) -> String {
@@ -27,7 +43,16 @@ pub fn encode_qr(envelope_bytes: &[u8]) -> String {
 /// Decode a base64url-no-pad string back to envelope bytes. The
 /// returned bytes still need to flow through
 /// [`super::validator::validate_offer`].
+///
+/// Enforces [`MAX_QR_STRING_LEN`] BEFORE invoking the base64 decoder
+/// so an oversize input cannot drive a large allocation.
 pub fn decode_qr(s: &str) -> Result<Vec<u8>, OfferError> {
+    if s.len() > MAX_QR_STRING_LEN {
+        return Err(OfferError::QrTooLarge {
+            actual: s.len(),
+            max: MAX_QR_STRING_LEN,
+        });
+    }
     URL_SAFE_NO_PAD
         .decode(s.as_bytes())
         .map_err(|e| OfferError::QrDecode(e.to_string()))
@@ -63,5 +88,20 @@ mod tests {
         let s = encode_qr(&[0x42]);
         assert_eq!(s.len(), 2);
         assert!(!s.contains('='));
+    }
+
+    #[test]
+    fn decode_rejects_oversize_string() {
+        // One byte past the cap. We don't even bother making it valid
+        // base64; the size check runs first.
+        let s = "A".repeat(MAX_QR_STRING_LEN + 1);
+        let err = decode_qr(&s).unwrap_err();
+        assert!(matches!(
+            err,
+            OfferError::QrTooLarge {
+                actual,
+                max,
+            } if actual == MAX_QR_STRING_LEN + 1 && max == MAX_QR_STRING_LEN
+        ));
     }
 }
