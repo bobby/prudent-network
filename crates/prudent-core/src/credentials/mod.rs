@@ -60,7 +60,8 @@ pub use capability_delta::CapabilityDelta;
 pub use federation_group::FederationGroup;
 pub use member_vc::MemberVC;
 pub use meshcore_psk::{
-    psk_envelope_signing_input, PskDistributionEnvelope, MESHCORE_PSK_DOMAIN_TAG,
+    psk_envelope_signing_input, PskDistributionEnvelope, AEAD_NONCE_LEN, MAX_AEAD_CIPHERTEXT_BYTES,
+    MAX_KEM_CIPHERTEXT_BYTES, MESHCORE_PSK_DOMAIN_TAG,
 };
 pub use offline_offer::{offer_signing_input, OfflineCredentialOffer, OFFLINE_OFFER_DOMAIN_TAG};
 pub use rac::Rac;

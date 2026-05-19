@@ -42,6 +42,7 @@
 //!   framing + DID URI; sized for the 1088-byte KEM ciphertext +
 //!   headroom).
 
+use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -101,11 +102,13 @@ pub const MAX_PSK_ENVELOPE_PAYLOAD: usize = 4 * 1024;
 pub struct PskDistributionEnvelope {
     pub recipient_thumbprint: [u8; 32],
     pub group_id: [u8; 16],
-    /// ML-KEM-768 ciphertext (1088 bytes); enforced exact at decode.
-    pub kem_ciphertext: Vec<u8>,
+    /// ML-KEM-768 ciphertext (exactly 1088 bytes). Boxed to keep the
+    /// envelope cheap to move; type-level length enforcement removes
+    /// a class of post-decode mutation bugs.
+    pub kem_ciphertext: Box<[u8; MAX_KEM_CIPHERTEXT_BYTES]>,
     /// ChaCha20-Poly1305 ciphertext: 32 B plaintext + 16 B tag = 48 B.
-    /// Enforced exact at decode.
-    pub aead_ciphertext: Vec<u8>,
+    /// Inline (small enough); type-level length enforcement.
+    pub aead_ciphertext: [u8; MAX_AEAD_CIPHERTEXT_BYTES],
     pub aead_nonce: [u8; AEAD_NONCE_LEN],
     pub valid_from: u64,
     pub valid_until: u64,
@@ -149,9 +152,12 @@ impl PskDistributionEnvelope {
 
         let recipient_thumbprint = extract_bytes32(&map, "recipient_thumbprint")?;
         let group_id = extract_bytes16(&map, "group_id")?;
-        let kem_ciphertext = extract_bytes(&map, "kem_ciphertext", Some(MAX_KEM_CIPHERTEXT_BYTES))?;
-        let aead_ciphertext =
-            extract_bytes(&map, "aead_ciphertext", Some(MAX_AEAD_CIPHERTEXT_BYTES))?;
+        let kem_vec = extract_bytes(&map, "kem_ciphertext", Some(MAX_KEM_CIPHERTEXT_BYTES))?;
+        let mut kem_ciphertext = Box::new([0u8; MAX_KEM_CIPHERTEXT_BYTES]);
+        kem_ciphertext.copy_from_slice(&kem_vec);
+        let aead_vec = extract_bytes(&map, "aead_ciphertext", Some(MAX_AEAD_CIPHERTEXT_BYTES))?;
+        let mut aead_ciphertext = [0u8; MAX_AEAD_CIPHERTEXT_BYTES];
+        aead_ciphertext.copy_from_slice(&aead_vec);
         let nonce_vec = extract_bytes(&map, "aead_nonce", Some(AEAD_NONCE_LEN))?;
         let mut aead_nonce = [0u8; AEAD_NONCE_LEN];
         aead_nonce.copy_from_slice(&nonce_vec);
@@ -186,7 +192,7 @@ impl PskDistributionEnvelope {
         map.insert("type", "meshcore_psk_distribution".to_string());
         insert_bytes(&mut map, "recipient_thumbprint", &self.recipient_thumbprint);
         insert_bytes(&mut map, "group_id", &self.group_id);
-        insert_bytes(&mut map, "kem_ciphertext", &self.kem_ciphertext);
+        insert_bytes(&mut map, "kem_ciphertext", self.kem_ciphertext.as_slice());
         insert_bytes(&mut map, "aead_ciphertext", &self.aead_ciphertext);
         insert_bytes(&mut map, "aead_nonce", &self.aead_nonce);
         map.insert("valid_from", self.valid_from);
@@ -235,8 +241,8 @@ mod tests {
         PskDistributionEnvelope {
             recipient_thumbprint: [0xAA; 32],
             group_id: [0xBB; 16],
-            kem_ciphertext: vec![0xCC; MAX_KEM_CIPHERTEXT_BYTES],
-            aead_ciphertext: vec![0xDD; MAX_AEAD_CIPHERTEXT_BYTES],
+            kem_ciphertext: Box::new([0xCC; MAX_KEM_CIPHERTEXT_BYTES]),
+            aead_ciphertext: [0xDD; MAX_AEAD_CIPHERTEXT_BYTES],
             aead_nonce: [0xEE; AEAD_NONCE_LEN],
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 7 * 24 * 60 * 60 * 1000,
@@ -323,15 +329,42 @@ mod tests {
 
     #[test]
     fn decode_rejects_wrong_kem_ciphertext_length() {
-        let mut env = sample_envelope();
-        env.kem_ciphertext = vec![0; MAX_KEM_CIPHERTEXT_BYTES - 1];
-        let bytes = env.encode_payload();
+        // Construct an off-length kem_ciphertext directly via the map
+        // builder — the typed struct's field is `Box<[u8; 1088]>` so
+        // it cannot itself carry a wrong-length value.
+        let mut map = sample_envelope().to_map();
+        insert_bytes(
+            &mut map,
+            "kem_ciphertext",
+            &[0u8; MAX_KEM_CIPHERTEXT_BYTES - 1],
+        );
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
         let err = PskDistributionEnvelope::decode_payload(&bytes).unwrap_err();
         assert!(matches!(
             err,
             CredentialError::WrongByteLen {
                 field: "kem_ciphertext",
                 expected: MAX_KEM_CIPHERTEXT_BYTES,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn decode_rejects_wrong_aead_ciphertext_length() {
+        let mut map = sample_envelope().to_map();
+        insert_bytes(
+            &mut map,
+            "aead_ciphertext",
+            &[0u8; MAX_AEAD_CIPHERTEXT_BYTES + 1],
+        );
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
+        let err = PskDistributionEnvelope::decode_payload(&bytes).unwrap_err();
+        assert!(matches!(
+            err,
+            CredentialError::WrongByteLen {
+                field: "aead_ciphertext",
+                expected: MAX_AEAD_CIPHERTEXT_BYTES,
                 ..
             }
         ));

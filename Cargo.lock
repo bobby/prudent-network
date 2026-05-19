@@ -3506,6 +3506,7 @@ dependencies = [
  "tlog_tiles",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]

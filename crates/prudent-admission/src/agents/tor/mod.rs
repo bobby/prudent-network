@@ -42,9 +42,14 @@
 //! - Atomic writes via [`crate::agents::common::write_atomic`].
 //! - Shared `hex_lower` from `agents::common` (no local re-roll).
 //! - Byte-deterministic emission via `BTreeMap`.
-//! - Revocation: unlink `<thumb>.auth` for every thumbprint in
-//!   `state.revoked_thumbprints`. `NotFound` is swallowed (first-tick
-//!   revocation; already-cleaned).
+//! - Stale-file cleanup: the agent tracks the previously-emitted
+//!   thumbprint set in `Mutex<TorAgentState>` and unlinks `*.auth`
+//!   for any thumbprint that falls out of the new emit set, NOT just
+//!   those in `state.revoked_thumbprints`. This closes the
+//!   capability-narrowing gap where a member's re-issued VC drops
+//!   `service.client` (so they're absent from the current emit set)
+//!   without their thumbprint appearing in the revoked set — without
+//!   the diff, Tor would keep admitting them via a stale `.auth` file.
 //! - L11 skip counters surface members who failed the
 //!   `service.client` capability gate AND members the agent declined
 //!   to emit for other reasons.
@@ -52,8 +57,9 @@
 pub mod emit;
 pub mod error;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use prudent_core::capability::Scope;
 
@@ -108,52 +114,79 @@ pub struct SkipCounters {
     pub no_service_client_scope: u32,
 }
 
-/// The Tor v3 agent. Stateless beyond its config — projection is
-/// pure.
-#[derive(Clone, Debug)]
+/// The Tor v3 agent. Carries internal `Mutex<TorAgentState>` to
+/// track the previously-emitted thumbprint set across ticks so that
+/// stale `*.auth` files get unlinked when a member drops the
+/// `service.client` scope (capability narrowing) AND when a member
+/// is revoked outright.
+#[derive(Debug)]
 pub struct TorAgent {
     config: TorAgentConfig,
+    state: Mutex<TorAgentState>,
+}
+
+#[derive(Default, Debug)]
+struct TorAgentState {
+    /// Thumbprints (raw 32-byte) that received an `*.auth` file on
+    /// the previous tick. `None` until the first tick.
+    previous_emitted: Option<BTreeSet<[u8; 32]>>,
 }
 
 impl TorAgent {
     pub fn new(config: TorAgentConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            state: Mutex::new(TorAgentState::default()),
+        }
     }
 
-    /// Project state to in-memory output WITHOUT writing files.
-    /// `pub` so the federation testbed (1C.5) + tests can inspect
-    /// per-tick output without filesystem mediation.
-    pub fn project(&self, state: &AgentState) -> TorAgentOutput {
+    /// Compute the `(thumbprint → auth_line)` set for current members
+    /// with the `service.client` scope. Internal helper consumed by
+    /// both [`Self::project`] and [`Self::apply_to_dir`] so the two
+    /// don't drift.
+    fn build_emit(&self, state: &AgentState) -> (BTreeMap<[u8; 32], String>, SkipCounters) {
         let service_client = service_client_scope();
-        // Use a BTreeMap keyed by thumbprint hex for deterministic
-        // emit order across runs (the poller's HashMap iteration is
-        // non-deterministic; the agent boundary fixes it).
-        let mut emit: BTreeMap<String, String> = BTreeMap::new();
+        let mut emit: BTreeMap<[u8; 32], String> = BTreeMap::new();
         let mut skipped = SkipCounters::default();
-
         for m in state.members.iter() {
             if !m.has_scope(&service_client) {
-                skipped.no_service_client_scope += 1;
+                skipped.no_service_client_scope = skipped.no_service_client_scope.saturating_add(1);
                 continue;
             }
-            let thumb_hex = hex_lower(&m.subject_pubkey_thumbprint.0);
-            let line = render_auth_line(&m.subject_keys.x25519);
-            emit.insert(thumb_hex, line);
+            emit.insert(
+                m.subject_pubkey_thumbprint.0,
+                render_auth_line(&m.subject_keys.x25519),
+            );
         }
+        (emit, skipped)
+    }
 
-        let emitted_clients: Vec<String> = emit.keys().cloned().collect();
-        let mut removed_clients: Vec<String> = state
-            .revoked_thumbprints
-            .iter()
-            .map(|t| hex_lower(&t.0))
-            .collect();
-        removed_clients.sort();
-
-        let _ = emit; // The lines themselves aren't returned in
-                      // TorAgentOutput; tests use `apply_to_dir` to
-                      // see them via the file system, or call
-                      // `auth_lines_for` for an in-memory view.
-
+    /// Project state to in-memory output WITHOUT writing files OR
+    /// updating internal previous-emitted state. `pub` so the
+    /// federation testbed (1C.5) + tests can inspect per-tick output
+    /// without filesystem mediation.
+    ///
+    /// `removed_clients` is computed against the agent's own
+    /// previously-emitted set, NOT `state.revoked_thumbprints`. This
+    /// closes the capability-narrowing gap: a member dropping
+    /// `service.client` via VC re-issuance is correctly reported as
+    /// removed, even though they're not in the revoked set.
+    pub fn project(&self, state: &AgentState) -> TorAgentOutput {
+        let (emit, skipped) = self.build_emit(state);
+        let current: BTreeSet<[u8; 32]> = emit.keys().copied().collect();
+        let emitted_clients: Vec<String> = current.iter().map(|t| hex_lower(t)).collect();
+        let removed_clients: Vec<String> = {
+            let st = self.state.lock().expect("tor agent state poisoned");
+            match &st.previous_emitted {
+                None => Vec::new(),
+                Some(prev) => {
+                    let mut diff: Vec<String> =
+                        prev.difference(&current).map(|t| hex_lower(t)).collect();
+                    diff.sort();
+                    diff
+                }
+            }
+        };
         TorAgentOutput {
             emitted_clients,
             removed_clients,
@@ -165,24 +198,30 @@ impl TorAgent {
     /// `(thumbprint_hex, auth_line)` pairs WITHOUT writing files.
     /// Used by tests + the federation testbed.
     pub fn auth_lines_for(&self, state: &AgentState) -> BTreeMap<String, String> {
-        let service_client = service_client_scope();
-        let mut lines = BTreeMap::new();
-        for m in state.members.iter() {
-            if !m.has_scope(&service_client) {
-                continue;
-            }
-            let thumb_hex = hex_lower(&m.subject_pubkey_thumbprint.0);
-            lines.insert(thumb_hex, render_auth_line(&m.subject_keys.x25519));
-        }
-        lines
+        let (emit, _) = self.build_emit(state);
+        emit.into_iter()
+            .map(|(thumb, line)| (hex_lower(&thumb), line))
+            .collect()
     }
 
     /// Write per-member `*.auth` files into
-    /// `<output_dir>/authorized_clients/` and unlink files for
-    /// revoked members. Returns the [`TorAgentOutput`] that was
-    /// emitted.
+    /// `<output_dir>/authorized_clients/`, unlink files for
+    /// thumbprints that fall out of the current emit set, and update
+    /// internal previous-emitted tracking. Returns the
+    /// [`TorAgentOutput`] that was emitted.
     pub fn apply_to_dir(&self, state: &AgentState) -> Result<TorAgentOutput, TorError> {
-        let out = self.project(state);
+        let (emit, skipped) = self.build_emit(state);
+        let current: BTreeSet<[u8; 32]> = emit.keys().copied().collect();
+
+        // Diff against previous tick's emitted set BEFORE updating it.
+        let removed_thumbs: BTreeSet<[u8; 32]> = {
+            let st = self.state.lock().expect("tor agent state poisoned");
+            match &st.previous_emitted {
+                None => BTreeSet::new(),
+                Some(prev) => prev.difference(&current).copied().collect(),
+            }
+        };
+
         let dir = self.config.output_dir.join("authorized_clients");
         std::fs::create_dir_all(&dir).map_err(|source| TorError::WriteFailed {
             path: dir.display().to_string(),
@@ -190,8 +229,8 @@ impl TorAgent {
         })?;
 
         // Emit one *.auth file per service.client member.
-        let lines = self.auth_lines_for(state);
-        for (thumb_hex, line) in &lines {
+        for (thumb, line) in &emit {
+            let thumb_hex = hex_lower(thumb);
             let path = dir.join(format!("{thumb_hex}.{TOR_AUTH_EXT}"));
             // Include a trailing newline per the usual *.auth file
             // convention. Tor's parser tolerates either; explicit
@@ -204,8 +243,10 @@ impl TorAgent {
             })?;
         }
 
-        // Unlink revoked members' stale auth files.
-        for thumb_hex in &out.removed_clients {
+        // Unlink stale auth files for thumbprints that fell out of
+        // the emit set (revocation OR capability narrowing).
+        for thumb in &removed_thumbs {
+            let thumb_hex = hex_lower(thumb);
             let path = dir.join(format!("{thumb_hex}.{TOR_AUTH_EXT}"));
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -218,7 +259,25 @@ impl TorAgent {
                 }
             }
         }
-        Ok(out)
+
+        // Commit the new emit set as the next tick's previous set.
+        {
+            let mut st = self.state.lock().expect("tor agent state poisoned");
+            st.previous_emitted = Some(current.clone());
+        }
+
+        let emitted_clients: Vec<String> = current.iter().map(|t| hex_lower(t)).collect();
+        let removed_clients: Vec<String> = {
+            let mut v: Vec<String> = removed_thumbs.iter().map(|t| hex_lower(t)).collect();
+            v.sort();
+            v
+        };
+
+        Ok(TorAgentOutput {
+            emitted_clients,
+            removed_clients,
+            skipped,
+        })
     }
 }
 
@@ -386,12 +445,76 @@ mod tests {
     #[test]
     fn first_tick_revoke_is_safe_no_existing_file() {
         // The first apply may see revoked thumbprints from the
-        // poller even though no auth file exists yet — must not error.
+        // poller even though no auth file exists yet — must not error
+        // AND must not list thumbprints that were never emitted as
+        // "removed" (no file ever existed).
         let dir = tempfile::tempdir().unwrap();
         let agent = TorAgent::new(TorAgentConfig::new(dir.path()));
         let revoked: HashSet<_> = [PubkeyThumbprint([0xF1; 32])].into_iter().collect();
         let out = agent.apply_to_dir(&state(vec![], revoked)).unwrap();
         assert!(out.emitted_clients.is_empty());
-        assert_eq!(out.removed_clients, vec!["f1".repeat(32)]);
+        assert!(out.removed_clients.is_empty());
+    }
+
+    #[test]
+    fn capability_narrowing_unlinks_stale_auth_file() {
+        // Regression: a member's VC is re-issued WITHOUT
+        // `service.client` (or the scope is narrowed via a Delta).
+        // The member is still active (not revoked), so the previous
+        // version of the agent never unlinked the stale `*.auth`
+        // file — Tor would keep admitting them.
+        //
+        // New behavior: the agent diffs current emit set against the
+        // previously-emitted set and unlinks anything that fell out.
+        let dir = tempfile::tempdir().unwrap();
+        let agent = TorAgent::new(TorAgentConfig::new(dir.path()));
+
+        // Tick 1: member F0 has service.client → auth file written.
+        let _ = agent
+            .apply_to_dir(&state(
+                vec![view(0xF0, &["service.client"])],
+                HashSet::new(),
+            ))
+            .unwrap();
+        let auth_dir = dir.path().join("authorized_clients");
+        assert_eq!(std::fs::read_dir(&auth_dir).unwrap().count(), 1);
+
+        // Tick 2: F0 still active (not in revoked set) but the VC
+        // was re-issued without service.client. Stale auth file MUST
+        // be unlinked.
+        let out = agent
+            .apply_to_dir(&state(vec![view(0xF0, &["mesh.peer"])], HashSet::new()))
+            .unwrap();
+        assert!(out.emitted_clients.is_empty());
+        assert_eq!(out.removed_clients, vec!["f0".repeat(32)]);
+        assert_eq!(out.skipped.no_service_client_scope, 1);
+        assert_eq!(std::fs::read_dir(&auth_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn project_reports_removed_thumbprints_from_previous_emit() {
+        // `project` reads internal state but does not mutate it.
+        // Calling project twice with a narrowed-membership tick
+        // should report `removed_clients` consistently.
+        let dir = tempfile::tempdir().unwrap();
+        let agent = TorAgent::new(TorAgentConfig::new(dir.path()));
+
+        let _ = agent
+            .apply_to_dir(&state(
+                vec![
+                    view(0x10, &["service.client"]),
+                    view(0x11, &["service.client"]),
+                ],
+                HashSet::new(),
+            ))
+            .unwrap();
+
+        // Project (no mutation) with only 0x10 present.
+        let projected = agent.project(&state(
+            vec![view(0x10, &["service.client"])],
+            HashSet::new(),
+        ));
+        assert_eq!(projected.emitted_clients, vec!["10".repeat(32)]);
+        assert_eq!(projected.removed_clients, vec!["11".repeat(32)]);
     }
 }

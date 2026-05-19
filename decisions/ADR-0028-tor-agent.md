@@ -54,7 +54,7 @@ Same patterns the d9c6d6c review codified:
 - **Atomic writes** via `agents::common::write_atomic` (tmp + fsync + rename).
 - **Shared `hex_lower`** from `agents::common` (no local re-roll). L15 hex encoding is byte-identical across every agent.
 - **Byte-deterministic emission:** auth lines flow through a `BTreeMap` keyed by thumbprint hex; output vectors are sorted.
-- **Revocation propagation:** for every `thumb_hex` in `state.revoked_thumbprints`, unlink `<thumb_hex>.auth`. `NotFound` is swallowed (first-tick revocation before any active emit; or already-cleaned).
+- **Stale-file cleanup via previously-emitted diff (post-review).** The agent holds a `Mutex<TorAgentState>` carrying the previous tick's emitted-thumbprint set. Each `apply_to_dir` computes `removed = previous_emitted \ current_emit`, unlinks `<thumb>.auth` for every member in that diff, then commits `previous_emitted = current_emit`. `NotFound` is swallowed (first-tick / already-cleaned). This closes the capability-narrowing gap: a member's re-issued VC dropping `service.client` (so they're absent from the current emit set) correctly drives an unlink even though they're not in `state.revoked_thumbprints`. The original "stateless beyond config" framing was reviewed-out before merge; see ADR-0027's `previous_members` pattern in the MeshCore agent for the analogous discipline.
 
 ## Consequences
 

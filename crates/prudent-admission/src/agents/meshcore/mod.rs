@@ -190,32 +190,44 @@ impl MeshCoreAgent {
         }
     }
 
-    /// Project state to in-memory output WITHOUT writing files. Used
-    /// by tests + the federation testbed to capture per-tick output
-    /// without filesystem mediation. Always returns success; per-
-    /// recipient encryption failures (e.g., malformed pubkey) are
-    /// surfaced via `MeshCoreOutput::skipped` rather than aborting
-    /// the whole rotation.
+    /// Scan current `lora.member` members and split them into
+    /// `(thumbprint → MemberView)` for those with a parseable
+    /// `subject_keys.mlkem`, plus a count of those with malformed
+    /// keys.
     ///
-    /// The returned envelopes are NOT yet signed — `apply_to_dir`
-    /// signs + writes. `project` exposes the projection step for
-    /// observability.
-    fn current_member_set(&self, state: &AgentState) -> BTreeSet<[u8; 32]> {
-        let mut s = BTreeSet::new();
+    /// Done per-tick (including no-rotation ticks) so the
+    /// `malformed_recipient_pubkey` counter surfaces the condition
+    /// continuously while a malformed-VC member persists — not only
+    /// on the rotation that first attempted to encrypt to them.
+    fn scan_lora_members<'a>(
+        &self,
+        state: &'a AgentState,
+    ) -> (BTreeMap<[u8; 32], &'a MemberView>, u32) {
+        let mut by_thumb: BTreeMap<[u8; 32], &'a MemberView> = BTreeMap::new();
         let lora_member = lora_member_scope();
+        let mut malformed = 0u32;
         for m in state.members.iter() {
-            if m.has_scope(&lora_member) {
-                s.insert(m.subject_pubkey_thumbprint.0);
+            if !m.has_scope(&lora_member) {
+                continue;
             }
+            if !mlkem_pubkey_parseable(&m.subject_keys.mlkem) {
+                malformed = malformed.saturating_add(1);
+                continue;
+            }
+            by_thumb.insert(m.subject_pubkey_thumbprint.0, m);
         }
-        s
+        (by_thumb, malformed)
     }
 
     /// Apply state to the filesystem. Detects membership change,
     /// rotates the PSK if needed, emits per-recipient envelopes,
     /// unlinks stale envelopes for members who transitioned away.
     pub fn apply_to_dir(&self, state: &AgentState) -> Result<MeshCoreOutput, MeshCoreError> {
-        let current = self.current_member_set(state);
+        // Per-tick scan: also surfaces the malformed-pubkey counter
+        // on no-rotation ticks (the malformed condition persists
+        // beyond the rotation event that first observed it).
+        let (by_thumb, malformed) = self.scan_lora_members(state);
+        let current: BTreeSet<[u8; 32]> = by_thumb.keys().copied().collect();
 
         // Decide rotation by membership-set diff.
         let (did_rotate, removed): (bool, BTreeSet<[u8; 32]>) = {
@@ -267,21 +279,12 @@ impl MeshCoreAgent {
             did_rotate,
             emitted_recipients: Vec::new(),
             removed_recipients,
-            skipped: SkipCounters::default(),
+            skipped: SkipCounters {
+                malformed_recipient_pubkey: malformed,
+            },
         };
         if !did_rotate {
             return Ok(out);
-        }
-
-        // Rotation: build envelopes for current members.
-        // Index current members by thumbprint for O(log N) lookup
-        // when we want the typed MemberView (for subject_keys.mlkem).
-        let mut by_thumb: BTreeMap<[u8; 32], &MemberView> = BTreeMap::new();
-        let lora_member = lora_member_scope();
-        for m in state.members.iter() {
-            if m.has_scope(&lora_member) {
-                by_thumb.insert(m.subject_pubkey_thumbprint.0, m);
-            }
         }
 
         // Generate the fresh PSK from caller-supplied randomness.
@@ -306,6 +309,12 @@ impl MeshCoreAgent {
             }
 
             let thumbprint_hex = hex_lower(thumb);
+            // `scan_lora_members` already filtered out members with
+            // malformed `subject_keys.mlkem`; this call cannot return
+            // `MalformedRecipientPubkey` for any member in `by_thumb`.
+            // The defensive branch below converts that case into a
+            // counter bump rather than a hard error if a future
+            // refactor breaks the invariant.
             let (kem_ct, aead_ct) = match crypto::kem_then_dem_encrypt(
                 &member.subject_keys.mlkem,
                 &m_i,
@@ -315,7 +324,8 @@ impl MeshCoreAgent {
             ) {
                 Ok(p) => p,
                 Err(MeshCoreError::MalformedRecipientPubkey { .. }) => {
-                    out.skipped.malformed_recipient_pubkey += 1;
+                    out.skipped.malformed_recipient_pubkey =
+                        out.skipped.malformed_recipient_pubkey.saturating_add(1);
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -381,6 +391,18 @@ impl Agent for MeshCoreAgent {
 
 fn lora_member_scope() -> Scope {
     Scope::admission("lora.member").expect("static `lora.member` scope must construct")
+}
+
+/// Cheap check that `mlkem` bytes parse as an ML-KEM-768 encapsulation
+/// key. Run on every member at every tick so the
+/// `malformed_recipient_pubkey` counter fires continuously while a
+/// malformed-VC member persists, not only on rotation ticks.
+fn mlkem_pubkey_parseable(mlkem: &[u8]) -> bool {
+    use ml_kem::TryKeyInit as _;
+    if mlkem.len() != prudent_core::identity::MLKEM768_PUBKEY_LEN {
+        return false;
+    }
+    ml_kem::EncapsulationKey768::new_from_slice(mlkem).is_ok()
 }
 
 #[cfg(test)]
@@ -579,5 +601,42 @@ mod tests {
         // Verify the signature against the L25 digest, NOT raw payload.
         let digest = psk_envelope_signing_input(&env.payload);
         verify_ed25519(&site_pk, &digest, &env.signature).expect("L25 sig verifies");
+    }
+
+    #[test]
+    fn malformed_pubkey_counter_fires_on_every_tick_not_just_rotation() {
+        // A member with a malformed `subject_keys.mlkem` should make
+        // the counter visible on every tick — including no-rotation
+        // steady-state ticks — so operators scraping the metric on an
+        // interval don't miss the signal.
+        let dir = tempfile::tempdir().unwrap();
+        let (site_did, _site_pk, site_sk) = site_keys();
+        let cfg = MeshCoreAgentConfig::new(dir.path(), [0x00; 16], site_did);
+        let rng = Box::new(ChaCha20Rng::from_seed([0x12; 32]));
+        let agent = MeshCoreAgent::new(cfg, site_sk, rng);
+
+        let (good, _) = member_view([0x01; 32], 0xA1);
+        let (mut bad, _) = member_view([0x02; 32], 0xA2);
+        // Corrupt the mlkem field: wrong length defeats the parse.
+        bad.subject_keys.mlkem = vec![0u8; 16];
+
+        let out1 = agent
+            .apply_to_dir(&state_with(
+                vec![good.clone(), bad.clone()],
+                1_700_000_000_000,
+            ))
+            .unwrap();
+        assert!(out1.did_rotate);
+        assert_eq!(out1.emitted_recipients.len(), 1);
+        assert_eq!(out1.skipped.malformed_recipient_pubkey, 1);
+
+        // Steady-state tick: same membership, NO rotation, but
+        // counter MUST still surface the malformed member.
+        let out2 = agent
+            .apply_to_dir(&state_with(vec![good, bad], 1_700_000_500_000))
+            .unwrap();
+        assert!(!out2.did_rotate);
+        assert!(out2.emitted_recipients.is_empty());
+        assert_eq!(out2.skipped.malformed_recipient_pubkey, 1);
     }
 }

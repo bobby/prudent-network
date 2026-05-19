@@ -88,7 +88,8 @@ fn end_to_end_rotation_recipient_recovers_psk() {
 
     // Decode the inner envelope, decapsulate, derive AEAD key, decrypt PSK.
     let typed = PskDistributionEnvelope::decode_from_envelope(&env).unwrap();
-    let shared = mlkem768_decapsulate(&recipient_mlkem_sk, &typed.kem_ciphertext).unwrap();
+    let shared =
+        mlkem768_decapsulate(&recipient_mlkem_sk, typed.kem_ciphertext.as_slice()).unwrap();
 
     use chacha20poly1305::aead::generic_array::GenericArray;
     use chacha20poly1305::aead::Aead as _;
@@ -174,8 +175,8 @@ fn validate_rejects_cross_protocol_signed_payload() {
     let envelope = PskDistributionEnvelope {
         recipient_thumbprint: member_view.subject_pubkey_thumbprint.0,
         group_id: [0xAA; 16],
-        kem_ciphertext: vec![0u8; 1088],
-        aead_ciphertext: vec![0u8; 48],
+        kem_ciphertext: Box::new([0u8; 1088]),
+        aead_ciphertext: [0u8; 48],
         aead_nonce: [0u8; 12],
         valid_from: 1_700_000_000_000,
         valid_until: 1_700_000_086_400_000,
@@ -206,8 +207,8 @@ fn signing_input_differs_between_offline_offer_and_psk_envelope() {
     let envelope = PskDistributionEnvelope {
         recipient_thumbprint: [0xBB; 32],
         group_id: [0xCC; 16],
-        kem_ciphertext: vec![0u8; 1088],
-        aead_ciphertext: vec![0u8; 48],
+        kem_ciphertext: Box::new([0u8; 1088]),
+        aead_ciphertext: [0u8; 48],
         aead_nonce: [0u8; 12],
         valid_from: 1_700_000_000_000,
         valid_until: 1_700_000_086_400_000,
@@ -230,7 +231,7 @@ fn kem_then_dem_helper_directly_round_trips() {
 
     let (kem_ct, aead_ct) =
         kem_then_dem_encrypt(&ks_bytes.mlkem, &m, &psk, &nonce, "test").unwrap();
-    let shared = mlkem768_decapsulate(&sks.mlkem, &kem_ct).unwrap();
+    let shared = mlkem768_decapsulate(&sks.mlkem, kem_ct.as_slice()).unwrap();
 
     use chacha20poly1305::aead::generic_array::GenericArray;
     use chacha20poly1305::aead::Aead as _;

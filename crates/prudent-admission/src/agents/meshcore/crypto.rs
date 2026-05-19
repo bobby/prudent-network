@@ -42,8 +42,10 @@ use ::hkdf::Hkdf;
 use chacha20poly1305::aead::generic_array::GenericArray;
 use chacha20poly1305::aead::Aead as _;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _};
+use prudent_core::credentials::{MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES};
 use prudent_core::identity::MLKEM768_PUBKEY_LEN;
 use sha2::Sha256;
+use zeroize::Zeroize as _;
 
 use super::error::MeshCoreError;
 
@@ -57,19 +59,32 @@ pub const AEAD_KEY_LEN: usize = 32;
 /// Encrypt `psk` under the per-recipient ML-KEM-768 shared secret
 /// derived from `m_i` against `recipient_mlkem_pk_bytes`.
 ///
-/// Returns `(kem_ciphertext, aead_ciphertext_with_tag)`. Both byte
-/// vectors are exact-length: kem_ciphertext is 1088 bytes; aead is
-/// 32 (PT) + 16 (tag) = 48 bytes.
+/// Returns `(kem_ciphertext: [u8; 1088], aead_ciphertext: [u8; 48])`.
+/// Type-level lengths remove a class of post-construction mutation
+/// bugs and match the typed
+/// [`prudent_core::credentials::PskDistributionEnvelope`] fields.
 ///
 /// The caller supplies `m_i` and `aead_nonce` — both 32 / 12 raw
 /// bytes per the L26 caller-supplied-randomness discipline.
+///
+/// # L10 zeroization
+///
+/// The derived AEAD key and the raw ML-KEM shared secret are both
+/// zeroed before return. `chacha20poly1305` 0.10.1 doesn't expose a
+/// `zeroize` feature so we do the scrub explicitly here.
 pub fn kem_then_dem_encrypt(
     recipient_mlkem_pk_bytes: &[u8],
     m_i: &[u8; 32],
     psk: &[u8; 32],
     aead_nonce: &[u8; 12],
     recipient_thumbprint_hex_for_error: &str,
-) -> Result<(Vec<u8>, Vec<u8>), MeshCoreError> {
+) -> Result<
+    (
+        Box<[u8; MAX_KEM_CIPHERTEXT_BYTES]>,
+        [u8; MAX_AEAD_CIPHERTEXT_BYTES],
+    ),
+    MeshCoreError,
+> {
     // Bytes → typed encapsulation key.
     let pk = decode_encapsulation_key(recipient_mlkem_pk_bytes).map_err(|_| {
         MeshCoreError::MalformedRecipientPubkey {
@@ -78,21 +93,38 @@ pub fn kem_then_dem_encrypt(
     })?;
 
     // ML-KEM-768 deterministic encap → (ciphertext, shared_secret).
-    let (kem_ct, shared_secret) =
+    let (kem_ct_vec, mut shared_secret) =
         prudent_core::crypto::primitives::mlkem768_encapsulate_deterministic(&pk, m_i);
 
     // HKDF-SHA256(shared_secret, info=HKDF_INFO) → 32-byte AEAD key.
     let hk = Hkdf::<Sha256>::new(None, &shared_secret);
     let mut aead_key = [0u8; AEAD_KEY_LEN];
-    hk.expand(HKDF_INFO, &mut aead_key)
-        .map_err(|e| MeshCoreError::HkdfFailed(format!("{e}")))?;
+    let hk_result = hk.expand(HKDF_INFO, &mut aead_key);
+    // Shared secret is no longer needed past HKDF — zero it before
+    // any error path so the bytes don't survive on the stack.
+    shared_secret.zeroize();
+    hk_result.map_err(|e| MeshCoreError::HkdfFailed(format!("{e}")))?;
 
     // ChaCha20-Poly1305 encrypt PSK under derived key + nonce.
     let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(&aead_key));
     let nonce_ga = GenericArray::from_slice(aead_nonce);
-    let aead_ct = cipher
-        .encrypt(nonce_ga, psk.as_slice())
-        .map_err(|e| MeshCoreError::AeadEncryptFailed(format!("{e}")))?;
+    let aead_ct_vec = cipher.encrypt(nonce_ga, psk.as_slice()).map_err(|e| {
+        aead_key.zeroize();
+        MeshCoreError::AeadEncryptFailed(format!("{e}"))
+    })?;
+    // Derived AEAD key no longer needed; scrub it.
+    aead_key.zeroize();
+    drop(cipher);
+
+    // Type-tighten Vec<u8> → fixed-size arrays. Both lengths are
+    // guaranteed by the primitive contracts (FIPS 203 / RFC 8439 +
+    // 32-byte PSK plaintext).
+    debug_assert_eq!(kem_ct_vec.len(), MAX_KEM_CIPHERTEXT_BYTES);
+    debug_assert_eq!(aead_ct_vec.len(), MAX_AEAD_CIPHERTEXT_BYTES);
+    let mut kem_ct = Box::new([0u8; MAX_KEM_CIPHERTEXT_BYTES]);
+    kem_ct.copy_from_slice(&kem_ct_vec);
+    let mut aead_ct = [0u8; MAX_AEAD_CIPHERTEXT_BYTES];
+    aead_ct.copy_from_slice(&aead_ct_vec);
 
     Ok((kem_ct, aead_ct))
 }
@@ -126,12 +158,15 @@ mod tests {
 
         let (kem_ct, aead_ct) =
             kem_then_dem_encrypt(&ks_bytes.mlkem, &m, &psk, &nonce, "test").unwrap();
+        // Lengths are type-enforced; runtime asserts catch regressions
+        // in the underlying primitives.
         assert_eq!(kem_ct.len(), 1088);
         assert_eq!(aead_ct.len(), 32 + 16);
 
         // Recipient side: decapsulate, derive same key, decrypt.
         let shared =
-            prudent_core::crypto::primitives::mlkem768_decapsulate(&sks.mlkem, &kem_ct).unwrap();
+            prudent_core::crypto::primitives::mlkem768_decapsulate(&sks.mlkem, kem_ct.as_slice())
+                .unwrap();
         let hk = Hkdf::<Sha256>::new(None, &shared);
         let mut aead_key = [0u8; AEAD_KEY_LEN];
         hk.expand(HKDF_INFO, &mut aead_key).unwrap();
@@ -155,7 +190,8 @@ mod tests {
 
         // Recipient decryption MUST fail the tag check.
         let shared =
-            prudent_core::crypto::primitives::mlkem768_decapsulate(&sks.mlkem, &kem_ct).unwrap();
+            prudent_core::crypto::primitives::mlkem768_decapsulate(&sks.mlkem, kem_ct.as_slice())
+                .unwrap();
         let hk = Hkdf::<Sha256>::new(None, &shared);
         let mut aead_key = [0u8; AEAD_KEY_LEN];
         hk.expand(HKDF_INFO, &mut aead_key).unwrap();
