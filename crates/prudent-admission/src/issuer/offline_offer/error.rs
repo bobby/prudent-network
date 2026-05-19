@@ -1,0 +1,44 @@
+//! Discriminated [`OfferError`] enum (L11).
+
+use prudent_core::codec::cose_sign1::CoseSign1Error;
+use prudent_core::credentials::CredentialError;
+use thiserror::Error;
+
+/// Errors returned by the offline-offer build / validate / QR-codec
+/// surface.
+#[derive(Debug, Error)]
+pub enum OfferError {
+    /// The offer envelope failed structural / cryptographic
+    /// decoding. Covers oversize, malformed COSE_Sign1, wrong
+    /// alg, wrong sig length.
+    #[error("offer envelope decode failed: {0}")]
+    EnvelopeDecode(#[from] CoseSign1Error),
+
+    /// The offer payload (CBOR map) failed to decode — wrong type
+    /// discriminator, missing field, L7 cap exceeded, malformed
+    /// dCBOR.
+    #[error("offer payload decode failed: {0}")]
+    PayloadDecode(#[from] CredentialError),
+
+    /// The offer's `issuer_did` doesn't match the DID the caller
+    /// pinned for the expected issuer pubkey. Defends against an
+    /// offer that's validly signed by some Site but a *different*
+    /// Site than the one the caller intended to trust.
+    #[error("offer issuer DID mismatch: expected {expected}, got {actual}")]
+    IssuerDidMismatch { expected: String, actual: String },
+
+    /// `now > expires_at`. The offer expired before the receiver
+    /// presented it.
+    #[error("offer expired: now={now} > expires_at={expires_at}")]
+    Expired { now: u64, expires_at: u64 },
+
+    /// `offer_id` has already been redeemed against the caller's
+    /// replay cache. Defends against capture-and-replay of the QR.
+    #[error("offer replayed: offer_id already redeemed")]
+    Replayed,
+
+    /// QR base64url decode failed (malformed character set, bad
+    /// padding, etc.).
+    #[error("QR base64url decode failed: {0}")]
+    QrDecode(String),
+}

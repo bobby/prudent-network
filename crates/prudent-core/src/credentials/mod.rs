@@ -51,12 +51,14 @@ use crate::codec::cbor::{decode_with_limit, CodecError};
 pub mod capability_delta;
 pub mod federation_group;
 pub mod member_vc;
+pub mod offline_offer;
 pub mod rac;
 pub mod x_site_tc;
 
 pub use capability_delta::CapabilityDelta;
 pub use federation_group::FederationGroup;
 pub use member_vc::MemberVC;
+pub use offline_offer::OfflineCredentialOffer;
 pub use rac::Rac;
 pub use x_site_tc::XSiteTC;
 
