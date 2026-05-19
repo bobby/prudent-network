@@ -1,0 +1,64 @@
+; DisasterAuthorization — ADMISSION.md §8.4.
+; Phase 1B.4 landing per ADR-0021.
+;
+; N-of-M officer-co-signed authorisation to issue a member credential
+; locally during Disaster Mode. Each officer signs
+; SHA-256(canonical(disaster_authorization_claim without officer_signatures))
+; per ADMISSION.md §8.4. The Site root co-signs with a hybrid
+; (Ed25519 + ML-DSA-44) COSE_Sign envelope wrapping the canonical
+; encoding INCLUDING the officer_signatures field.
+;
+; Domain separation: the "type": "disaster_authorization" discriminator
+; inside the canonical encoding distinguishes the officer signing input
+; from any other typed CBOR artifact under the same officer key — see
+; ADR-0021 §4. The officer ed25519_pub keys are dedicated (separate
+; from member keys) so cross-protocol replay surface is narrow.
+;
+; L7 caps (enforced at decode):
+;   officer_signatures list: ≤ 64 entries (MAX_OFFICERS_PER_AUTH)
+;   outer payload:           ≤ 16 KiB    (MAX_DISASTER_AUTH_PAYLOAD)
+;
+; Invariants checked by verify_officer_quorum:
+;   - target.valid_until - target.valid_from <= 30 days
+;   - target.valid_until > target.valid_from
+;   - each officer_id unique within officer_signatures
+;   - each officer_id resolves to a member of the DisasterOfficerSet
+;   - signing officer's validity window covers `now`
+;   - count of valid officer sigs >= quorum_N
+;   - target.subject_pubkey_thumbprint == SHA-256(canonical four-key
+;     concatenation per PROTOCOLS §4.1 (L15))
+
+did_uri = tstr
+epoch_ms = uint .size 8
+officer_id = tstr .size (1..64)
+scope = tstr
+
+keyset = {
+  "ed25519": bstr .size 32,
+  "mldsa":   bstr .size 1312,    ; ML-DSA-44 pubkey
+  "x25519":  bstr .size 32,
+  "mlkem":   bstr .size 1184     ; ML-KEM-768 pubkey
+}
+
+issuance_target = {
+  "subject_pubkey_thumbprint": bstr .size 32,
+  "subject_keys":              keyset,
+  "capabilities":              [* scope],
+  "valid_from":                epoch_ms,
+  "valid_until":               epoch_ms
+}
+
+officer_signature = {
+  "officer_id":  officer_id,
+  "ed25519_sig": bstr .size 64
+}
+
+disaster_authorization_claim = {
+  "v":                  1,
+  "type":               "disaster_authorization",
+  "issuance_id":        bstr .size 16,     ; UUIDv7
+  "target":             issuance_target,
+  "site_did":           did_uri,
+  "round_id":           bstr .size 8,
+  "officer_signatures": [* officer_signature]
+}

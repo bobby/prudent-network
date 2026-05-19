@@ -1,0 +1,38 @@
+; DisasterOfficerSet — ADMISSION.md §9.
+; Phase 1B.4 landing per ADR-0021.
+;
+; The signed roster of Site officers authorised to co-sign Disaster
+; Mode issuance. Lives as a service entry on the Site DID Document
+; (`#disaster-officers`). At-rest wire form is canonical dCBOR wrapped
+; in COSE_Sign1 under the Site root Ed25519 key.
+;
+; L7 caps (enforced at decode):
+;   officers list:   ≤ 64 entries     (MAX_OFFICERS_PER_SET)
+;   officer_id:      ≤ 64 bytes       (MAX_OFFICER_ID_LEN)
+;   outer payload:   ≤ 8 KiB          (MAX_OFFICER_SET_PAYLOAD)
+;
+; Invariants checked at decode:
+;   - 1 <= quorum_N <= quorum_M
+;   - quorum_M == len(officers)
+;   - officer_id values are unique within the set
+
+did_uri = tstr
+epoch_ms = uint .size 8
+officer_id = tstr .size (1..64)
+
+officer = {
+  "officer_id":  officer_id,
+  "ed25519_pub": bstr .size 32,
+  "valid_from":  epoch_ms,
+  "valid_until": epoch_ms
+}
+
+disaster_officer_set_claim = {
+  "v":          1,
+  "type":       "disaster_officer_set",
+  "site_did":   did_uri,
+  "officers":   [* officer],
+  "quorum_M":   uint .size 1,
+  "quorum_N":   uint .size 1,
+  "issued_at":  epoch_ms
+}

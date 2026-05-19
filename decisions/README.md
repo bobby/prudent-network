@@ -63,3 +63,4 @@ Sections (omit if N/A):
 | [0018](ADR-0018-rac-server.md) | RAC challenge-response server + verifier integration (Phase 1B.1) | Accepted | 2026-05-19 |
 | [0019](ADR-0019-oid4vci-issuer.md) | OID4VCI Pre-Authorized Code Flow issuer (Phase 1B.2) | Accepted | 2026-05-19 |
 | [0020](ADR-0020-offline-offer.md) | Offline (QR-bound) Credential Offer (Phase 1B.3) | Accepted | 2026-05-19 |
+| [0021](ADR-0021-disaster-wire-types.md) | Disaster Mode wire types + officer quorum + log chain (Phase 1B.4) | Accepted | 2026-05-19 |

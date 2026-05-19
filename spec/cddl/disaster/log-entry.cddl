@@ -1,0 +1,33 @@
+; DisasterLogEntry — ADMISSION.md §8.4.
+; Phase 1B.4 landing per ADR-0021.
+;
+; One step in the Site's local append-only Disaster Mode log.
+; Hash-chained to the previous entry, signed by the Site root with
+; an Ed25519 COSE_Sign1 envelope (short-validity operational record;
+; the retroactive batch in Rekor provides the hybrid integrity over
+; the whole sequence).
+;
+; Genesis (`seq: 0`) carries `prev_hash = SHA-256("disaster-log-v1-genesis")`.
+; Each subsequent entry's `prev_hash` MUST equal
+; `SHA-256(canonical(previous_entry_claim))`.
+;
+; L7 caps (enforced at decode):
+;   roughtime_proof:  ≤ 4 KiB     (MAX_ROUGHTIME_PROOF_BYTES, opaque in 1B per ADR-0021)
+;   payload:          ≤ 24 KiB    (MAX_DISASTER_LOG_ENTRY_PAYLOAD, same as outer)
+;   outer payload:    ≤ 24 KiB
+
+epoch_ms = uint .size 8
+
+entry_type = "round_open" / "officer_change" / "issuance" / "round_close"
+
+disaster_log_entry_claim = {
+  "v":               1,
+  "type":            "disaster_log_entry",
+  "seq":             uint,
+  "prev_hash":       bstr .size 32,
+  "round_id":        bstr .size 8,
+  "timestamp":       epoch_ms,
+  "roughtime_proof": bstr,
+  "entry_type":      entry_type,
+  "payload":         bstr           ; canonical encoding of nested artifact
+}

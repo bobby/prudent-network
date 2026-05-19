@@ -1,0 +1,33 @@
+; DisasterBatch — ADMISSION.md §8.4.
+; Phase 1B.4 landing per ADR-0021.
+;
+; Retroactive Rekor submission envelope. Once connectivity recovers
+; from a Disaster Mode partition, the Site bundles the full disaster
+; log for the round into a batch and submits it to Rekor as a single
+; `urn:admission:disaster_batch:v1` entry. Site-root hybrid-signed
+; (Ed25519 + ML-DSA-44) — long-validity audit trail.
+;
+; Each entry in `log_entries` is the byte string of the entry's
+; canonical encoding, NOT a nested map. This keeps the hash-chain
+; verification simple: a verifier hashes each `log_entries[i]` byte
+; string directly to compute the `prev_hash` that `log_entries[i+1]`
+; must contain.
+;
+; L7 caps (enforced at decode):
+;   log_entries list: ≤ 4096 entries (MAX_LOG_ENTRIES_PER_BATCH)
+;   each entry bytes: ≤ 24 KiB       (MAX_DISASTER_LOG_ENTRY_PAYLOAD)
+;   outer payload:    ≤ 1 MiB        (MAX_DISASTER_BATCH_PAYLOAD)
+
+did_uri = tstr
+epoch_ms = uint .size 8
+
+disaster_batch_claim = {
+  "v":                1,
+  "type":             "disaster_batch",
+  "site_did":         did_uri,
+  "round_id":         bstr .size 8,
+  "round_opened_at":  epoch_ms,
+  "round_closed_at":  epoch_ms,
+  "log_entries":      [* bstr],     ; each is canonical(disaster_log_entry_claim)
+  "log_head_hash":    bstr .size 32
+}

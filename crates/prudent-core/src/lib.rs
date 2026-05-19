@@ -79,6 +79,8 @@ pub mod codec;
 pub mod credentials;
 #[cfg(feature = "crypto")]
 pub mod crypto;
+#[cfg(feature = "crypto")]
+pub mod disaster;
 pub mod identity;
 #[cfg(feature = "crypto")]
 pub mod reaffirmation;
