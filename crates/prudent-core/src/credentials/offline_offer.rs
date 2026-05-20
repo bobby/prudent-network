@@ -342,4 +342,25 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn l25_domain_tag_is_load_bearing() {
+        // OfflineOffer was the original L25 precedent (ADR-0020).
+        // This regression guard locks the discipline at the helper
+        // layer alongside the four ADR-0033 credential helpers: a
+        // bare-payload Ed25519 signature MUST NOT verify against
+        // `offer_signing_input(&payload)` and vice versa.
+        use crate::crypto::primitives::{sign_ed25519, verify_ed25519};
+        use crate::identity::derive_keyset_from_seed;
+        let (ks, sks) = derive_keyset_from_seed([0x7B; 32]);
+        let offer = sample_offer();
+        let payload = offer.encode_payload();
+        let digest = offer_signing_input(&payload);
+        let bare_sig = sign_ed25519(&sks.ed25519, &payload);
+        let domain_sig = sign_ed25519(&sks.ed25519, &digest);
+        assert!(verify_ed25519(&ks.ed25519, &digest, &bare_sig).is_err());
+        assert!(verify_ed25519(&ks.ed25519, &payload, &domain_sig).is_err());
+        verify_ed25519(&ks.ed25519, &digest, &domain_sig)
+            .expect("matched pair verifies");
+    }
 }

@@ -39,11 +39,45 @@ use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::status_list::{
-    status_snapshot_signing_input, BucketIndexEntry, StatusSnapshot,
+    status_snapshot_signing_input, BucketIndexEntry, StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT,
+    MAX_ROUGHTIME_PROOF_LEN,
 };
+use thiserror::Error;
 
 /// Default snapshot interval — 24 hours per `ADMISSION.md §8.1`.
 pub const DEFAULT_SNAPSHOT_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Maximum number of [`BucketIndexEntry`] entries a single
+/// [`SnapshotSigner::maybe_sign`] / [`SnapshotSigner::force_sign`]
+/// call accepts. Mirrors
+/// [`prudent_core::status_list::MAX_BUCKETS_PER_SNAPSHOT`] (the
+/// wire-decoder L7 cap) so an over-cap signer call surfaces as a
+/// discriminated [`SnapshotSignerError::TooManyBuckets`] **before**
+/// signing rather than producing an envelope the verifier would
+/// reject on decode. Per the CLAUDE.md §"Cap caller-controlled
+/// `Vec<T>` iteration" corollary to L7.
+pub const MAX_SIGNER_BUCKETS: usize = MAX_BUCKETS_PER_SNAPSHOT;
+
+/// Maximum [`StatusSnapshot::roughtime_proof`] byte length the
+/// signer accepts. Mirrors
+/// [`prudent_core::status_list::MAX_ROUGHTIME_PROOF_LEN`].
+pub const MAX_SIGNER_ROUGHTIME_PROOF: usize = MAX_ROUGHTIME_PROOF_LEN;
+
+/// Discriminated rejections from [`SnapshotSigner::maybe_sign`] and
+/// [`SnapshotSigner::force_sign`] (L11).
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum SnapshotSignerError {
+    /// `buckets.len()` exceeds [`MAX_SIGNER_BUCKETS`]. Caller passed
+    /// an over-cap inventory; the signer refuses pre-sign so the
+    /// caller learns the discrimination rather than producing an
+    /// envelope that the wire decoder would later reject.
+    #[error("snapshot bucket inventory size {actual} exceeds MAX_SIGNER_BUCKETS={max}")]
+    TooManyBuckets { actual: usize, max: usize },
+
+    /// `roughtime_proof.len()` exceeds [`MAX_SIGNER_ROUGHTIME_PROOF`].
+    #[error("roughtime proof size {actual} exceeds MAX_SIGNER_ROUGHTIME_PROOF={max}")]
+    RoughtimeProofTooLarge { actual: usize, max: usize },
+}
 
 /// Daily snapshot signer.
 ///
@@ -98,42 +132,76 @@ impl SnapshotSigner {
     }
 
     /// Sign a snapshot if and only if the configured interval has
-    /// elapsed since the previous signing. Returns `Some(envelope)`
-    /// on signing, `None` if the interval gate fired.
+    /// elapsed since the previous signing. Returns
+    /// `Ok(Some(envelope))` on signing, `Ok(None)` if the interval
+    /// gate fired, and a discriminated error if the caller-supplied
+    /// `buckets` or `roughtime_proof` exceed their respective caps.
     ///
     /// `buckets` is the Site's complete current bucket inventory at
     /// `now_ms`; `roughtime_proof` is the operator-supplied
-    /// Roughtime attestation per §8.2 (the signer is opaque about
-    /// the proof bytes per
-    /// [`prudent_core::status_list::MAX_ROUGHTIME_PROOF_LEN`]).
+    /// Roughtime attestation per §8.2.
+    ///
+    /// **Atomicity.** The gate-check, signature computation, and
+    /// `last_signed_at_ms` baseline update all happen while holding
+    /// the internal mutex. Two concurrent `maybe_sign` calls from
+    /// different tokio tasks at the same `now_ms` produce exactly
+    /// one envelope — the second observes the just-written baseline
+    /// and returns `Ok(None)`. Holding the lock across the Ed25519
+    /// sign costs ~microseconds, well within the 24h interval.
     pub fn maybe_sign(
         &self,
         buckets: Vec<BucketIndexEntry>,
         roughtime_proof: Vec<u8>,
         now_ms: u64,
-    ) -> Option<Ed25519Envelope> {
-        {
-            let last = self.last_signed_at_ms.lock().expect("mutex");
-            if let Some(prev) = *last {
-                if now_ms < prev.saturating_add(self.interval_ms) {
-                    // Interval not yet elapsed.
-                    return None;
-                }
+    ) -> Result<Option<Ed25519Envelope>, SnapshotSignerError> {
+        Self::check_caps(&buckets, &roughtime_proof)?;
+        let mut last = self.last_signed_at_ms.lock().expect("mutex");
+        if let Some(prev) = *last {
+            if now_ms < prev.saturating_add(self.interval_ms) {
+                // Interval not yet elapsed.
+                return Ok(None);
             }
         }
-        Some(self.do_sign(buckets, roughtime_proof, now_ms))
+        let envelope = self.do_sign(buckets, roughtime_proof, now_ms);
+        *last = Some(now_ms);
+        Ok(Some(envelope))
     }
 
     /// Sign a snapshot unconditionally, bypassing the interval gate.
     /// Updates `last_signed_at_ms` on success — a subsequent
-    /// `maybe_sign` will respect the new baseline.
+    /// `maybe_sign` will respect the new baseline. Returns a
+    /// discriminated error if the caller-supplied `buckets` or
+    /// `roughtime_proof` exceed their respective caps.
     pub fn force_sign(
         &self,
         buckets: Vec<BucketIndexEntry>,
         roughtime_proof: Vec<u8>,
         now_ms: u64,
-    ) -> Ed25519Envelope {
-        self.do_sign(buckets, roughtime_proof, now_ms)
+    ) -> Result<Ed25519Envelope, SnapshotSignerError> {
+        Self::check_caps(&buckets, &roughtime_proof)?;
+        let mut last = self.last_signed_at_ms.lock().expect("mutex");
+        let envelope = self.do_sign(buckets, roughtime_proof, now_ms);
+        *last = Some(now_ms);
+        Ok(envelope)
+    }
+
+    fn check_caps(
+        buckets: &[BucketIndexEntry],
+        roughtime_proof: &[u8],
+    ) -> Result<(), SnapshotSignerError> {
+        if buckets.len() > MAX_SIGNER_BUCKETS {
+            return Err(SnapshotSignerError::TooManyBuckets {
+                actual: buckets.len(),
+                max: MAX_SIGNER_BUCKETS,
+            });
+        }
+        if roughtime_proof.len() > MAX_SIGNER_ROUGHTIME_PROOF {
+            return Err(SnapshotSignerError::RoughtimeProofTooLarge {
+                actual: roughtime_proof.len(),
+                max: MAX_SIGNER_ROUGHTIME_PROOF,
+            });
+        }
+        Ok(())
     }
 
     fn do_sign(
@@ -151,7 +219,6 @@ impl SnapshotSigner {
         let payload = snapshot.encode_payload();
         let signing_input = status_snapshot_signing_input(&payload);
         let signature = sign_ed25519(&self.ed25519_signing_key, &signing_input);
-        *self.last_signed_at_ms.lock().expect("mutex") = Some(now_ms);
         Ed25519Envelope { payload, signature }
     }
 }
@@ -206,6 +273,7 @@ mod tests {
 
         let env = signer
             .maybe_sign(buckets.clone(), vec![0xCC; 96], T0)
+            .expect("caps ok")
             .expect("first signing must produce an envelope");
 
         // Envelope round-trips.
@@ -233,9 +301,12 @@ mod tests {
         let signer = SnapshotSigner::new(did, ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
+            .expect("caps ok")
             .expect("first signing");
         // 23 hours later — still within the 24h interval.
-        let result = signer.maybe_sign(sample_buckets(), vec![], T0 + 23 * ONE_HOUR_MS);
+        let result = signer
+            .maybe_sign(sample_buckets(), vec![], T0 + 23 * ONE_HOUR_MS)
+            .expect("caps ok");
         assert!(result.is_none());
     }
 
@@ -245,8 +316,11 @@ mod tests {
         let signer = SnapshotSigner::new(did, ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
+            .expect("caps ok")
             .expect("first signing");
-        let again = signer.maybe_sign(sample_buckets(), vec![], T0 + ONE_DAY_MS);
+        let again = signer
+            .maybe_sign(sample_buckets(), vec![], T0 + ONE_DAY_MS)
+            .expect("caps ok");
         assert!(again.is_some());
         assert_eq!(signer.last_signed_at_ms(), Some(T0 + ONE_DAY_MS));
     }
@@ -257,9 +331,12 @@ mod tests {
         let signer = SnapshotSigner::new(did, ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
+            .expect("caps ok")
             .expect("first signing");
         // Way before 24h. force_sign must still produce an envelope.
-        let env = signer.force_sign(sample_buckets(), vec![], T0 + ONE_HOUR_MS);
+        let env = signer
+            .force_sign(sample_buckets(), vec![], T0 + ONE_HOUR_MS)
+            .expect("force-sign caps ok");
         let decoded =
             StatusSnapshot::decode_payload(&env.payload).expect("force-signed snapshot decodes");
         assert_eq!(decoded.snapshot_at, T0 + ONE_HOUR_MS);
@@ -275,14 +352,17 @@ mod tests {
         let signer = SnapshotSigner::with_interval(did, ed_sk, ONE_HOUR_MS);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
+            .expect("caps ok")
             .expect("first signing");
         // 30 min later — still within.
         assert!(signer
             .maybe_sign(sample_buckets(), vec![], T0 + 30 * 60 * 1000)
+            .expect("caps ok")
             .is_none());
         // 1 hour later — at the boundary; must sign.
         assert!(signer
             .maybe_sign(sample_buckets(), vec![], T0 + ONE_HOUR_MS)
+            .expect("caps ok")
             .is_some());
     }
 
@@ -295,6 +375,7 @@ mod tests {
         let signer = SnapshotSigner::new(did, ed_sk);
         let env = signer
             .maybe_sign(vec![], vec![], T0)
+            .expect("caps ok")
             .expect("empty buckets are legal");
         let snapshot = StatusSnapshot::decode_payload(&env.payload).expect("decode");
         assert!(snapshot.buckets.is_empty());
@@ -317,6 +398,7 @@ mod tests {
             .collect();
         let env = signer
             .maybe_sign(buckets, vec![0xDD; 96], T0)
+            .expect("caps ok")
             .expect("max-bucket snapshot signs");
         let snapshot = StatusSnapshot::decode_payload(&env.payload).expect("decodes back");
         assert_eq!(snapshot.buckets.len(), MAX_BUCKETS_PER_SNAPSHOT);
@@ -335,6 +417,7 @@ mod tests {
         let signer = SnapshotSigner::new(did, ed_sk.clone());
         let env = signer
             .maybe_sign(sample_buckets(), vec![], T0)
+            .expect("caps ok")
             .expect("signing");
         // The envelope sig was over the digest; verifying it
         // against the bare payload must fail.
@@ -344,5 +427,84 @@ mod tests {
         let bare_sig = sign_ed25519(&ed_sk, &env.payload);
         let digest = status_snapshot_signing_input(&env.payload);
         assert!(verify_ed25519(&ed_pk, &digest, &bare_sig).is_err());
+    }
+
+    #[test]
+    fn too_many_buckets_rejects_pre_sign() {
+        let (did, _, ed_sk) = issuer_keys();
+        let signer = SnapshotSigner::new(did, ed_sk);
+        let buckets: Vec<BucketIndexEntry> = (0..=MAX_SIGNER_BUCKETS as u32)
+            .map(|i| BucketIndexEntry {
+                bucket: i,
+                frozen: false,
+                merkle_root: [0u8; 32],
+                url: "https://site.example/status/x.cbor".into(),
+            })
+            .collect();
+        let err = signer
+            .maybe_sign(buckets, vec![], T0)
+            .expect_err("must reject");
+        assert!(
+            matches!(
+                err,
+                SnapshotSignerError::TooManyBuckets { actual, max: MAX_SIGNER_BUCKETS }
+                if actual == MAX_SIGNER_BUCKETS + 1
+            ),
+            "expected TooManyBuckets, got {err:?}"
+        );
+        // Baseline NOT updated — a follow-up maybe_sign with a valid
+        // input must still produce a first signing.
+        assert!(signer.last_signed_at_ms().is_none());
+    }
+
+    #[test]
+    fn oversize_roughtime_proof_rejects_pre_sign() {
+        let (did, _, ed_sk) = issuer_keys();
+        let signer = SnapshotSigner::new(did, ed_sk);
+        let proof = vec![0xAA; MAX_SIGNER_ROUGHTIME_PROOF + 1];
+        let err = signer
+            .force_sign(sample_buckets(), proof, T0)
+            .expect_err("must reject");
+        assert!(
+            matches!(
+                err,
+                SnapshotSignerError::RoughtimeProofTooLarge {
+                    actual,
+                    max: MAX_SIGNER_ROUGHTIME_PROOF
+                } if actual == MAX_SIGNER_ROUGHTIME_PROOF + 1
+            ),
+            "expected RoughtimeProofTooLarge, got {err:?}"
+        );
+        assert!(signer.last_signed_at_ms().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_maybe_sign_only_signs_once_per_interval() {
+        // Locks the atomicity of gate-check + sign + baseline-update.
+        // N concurrent maybe_sign calls at the same `now_ms` must
+        // yield exactly one envelope; the rest observe the
+        // just-written baseline and return Ok(None).
+        use std::sync::Arc;
+
+        let (did, _, ed_sk) = issuer_keys();
+        let signer = Arc::new(SnapshotSigner::new(did, ed_sk));
+
+        const N: usize = 16;
+        let mut handles = Vec::with_capacity(N);
+        for _ in 0..N {
+            let s = signer.clone();
+            handles.push(tokio::spawn(async move {
+                s.maybe_sign(sample_buckets(), vec![], T0)
+                    .expect("caps ok")
+            }));
+        }
+        let mut signed: usize = 0;
+        for h in handles {
+            if h.await.expect("task").is_some() {
+                signed += 1;
+            }
+        }
+        assert_eq!(signed, 1, "exactly one task must produce an envelope");
+        assert_eq!(signer.last_signed_at_ms(), Some(T0));
     }
 }

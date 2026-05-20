@@ -287,4 +287,22 @@ mod tests {
 
         let _ = ks_a; // capability set sample doesn't need ks_a's bytes
     }
+
+    #[test]
+    fn l25_domain_tag_is_load_bearing() {
+        // Locks ADR-0033 at the helper layer: bare-payload signatures
+        // MUST NOT verify against `x_site_tc_signing_input(&payload)`
+        // and vice versa.
+        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
+        let (ks, sks) = derive_keyset_from_seed([0x78; 32]);
+        let tc = sample_tc();
+        let payload = tc.encode_payload();
+        let digest = x_site_tc_signing_input(&payload);
+        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
+        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
+            .expect("matched pair verifies");
+    }
 }

@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use dcbor::{ByteString, Map, CBOR};
 
 use super::{
-    extract_string_capped, extract_u64, insert_bytes, open_map_with_limit, CredentialError, DidUri,
+    extract_string_capped, extract_u64, open_map_with_limit, CredentialError, DidUri,
     MAX_DID_URI_LEN,
 };
 
@@ -139,10 +139,6 @@ impl XSiteTrustBundle {
             .collect();
         map.insert("tcs", tc_bytes);
         map.insert("published_at", self.published_at);
-        // We don't use the `insert_bytes` helper here because `tcs` is
-        // a `[* bstr]`, not a single `bstr`; the per-element coercion
-        // is handled by the `ByteString` collect above.
-        let _ = insert_bytes;
         map
     }
 }

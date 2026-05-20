@@ -13,4 +13,7 @@
 
 pub mod snapshot_signer;
 
-pub use snapshot_signer::{SnapshotSigner, DEFAULT_SNAPSHOT_INTERVAL_MS};
+pub use snapshot_signer::{
+    SnapshotSigner, SnapshotSignerError, DEFAULT_SNAPSHOT_INTERVAL_MS, MAX_SIGNER_BUCKETS,
+    MAX_SIGNER_ROUGHTIME_PROOF,
+};

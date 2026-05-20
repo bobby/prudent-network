@@ -22,13 +22,25 @@ pub enum DiscoveryError {
     #[error("discovery fetch budget exhausted ({fetched} fetches, max {max})")]
     FetchBudgetExhausted { fetched: usize, max: usize },
 
-    /// A candidate chain assembled by BFS exceeded
-    /// `prudent_admission::verifier::chain::MAX_CHAIN_HOPS`. Returned
-    /// pre-emptively from discovery rather than after letting
-    /// `walk_chain` reject; the BFS itself already prunes paths past
-    /// the cap.
-    #[error("candidate chain depth {depth} exceeds MAX_CHAIN_HOPS={max}")]
-    ChainTooDeep { depth: usize, max: usize },
+    /// BFS pruned at least one candidate path at
+    /// `prudent_admission::verifier::chain::MAX_CHAIN_HOPS` and never
+    /// found a chain to the target. `pruned` counts how many BFS
+    /// frontier entries were dropped because their path already
+    /// reached the depth cap. Surfacing this variant separately from
+    /// [`Self::TargetUnreachable`] lets operators distinguish "the
+    /// graph extends past our cap" (federation diameter is too
+    /// large) from "the target Site simply isn't reachable" (no
+    /// edges back to it). Returned only when at least one such prune
+    /// happened AND no chain was found.
+    #[error(
+        "no chain to {target} and {pruned} candidate path(s) pruned at \
+         MAX_CHAIN_HOPS={max}"
+    )]
+    ChainTooDeep {
+        target: DidUri,
+        pruned: usize,
+        max: usize,
+    },
 
     /// Bundle bytes decode failed (malformed CBOR, oversize TC entry,
     /// > MAX_TCS_PER_BUNDLE, etc.).
@@ -55,9 +67,18 @@ pub enum DiscoveryError {
     MalformedBundleEntry { target: DidUri, malformed: usize },
 
     /// HTTPS fetch failed. The HTTPS implementation reports through
-    /// this variant; in-memory fetchers in tests don't produce it.
+    /// this variant; in-memory fetchers don't (they use
+    /// [`Self::FetcherUnknown`]).
     #[error("HTTPS fetch failed for {did}: {message}")]
     Http { did: DidUri, message: String },
+
+    /// The fetcher has no bundle for `did`. Distinct from
+    /// [`Self::Http`] so an in-memory or cache-backed fetcher can
+    /// report "no record" without claiming a network failure
+    /// happened. The BFS engine treats both the same (skip and
+    /// continue), but error-message accuracy matters for L11.
+    #[error("fetcher has no bundle for {did}")]
+    FetcherUnknown { did: DidUri },
 
     /// Underlying did:web resolver error during service-entry
     /// lookup. Reuses the existing `ResolverError` discrimination

@@ -93,6 +93,7 @@ pub async fn discover_chain<F: BundleFetcher>(
         .collect();
     let mut fetched: usize = 0;
     let mut malformed: usize = 0;
+    let mut depth_pruned: usize = 0;
 
     while let Some((current, path)) = queue.pop_front() {
         if !visited.insert(current.clone()) {
@@ -102,8 +103,11 @@ pub async fn discover_chain<F: BundleFetcher>(
 
         // Depth bound: don't fetch from a Site that's already at the
         // chain-hop cap — any TC it issues would push past
-        // MAX_CHAIN_HOPS.
+        // MAX_CHAIN_HOPS. Count the prune so we can distinguish
+        // "graph extends past our cap" from "target unreachable" at
+        // BFS termination (L11).
         if path.len() >= MAX_CHAIN_HOPS {
+            depth_pruned += 1;
             continue;
         }
 
@@ -159,18 +163,40 @@ pub async fn discover_chain<F: BundleFetcher>(
                 return Ok(new_path);
             }
 
-            // Don't enqueue if the recurse would immediately
-            // bail-out at the depth check; saves a hashset insert.
+            // Enqueue-time depth prune: if extending would put the
+            // next BFS pop at the cap (where its outbound edges
+            // would all push past MAX_CHAIN_HOPS), don't enqueue.
+            // This is the actual prune site — the pop-time check at
+            // the top of the BFS loop is defense-in-depth that fires
+            // only if a trusted-root entry's initial path somehow
+            // already exceeds the cap (it can't today, but the
+            // check is cheap and keeps the invariant locked).
             if new_path.len() < MAX_CHAIN_HOPS {
                 queue.push_back((tc.subject, new_path));
+            } else {
+                depth_pruned += 1;
             }
         }
     }
 
+    // Termination discrimination, priority-ordered for L11:
+    //   1. malformed > 0   → "graph is broken" (operator should
+    //      investigate Sites publishing bad bundles)
+    //   2. depth_pruned > 0 → "federation diameter exceeds our cap"
+    //      (graph extends past MAX_CHAIN_HOPS; operator may need to
+    //      raise the cap or rethink topology)
+    //   3. otherwise        → "target genuinely unreachable" (no
+    //      edges back to it)
     if malformed > 0 {
         Err(DiscoveryError::MalformedBundleEntry {
             target: target_did.clone(),
             malformed,
+        })
+    } else if depth_pruned > 0 {
+        Err(DiscoveryError::ChainTooDeep {
+            target: target_did.clone(),
+            pruned: depth_pruned,
+            max: MAX_CHAIN_HOPS,
         })
     } else {
         Err(DiscoveryError::TargetUnreachable {
@@ -614,5 +640,155 @@ mod tests {
             .await
             .expect_err("foreign TC dropped → unreachable");
         assert!(matches!(err, DiscoveryError::TargetUnreachable { .. }));
+    }
+
+    #[tokio::test]
+    async fn malformed_bundle_entry_surfaces_distinct_error() {
+        // A bundle whose `tcs[0]` is garbage bytes (not a valid
+        // HybridEnvelope44). The BFS must surface
+        // `MalformedBundleEntry` rather than `TargetUnreachable`,
+        // distinguishing "graph is broken" from "graph doesn't
+        // reach target" (L11).
+        let (a_ks, _, _) = site_with_seed(0xA0);
+        let did_a = DidUri::new("did:web:a.example").unwrap();
+        let did_t = DidUri::new("did:web:target.example").unwrap();
+
+        let fetcher = InMemoryBundleFetcher::new();
+        fetcher.insert(
+            did_a.clone(),
+            XSiteTrustBundle {
+                issuer: did_a.clone(),
+                tcs: vec![b"not a valid HybridEnvelope44".to_vec()],
+                published_at: T0,
+            },
+        );
+        let trusted = [TrustedRoot {
+            site: did_a.clone(),
+            root_pubkeys: (&a_ks).into(),
+        }];
+
+        let err = discover_chain(&did_t, &trusted, &fetcher, T0 + 1000)
+            .await
+            .expect_err("malformed bundle entry");
+        assert!(
+            matches!(
+                err,
+                DiscoveryError::MalformedBundleEntry { ref target, malformed: 1 }
+                if target == &did_t
+            ),
+            "expected MalformedBundleEntry{{malformed:1}}, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn depth_prune_surfaces_chain_too_deep() {
+        // Build a linear A → S1 → S2 → … of length MAX_CHAIN_HOPS+1
+        // and target the dangling tail. The BFS will assemble the
+        // first MAX_CHAIN_HOPS hops, then prune the would-be (cap+1)th
+        // expansion at the depth check, never reaching the target.
+        // Termination must surface `ChainTooDeep` so operators
+        // distinguish "federation diameter exceeds our cap" from
+        // "target unreachable."
+        let (a_ks, a_sks, _) = site_with_seed(0xA0);
+        let did_a = DidUri::new("did:web:a.example").unwrap();
+        let did_target = DidUri::new("did:web:tail.example").unwrap();
+
+        // Mint MAX_CHAIN_HOPS hops: A → S1 → S2 → … → S{MAX_CHAIN_HOPS-1}
+        // → tail. That's MAX_CHAIN_HOPS hops total. The walker accepts
+        // chains UP TO MAX_CHAIN_HOPS, so a chain of exactly that
+        // depth IS reachable; we need to push past it.
+        //
+        // Strategy: build MAX_CHAIN_HOPS+2 hops total. The first
+        // MAX_CHAIN_HOPS pop off cleanly; the (cap+1)th BFS frontier
+        // entry triggers the depth-cap prune; tail is never reached.
+        let fetcher = InMemoryBundleFetcher::new();
+        let total_hops = MAX_CHAIN_HOPS + 2;
+        // Each hop's subject becomes the next hop's issuer; we reuse
+        // one shared keyset to avoid `total_hops` distinct ML-DSA-44
+        // signing call sites (each TC's signature passes verify only
+        // if the matching pubkey is `subject_root_pubkeys` of the
+        // PRIOR TC, which we set explicitly here).
+        let (_, shared_sks, shared_bytes) = site_with_seed(0xBB);
+        // First TC: A → S1 (signed by A, subject is shared keyset).
+        let first = mint_tc_bytes(
+            "did:web:a.example",
+            "did:web:s1.example",
+            &a_sks,
+            shared_bytes.clone(),
+            &["mesh.peer"],
+            parent_caps(),
+            T0,
+            T0 + TWO_YEARS_MS,
+        );
+        fetcher.insert(
+            did_a.clone(),
+            XSiteTrustBundle {
+                issuer: did_a.clone(),
+                tcs: vec![first],
+                published_at: T0,
+            },
+        );
+        // Intermediate hops S_i → S_{i+1}, all signed by `shared_sks`
+        // (so each subject_root_pubkeys = shared_bytes is consistent).
+        for i in 1..total_hops {
+            let issuer = format!("did:web:s{i}.example");
+            let subject = if i + 1 == total_hops {
+                "did:web:tail.example".to_string()
+            } else {
+                format!("did:web:s{}.example", i + 1)
+            };
+            let envelope = mint_tc_bytes(
+                &issuer,
+                &subject,
+                &shared_sks,
+                shared_bytes.clone(),
+                &["mesh.peer"],
+                ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+                T0,
+                T0 + TWO_YEARS_MS,
+            );
+            fetcher.insert(
+                DidUri::new(issuer.clone()).unwrap(),
+                XSiteTrustBundle {
+                    issuer: DidUri::new(issuer).unwrap(),
+                    tcs: vec![envelope],
+                    published_at: T0,
+                },
+            );
+        }
+
+        let trusted = [TrustedRoot {
+            site: did_a.clone(),
+            root_pubkeys: (&a_ks).into(),
+        }];
+        let err = discover_chain(&did_target, &trusted, &fetcher, T0 + 1000)
+            .await
+            .expect_err("depth prune");
+        assert!(
+            matches!(
+                err,
+                DiscoveryError::ChainTooDeep { ref target, pruned, max }
+                if target == &did_target && pruned >= 1 && max == MAX_CHAIN_HOPS
+            ),
+            "expected ChainTooDeep, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_memory_fetcher_unknown_did_uses_fetcher_unknown_variant() {
+        // Sanity-check that the in-memory fetcher reports
+        // FetcherUnknown (not Http) when a DID has no bundle. The
+        // BFS engine treats both the same (skip + continue), but
+        // the error-message accuracy is the L11 surface.
+        let fetcher = InMemoryBundleFetcher::new();
+        let unknown = DidUri::new("did:web:nowhere.example").unwrap();
+        let result = fetcher.fetch(&unknown).await;
+        assert!(
+            matches!(
+                result,
+                Err(DiscoveryError::FetcherUnknown { ref did }) if did == &unknown
+            ),
+            "expected FetcherUnknown, got {result:?}"
+        );
     }
 }

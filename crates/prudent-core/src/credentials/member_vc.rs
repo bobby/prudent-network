@@ -449,4 +449,29 @@ mod tests {
             "expected StringTooLong for issuer, got {err:?}"
         );
     }
+
+    #[test]
+    fn l25_domain_tag_is_load_bearing() {
+        // Locks the L25 discipline (ADR-0033) at the helper layer.
+        // A signature produced over the bare canonical payload MUST
+        // NOT verify against `member_vc_signing_input(&payload)`, and
+        // a signature produced over the helper digest MUST NOT
+        // verify against the bare payload. Either direction is a
+        // regression to the pre-ADR-0033 bare-payload signing the
+        // 1D.0–1D.2 review caught.
+        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
+        let (ks, sks) = derive_keyset_from_seed([0x44; 32]);
+        let vc = sample_vc();
+        let payload = vc.encode_payload();
+        let digest = member_vc_signing_input(&payload);
+        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+        // Bare-payload sig fails under domain-tagged verify.
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
+        // Domain-tagged sig fails under bare-payload verify.
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
+        // Sanity: the matched pair does verify.
+        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
+            .expect("matched domain-tagged pair verifies");
+    }
 }

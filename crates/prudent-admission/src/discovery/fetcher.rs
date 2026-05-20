@@ -96,15 +96,12 @@ impl BundleFetcher for InMemoryBundleFetcher {
         *self.fetch_count.lock().expect("mutex") += 1;
         let bundles = self.bundles.lock().expect("mutex");
         let result = bundles.get(did).cloned().ok_or_else(|| {
-            // No bundle for this DID — surface as TargetUnreachable's
-            // upstream signal. The BFS treats this as "no edges from
-            // this Site" and continues; if every trusted root yields
-            // an unknown DID, the BFS terminates with
-            // TargetUnreachable.
-            DiscoveryError::Http {
-                did: did.clone(),
-                message: "no bundle registered for this DID in the in-memory fetcher".to_string(),
-            }
+            // No bundle for this DID — distinct from
+            // `DiscoveryError::Http` (which is the HTTPS-only path).
+            // The BFS treats this as "no edges from this Site" and
+            // continues; if every trusted root yields an unknown
+            // DID, the BFS terminates with TargetUnreachable.
+            DiscoveryError::FetcherUnknown { did: did.clone() }
         });
         async move { result }
     }

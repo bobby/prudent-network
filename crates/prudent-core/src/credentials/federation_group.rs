@@ -236,4 +236,23 @@ mod tests {
             "expected TooManyGroupMembers, got {err:?}"
         );
     }
+
+    #[test]
+    fn l25_domain_tag_is_load_bearing() {
+        // ADR-0033 regression guard: bare-payload signatures MUST
+        // NOT verify against `federation_group_signing_input(...)`
+        // and vice versa.
+        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
+        use crate::identity::derive_keyset_from_seed;
+        let (ks, sks) = derive_keyset_from_seed([0x79; 32]);
+        let group = sample_group();
+        let payload = group.encode_payload();
+        let digest = federation_group_signing_input(&payload);
+        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
+        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
+        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
+            .expect("matched pair verifies");
+    }
 }
