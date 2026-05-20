@@ -1,8 +1,30 @@
 # Prudent Admission — Federated, PQ-Aware Admission and Key-Rotation Layer
 
-**Status:** Design draft, v0.2
+**Status:** Public draft, **v0.9** (Phase 1D close-out — Go reference implementation deferred to Phase 1E per ADR-0030)
 **Scope:** Control plane only — issues, distributes, and revokes credentials consumed by existing data-plane overlays
 **Companion documents:** *Prudent Mesh* (data plane), *Prudent Protocols* (shared crypto IDs, phasing roadmap)
+
+## 0. v0.9 release notes (Phase 1D close-out)
+
+This is the first public draft. Every credential type, the federation graph, status-list pipeline, transparency-log integration, Disaster Mode, the four consumer agents (Nebula / Yggdrasil / MeshCore / Tor), discovery, snapshot signing, and operator metrics are designed and Rust-implemented through Phases 1A–1D. What shipped against this spec, by ADR:
+
+- Phase 1A (ADR-0010 … 0017) — verifier core, transparency client, did:web resolver, capability + status-list + credentials wire types, chain walker, federation-group expansion.
+- Phase 1B (ADR-0018 … 0023) — RAC challenge-response server, OID4VCI Pre-Authorized Code Flow issuer, offline (QR-bound) credential offer, Disaster Mode (wire types + officer quorum + issuance + walt.id interop gate), review follow-ups.
+- Phase 1C (ADR-0024 … 0029) — `Agent` trait + `RevocationPoller`, four consumer agents (Nebula, Yggdrasil, MeshCore, Tor), 5-Site federation testbed with p95 propagation gate.
+- Phase 1D (ADR-0030 … 0036) — conformance vectors, X-Site Trust Credential issuer, Federation Group issuer, cross-credential L25 domain separation (ADR-0033 closing a pre-existing gap), push/pull X-Site TC chain discovery, status snapshot daily-signing automation, operator metrics + `/metrics` HTTP scrape.
+
+Phase 1D close-out is **ADR-0037**.
+
+### What v0.9 means vs. v1.0
+
+- **v0.9 ships now.** The Rust reference implementation is locked: 40 positive + 6 negative locked credential conformance vectors at `spec/vectors/credentials/`, full CDDL schemas at `spec/cddl/credentials/` + `spec/cddl/discovery/`, every signing path L25-domain-separated (per ADR-0033 + ADR-0035 day-one for snapshots), all three CI lanes green (`cargo test --workspace --release`, `--no-default-features`, madsim multi-seed with `MADSIM_TEST_CHECK_DETERMINISM`).
+- **v1.0 is gated on Phase 1E.** `ROADMAP §5.1` originally required "two-implementation byte-equality." The Go reference implementation lands in Phase 1E (ADR-0030 §6) reading the same locked corpus this v0.9 freezes. When `reference-impl-go/` ships and conformance-vector parity holds, this document publishes as v1.0.
+
+The 30-day external-deployment soak from the original ROADMAP §5.1 gate remains a per-release operator activity on dedicated infrastructure; the 5-Site testbed (ADR-0029) ran a 1-hour smoke at Phase 1C close-out with p95 = 29.9 s (target 60 s).
+
+### Outstanding L25 amendments queued for v1.0
+
+Not load-bearing for v0.9 publication but tracked for v1.0: `Rac` + `DisasterBatch` signing inputs (ADR-0033 §"Open issues") + `StatusListBucket` signing input (ADR-0035 §"Open issues" item 1). All three are pre-existing bare-payload signing flows shared with the Site root Ed25519 / hybrid keys; the discipline applies, the fix is a single `<artifact>_signing_input` helper plus call-site migration per artifact (the ADR-0033 pattern). Implementations reading v0.9 should be aware these three artifacts retain pre-amendment signing input; downstream code reading them must use the same canonical input on both sides (matching the existing helpers).
 
 ## 1. What this is and what this is not
 

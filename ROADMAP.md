@@ -257,13 +257,22 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 - ✅ 5-Site federation testbed via Docker compose with `prudent-site-daemon` example binary; chaos.sh + measure.sh + p95 gate scaffolding; per-release attestation discipline mirrors walt.id (1C.5, ADR-0029)
 - **Gate met by:** per-agent `#[ignore]`-gated upstream tests in each `*_e2e.rs` (Nebula `nebula-cert sign`, Yggdrasil daemon parse, Tor `HiddenServiceDir` parse); 5-Site Docker-compose testbed at `dev/federation-testbed/` with `run-smoke.sh` (CI-callable 1-hour smoke) and `run-7-day.sh` (manual full gate). Per-feature CI build matrix (L22) green across `--no-default-features`, `--features agent-nebula`, `--features agent-yggdrasil`, `--features agent-meshcore`, `--features agent-tor`, and all-features.
 
-**1D — Federation and operations**
-- X-Site Trust Credential issuance + push/pull chain discovery
-- Federation Group Credential
-- Rekor federation operations (mirror setup, audit tooling)
-- Status snapshot daily-signing automation
-- Operator dashboard (basic: VC issuance/revocation rate, partition events, Disaster Mode state)
-- **Gate:** two-implementation byte-equality on every credential type; one external deployment runs the stack for 30 days; first public draft of `ADMISSION.md` published.
+**1D — Federation and operations** ✅ closed at ADR-0037 (`ADMISSION.md` v0.9 published)
+- ✅ Phase 1D.0 — conformance vectors (ADR-0030) — 40 positive + 6 negative locked credential vectors; Go-impl deferral recorded
+- ✅ Phase 1D.0 follow-up — cross-credential L25 domain separation (ADR-0033) — four `<credential>_signing_input` helpers + corpus respin; closed pre-existing bare-payload signing gap
+- ✅ Phase 1D.1 — X-Site Trust Credential issuer (ADR-0031)
+- ✅ Phase 1D.2 — Federation Group Credential issuer (ADR-0032)
+- ✅ Phase 1D.3 — Push/pull X-Site TC chain discovery (ADR-0034) — `BundleFetcher` trait + BFS engine + L7-bounded `XSiteTrustBundle` wire type; HTTPS fetcher deferred
+- ✅ Phase 1D.4 — Status snapshot daily-signing automation (ADR-0035) — L25 day-one; pre-existing `StatusListBucket` gap escalated as open issue
+- ✅ Phase 1D.5 — Operator metrics + `/metrics` HTTP scrape (ADR-0036, e6b34e0 follow-up) — typed registry, hand-rolled Prometheus text format, `tokio::net::TcpListener` server, self-instrumented scrape-error counter
+- **Gate** (amended at close-out): Rust-side byte-equality on every credential type locked via `spec/vectors/credentials/` (ADR-0030); first public draft `ADMISSION.md` v0.9 published. **Go reference implementation byte-equality gate split to Phase 1E** per ADR-0030 §6 + ADR-0037; 30-day external deployment retained as per-release operator activity on dedicated infrastructure (independent of the close-out commit).
+- **Rekor federation operations** (mirror setup, audit tooling) not included in 1D and not blocking close-out; deferred to v1.5 per §11. Tracked separately.
+
+**1E — Go reference implementation + v1.0 close-out** (not yet started)
+- Build `reference-impl-go/` consuming the same `spec/vectors/credentials/` corpus 1D froze
+- Per-type byte-equality between Rust + Go on every locked vector
+- v1.0 close-out: bump `ADMISSION.md` from v0.9 to v1.0; record the parity attestation
+- **Gate:** byte-equality holds across both implementations for every positive + negative fixture; CDDL validation passes both sides; ADR-0033 / ADR-0035 / ADR-0036 helpers are byte-identical across implementations.
 
 ### 5.2 Phase 1 testing pattern
 

@@ -79,3 +79,4 @@ Sections (omit if N/A):
 | [0034](ADR-0034-discovery.md) | Push/pull X-Site TC chain discovery — bundle wire type + BFS engine + `BundleFetcher` trait (Phase 1D.3) | Accepted | 2026-05-20 |
 | [0035](ADR-0035-snapshot-signer.md) | Status snapshot daily-signing automation — L25 day-one + interval gate (Phase 1D.4) | Accepted | 2026-05-20 |
 | [0036](ADR-0036-metrics.md) | Operator metrics + `/metrics` HTTP scrape — typed registry + hand-rolled Prometheus text format + tokio TcpListener server (Phase 1D.5) | Accepted | 2026-05-20 |
+| [0037](ADR-0037-phase-1d-closeout.md) | Phase 1D close-out + `ADMISSION.md` v0.9 publication (Phase 1D close-out) | Accepted | 2026-05-20 |
