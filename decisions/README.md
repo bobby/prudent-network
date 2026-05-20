@@ -73,3 +73,4 @@ Sections (omit if N/A):
 | [0028](ADR-0028-tor-agent.md) | Tor v3 client-auth agent — pure projection, thumbprint-keyed filenames (Phase 1C.4) | Accepted | 2026-05-19 |
 | [0029](ADR-0029-federation-testbed.md) | 5-Site federation testbed + Phase 1C close-out (Phase 1C.5) | Accepted | 2026-05-19 |
 | [0030](ADR-0030-phase-1d-conformance-vectors.md) | Phase 1D.0 credential conformance vectors + Go-impl deferral (Phase 1D.0) | Accepted | 2026-05-20 |
+| [0031](ADR-0031-x-site-tc-issuer.md) | X-Site TC issuer — one-shot `build_x_site_tc` + cross-credential L25 gap escalation (Phase 1D.1) | Accepted | 2026-05-20 |
