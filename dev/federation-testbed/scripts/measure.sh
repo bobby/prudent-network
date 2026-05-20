@@ -10,8 +10,8 @@
 #   measure.sh --watch               # tail mode; updates every 60s
 #
 # Output:
-#   /var/log/prudent/measurements.jsonl     — per-event records
-#   /var/log/prudent/p95.json               — rolling p95 across all Sites
+#   .shared/measurements.jsonl              — per-event records
+#   .shared/p95.json                        — rolling p95 across all Sites
 #
 # The Phase 1C exit gate is p95 < 60s.
 
@@ -19,10 +19,18 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHAOS_LOG="${CHAOS_LOG:-$ROOT_DIR/.shared/chaos.log}"
+# Site daemon stdout logs live under `<shared>/site-logs/` per
+# site-entrypoint.sh. The host bind-mounts `.shared` to `/shared`, so
+# the same files are reachable from both sides.
 SITE_LOGS_DIR="${SITE_LOGS_DIR:-$ROOT_DIR/.shared/site-logs}"
 OUT_RECORDS="${OUT_RECORDS:-$ROOT_DIR/.shared/measurements.jsonl}"
 OUT_P95="${OUT_P95:-$ROOT_DIR/.shared/p95.json}"
 P95_TARGET_MS="${P95_TARGET_MS:-60000}"
+
+# Filename pattern the site entrypoint produces from sanitized SITE_DID.
+# Default SITE_DIDs are `did:web:siteN.testbed` → after `[:\/]/_`
+# substitution `did_web_siteN.testbed.log`.
+SITE_LOG_GLOB="${SITE_LOG_GLOB:-did_web_site*.log}"
 
 measure_once() {
   mkdir -p "$(dirname "$OUT_RECORDS")"
@@ -31,6 +39,10 @@ measure_once() {
   # For each chaos event, find the first per-Site observation.
   if [[ ! -f "$CHAOS_LOG" ]]; then
     echo "no chaos log at $CHAOS_LOG yet" >&2
+    return 0
+  fi
+  if [[ ! -d "$SITE_LOGS_DIR" ]]; then
+    echo "no site-logs dir at $SITE_LOGS_DIR yet" >&2
     return 0
   fi
 
@@ -44,22 +56,31 @@ measure_once() {
     # Each Site log line is a JSON event from prudent-site-daemon's
     # stdout. Find the FIRST tick after `chaos_at_ms` where this
     # member's thumbprint shows up in `revoked_this_tick`.
-    # The thumbprint hex is the bucket index byte repeated 32 times.
+    # The thumbprint hex is the bucket index byte repeated 32 times
+    # (matches the bootstrap.sh mock-key scheme).
     local thumb_hex
     thumb_hex=$(printf "%02x" "$idx")
-    # Repeat 32 times — bash builtin.
     local i
     local thumb=""
     for ((i=0; i<32; i++)); do thumb+="$thumb_hex"; done
 
-    for site_log in "$SITE_LOGS_DIR"/site*.log; do
+    # shellcheck disable=SC2231
+    for site_log in "$SITE_LOGS_DIR"/$SITE_LOG_GLOB; do
       [[ -f "$site_log" ]] || continue
       local site_did first_observed_ms latency_ms
       site_did=$(basename "$site_log" .log)
+      # `|| true` so an empty grep doesn't kill the loop under
+      # `set -e`. We then check for "null" / empty explicitly before
+      # the arithmetic compare (a "null" from jq under arithmetic
+      # context would abort the script).
       first_observed_ms=$(grep -F "\"$thumb\"" "$site_log" 2>/dev/null \
         | head -1 \
-        | jq -r '.now_ms' 2>/dev/null || true)
-      if [[ -n "$first_observed_ms" && "$first_observed_ms" -ge "$chaos_at_ms" ]]; then
+        | jq -r '.now_ms // empty' 2>/dev/null || true)
+      if [[ -z "$first_observed_ms" || "$first_observed_ms" == "null" ]]; then
+        continue
+      fi
+      # Numeric compare — guarded by the null/empty check above.
+      if (( first_observed_ms >= chaos_at_ms )); then
         latency_ms=$((first_observed_ms - chaos_at_ms))
         jq -nc \
           --argjson chaos "$chaos_at_ms" \

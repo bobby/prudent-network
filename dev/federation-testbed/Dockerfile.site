@@ -44,8 +44,14 @@ RUN apt-get update \
 
 # Nebula: install from upstream release tarball (apt has only an
 # outdated version on bookworm).
+#
+# TARGETARCH is conventionally supplied by `docker buildx` (it injects
+# `amd64`, `arm64`, etc. based on `--platform`). When buildx is not in
+# use (plain `docker build`), default to `amd64` — most CI runners and
+# dev x86_64 hosts. Override with `--build-arg TARGETARCH=arm64` on
+# Apple Silicon.
 ARG NEBULA_VERSION=1.9.5
-ARG TARGETARCH=arm64
+ARG TARGETARCH=amd64
 RUN curl -fsSL "https://github.com/slackhq/nebula/releases/download/v${NEBULA_VERSION}/nebula-linux-${TARGETARCH}.tar.gz" \
     | tar -xz -C /usr/local/bin nebula nebula-cert
 

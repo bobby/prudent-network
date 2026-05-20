@@ -51,7 +51,7 @@ A real production deployment WILL use an HTTP control surface (the mutation feed
 
 The `prudent-site-daemon` constructs the MeshCore agent with a `ChaCha20Rng::from_seed(config.meshcore_rng_seed)` rather than `OsRng`. Each Site config carries a distinct seed so per-Site outputs are deterministic + reproducible.
 
-This is a testbed-specific deviation from the L26 production discipline (production uses `OsRng`). Documented as a testbed instrument: deterministic emissions let the measure script use byte-equality on the per-recipient envelope files when validating that the same chaos event produced byte-identical outputs across replays of the same `bootstrap.sh` seed.
+Both `OsRng` and a seeded `ChaCha20Rng` are L26-compliant — L26 mandates *caller-supplied* randomness (vs. an agent reaching for `getrandom` / `thread_rng` internally), not a specific source. The choice here is testbed-instrument-shaped, not production-shaped: deterministic emissions let the measure script use byte-equality on the per-recipient envelope files when validating that the same chaos event produced byte-identical outputs across replays of the same `bootstrap.sh` seed. Production deployments swap the seeded RNG for `OsRng` (same L26 contract, different caller-supplied source).
 
 ### 5. Per-release attestation discipline mirrors walt.id
 

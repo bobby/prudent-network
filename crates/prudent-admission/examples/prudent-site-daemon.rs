@@ -121,6 +121,10 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
     let tor_agent = TorAgent::new(TorAgentConfig::new(out.join("tor")));
 
     let mut interval = tokio::time::interval(Duration::from_secs(args.tick_interval_secs));
+    // Testbed default. Production deployments size buckets for their
+    // member roster; CLAUDE.md "Key Constants" recommends 2^17 =
+    // 131_072 per bucket. The 1C.5 testbed has 100 members so 1024
+    // is plenty and keeps the gzipped bitstring under 200 bytes.
     let bucket_size = config.bucket_size.unwrap_or(1024);
 
     loop {
@@ -143,19 +147,40 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
         let now = now_ms();
         let state = poller.tick(now).map_err(|e| format!("poller.tick: {e}"))?;
 
-        // Run each agent. Log per-tick events to stdout.
-        let nebula_out = nebula_agent
-            .apply_state(&state)
-            .map_err(|e| format!("nebula: {e}"))?;
-        let yggdrasil_out = yggdrasil_agent
-            .apply_state(&state)
-            .map_err(|e| format!("yggdrasil: {e}"))?;
-        let meshcore_out = meshcore_agent
-            .apply_state(&state)
-            .map_err(|e| format!("meshcore: {e}"))?;
-        let tor_out = tor_agent
-            .apply_state(&state)
-            .map_err(|e| format!("tor: {e}"))?;
+        // Run each agent. Per-agent failures are surfaced into the
+        // JSON event line and do NOT abort the tick loop — under
+        // chaos a single agent's transient error is exactly the
+        // observability signal the testbed wants to measure, not a
+        // crash. L11.
+        let mut errors: Vec<AgentErrorEntry> = Vec::new();
+        let nebula_out = match nebula_agent.apply_state(&state) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                errors.push(AgentErrorEntry::new("nebula", e.to_string()));
+                None
+            }
+        };
+        let yggdrasil_out = match yggdrasil_agent.apply_state(&state) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                errors.push(AgentErrorEntry::new("yggdrasil", e.to_string()));
+                None
+            }
+        };
+        let meshcore_out = match meshcore_agent.apply_state(&state) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                errors.push(AgentErrorEntry::new("meshcore", e.to_string()));
+                None
+            }
+        };
+        let tor_out = match tor_agent.apply_state(&state) {
+            Ok(o) => Some(o),
+            Err(e) => {
+                errors.push(AgentErrorEntry::new("tor", e.to_string()));
+                None
+            }
+        };
 
         let event = TickEvent {
             site_did: config.site_did.clone(),
@@ -163,16 +188,35 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
             active_members: state.members.len(),
             revoked_this_tick: state.revoked_thumbprints.iter().map(hex32).collect(),
             agents: AgentSummary {
-                nebula_manifests: nebula_out.manifests.len(),
-                nebula_removals: nebula_out.removals.len(),
-                yggdrasil_allowed: yggdrasil_out.allowed_public_keys.len(),
-                yggdrasil_revoked_audit: yggdrasil_out.revoked_this_tick.len(),
-                meshcore_did_rotate: meshcore_out.did_rotate,
-                meshcore_emitted: meshcore_out.emitted_recipients.len(),
-                meshcore_removed: meshcore_out.removed_recipients.len(),
-                tor_emitted: tor_out.emitted_clients.len(),
-                tor_removed: tor_out.removed_clients.len(),
+                nebula_manifests: nebula_out.as_ref().map(|o| o.manifests.len()).unwrap_or(0),
+                nebula_removals: nebula_out.as_ref().map(|o| o.removals.len()).unwrap_or(0),
+                yggdrasil_allowed: yggdrasil_out
+                    .as_ref()
+                    .map(|o| o.allowed_public_keys.len())
+                    .unwrap_or(0),
+                yggdrasil_revoked_audit: yggdrasil_out
+                    .as_ref()
+                    .map(|o| o.revoked_this_tick.len())
+                    .unwrap_or(0),
+                meshcore_did_rotate: meshcore_out.as_ref().map(|o| o.did_rotate).unwrap_or(false),
+                meshcore_emitted: meshcore_out
+                    .as_ref()
+                    .map(|o| o.emitted_recipients.len())
+                    .unwrap_or(0),
+                meshcore_removed: meshcore_out
+                    .as_ref()
+                    .map(|o| o.removed_recipients.len())
+                    .unwrap_or(0),
+                tor_emitted: tor_out
+                    .as_ref()
+                    .map(|o| o.emitted_clients.len())
+                    .unwrap_or(0),
+                tor_removed: tor_out
+                    .as_ref()
+                    .map(|o| o.removed_clients.len())
+                    .unwrap_or(0),
             },
+            errors,
         };
         let line = serde_json::to_string(&event).map_err(|e| format!("event JSON: {e}"))?;
         println!("{line}");
@@ -297,6 +341,26 @@ struct TickEvent {
     active_members: usize,
     revoked_this_tick: Vec<String>,
     agents: AgentSummary,
+    /// Per-agent errors observed this tick. Empty in the happy path.
+    /// The testbed continues running past per-agent errors so the
+    /// chaos run can complete its measurement window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    errors: Vec<AgentErrorEntry>,
+}
+
+#[derive(Serialize)]
+struct AgentErrorEntry {
+    agent: String,
+    message: String,
+}
+
+impl AgentErrorEntry {
+    fn new(agent: &str, message: String) -> Self {
+        Self {
+            agent: agent.to_string(),
+            message,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -333,10 +397,12 @@ fn read_chaos(path: &Path) -> Result<HashSet<u32>, String> {
 // --- Helpers -----------------------------------------------------------
 
 fn now_ms() -> u64 {
+    // Loud failure on a pre-1970 clock: a silent `0` here corrupts every
+    // downstream latency measurement as a 56-year-old chaos event.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .expect("system clock is before UNIX epoch")
+        .as_millis() as u64
 }
 
 fn gzip_bitstring(size: u32, revoked: &HashSet<u32>) -> Vec<u8> {

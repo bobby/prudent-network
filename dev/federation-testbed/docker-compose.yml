@@ -5,6 +5,11 @@
 # admin-host container drives the chaos + measurement scripts against
 # the Site daemons' log streams.
 #
+# Shared state lives in `./.shared/` on the host (bind-mounted into
+# every container). This is what lets `chaos.sh` + `measure.sh` run
+# on the host while seeing exactly the same files the containers do
+# — the host is the admin role, no docker exec needed.
+#
 # Build the image first:
 #   docker build -t prudent/site:1c -f dev/federation-testbed/Dockerfile.site .
 #
@@ -14,14 +19,17 @@
 #   ./scripts/run-smoke.sh                          # ~1-hour smoke (CI-callable)
 # OR
 #   ./scripts/run-7-day.sh                          # full gate (manual)
-
-version: "3.9"
+#
+# compose v2 does NOT require a top-level `version:` key (silently
+# ignored in v2 and warned-on in v1.27+); omitted here intentionally.
 
 x-site: &site-defaults
   image: prudent/site:1c
   volumes:
-    - chaos:/shared
-    - logs:/var/log/prudent
+    # `.shared` carries chaos.json + chaos.log (written by chaos.sh on
+    # host, polled by the daemon inside container) AND `site-logs/`
+    # (written by daemon stdout via tee, read by measure.sh on host).
+    - ./.shared:/shared
   networks:
     - testbed
   restart: unless-stopped
@@ -31,8 +39,7 @@ services:
     <<: *site-defaults
     container_name: prudent-site0
     volumes:
-      - chaos:/shared
-      - logs:/var/log/prudent
+      - ./.shared:/shared
       - ./configs/site0:/etc/prudent:ro
       - site0-state:/var/lib/prudent
     environment:
@@ -43,8 +50,7 @@ services:
     <<: *site-defaults
     container_name: prudent-site1
     volumes:
-      - chaos:/shared
-      - logs:/var/log/prudent
+      - ./.shared:/shared
       - ./configs/site1:/etc/prudent:ro
       - site1-state:/var/lib/prudent
     environment:
@@ -55,8 +61,7 @@ services:
     <<: *site-defaults
     container_name: prudent-site2
     volumes:
-      - chaos:/shared
-      - logs:/var/log/prudent
+      - ./.shared:/shared
       - ./configs/site2:/etc/prudent:ro
       - site2-state:/var/lib/prudent
     environment:
@@ -67,8 +72,7 @@ services:
     <<: *site-defaults
     container_name: prudent-site3
     volumes:
-      - chaos:/shared
-      - logs:/var/log/prudent
+      - ./.shared:/shared
       - ./configs/site3:/etc/prudent:ro
       - site3-state:/var/lib/prudent
     environment:
@@ -79,8 +83,7 @@ services:
     <<: *site-defaults
     container_name: prudent-site4
     volumes:
-      - chaos:/shared
-      - logs:/var/log/prudent
+      - ./.shared:/shared
       - ./configs/site4:/etc/prudent:ro
       - site4-state:/var/lib/prudent
     environment:
@@ -94,8 +97,10 @@ networks:
     # container at run-smoke.sh / run-7-day.sh startup.
 
 volumes:
-  chaos:
-  logs:
+  # Only the per-Site `/var/lib/prudent` agent-state directories
+  # remain as named volumes — they're container-internal scratch space
+  # for the agents' emit + apply-trampoline cursors, never read from
+  # the host. `chaos` + `logs` are now host bind-mounts (./.shared).
   site0-state:
   site1-state:
   site2-state:
