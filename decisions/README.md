@@ -77,3 +77,4 @@ Sections (omit if N/A):
 | [0032](ADR-0032-federation-group-issuer.md) | Federation Group issuer — one-shot `build_federation_group`, no L8 check (one-way declaration) (Phase 1D.2) | Accepted | 2026-05-20 |
 | [0033](ADR-0033-cross-credential-l25-domain-separation.md) | Cross-credential L25 domain separation — `<credential>_signing_input` helpers + 1D.0 corpus respin (Phase 1D.0 follow-up) | Accepted | 2026-05-20 |
 | [0034](ADR-0034-discovery.md) | Push/pull X-Site TC chain discovery — bundle wire type + BFS engine + `BundleFetcher` trait (Phase 1D.3) | Accepted | 2026-05-20 |
+| [0035](ADR-0035-snapshot-signer.md) | Status snapshot daily-signing automation — L25 day-one + interval gate (Phase 1D.4) | Accepted | 2026-05-20 |

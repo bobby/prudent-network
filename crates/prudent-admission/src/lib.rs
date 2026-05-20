@@ -74,3 +74,7 @@ pub mod agents;
 /// `XSiteTrustBundle`, producing a chain ready for
 /// [`verifier::chain::walk_chain`].
 pub mod discovery;
+
+/// Operational helpers — daily snapshot signing (Phase 1D.4 / ADR-0035)
+/// and operator metrics (Phase 1D.5).
+pub mod operations;

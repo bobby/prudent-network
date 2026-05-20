@@ -11,6 +11,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dcbor::{CBORCase, Map, CBOR};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
@@ -193,6 +194,36 @@ impl StatusSnapshot {
         crate::credentials::insert_bytes(&mut map, "roughtime_proof", &self.roughtime_proof);
         map
     }
+}
+
+/// L25 domain-separation tag for [`StatusSnapshot`] signing (ADR-0035,
+/// inheriting the discipline locked in ADR-0033 for the four hybrid-
+/// signed credentials). The Site root Ed25519 key signs many other
+/// Prudent artifacts (MemberVC + the other three hybrid credentials
+/// via their hybrid pair, OfflineOffer, DID Documents) and snapshots
+/// MUST be cryptographically distinguishable at the signing-input
+/// layer — not via the canonical-CBOR `"type"` discriminator alone,
+/// which is defense-in-depth only.
+pub const STATUS_SNAPSHOT_DOMAIN_TAG: &[u8] = b"prudent-status-snapshot-v1\0";
+
+/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
+/// key signs for a [`StatusSnapshot`] per ADR-0035.
+///
+/// The hash input is
+/// `STATUS_SNAPSHOT_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
+///
+/// Both the signer ([`prudent_admission::operations::snapshot_signer`])
+/// and every verifier path call this helper so the signing input is
+/// byte-identical on both sides.
+pub fn status_snapshot_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(STATUS_SNAPSHOT_DOMAIN_TAG);
+    h.update((canonical_payload.len() as u32).to_be_bytes());
+    h.update(canonical_payload);
+    let out = h.finalize();
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&out);
+    a
 }
 
 fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {

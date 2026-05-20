@@ -58,6 +58,7 @@ pub use bucket::{
 };
 pub use mutation::{StatusMutation, StatusMutationError, MAX_MUTATION_PAYLOAD};
 pub use snapshot::{
-    BucketIndexEntry, StatusSnapshot, StatusSnapshotError, MAX_BUCKETS_PER_SNAPSHOT,
-    MAX_ROUGHTIME_PROOF_LEN, MAX_SNAPSHOT_PAYLOAD,
+    status_snapshot_signing_input, BucketIndexEntry, StatusSnapshot, StatusSnapshotError,
+    MAX_BUCKETS_PER_SNAPSHOT, MAX_ROUGHTIME_PROOF_LEN, MAX_SNAPSHOT_PAYLOAD,
+    STATUS_SNAPSHOT_DOMAIN_TAG,
 };

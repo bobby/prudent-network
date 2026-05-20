@@ -1,0 +1,16 @@
+//! Operational support modules (Phase 1D.4+).
+//!
+//! Houses Site-operator-side helpers that are neither part of the
+//! issuance flow nor part of the verifier state machine:
+//!
+//! - [`snapshot_signer`] — daily-signing automation for the
+//!   `StatusSnapshot` artifact per `ADMISSION.md §8.1`. **Phase
+//!   1D.4 / ADR-0035.**
+//!
+//! Future sub-batches add metrics / `/metrics` HTTP scrape (Phase
+//! 1D.5) alongside the signer; the `operations` module is the
+//! natural home for both.
+
+pub mod snapshot_signer;
+
+pub use snapshot_signer::{SnapshotSigner, DEFAULT_SNAPSHOT_INTERVAL_MS};
