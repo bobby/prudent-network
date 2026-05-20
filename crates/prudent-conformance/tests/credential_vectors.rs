@@ -177,9 +177,12 @@ fn positive_rac_round_trips_and_verifies() {
         let rac = Rac::decode_from_envelope(&env).expect("decode RAC");
         let re_payload = rac.encode_payload();
         assert_bytes_eq(&re_payload, &env.payload, vector);
-        // RAC's Ed25519 sig is over the canonical payload directly.
+        // RAC's Ed25519 sig is over the L25 domain-separated signing
+        // input (ADR-0038) — `rac_signing_input(&payload)`.
         let (ed_pk, _) = issuer_pubkeys_for(&rac.issuer_did);
-        verify_ed25519(&ed_pk, &env.payload, &env.signature)
+        let signing_input =
+            prudent_core::credentials::rac_signing_input(&env.payload);
+        verify_ed25519(&ed_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("RAC Ed25519 verify failed [{vector}]: {e:?}"));
     }
 }

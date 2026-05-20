@@ -122,13 +122,19 @@ impl Verifier {
 
         // Step 2: authenticate the officer set ENVELOPE before we
         // trust any of its decoded fields. The signature is over the
-        // domain-separated DisasterOfficerSet payload (the Site
-        // publishes this envelope in its DID Document).
+        // L25 domain-separated DisasterOfficerSet signing input
+        // (ADR-0038) — the Site publishes this envelope in its DID
+        // Document and the per-artifact tag prevents cross-protocol
+        // signature replay against any other Site-root-signed artifact.
         let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
-        signed_officer_set
-            .verify(&ed_pk)
-            .map_err(VerifierError::DisasterOfficerSetSigFailed)?;
+        let officer_set_digest =
+            prudent_core::disaster::disaster_officer_set_signing_input(&signed_officer_set.payload);
+        verify_ed25519(&ed_pk, &officer_set_digest, &signed_officer_set.signature).map_err(|e| {
+            VerifierError::DisasterOfficerSetSigFailed(
+                prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
+            )
+        })?;
         let officer_set = DisasterOfficerSet::decode_from_envelope(signed_officer_set)
             .map_err(VerifierError::DisasterQuorumFailed)?;
         if officer_set.site_did != auth.site_did {

@@ -520,7 +520,12 @@ impl Verifier {
             .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
         let pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
-        env.verify(&pk).map_err(VerifierError::CoseSign1)?;
+        // Verify over the L25 domain-separated signing input (ADR-0038).
+        let signing_input = prudent_core::credentials::rac_signing_input(&env.payload);
+        prudent_core::crypto::primitives::verify_ed25519(&pk, &signing_input, &env.signature)
+            .map_err(|e| VerifierError::CoseSign1(
+                prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
+            ))?;
         Ok(rac)
     }
 

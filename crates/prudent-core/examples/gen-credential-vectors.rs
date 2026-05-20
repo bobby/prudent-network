@@ -566,10 +566,9 @@ fn write_positive_racs(dir: &Path) {
             issuer_did: issuer_a.clone(),
         };
         let payload = rac.encode_payload();
-        // RAC signs the canonical payload directly (no domain-tag
-        // helper — verifier reads `Ed25519Envelope::verify` which signs
-        // `payload` as-is). See `prudent_core::credentials::rac`.
-        let sig = sign_ed25519(&sks.ed25519, &payload);
+        // Sign the L25 domain-separated signing input (ADR-0038).
+        let digest = prudent_core::credentials::rac_signing_input(&payload);
+        let sig = sign_ed25519(&sks.ed25519, &digest);
         let env = rac.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode rac envelope");
         write_bytes(dir, &format!("rac-{:03}.cbor", i + 1), &bytes);

@@ -195,9 +195,19 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
                     bucket.issuer_did
                 ))
             })?;
-        envelope
-            .verify(key)
-            .map_err(|e| StatusError::SignatureRejected(format!("bucket envelope verify: {e}")))?;
+        // Verify over the L25 domain-separated signing input (ADR-0038)
+        // — bucket envelopes are signed via
+        // `status_list_bucket_signing_input` on both sides.
+        let signing_input =
+            prudent_core::status_list::status_list_bucket_signing_input(&envelope.payload);
+        prudent_core::crypto::primitives::verify_ed25519(
+            key,
+            &signing_input,
+            &envelope.signature,
+        )
+        .map_err(|e| {
+            StatusError::SignatureRejected(format!("bucket envelope verify: {e}"))
+        })?;
         Ok(bucket)
     }
 }
@@ -312,7 +322,11 @@ mod tests {
     ) -> (Ed25519Envelope, ed25519_dalek::VerifyingKey) {
         let (typed, secrets) = derive_keyset_from_seed([seed; 32]);
         let payload = bucket.encode_payload();
-        let signature = sign_ed25519(&secrets.ed25519, &payload);
+        // Sign the L25 domain-separated signing input (ADR-0038) —
+        // matches what `SignedStatusProvider::fetch` verifies against.
+        let signing_input =
+            prudent_core::status_list::status_list_bucket_signing_input(&payload);
+        let signature = sign_ed25519(&secrets.ed25519, &signing_input);
         let envelope = Ed25519Envelope { payload, signature };
         (envelope, typed.ed25519)
     }

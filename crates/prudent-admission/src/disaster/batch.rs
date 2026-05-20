@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::DidUri;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::disaster::{DisasterBatch, EntryType};
+use prudent_core::disaster::{disaster_batch_signing_input, DisasterBatch, EntryType};
 use prudent_core::identity::SecretKeyBundle;
 
 use super::error::DisasterIssuerError;
@@ -53,8 +53,14 @@ pub fn build_batch<L: DisasterLog>(
         log_head_hash,
     };
 
+    // Sign the L25 domain-separated signing input (ADR-0038).
     let payload = batch.encode_payload();
-    let hybrid = sign_hybrid_44(&site_secrets.ed25519, &site_secrets.mldsa, &payload);
+    let signing_input = disaster_batch_signing_input(&payload);
+    let hybrid = sign_hybrid_44(
+        &site_secrets.ed25519,
+        &site_secrets.mldsa,
+        &signing_input,
+    );
     let envelope = HybridEnvelope44 {
         payload,
         signature: hybrid,

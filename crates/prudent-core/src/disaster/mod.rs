@@ -83,10 +83,13 @@ pub use authorization::{
     officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
     DISASTER_AUTH_DOMAIN_TAG,
 };
-pub use batch::DisasterBatch;
+pub use batch::{disaster_batch_signing_input, DisasterBatch, DISASTER_BATCH_DOMAIN_TAG};
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
-pub use officer_set::{DisasterOfficerSet, Officer};
+pub use officer_set::{
+    disaster_officer_set_signing_input, DisasterOfficerSet, Officer,
+    DISASTER_OFFICER_SET_DOMAIN_TAG,
+};
 pub use quorum::verify_officer_quorum;
 
 // --- L7 caps ------------------------------------------------------------

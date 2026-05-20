@@ -22,9 +22,16 @@ Phase 1D close-out is **ADR-0037**.
 
 The 30-day external-deployment soak from the original ROADMAP §5.1 gate remains a per-release operator activity on dedicated infrastructure; the 5-Site testbed (ADR-0029) ran a 1-hour smoke at Phase 1C close-out with p95 = 29.9 s (target 60 s).
 
-### Outstanding L25 amendments queued for v1.0
+### L25 queue — closed at ADR-0038
 
-Not load-bearing for v0.9 publication but tracked for v1.0: `Rac` + `DisasterBatch` signing inputs (ADR-0033 §"Open issues") + `StatusListBucket` signing input (ADR-0035 §"Open issues" item 1). All three are pre-existing bare-payload signing flows shared with the Site root Ed25519 / hybrid keys; the discipline applies, the fix is a single `<artifact>_signing_input` helper plus call-site migration per artifact (the ADR-0033 pattern). Implementations reading v0.9 should be aware these three artifacts retain pre-amendment signing input; downstream code reading them must use the same canonical input on both sides (matching the existing helpers).
+The three queued L25 amendments tracked at v0.9 publication (`Rac`, `DisasterBatch`, `StatusListBucket`) **plus a fourth previously-undiscovered flow** (`DisasterOfficerSet`) all closed via ADR-0038. Every Site-root-signed credential / envelope in this tree now uses domain-separated signing inputs at the helper layer, with bidirectional regression guards locking the discipline at the wire-type module:
+
+- `rac_signing_input` + `RAC_DOMAIN_TAG = b"prudent-rac-v1\0"`
+- `disaster_batch_signing_input` + `DISASTER_BATCH_DOMAIN_TAG`
+- `disaster_officer_set_signing_input` + `DISASTER_OFFICER_SET_DOMAIN_TAG`
+- `status_list_bucket_signing_input` + `STATUS_LIST_BUCKET_DOMAIN_TAG`
+
+One known-but-deferred bare-payload Site-root signing flow remains: `ReAffirmChallenge` (`prudent_admission::issuer::rac::server.rs:202`). No in-tree verifier exists today (member-side verify lives in wallet/client code); the fix lands when the audit-side verifier ships so the helper + caller + verifier migrate atomically. Tracked as ADR-0038 §"Open issues" item 1.
 
 ## 1. What this is and what this is not
 

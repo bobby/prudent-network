@@ -69,7 +69,7 @@ pub use meshcore_psk::{
     MAX_KEM_CIPHERTEXT_BYTES, MESHCORE_PSK_DOMAIN_TAG,
 };
 pub use offline_offer::{offer_signing_input, OfflineCredentialOffer, OFFLINE_OFFER_DOMAIN_TAG};
-pub use rac::Rac;
+pub use rac::{rac_signing_input, Rac, RAC_DOMAIN_TAG};
 pub use x_site_tc::{x_site_tc_signing_input, XSiteTC, X_SITE_TC_DOMAIN_TAG};
 pub use x_site_trust_bundle::XSiteTrustBundle;
 

@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, Rac, StatusListRef};
-use prudent_core::crypto::primitives::{verify_ed25519, ED25519_SIG_LEN};
+use prudent_core::credentials::{rac_signing_input, DidUri, Rac, StatusListRef};
+use prudent_core::crypto::primitives::{sign_ed25519, verify_ed25519, ED25519_SIG_LEN};
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::reaffirmation::{
     proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
@@ -199,13 +199,13 @@ impl RacServer {
             challenge_id: nonce.challenge_id,
         };
         let payload = challenge.encode_payload();
-        let sig_bytes = self.site_signing_key.sign(&payload).to_bytes();
-        let mut sig = [0u8; ED25519_SIG_LEN];
-        sig.copy_from_slice(&sig_bytes);
-        let envelope = Ed25519Envelope {
-            payload,
-            signature: sig,
-        };
+        // Bare-payload signing (pre-ADR-0038). ReAffirmChallenge is
+        // the lone remaining Site-root bare-payload Ed25519 signing
+        // flow in-tree; see ADR-0038 §"Open issues" for the queued
+        // amendment.
+        let signature = sign_ed25519(&self.site_signing_key, &payload);
+        let envelope = Ed25519Envelope { payload, signature };
+        let _ = ED25519_SIG_LEN; // const still referenced elsewhere
         // Cache challenge.
         self.challenge_store.insert(CachedChallenge {
             challenge_id: nonce.challenge_id,
@@ -275,14 +275,11 @@ impl RacServer {
             valid_until: now_ms.saturating_add(self.rac_validity_ms),
             issuer_did: self.site_did.clone(),
         };
+        // Sign the L25 domain-separated signing input (ADR-0038).
         let payload = rac.encode_payload();
-        let sig_bytes = self.site_signing_key.sign(&payload).to_bytes();
-        let mut sig = [0u8; ED25519_SIG_LEN];
-        sig.copy_from_slice(&sig_bytes);
-        let envelope = Ed25519Envelope {
-            payload,
-            signature: sig,
-        };
+        let signing_input = rac_signing_input(&payload);
+        let signature = sign_ed25519(&self.site_signing_key, &signing_input);
+        let envelope = Ed25519Envelope { payload, signature };
         Ok(IssuedRac { rac, envelope })
     }
 
