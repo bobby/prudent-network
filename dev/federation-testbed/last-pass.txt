@@ -1,0 +1,36 @@
+Phase 1C.5 federation testbed — 5-Site 1-hour smoke pass
+
+Date:                 2026-05-19
+Commit:               86d74eaec8739bc64019fba8334f0e2a896457a4
+Docker image ID:      sha256:59de5b87d5c9667a408651796b27c0c4d2524dc5b1d0c7dc302bb281f85cb79b
+Host:                 macOS Darwin 25.3.0 / aarch64 (M1)
+Docker:               29.4.0 (OrbStack)
+Compose:              v5.1.2
+
+Run parameters:
+  NUM_SITES               5
+  NUM_MEMBERS             100
+  SMOKE_DURATION_SECS     3600 (1 hour)
+  CHAOS_RATE              1 event/minute
+  P95_TARGET_MS           60000
+
+Result:
+  p95_ms                  29868
+  target_ms               60000
+  sample_count            250
+  gate_pass               true
+
+Notes:
+- 61 chaos events injected over the hour; 250 (event × site) latency
+  samples paired by measure.sh. The ~55 unpaired events were random-
+  index duplicates that re-flipped already-revoked bits — measure.sh
+  records only the FIRST observation per (event_ms, site) pair.
+- All 5 site daemons emitted 121 tick events each (3600s / 30s = 120
+  ticks + startup). No restarts or crashes.
+- p95 stayed flat across the hour: 29,887ms at sample 215, 29,868ms
+  at sample 250. No upward drift → no memory leak / no clock drift /
+  no file-system backlog.
+
+Precondition smokes (also passing, run prior to gate-spec):
+- 2-Site / 120s / 6 rev/min: p95 19,470ms, 4 samples, gate_pass=true.
+- 5-Site / 300s / 6 rev/min: p95 29,834ms, 145 samples, gate_pass=true.
