@@ -55,6 +55,7 @@ pub mod meshcore_psk;
 pub mod offline_offer;
 pub mod rac;
 pub mod x_site_tc;
+pub mod x_site_trust_bundle;
 
 pub use capability_delta::{
     capability_delta_signing_input, CapabilityDelta, CAPABILITY_DELTA_DOMAIN_TAG,
@@ -70,6 +71,7 @@ pub use meshcore_psk::{
 pub use offline_offer::{offer_signing_input, OfflineCredentialOffer, OFFLINE_OFFER_DOMAIN_TAG};
 pub use rac::Rac;
 pub use x_site_tc::{x_site_tc_signing_input, XSiteTC, X_SITE_TC_DOMAIN_TAG};
+pub use x_site_trust_bundle::XSiteTrustBundle;
 
 // --- size caps (L7) ----------------------------------------------------
 
@@ -286,6 +288,26 @@ pub enum CredentialError {
     /// chain walker (1A.5) would loop on it.
     #[error("X-Site TC is self-issued: issuer == subject == `{0}`")]
     SelfIssuedXSiteTC(alloc::string::String),
+
+    /// `XSiteTrustBundle.tcs` exceeded
+    /// [`x_site_trust_bundle::MAX_TCS_PER_BUNDLE`] (L7). Discovery
+    /// would otherwise iterate an adversarial bundle past its
+    /// memory-safety bound.
+    #[error("X-Site trust bundle lists {0} TCs, exceeds MAX_TCS_PER_BUNDLE")]
+    TooManyBundleTcs(usize),
+
+    /// One of the TC byte-strings inside an `XSiteTrustBundle`
+    /// exceeded [`x_site_trust_bundle::MAX_TC_BYTES`] (L7). Defends
+    /// against an adversarial bundle that ships one giant entry.
+    #[error(
+        "X-Site trust bundle TC at index {index} is {actual} bytes \
+         (max {max})"
+    )]
+    BundleTcTooLarge {
+        index: usize,
+        max: usize,
+        actual: usize,
+    },
 
     // --- forwarding ---
     #[error("CBOR layer rejected credential payload: {0}")]

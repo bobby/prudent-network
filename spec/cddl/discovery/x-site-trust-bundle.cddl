@@ -1,0 +1,22 @@
+; X-Site Trust Bundle — ADMISSION.md §5.2 (Site-published collection
+; of issued X-Site Trust Credentials).
+;
+; Phase 1D.3 landing per ADR-0034. Fetched by
+; `prudent_admission::discovery` from each Site's `XSiteTrustBundle`
+; service entry; iterated for chain assembly during push/pull
+; federation discovery.
+;
+; The bundle itself is NOT signed — authenticity flows from (a) the
+; HTTPS fetch cert-bound to the `did:web` host and (b) each contained
+; TC envelope's individual hybrid signature. The contained TC bytes
+; are opaque `HybridEnvelope44` (see cose/hybrid-envelope-44.cddl).
+
+did_uri    = tstr
+epoch_ms   = uint .size 8
+
+x_site_trust_bundle = {
+  "v":            1,
+  "issuer":       did_uri,
+  "tcs":          [* bstr],   ; HybridEnvelope44 bytes; cap MAX_TCS_PER_BUNDLE=64
+  "published_at": epoch_ms
+}

@@ -1,0 +1,111 @@
+//! `BundleFetcher` trait + implementations.
+//!
+//! The discovery engine consumes any type that implements
+//! [`BundleFetcher`]; the trait surface is intentionally narrow
+//! (one method) so concrete fetchers — in-memory tests, HTTPS
+//! production, partition-tolerant cached, … — can be swapped without
+//! changing the engine.
+//!
+//! # Async-trait shape
+//!
+//! Uses the Rust 1.75+ `async fn in trait` form. The trait is NOT
+//! object-safe (no `dyn BundleFetcher`); the discovery engine takes
+//! `&impl BundleFetcher` instead. Concrete production wiring (e.g.,
+//! `prudent_admission::discovery::engine::discover_chain`) uses
+//! generics, not trait objects, so dyn-compatibility isn't needed.
+//!
+//! # In-memory implementation
+//!
+//! [`InMemoryBundleFetcher`] is the test-side fixture. Holds a
+//! `HashMap<DidUri, XSiteTrustBundle>` and returns a clone on each
+//! fetch. No I/O, no caching, no async work — the `async fn` body
+//! is a one-shot `Ok(clone)` for compatibility with the trait.
+//!
+//! # HTTPS implementation
+//!
+//! Not landed in Phase 1D.3. Tracked in ADR-0034 §"Open issues" as
+//! the next sub-batch's deliverable, mirroring the existing
+//! `did_resolver::DidResolver` pattern (reqwest, HTTPS-only, LRU
+//! 24h/30d cache, MAX_BUNDLE_PAYLOAD body cap). Landing the engine
+//! against `InMemoryBundleFetcher` first lets the BFS algorithm and
+//! L7 bounds be locked in unit tests without HTTP plumbing.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Mutex;
+
+use prudent_core::credentials::{DidUri, XSiteTrustBundle};
+
+use super::error::DiscoveryError;
+
+/// Fetch X-Site Trust Bundles for arbitrary Site DIDs.
+///
+/// One method, returning a `Send` future because the production
+/// path runs under multi-thread tokio. Desugared from `async fn in
+/// trait` so the `Send` bound is explicit at the trait level —
+/// otherwise the `discover_chain` engine couldn't be awaited from a
+/// `tokio::spawn` task on a worker thread.
+pub trait BundleFetcher: Send + Sync {
+    /// Fetch + decode the bundle for `did`. The returned bundle's
+    /// `issuer` field MUST match `did` (HTTPS authenticity check on
+    /// the production path; the in-memory impl trusts the caller's
+    /// HashMap key).
+    fn fetch(
+        &self,
+        did: &DidUri,
+    ) -> impl Future<Output = Result<XSiteTrustBundle, DiscoveryError>> + Send;
+}
+
+/// In-memory bundle fetcher for unit tests + integration fixtures.
+///
+/// Construct via [`InMemoryBundleFetcher::new`] + add bundles via
+/// [`InMemoryBundleFetcher::insert`]. Records every fetch in a
+/// counter so tests can assert how many bundles the BFS touched.
+#[derive(Debug, Default)]
+pub struct InMemoryBundleFetcher {
+    bundles: Mutex<HashMap<DidUri, XSiteTrustBundle>>,
+    fetch_count: Mutex<usize>,
+}
+
+impl InMemoryBundleFetcher {
+    pub fn new() -> Self {
+        Self {
+            bundles: Mutex::new(HashMap::new()),
+            fetch_count: Mutex::new(0),
+        }
+    }
+
+    /// Add a bundle for a Site. Subsequent `fetch(did)` calls return
+    /// a clone.
+    pub fn insert(&self, did: DidUri, bundle: XSiteTrustBundle) {
+        self.bundles.lock().expect("mutex").insert(did, bundle);
+    }
+
+    /// Total fetches observed across the lifetime of this fetcher.
+    /// L11 observability for tests asserting BFS fetch budgets.
+    pub fn fetch_count(&self) -> usize {
+        *self.fetch_count.lock().expect("mutex")
+    }
+}
+
+impl BundleFetcher for InMemoryBundleFetcher {
+    fn fetch(
+        &self,
+        did: &DidUri,
+    ) -> impl Future<Output = Result<XSiteTrustBundle, DiscoveryError>> + Send {
+        *self.fetch_count.lock().expect("mutex") += 1;
+        let bundles = self.bundles.lock().expect("mutex");
+        let result = bundles.get(did).cloned().ok_or_else(|| {
+            // No bundle for this DID — surface as TargetUnreachable's
+            // upstream signal. The BFS treats this as "no edges from
+            // this Site" and continues; if every trusted root yields
+            // an unknown DID, the BFS terminates with
+            // TargetUnreachable.
+            DiscoveryError::Http {
+                did: did.clone(),
+                message: "no bundle registered for this DID in the in-memory fetcher".to_string(),
+            }
+        });
+        async move { result }
+    }
+}

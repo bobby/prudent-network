@@ -68,3 +68,9 @@ pub mod issuer;
 
 /// Consumer-agent drivers, each feature-gated (Phase 1C / ADR-0024).
 pub mod agents;
+
+/// Push/pull X-Site TC chain discovery (Phase 1D.3 / ADR-0034). BFS
+/// through the federation graph by following each Site's published
+/// `XSiteTrustBundle`, producing a chain ready for
+/// [`verifier::chain::walk_chain`].
+pub mod discovery;
