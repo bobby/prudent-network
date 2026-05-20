@@ -13,7 +13,10 @@
 //!
 //! - [`x_site_tc`] — Cross-Site Trust Credential issuance per
 //!   `ADMISSION.md §5.1`. **Phase 1D.1 / ADR-0031.**
+//! - [`federation_group`] — Federation Group Credential issuance per
+//!   `ADMISSION.md §5.2`. **Phase 1D.2 / ADR-0032.**
 
+pub mod federation_group;
 pub mod offline_offer;
 pub mod oid4vci;
 pub mod rac;
