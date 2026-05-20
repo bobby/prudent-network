@@ -1,5 +1,6 @@
 //! Discriminated [`XSiteTCIssueError`] enum (L11).
 
+use prudent_core::credentials::DidUri;
 use thiserror::Error;
 
 /// Errors returned by [`super::build_x_site_tc`].
@@ -25,7 +26,7 @@ pub enum XSiteTCIssueError {
     /// discriminated issuer-side error rather than a wire-format
     /// rejection after signing.
     #[error("self-issued X-Site TC: issuer DID == subject DID ({did})")]
-    SelfIssued { did: String },
+    SelfIssued { did: DidUri },
 
     /// `valid_until <= valid_from`. A zero-or-negative validity window
     /// is meaningless — refuse pre-sign so we never emit a credential

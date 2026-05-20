@@ -9,6 +9,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
+use sha2::{Digest, Sha256};
 
 use super::{
     extract_bytes, extract_bytes16, extract_bytes32, extract_bytes_capped,
@@ -76,7 +77,8 @@ impl MemberVC {
     /// Decode from a [`HybridEnvelope44`]'s payload bytes.
     ///
     /// Does NOT cryptographically verify the envelope's signature —
-    /// the verifier (Phase 1A.5) does that step separately via
+    /// the verifier does that step separately by computing
+    /// [`member_vc_signing_input`] over `envelope.payload` and calling
     /// [`crate::crypto::hybrid::verify_hybrid_44`]. This function
     /// extracts the typed credential fields from the payload only.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, CredentialError> {
@@ -178,6 +180,37 @@ impl MemberVC {
         map.insert("transparency_proof", tp_map);
         map
     }
+}
+
+// --- L25 domain-separated signing input (ADR-0033) --------------------
+
+/// Domain tag for the [`MemberVC`] hybrid-signature input. The Ed25519
+/// half of the Site root key signs MemberVCs, X-Site TCs, Federation
+/// Groups, Capability Deltas, and Re-Affirmation Credentials — the
+/// length-prefixed tag binds the signature to the *credential type*
+/// at the signing-input layer rather than leaning on the canonical
+/// CBOR `"type"` discriminator (which is defense-in-depth, never
+/// primary defense, per `CLAUDE.md §"Domain separation"`).
+pub const MEMBER_VC_DOMAIN_TAG: &[u8] = b"prudent-member-vc-v1\0";
+
+/// Compute the canonical 32-byte SHA-256 digest the Site root hybrid
+/// key signs for a [`MemberVC`] per ADR-0033.
+///
+/// The hash input is
+/// `MEMBER_VC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
+///
+/// Both the issuer (when signing) and every verifier path (when
+/// verifying) call this helper so the signing input is byte-identical
+/// on both sides.
+pub fn member_vc_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(MEMBER_VC_DOMAIN_TAG);
+    h.update((canonical_payload.len() as u32).to_be_bytes());
+    h.update(canonical_payload);
+    let out = h.finalize();
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&out);
+    a
 }
 
 // --- shared decode helpers (used by other credential types too) -------

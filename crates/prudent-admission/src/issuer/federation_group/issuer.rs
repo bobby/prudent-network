@@ -36,16 +36,21 @@
 //! 4. **No duplicate members** — mirrors the
 //!    `CredentialError::DuplicateGroupMember` wire-decoder check
 //!
-//! See ADR-0031 §"Open issues" — the cross-credential L25 domain-
-//! separation gap is shared by this issuer (`sign_hybrid_44` over
-//! the bare canonical payload, no L25 domain tag). The fix is
-//! tracked as a coordinated wire-spec amendment across all four
-//! hybrid-signed credential types.
+//! # Signing input
+//!
+//! The hybrid signature is computed over the L25 domain-separated
+//! signing input produced by
+//! [`prudent_core::credentials::federation_group_signing_input`] (per
+//! ADR-0033) — same `DOMAIN_TAG ‖ len_be(payload) ‖ payload` SHA-256
+//! shape used for [`MemberVC`](prudent_core::credentials::MemberVC),
+//! [`XSiteTC`](prudent_core::credentials::XSiteTC), and
+//! [`CapabilityDelta`](prudent_core::credentials::CapabilityDelta).
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{
-    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, InclusionProof,
+    federation_group::MAX_GROUP_MEMBERS, federation_group_signing_input, DidUri, FederationGroup,
+    InclusionProof,
 };
 use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::SecretKeyBundle;
@@ -130,14 +135,13 @@ pub fn build_federation_group(
         transparency_proof: input.transparency_proof,
     };
 
-    // 6. Sign the canonical payload. See ADR-0031 §"Open issues"
-    //    for the cross-credential L25 gap shared by every hybrid-
-    //    signed credential.
+    // 6. Sign the L25 domain-separated signing input (ADR-0033).
     let payload = group.encode_payload();
+    let signing_input = federation_group_signing_input(&payload);
     let signature = sign_hybrid_44(
         &admin_root_secret.ed25519,
         &admin_root_secret.mldsa,
-        &payload,
+        &signing_input,
     );
     let envelope = HybridEnvelope44 { payload, signature };
 
@@ -202,11 +206,13 @@ mod tests {
         // Typed credential decodes back identically.
         let decoded = FederationGroup::decode_from_envelope(&reparsed).expect("group decode");
         assert_eq!(decoded, issued.group);
-        // Hybrid signature verifies against admin pubkeys.
+        // Hybrid signature verifies against admin pubkeys, over the
+        // L25 domain-separated signing input (ADR-0033).
+        let signing_input = federation_group_signing_input(&reparsed.payload);
         verify_hybrid_44(
             &admin_ks.ed25519,
             &admin_ks.mldsa,
-            &reparsed.payload,
+            &signing_input,
             &reparsed.signature,
         )
         .expect("hybrid-44 verify");
@@ -301,6 +307,34 @@ mod tests {
             err,
             FederationGroupIssueError::InvalidValidityWindow { .. }
         ));
+    }
+
+    #[test]
+    fn admin_can_be_listed_as_member_too() {
+        // Per ADR-0032 §"Residual risk", the issuer does NOT reject
+        // `member_sites.contains(&admin_did)`. A Site that admins its
+        // own federation AND lists itself is semantically valid — the
+        // member's own credentials carry whatever scope they carry,
+        // and `expand_groups` intersects accordingly. Lock the
+        // legality so a future tightening must take a deliberate ADR.
+        let (_admin_ks, secrets) = admin_secrets();
+        let admin_did = DidUri::new("did:web:admin.example").unwrap();
+        let input = FederationGroupIssuanceInput {
+            group_id: [0xEE; 16],
+            admin_did: admin_did.clone(),
+            member_sites: vec![
+                admin_did.clone(),
+                DidUri::new("did:web:peer.example").unwrap(),
+            ],
+            unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            valid_from: T0,
+            valid_until: T0 + ONE_YEAR_MS,
+            transparency_proof: locked_proof(),
+        };
+        let issued =
+            build_federation_group(input, &secrets).expect("admin-as-member is legal");
+        assert_eq!(issued.group.member_sites.len(), 2);
+        assert_eq!(issued.group.member_sites[0], admin_did);
     }
 
     #[test]

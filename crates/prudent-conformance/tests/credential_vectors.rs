@@ -39,8 +39,9 @@ use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::offline_offer::offer_signing_input;
 use prudent_core::credentials::{
-    CapabilityDelta, CredentialError, DidUri, FederationGroup, MemberVC, OfflineCredentialOffer,
-    Rac, XSiteTC,
+    capability_delta_signing_input, federation_group_signing_input, member_vc_signing_input,
+    x_site_tc_signing_input, CapabilityDelta, CredentialError, DidUri, FederationGroup, MemberVC,
+    OfflineCredentialOffer, Rac, XSiteTC,
 };
 use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::crypto::primitives::verify_ed25519;
@@ -106,10 +107,12 @@ fn positive_member_vc_round_trips_and_verifies() {
         // (L1 / L2 typed-layer round-trip).
         let re_payload = vc.encode_payload();
         assert_bytes_eq(&re_payload, &env.payload, vector);
-        // Issuer-side hybrid signature verifies.
+        // Issuer-side hybrid signature verifies over the L25
+        // domain-separated signing input (ADR-0033).
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&vc.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &env.payload, &env.signature)
+        let signing_input = member_vc_signing_input(&env.payload);
+        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -125,7 +128,8 @@ fn positive_x_site_tc_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&tc.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &env.payload, &env.signature)
+        let signing_input = x_site_tc_signing_input(&env.payload);
+        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -141,7 +145,8 @@ fn positive_federation_group_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&group.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &env.payload, &env.signature)
+        let signing_input = federation_group_signing_input(&env.payload);
+        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -157,7 +162,8 @@ fn positive_capability_delta_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&delta.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &env.payload, &env.signature)
+        let signing_input = capability_delta_signing_input(&env.payload);
+        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }

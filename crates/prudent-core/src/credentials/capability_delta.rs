@@ -10,6 +10,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
+use sha2::{Digest, Sha256};
 
 use super::member_vc::decode_inclusion_proof;
 use super::{
@@ -127,6 +128,26 @@ impl CapabilityDelta {
 
         map
     }
+}
+
+// --- L25 domain-separated signing input (ADR-0033) --------------------
+
+/// Domain tag for the [`CapabilityDelta`] hybrid-signature input.
+pub const CAPABILITY_DELTA_DOMAIN_TAG: &[u8] = b"prudent-capability-delta-v1\0";
+
+/// Compute the canonical 32-byte SHA-256 digest the issuing Site's
+/// hybrid root key signs for a [`CapabilityDelta`] per ADR-0033.
+///
+/// `CAPABILITY_DELTA_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
+pub fn capability_delta_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CAPABILITY_DELTA_DOMAIN_TAG);
+    h.update((canonical_payload.len() as u32).to_be_bytes());
+    h.update(canonical_payload);
+    let out = h.finalize();
+    let mut a = [0u8; 32];
+    a.copy_from_slice(&out);
+    a
 }
 
 /// Maximum number of Capability Deltas [`apply_deltas`] will process

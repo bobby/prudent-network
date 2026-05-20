@@ -35,13 +35,12 @@
 //! This means the issuer takes NO `admin_parent_caps` argument and
 //! performs NO L8 subset check on `unified_capabilities`.
 //!
-//! # Cross-credential L25 caveat
+//! # Signing input
 //!
-//! Signs via `sign_hybrid_44` over the bare canonical payload —
-//! same pattern as MemberVC (Phase 1B.2) + XSiteTC (Phase 1D.1).
-//! See ADR-0031 §"Open issues" for the cross-credential domain-
-//! separation gap; the fix is a coordinated wire-spec amendment
-//! across all four hybrid-signed credentials.
+//! Signs the L25 domain-separated signing input produced by
+//! [`prudent_core::credentials::federation_group_signing_input`]
+//! (ADR-0033) — same shape used by MemberVC, XSiteTC, and
+//! CapabilityDelta.
 
 pub mod error;
 pub mod issuer;

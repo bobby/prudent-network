@@ -75,3 +75,4 @@ Sections (omit if N/A):
 | [0030](ADR-0030-phase-1d-conformance-vectors.md) | Phase 1D.0 credential conformance vectors + Go-impl deferral (Phase 1D.0) | Accepted | 2026-05-20 |
 | [0031](ADR-0031-x-site-tc-issuer.md) | X-Site TC issuer — one-shot `build_x_site_tc` + cross-credential L25 gap escalation (Phase 1D.1) | Accepted | 2026-05-20 |
 | [0032](ADR-0032-federation-group-issuer.md) | Federation Group issuer — one-shot `build_federation_group`, no L8 check (one-way declaration) (Phase 1D.2) | Accepted | 2026-05-20 |
+| [0033](ADR-0033-cross-credential-l25-domain-separation.md) | Cross-credential L25 domain separation — `<credential>_signing_input` helpers + 1D.0 corpus respin (Phase 1D.0 follow-up) | Accepted | 2026-05-20 |

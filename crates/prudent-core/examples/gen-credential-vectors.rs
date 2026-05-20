@@ -25,8 +25,9 @@ use std::path::Path;
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::credentials::{
-    CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC, OfflineCredentialOffer,
-    Rac, StatusListRef, SthRef, XSiteTC,
+    capability_delta_signing_input, federation_group_signing_input, member_vc_signing_input,
+    x_site_tc_signing_input, CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC,
+    OfflineCredentialOffer, Rac, StatusListRef, SthRef, XSiteTC,
 };
 use prudent_core::credentials::offline_offer::offer_signing_input;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
@@ -303,7 +304,8 @@ fn write_member_vc(
         transparency_proof: locked_inclusion_proof(log_index, merkle_path, valid_from),
     };
     let payload = vc.encode_payload();
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload);
+    let digest = member_vc_signing_input(&payload);
+    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
     let env = vc.encode_to_envelope(sig);
     let bytes = env.encode().expect("encode hybrid envelope");
     write_bytes(dir, name, &bytes);
@@ -401,7 +403,8 @@ fn write_positive_x_site_tcs(dir: &Path) {
             ),
         };
         let payload = tc.encode_payload();
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let digest = x_site_tc_signing_input(&payload);
+        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
         let env = tc.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode x-site-tc envelope");
         write_bytes(dir, &format!("x-site-tc-{:03}.cbor", i + 1), &bytes);
@@ -475,7 +478,8 @@ fn write_positive_federation_groups(dir: &Path) {
             ),
         };
         let payload = group.encode_payload();
-        let sig = sign_hybrid_44(&admin_sks.ed25519, &admin_sks.mldsa, &payload);
+        let digest = federation_group_signing_input(&payload);
+        let sig = sign_hybrid_44(&admin_sks.ed25519, &admin_sks.mldsa, &digest);
         let env = group.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode federation-group");
         write_bytes(dir, name, &bytes);
@@ -538,7 +542,8 @@ fn write_positive_capability_deltas(dir: &Path) {
             ),
         };
         let payload = delta.encode_payload();
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+        let digest = capability_delta_signing_input(&payload);
+        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
         let env = delta.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode capability-delta");
         write_bytes(dir, name, &bytes);
@@ -600,8 +605,9 @@ fn write_positive_offline_offers(dir: &Path) {
             transparency_proof: locked_inclusion_proof(100, &[[0xAA; 32], [0xBB; 32]], T0),
         };
         let payload = vc.encode_payload();
+        let digest = member_vc_signing_input(&payload);
         let (_, issuer_sks) = derive_keyset_from_seed(SEED_ISSUER_A);
-        let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload);
+        let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
         vc.encode_to_envelope(sig)
             .encode()
             .expect("embed member-vc-001")
@@ -639,7 +645,8 @@ fn write_negative_member_vcs(dir: &Path) {
     // Build a valid baseline VC, then mutate.
     let baseline_vc = canonical_baseline_vc(&issuer, SEED_NEG_SUBJ);
     let payload = baseline_vc.encode_payload();
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload);
+    let digest = member_vc_signing_input(&payload);
+    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
 
     // 001 — stripping: COSE_Sign1 carrying only the Ed25519 sig (drops
     // ML-DSA). The verifier MUST reject as `WrongSignatureCount(1)`.
@@ -664,7 +671,8 @@ fn write_negative_member_vcs(dir: &Path) {
         vc.valid_from = T0 - ONE_YEAR_MS;
         vc.valid_until = T0 - 1; // strictly before "now"
         let payload2 = vc.encode_payload();
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload2);
+        let digest2 = member_vc_signing_input(&payload2);
+        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
         let env = vc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("expired-temporal encode");
         write_bytes(dir, "expired-temporal-member-001.cbor", &bytes);
@@ -681,7 +689,8 @@ fn write_negative_member_vcs(dir: &Path) {
         vc.subject_pubkey_thumbprint =
             prudent_core::identity::PubkeyThumbprint([0xFF; 32]);
         let payload2 = vc.encode_payload();
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload2);
+        let digest2 = member_vc_signing_input(&payload2);
+        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
         let env = vc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("thumbprint-mismatch encode");
         write_bytes(dir, "thumbprint-mismatch-member-001.cbor", &bytes);
@@ -716,7 +725,8 @@ fn write_negative_x_site_tcs(dir: &Path) {
         transparency_proof: locked_inclusion_proof(9999, &[[0x9F; 32]], T0),
     };
     let payload = tc.encode_payload();
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload);
+    let digest = x_site_tc_signing_input(&payload);
+    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
 
     // 001 — stripping ML-DSA leaf.
     {
@@ -744,7 +754,8 @@ fn write_negative_x_site_tcs(dir: &Path) {
         bad_tc.recognised_capabilities =
             ScopeSet::from_strings(["mesh.peer", "admission.officer"]).unwrap();
         let payload2 = bad_tc.encode_payload();
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &payload2);
+        let digest2 = x_site_tc_signing_input(&payload2);
+        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
         let env = bad_tc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("chain-break encode");
         write_bytes(dir, "chain-break-xsite-001.cbor", &bytes);
@@ -770,7 +781,8 @@ fn write_negative_federation_groups(dir: &Path) {
         transparency_proof: locked_inclusion_proof(9_998, &[[0x88; 32]], T0 - 2 * ONE_YEAR_MS),
     };
     let payload = group.encode_payload();
-    let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
+    let digest = federation_group_signing_input(&payload);
+    let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
     let env = group.encode_to_envelope(sig);
     let bytes = env.encode().expect("federation-group expired encode");
     write_bytes(dir, "expired-temporal-fg-001.cbor", &bytes);

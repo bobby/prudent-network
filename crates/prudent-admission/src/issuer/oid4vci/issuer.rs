@@ -356,8 +356,16 @@ impl OID4VCIIssuer {
             transparency_proof: inclusion,
         };
         let payload = final_vc.encode_payload();
-        let signature =
-            sign_hybrid_44(&self.site_secret.ed25519, &self.site_secret.mldsa, &payload);
+        // ADR-0033: hybrid signature is over the domain-separated
+        // signing input, not the bare payload. The verifier (and the
+        // conformance tests) call `member_vc_signing_input` on the
+        // envelope's payload to recompute the input on the verify side.
+        let signing_input = prudent_core::credentials::member_vc_signing_input(&payload);
+        let signature = sign_hybrid_44(
+            &self.site_secret.ed25519,
+            &self.site_secret.mldsa,
+            &signing_input,
+        );
         let envelope = HybridEnvelope44 { payload, signature };
         // Build response.
         let envelope_bytes = envelope.encode()?;

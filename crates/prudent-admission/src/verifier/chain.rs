@@ -168,14 +168,16 @@ pub fn walk_chain(
             }
         }
 
-        // Signature. The bytes signed are the envelope's payload,
-        // which is what we decoded `tc` from — so the signed bytes
-        // and the authorisation-relevant typed fields are guaranteed
-        // to agree.
+        // Signature. The bytes signed are the L25 domain-separated
+        // signing input over the envelope's payload (ADR-0033) — same
+        // digest the issuer computed via
+        // `x_site_tc_signing_input` at signing time.
+        let signing_input =
+            prudent_core::credentials::x_site_tc_signing_input(&link.envelope.payload);
         verify_hybrid_44_bytes(
             &prior_subject_pubkeys.ed25519,
             &prior_subject_pubkeys.mldsa,
-            &link.envelope.payload,
+            &signing_input,
             &link.envelope.signature,
         )
         .map_err(|_| VerifierError::ChainSignature { hop: idx })?;
@@ -256,7 +258,8 @@ mod tests {
             transparency_proof: sample_proof(),
         };
         let payload = tc.encode_payload();
-        let sig = sign_hybrid_44(&signer.ed25519, &signer.mldsa, &payload);
+        let digest = prudent_core::credentials::x_site_tc_signing_input(&payload);
+        let sig = sign_hybrid_44(&signer.ed25519, &signer.mldsa, &digest);
         let envelope = HybridEnvelope44 {
             payload,
             signature: sig,

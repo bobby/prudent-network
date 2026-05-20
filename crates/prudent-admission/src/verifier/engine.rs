@@ -310,14 +310,17 @@ impl Verifier {
         };
 
         // Step 5: verify the credential's hybrid signature against
-        // the identified issuer pubkeys. Pubkey-decode failures are
-        // surfaced as `IssuerPubkeysUnauthenticated` per L11 —
-        // "we don't recognise these keys" is structurally distinct
-        // from "the math didn't add up."
+        // the identified issuer pubkeys. The signature is over the
+        // L25 domain-separated signing input (ADR-0033). Pubkey-decode
+        // failures are surfaced as `IssuerPubkeysUnauthenticated` per
+        // L11 — "we don't recognise these keys" is structurally
+        // distinct from "the math didn't add up."
+        let signing_input =
+            prudent_core::credentials::member_vc_signing_input(&envelope.payload);
         verify_hybrid_44_bytes(
             &issuer_pubkeys.ed25519,
             &issuer_pubkeys.mldsa,
-            &envelope.payload,
+            &signing_input,
             &envelope.signature,
         )
         .map_err(|e| match e {
@@ -549,11 +552,14 @@ impl Verifier {
             if now_ms < group.valid_from || now_ms > group.valid_until {
                 continue;
             }
-            // Signature must verify against the group admin's pubkeys.
+            // Signature must verify against the group admin's pubkeys,
+            // over the L25 domain-separated signing input (ADR-0033).
+            let signing_input =
+                prudent_core::credentials::federation_group_signing_input(&env.payload);
             verify_hybrid_44_bytes(
                 &admin.root_pubkeys.ed25519,
                 &admin.root_pubkeys.mldsa,
-                &env.payload,
+                &signing_input,
                 &env.signature,
             )
             .map_err(|_| VerifierError::FederationGroupSignature {
@@ -596,10 +602,12 @@ impl Verifier {
                     delta_id: delta.delta_id,
                 });
             }
+            let signing_input =
+                prudent_core::credentials::capability_delta_signing_input(&env.payload);
             verify_hybrid_44_bytes(
                 &issuer_pubkeys.ed25519,
                 &issuer_pubkeys.mldsa,
-                &env.payload,
+                &signing_input,
                 &env.signature,
             )
             .map_err(|_| VerifierError::DeltaSignature {

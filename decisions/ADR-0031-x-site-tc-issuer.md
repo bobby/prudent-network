@@ -99,7 +99,7 @@ If the user / reviewer wants this fixed before further 1D work proceeds, the rig
 
 ## Open issues
 
-1. **Cross-credential L25 domain-separation amendment.** Track as the immediate next ADR (likely 1D.2 review-followup or its own sub-phase). Scope: define `<credential>_signing_input` helpers for MemberVC, XSiteTC, FederationGroup, CapabilityDelta; migrate the four issuers + the verifier-side hybrid-44 callers; re-spin `spec/vectors/credentials/`. Estimated 1 sub-batch's worth of work.
+1. ~~**Cross-credential L25 domain-separation amendment.**~~ **Resolved by ADR-0033** (landed in the Phase 1D.0–1D.2 review follow-up commit). The four `<credential>_signing_input` helpers ship in `prudent-core::credentials`; this issuer now signs `x_site_tc_signing_input(&payload)` rather than the bare payload, and the 1D.0 corpus was re-spun in the same commit. The "residual risk — bare-payload signing" paragraph above is no longer load-bearing for XSiteTC.
 2. **Subject DID-doc drift check.** Phase 1D.3 will fetch the subject Site's published DID doc as part of push/pull chain discovery. The issuer surface here doesn't validate the snapshot — a misconfigured caller can mint a TC that fails at verify time. Acceptable for 1D.1; 1D.3 closes the loop.
 
 ## References

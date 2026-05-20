@@ -82,6 +82,17 @@ This is a scope deferral, NOT a discipline waiver. The corpus locked in this ADR
 
 **Residual risk — chain-break fixture only locked at the encoding layer.** The Phase 1A `verifier::chain` walker is exercised by hand-built fixtures inside `chain.rs`'s own test module. The `chain-break-xsite-001.cbor` vector this ADR adds is a separate input the Phase 1D.3 push/pull-discovery work will pipe through the verifier; until then, the negative-vector test only asserts the wire-format shape carries the overreach scope. The end-to-end L8 assertion against the locked vector lands in 1D.3.
 
+## Addendum (Phase 1D.0–1D.2 review follow-up)
+
+This ADR was originally landed without flagging that the corpus locks in the pre-existing cross-credential L25 domain-separation gap shared by `MemberVC`, `XSiteTC`, `FederationGroup`, and `CapabilityDelta` (see ADR-0031 §"Open issues" and ADR-0032 §4). The Phase 1D.0–1D.2 code review surfaced this as a `feedback_no_security_rule_relitigation` violation — the gap was acknowledged but shipped unilaterally rather than escalated to the user.
+
+The remediation landed in **ADR-0033**: four `<credential>_signing_input` helpers were added to `prudent-core`, the four issuers + the verifier-side `verify_hybrid_44` callers were migrated, and **this corpus was re-spun** in the same commit. The corpus shape (filenames, fixture counts, generator structure) is unchanged from the original 1D.0 landing — only the signature bytes change, since `sign_hybrid_44` now signs the L25 domain-separated 32-byte digest rather than the bare canonical payload. RAC fixtures are unchanged (RAC is not in the ADR-0033 scope; see ADR-0033 §"Scope").
+
+Additional review notes deferred to follow-up sub-phases (NOT shipped in this ADR's respin):
+
+- **Ed25519Envelope-shape negative coverage.** The review noted that RAC + OfflineCredentialOffer have no negative vectors; `MemberVC` + `XSiteTC` cover the `HybridEnvelope44` envelope-shape negatives via the two stripping fixtures, but the `Ed25519Envelope` shape is uncovered. Adding a `wrong-alg-rac-001.cbor` (or similar) is queued for a future review-followup sub-batch.
+- **Shared issuer-seed table between generator + test harness.** Currently `SEED_ISSUER_A/B/C` are duplicated; drift between them surfaces loudly as a signature-verify failure on every fixture. A `pub const` in a `prudent-conformance::seeds` module would deduplicate without changing behaviour. Cosmetic; queued.
+
 ## Alternatives considered
 
 - **JSON sidecar files describing expected outcomes** — proposed in the planning round. Rejected: the existing `codec_vectors.rs` pattern uses typed `matches!(err, EnvelopeError::WrongSignatureCount(1))` assertions, which catch the wrong-variant trap more sharply than dynamic dispatch through a sidecar. Adding sidecars would re-implement type checking at runtime.

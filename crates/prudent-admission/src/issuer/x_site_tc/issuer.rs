@@ -33,31 +33,23 @@
 //!    one to the verifier (cache, gossip) and serialise the other to
 //!    bytes (Rekor submission, federation push).
 //!
-//! # Signing input — current and future
+//! # Signing input
 //!
-//! The hybrid signature is computed over [`XSiteTC::encode_payload`]
-//! bytes directly, mirroring the Phase 1B.2 MemberVC issuance
-//! pattern (`oid4vci::issuer`). This **is not domain-separated** in
-//! the L25 sense — the Site root Ed25519 + ML-DSA-44 pair signs
-//! every hybrid-signed credential (MemberVC, XSiteTC,
-//! FederationGroup, CapabilityDelta) the same way today.
-//!
-//! ADR-0031 §"Open issues" records this as a known cross-credential
-//! L25 gap that needs a dedicated wire-spec amendment to resolve
-//! across all four hybrid-signed credentials at once (one ADR, one
-//! coordinated wire change, one re-spin of `spec/vectors/credentials/`).
-//! This sub-phase does NOT introduce new domain-tagging because the
-//! existing decode + verifier paths assume bare-payload signatures
-//! and the 1D.0 conformance vectors lock that wire shape in.
-//!
-//! Once the cross-credential L25 ADR lands, the signing call here
-//! migrates to a `x_site_tc_signing_input(&payload)` helper that
-//! domain-tags and length-prefixes the canonical payload — same
-//! shape as `offer_signing_input` for OfflineOffer.
+//! The hybrid signature is computed over the L25 domain-separated
+//! signing input produced by
+//! [`prudent_core::credentials::x_site_tc_signing_input`] (per
+//! ADR-0033) — `X_SITE_TC_DOMAIN_TAG ‖ len_be(payload) ‖ payload`,
+//! SHA-256'd into a 32-byte digest that `sign_hybrid_44` then signs.
+//! Mirrors the [`prudent_core::credentials::offer_signing_input`]
+//! pattern used by `OfflineCredentialOffer`. The verifier-side
+//! [`prudent_admission::verifier::chain`] walker calls the same
+//! helper on the envelope's payload to recompute the signing input.
 
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::capability::ScopeSet;
-use prudent_core::credentials::{DidUri, InclusionProof, StatusListRef, XSiteTC};
+use prudent_core::credentials::{
+    x_site_tc_signing_input, DidUri, InclusionProof, StatusListRef, XSiteTC,
+};
 use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 
@@ -79,11 +71,19 @@ pub struct XSiteTCIssuanceInput {
     /// at issuance time).
     pub subject_root_pubkeys: KeySetBytes,
     /// Capability scopes the issuing Site recognises from the subject.
+    /// L7: both scope sets are caller-supplied but their cardinality
+    /// is already bounded by the [`ScopeSet`] decode-time cap that
+    /// applies on the wire-format side, so no additional `MAX_*`
+    /// constant is enforced at this entry.
     pub recognised_capabilities: ScopeSet,
     /// Issuing Site's own parent capability scope. L8 gate:
     /// `recognised_capabilities ⊆ issuer_parent_caps`.
     pub issuer_parent_caps: ScopeSet,
     /// Validity window (typically 1–2 years per `ADMISSION.md §5.1`).
+    /// Strict inequality is enforced: `valid_until > valid_from`,
+    /// i.e. a zero-width window (`valid_until == valid_from`) is
+    /// rejected as
+    /// [`XSiteTCIssueError::InvalidValidityWindow`].
     pub valid_from: u64,
     pub valid_until: u64,
     /// Pointer to the issuer's TC-status bucket.
@@ -123,7 +123,7 @@ pub fn build_x_site_tc(
     // 1. No self-issued TC.
     if input.issuer_did == input.subject_did {
         return Err(XSiteTCIssueError::SelfIssued {
-            did: input.issuer_did.as_str().to_string(),
+            did: input.issuer_did.clone(),
         });
     }
 
@@ -166,13 +166,13 @@ pub fn build_x_site_tc(
         transparency_proof: input.transparency_proof,
     };
 
-    // 5. Sign the canonical payload. See module docs §"Signing input"
-    //    for the L25 caveat that's deferred to a cross-credential ADR.
+    // 5. Sign the L25 domain-separated signing input (ADR-0033).
     let payload = tc.encode_payload();
+    let signing_input = x_site_tc_signing_input(&payload);
     let signature = sign_hybrid_44(
         &issuer_root_secret.ed25519,
         &issuer_root_secret.mldsa,
-        &payload,
+        &signing_input,
     );
     let envelope = HybridEnvelope44 { payload, signature };
 
@@ -264,11 +264,14 @@ mod tests {
         // Typed credential decodes back to the same struct.
         let decoded = XSiteTC::decode_from_envelope(&reparsed).expect("XSiteTC decode");
         assert_eq!(decoded, issued.tc);
-        // Hybrid signature verifies against the issuer pubkeys.
+        // Hybrid signature verifies against the issuer pubkeys —
+        // over the L25 domain-separated signing input, not the bare
+        // payload (ADR-0033).
+        let signing_input = x_site_tc_signing_input(&reparsed.payload);
         verify_hybrid_44(
             &issuer_ks.ed25519,
             &issuer_ks.mldsa,
-            &reparsed.payload,
+            &signing_input,
             &reparsed.signature,
         )
         .expect("hybrid-44 verify");
@@ -312,7 +315,7 @@ mod tests {
         );
         let err = build_x_site_tc(input, &secrets).expect_err("must reject self-issued");
         assert!(
-            matches!(err, XSiteTCIssueError::SelfIssued { ref did } if did == "did:web:site-a.example"),
+            matches!(err, XSiteTCIssueError::SelfIssued { ref did } if did.as_str() == "did:web:site-a.example"),
             "expected SelfIssued, got {err:?}"
         );
     }

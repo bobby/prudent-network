@@ -49,9 +49,9 @@ Same rationale as ADR-0031:
 - **`group_id`** — caller-supplied UUIDv7 (L26: no internal `getrandom`/`thread_rng`)
 - **`transparency_proof`** — caller obtains via the existing `prudent_admission::transparency` Rekor v2 client; the issuer stays pure + no-I/O
 
-### 4. Cross-credential L25 gap inherited verbatim from ADR-0031
+### 4. ~~Cross-credential L25 gap inherited verbatim from ADR-0031~~ — Resolved by ADR-0033
 
-`build_federation_group` signs via `sign_hybrid_44` over the bare canonical payload, same as MemberVC + XSiteTC + (future) CapabilityDelta. The cross-credential L25 domain-separation gap is documented in ADR-0031 §"Open issues" and is **shared** by this issuer. The fix is a coordinated wire-spec amendment (one ADR, one re-spin of `spec/vectors/credentials/`) rather than per-credential local fixes — this ADR does NOT relitigate that escalation.
+The original §4 acknowledged that `build_federation_group` signed `sign_hybrid_44` over the bare canonical payload and inherited the cross-credential L25 gap from ADR-0031. **That gap was resolved by ADR-0033 in the Phase 1D.0–1D.2 review follow-up commit** before any further sub-phase landed. `build_federation_group` now signs `federation_group_signing_input(&payload)` per the helper added in `prudent-core::credentials::federation_group`, and the 1D.0 corpus was re-spun in the same commit. The "L25 gap remains shared" line in §Consequences is no longer load-bearing.
 
 ## Consequences
 
