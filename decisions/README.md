@@ -81,3 +81,4 @@ Sections (omit if N/A):
 | [0036](ADR-0036-metrics.md) | Operator metrics + `/metrics` HTTP scrape — typed registry + hand-rolled Prometheus text format + tokio TcpListener server (Phase 1D.5) | Accepted | 2026-05-20 |
 | [0037](ADR-0037-phase-1d-closeout.md) | Phase 1D close-out + `ADMISSION.md` v0.9 publication (Phase 1D close-out) | Accepted | 2026-05-20 |
 | [0038](ADR-0038-l25-queue-closeout.md) | L25 queue close-out — `Rac` + `DisasterBatch` + `DisasterOfficerSet` + `StatusListBucket` signing inputs (post-1D follow-up) | Accepted | 2026-05-20 |
+| [0039](ADR-0039-address-module.md) | `prudent_core::address` — RFC 4193 + ORCHIDv2 + CGA Sec verify; shared `four_pubkey_ikm` helper; mesh-side L15 lock (Phase 2A.0) | Accepted | 2026-05-20 |

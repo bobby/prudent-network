@@ -1,0 +1,51 @@
+; Address conformance vector schema — Phase 2A.0 per ADR-0039.
+;
+; Each fixture is a canonical dCBOR map carrying the inputs required
+; to re-derive an IPv6 address byte-identically. The conformance
+; harness in `prudent-conformance::tests::address_vectors` opens
+; these maps, recovers a `KeySetBytes` from the 32-byte seed via
+; `derive_keyset_from_seed`, and re-derives the address under the
+; named mode.
+
+mode = "rfc4193" / "orchidv2"
+ipv6-addr = bstr .size 16
+seed-bytes = bstr .size 32
+gid-bytes = bstr .size 5
+context-id-bytes = bstr .size 16
+
+rfc4193-vector = {
+  "v":                1,
+  "mode":             "rfc4193",
+  "seed":             seed-bytes,
+  "gid":              gid-bytes,
+  "expected_address": ipv6-addr
+}
+
+orchidv2-vector = {
+  "v":                1,
+  "mode":             "orchidv2",
+  "seed":             seed-bytes,
+  "context_id":       context-id-bytes,
+  "expected_address": ipv6-addr
+}
+
+; Negative fixtures additionally carry a "scenario" label and SHOULD
+; NOT match the harness's freshly-derived address — see
+; `tests/address_vectors.rs::negative_*_does_not_match_derived`.
+negative-rfc4193 = {
+  "v":                1,
+  "mode":             "rfc4193",
+  "scenario":         tstr,
+  "seed":             seed-bytes,
+  "gid":              gid-bytes,
+  "expected_address": ipv6-addr
+}
+
+negative-orchidv2 = {
+  "v":                1,
+  "mode":             "orchidv2",
+  "scenario":         tstr,
+  "seed":             seed-bytes,
+  "context_id":       context-id-bytes,
+  "expected_address": ipv6-addr
+}

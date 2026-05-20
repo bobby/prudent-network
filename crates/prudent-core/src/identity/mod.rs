@@ -63,7 +63,7 @@ pub mod keyset;
 pub mod secret;
 pub mod thumbprint;
 
-pub use keyset::KeySetBytes;
+pub use keyset::{four_pubkey_ikm, KeySetBytes};
 pub use thumbprint::{
     PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN,
     PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS, X25519_PUBKEY_LEN,

@@ -61,6 +61,77 @@ impl KeySetBytes {
     pub fn thumbprint(&self) -> Result<PubkeyThumbprint, ThumbprintError> {
         PubkeyThumbprint::from_pubkeys(&self.ed25519, &self.mldsa, &self.x25519, &self.mlkem)
     }
+
+    /// Produce the canonical four-pubkey concatenation per
+    /// `PROTOCOLS §4.1` — `ed25519 ‖ mldsa ‖ x25519 ‖ mlkem` — with
+    /// per-field length validation (L7).
+    ///
+    /// This is the **L15 cross-binding anchor input**: every Prudent
+    /// artifact that hashes the four-pubkey identity (the thumbprint
+    /// SHA-256, the mesh-routing IID HKDF, future address-derivation
+    /// modes) reads from this exact byte string. Drift in the
+    /// concatenation order between thumbprint + mesh address layers
+    /// would silently break L15 — keeping one helper is the
+    /// load-bearing discipline.
+    ///
+    /// Allocates one `Vec<u8>` of length 32 + 1312 + 32 + 1184 =
+    /// 2560 bytes. Hot-path consumers ([`PubkeyThumbprint::from_pubkeys`])
+    /// stream into SHA-256 directly without going through this
+    /// helper; address-side consumers ([`crate::address`]) call it
+    /// to feed HKDF.
+    pub fn four_pubkey_ikm(&self) -> Result<Vec<u8>, ThumbprintError> {
+        four_pubkey_ikm(&self.ed25519, &self.mldsa, &self.x25519, &self.mlkem)
+    }
+}
+
+/// Free-function form of [`KeySetBytes::four_pubkey_ikm`] for callers
+/// that hold the four byte slices directly (e.g. tests + the address
+/// generator). Runs the same per-field length validation (L7).
+pub fn four_pubkey_ikm(
+    ed25519: &[u8],
+    mldsa: &[u8],
+    x25519: &[u8],
+    mlkem: &[u8],
+) -> Result<Vec<u8>, ThumbprintError> {
+    use super::thumbprint::{
+        PubkeySlot, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN,
+    };
+    if ed25519.len() != ED25519_PUBKEY_LEN {
+        return Err(ThumbprintError::WrongLength {
+            which: PubkeySlot::Ed25519,
+            expected: ED25519_PUBKEY_LEN,
+            actual: ed25519.len(),
+        });
+    }
+    if mldsa.len() != MLDSA44_PUBKEY_LEN {
+        return Err(ThumbprintError::WrongLength {
+            which: PubkeySlot::MlDsa44,
+            expected: MLDSA44_PUBKEY_LEN,
+            actual: mldsa.len(),
+        });
+    }
+    if x25519.len() != X25519_PUBKEY_LEN {
+        return Err(ThumbprintError::WrongLength {
+            which: PubkeySlot::X25519,
+            expected: X25519_PUBKEY_LEN,
+            actual: x25519.len(),
+        });
+    }
+    if mlkem.len() != MLKEM768_PUBKEY_LEN {
+        return Err(ThumbprintError::WrongLength {
+            which: PubkeySlot::MlKem768,
+            expected: MLKEM768_PUBKEY_LEN,
+            actual: mlkem.len(),
+        });
+    }
+    let mut out = Vec::with_capacity(
+        ED25519_PUBKEY_LEN + MLDSA44_PUBKEY_LEN + X25519_PUBKEY_LEN + MLKEM768_PUBKEY_LEN,
+    );
+    out.extend_from_slice(ed25519);
+    out.extend_from_slice(mldsa);
+    out.extend_from_slice(x25519);
+    out.extend_from_slice(mlkem);
+    Ok(out)
 }
 
 /// Four-pubkey member identity carrying the crypto crates' typed

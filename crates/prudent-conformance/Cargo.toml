@@ -35,5 +35,10 @@ ed25519-dalek = { workspace = true }
 ml-dsa        = { workspace = true }
 ml-kem        = { workspace = true }
 
+# `dcbor` dev-dep for the address conformance harness (Phase 2A.0):
+# vector fixtures are CBOR maps; the harness opens them through the
+# dcbor strict-subset decoder for L7 + canonicality discipline.
+dcbor         = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

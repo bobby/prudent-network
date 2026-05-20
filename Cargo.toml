@@ -44,6 +44,10 @@ coset             = { version = "0.4.2",  default-features = false }
 ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["zeroize", "rand_core"] }
 x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
+# `sha1` is consumed by `prudent_core::address` for ORCHIDv2 (RFC 7343)
+# + CGA Sec (RFC 3972) — both RFCs specify SHA-1 by reference. The
+# crate is well-maintained and dep-light. Per ADR-0039 §"Dependency".
+sha1              = { version = "0.11.0", default-features = false }
 hkdf              = { version = "0.13.0", default-features = false }
 chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }

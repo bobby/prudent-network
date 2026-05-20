@@ -45,6 +45,11 @@ crypto = [
 
 [dependencies]
 sha2      = { workspace = true }
+# `sha1` is consumed by the `address` module (Phase 2A): ORCHIDv2
+# per RFC 7343 and CGA Sec per RFC 3972 both specify SHA-1 by
+# reference. Pure-hash use; not for any signing path. See ADR-0039.
+sha1      = { workspace = true }
+hkdf      = { workspace = true }
 zeroize   = { workspace = true }
 # `thiserror` is unconditional (was previously crypto-feature-gated);
 # Phase 0.F's `codec::CodecError` plus the existing
