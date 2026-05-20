@@ -24,6 +24,7 @@
 //! when the daemon goes multi-Site.
 
 use core::fmt::Write;
+use std::borrow::Cow;
 
 use super::registry::{DisasterModeState, MetricsRegistry};
 
@@ -65,6 +66,12 @@ pub fn render(registry: &MetricsRegistry) -> String {
         "Total status snapshots signed by the SnapshotSigner.",
         registry.snapshot_signings_total(),
     );
+    write_counter(
+        &mut out,
+        "prudent_metrics_scrape_errors_total",
+        "Total scrape connections dropped due to infrastructure failure (read timeout, oversized request, write timeout, accept error). 4xx responses are not counted.",
+        registry.scrape_errors_total(),
+    );
 
     // Gauge — Disaster Mode state.
     write_gauge(
@@ -84,15 +91,36 @@ pub fn render(registry: &MetricsRegistry) -> String {
 fn write_counter(out: &mut String, name: &str, help: &str, value: u64) {
     // `write!` to a `String` is infallible; the `Result` is from the
     // `Write` trait surface but the `String` impl can't actually fail.
-    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# HELP {name} {help}", help = escape_help(help));
     let _ = writeln!(out, "# TYPE {name} counter");
     let _ = writeln!(out, "{name} {value}");
 }
 
 fn write_gauge(out: &mut String, name: &str, help: &str, value: u64) {
-    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# HELP {name} {help}", help = escape_help(help));
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name} {value}");
+}
+
+/// Escape a HELP string per the Prometheus exposition format:
+/// `\` → `\\` and `\n` → literal `\n`. Returns `Cow::Borrowed` when
+/// the input is already escape-safe (the steady-state case for the
+/// fixed HELP literals in [`render`]); allocates only when a future
+/// HELP string contains characters that would produce invalid
+/// Prometheus output.
+fn escape_help(s: &str) -> Cow<'_, str> {
+    if !s.contains(['\\', '\n']) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -110,6 +138,7 @@ mod tests {
             "prudent_partition_events_total",
             "prudent_discovery_fetches_total",
             "prudent_snapshot_signings_total",
+            "prudent_metrics_scrape_errors_total",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {name} counter\n")),
@@ -157,12 +186,45 @@ mod tests {
         let r = MetricsRegistry::new();
         let text = render(&r);
         let lines: Vec<&str> = text.lines().collect();
-        // 6 metrics × 3 lines (HELP + TYPE + value) = 18 lines minimum.
-        assert!(lines.len() >= 18, "expected ≥ 18 lines, got {}", lines.len());
+        // 7 metrics × 3 lines (HELP + TYPE + value) = 21 lines minimum.
+        assert!(lines.len() >= 21, "expected ≥ 21 lines, got {}", lines.len());
         // No empty lines (Prometheus accepts them but our emitter
         // shouldn't produce any).
         for (i, line) in lines.iter().enumerate() {
             assert!(!line.is_empty(), "line {i} is empty in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn escape_help_passes_through_safe_strings_without_alloc() {
+        let s = "Total Member VCs issued by this Site.";
+        match escape_help(s) {
+            Cow::Borrowed(b) => assert_eq!(b, s),
+            Cow::Owned(_) => panic!("safe string should not allocate"),
+        }
+    }
+
+    #[test]
+    fn escape_help_escapes_backslash_and_newline() {
+        let s = "line one\nline two and a backslash: \\";
+        let escaped = escape_help(s);
+        assert_eq!(&*escaped, "line one\\nline two and a backslash: \\\\");
+    }
+
+    #[test]
+    fn current_help_strings_are_all_escape_safe() {
+        // Smoke test: render the current registry and assert no
+        // raw `\` or `\n` literals appear in any HELP line. If a
+        // future contributor adds a HELP string that needs escaping,
+        // `escape_help` already handles it — this test just confirms
+        // the steady state stays on the cheap `Cow::Borrowed` path.
+        let r = MetricsRegistry::new();
+        let text = render(&r);
+        for line in text.lines().filter(|l| l.starts_with("# HELP ")) {
+            assert!(
+                !line.contains('\\'),
+                "HELP line contains backslash (would need escape): {line}"
+            );
         }
     }
 

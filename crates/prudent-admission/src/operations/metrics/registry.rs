@@ -48,15 +48,16 @@ pub enum DisasterModeState {
 
 impl DisasterModeState {
     fn from_u8(v: u8) -> Self {
+        // The only public mutator (`set_disaster_mode`) takes the
+        // enum, so an out-of-range value only escapes through a
+        // future variant added without a discriminant bump. Catch
+        // that under `cargo test` while keeping the production
+        // fallback safe (Normal → operators see "0" and investigate).
+        debug_assert!(v <= 2, "DisasterModeState::from_u8 out of range: {v}");
         match v {
             0 => Self::Normal,
             1 => Self::Declared,
             2 => Self::Resuming,
-            // Any value the registry writes here came from a
-            // `set_*` call on this enum, so an out-of-range value
-            // is impossible under correct call sites. Treat as
-            // Normal rather than panicking — operators monitoring
-            // this gauge see "0" and investigate.
             _ => Self::Normal,
         }
     }
@@ -75,6 +76,11 @@ pub struct MetricsRegistry {
     partition_events_total: AtomicU64,
     discovery_fetches_total: AtomicU64,
     snapshot_signings_total: AtomicU64,
+    // Self-instrumented: dropped scrape connections (timeout,
+    // oversized request, write failure, accept() error). Operators
+    // alert on non-zero rate-of-change — a healthy scrape pipeline
+    // should stay flat at 0 in steady state.
+    scrape_errors_total: AtomicU64,
     // Gauge — small-range enum stored as u8.
     disaster_mode_state: AtomicU8,
 }
@@ -95,6 +101,7 @@ impl MetricsRegistry {
             partition_events_total: AtomicU64::new(0),
             discovery_fetches_total: AtomicU64::new(0),
             snapshot_signings_total: AtomicU64::new(0),
+            scrape_errors_total: AtomicU64::new(0),
             disaster_mode_state: AtomicU8::new(DisasterModeState::Normal as u8),
         }
     }
@@ -136,6 +143,19 @@ impl MetricsRegistry {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Increment the `scrape_errors_total` counter. Called by the
+    /// [`super::scrape::MetricsServer`] on any infrastructure-level
+    /// scrape failure (request read timeout, oversized request,
+    /// response write timeout / I/O error, `accept()` error). NOT
+    /// bumped on valid-but-rejected requests (404 / 405) — those
+    /// are normal HTTP semantics, not pipeline failures.
+    ///
+    /// Self-instrumentation: the metrics module is its own caller
+    /// here, so the registry's API stays typed end-to-end (L11).
+    pub fn inc_scrape_error(&self) {
+        self.scrape_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Set the Disaster Mode gauge. Call from the disaster
     /// declaration / resume / clear transitions.
     pub fn set_disaster_mode(&self, state: DisasterModeState) {
@@ -159,6 +179,9 @@ impl MetricsRegistry {
     pub fn snapshot_signings_total(&self) -> u64 {
         self.snapshot_signings_total.load(Ordering::Relaxed)
     }
+    pub fn scrape_errors_total(&self) -> u64 {
+        self.scrape_errors_total.load(Ordering::Relaxed)
+    }
     pub fn disaster_mode_state(&self) -> DisasterModeState {
         DisasterModeState::from_u8(self.disaster_mode_state.load(Ordering::Relaxed))
     }
@@ -177,6 +200,7 @@ mod tests {
         assert_eq!(r.partition_events_total(), 0);
         assert_eq!(r.discovery_fetches_total(), 0);
         assert_eq!(r.snapshot_signings_total(), 0);
+        assert_eq!(r.scrape_errors_total(), 0);
         assert_eq!(r.disaster_mode_state(), DisasterModeState::Normal);
     }
 
@@ -191,11 +215,14 @@ mod tests {
         r.inc_partition_event();
         r.inc_discovery_fetch();
         r.inc_snapshot_signing();
+        r.inc_scrape_error();
+        r.inc_scrape_error();
         assert_eq!(r.vc_issuance_total(), 2);
         assert_eq!(r.vc_revocation_total(), 1);
         assert_eq!(r.partition_events_total(), 3);
         assert_eq!(r.discovery_fetches_total(), 1);
         assert_eq!(r.snapshot_signings_total(), 1);
+        assert_eq!(r.scrape_errors_total(), 2);
     }
 
     #[test]

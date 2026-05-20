@@ -38,4 +38,6 @@ pub mod scrape;
 
 pub use format::render;
 pub use registry::{DisasterModeState, MetricsRegistry};
-pub use scrape::{MetricsServer, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS};
+pub use scrape::{
+    MetricsServer, ACCEPT_BACKOFF_MS, MAX_REQUEST_BYTES, REQUEST_TIMEOUT_MS, RESPONSE_TIMEOUT_MS,
+};

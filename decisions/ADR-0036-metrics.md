@@ -127,3 +127,20 @@ Standard Prometheus operator pattern: bind locally (`127.0.0.1:9090` per the con
 - ADR-0001 — dependency baseline + the minimal-deps discipline this ADR follows
 - ADR-0035 — adjacent `operations::snapshot_signer` module + `snapshot_signings_total` counter source
 - Prometheus text format v0.0.4 — <https://github.com/prometheus/docs/blob/main/content/docs/instrumenting/exposition_formats.md>
+
+## Review follow-up (post-`50f055c`)
+
+The Phase 1D.5 review surfaced six sharpening issues against the initial commit. None invalidated the decisions above; each closed a concrete L7 / L11 gap in the implementation:
+
+1. **Write-side timeout (L7).** `write_response` now wraps `write_all` + `shutdown` in `tokio::time::timeout(RESPONSE_TIMEOUT_MS, …)`. A slow-reader client at <1 byte/sec can no longer pin a per-connection task indefinitely. New const `RESPONSE_TIMEOUT_MS = 5_000` re-exported at the module + crate-operations level.
+2. **Self-instrumented scrape-error counter (L11).** New counter `prudent_metrics_scrape_errors_total` bumps on every infrastructure-level failure: request read timeout, oversized request, response write timeout / I/O error, `accept()` error. 4xx outcomes (404 / 405 / 400 on malformed request) are NOT counted — those are normal HTTP semantics. `serve_forever` calls `inc_scrape_error` based on the new `handle_connection` `Result` contract (Err = infrastructure failure, Ok = well-formed response of any status).
+3. **`accept()` backoff.** Replaced `tokio::task::yield_now()` with `tokio::time::sleep(Duration::from_millis(ACCEPT_BACKOFF_MS))` (`ACCEPT_BACKOFF_MS = 100`). Under genuine FD exhaustion the next `accept()` fails immediately; a real sleep prevents a tight error loop while staying responsive enough that operators alert before throughput drops.
+4. **HELP-string escape function.** Prometheus text format requires `\` → `\\` and `\n` → `\n` (literal) escapes in HELP. New `escape_help(s: &str) -> Cow<'_, str>` returns `Cow::Borrowed` for the steady-state (every current HELP literal is escape-safe — verified by the `current_help_strings_are_all_escape_safe` test) and allocates only when a future HELP string contains chars that would otherwise produce invalid output.
+5. **Query-string strip.** `handle_connection` strips at the first `?` before path comparison so standard Prometheus selectors (`/metrics?collect[]=foo`) still match. The path comparison stays exact-match on the stripped prefix; the request line is still bounded by `MAX_REQUEST_BYTES`.
+6. **Constants re-exported at `operations::*`.** `MAX_REQUEST_BYTES`, `REQUEST_TIMEOUT_MS`, `RESPONSE_TIMEOUT_MS`, `ACCEPT_BACKOFF_MS` are now all re-exported from `prudent_admission::operations` (matching the existing `MetricsRegistry` / `MetricsServer` re-exports) so daemon binaries and tests can reach them without the `metrics::` prefix.
+
+Plus the small `debug_assert!(v <= 2)` on `DisasterModeState::from_u8` so a future variant added without bumping the discriminant range surfaces under `cargo test` rather than silently mapping to `Normal`.
+
+Three new scrape tests lock the behaviour: `query_string_path_still_returns_metrics`, `request_read_timeout_bumps_scrape_errors`, `successful_scrape_does_not_bump_scrape_errors`. `oversized_request_drops_connection_without_response` additionally asserts the counter bumps on the byte-cap path. Two new format tests cover the escape function (`escape_help_passes_through_safe_strings_without_alloc`, `escape_help_escapes_backslash_and_newline`) plus the smoke test on current HELP literals.
+
+The original ADR §"Open issues" list is unchanged; the four items there (per-label breakdowns, daemon wire-up, call-site instrumentation, `/healthz`) are still load-bearing follow-ups.

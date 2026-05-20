@@ -31,9 +31,23 @@
 //!   memory.
 //! - [`REQUEST_TIMEOUT_MS`] — 5 s read timeout. Connections that
 //!   stall mid-request are dropped.
+//! - [`RESPONSE_TIMEOUT_MS`] — 5 s write timeout. Slow-reader clients
+//!   that read the response body at <1 byte/sec can't pin a
+//!   per-connection task indefinitely.
 //! - Any path other than `/metrics` is rejected with `404 Not
 //!   Found`; any verb other than `GET` is rejected with `405 Method
-//!   Not Allowed`. Both responses close the connection.
+//!   Not Allowed`. Both responses close the connection. Query
+//!   strings (`/metrics?collect[]=foo`) are stripped before path
+//!   comparison so standard Prometheus selectors still match.
+//!
+//! # Self-instrumentation
+//!
+//! Infrastructure-level failures (request read timeout, oversized
+//! request, response write timeout / I/O error, `accept()` error)
+//! bump [`MetricsRegistry::inc_scrape_error`]. Valid-but-rejected
+//! requests (404 / 405) are NOT counted — those are normal HTTP
+//! semantics, not pipeline failures. Operators alert on rate-of-
+//! change of `prudent_metrics_scrape_errors_total`.
 
 use std::io;
 use std::net::SocketAddr;
@@ -55,6 +69,15 @@ pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 /// Per-connection read timeout (ms). Stalled connections are
 /// dropped without consuming server cycles.
 pub const REQUEST_TIMEOUT_MS: u64 = 5_000;
+
+/// Per-connection write timeout (ms). Bounds `write_all` + shutdown
+/// so a slow-reader client can't pin a server task indefinitely.
+pub const RESPONSE_TIMEOUT_MS: u64 = 5_000;
+
+/// Backoff (ms) applied between repeated `accept()` errors. Under
+/// genuine FD exhaustion or OS-limit conditions the next `accept()`
+/// fails immediately; a real sleep prevents a tight error loop.
+pub const ACCEPT_BACKOFF_MS: u64 = 100;
 
 /// HTTP server exposing `GET /metrics` against a shared
 /// [`MetricsRegistry`].
@@ -85,29 +108,45 @@ impl MetricsServer {
     /// Run the accept loop forever. Each accepted connection is
     /// `tokio::spawn`'d so the accept loop stays hot. Aborts on
     /// task cancellation.
+    ///
+    /// Infrastructure failures (per-connection I/O timeout / write
+    /// error / oversized request, `accept()` error) bump
+    /// [`MetricsRegistry::inc_scrape_error`]; 4xx outcomes from a
+    /// well-formed-but-wrong request do not (those are normal HTTP
+    /// semantics). See module docs §"Self-instrumentation".
     pub async fn serve_forever(self) -> ! {
         loop {
             match self.listener.accept().await {
                 Ok((stream, _peer)) => {
                     let registry = self.registry.clone();
                     tokio::spawn(async move {
-                        // Per-connection failures (peer reset, slow
-                        // client, malformed request) are silent —
-                        // metrics scrapes are best-effort.
-                        let _ = handle_connection(stream, registry).await;
+                        if handle_connection(stream, registry.clone()).await.is_err() {
+                            registry.inc_scrape_error();
+                        }
                     });
                 }
                 Err(_) => {
                     // accept() errors are rare in practice (FD
-                    // exhaustion, OS limits); yield briefly to avoid
-                    // a tight loop and try again.
-                    tokio::task::yield_now().await;
+                    // exhaustion, OS limits). Bump the error counter
+                    // so operators see the condition, then sleep
+                    // briefly — yield_now alone wouldn't add real
+                    // delay and would burn CPU under a persistent
+                    // failure.
+                    self.registry.inc_scrape_error();
+                    tokio::time::sleep(Duration::from_millis(ACCEPT_BACKOFF_MS)).await;
                 }
             }
         }
     }
 }
 
+/// Handle one accepted connection.
+///
+/// Returns `Err` on **infrastructure** failure (request read timeout,
+/// oversized request, response write timeout / I/O error) — the
+/// caller (`serve_forever`) bumps `scrape_errors_total` on `Err`.
+/// Returns `Ok(())` on every well-formed response, including 4xx
+/// outcomes — those are normal HTTP semantics, not pipeline failures.
 async fn handle_connection(
     mut stream: TcpStream,
     registry: Arc<MetricsRegistry>,
@@ -133,13 +172,15 @@ async fn handle_connection(
     };
     match timeout(Duration::from_millis(REQUEST_TIMEOUT_MS), read_fut).await {
         Ok(Ok(())) => {}
-        _ => {
-            // Timeout or read error — drop the connection silently.
-            return Ok(());
+        Ok(Err(e)) => return Err(e),
+        Err(_elapsed) => {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request read timed out"));
         }
     }
 
     // Parse just the request line: `METHOD SP PATH SP HTTP/x.y`.
+    // A malformed request line is a client-side error; respond 400
+    // and return Ok — the response itself is successful.
     let req = match parse_request_line(&buf) {
         Some(r) => r,
         None => {
@@ -161,7 +202,13 @@ async fn handle_connection(
         )
         .await;
     }
-    if req.path != "/metrics" {
+    // Strip query string before path comparison — standard Prometheus
+    // scrapers may append `?collect[]=foo` selectors.
+    let path = match req.path.split_once('?') {
+        Some((p, _)) => p,
+        None => req.path,
+    };
+    if path != "/metrics" {
         return write_response(
             &mut stream,
             "404 Not Found",
@@ -215,9 +262,21 @@ async fn write_response(
          {body}",
         len = body.len(),
     );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.shutdown().await?;
-    Ok(())
+    // Bound the write side — a slow-reader client at <1 byte/sec
+    // cannot pin the per-connection task indefinitely (L7).
+    let write_fut = async {
+        stream.write_all(resp.as_bytes()).await?;
+        stream.shutdown().await?;
+        Ok::<(), io::Error>(())
+    };
+    match timeout(Duration::from_millis(RESPONSE_TIMEOUT_MS), write_fut).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(_elapsed) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "response write timed out",
+        )),
+    }
 }
 
 // Scrape tests exercise real `tokio::net::TcpListener` / `TcpStream`
@@ -307,7 +366,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn oversized_request_drops_connection_without_response() {
-        let addr = spawn_server(Arc::new(MetricsRegistry::new())).await;
+        let registry = Arc::new(MetricsRegistry::new());
+        let addr = spawn_server(registry.clone()).await;
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         // 16 KiB header value — exceeds MAX_REQUEST_BYTES (8 KiB).
         // Send WITHOUT the \r\n\r\n terminator so the server's
@@ -327,6 +387,87 @@ mod tests {
         assert!(
             !buf.contains("prudent_vc_issuance_total"),
             "metrics leaked on oversized request: {buf}"
+        );
+        // Allow the spawned per-connection task time to bump the
+        // counter after the byte-cap error returns.
+        for _ in 0..50 {
+            if registry.scrape_errors_total() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            registry.scrape_errors_total() >= 1,
+            "scrape_errors_total should bump on oversized request"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn query_string_path_still_returns_metrics() {
+        // Standard Prometheus scrapers may append `?collect[]=foo`
+        // selectors; the server must strip the query string before
+        // path comparison.
+        let registry = Arc::new(MetricsRegistry::new());
+        registry.inc_vc_issuance();
+        let addr = spawn_server(registry.clone()).await;
+
+        let (head, body) = raw_get(addr, "/metrics?collect%5B%5D=foo").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "status: {head}");
+        assert!(body.contains("prudent_vc_issuance_total 1\n"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn request_read_timeout_bumps_scrape_errors() {
+        // Open a connection and never send \r\n\r\n. After
+        // REQUEST_TIMEOUT_MS the server closes and bumps the counter.
+        // Use a registry+server with a short body of inbound data to
+        // keep the test fast — the 5-second timeout is fine here
+        // (tokio's multi-thread runtime keeps test runtime small).
+        let registry = Arc::new(MetricsRegistry::new());
+        let addr = spawn_server(registry.clone()).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        // Send a partial request — no \r\n\r\n. The server reads
+        // these bytes, then blocks on the next read, then the
+        // read-timeout fires.
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n")
+            .await
+            .expect("write");
+        // Don't close — leave the half-open connection until the
+        // server's REQUEST_TIMEOUT_MS fires.
+        let mut buf = String::new();
+        let _ = AsyncReadExt::read_to_string(&mut stream, &mut buf).await;
+        // Poll up to 7s for the timeout-driven counter bump
+        // (REQUEST_TIMEOUT_MS = 5_000ms plus scheduling slop).
+        for _ in 0..70 {
+            if registry.scrape_errors_total() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            registry.scrape_errors_total() >= 1,
+            "scrape_errors_total should bump on request read timeout"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn successful_scrape_does_not_bump_scrape_errors() {
+        // A clean 200 OK round-trip — and a 4xx round-trip — must
+        // leave scrape_errors_total at 0. Only infrastructure
+        // failures count.
+        let registry = Arc::new(MetricsRegistry::new());
+        let addr = spawn_server(registry.clone()).await;
+        let (head_ok, _) = raw_get(addr, "/metrics").await;
+        assert!(head_ok.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (head_404, _) = raw_get(addr, "/healthz").await;
+        assert!(head_404.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        // Give per-connection tasks a moment to settle.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            registry.scrape_errors_total(),
+            0,
+            "200 + 404 are normal HTTP outcomes, must not bump scrape_errors_total"
         );
     }
 
