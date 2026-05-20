@@ -6,13 +6,14 @@
 //! - [`snapshot_signer`] — daily-signing automation for the
 //!   `StatusSnapshot` artifact per `ADMISSION.md §8.1`. **Phase
 //!   1D.4 / ADR-0035.**
-//!
-//! Future sub-batches add metrics / `/metrics` HTTP scrape (Phase
-//! 1D.5) alongside the signer; the `operations` module is the
-//! natural home for both.
+//! - [`metrics`] — typed operator counters + Prometheus text-format
+//!   `/metrics` HTTP scrape endpoint per `ROADMAP §5.1` "basic
+//!   operator dashboard." **Phase 1D.5 / ADR-0036.**
 
+pub mod metrics;
 pub mod snapshot_signer;
 
+pub use metrics::{DisasterModeState, MetricsRegistry, MetricsServer};
 pub use snapshot_signer::{
     SnapshotSigner, SnapshotSignerError, DEFAULT_SNAPSHOT_INTERVAL_MS, MAX_SIGNER_BUCKETS,
     MAX_SIGNER_ROUGHTIME_PROOF,
