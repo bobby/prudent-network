@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{rac_signing_input, DidUri, Rac, StatusListRef};
-use prudent_core::crypto::primitives::{sign_ed25519, verify_ed25519, ED25519_SIG_LEN};
+use prudent_core::crypto::primitives::{sign_ed25519, verify_ed25519};
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::reaffirmation::{
     proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
@@ -199,13 +199,27 @@ impl RacServer {
             challenge_id: nonce.challenge_id,
         };
         let payload = challenge.encode_payload();
-        // Bare-payload signing (pre-ADR-0038). ReAffirmChallenge is
-        // the lone remaining Site-root bare-payload Ed25519 signing
-        // flow in-tree; see ADR-0038 §"Open issues" for the queued
-        // amendment.
+        // Bare-payload Site-root Ed25519 signing (pre-ADR-0038);
+        // ReAffirmChallenge is the lone remaining bare-payload signing
+        // flow in-tree. Safety today does NOT depend on "no in-tree
+        // verifier exists yet" — the envelope is consumed by an
+        // out-of-tree wallet (member-side) on the public OID4VCI
+        // surface, so the signature IS being checked, just not by
+        // this codebase. The freshness/replay-resistance properties
+        // come from `challenge_id` + `nonce` + `site_timestamp` +
+        // `valid_until` fields that the member echoes verbatim in
+        // `ReAffirmProof` (Message 3) — the proof verifier (this
+        // same module's `handle_proof`) re-derives the challenge
+        // from those echoes and validates them under the
+        // single-use challenge store and the domain-separated
+        // RAC_PROOF helper. So the bare-payload signature on this
+        // envelope authenticates the channel for the wallet but
+        // does NOT participate in the security gates this server
+        // enforces. The fix lands when the audit-side verifier
+        // ships so helper + caller + verifier migrate atomically
+        // (ADR-0038 §"Open issues" item 1).
         let signature = sign_ed25519(&self.site_signing_key, &payload);
         let envelope = Ed25519Envelope { payload, signature };
-        let _ = ED25519_SIG_LEN; // const still referenced elsewhere
         // Cache challenge.
         self.challenge_store.insert(CachedChallenge {
             challenge_id: nonce.challenge_id,

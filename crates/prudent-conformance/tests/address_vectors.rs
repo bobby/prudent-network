@@ -117,18 +117,45 @@ fn positive_orchidv2_vectors_re_derive_byte_identically() {
 
 #[test]
 fn negative_wrong_keyset_does_not_match_derived() {
+    // Two-sided check (ADR-0040 review follow-up):
+    //
+    //   1. NEGATIVE side — derive from `seed` (the keyset the fixture
+    //      CLAIMS to be about) and assert the result does NOT match
+    //      `expected_address`. Without this, a contributor who
+    //      accidentally rewrote the L15 concat would still pass.
+    //
+    //   2. POSITIVE side — derive from `wrong_seed` (the keyset
+    //      `expected_address` was actually built from) and assert
+    //      the result DOES match. Without this, a contributor who
+    //      replaced `expected_address` with random bytes would
+    //      still pass the negative side and silently weaken the
+    //      fixture into a tautology.
     let bytes = load_vector(ADDR_NEGATIVE_WRONG_KEYSET).expect("vector load");
     let map = open_map(&bytes);
     let seed = extract_bytes(&map, "seed");
+    let wrong_seed = extract_bytes(&map, "wrong_seed");
     let gid_bytes = extract_bytes(&map, "gid");
     let claimed = extract_bytes(&map, "expected_address");
     let gid_arr: [u8; 5] = gid_bytes.as_slice().try_into().unwrap();
-    let ks = keyset_from_seed_bytes(&seed);
-    let derived = derive_address_rfc4193(NetworkGid::new(gid_arr), &ks).unwrap();
+    let gid = NetworkGid::new(gid_arr);
+
+    // 1. Wrong-keyset is genuinely wrong for `seed`.
+    let ks_claimed = keyset_from_seed_bytes(&seed);
+    let derived_claimed = derive_address_rfc4193(gid, &ks_claimed).unwrap();
     assert_ne!(
-        derived.as_bytes()[..],
+        derived_claimed.as_bytes()[..],
         claimed[..],
-        "wrong-keyset fixture must not match derived"
+        "wrong-keyset fixture must not match the address derived from `seed`"
+    );
+
+    // 2. Fixture is provably "correct for the wrong keyset", not just
+    //    "anything that doesn't match `seed`".
+    let ks_wrong = keyset_from_seed_bytes(&wrong_seed);
+    let derived_wrong = derive_address_rfc4193(gid, &ks_wrong).unwrap();
+    assert_eq!(
+        derived_wrong.as_bytes()[..],
+        claimed[..],
+        "wrong-keyset fixture's expected_address must equal derive(wrong_seed, gid) — fixture has drifted out of the documented shape"
     );
 }
 

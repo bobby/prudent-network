@@ -11,10 +11,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dcbor::{CBORCase, Map, CBOR};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
+use crate::codec::domain_separated_digest;
 use crate::credentials::{CredentialError, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN};
 
 /// Maximum number of buckets per snapshot (L7). 1024 buckets ×
@@ -216,14 +216,7 @@ pub const STATUS_SNAPSHOT_DOMAIN_TAG: &[u8] = b"prudent-status-snapshot-v1\0";
 /// and every verifier path call this helper so the signing input is
 /// byte-identical on both sides.
 pub fn status_snapshot_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(STATUS_SNAPSHOT_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(STATUS_SNAPSHOT_DOMAIN_TAG, canonical_payload)
 }
 
 fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {

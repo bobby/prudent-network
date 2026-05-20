@@ -106,11 +106,7 @@ pub fn derive_address_orchidv2(
         addr[4 + i] = (prev_low << 4) | (cur >> 4);
         prev_low = cur & 0x0F;
     }
-    // The 12th byte's low nibble is bit 99..100; we want bits 96..100
-    // = the LOW nibble of `digest[12]`. The loop above wrote byte 15
-    // as (digest[11] & 0xF) << 4 | digest[12] >> 4 — i.e., bits
-    // 92..100 of the 160-bit digest. That gives us the leftmost 100
-    // bits of the hash spread across bits 28..128 of the address.
+    // Result: leftmost 100 bits of `digest` occupy bits 28..128 of `addr`.
     Ok(Ipv6Address::new(addr))
 }
 

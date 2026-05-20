@@ -7,11 +7,11 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
-use sha2::{Digest, Sha256};
 
 use super::{DisasterError, MAX_DISASTER_AUTH_PAYLOAD, MAX_OFFICERS_PER_AUTH, MAX_OFFICER_ID_LEN};
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
+use crate::codec::domain_separated_digest;
 use crate::credentials::member_vc::decode_keyset;
 use crate::credentials::{
     extract_bytes, extract_bytes16, extract_protocol_version, extract_scope_set,
@@ -141,14 +141,7 @@ impl DisasterAuthorization {
     /// therefore not byte-identical and cannot be cross-replayed.
     pub fn site_root_signing_input(&self) -> [u8; 32] {
         let payload = self.site_root_signing_payload();
-        let mut h = Sha256::new();
-        h.update(super::DISASTER_AUTH_DOMAIN_TAG);
-        h.update((payload.len() as u32).to_be_bytes());
-        h.update(&payload);
-        let out = h.finalize();
-        let mut a = [0u8; 32];
-        a.copy_from_slice(&out);
-        a
+        domain_separated_digest(super::DISASTER_AUTH_DOMAIN_TAG, &payload)
     }
 
     /// Compose an inline Site root signature. Returns a copy of `self`
@@ -420,14 +413,7 @@ pub const DISASTER_AUTH_DOMAIN_TAG: &[u8] = b"prudent-disaster-auth-v1\0";
 /// byte-identical on both sides.
 pub fn officer_signing_input(auth: &DisasterAuthorization) -> [u8; 32] {
     let payload = auth.officer_signing_payload();
-    let mut h = Sha256::new();
-    h.update(DISASTER_AUTH_DOMAIN_TAG);
-    h.update((payload.len() as u32).to_be_bytes());
-    h.update(&payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(DISASTER_AUTH_DOMAIN_TAG, &payload)
 }
 
 #[cfg(test)]

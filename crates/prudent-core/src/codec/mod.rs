@@ -44,6 +44,8 @@
 //! `dev/gen-cose-vectors.rs` generator and pinned verbatim.
 
 pub mod cbor;
+pub mod domain_separated;
+pub use domain_separated::{domain_separated_digest, DOMAIN_SEP_LEN_PREFIX_BYTES};
 // `codec::cose` wraps `crypto::hybrid::HybridSignature44/65`, so it's
 // only meaningful when the `crypto` feature is on. Pure parser-only
 // consumers (no_std + alloc + no crypto) still get `codec::cbor` for

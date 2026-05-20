@@ -11,10 +11,10 @@ use std::io::Read as _;
 
 use dcbor::{CBORCase, Map, CBOR};
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
+use crate::codec::domain_separated_digest;
 use crate::credentials::CredentialError;
 
 /// Maximum gzip-compressed bitstring size (L7). 32 KiB — twice the
@@ -300,14 +300,7 @@ pub const STATUS_LIST_BUCKET_DOMAIN_TAG: &[u8] = b"prudent-status-list-bucket-v1
 /// verifier path call this helper so the signing input is
 /// byte-identical on both sides.
 pub fn status_list_bucket_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(STATUS_LIST_BUCKET_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(STATUS_LIST_BUCKET_DOMAIN_TAG, canonical_payload)
 }
 
 #[cfg(test)]

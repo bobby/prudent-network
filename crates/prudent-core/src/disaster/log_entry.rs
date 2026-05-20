@@ -14,6 +14,7 @@ use super::{
     MAX_ROUGHTIME_PROOF_BYTES,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
+use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_bytes_capped, extract_protocol_version, extract_string_capped,
     extract_u64, insert_bytes, open_map_with_limit, CredentialError, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -195,14 +196,7 @@ impl DisasterLogEntry {
 /// reads `envelope.payload` directly) and entry callers that have a
 /// typed [`DisasterLogEntry`] in hand.
 pub(crate) fn signing_input_over(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(super::DISASTER_LOG_ENTRY_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(super::DISASTER_LOG_ENTRY_DOMAIN_TAG, canonical_payload)
 }
 
 impl DisasterLogEntry {

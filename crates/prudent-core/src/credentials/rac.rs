@@ -14,13 +14,13 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
-use sha2::{Digest, Sha256};
 
 use super::{
     extract_bytes16, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
     CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
+use crate::codec::domain_separated_digest;
 use crate::crypto::primitives::ED25519_SIG_LEN;
 
 /// L25 domain-separation tag for [`Rac`] signing (ADR-0038, closing
@@ -34,20 +34,14 @@ pub const RAC_DOMAIN_TAG: &[u8] = b"prudent-rac-v1\0";
 /// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
 /// key signs for a [`Rac`] per ADR-0038.
 ///
-/// The hash input is `RAC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
-/// canonical_payload`. Both the issuer
-/// ([`prudent_admission::issuer::rac`]) and the verifier
-/// ([`prudent_admission::verifier::engine::verify_rac`]) call this
-/// helper so the signing input is byte-identical on both sides.
+/// Layout: `RAC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`
+/// (see [`domain_separated_digest`] for the shared discipline).
+/// Both the issuer ([`prudent_admission::issuer::rac`]) and the
+/// verifier ([`prudent_admission::verifier::engine::verify_rac`])
+/// call this helper so the signing input is byte-identical on both
+/// sides.
 pub fn rac_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(RAC_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(RAC_DOMAIN_TAG, canonical_payload)
 }
 
 /// Re-Affirmation Credential per `ADMISSION.md §7.1`.

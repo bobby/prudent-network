@@ -9,7 +9,6 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
-use sha2::{Digest, Sha256};
 
 use super::{
     extract_bytes, extract_bytes16, extract_bytes32, extract_bytes_capped,
@@ -19,6 +18,7 @@ use super::{
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
+use crate::codec::domain_separated_digest;
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::{KeySetBytes, PubkeyThumbprint, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
 
@@ -203,14 +203,7 @@ pub const MEMBER_VC_DOMAIN_TAG: &[u8] = b"prudent-member-vc-v1\0";
 /// verifying) call this helper so the signing input is byte-identical
 /// on both sides.
 pub fn member_vc_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(MEMBER_VC_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(MEMBER_VC_DOMAIN_TAG, canonical_payload)
 }
 
 // --- shared decode helpers (used by other credential types too) -------

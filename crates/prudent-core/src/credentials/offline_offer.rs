@@ -57,7 +57,8 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
-use sha2::{Digest, Sha256};
+
+use crate::codec::domain_separated_digest;
 
 use super::{
     extract_bytes16, extract_bytes_capped, extract_protocol_version, extract_string_capped,
@@ -195,14 +196,7 @@ impl OfflineCredentialOffer {
 /// call this helper so the canonical input is byte-identical on both
 /// sides.
 pub fn offer_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(OFFLINE_OFFER_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(OFFLINE_OFFER_DOMAIN_TAG, canonical_payload)
 }
 
 #[cfg(test)]

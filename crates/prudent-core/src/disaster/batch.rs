@@ -5,7 +5,6 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
-use sha2::{Digest, Sha256};
 
 use super::log_entry::DisasterLogEntry;
 use super::{
@@ -13,6 +12,7 @@ use super::{
     MAX_LOG_ENTRIES_PER_BATCH,
 };
 use crate::codec::cose::HybridEnvelope44;
+use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
     open_map_with_limit, CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -33,14 +33,7 @@ pub const DISASTER_BATCH_DOMAIN_TAG: &[u8] = b"prudent-disaster-batch-v1\0";
 /// `DISASTER_BATCH_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
 /// canonical_payload`.
 pub fn disaster_batch_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(DISASTER_BATCH_DOMAIN_TAG);
-    h.update((canonical_payload.len() as u32).to_be_bytes());
-    h.update(canonical_payload);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    domain_separated_digest(DISASTER_BATCH_DOMAIN_TAG, canonical_payload)
 }
 
 /// Wrapper for retroactive Rekor submission per `ADMISSION.md §8.4`.

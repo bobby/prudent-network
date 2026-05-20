@@ -165,46 +165,27 @@ impl PubkeyThumbprint {
     /// Each buffer's length is validated at the boundary (lesson L7):
     /// silent acceptance of wrong-length input would let a caller bug
     /// produce a valid-looking but wrong thumbprint without warning.
+    ///
+    /// **L15 structural lock (ADR-0040).** This function routes
+    /// through [`super::keyset::four_pubkey_ikm`] so the byte
+    /// concatenation `Ed25519 ‖ ML-DSA-44 ‖ X25519 ‖ ML-KEM-768`
+    /// lives in exactly one code path. A future contributor who
+    /// reorders the concat in `four_pubkey_ikm` automatically
+    /// reorders the thumbprint input too — drift between admission
+    /// (thumbprint / VC subject) and mesh (HKDF IID / ORCHIDv2 /
+    /// CGA) is a single-helper change rather than a coordination
+    /// problem across two implementations.
     pub fn from_pubkeys(
         ed25519: &[u8],
         mldsa: &[u8],
         x25519: &[u8],
         mlkem: &[u8],
     ) -> Result<Self, ThumbprintError> {
-        if ed25519.len() != ED25519_PUBKEY_LEN {
-            return Err(ThumbprintError::WrongLength {
-                which: PubkeySlot::Ed25519,
-                expected: ED25519_PUBKEY_LEN,
-                actual: ed25519.len(),
-            });
-        }
-        if mldsa.len() != MLDSA44_PUBKEY_LEN {
-            return Err(ThumbprintError::WrongLength {
-                which: PubkeySlot::MlDsa44,
-                expected: MLDSA44_PUBKEY_LEN,
-                actual: mldsa.len(),
-            });
-        }
-        if x25519.len() != X25519_PUBKEY_LEN {
-            return Err(ThumbprintError::WrongLength {
-                which: PubkeySlot::X25519,
-                expected: X25519_PUBKEY_LEN,
-                actual: x25519.len(),
-            });
-        }
-        if mlkem.len() != MLKEM768_PUBKEY_LEN {
-            return Err(ThumbprintError::WrongLength {
-                which: PubkeySlot::MlKem768,
-                expected: MLKEM768_PUBKEY_LEN,
-                actual: mlkem.len(),
-            });
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(ed25519);
-        hasher.update(mldsa);
-        hasher.update(x25519);
-        hasher.update(mlkem);
-        let digest = hasher.finalize();
+        let ikm = super::keyset::four_pubkey_ikm(ed25519, mldsa, x25519, mlkem)?;
+        // One extra ~2.5 KiB allocation per thumbprint — cheap relative
+        // to per-identity work; the structural single-source-of-truth
+        // is worth the allocation. See ADR-0040.
+        let digest = Sha256::digest(&ikm);
         let mut out = [0u8; 32];
         out.copy_from_slice(&digest);
         Ok(PubkeyThumbprint(out))

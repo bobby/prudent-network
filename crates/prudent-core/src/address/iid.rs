@@ -120,10 +120,10 @@ pub fn derive_iid_rfc4193(
 
 /// Build a full `fd[GID]::IID` address per RFC 4193.
 ///
-/// Layout (16 bytes):
-/// - byte 0:       `0xFD`
-/// - bytes 1..6:   `NetworkGid` (5 bytes)
-/// - bytes 6..16:  IID (10 bytes)
+/// Layout (16 bytes), where `NETWORK_GID_LEN_BYTES = 5`:
+/// - byte 0:                       `0xFD`
+/// - bytes 1..1 + 5 (= 1..6):      `NetworkGid` (5 bytes)
+/// - bytes 1 + 5..16 (= 6..16):    IID (10 bytes)
 pub fn derive_address_rfc4193(
     gid: NetworkGid,
     keyset: &KeySetBytes,

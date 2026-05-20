@@ -108,8 +108,14 @@ fn write_positive_orchidv2(dir: &Path) {
 
 fn write_negative_vectors(dir: &Path) {
     // wrong-keyset: locked address claims to belong to seed A but is
-    // actually derived from seed B. Harness asserts inequality with
-    // the freshly-derived address from seed A.
+    // actually derived from seed B. Harness asserts:
+    //
+    //   1. derived(seed=A) != expected_address  (wrong-keyset rejected)
+    //   2. derived(seed=wrong_seed=B) == expected_address  (fixture is
+    //      provably "correct for some other specific keyset", not just
+    //      "anything that doesn't match A"). The `wrong_seed` field is
+    //      carried by the fixture so the harness can pin both halves
+    //      without hardcoding B.
     {
         let (typed_a, _) = derive_keyset_from_seed([0xA0; 32]);
         let ks_a: KeySetBytes = (&typed_a).into();
@@ -123,9 +129,11 @@ fn write_negative_vectors(dir: &Path) {
         map.insert("mode", "rfc4193".to_string());
         map.insert("scenario", "wrong-keyset".to_string());
         map.insert("seed", ByteString::from([0xA0; 32].as_slice()));
+        map.insert("wrong_seed", ByteString::from([0xB0; 32].as_slice()));
         map.insert("gid", ByteString::from(RFC4193_GIDS[0].as_slice()));
         // expected_address is from seed B even though seed says A —
-        // the harness must REJECT (derived != claimed).
+        // the harness must REJECT (derived != claimed) AND ACCEPT
+        // (derive(wrong_seed) == claimed).
         map.insert(
             "expected_address",
             ByteString::from(addr_b.as_bytes().as_slice()),

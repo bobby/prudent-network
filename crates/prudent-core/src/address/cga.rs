@@ -189,20 +189,39 @@ mod tests {
         let (typed, _) = derive_keyset_from_seed([0x42; 32]);
         let ks: KeySetBytes = (&typed).into();
         let sec1 = CgaSec::new(1).unwrap();
-        // A random counter almost certainly doesn't satisfy 16 zero
-        // bits (1/65536 prior); the [0; 16] start should fail.
-        let counter = CgaCounter::new([0u8; 16]);
-        // It's possible (1/65536) the all-zero counter happens to
-        // satisfy; loosen the assertion to "if it fails, it fails
-        // with the right variant."
-        if let Err(err) = verify_cga_sec(sec1, counter, &ks) {
-            assert!(matches!(
-                err,
-                AddressError::CgaPowFailed {
-                    expected_zero_bits: 16
+
+        // ADR-0040 review follow-up: rather than picking ONE counter
+        // and tolerating a silent 1/65536 false-pass via
+        // `if let Err(..)`, scan a deterministic prefix of counter
+        // values (0..=15). At Sec=1 (16 zero bits required) the
+        // probability that ALL 16 of these counters satisfy is
+        // (1/65536)^16 ≈ 10^-77 — for practical purposes, zero.
+        //
+        // The first counter that fails MUST fail with the
+        // `CgaPowFailed { expected_zero_bits: 16 }` variant (not
+        // some other AddressError variant like a length mismatch),
+        // pinning that the verify path's error discrimination is
+        // intact.
+        let mut found = false;
+        for c in 0u128..16 {
+            let counter = CgaCounter::new(c.to_be_bytes());
+            match verify_cga_sec(sec1, counter, &ks) {
+                Err(AddressError::CgaPowFailed {
+                    expected_zero_bits: 16,
+                }) => {
+                    found = true;
+                    break;
                 }
-            ));
+                Err(other) => panic!(
+                    "counter {c} failed but with wrong variant: {other:?} (expected CgaPowFailed {{ expected_zero_bits: 16 }})"
+                ),
+                Ok(()) => continue, // 1/65536 prior; try the next counter.
+            }
         }
+        assert!(
+            found,
+            "16 consecutive counters all satisfied Sec=1 under a fixed keyset — probability ~10^-77; the verify_cga_sec path or keygen pipeline has regressed"
+        );
     }
 
     #[test]

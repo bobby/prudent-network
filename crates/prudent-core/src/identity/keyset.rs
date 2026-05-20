@@ -67,18 +67,19 @@ impl KeySetBytes {
     /// per-field length validation (L7).
     ///
     /// This is the **L15 cross-binding anchor input**: every Prudent
-    /// artifact that hashes the four-pubkey identity (the thumbprint
-    /// SHA-256, the mesh-routing IID HKDF, future address-derivation
-    /// modes) reads from this exact byte string. Drift in the
-    /// concatenation order between thumbprint + mesh address layers
-    /// would silently break L15 — keeping one helper is the
-    /// load-bearing discipline.
+    /// artifact that hashes the four-pubkey identity reads from this
+    /// exact byte string. Per ADR-0040 there is exactly one code
+    /// path producing the concatenation:
+    ///
+    /// * [`PubkeyThumbprint::from_pubkeys`] (admission VC subject /
+    ///   root-election ID) routes through this helper.
+    /// * [`crate::address`] (mesh IID HKDF / ORCHIDv2 / CGA) reads
+    ///   from this helper.
     ///
     /// Allocates one `Vec<u8>` of length 32 + 1312 + 32 + 1184 =
-    /// 2560 bytes. Hot-path consumers ([`PubkeyThumbprint::from_pubkeys`])
-    /// stream into SHA-256 directly without going through this
-    /// helper; address-side consumers ([`crate::address`]) call it
-    /// to feed HKDF.
+    /// 2560 bytes per call. The allocation cost is dominated by the
+    /// SHA-256 / HKDF / ML-DSA work that follows; the structural
+    /// single-source-of-truth is worth the alloc.
     pub fn four_pubkey_ikm(&self) -> Result<Vec<u8>, ThumbprintError> {
         four_pubkey_ikm(&self.ed25519, &self.mldsa, &self.x25519, &self.mlkem)
     }
