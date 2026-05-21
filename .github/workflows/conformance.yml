@@ -39,8 +39,13 @@ jobs:
   byte-equality:
     name: Rust ↔ Go byte equality
     runs-on: ubuntu-24.04
-    # Skip until both halves exist. Phase 1E gate per ADR-0030 §6 / ADR-0037.
-    if: hashFiles('crates/reference-impl-go/go.mod') != '' && hashFiles('crates/conformance/Cargo.toml') != ''
+    # Hard-disabled until Phase 1E lands the Go workspace + the
+    # crates/conformance xstack harness. Flip `if:` to `true` (or
+    # remove the line) at that point. Keeping the workflow file
+    # checked in means the Phase 1E commit just adds the missing
+    # directories + this one-line flip — no rediscovery of the
+    # original ADR-0037 / ADR-0030 §6 design.
+    if: false
     steps:
       - uses: actions/checkout@v4
 
