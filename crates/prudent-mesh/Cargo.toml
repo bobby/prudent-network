@@ -1,0 +1,58 @@
+[package]
+name         = "prudent-mesh"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0"
+publish      = false
+description  = "Prudent Mesh data-plane runtime: root election state machine + greedy/snake forwarding + tier-aware peer selection + QUIC transport (Phase 2B+). Phase 2B.1 lands the crate scaffold + the root election state machine + the `SelectionPolicy` trait skeleton per `ROADMAP §6.1` and ADR-0042."
+
+[lib]
+name = "prudent_mesh"
+path = "src/lib.rs"
+
+[dependencies]
+# Wire types + identity + hybrid signing/verify primitives + the
+# project-wide `Clock` trait. ADR-0041 wire types live here; ADR-0042
+# promoted the `Clock` trait from prudent-admission into prudent-core
+# so the data-plane mesh runtime can consume it without inverting the
+# admission/mesh dep layering.
+prudent-core = { path = "../prudent-core", features = ["crypto", "std"] }
+# Actor-sim integration (L18). The `TreeRunner` in this crate
+# implements `prudent_sim::runner::TreeRunnerLike` so the existing
+# multi-runtime actor framework drives the production state machine
+# under both tokio + madsim.
+prudent-sim  = { path = "../prudent-sim" }
+
+thiserror = { workspace = true }
+# L7-cap LRU on recently-observed `epoch_id` values in the root
+# election state machine. Same workspace pin as the admission
+# transparency client.
+lru        = { workspace = true }
+# Tracing diagnostics — the existing `prudent-sim::runner::StubTreeRunner`
+# emits `tracing::trace!` / `tracing::warn!` from its event loop;
+# the production `TreeRunner` mirrors that pattern.
+tracing    = { version = "0.1", default-features = false }
+
+# `tokio` is cfg-split to match the prudent-admission + prudent-sim
+# pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the
+# determinism lane (ADR-0009) gets the deterministic runtime.
+[target.'cfg(not(madsim))'.dependencies]
+tokio  = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(madsim)'.dependencies]
+tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
+madsim = { workspace = true }
+
+[dev-dependencies]
+# `rand_chacha` is the seeded RNG tests feed into the runner's
+# caller-supplied `NonceMaterial` slot (L26: non-deterministic inputs
+# are caller-supplied; tests get a seeded ChaCha20Rng for
+# reproducibility, production gets OsRng).
+rand_chacha = { workspace = true }
+
+[target.'cfg(not(madsim))'.dev-dependencies]
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }
+
+[lints]
+workspace = true

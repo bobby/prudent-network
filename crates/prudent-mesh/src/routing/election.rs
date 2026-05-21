@@ -1,0 +1,907 @@
+//! Root election state machine per `MESH_ROUTING.md §3.4` and ADR-0042.
+//!
+//! Lowest-pubkey-thumbprint-wins (L9: comparison over the full 32
+//! bytes — no truncation) with a 30-second freshness timer + 60-second
+//! hysteresis on re-election initiation. Per ADR-0042 (option 1),
+//! **only [`RootAnnouncement`] resets the freshness timer**;
+//! [`PeerAdvertisement`] updates routing state in
+//! [`super::runner`] but does not affect the re-election clock. This
+//! closes the ghost-root cascade risk surfaced in `MESH_ROUTING §3.4`
+//! ("Open spec-clarification").
+//!
+//! # Architectural posture (L18 + L26 + L11)
+//!
+//! The state machine is **pure** — no I/O, no internal clock, no
+//! internal randomness:
+//!
+//! - `now_ms: u64` is an explicit parameter on every [`step`].
+//! - The `epoch_id` for re-election initiation is supplied via
+//!   [`NonceMaterial`] (mirrors the OID4VCI PoP `NonceMaterial`
+//!   pattern; caller mints UUIDv7 + per-call nonce, in production
+//!   from `OsRng`, in tests / madsim from a seeded `ChaCha20Rng`).
+//! - Every silent-drop path is a discriminated
+//!   [`ElectionRejection`] variant (L11).
+//! - Verification of the hybrid envelope happens at the runner
+//!   boundary; the state machine takes
+//!   [`VerifiedRootAnnouncement`] / [`VerifiedPeerAdvertisement`]
+//!   witnesses so a caller cannot accidentally feed unverified
+//!   bytes in.
+//!
+//! [`step`]: ElectionState::step
+
+use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
+
+use lru::LruCache;
+use prudent_core::identity::{KeySetBytes, PubkeyThumbprint};
+use prudent_core::routing::{PeerAdvertisement, RootAnnouncement};
+use thiserror::Error;
+
+// --- public constants ---------------------------------------------------
+
+/// Per `MESH_ROUTING §3.4`: a node initiates a re-election if it has
+/// not received a [`RootAnnouncement`] referencing the current root
+/// for more than 30 seconds.
+pub const ROOT_TIMEOUT_MS: u64 = 30_000;
+
+/// Per `MESH_ROUTING §3.4`: a re-election is suppressed if one
+/// occurred in the last 60 seconds (hysteresis).
+pub const REELECTION_HYSTERESIS_MS: u64 = 60_000;
+
+/// Per `MESH_ROUTING §3.4` step 4: [`RootAnnouncement`]s older than 60
+/// seconds (by `announced_at` vs. `now_ms`) are rejected.
+pub const ROOT_ANNOUNCEMENT_MAX_AGE_MS: u64 = 60_000;
+
+/// L7 cap on the LRU of recently-observed `epoch_id` values.
+/// Re-election cadence under any realistic operational scale stays
+/// well under this — 256 distinct epochs over the recent-history
+/// window is two orders of magnitude above the operator-alert
+/// threshold of >10 re-elections/hour (`MESH_ROUTING §6.4`).
+pub const MAX_RECENT_EPOCH_IDS: usize = 256;
+
+/// L7 cap on the per-root-thumbprint `seen_sequences` map. Bounded
+/// by the number of distinct candidate roots a node remembers; on
+/// overflow we evict the highest thumbprint (keeping the more
+/// interesting low-thumbprint candidates).
+pub const MAX_KNOWN_ROOT_SEQUENCES: usize = 1024;
+
+// --- input / output types -----------------------------------------------
+
+/// Caller-supplied randomness needed when the state machine decides
+/// to initiate a re-election (L26: non-deterministic inputs are
+/// caller-supplied).
+///
+/// The caller mints `epoch_id` as a UUIDv7 in production (from
+/// `OsRng`); tests + the madsim lane use a seeded `ChaCha20Rng` so
+/// runs reproduce byte-identically (lesson L18, ADR-0009).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NonceMaterial {
+    /// 16-byte UUIDv7 for the new election epoch. The state machine
+    /// stores this in `recent_epoch_ids` after accepting the
+    /// initiated re-election.
+    pub epoch_id: [u8; 16],
+}
+
+/// Witness that a [`RootAnnouncement`]'s hybrid envelope verified
+/// against the announcement's `root_keyset` per L4 + ADR-0041 +
+/// ADR-0040. Constructed only by [`new_verified_root_announcement`]
+/// (called by the runner after `verify_hybrid_44` succeeds) so a
+/// caller cannot accidentally feed unverified bytes into the state
+/// machine.
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedRootAnnouncement<'a> {
+    inner: &'a RootAnnouncement,
+    _seal: Sealed,
+}
+
+impl<'a> VerifiedRootAnnouncement<'a> {
+    /// Borrow the underlying [`RootAnnouncement`].
+    pub fn announcement(&self) -> &'a RootAnnouncement {
+        self.inner
+    }
+}
+
+/// Witness that a [`PeerAdvertisement`]'s hybrid envelope verified
+/// against the advertisement's `node_keyset`. Same posture as
+/// [`VerifiedRootAnnouncement`].
+#[derive(Clone, Copy, Debug)]
+pub struct VerifiedPeerAdvertisement<'a> {
+    inner: &'a PeerAdvertisement,
+    _seal: Sealed,
+}
+
+impl<'a> VerifiedPeerAdvertisement<'a> {
+    /// Borrow the underlying [`PeerAdvertisement`].
+    pub fn advertisement(&self) -> &'a PeerAdvertisement {
+        self.inner
+    }
+}
+
+/// Marker mintable only inside this module (and from [`super::runner`]
+/// via the two public constructors below). The unit field keeps the
+/// witness types from being constructed by external code.
+#[derive(Clone, Copy, Debug)]
+pub struct Sealed(());
+
+/// Mint a [`VerifiedRootAnnouncement`]. **The caller MUST have
+/// verified the hybrid envelope** via
+/// [`prudent_core::crypto::hybrid::verify_hybrid_44`] against
+/// [`prudent_core::routing::root_announcement_signing_input`] before
+/// calling this — the witness type is a discipline anchor, not a
+/// cryptographic enforcement boundary. In practice only
+/// [`super::runner`] calls this after verifying the envelope.
+pub fn new_verified_root_announcement(ann: &RootAnnouncement) -> VerifiedRootAnnouncement<'_> {
+    VerifiedRootAnnouncement {
+        inner: ann,
+        _seal: Sealed(()),
+    }
+}
+
+/// Mint a [`VerifiedPeerAdvertisement`]. Same posture as
+/// [`new_verified_root_announcement`].
+pub fn new_verified_peer_advertisement(adv: &PeerAdvertisement) -> VerifiedPeerAdvertisement<'_> {
+    VerifiedPeerAdvertisement {
+        inner: adv,
+        _seal: Sealed(()),
+    }
+}
+
+/// One step's input to the election state machine.
+#[derive(Debug)]
+pub enum ElectionInput<'a> {
+    /// A hybrid-verified [`RootAnnouncement`] arrived from a peer
+    /// (or this node generated one and is feeding it back to
+    /// itself). Drives the lowest-thumbprint-wins comparison +
+    /// resets the freshness timer when it references the current
+    /// root.
+    RootAnnouncement(VerifiedRootAnnouncement<'a>),
+    /// A hybrid-verified [`PeerAdvertisement`] arrived from a
+    /// peer. Per ADR-0042 (option 1) this does NOT affect the
+    /// freshness timer — the runner forwards the underlying wire
+    /// data into the (future, 2B.2) routing-table module.
+    PeerAdvertisement(VerifiedPeerAdvertisement<'a>),
+    /// Periodic tick. The state machine checks whether the current
+    /// root has gone silent for more than [`ROOT_TIMEOUT_MS`] AND
+    /// the hysteresis window has elapsed — if so, returns
+    /// [`ElectionOutput::InitiateReElection`].
+    Tick { nonce: NonceMaterial },
+}
+
+/// One step's output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ElectionOutput {
+    /// No state change visible to the runtime. (Internal
+    /// bookkeeping like LRU eviction may still have happened.)
+    NoChange,
+    /// The state machine accepted a new (or refreshed) elected
+    /// root. The runtime should publish the snapshot.
+    Accepted { new_root: ElectedRoot },
+    /// The state machine decided this node should claim the root
+    /// role. The runtime mints + signs a [`RootAnnouncement`]
+    /// using `self_keyset` with the supplied `epoch_id` and the
+    /// returned `root_sequence`, and floods it.
+    InitiateReElection {
+        epoch_id: [u8; 16],
+        root_sequence: u64,
+    },
+    /// The input was rejected. Discriminated variants make every
+    /// silent-drop path visible per L11.
+    Rejected(ElectionRejection),
+}
+
+/// The currently-elected root, as the state machine sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ElectedRoot {
+    pub root_pubkey_thumbprint: PubkeyThumbprint,
+    pub root_sequence: u64,
+    pub epoch_id: [u8; 16],
+    pub keyset: KeySetBytes,
+}
+
+/// Discriminated rejections (L11).
+#[derive(Clone, Debug, Eq, PartialEq, Error)]
+pub enum ElectionRejection {
+    /// `announced_at` was more than [`ROOT_ANNOUNCEMENT_MAX_AGE_MS`]
+    /// in the past relative to `now_ms` (§3.4 step 4).
+    #[error("root announcement age {age_ms}ms > MAX={max_ms}ms")]
+    AnnouncementTooOld { age_ms: u64, max_ms: u64 },
+    /// `announced_at` was more than [`ROOT_ANNOUNCEMENT_MAX_AGE_MS`]
+    /// in the **future** relative to `now_ms`. A small skew is
+    /// tolerated; this rejects clear forgeries.
+    #[error("root announcement is {skew_ms}ms in the future (> tolerance {max_ms}ms)")]
+    AnnouncementInFuture { skew_ms: u64, max_ms: u64 },
+    /// `root_pubkey_thumbprint` did not match the thumbprint of
+    /// `root_keyset` (the four pubkeys must hash to the claimed
+    /// thumbprint per `PROTOCOLS §4.1`).
+    #[error("root_pubkey_thumbprint does not match root_keyset (L15)")]
+    KeysetThumbprintMismatch,
+    /// `root_sequence` was ≤ the last accepted sequence for the
+    /// same root thumbprint (§3.4 step 3).
+    #[error("root_sequence {seen} ≤ last-accepted {last_accepted} from same root")]
+    StaleSequence { seen: u64, last_accepted: u64 },
+    /// The announcement's `root_pubkey_thumbprint` is
+    /// lexicographically larger than the current root's, AND the
+    /// current root has not timed out — so we keep the better
+    /// candidate.
+    #[error("root candidate is worse than current root and current root has not timed out")]
+    WorseCandidate,
+    /// We saw this exact `epoch_id` recently (LRU hit). Suppresses
+    /// epoch-id-replay attacks at the cost of one extra check per
+    /// accept path.
+    #[error("epoch_id seen recently — possible replay")]
+    EpochIdReplay,
+}
+
+// --- state --------------------------------------------------------------
+
+/// Root election state. Pure: no I/O, no clock, no randomness — all
+/// non-determinism is caller-supplied via [`ElectionInput`] +
+/// `now_ms` (L26).
+#[derive(Debug)]
+pub struct ElectionState {
+    self_thumb: PubkeyThumbprint,
+    self_keyset: KeySetBytes,
+    /// Monotonic sequence the runtime increments each time it mints
+    /// its own [`RootAnnouncement`]. Stored here so
+    /// [`ElectionOutput::InitiateReElection`] carries the right
+    /// value back out.
+    self_next_root_sequence: u64,
+    /// What this node currently believes is the elected root.
+    /// `None` only at boot, before any announcement (including this
+    /// node's own initial self-announcement) has been accepted.
+    current_root: Option<ElectedRoot>,
+    /// Last-accepted `root_sequence` per `root_pubkey_thumbprint`.
+    /// Bounded by [`MAX_KNOWN_ROOT_SEQUENCES`]; on overflow the
+    /// highest-thumbprint entry is evicted (worse-candidate first).
+    seen_sequences: BTreeMap<PubkeyThumbprint, u64>,
+    /// LRU of recently-observed `epoch_id` values. Bounded by
+    /// [`MAX_RECENT_EPOCH_IDS`].
+    recent_epoch_ids: LruCache<[u8; 16], ()>,
+    /// Epoch-ms of the last accepted [`RootAnnouncement`] whose
+    /// `root_pubkey_thumbprint` equals `current_root.thumb`. Drives
+    /// the 30-second re-election timeout.
+    last_root_announcement_at_ms: Option<u64>,
+    /// Epoch-ms of the last [`ElectionOutput::InitiateReElection`]
+    /// this state machine produced. Drives the 60-second
+    /// hysteresis.
+    last_election_initiation_at_ms: Option<u64>,
+}
+
+impl ElectionState {
+    /// Construct the state machine.
+    pub fn new(self_thumb: PubkeyThumbprint, self_keyset: KeySetBytes) -> Self {
+        let cap = NonZeroUsize::new(MAX_RECENT_EPOCH_IDS).expect("constant > 0");
+        Self {
+            self_thumb,
+            self_keyset,
+            self_next_root_sequence: 1,
+            current_root: None,
+            seen_sequences: BTreeMap::new(),
+            recent_epoch_ids: LruCache::new(cap),
+            last_root_announcement_at_ms: None,
+            last_election_initiation_at_ms: None,
+        }
+    }
+
+    /// Borrow the state machine's view of the current root, if any.
+    pub fn current_root(&self) -> Option<&ElectedRoot> {
+        self.current_root.as_ref()
+    }
+
+    /// This node's own four-pubkey identity thumbprint.
+    pub fn self_thumb(&self) -> PubkeyThumbprint {
+        self.self_thumb
+    }
+
+    /// One step. Caller supplies `now_ms` (L26: no internal clock).
+    pub fn step(&mut self, input: ElectionInput<'_>, now_ms: u64) -> ElectionOutput {
+        match input {
+            ElectionInput::RootAnnouncement(witness) => {
+                self.handle_root_announcement(witness, now_ms)
+            }
+            ElectionInput::PeerAdvertisement(_witness) => {
+                // ADR-0042 option 1: PeerAdvertisement does NOT
+                // affect the freshness timer. The runner separately
+                // updates its routing-table view of the advertised
+                // peer; the election state machine has nothing to
+                // do here.
+                ElectionOutput::NoChange
+            }
+            ElectionInput::Tick { nonce } => self.handle_tick(nonce, now_ms),
+        }
+    }
+
+    fn handle_root_announcement(
+        &mut self,
+        witness: VerifiedRootAnnouncement<'_>,
+        now_ms: u64,
+    ) -> ElectionOutput {
+        let ann = witness.announcement();
+        let ann_thumb = PubkeyThumbprint(ann.root_pubkey_thumbprint);
+
+        // L15 anchor: the four-pubkey thumbprint MUST match the
+        // announced keyset. (`prudent-core::routing` decode does
+        // not enforce this — the announcement is just a CBOR map;
+        // this is the structural binding check.) The thumbprint
+        // computation can fail if the keyset has a wrong-length
+        // pubkey field; that's a malformed announcement and is
+        // surfaced as the same rejection variant.
+        let computed_thumb = match ann.root_keyset.thumbprint() {
+            Ok(t) => t.0,
+            Err(_) => return ElectionOutput::Rejected(ElectionRejection::KeysetThumbprintMismatch),
+        };
+        if computed_thumb != ann.root_pubkey_thumbprint {
+            return ElectionOutput::Rejected(ElectionRejection::KeysetThumbprintMismatch);
+        }
+
+        // §3.4 step 4: reject if older than 60s (or in the
+        // implausible future by more than the same window).
+        if now_ms >= ann.announced_at {
+            let age_ms = now_ms - ann.announced_at;
+            if age_ms > ROOT_ANNOUNCEMENT_MAX_AGE_MS {
+                return ElectionOutput::Rejected(ElectionRejection::AnnouncementTooOld {
+                    age_ms,
+                    max_ms: ROOT_ANNOUNCEMENT_MAX_AGE_MS,
+                });
+            }
+        } else {
+            let skew_ms = ann.announced_at - now_ms;
+            if skew_ms > ROOT_ANNOUNCEMENT_MAX_AGE_MS {
+                return ElectionOutput::Rejected(ElectionRejection::AnnouncementInFuture {
+                    skew_ms,
+                    max_ms: ROOT_ANNOUNCEMENT_MAX_AGE_MS,
+                });
+            }
+        }
+
+        // §3.4 step 3: reject sequences that don't advance for the
+        // same root thumbprint.
+        if let Some(&last_seq) = self.seen_sequences.get(&ann_thumb) {
+            if ann.root_sequence <= last_seq {
+                return ElectionOutput::Rejected(ElectionRejection::StaleSequence {
+                    seen: ann.root_sequence,
+                    last_accepted: last_seq,
+                });
+            }
+        }
+
+        // §3.4 step 2: accept if smaller thumbprint OR (current
+        // root timed out AND epoch_id unfamiliar). Boot state
+        // (no current_root) is the unconditional accept branch.
+        let local_timed_out = self.local_root_timed_out(now_ms);
+        let epoch_unfamiliar = !self.recent_epoch_ids.contains(&ann.epoch_id);
+
+        let accept = match &self.current_root {
+            None => true,
+            Some(current) => {
+                let smaller_thumb = ann_thumb < current.root_pubkey_thumbprint;
+                let same_thumb_refresh = ann_thumb == current.root_pubkey_thumbprint;
+                smaller_thumb || same_thumb_refresh || (local_timed_out && epoch_unfamiliar)
+            }
+        };
+
+        if !accept {
+            return ElectionOutput::Rejected(ElectionRejection::WorseCandidate);
+        }
+
+        // Replay defence on the takeover-by-different-root branch.
+        // If this ann would *replace* the current root (different
+        // thumbprint) but the epoch_id is one we've already seen,
+        // suppress it as a replay. A same-root refresh
+        // (same thumbprint, advancing sequence) is allowed even
+        // for a seen epoch_id — re-announcements within an epoch
+        // reuse the same `epoch_id` by design.
+        if let Some(current) = &self.current_root {
+            let same_thumb = ann_thumb == current.root_pubkey_thumbprint;
+            if !same_thumb && !epoch_unfamiliar {
+                return ElectionOutput::Rejected(ElectionRejection::EpochIdReplay);
+            }
+        }
+
+        // ---- accept ----
+
+        let new_root = ElectedRoot {
+            root_pubkey_thumbprint: ann_thumb,
+            root_sequence: ann.root_sequence,
+            epoch_id: ann.epoch_id,
+            keyset: ann.root_keyset.clone(),
+        };
+
+        // Record the sequence (with L7-capped insertion).
+        self.record_sequence(ann_thumb, ann.root_sequence);
+        // LRU touch the epoch_id.
+        self.recent_epoch_ids.put(ann.epoch_id, ());
+
+        // ADR-0042 option 1: only RootAnnouncement resets the
+        // freshness timer, and only when it references the
+        // (newly-)current root.
+        self.last_root_announcement_at_ms = Some(now_ms);
+        self.current_root = Some(new_root.clone());
+
+        ElectionOutput::Accepted { new_root }
+    }
+
+    fn handle_tick(&mut self, nonce: NonceMaterial, now_ms: u64) -> ElectionOutput {
+        // The state machine never initiates an election before it
+        // has a current root view — at boot, the runner emits its
+        // own first announcement directly via the runner's
+        // initialise path. After that, every subsequent
+        // re-election goes through `Tick`.
+        let current = match self.current_root.as_ref() {
+            Some(c) => c.clone(),
+            None => return ElectionOutput::NoChange,
+        };
+
+        // Already the root? Then the freshness timer is
+        // self-referential — the runner emits periodic refreshes,
+        // not re-elections.
+        if current.root_pubkey_thumbprint == self.self_thumb {
+            return ElectionOutput::NoChange;
+        }
+
+        // §3.4: hysteresis suppresses re-election initiation within
+        // a 60-second window.
+        if let Some(last_init) = self.last_election_initiation_at_ms {
+            if now_ms.saturating_sub(last_init) < REELECTION_HYSTERESIS_MS {
+                return ElectionOutput::NoChange;
+            }
+        }
+
+        // ADR-0042 option 1: timeout fires only when no
+        // RootAnnouncement referencing the current root has been
+        // received within ROOT_TIMEOUT_MS. PeerAdvertisement no
+        // longer counts.
+        let last_ann = match self.last_root_announcement_at_ms {
+            Some(t) => t,
+            // We have a current root but no recorded last_ann —
+            // shouldn't happen post-accept, but defensive.
+            None => return ElectionOutput::NoChange,
+        };
+        if now_ms.saturating_sub(last_ann) <= ROOT_TIMEOUT_MS {
+            return ElectionOutput::NoChange;
+        }
+
+        // Replay defence: if the caller's epoch_id collides with
+        // one we've already seen, reject. The caller mints UUIDv7
+        // — collision probability is astronomically low under
+        // production OsRng, but under seeded-RNG tests collisions
+        // are detectable + worth surfacing.
+        if self.recent_epoch_ids.contains(&nonce.epoch_id) {
+            return ElectionOutput::Rejected(ElectionRejection::EpochIdReplay);
+        }
+
+        // Initiate re-election: claim self as root with the
+        // caller-supplied epoch_id and our next root_sequence.
+        let seq = self.self_next_root_sequence;
+        self.self_next_root_sequence = self.self_next_root_sequence.saturating_add(1);
+        self.last_election_initiation_at_ms = Some(now_ms);
+
+        // Speculatively install self as current root. The runner
+        // will mint + sign + broadcast the RootAnnouncement;
+        // peers that prefer a smaller thumbprint (or that already
+        // accepted a different live root) will override this on
+        // the next inbound ann.
+        let new_root = ElectedRoot {
+            root_pubkey_thumbprint: self.self_thumb,
+            root_sequence: seq,
+            epoch_id: nonce.epoch_id,
+            keyset: self.self_keyset.clone(),
+        };
+        self.record_sequence(self.self_thumb, seq);
+        self.recent_epoch_ids.put(nonce.epoch_id, ());
+        self.current_root = Some(new_root);
+        self.last_root_announcement_at_ms = Some(now_ms);
+
+        ElectionOutput::InitiateReElection {
+            epoch_id: nonce.epoch_id,
+            root_sequence: seq,
+        }
+    }
+
+    fn local_root_timed_out(&self, now_ms: u64) -> bool {
+        match self.last_root_announcement_at_ms {
+            None => true,
+            Some(t) => now_ms.saturating_sub(t) > ROOT_TIMEOUT_MS,
+        }
+    }
+
+    fn record_sequence(&mut self, thumb: PubkeyThumbprint, seq: u64) {
+        self.seen_sequences.insert(thumb, seq);
+        // L7 cap: evict the highest-thumbprint entry first. The
+        // BTreeMap is ordered by key; the last entry is the
+        // largest thumbprint, which we keep last to evict because
+        // it's the *worst* root candidate (we want to remember
+        // the small ones).
+        while self.seen_sequences.len() > MAX_KNOWN_ROOT_SEQUENCES {
+            if let Some((last_thumb, _)) = self.seen_sequences.iter().next_back() {
+                let last_thumb = *last_thumb;
+                // Never evict ourselves — `self_thumb` underpins
+                // the runner's self-announcement path.
+                if last_thumb == self.self_thumb {
+                    if let Some((&second_last, _)) = self.seen_sequences.iter().rev().nth(1) {
+                        self.seen_sequences.remove(&second_last);
+                    } else {
+                        break;
+                    }
+                } else {
+                    self.seen_sequences.remove(&last_thumb);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prudent_core::identity::derive_keyset_from_seed;
+    use prudent_core::routing::TreeCoordinate;
+
+    fn keyset(seed: u8) -> (PubkeyThumbprint, KeySetBytes) {
+        let (ks, _) = derive_keyset_from_seed([seed; 32]);
+        let kb: KeySetBytes = (&ks).into();
+        (ks.thumbprint(), kb)
+    }
+
+    /// Find two keysets where the first has a *smaller* thumbprint
+    /// than the second. The SHA-256-derived thumbprints don't
+    /// correlate with seed magnitude, so tests that depend on
+    /// lex-ordering pick a pair dynamically.
+    fn ordered_pair() -> (
+        (PubkeyThumbprint, KeySetBytes),
+        (PubkeyThumbprint, KeySetBytes),
+    ) {
+        let a = keyset(0x10);
+        let b = keyset(0x80);
+        if a.0 < b.0 {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// Search across seed bytes for a keyset whose thumbprint is
+    /// strictly smaller than `reference`. Tests that need a
+    /// "smaller-than-me" candidate use this; one of the first
+    /// few seeds always succeeds because seed→thumbprint is a
+    /// SHA-256-style scramble.
+    fn smaller_than(reference: PubkeyThumbprint) -> (PubkeyThumbprint, KeySetBytes) {
+        for seed in 0u8..=255 {
+            let candidate = keyset(seed);
+            if candidate.0 < reference {
+                return candidate;
+            }
+        }
+        panic!("no smaller-thumbprint keyset across 256 seeds — astronomically unlikely");
+    }
+
+    fn ann(
+        thumb_kb: (PubkeyThumbprint, KeySetBytes),
+        seq: u64,
+        announced_at: u64,
+        epoch_id: [u8; 16],
+    ) -> RootAnnouncement {
+        RootAnnouncement {
+            root_pubkey_thumbprint: thumb_kb.0 .0,
+            root_keyset: thumb_kb.1,
+            root_sequence: seq,
+            announced_at,
+            epoch_id,
+        }
+    }
+
+    /// Returns the `ElectionOutput` so tests that care about the
+    /// accept/reject discriminator can `let out = step_root_ann(...)`.
+    /// Most tests discard the result; `#[must_use]` is suppressed at
+    /// the call site via `let _ = ...` to keep clippy + visibility
+    /// honest about what's being ignored.
+    #[must_use = "tests that ignore this must do so explicitly with `let _ =`"]
+    fn step_root_ann(
+        state: &mut ElectionState,
+        a: &RootAnnouncement,
+        now_ms: u64,
+    ) -> ElectionOutput {
+        let w = new_verified_root_announcement(a);
+        state.step(ElectionInput::RootAnnouncement(w), now_ms)
+    }
+
+    #[test]
+    fn boot_state_accepts_first_announcement() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        assert!(s.current_root().is_none());
+
+        let root = keyset(0x10);
+        let a = ann(root.clone(), 1, 1_000_000, [0xAB; 16]);
+        let out = step_root_ann(&mut s, &a, 1_000_010);
+
+        assert!(matches!(out, ElectionOutput::Accepted { .. }));
+        assert_eq!(s.current_root().unwrap().root_pubkey_thumbprint, root.0);
+    }
+
+    #[test]
+    fn smaller_thumbprint_overrides() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let (small, big) = ordered_pair();
+
+        let _ = step_root_ann(&mut s, &ann(big.clone(), 1, 1_000_000, [1; 16]), 1_000_000);
+        let _ = step_root_ann(
+            &mut s,
+            &ann(small.clone(), 1, 1_000_010, [2; 16]),
+            1_000_010,
+        );
+        assert_eq!(s.current_root().unwrap().root_pubkey_thumbprint, small.0);
+    }
+
+    #[test]
+    fn larger_thumbprint_rejected_while_current_is_fresh() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let (small, big) = ordered_pair();
+
+        let _ = step_root_ann(
+            &mut s,
+            &ann(small.clone(), 1, 1_000_000, [1; 16]),
+            1_000_000,
+        );
+        let out = step_root_ann(&mut s, &ann(big.clone(), 1, 1_000_005, [2; 16]), 1_000_010);
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::WorseCandidate)
+        ));
+        assert_eq!(s.current_root().unwrap().root_pubkey_thumbprint, small.0);
+    }
+
+    #[test]
+    fn stale_sequence_rejected() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        let _ = step_root_ann(&mut s, &ann(root.clone(), 5, 1_000_000, [1; 16]), 1_000_000);
+        let out = step_root_ann(&mut s, &ann(root.clone(), 4, 1_000_010, [2; 16]), 1_000_010);
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::StaleSequence {
+                seen: 4,
+                last_accepted: 5
+            })
+        ));
+    }
+
+    #[test]
+    fn too_old_announcement_rejected() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        // announced 70s ago — > MAX 60s.
+        let out = step_root_ann(&mut s, &ann(root.clone(), 1, 1_000_000, [1; 16]), 1_070_001);
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::AnnouncementTooOld { .. })
+        ));
+    }
+
+    #[test]
+    fn future_skew_rejected() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        // announced 70s in the future.
+        let out = step_root_ann(
+            &mut s,
+            &ann(root.clone(), 1, 2_000_000, [1; 16]),
+            1_930_000 - 1,
+        );
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::AnnouncementInFuture { .. })
+        ));
+    }
+
+    #[test]
+    fn keyset_thumbprint_mismatch_rejected() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let real_root = keyset(0x10);
+
+        let mut a = ann(real_root.clone(), 1, 1_000_000, [1; 16]);
+        // Tamper with the claimed thumbprint while leaving the
+        // keyset untouched.
+        a.root_pubkey_thumbprint = [0xFF; 32];
+        let out = step_root_ann(&mut s, &a, 1_000_005);
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::KeysetThumbprintMismatch)
+        ));
+    }
+
+    #[test]
+    fn replay_via_seen_epoch_id_rejected_on_root_change() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        // Pick two roots ordered by thumbprint; install the
+        // bigger one first so the smaller one would normally take
+        // over (via the smaller_thumb accept branch). The shared
+        // epoch_id is the test's actual subject — it should fire
+        // the replay defence.
+        let (small, big) = ordered_pair();
+        let _ = step_root_ann(
+            &mut s,
+            &ann(big.clone(), 1, 1_000_000, [0xAB; 16]),
+            1_000_000,
+        );
+        let out = step_root_ann(
+            &mut s,
+            &ann(small.clone(), 1, 1_000_005, [0xAB; 16]),
+            1_000_010,
+        );
+        assert!(matches!(
+            out,
+            ElectionOutput::Rejected(ElectionRejection::EpochIdReplay)
+        ));
+    }
+
+    #[test]
+    fn tick_initiates_reelection_after_timeout() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        let _ = step_root_ann(&mut s, &ann(root.clone(), 1, 1_000_000, [1; 16]), 1_000_000);
+
+        // Tick just before timeout — no change.
+        let tick = ElectionInput::Tick {
+            nonce: NonceMaterial {
+                epoch_id: [0xCC; 16],
+            },
+        };
+        let out = s.step(tick, 1_030_000);
+        assert!(matches!(out, ElectionOutput::NoChange));
+
+        // Tick after timeout — re-election.
+        let tick = ElectionInput::Tick {
+            nonce: NonceMaterial {
+                epoch_id: [0xDD; 16],
+            },
+        };
+        let out = s.step(tick, 1_031_000);
+        assert!(matches!(out, ElectionOutput::InitiateReElection { .. }));
+        assert_eq!(s.current_root().unwrap().root_pubkey_thumbprint, me.0);
+    }
+
+    #[test]
+    fn hysteresis_suppresses_second_reelection_within_window() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        let _ = step_root_ann(&mut s, &ann(root.clone(), 1, 1_000_000, [1; 16]), 1_000_000);
+        let init1_at = 1_031_000;
+        let out = s.step(
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xDD; 16],
+                },
+            },
+            init1_at,
+        );
+        assert!(matches!(out, ElectionOutput::InitiateReElection { .. }));
+
+        // Local node now thinks IT is root. Force a takeover by a
+        // deterministically-smaller-thumbprint root then have
+        // *that* root go silent.
+        let takeover = smaller_than(me.0);
+        let takeover_at = init1_at + 500;
+        let _ = step_root_ann(
+            &mut s,
+            &ann(takeover.clone(), 1, takeover_at, [0xEE; 16]),
+            takeover_at,
+        );
+        assert_eq!(
+            s.current_root().unwrap().root_pubkey_thumbprint,
+            takeover.0,
+            "takeover must be accepted to set up the hysteresis test",
+        );
+
+        // Tick after >30s of silence from `takeover` but within
+        // the 60s hysteresis window since our last initiation —
+        // suppressed.
+        let within_hysteresis_at = takeover_at + ROOT_TIMEOUT_MS + 100;
+        // Sanity: this MUST be within the hysteresis window.
+        assert!(within_hysteresis_at - init1_at < REELECTION_HYSTERESIS_MS);
+        let out = s.step(
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xFF; 16],
+                },
+            },
+            within_hysteresis_at,
+        );
+        assert!(matches!(out, ElectionOutput::NoChange));
+
+        // Tick after hysteresis expires — initiation allowed.
+        let after_hysteresis_at = init1_at + REELECTION_HYSTERESIS_MS + 500;
+        // Sanity: also past the root-timeout from `takeover_at`.
+        assert!(after_hysteresis_at > takeover_at + ROOT_TIMEOUT_MS);
+        let out = s.step(
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xAA; 16],
+                },
+            },
+            after_hysteresis_at,
+        );
+        assert!(matches!(out, ElectionOutput::InitiateReElection { .. }));
+    }
+
+    #[test]
+    fn peer_advertisement_does_not_reset_freshness() {
+        // ADR-0042 option 1 anchor: PeerAdvertisement is a no-op
+        // for the election state machine's freshness timer. This
+        // is the regression guard for the ghost-root cascade
+        // scenario.
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        let root = keyset(0x10);
+
+        let _ = step_root_ann(&mut s, &ann(root.clone(), 1, 1_000_000, [1; 16]), 1_000_000);
+        let last_ann_at_ms = s.last_root_announcement_at_ms;
+
+        // Feed many peer advertisements at later times. None of
+        // them should advance `last_root_announcement_at_ms`.
+        let peer = keyset(0x20);
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: peer.0 .0,
+            node_keyset: peer.1.clone(),
+            node_address: prudent_core::address::Ipv6Address::new([0; 16]),
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: root.0 .0,
+                root_sequence: 1,
+                path: vec![],
+            },
+            neighbor_count: 1,
+            uptime_ms: 0,
+            advertised_at: 1_500_000,
+        };
+        for now in [1_010_000, 1_020_000, 1_050_000] {
+            let w = new_verified_peer_advertisement(&pa);
+            let out = s.step(ElectionInput::PeerAdvertisement(w), now);
+            assert!(matches!(out, ElectionOutput::NoChange));
+        }
+        assert_eq!(s.last_root_announcement_at_ms, last_ann_at_ms);
+
+        // The next Tick after ROOT_TIMEOUT_MS from the *root
+        // announcement* — not from the peer adverts — initiates
+        // re-election. Confirms the freshness timer is rooted in
+        // RootAnnouncement only.
+        let tick = ElectionInput::Tick {
+            nonce: NonceMaterial {
+                epoch_id: [0xCD; 16],
+            },
+        };
+        let out = s.step(tick, 1_000_000 + ROOT_TIMEOUT_MS + 100);
+        assert!(matches!(out, ElectionOutput::InitiateReElection { .. }));
+    }
+
+    #[test]
+    fn seen_sequences_cap_is_enforced() {
+        // L7 cap: pushing >MAX_KNOWN_ROOT_SEQUENCES entries
+        // should not unbounded-grow the map.
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        for i in 0..(MAX_KNOWN_ROOT_SEQUENCES + 50) {
+            let mut t = [0u8; 32];
+            t[0] = (i & 0xFF) as u8;
+            t[1] = ((i >> 8) & 0xFF) as u8;
+            s.record_sequence(PubkeyThumbprint(t), i as u64);
+        }
+        assert!(s.seen_sequences.len() <= MAX_KNOWN_ROOT_SEQUENCES);
+    }
+}

@@ -1,0 +1,50 @@
+//! `prudent-mesh` — Prudent Mesh data-plane runtime.
+//!
+//! This crate consumes the wire types from
+//! [`prudent_core::routing`] (ADR-0041) and houses the runtime state
+//! machines + transport integration that turn those bytes into a
+//! working single-tier Yggdrasil-class overlay (`MESH_ROUTING.md`).
+//!
+//! # Module layout
+//!
+//! | Module | Role | Phase |
+//! |--------|------|-------|
+//! | [`routing::election`] | Pure root election state machine | **Landed** (Phase 2B.1, ADR-0042) |
+//! | [`routing::runner`] | `prudent_sim::TreeRunnerLike` impl wrapping the election state machine | **Landed** (Phase 2B.1) |
+//! | [`peer::selection`] | `SelectionPolicy` trait + `RoundRobin` reference impl (L14 day-one) | **Landed** (Phase 2B.1) |
+//! | `routing::forward` | Greedy + snake forwarding | Phase 2B.2 |
+//! | `peer::selection` (other impls) | `RandomReachable`, `SignalStrengthTopK` | Phase 2B.3 |
+//! | `routing::grinding` | Root-grinding detector | Phase 2B.4 |
+//! | `aem` | Anti-entropy (PinSketch + Negentropy) | Phase 2C |
+//! | `quic` | QUIC + hybrid TLS 1.3 transport | Phase 2D |
+//! | `bootstrap` | mDNS + static + admission-served bootstrap | Phase 2E |
+//! | `trust` | TOFU + admission-integrated trust modes | Phase 2F |
+//!
+//! # Discipline anchors
+//!
+//! - **L14** — `peer::SelectionPolicy` trait + `PeerTier` enum land
+//!   day-one in 2B.1; non-default impls follow in 2B.3.
+//! - **L18** — every async surface compiles under both `tokio` and
+//!   `madsim-tokio` per ADR-0007; the determinism lane (ADR-0009)
+//!   gates every PR.
+//! - **L25** — the runner signs / verifies via
+//!   [`prudent_core::routing::root_announcement_signing_input`] +
+//!   [`prudent_core::routing::peer_advertisement_signing_input`]; no
+//!   bare-payload signing anywhere.
+//! - **L26** — the election state machine takes `now_ms: u64` as an
+//!   explicit parameter; the runner holds `Arc<dyn Clock>`
+//!   ([`prudent_core::clock::Clock`]); `epoch_id` minted from
+//!   caller-supplied [`routing::election::NonceMaterial`].
+//! - **L7 / L11** — discriminated [`routing::election::ElectionRejection`]
+//!   variants; bounded `seen_sequences` + `recent_epoch_ids` LRU.
+
+pub mod peer;
+pub mod routing;
+
+pub use peer::selection::{PeerCandidate, PeerTier, RoundRobin, SelectionPolicy};
+pub use routing::election::{
+    ElectedRoot, ElectionInput, ElectionOutput, ElectionRejection, ElectionState, NonceMaterial,
+    VerifiedRootAnnouncement, MAX_KNOWN_ROOT_SEQUENCES, MAX_RECENT_EPOCH_IDS,
+    REELECTION_HYSTERESIS_MS, ROOT_ANNOUNCEMENT_MAX_AGE_MS, ROOT_TIMEOUT_MS,
+};
+pub use routing::runner::{RunnerConfig, RunnerSnapshot, TreeRunner};

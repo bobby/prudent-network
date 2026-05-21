@@ -132,12 +132,11 @@ Forwarding rule for `RootAnnouncement`:
 
 **Known concern: root grinding.** Lowest-pubkey-wins is susceptible to adversarial-low-pubkey grinding (attacker mines for a low pubkey thumbprint to become root). v1 accepts this risk; v2 may move to an admission-layer-attested root (only members carrying a VC with `admin.federation` capability may claim root) once the admission layer is mature.
 
-**Open spec-clarification: re-election freshness signals.** The rule above admits PeerAdvertisements (signed by the peer, not by the root) as freshness signals for the re-election timer. This creates a ghost-root cascade risk: after a root dies, live peers continue sending PeerAdvertisements that reference the dead root, indefinitely resetting each other's re-election timers. Three resolutions are on the table (decision deferred to the first `mesh-routing-core` ADR):
-1. Only RootAnnouncements reset the timer; peers forward RootAnnouncements through the tree (signature + monotonic root_sequence + 60s freshness cap intact), Yggdrasil v0.5 style.
-2. PeerAdvertisements embed the most recent RootAnnouncement signature + timestamp; receivers verify the embedded signed timestamp.
-3. Adopt Yggdrasil v0.5's forwarding semantics by direct citation with a normative reference.
+**Re-election freshness signal (resolved by ADR-0042).** Only `RootAnnouncement` resets the re-election freshness timer; `PeerAdvertisement` updates routing-table state but does not affect the re-election clock. Peers forward `RootAnnouncement` through the tree (signature + monotonic `root_sequence` + 60s freshness cap intact) so survivors continue to see fresh root signals as long as the root is alive. When the root dies, live peers' `PeerAdvertisement` echoes no longer refresh the timer, the 30-second timeout fires, and survivors initiate re-election under the 60-second hysteresis discipline.
 
-This was surfaced by the sim-actor Phase 0.B stub protocol (decisions/ADR-0002 Phase 0.B amendment), where an advert-only gossip exhibited the same cascade and was patched with explicit Goodbye flooding. Production cannot rely on Goodbye-equivalent revocation — cryptographic provenance of the freshness signal is the correct fix.
+The two alternatives considered were (2) embedding the most recent `RootAnnouncement` signature + timestamp into every `PeerAdvertisement` and (3) adopting Yggdrasil v0.5's forwarding semantics by direct normative citation. See ADR-0042 §"Alternatives considered" for the rationale; the short version is that option 2 inflates the per-peer-every-30s `PeerAdvertisement` payload by ~2.5 KiB + a hybrid-verify on the hot path, and option 3 trades present-day design effort for future maintenance debt locked to Yggdrasil's evolution.
+
+This concern was originally surfaced by the sim-actor Phase 0.B stub protocol (decisions/ADR-0002 Phase 0.B amendment), where an advert-only gossip exhibited the same cascade and was patched with explicit Goodbye flooding. Production cannot rely on Goodbye-equivalent revocation — cryptographic provenance of the freshness signal is the correct fix, which option 1 (the chosen design) provides.
 
 ### 3.5 Forwarding decisions
 

@@ -3546,6 +3546,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "prudent-mesh"
+version = "0.1.0"
+dependencies = [
+ "lru",
+ "madsim",
+ "madsim-tokio",
+ "prudent-core",
+ "prudent-sim",
+ "rand_chacha 0.10.0",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "prudent-sim"
 version = "0.1.0"
 dependencies = [
