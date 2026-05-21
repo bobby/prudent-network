@@ -79,6 +79,8 @@ pub mod codec;
 #[cfg(feature = "crypto")]
 pub mod credentials;
 #[cfg(feature = "crypto")]
+pub mod routing;
+#[cfg(feature = "crypto")]
 pub mod crypto;
 #[cfg(feature = "crypto")]
 pub mod disaster;

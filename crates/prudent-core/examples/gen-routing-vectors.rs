@@ -1,0 +1,193 @@
+//! One-off generator for the locked routing conformance vectors
+//! (Phase 2B.0 per ADR-0041).
+//!
+//! Writes positive vectors to `spec/vectors/routing/positive/` and
+//! negative vectors to `spec/vectors/routing/negative/`. Three wire
+//! types: `tree_coordinate` (5 positives), `root_announcement` (5),
+//! `peer_advertisement` (5). Negatives are 3: wrong-type-discriminator
+//! (root sent under peer type), depth-cap-exceeded (path > MAX_TREE_DEPTH),
+//! wrong-port (port number > u16::MAX).
+//!
+//! Deterministic — re-running on a clean tree produces byte-identical
+//! files. The conformance harness re-derives each fixture's signature
+//! via the `*_signing_input` helpers and asserts byte-equality.
+
+use std::fs;
+use std::path::Path;
+
+use prudent_core::address::{derive_address_rfc4193, NetworkGid};
+use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
+use prudent_core::routing::{
+    peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
+    RootAnnouncement, TreeCoordinate,
+};
+
+const T0: u64 = 1_700_000_000_000;
+
+const TREE_COORD_SEEDS: [[u8; 32]; 5] = [
+    [0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32],
+];
+
+const ROOT_SEEDS: [[u8; 32]; 5] = [
+    [0xB0; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xB4; 32],
+];
+
+const PEER_SEEDS: [[u8; 32]; 5] = [
+    [0xC0; 32], [0xC1; 32], [0xC2; 32], [0xC3; 32], [0xC4; 32],
+];
+
+fn main() {
+    let positive_dir = Path::new("spec/vectors/routing/positive");
+    let negative_dir = Path::new("spec/vectors/routing/negative");
+    fs::create_dir_all(positive_dir).expect("mkdir positive");
+    fs::create_dir_all(negative_dir).expect("mkdir negative");
+
+    write_positive_tree_coordinates(positive_dir);
+    write_positive_root_announcements(positive_dir);
+    write_positive_peer_advertisements(positive_dir);
+    write_negative_vectors(negative_dir);
+
+    println!("\nGenerated routing conformance vectors under spec/vectors/routing/");
+}
+
+fn write_positive_tree_coordinates(dir: &Path) {
+    let paths: [Vec<u16>; 5] = [
+        vec![],                              // root coordinate
+        vec![3],                             // depth 1
+        vec![3, 1, 4],                       // depth 3
+        vec![1, 2, 3, 4, 5, 6, 7, 8],        // depth 8
+        (0..32u16).collect(),                // at MAX_TREE_DEPTH boundary
+    ];
+    for (i, seed) in TREE_COORD_SEEDS.iter().enumerate() {
+        let (root_ks, _) = derive_keyset_from_seed(*seed);
+        let tc = TreeCoordinate {
+            root_pubkey_thumbprint: root_ks.thumbprint().0,
+            root_sequence: (i + 1) as u64,
+            path: paths[i].clone(),
+        };
+        let bytes = tc.encode_payload();
+        write_bytes(dir, &format!("tree-coordinate-{:03}.cbor", i + 1), &bytes);
+    }
+}
+
+fn write_positive_root_announcements(dir: &Path) {
+    for (i, seed) in ROOT_SEEDS.iter().enumerate() {
+        let (root_ks, root_sks) = derive_keyset_from_seed(*seed);
+        let kb: KeySetBytes = (&root_ks).into();
+        let ra = RootAnnouncement {
+            root_pubkey_thumbprint: root_ks.thumbprint().0,
+            root_keyset: kb,
+            root_sequence: (i + 1) as u64,
+            announced_at: T0 + (i as u64) * 1000,
+            epoch_id: [0xE0 + i as u8; 16],
+        };
+        let payload = ra.encode_payload();
+        let digest = root_announcement_signing_input(&payload);
+        let sig = sign_hybrid_44(&root_sks.ed25519, &root_sks.mldsa, &digest);
+        let env = HybridEnvelope44 {
+            payload,
+            signature: sig,
+        };
+        let bytes = env.encode().expect("encode envelope");
+        write_bytes(dir, &format!("root-announcement-{:03}.cbor", i + 1), &bytes);
+    }
+}
+
+fn write_positive_peer_advertisements(dir: &Path) {
+    // Fixed network GID + root pubkey across all PA fixtures so they
+    // could plausibly belong to the same tree.
+    let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+    let (root_ks, _) = derive_keyset_from_seed([0xB0; 32]);
+    let root_thumb = root_ks.thumbprint().0;
+    for (i, seed) in PEER_SEEDS.iter().enumerate() {
+        let (node_ks, node_sks) = derive_keyset_from_seed(*seed);
+        let kb: KeySetBytes = (&node_ks).into();
+        let addr = derive_address_rfc4193(gid, &kb).expect("derive");
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: node_ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: addr,
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: root_thumb,
+                root_sequence: 1,
+                path: (0..(i as u16) + 1).collect(),
+            },
+            neighbor_count: (i + 3) as u32,
+            uptime_ms: 60_000 * (i + 1) as u64,
+            advertised_at: T0 + (i as u64) * 30_000,
+        };
+        let payload = pa.encode_payload();
+        let digest = peer_advertisement_signing_input(&payload);
+        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+        let env = HybridEnvelope44 {
+            payload,
+            signature: sig,
+        };
+        let bytes = env.encode().expect("encode envelope");
+        write_bytes(dir, &format!("peer-advertisement-{:03}.cbor", i + 1), &bytes);
+    }
+}
+
+fn write_negative_vectors(dir: &Path) {
+    use dcbor::{ByteString, Map, CBOR};
+
+    // wrong-type-discriminator: a RootAnnouncement-shaped payload
+    // labelled "peer_advertisement" instead of "root_announcement".
+    {
+        let (root_ks, _) = derive_keyset_from_seed([0xDD; 32]);
+        let kb: KeySetBytes = (&root_ks).into();
+        let ra = RootAnnouncement {
+            root_pubkey_thumbprint: root_ks.thumbprint().0,
+            root_keyset: kb,
+            root_sequence: 1,
+            announced_at: T0,
+            epoch_id: [0xEE; 16],
+        };
+        let bytes = ra.encode_payload();
+        // Decode → mutate type field → re-encode.
+        let mut decoded_map = match CBOR::try_from_data(&bytes)
+            .expect("decode")
+            .into_case()
+        {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("not a map"),
+        };
+        decoded_map.insert("type", "peer_advertisement".to_string());
+        let bytes_mut = CBOR::from(decoded_map).to_cbor_data();
+        write_bytes(dir, "wrong-type-discriminator-001.cbor", &bytes_mut);
+    }
+
+    // depth-cap-exceeded: TreeCoordinate with a path of length
+    // MAX_TREE_DEPTH + 1.
+    {
+        let tc = TreeCoordinate {
+            root_pubkey_thumbprint: [0xAA; 32],
+            root_sequence: 1,
+            path: (0..33u16).collect(), // MAX_TREE_DEPTH = 32 → 33 entries overshoots
+        };
+        let bytes = tc.encode_payload();
+        write_bytes(dir, "depth-cap-exceeded-001.cbor", &bytes);
+    }
+
+    // wrong-port: TreeCoordinate with a path entry > u16::MAX.
+    {
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert(
+            "root_pubkey_thumbprint",
+            ByteString::from([0xCCu8; 32].as_slice()),
+        );
+        map.insert("root_sequence", 1u64);
+        map.insert("path", vec![70_000u64]);
+        let bytes = CBOR::from(map).to_cbor_data();
+        write_bytes(dir, "wrong-port-001.cbor", &bytes);
+    }
+}
+
+fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) {
+    let path = dir.join(name);
+    fs::write(&path, bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    println!("wrote {} ({} bytes)", path.display(), bytes.len());
+}

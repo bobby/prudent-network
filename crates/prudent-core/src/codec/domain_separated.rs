@@ -177,6 +177,8 @@ mod tests {
         use crate::disaster::batch::DISASTER_BATCH_DOMAIN_TAG;
         use crate::disaster::officer_set::DISASTER_OFFICER_SET_DOMAIN_TAG;
         use crate::disaster::DISASTER_LOG_ENTRY_DOMAIN_TAG;
+        use crate::routing::peer_advertisement::PEER_ADVERTISEMENT_DOMAIN_TAG;
+        use crate::routing::root_announcement::ROOT_ANNOUNCEMENT_DOMAIN_TAG;
         use crate::status_list::bucket::STATUS_LIST_BUCKET_DOMAIN_TAG;
         use crate::status_list::snapshot::STATUS_SNAPSHOT_DOMAIN_TAG;
 
@@ -250,6 +252,16 @@ mod tests {
                 DISASTER_AUTH_DOMAIN_TAG,
                 "prudent-disaster-auth-v1\0",
                 "bc75c3379e342a661cfff013317d6af1fd6a8097b86e30e3b8ca3e5c65e482fd",
+            ),
+            (
+                ROOT_ANNOUNCEMENT_DOMAIN_TAG,
+                "prudent-root-announcement-v1\0",
+                "b8c465c8daeda19cb07ad27022b86d32d7c550e86e8be50ddeb939c58e921016",
+            ),
+            (
+                PEER_ADVERTISEMENT_DOMAIN_TAG,
+                "prudent-peer-advertisement-v1\0",
+                "ddb5b260355200844012eb1ee547f13d544c657cf91876bf1aca28a12a7c20d3",
             ),
         ];
 

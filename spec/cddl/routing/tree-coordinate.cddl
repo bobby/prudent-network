@@ -1,0 +1,8 @@
+; TreeCoordinate per MESH_ROUTING.md §3.2 — Phase 2B.0 / ADR-0041.
+
+tree_coordinate = {
+  "v":                      1,
+  "root_pubkey_thumbprint": bstr .size 32,
+  "root_sequence":          uint .size 8,
+  "path":                   [* uint]   ; each entry ≤ u16::MAX, length ≤ MAX_TREE_DEPTH (32)
+}

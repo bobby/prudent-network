@@ -1,0 +1,20 @@
+; RootAnnouncement per MESH_ROUTING.md §3.4 — Phase 2B.0 / ADR-0041.
+; Wrapped in HybridEnvelope44; signing input is
+; SHA-256(b"prudent-root-announcement-v1\0" ‖ u32_be(len) ‖ payload).
+
+keyset = {
+  "ed25519": bstr .size 32,
+  "mldsa":   bstr .size 1312,
+  "x25519":  bstr .size 32,
+  "mlkem":   bstr .size 1184
+}
+
+root_announcement = {
+  "v":                      1,
+  "type":                   "root_announcement",
+  "root_pubkey_thumbprint": bstr .size 32,
+  "root_keyset":            keyset,
+  "root_sequence":          uint .size 8,
+  "announced_at":           uint .size 8,
+  "epoch_id":               bstr .size 16
+}

@@ -1,0 +1,29 @@
+; PeerAdvertisement per MESH_ROUTING.md §3.3 — Phase 2B.0 / ADR-0041.
+; Wrapped in HybridEnvelope44; signing input is
+; SHA-256(b"prudent-peer-advertisement-v1\0" ‖ u32_be(len) ‖ payload).
+
+keyset = {
+  "ed25519": bstr .size 32,
+  "mldsa":   bstr .size 1312,
+  "x25519":  bstr .size 32,
+  "mlkem":   bstr .size 1184
+}
+
+tree_coordinate = {
+  "v":                      1,
+  "root_pubkey_thumbprint": bstr .size 32,
+  "root_sequence":          uint .size 8,
+  "path":                   [* uint]
+}
+
+peer_advertisement = {
+  "v":                      1,
+  "type":                   "peer_advertisement",
+  "node_pubkey_thumbprint": bstr .size 32,
+  "node_keyset":            keyset,
+  "node_address":           bstr .size 16,
+  "tree_coord":             tree_coordinate,
+  "neighbor_count":         uint .size 4,
+  "uptime_ms":              uint .size 8,
+  "advertised_at":          uint .size 8
+}
