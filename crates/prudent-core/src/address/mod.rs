@@ -42,9 +42,7 @@ pub mod iid;
 pub mod mode;
 pub mod orchidv2;
 
-pub use cga::{
-    verify_cga_sec, CgaCounter, CgaSec, CGA_HASH2_PREFIX_BITS_PER_SEC, CGA_SEC_MAX,
-};
+pub use cga::{verify_cga_sec, CgaCounter, CgaSec, CGA_HASH2_PREFIX_BITS_PER_SEC, CGA_SEC_MAX};
 pub use error::AddressError;
 pub use iid::{
     derive_address_rfc4193, derive_iid_rfc4193, Ipv6Address, Ipv6Iid, NetworkGid,

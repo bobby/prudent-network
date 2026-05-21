@@ -187,7 +187,11 @@ mod tests {
         let text = render(&r);
         let lines: Vec<&str> = text.lines().collect();
         // 7 metrics × 3 lines (HELP + TYPE + value) = 21 lines minimum.
-        assert!(lines.len() >= 21, "expected ≥ 21 lines, got {}", lines.len());
+        assert!(
+            lines.len() >= 21,
+            "expected ≥ 21 lines, got {}",
+            lines.len()
+        );
         // No empty lines (Prometheus accepts them but our emitter
         // shouldn't produce any).
         for (i, line) in lines.iter().enumerate() {

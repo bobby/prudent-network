@@ -26,17 +26,12 @@ use prudent_core::routing::{
 
 const T0: u64 = 1_700_000_000_000;
 
-const TREE_COORD_SEEDS: [[u8; 32]; 5] = [
-    [0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32],
-];
+const TREE_COORD_SEEDS: [[u8; 32]; 5] =
+    [[0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32]];
 
-const ROOT_SEEDS: [[u8; 32]; 5] = [
-    [0xB0; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xB4; 32],
-];
+const ROOT_SEEDS: [[u8; 32]; 5] = [[0xB0; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xB4; 32]];
 
-const PEER_SEEDS: [[u8; 32]; 5] = [
-    [0xC0; 32], [0xC1; 32], [0xC2; 32], [0xC3; 32], [0xC4; 32],
-];
+const PEER_SEEDS: [[u8; 32]; 5] = [[0xC0; 32], [0xC1; 32], [0xC2; 32], [0xC3; 32], [0xC4; 32]];
 
 fn main() {
     let positive_dir = Path::new("spec/vectors/routing/positive");
@@ -54,11 +49,11 @@ fn main() {
 
 fn write_positive_tree_coordinates(dir: &Path) {
     let paths: [Vec<u16>; 5] = [
-        vec![],                              // root coordinate
-        vec![3],                             // depth 1
-        vec![3, 1, 4],                       // depth 3
-        vec![1, 2, 3, 4, 5, 6, 7, 8],        // depth 8
-        (0..32u16).collect(),                // at MAX_TREE_DEPTH boundary
+        vec![],                       // root coordinate
+        vec![3],                      // depth 1
+        vec![3, 1, 4],                // depth 3
+        vec![1, 2, 3, 4, 5, 6, 7, 8], // depth 8
+        (0..32u16).collect(),         // at MAX_TREE_DEPTH boundary
     ];
     for (i, seed) in TREE_COORD_SEEDS.iter().enumerate() {
         let (root_ks, _) = derive_keyset_from_seed(*seed);
@@ -126,7 +121,11 @@ fn write_positive_peer_advertisements(dir: &Path) {
             signature: sig,
         };
         let bytes = env.encode().expect("encode envelope");
-        write_bytes(dir, &format!("peer-advertisement-{:03}.cbor", i + 1), &bytes);
+        write_bytes(
+            dir,
+            &format!("peer-advertisement-{:03}.cbor", i + 1),
+            &bytes,
+        );
     }
 }
 
@@ -147,10 +146,7 @@ fn write_negative_vectors(dir: &Path) {
         };
         let bytes = ra.encode_payload();
         // Decode → mutate type field → re-encode.
-        let mut decoded_map = match CBOR::try_from_data(&bytes)
-            .expect("decode")
-            .into_case()
-        {
+        let mut decoded_map = match CBOR::try_from_data(&bytes).expect("decode").into_case() {
             dcbor::CBORCase::Map(m) => m,
             _ => panic!("not a map"),
         };

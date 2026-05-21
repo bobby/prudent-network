@@ -78,7 +78,11 @@ fn positive_rfc4193_vectors_re_derive_byte_identically() {
     for vector in ADDR_POSITIVE_RFC4193 {
         let bytes = load_vector(vector).expect("vector load");
         let map = open_map(&bytes);
-        assert_eq!(extract_string(&map, "mode"), "rfc4193", "mode mismatch [{vector}]");
+        assert_eq!(
+            extract_string(&map, "mode"),
+            "rfc4193",
+            "mode mismatch [{vector}]"
+        );
         let seed = extract_bytes(&map, "seed");
         let gid_bytes = extract_bytes(&map, "gid");
         let expected = extract_bytes(&map, "expected_address");
@@ -95,7 +99,11 @@ fn positive_orchidv2_vectors_re_derive_byte_identically() {
     for vector in ADDR_POSITIVE_ORCHIDV2 {
         let bytes = load_vector(vector).expect("vector load");
         let map = open_map(&bytes);
-        assert_eq!(extract_string(&map, "mode"), "orchidv2", "mode mismatch [{vector}]");
+        assert_eq!(
+            extract_string(&map, "mode"),
+            "orchidv2",
+            "mode mismatch [{vector}]"
+        );
         let seed = extract_bytes(&map, "seed");
         let cid_bytes = extract_bytes(&map, "context_id");
         let expected = extract_bytes(&map, "expected_address");
@@ -239,20 +247,32 @@ fn l15_cross_binding_holds_against_phase_1d_member_vc_corpus() {
         // ORCHIDv2 derive.
         let orchid = derive_address_orchidv2(test_cid, &vc.subject_keys)
             .unwrap_or_else(|e| panic!("orchidv2 derive [{vector}]: {e:?}"));
-        assert_eq!(orchid.as_bytes()[0], 0x20, "orchidv2 prefix byte 0 [{vector}]");
-        assert_eq!(orchid.as_bytes()[1], 0x01, "orchidv2 prefix byte 1 [{vector}]");
+        assert_eq!(
+            orchid.as_bytes()[0],
+            0x20,
+            "orchidv2 prefix byte 0 [{vector}]"
+        );
+        assert_eq!(
+            orchid.as_bytes()[1],
+            0x01,
+            "orchidv2 prefix byte 1 [{vector}]"
+        );
         // L15 stability: re-clone the keyset and re-derive — must
         // match byte-for-byte. (Defends against accidental
         // ordering / clone drift inside KeySetBytes.)
         let ks_clone = vc.subject_keys.clone();
         assert_bytes_eq(
             rfc.as_bytes(),
-            derive_address_rfc4193(test_gid, &ks_clone).unwrap().as_bytes(),
+            derive_address_rfc4193(test_gid, &ks_clone)
+                .unwrap()
+                .as_bytes(),
             &format!("{vector} rfc4193 re-derive"),
         );
         assert_bytes_eq(
             orchid.as_bytes(),
-            derive_address_orchidv2(test_cid, &ks_clone).unwrap().as_bytes(),
+            derive_address_orchidv2(test_cid, &ks_clone)
+                .unwrap()
+                .as_bytes(),
             &format!("{vector} orchidv2 re-derive"),
         );
     }

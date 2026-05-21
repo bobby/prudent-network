@@ -46,6 +46,4 @@ pub mod error;
 pub mod issuer;
 
 pub use error::FederationGroupIssueError;
-pub use issuer::{
-    build_federation_group, FederationGroupIssuanceInput, IssuedFederationGroup,
-};
+pub use issuer::{build_federation_group, FederationGroupIssuanceInput, IssuedFederationGroup};

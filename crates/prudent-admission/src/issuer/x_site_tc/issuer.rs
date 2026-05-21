@@ -16,7 +16,7 @@
 //!    requires re-issuing the X-Site TC. This is the federation-side
 //!    analogue of the L15 cross-protocol pubkey binding.
 //! 3. Caller computes the Rekor v2 [`InclusionProof`] separately
-//!    (the [`prudent_admission::transparency`] client handles
+//!    (the `prudent_admission::transparency` client handles
 //!    submission + proof retrieval) and threads it through here. The
 //!    issuer does NOT touch the transparency log itself — that
 //!    keeps this function pure + no-I/O and lets the caller stage
@@ -25,6 +25,7 @@
 //!    - **L8 subset**: `recognised_capabilities ⊆ issuer_parent_caps`
 //!    - **No self-issued TC**: `issuer != subject`
 //!    - **Positive validity window**: `valid_until > valid_from`
+//!
 //!    Any failure returns a discriminated [`XSiteTCIssueError`] BEFORE
 //!    any hybrid signature is computed (so a misconfigured caller
 //!    doesn't burn ML-DSA cycles).
@@ -42,11 +43,11 @@
 //! SHA-256'd into a 32-byte digest that `sign_hybrid_44` then signs.
 //! Mirrors the [`prudent_core::credentials::offer_signing_input`]
 //! pattern used by `OfflineCredentialOffer`. The verifier-side
-//! [`prudent_admission::verifier::chain`] walker calls the same
+//! `prudent_admission::verifier::chain` walker calls the same
 //! helper on the envelope's payload to recompute the signing input.
 
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::capability::ScopeSet;
+use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{
     x_site_tc_signing_input, DidUri, InclusionProof, StatusListRef, XSiteTC,
 };
@@ -231,11 +232,8 @@ mod tests {
             issuer_parent_caps: parent,
             valid_from,
             valid_until,
-            status_list_ref: StatusListRef::new(
-                "https://site-a.example/tc-status/0.cbor",
-                0,
-            )
-            .unwrap(),
+            status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0)
+                .unwrap(),
             transparency_proof: locked_proof(),
         }
     }
@@ -284,8 +282,7 @@ mod tests {
     fn l8_subset_violation_rejects_with_extra_count() {
         let (_issuer_ks, secrets) = issuer_secrets();
         // `admission.officer` is NOT in issuer_caps() — overreach.
-        let recognised =
-            ScopeSet::from_strings(["mesh.peer", "admission.officer"]).unwrap();
+        let recognised = ScopeSet::from_strings(["mesh.peer", "admission.officer"]).unwrap();
         let input = make_input(
             recognised,
             issuer_caps(),

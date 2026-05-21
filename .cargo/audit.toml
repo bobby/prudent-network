@@ -1,0 +1,23 @@
+# cargo-audit configuration for Prudent.
+#
+# Mirrors the `[advisories] ignore = [...]` list in `deny.toml` so
+# both tools share one source of truth. Every entry below MUST also
+# appear in `deny.toml`; the rationale lives there.
+#
+# Reference: ADR-0001 §"License-audit posture".
+
+[advisories]
+ignore = [
+    # rustls-webpki vulnerabilities (sigstore reqwest 0.11 stack)
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    # Unmaintained-crate warnings — all transitive, no safe upgrade.
+    "RUSTSEC-2021-0127",  # serde_cbor
+    "RUSTSEC-2024-0370",  # proc-macro-error
+    "RUSTSEC-2024-0388",  # derivative
+    "RUSTSEC-2024-0436",  # paste
+    "RUSTSEC-2025-0134",  # rustls-pemfile
+    "RUSTSEC-2025-0141",  # bincode
+    "RUSTSEC-2026-0002",  # lru IterMut (we don't call IterMut)
+]

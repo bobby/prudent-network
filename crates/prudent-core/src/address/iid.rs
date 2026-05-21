@@ -98,10 +98,7 @@ fn hkdf_salt(gid: NetworkGid) -> Vec<u8> {
 ///
 /// Returns `AddressError::KeysetLengthMismatch` if any of the
 /// four pubkeys has the wrong length (L7).
-pub fn derive_iid_rfc4193(
-    gid: NetworkGid,
-    keyset: &KeySetBytes,
-) -> Result<Ipv6Iid, AddressError> {
+pub fn derive_iid_rfc4193(gid: NetworkGid, keyset: &KeySetBytes) -> Result<Ipv6Iid, AddressError> {
     let ikm = four_pubkey_ikm(
         &keyset.ed25519,
         &keyset.mldsa,

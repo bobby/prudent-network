@@ -97,19 +97,18 @@ impl PeerAdvertisement {
             });
         }
 
-        let node_pubkey_thumbprint =
-            extract_bytes32(&map, "node_pubkey_thumbprint").map_err(RoutingWireError::Credential)?;
+        let node_pubkey_thumbprint = extract_bytes32(&map, "node_pubkey_thumbprint")
+            .map_err(RoutingWireError::Credential)?;
         let node_keyset = decode_keyset_field_named(&map, "node_keyset")?;
-        let addr_bytes =
-            extract_bytes32_to_fixed16(&map, "node_address")?;
+        let addr_bytes = extract_bytes32_to_fixed16(&map, "node_address")?;
         let node_address = Ipv6Address::new(addr_bytes);
 
         // Nested `tree_coord` map.
-        let coord_cbor = map.get::<&str, CBOR>("tree_coord").ok_or_else(|| {
-            RoutingWireError::Credential(crate::credentials::CredentialError::MissingField(
-                "tree_coord",
-            ))
-        })?;
+        let coord_cbor =
+            map.get::<&str, CBOR>("tree_coord")
+                .ok_or(RoutingWireError::Credential(
+                    crate::credentials::CredentialError::MissingField("tree_coord"),
+                ))?;
         let coord_map = match coord_cbor.into_case() {
             CBORCase::Map(m) => m,
             _ => {
@@ -122,13 +121,12 @@ impl PeerAdvertisement {
 
         let neighbor_count_u64 =
             extract_u64(&map, "neighbor_count").map_err(RoutingWireError::Credential)?;
-        let neighbor_count: u32 =
-            neighbor_count_u64.try_into().map_err(|_| {
-                RoutingWireError::Credential(crate::credentials::CredentialError::WrongField {
-                    field: "neighbor_count",
-                    reason: "exceeds u32 range",
-                })
-            })?;
+        let neighbor_count: u32 = neighbor_count_u64.try_into().map_err(|_| {
+            RoutingWireError::Credential(crate::credentials::CredentialError::WrongField {
+                field: "neighbor_count",
+                reason: "exceeds u32 range",
+            })
+        })?;
         let uptime_ms = extract_u64(&map, "uptime_ms").map_err(RoutingWireError::Credential)?;
         let advertised_at =
             extract_u64(&map, "advertised_at").map_err(RoutingWireError::Credential)?;
@@ -148,7 +146,11 @@ impl PeerAdvertisement {
         let mut map = Map::new();
         map.insert("v", 1u64);
         map.insert("type", "peer_advertisement".to_string());
-        insert_bytes(&mut map, "node_pubkey_thumbprint", &self.node_pubkey_thumbprint);
+        insert_bytes(
+            &mut map,
+            "node_pubkey_thumbprint",
+            &self.node_pubkey_thumbprint,
+        );
         map.insert("node_keyset", keyset_to_map(&self.node_keyset));
         insert_bytes(&mut map, "node_address", self.node_address.as_bytes());
         map.insert("tree_coord", self.tree_coord.to_map());

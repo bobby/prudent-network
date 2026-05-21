@@ -130,11 +130,13 @@ impl Verifier {
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
         let officer_set_digest =
             prudent_core::disaster::disaster_officer_set_signing_input(&signed_officer_set.payload);
-        verify_ed25519(&ed_pk, &officer_set_digest, &signed_officer_set.signature).map_err(|e| {
-            VerifierError::DisasterOfficerSetSigFailed(
-                prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
-            )
-        })?;
+        verify_ed25519(&ed_pk, &officer_set_digest, &signed_officer_set.signature).map_err(
+            |e| {
+                VerifierError::DisasterOfficerSetSigFailed(
+                    prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
+                )
+            },
+        )?;
         let officer_set = DisasterOfficerSet::decode_from_envelope(signed_officer_set)
             .map_err(VerifierError::DisasterQuorumFailed)?;
         if officer_set.site_did != auth.site_did {

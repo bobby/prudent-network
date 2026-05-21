@@ -25,13 +25,7 @@ use prudent_core::address::{
 };
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
-const RFC4193_SEEDS: [[u8; 32]; 5] = [
-    [0xA0; 32],
-    [0xA1; 32],
-    [0xA2; 32],
-    [0xA3; 32],
-    [0xA4; 32],
-];
+const RFC4193_SEEDS: [[u8; 32]; 5] = [[0xA0; 32], [0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32]];
 
 const RFC4193_GIDS: [[u8; 5]; 5] = [
     [0xCA, 0xFE, 0xBA, 0xBE, 0x01],
@@ -41,21 +35,10 @@ const RFC4193_GIDS: [[u8; 5]; 5] = [
     [0xFE, 0xED, 0xC0, 0xDE, 0x99],
 ];
 
-const ORCHIDV2_SEEDS: [[u8; 32]; 5] = [
-    [0xB0; 32],
-    [0xB1; 32],
-    [0xB2; 32],
-    [0xB3; 32],
-    [0xB4; 32],
-];
+const ORCHIDV2_SEEDS: [[u8; 32]; 5] = [[0xB0; 32], [0xB1; 32], [0xB2; 32], [0xB3; 32], [0xB4; 32]];
 
-const ORCHIDV2_CONTEXT_IDS: [[u8; 16]; 5] = [
-    [0xC1; 16],
-    [0xC2; 16],
-    [0xC3; 16],
-    [0xC4; 16],
-    [0xC5; 16],
-];
+const ORCHIDV2_CONTEXT_IDS: [[u8; 16]; 5] =
+    [[0xC1; 16], [0xC2; 16], [0xC3; 16], [0xC4; 16], [0xC5; 16]];
 
 fn main() {
     let positive_dir = Path::new("spec/vectors/address/positive");
@@ -81,7 +64,10 @@ fn write_positive_rfc4193(dir: &Path) {
         map.insert("mode", "rfc4193".to_string());
         map.insert("seed", ByteString::from(seed.as_slice()));
         map.insert("gid", ByteString::from(gid_bytes.as_slice()));
-        map.insert("expected_address", ByteString::from(addr.as_bytes().as_slice()));
+        map.insert(
+            "expected_address",
+            ByteString::from(addr.as_bytes().as_slice()),
+        );
         write_vector(dir, &format!("rfc4193-{:03}.cbor", i + 1), map);
     }
 }
@@ -101,7 +87,10 @@ fn write_positive_orchidv2(dir: &Path) {
         map.insert("mode", "orchidv2".to_string());
         map.insert("seed", ByteString::from(seed.as_slice()));
         map.insert("context_id", ByteString::from(cid_bytes.as_slice()));
-        map.insert("expected_address", ByteString::from(addr.as_bytes().as_slice()));
+        map.insert(
+            "expected_address",
+            ByteString::from(addr.as_bytes().as_slice()),
+        );
         write_vector(dir, &format!("orchidv2-{:03}.cbor", i + 1), map);
     }
 }

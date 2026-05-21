@@ -94,9 +94,7 @@ pub fn four_pubkey_ikm(
     x25519: &[u8],
     mlkem: &[u8],
 ) -> Result<Vec<u8>, ThumbprintError> {
-    use super::thumbprint::{
-        PubkeySlot, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN,
-    };
+    use super::thumbprint::{PubkeySlot, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
     if ed25519.len() != ED25519_PUBKEY_LEN {
         return Err(ThumbprintError::WrongLength {
             which: PubkeySlot::Ed25519,

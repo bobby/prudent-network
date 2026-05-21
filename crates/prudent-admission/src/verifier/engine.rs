@@ -315,8 +315,7 @@ impl Verifier {
         // failures are surfaced as `IssuerPubkeysUnauthenticated` per
         // L11 — "we don't recognise these keys" is structurally
         // distinct from "the math didn't add up."
-        let signing_input =
-            prudent_core::credentials::member_vc_signing_input(&envelope.payload);
+        let signing_input = prudent_core::credentials::member_vc_signing_input(&envelope.payload);
         verify_hybrid_44_bytes(
             &issuer_pubkeys.ed25519,
             &issuer_pubkeys.mldsa,
@@ -523,9 +522,9 @@ impl Verifier {
         // Verify over the L25 domain-separated signing input (ADR-0038).
         let signing_input = prudent_core::credentials::rac_signing_input(&env.payload);
         prudent_core::crypto::primitives::verify_ed25519(&pk, &signing_input, &env.signature)
-            .map_err(|e| VerifierError::CoseSign1(
-                prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
-            ))?;
+            .map_err(|e| {
+                VerifierError::CoseSign1(prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e))
+            })?;
         Ok(rac)
     }
 

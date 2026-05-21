@@ -81,8 +81,7 @@ fn assert_envelope_roundtrip_hybrid44(vector: &str) -> HybridEnvelope44 {
     let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
     let re_encoded = env.encode().expect("re-encode envelope");
     assert_bytes_eq(&re_encoded, &bytes, vector);
-    roundtrip_check(&bytes)
-        .unwrap_or_else(|e| panic!("dCBOR canonicality failed [{vector}]: {e}"));
+    roundtrip_check(&bytes).unwrap_or_else(|e| panic!("dCBOR canonicality failed [{vector}]: {e}"));
     env
 }
 
@@ -91,8 +90,7 @@ fn assert_envelope_roundtrip_ed25519(vector: &str) -> Ed25519Envelope {
     let env = Ed25519Envelope::decode(&bytes).expect("decode envelope");
     let re_encoded = env.encode().expect("re-encode envelope");
     assert_bytes_eq(&re_encoded, &bytes, vector);
-    roundtrip_check(&bytes)
-        .unwrap_or_else(|e| panic!("dCBOR canonicality failed [{vector}]: {e}"));
+    roundtrip_check(&bytes).unwrap_or_else(|e| panic!("dCBOR canonicality failed [{vector}]: {e}"));
     env
 }
 
@@ -180,8 +178,7 @@ fn positive_rac_round_trips_and_verifies() {
         // RAC's Ed25519 sig is over the L25 domain-separated signing
         // input (ADR-0038) — `rac_signing_input(&payload)`.
         let (ed_pk, _) = issuer_pubkeys_for(&rac.issuer_did);
-        let signing_input =
-            prudent_core::credentials::rac_signing_input(&env.payload);
+        let signing_input = prudent_core::credentials::rac_signing_input(&env.payload);
         verify_ed25519(&ed_pk, &signing_input, &env.signature)
             .unwrap_or_else(|e| panic!("RAC Ed25519 verify failed [{vector}]: {e:?}"));
     }
@@ -193,8 +190,8 @@ fn positive_rac_round_trips_and_verifies() {
 fn positive_offline_offer_round_trips_and_verifies() {
     for vector in CRED_POSITIVE_OFFLINE_OFFER_ALL {
         let env = assert_envelope_roundtrip_ed25519(vector);
-        let offer =
-            OfflineCredentialOffer::decode_from_envelope(&env).expect("decode OfflineCredentialOffer");
+        let offer = OfflineCredentialOffer::decode_from_envelope(&env)
+            .expect("decode OfflineCredentialOffer");
         let re_payload = offer.encode_payload();
         assert_bytes_eq(&re_payload, &env.payload, vector);
         // Offline offer signs the domain-separated digest, NOT the
@@ -298,8 +295,7 @@ fn negative_expired_temporal_fg_001_decodes_well_formed() {
 
 fn ml_dsa_pk_from_bytes(bytes: &[u8]) -> ml_dsa::VerifyingKey<ml_dsa::MlDsa44> {
     use ml_dsa::EncodedVerifyingKey;
-    let encoded: &EncodedVerifyingKey<ml_dsa::MlDsa44> = bytes
-        .try_into()
-        .expect("ML-DSA-44 verifying-key length");
+    let encoded: &EncodedVerifyingKey<ml_dsa::MlDsa44> =
+        bytes.try_into().expect("ML-DSA-44 verifying-key length");
     ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(encoded)
 }

@@ -91,10 +91,7 @@ impl MetricsServer {
     /// `0.0.0.0:9090` for a public bind, `127.0.0.1:9090` for a
     /// localhost bind (operator-managed scrape), or `127.0.0.1:0`
     /// in tests to let the OS pick a port.
-    pub async fn bind(
-        addr: SocketAddr,
-        registry: Arc<MetricsRegistry>,
-    ) -> io::Result<Self> {
+    pub async fn bind(addr: SocketAddr, registry: Arc<MetricsRegistry>) -> io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         Ok(Self { listener, registry })
     }
@@ -162,7 +159,10 @@ async fn handle_connection(
             }
             buf.extend_from_slice(&tmp[..n]);
             if buf.len() > MAX_REQUEST_BYTES {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "request too large"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "request too large",
+                ));
             }
             if buf.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
@@ -174,7 +174,10 @@ async fn handle_connection(
         Ok(Ok(())) => {}
         Ok(Err(e)) => return Err(e),
         Err(_elapsed) => {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "request read timed out"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request read timed out",
+            ));
         }
     }
 
@@ -306,9 +309,7 @@ mod tests {
 
     async fn raw_get(addr: SocketAddr, path: &str) -> (String, String) {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
-        let req = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        );
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).await.expect("write req");
         stream.shutdown().await.ok();
         let mut buf = String::new();
@@ -361,7 +362,10 @@ mod tests {
         AsyncReadExt::read_to_string(&mut stream, &mut buf)
             .await
             .expect("read");
-        assert!(buf.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"), "got {buf}");
+        assert!(
+            buf.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+            "got {buf}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

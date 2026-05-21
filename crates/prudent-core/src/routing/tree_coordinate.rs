@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use dcbor::{Map, CBOR};
 
 use super::error::RoutingWireError;
-use crate::credentials::{extract_protocol_version, extract_bytes32, extract_u64, insert_bytes};
+use crate::credentials::{extract_bytes32, extract_protocol_version, extract_u64, insert_bytes};
 
 /// Maximum depth of a tree coordinate (`path` length). 32 levels at
 /// branching factor 8 ≈ 8³² ≈ 10²⁹ nodes — well above any operational
@@ -74,7 +74,8 @@ impl TreeCoordinate {
 
         let root_pubkey_thumbprint =
             extract_bytes32(map, "root_pubkey_thumbprint").map_err(RoutingWireError::Credential)?;
-        let root_sequence = extract_u64(map, "root_sequence").map_err(RoutingWireError::Credential)?;
+        let root_sequence =
+            extract_u64(map, "root_sequence").map_err(RoutingWireError::Credential)?;
 
         // `path` decodes as `Vec<u64>`; each entry validated to fit
         // in u16. Length cap is MAX_TREE_DEPTH.
@@ -84,9 +85,7 @@ impl TreeCoordinate {
                     crate::credentials::CredentialError::MissingField("path"),
                 ),
                 Some(_) => RoutingWireError::Credential(
-                    crate::credentials::CredentialError::Dcbor(alloc::format!(
-                        "field `path`: {e}"
-                    )),
+                    crate::credentials::CredentialError::Dcbor(alloc::format!("field `path`: {e}")),
                 ),
             }
         })?;
@@ -114,7 +113,11 @@ impl TreeCoordinate {
     pub(crate) fn to_map(&self) -> Map {
         let mut map = Map::new();
         map.insert("v", 1u64);
-        insert_bytes(&mut map, "root_pubkey_thumbprint", &self.root_pubkey_thumbprint);
+        insert_bytes(
+            &mut map,
+            "root_pubkey_thumbprint",
+            &self.root_pubkey_thumbprint,
+        );
         map.insert("root_sequence", self.root_sequence);
         // Encode `path` as `Vec<u64>` for canonical dCBOR.
         let path_u64: Vec<u64> = self.path.iter().map(|&p| p as u64).collect();
@@ -191,7 +194,10 @@ mod tests {
         let err = TreeCoordinate::decode_payload(&bytes).expect_err("must reject");
         assert!(matches!(
             err,
-            RoutingWireError::PortNumberOutOfRange { index: 0, value: 70_000 }
+            RoutingWireError::PortNumberOutOfRange {
+                index: 0,
+                value: 70_000
+            }
         ));
     }
 }

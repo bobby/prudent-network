@@ -97,8 +97,10 @@ impl RootAnnouncement {
         let root_pubkey_thumbprint = extract_bytes32(&map, "root_pubkey_thumbprint")
             .map_err(RoutingWireError::Credential)?;
         let root_keyset = decode_keyset_field(&map)?;
-        let root_sequence = extract_u64(&map, "root_sequence").map_err(RoutingWireError::Credential)?;
-        let announced_at = extract_u64(&map, "announced_at").map_err(RoutingWireError::Credential)?;
+        let root_sequence =
+            extract_u64(&map, "root_sequence").map_err(RoutingWireError::Credential)?;
+        let announced_at =
+            extract_u64(&map, "announced_at").map_err(RoutingWireError::Credential)?;
         let epoch_id = extract_bytes16(&map, "epoch_id").map_err(RoutingWireError::Credential)?;
 
         Ok(Self {
@@ -114,7 +116,11 @@ impl RootAnnouncement {
         let mut map = Map::new();
         map.insert("v", 1u64);
         map.insert("type", "root_announcement".to_string());
-        insert_bytes(&mut map, "root_pubkey_thumbprint", &self.root_pubkey_thumbprint);
+        insert_bytes(
+            &mut map,
+            "root_pubkey_thumbprint",
+            &self.root_pubkey_thumbprint,
+        );
         map.insert("root_keyset", keyset_to_map(&self.root_keyset));
         map.insert("root_sequence", self.root_sequence);
         map.insert("announced_at", self.announced_at);
@@ -149,9 +155,9 @@ pub(super) fn decode_keyset_field_named(
     use dcbor::CBORCase;
     let cbor = map
         .get::<&str, CBOR>(field)
-        .ok_or_else(|| {
-            RoutingWireError::Credential(crate::credentials::CredentialError::MissingField(field))
-        })?;
+        .ok_or(RoutingWireError::Credential(
+            crate::credentials::CredentialError::MissingField(field),
+        ))?;
     let inner = match cbor.into_case() {
         CBORCase::Map(m) => m,
         _ => {

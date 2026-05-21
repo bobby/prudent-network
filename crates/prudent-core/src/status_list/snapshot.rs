@@ -212,7 +212,7 @@ pub const STATUS_SNAPSHOT_DOMAIN_TAG: &[u8] = b"prudent-status-snapshot-v1\0";
 /// The hash input is
 /// `STATUS_SNAPSHOT_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
 ///
-/// Both the signer ([`prudent_admission::operations::snapshot_signer`])
+/// Both the signer (`prudent_admission::operations::snapshot_signer`)
 /// and every verifier path call this helper so the signing input is
 /// byte-identical on both sides.
 pub fn status_snapshot_signing_input(canonical_payload: &[u8]) -> [u8; 32] {

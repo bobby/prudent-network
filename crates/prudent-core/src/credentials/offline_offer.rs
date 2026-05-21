@@ -354,7 +354,6 @@ mod tests {
         let domain_sig = sign_ed25519(&sks.ed25519, &digest);
         assert!(verify_ed25519(&ks.ed25519, &digest, &bare_sig).is_err());
         assert!(verify_ed25519(&ks.ed25519, &payload, &domain_sig).is_err());
-        verify_ed25519(&ks.ed25519, &digest, &domain_sig)
-            .expect("matched pair verifies");
+        verify_ed25519(&ks.ed25519, &digest, &domain_sig).expect("matched pair verifies");
     }
 }

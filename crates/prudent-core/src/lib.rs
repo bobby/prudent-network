@@ -79,14 +79,14 @@ pub mod codec;
 #[cfg(feature = "crypto")]
 pub mod credentials;
 #[cfg(feature = "crypto")]
-pub mod routing;
-#[cfg(feature = "crypto")]
 pub mod crypto;
 #[cfg(feature = "crypto")]
 pub mod disaster;
 pub mod identity;
 #[cfg(feature = "crypto")]
 pub mod reaffirmation;
+#[cfg(feature = "crypto")]
+pub mod routing;
 // `status_list` needs `std::io` via `flate2` (gzip-compressed
 // bitstring per W3C BSL 2025 + ADMISSION.md §3.3). Gate by `std` to
 // preserve the embedded `cargo check -p prudent-core

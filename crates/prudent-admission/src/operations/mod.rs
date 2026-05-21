@@ -3,10 +3,10 @@
 //! Houses Site-operator-side helpers that are neither part of the
 //! issuance flow nor part of the verifier state machine:
 //!
-//! - [`snapshot_signer`] — daily-signing automation for the
+//! - `snapshot_signer` — daily-signing automation for the
 //!   `StatusSnapshot` artifact per `ADMISSION.md §8.1`. **Phase
 //!   1D.4 / ADR-0035.**
-//! - [`metrics`] — typed operator counters + Prometheus text-format
+//! - `metrics` — typed operator counters + Prometheus text-format
 //!   `/metrics` HTTP scrape endpoint per `ROADMAP §5.1` "basic
 //!   operator dashboard." **Phase 1D.5 / ADR-0036.**
 

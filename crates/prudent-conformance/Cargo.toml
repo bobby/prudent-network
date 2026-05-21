@@ -4,6 +4,7 @@ version     = "0.1.0"
 edition     = "2021"
 rust-version = "1.89"
 license     = "Apache-2.0"
+publish     = false
 description = "Vector loader + byte-equality harness for Prudent. Hosts the L5 locked-vector enforcement (per-primitive byte-exact test vectors) and the L6 enumerated-case coverage. Pulls the pqcrypto-* PQClean FFI as a second-implementation oracle for ML-DSA / ML-KEM byte interop. Scaffolds language-agnostic vector loading so the eventual reference-impl-go workspace can hook in without crate-level changes."
 
 [lib]

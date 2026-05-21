@@ -4,6 +4,7 @@ version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.89"
 license      = "Apache-2.0"
+publish      = false
 description  = "Prudent admission-layer control plane: credential verifier state machine, OID4VCI issuer, Rekor v2 transparency-log client, did:web resolver, and consumer-agent drivers (Nebula / Yggdrasil / MeshCore / Tor). Phase 1A lands the verifier core + transparency client + did:web resolver per ROADMAP §5.1; issuer (Phase 1B), agents (Phase 1C), and federation (Phase 1D) modules land in later batches."
 
 [lib]

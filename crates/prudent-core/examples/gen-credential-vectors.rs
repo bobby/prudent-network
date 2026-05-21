@@ -24,12 +24,12 @@ use std::fs;
 use std::path::Path;
 
 use prudent_core::capability::ScopeSet;
+use prudent_core::credentials::offline_offer::offer_signing_input;
 use prudent_core::credentials::{
     capability_delta_signing_input, federation_group_signing_input, member_vc_signing_input,
     x_site_tc_signing_input, CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC,
     OfflineCredentialOffer, Rac, StatusListRef, SthRef, XSiteTC,
 };
-use prudent_core::credentials::offline_offer::offer_signing_input;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
@@ -170,8 +170,8 @@ fn write_positive_member_vcs(dir: &Path) {
         12345,
         65536,
         &[
-            [0x10; 32], [0x11; 32], [0x12; 32], [0x13; 32],
-            [0x14; 32], [0x15; 32], [0x16; 32], [0x17; 32],
+            [0x10; 32], [0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32], [0x16; 32],
+            [0x17; 32],
         ],
     );
     // 005 — third issuer, single scope, mid-window.
@@ -322,7 +322,11 @@ fn write_positive_x_site_tcs(dir: &Path) {
     let (_c_ks, c_sks) = derive_keyset_from_seed(SEED_ISSUER_C);
 
     let subjects = [
-        ("did:web:peer-001.example", SEED_XSITE_SUBJ_001, vec!["mesh.peer"]),
+        (
+            "did:web:peer-001.example",
+            SEED_XSITE_SUBJ_001,
+            vec!["mesh.peer"],
+        ),
         (
             "did:web:peer-002.example",
             SEED_XSITE_SUBJ_002,
@@ -392,7 +396,10 @@ fn write_positive_x_site_tcs(dir: &Path) {
             valid_from,
             valid_until: valid_from + 2 * ONE_YEAR_MS,
             status_list_ref: StatusListRef::new(
-                format!("https://{}/tc-status/0.cbor", issuer.as_str().strip_prefix("did:web:").unwrap()),
+                format!(
+                    "https://{}/tc-status/0.cbor",
+                    issuer.as_str().strip_prefix("did:web:").unwrap()
+                ),
                 i as u32,
             )
             .unwrap(),
@@ -420,7 +427,11 @@ fn write_positive_federation_groups(dir: &Path) {
     let groups: [(&str, Vec<&str>, Vec<&str>, u64); 5] = [
         (
             "federation-group-001.cbor",
-            vec!["did:web:m1.example", "did:web:m2.example", "did:web:m3.example"],
+            vec![
+                "did:web:m1.example",
+                "did:web:m2.example",
+                "did:web:m3.example",
+            ],
             vec!["mesh.peer"],
             T0,
         ),
@@ -463,10 +474,7 @@ fn write_positive_federation_groups(dir: &Path) {
     for (i, (name, members, scopes, valid_from)) in groups.iter().enumerate() {
         let group = FederationGroup {
             group_id: vc_id_from_seed([0x80u8 + i as u8; 32]),
-            member_sites: members
-                .iter()
-                .map(|s| DidUri::new(*s).unwrap())
-                .collect(),
+            member_sites: members.iter().map(|s| DidUri::new(*s).unwrap()).collect(),
             unified_capabilities: ScopeSet::from_strings(scopes.iter().copied()).unwrap(),
             valid_from: *valid_from,
             valid_until: *valid_from + ONE_YEAR_MS,
@@ -488,6 +496,7 @@ fn write_positive_federation_groups(dir: &Path) {
 
 // --- positive capability-delta --------------------------------------------
 
+#[allow(clippy::type_complexity)]
 fn write_positive_capability_deltas(dir: &Path) {
     let issuer_a = DidUri::new("did:web:site-a.example").unwrap();
     let (_ks, sks) = derive_keyset_from_seed(SEED_ISSUER_A);
@@ -596,11 +605,8 @@ fn write_positive_offline_offers(dir: &Path) {
             capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            status_list_ref: StatusListRef::new(
-                "https://site-a.example/status/0.cbor",
-                42,
-            )
-            .unwrap(),
+            status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 42)
+                .unwrap(),
             transparency_proof: locked_inclusion_proof(100, &[[0xAA; 32], [0xBB; 32]], T0),
         };
         let payload = vc.encode_payload();
@@ -634,9 +640,11 @@ fn write_positive_offline_offers(dir: &Path) {
 // --- negative member-vc ---------------------------------------------------
 
 fn write_negative_member_vcs(dir: &Path) {
-    use prudent_core::codec::cose::{build_cose_sign_for_tests, COSE_ALG_ED25519,
-        COSE_ALG_HYBRID_ED25519_MLDSA44, COSE_ALG_MLDSA44};
     use coset::CborSerializable;
+    use prudent_core::codec::cose::{
+        build_cose_sign_for_tests, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
+        COSE_ALG_MLDSA44,
+    };
 
     let issuer = DidUri::new("did:web:site-a.example").unwrap();
     let (_issuer_ks, issuer_sks) = derive_keyset_from_seed(SEED_NEG_ISSUER);
@@ -685,8 +693,7 @@ fn write_negative_member_vcs(dir: &Path) {
         let mut vc = baseline_vc.clone();
         // Flip the thumbprint to all-0xFF so it can't match the
         // keyset SHA-256.
-        vc.subject_pubkey_thumbprint =
-            prudent_core::identity::PubkeyThumbprint([0xFF; 32]);
+        vc.subject_pubkey_thumbprint = prudent_core::identity::PubkeyThumbprint([0xFF; 32]);
         let payload2 = vc.encode_payload();
         let digest2 = member_vc_signing_input(&payload2);
         let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
@@ -699,9 +706,11 @@ fn write_negative_member_vcs(dir: &Path) {
 // --- negative x-site-tc ---------------------------------------------------
 
 fn write_negative_x_site_tcs(dir: &Path) {
-    use prudent_core::codec::cose::{build_cose_sign_for_tests, COSE_ALG_ED25519,
-        COSE_ALG_HYBRID_ED25519_MLDSA44, COSE_ALG_MLDSA44};
     use coset::CborSerializable;
+    use prudent_core::codec::cose::{
+        build_cose_sign_for_tests, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
+        COSE_ALG_MLDSA44,
+    };
 
     let issuer = DidUri::new("did:web:site-a.example").unwrap();
     let subject = DidUri::new("did:web:peer-neg.example").unwrap();
@@ -716,11 +725,7 @@ fn write_negative_x_site_tcs(dir: &Path) {
         recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: T0,
         valid_until: T0 + 2 * ONE_YEAR_MS,
-        status_list_ref: StatusListRef::new(
-            "https://site-a.example/tc-status/0.cbor",
-            0,
-        )
-        .unwrap(),
+        status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0).unwrap(),
         transparency_proof: locked_inclusion_proof(9999, &[[0x9F; 32]], T0),
     };
     let payload = tc.encode_payload();
@@ -770,9 +775,7 @@ fn write_negative_federation_groups(dir: &Path) {
     // 001 — temporal: valid_until in the past.
     let group = FederationGroup {
         group_id: [0xF0; 16],
-        member_sites: vec![
-            DidUri::new("did:web:m-expired.example").unwrap(),
-        ],
+        member_sites: vec![DidUri::new("did:web:m-expired.example").unwrap()],
         unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: T0 - 2 * ONE_YEAR_MS,
         valid_until: T0 - 1,
@@ -831,8 +834,7 @@ fn canonical_baseline_vc(issuer: &DidUri, subj_seed: [u8; 32]) -> MemberVC {
         capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: T0,
         valid_until: T0 + ONE_YEAR_MS,
-        status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 1)
-            .unwrap(),
+        status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 1).unwrap(),
         transparency_proof: locked_inclusion_proof(1, &[[0xA1; 32]], T0),
     }
 }

@@ -4,6 +4,23 @@
 
 [licenses]
 # Hard-allow list. Anything outside this set fails the check.
+#
+# Per ADR-0001: "Apache-2.0-compatible only". The additions below were
+# admitted by the Phase 2 dependency audit (transitive via sigstore /
+# ssi / json-ld-core / icu_*):
+#
+# - `MPL-2.0` / `MPL-2.0+` — Mozilla Public License 2.0. File-level
+#   weak-copyleft; Apache-2.0-compatible when the dependency is used
+#   as-published (not modified). bitmaps + webpki-roots are pulled
+#   transitively at the library boundary.
+# - `CC0-1.0` — public-domain equivalent. Permissive; from
+#   `constant_time_eq` (transitively via ssi).
+# - `CDLA-Permissive-2.0` — Linux Foundation permissive data license.
+#   From `webpki-roots` (Mozilla CA bundle distribution licence).
+# - `Zlib` — permissive, similar to MIT. From `foldhash` (transitive
+#   hashbrown dep).
+# - `Unicode-3.0` — successor to Unicode-DFS-2016 (now superseded by
+#   Unicode's v3 license, same posture).
 allow = [
     "Apache-2.0",
     "MIT",
@@ -12,17 +29,52 @@ allow = [
     "BSD-2-Clause-Patent",
     "ISC",
     "Unicode-DFS-2016",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "Zlib",
 ]
 confidence-threshold = 0.93
 
 [advisories]
-# Default advisory denylist posture: deny known-vulnerable, allow ignored
-# (Phase 0 has no ignores yet). Yanked crates surface as warnings.
+# Yanked crates surface as warnings.
 yanked = "warn"
+
+# The ignore list is for advisories that are tracked + accepted: the
+# affected dep is transitively pulled via sigstore / ssi and the
+# upstream fix needs both crates to release a compatible update.
+# Track resolution in the relevant ADR or as a follow-up; this list is
+# revisited per PR.
+ignore = [
+    # rustls-webpki vulnerabilities — pulled via sigstore's reqwest
+    # 0.11 stack. Upstream is migrating to rustls-webpki 0.103+; the
+    # sigstore / signed-note crate family hasn't ratified the bump
+    # yet. Risk surface is the Rekor HTTPS client path (not on every
+    # admission-layer code path); operators using Rekor SHOULD wait
+    # for the next sigstore patch.
+    "RUSTSEC-2026-0098",  # Name constraints for URI names
+    "RUSTSEC-2026-0099",  # Name constraints w/ wildcard names
+    "RUSTSEC-2026-0104",  # Reachable panic in CRL parsing
+    # Unmaintained-crate warnings. All transitive via sigstore / ssi
+    # (or, for `lru`, our LRU cache use in did_resolver and the
+    # discovery bundle cache). No safe upgrades available.
+    "RUSTSEC-2021-0127",  # serde_cbor (ssi/json-ld stack)
+    "RUSTSEC-2024-0370",  # proc-macro-error (transitive macro deps)
+    "RUSTSEC-2024-0388",  # derivative (transitive macro deps)
+    "RUSTSEC-2024-0436",  # paste (transitive macro deps)
+    "RUSTSEC-2025-0134",  # rustls-pemfile (reqwest 0.11 stack)
+    "RUSTSEC-2025-0141",  # bincode (madsim stack)
+    "RUSTSEC-2026-0002",  # lru IterMut Stacked Borrows — we don't
+                          # call IterMut on the LRU caches.
+]
 
 [bans]
 multiple-versions = "allow"  # rand_core 0.6 / 0.10 split is real and tracked
 wildcards = "deny"
+# Workspace path deps (`{ path = "..." }`) look like wildcards to
+# cargo-deny — exempt them so intra-workspace wiring isn't flagged.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

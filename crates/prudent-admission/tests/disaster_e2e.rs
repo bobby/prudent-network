@@ -119,8 +119,7 @@ fn sign_officer_set_envelope(
 ) -> Ed25519Envelope {
     // Sign the L25 domain-separated signing input (ADR-0038).
     let payload = set.encode_payload();
-    let signing_input =
-        prudent_core::disaster::disaster_officer_set_signing_input(&payload);
+    let signing_input = prudent_core::disaster::disaster_officer_set_signing_input(&payload);
     let signature = sign_ed25519(site_ed25519_sk, &signing_input);
     Ed25519Envelope { payload, signature }
 }

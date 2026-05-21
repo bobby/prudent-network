@@ -36,8 +36,8 @@ pub const RAC_DOMAIN_TAG: &[u8] = b"prudent-rac-v1\0";
 ///
 /// Layout: `RAC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`
 /// (see [`domain_separated_digest`] for the shared discipline).
-/// Both the issuer ([`prudent_admission::issuer::rac`]) and the
-/// verifier ([`prudent_admission::verifier::engine::verify_rac`])
+/// Both the issuer (`prudent_admission::issuer::rac`) and the
+/// verifier (`prudent_admission::verifier::engine::verify_rac`)
 /// call this helper so the signing input is byte-identical on both
 /// sides.
 pub fn rac_signing_input(canonical_payload: &[u8]) -> [u8; 32] {

@@ -97,7 +97,11 @@ pub struct SnapshotSigner {
 impl SnapshotSigner {
     /// Construct with the default 24-hour interval.
     pub fn new(issuer_did: DidUri, ed25519_signing_key: SigningKey) -> Self {
-        Self::with_interval(issuer_did, ed25519_signing_key, DEFAULT_SNAPSHOT_INTERVAL_MS)
+        Self::with_interval(
+            issuer_did,
+            ed25519_signing_key,
+            DEFAULT_SNAPSHOT_INTERVAL_MS,
+        )
     }
 
     /// Construct with a custom interval (useful in tests + for Sites
@@ -494,8 +498,7 @@ mod tests {
         for _ in 0..N {
             let s = signer.clone();
             handles.push(tokio::spawn(async move {
-                s.maybe_sign(sample_buckets(), vec![], T0)
-                    .expect("caps ok")
+                s.maybe_sign(sample_buckets(), vec![], T0).expect("caps ok")
             }));
         }
         let mut signed: usize = 0;

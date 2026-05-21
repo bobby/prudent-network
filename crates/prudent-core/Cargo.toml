@@ -4,6 +4,7 @@ version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.89"
 license      = "Apache-2.0"
+publish      = false
 description  = "Algorithms, primitives, and wire types for Prudent — the no-I/O algorithm-and-types layer consumed by both prudent-admission and prudent-mesh. Owns the four-pubkey hybrid identity (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768) and the PubkeyThumbprint that anchors PROTOCOLS §4.1 cross-protocol binding (lesson L15)."
 
 [lib]

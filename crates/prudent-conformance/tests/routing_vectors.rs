@@ -70,8 +70,13 @@ fn positive_root_announcement_round_trips_and_verifies() {
         // L25 signature verify.
         let (root_ks, _) = derive_keyset_from_seed(*seed);
         let signing_input = root_announcement_signing_input(&env.payload);
-        verify_hybrid_44(&root_ks.ed25519, &root_ks.mldsa, &signing_input, &env.signature)
-            .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
+        verify_hybrid_44(
+            &root_ks.ed25519,
+            &root_ks.mldsa,
+            &signing_input,
+            &env.signature,
+        )
+        .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
 }
 
@@ -88,15 +93,20 @@ fn positive_peer_advertisement_round_trips_and_verifies() {
         // L25 signature verify.
         let (node_ks, _) = derive_keyset_from_seed(*seed);
         let signing_input = peer_advertisement_signing_input(&env.payload);
-        verify_hybrid_44(&node_ks.ed25519, &node_ks.mldsa, &signing_input, &env.signature)
-            .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
+        verify_hybrid_44(
+            &node_ks.ed25519,
+            &node_ks.mldsa,
+            &signing_input,
+            &env.signature,
+        )
+        .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
 }
 
 #[test]
 fn negative_wrong_type_discriminator_rejects() {
-    let bytes = load_vector("routing/negative/wrong-type-discriminator-001.cbor")
-        .expect("vector load");
+    let bytes =
+        load_vector("routing/negative/wrong-type-discriminator-001.cbor").expect("vector load");
     // The fixture is a RootAnnouncement-shaped payload labelled
     // "peer_advertisement". RootAnnouncement decoder rejects with
     // WrongTypeDiscriminator { expected: "root_announcement", .. };

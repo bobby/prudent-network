@@ -1,20 +1,20 @@
 //! Push/pull X-Site TC chain discovery (ADR-0034, Phase 1D.3).
 //!
 //! Given a target Site DID + a set of trusted-root Sites + a
-//! [`BundleFetcher`], assemble a chain of [`XSiteTC`](prudent_core::credentials::XSiteTC)
+//! `BundleFetcher`, assemble a chain of `XSiteTC`
 //! envelopes connecting the federation graph from a trusted root to
 //! the target. The result is a `Vec<ChainLink>` that
-//! [`crate::verifier::chain::walk_chain`] validates end-to-end
+//! `crate::verifier::chain::walk_chain` validates end-to-end
 //! (signatures, L8 subset, temporal, composition continuity).
 //!
 //! # Surface
 //!
-//! - [`bundle`] — re-exports [`prudent_core::credentials::XSiteTrustBundle`]
+//! - `bundle` — re-exports `prudent_core::credentials::XSiteTrustBundle`
 //!   for ergonomic access from this module's call sites.
-//! - [`engine::discover_chain`] — the BFS algorithm.
-//! - [`fetcher::BundleFetcher`] — narrow trait, async `fetch(&DidUri)`.
-//! - [`fetcher::InMemoryBundleFetcher`] — test-side fixture.
-//! - [`error::DiscoveryError`] — discriminated rejections (L11).
+//! - `engine::discover_chain` — the BFS algorithm.
+//! - `fetcher::BundleFetcher` — narrow trait, async `fetch(&DidUri)`.
+//! - `fetcher::InMemoryBundleFetcher` — test-side fixture.
+//! - `error::DiscoveryError` — discriminated rejections (L11).
 //!
 //! # Trust model
 //!
@@ -28,20 +28,20 @@
 //!
 //! # Bounds (L7)
 //!
-//! - [`engine::MAX_DISCOVERY_FETCHES`] — 64 bundle fetches per call.
-//! - [`crate::verifier::chain::MAX_CHAIN_HOPS`] — 32 chain depth cap.
-//! - [`prudent_core::credentials::x_site_trust_bundle::MAX_BUNDLE_PAYLOAD`] — 1 MiB / bundle.
-//! - [`prudent_core::credentials::x_site_trust_bundle::MAX_TCS_PER_BUNDLE`] — 64 envelopes / bundle.
+//! - `engine::MAX_DISCOVERY_FETCHES` — 64 bundle fetches per call.
+//! - `crate::verifier::chain::MAX_CHAIN_HOPS` — 32 chain depth cap.
+//! - `prudent_core::credentials::x_site_trust_bundle::MAX_BUNDLE_PAYLOAD` — 1 MiB / bundle.
+//! - `prudent_core::credentials::x_site_trust_bundle::MAX_TCS_PER_BUNDLE` — 64 envelopes / bundle.
 //!
 //! Cycle detection via a per-call `HashSet<DidUri>` of visited Site
 //! DIDs.
 //!
 //! # HTTPS implementation
 //!
-//! Phase 1D.3 ships the trait + [`fetcher::InMemoryBundleFetcher`]
+//! Phase 1D.3 ships the trait + `fetcher::InMemoryBundleFetcher`
 //! only. A reqwest-based `HttpBundleFetcher` lands in the next
 //! sub-batch, mirroring the
-//! [`crate::did_resolver::DidResolver`] pattern (HTTPS-only,
+//! `crate::did_resolver::DidResolver` pattern (HTTPS-only,
 //! 64 KiB body cap, LRU cache 24h nominal / 30d Disaster Mode).
 
 pub mod bundle {

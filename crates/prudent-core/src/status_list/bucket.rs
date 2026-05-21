@@ -284,7 +284,7 @@ fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {
 /// L25 domain-separation tag for [`StatusListBucket`] signing
 /// (ADR-0038, closing ADR-0035 §"Open issues" item 1). The Site root
 /// Ed25519 key signs the bucket envelopes the
-/// [`prudent_admission::verifier::status::SignedStatusProvider`]
+/// `prudent_admission::verifier::status::SignedStatusProvider`
 /// path verifies; that signing input MUST carry an explicit
 /// `prudent-status-list-bucket-v1` tag.
 pub const STATUS_LIST_BUCKET_DOMAIN_TAG: &[u8] = b"prudent-status-list-bucket-v1\0";
@@ -296,7 +296,7 @@ pub const STATUS_LIST_BUCKET_DOMAIN_TAG: &[u8] = b"prudent-status-list-bucket-v1
 /// `STATUS_LIST_BUCKET_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
 /// canonical_payload`. Both the future production bucket signer and
 /// the existing
-/// [`prudent_admission::verifier::status::SignedStatusProvider::fetch`]
+/// `prudent_admission::verifier::status::SignedStatusProvider::fetch`
 /// verifier path call this helper so the signing input is
 /// byte-identical on both sides.
 pub fn status_list_bucket_signing_input(canonical_payload: &[u8]) -> [u8; 32] {

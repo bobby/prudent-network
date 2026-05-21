@@ -234,6 +234,7 @@ mod tests {
 
     /// Issue a TC `issuer_did` recognising `subject_did` with the
     /// supplied scope. Returns the canonical envelope bytes.
+    #[allow(clippy::too_many_arguments)]
     fn mint_tc_bytes(
         issuer_did: &str,
         subject_did: &str,
@@ -253,8 +254,7 @@ mod tests {
             issuer_parent_caps: parent_scope,
             valid_from,
             valid_until,
-            status_list_ref: StatusListRef::new("https://x.example/tc-status/0.cbor", 0)
-                .unwrap(),
+            status_list_ref: StatusListRef::new("https://x.example/tc-status/0.cbor", 0).unwrap(),
             transparency_proof: locked_proof(),
         };
         let issued = build_x_site_tc(input, issuer_secrets).expect("issue TC");

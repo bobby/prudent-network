@@ -12,7 +12,7 @@
 //!
 //! 1. **HTTPS** — the bundle URL is published in the Site's
 //!    `did:web` DID Document; cert-bound fetch authenticates the host.
-//! 2. **Per-TC signatures** — each [`HybridEnvelope44`] bytes entry
+//! 2. **Per-TC signatures** — each `HybridEnvelope44` bytes entry
 //!    is individually hybrid-signed by its issuer Site and verified
 //!    through `prudent_admission::verifier::chain::walk_chain` after
 //!    discovery assembles a chain. A substituted bundle that swaps
@@ -30,7 +30,7 @@
 //!   discovery + decoder memory)
 //! - Each TC envelope's bytes are length-checked at decode time
 //!   via the dcbor byte-string cap; the BFS engine re-decodes them
-//!   through [`HybridEnvelope44::decode`] which applies its own L7
+//!   through `HybridEnvelope44::decode` which applies its own L7
 //!   discipline (`COSE_Sign` cap).
 
 use alloc::string::ToString;
@@ -70,7 +70,7 @@ pub struct XSiteTrustBundle {
     /// The Site publishing the bundle (matches the `did:web` host the
     /// bundle was fetched from per the resolver's authenticity check).
     pub issuer: DidUri,
-    /// Raw bytes of each [`HybridEnvelope44`] this Site has issued.
+    /// Raw bytes of each `HybridEnvelope44` this Site has issued.
     /// Discovery iterates these without enforcing ordering; the
     /// downstream chain walker re-decodes them.
     pub tcs: Vec<Vec<u8>>,
@@ -99,11 +99,12 @@ impl XSiteTrustBundle {
         let published_at = extract_u64(&map, "published_at")?;
 
         // tcs: [* bstr]
-        let raw_tcs: Vec<ByteString> = map
-            .extract::<&str, Vec<ByteString>>("tcs")
-            .map_err(|e| match map.get::<&str, CBOR>("tcs") {
-                None => CredentialError::MissingField("tcs"),
-                Some(_) => CredentialError::Dcbor(alloc::format!("field `tcs`: {e}")),
+        let raw_tcs: Vec<ByteString> =
+            map.extract::<&str, Vec<ByteString>>("tcs").map_err(|e| {
+                match map.get::<&str, CBOR>("tcs") {
+                    None => CredentialError::MissingField("tcs"),
+                    Some(_) => CredentialError::Dcbor(alloc::format!("field `tcs`: {e}")),
+                }
             })?;
         if raw_tcs.len() > MAX_TCS_PER_BUNDLE {
             return Err(CredentialError::TooManyBundleTcs(raw_tcs.len()));

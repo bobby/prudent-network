@@ -222,8 +222,7 @@ mod tests {
             site: decoded.issuer.clone(),
             root_pubkeys: (&admin_ks).into(),
         }];
-        let member_claim_scope =
-            ScopeSet::from_strings(["mesh.peer", "admission.member"]).unwrap();
+        let member_claim_scope = ScopeSet::from_strings(["mesh.peer", "admission.member"]).unwrap();
         let effective = expand_groups(
             &DidUri::new("did:web:a.example").unwrap(),
             &member_claim_scope,
@@ -331,8 +330,7 @@ mod tests {
             valid_until: T0 + ONE_YEAR_MS,
             transparency_proof: locked_proof(),
         };
-        let issued =
-            build_federation_group(input, &secrets).expect("admin-as-member is legal");
+        let issued = build_federation_group(input, &secrets).expect("admin-as-member is legal");
         assert_eq!(issued.group.member_sites.len(), 2);
         assert_eq!(issued.group.member_sites[0], admin_did);
     }

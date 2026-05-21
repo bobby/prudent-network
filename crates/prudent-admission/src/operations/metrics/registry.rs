@@ -131,16 +131,14 @@ impl MetricsRegistry {
     /// the [`crate::discovery::BundleFetcher`] HTTPS impl (and
     /// optionally from tests) once per attempted bundle fetch.
     pub fn inc_discovery_fetch(&self) {
-        self.discovery_fetches_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.discovery_fetches_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Increment the `snapshot_signings_total` counter. Call from
     /// the [`super::super::snapshot_signer::SnapshotSigner`]
     /// `maybe_sign` / `force_sign` paths after a successful sign.
     pub fn inc_snapshot_signing(&self) {
-        self.snapshot_signings_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.snapshot_signings_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Increment the `scrape_errors_total` counter. Called by the
@@ -159,7 +157,8 @@ impl MetricsRegistry {
     /// Set the Disaster Mode gauge. Call from the disaster
     /// declaration / resume / clear transitions.
     pub fn set_disaster_mode(&self, state: DisasterModeState) {
-        self.disaster_mode_state.store(state as u8, Ordering::Relaxed);
+        self.disaster_mode_state
+            .store(state as u8, Ordering::Relaxed);
     }
 
     // --- read-side accessors for the format emitter + tests ---
