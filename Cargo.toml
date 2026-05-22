@@ -92,12 +92,24 @@ quinn             = { version = "0.11.9", default-features = false, features = [
 # moves the hybrid group to the head of the default group list — we
 # also pin the group set explicitly in the prudent-mesh `tls` module.
 rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
-# `rcgen` is the placeholder self-signed-cert builder used by the
-# Phase 2C.2 handshake test fixture (`prudent-mesh tls` module). It
-# is dev-only — Phase 2C.3 lands the production hybrid
-# Ed25519 + ML-DSA-44 self-signed end-entity cert builder, at which
-# point rcgen drops out of the prudent-mesh test surface entirely.
+# `rcgen` builds the X.509 DER container for prudent-mesh's hybrid
+# self-signed end-entity cert (`prudent-mesh tls::cert` builder,
+# Phase 2C.3, ADR-0050). The cert's `SubjectPublicKeyInfo` is a
+# dedicated TLS Ed25519 keypair (separate from the long-term hybrid
+# identity, per the L25 reasoning in ADR-0050); five custom extensions
+# carry the long-term four-pubkey set + the hybrid delegation
+# signature that cryptographically binds the dedicated TLS key into
+# the long-term identity. rcgen has been ergonomic enough for both
+# building and was tractable to vet given the project's vendor-light
+# discipline; if a future review tightens the audit boundary further,
+# the `x509-cert` (RustCrypto) crate is the targeted replacement.
 rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
+# `x509-cert` parses the DER produced by rcgen on the verifier side
+# (the `prudent-mesh tls::verifier` module). RustCrypto org,
+# Apache-2.0 OR MIT, integrates with our existing `der` transitive
+# dependency. We use only the `std` feature; the `builder` feature is
+# off because rcgen handles the build side.
+x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
 tokio             = { version = "1.52",   default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 # E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency

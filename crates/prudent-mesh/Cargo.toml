@@ -43,6 +43,30 @@ rand_chacha = { workspace = true }
 # protocol version to TLS 1.3 only. The actual quinn glue lands in
 # Phase 2C.4; the rustls configs are self-contained pre-flight.
 rustls      = { workspace = true }
+# Phase 2C.3 (ADR-0050): the `tls::cert` builder uses rcgen to
+# produce the X.509 DER container; `tls::verifier` uses x509-cert to
+# parse it back. The cert's hybrid binding (four long-term pubkeys +
+# Ed25519+ML-DSA-44 delegation signature in custom extensions) is
+# computed by `prudent-core` primitives and embedded as opaque
+# bytes — neither rcgen nor x509-cert do hybrid crypto.
+rcgen       = { workspace = true }
+x509-cert   = { workspace = true }
+# `der` powers `tls::oid` (typed OID constants for the five custom
+# X.509 extensions Prudent uses); we get the typed `ObjectIdentifier`
+# rather than hand-rolling byte arrays. Pinned to `0.7` to match
+# `x509-cert 0.2.x`'s transitive dependency — newer `der 0.8` is in
+# our tree via `ml-dsa`/`ml-kem`, but those types are not interopable
+# with `x509-cert`'s 0.7-family API, so `tls/verifier.rs` uses 0.7.
+der         = { version = "0.7", default-features = false, features = ["std", "oid"] }
+# `ed25519-dalek` is consumed by `tls::cert` to derive the dedicated
+# TLS Ed25519 pubkey from the caller-supplied seed (the `KeyPair`
+# rcgen ultimately uses is loaded from PKCS#8 v1 DER built from the
+# same seed). Same workspace pin as prudent-core.
+ed25519-dalek = { workspace = true }
+# `time` is rcgen's `OffsetDateTime` type for the cert's not_before /
+# not_after fields; the builder converts caller-supplied UNIX seconds
+# to `OffsetDateTime`. Re-uses rcgen's transitive pin.
+time         = { version = "0.3", default-features = false, features = ["std"] }
 
 # `tokio` is cfg-split to match the prudent-admission + prudent-sim
 # pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the
@@ -53,14 +77,6 @@ tokio  = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "t
 [target.'cfg(madsim)'.dependencies]
 tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
 madsim = { workspace = true }
-
-[dev-dependencies]
-# Phase 2C.2 (ADR-0049): placeholder self-signed cert generator for
-# the rustls handshake conformance test fixture. Phase 2C.3 replaces
-# this with the production hybrid Ed25519 + ML-DSA-44 cert builder
-# under `prudent-core`; at that point rcgen drops out of the test
-# surface here.
-rcgen = { workspace = true }
 
 [target.'cfg(not(madsim))'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }

@@ -3549,6 +3549,8 @@ dependencies = [
 name = "prudent-mesh"
 version = "0.1.0"
 dependencies = [
+ "der 0.7.10",
+ "ed25519-dalek",
  "lru",
  "madsim",
  "madsim-tokio",
@@ -3558,8 +3560,10 @@ dependencies = [
  "rcgen",
  "rustls 0.23.40",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tracing",
+ "x509-cert",
 ]
 
 [[package]]

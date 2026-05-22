@@ -166,6 +166,7 @@ mod tests {
     /// ```
     #[test]
     fn project_wide_tag_and_length_prefix_pin() {
+        use crate::cert::TLS_CERT_DELEGATION_DOMAIN_TAG;
         use crate::credentials::capability_delta::CAPABILITY_DELTA_DOMAIN_TAG;
         use crate::credentials::federation_group::FEDERATION_GROUP_DOMAIN_TAG;
         use crate::credentials::member_vc::MEMBER_VC_DOMAIN_TAG;
@@ -262,6 +263,11 @@ mod tests {
                 PEER_ADVERTISEMENT_DOMAIN_TAG,
                 "prudent-peer-advertisement-v1\0",
                 "ddb5b260355200844012eb1ee547f13d544c657cf91876bf1aca28a12a7c20d3",
+            ),
+            (
+                TLS_CERT_DELEGATION_DOMAIN_TAG,
+                "prudent-mesh-tls-cert-delegation-v1\0",
+                "05ee54ff3c289f64036032c126fe0ee5e90af0f9114e40fb907c42a4937a13c1",
             ),
         ];
 

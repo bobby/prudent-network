@@ -75,6 +75,7 @@ extern crate alloc;
 
 pub mod address;
 pub mod capability;
+pub mod cert;
 pub mod clock;
 pub mod codec;
 #[cfg(feature = "crypto")]
