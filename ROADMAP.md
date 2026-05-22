@@ -300,12 +300,20 @@ Goal: deployable mesh routing without admission-layer integration. Per `PROTOCOL
 - Tier-aware peer selection policy from day one (L14) (ADR-0044)
 - **Gate (met):** 100-node madsim convergence in <60s (`tests/scale_100_node_ring.rs`); root-grinding detector fires on adversarial seed (`metrics::detector::tests::over_threshold_fires`); snake fallback exercised on coordinate-collision seed (`forward::tests::non_root_placeholder_skips_greedy_falls_through_to_snake`).
 
-**2C — Transport**
+**2C — Inter-peer link + user-facing IPv6 interface** (ADR-0047)
+
+Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction visible to applications. Applications see a normal IPv6 interface and use any IP-speaking software unmodified. This sub-phase ships both layers so the data plane is end-to-end functional at 2C close-out.
+
 - `prudent_mesh::quic` on `quinn` with TLS 1.3 hybrid handshake (X25519+ML-KEM-768)
 - Self-signed end-entity certificate with IPv6 address as Subject CN
 - Hybrid signature verification (Ed25519 + ML-DSA-44 both required)
 - Connection migration validated under simulated path flap
-- **Gate:** QUIC handshake transcripts in `spec/vectors/interop/` byte-match across Rust + Go; migration p99 < 2× steady-state RTT.
+- `prudent_mesh::tun` user-facing IPv6 interface (per `MESH_ROUTING §4.4`):
+  - Linux + macOS support in v1 (`tun-tap` / `utun` via `tun` crate); Windows (WinTUN) deferred
+  - Outbound: read IPv6 datagram from TUN → `pick_next_hop(dest_thumb)` → encap via QUIC datagram (RFC 9221) to next-hop peer
+  - Inbound: QUIC datagram → decap → forwarding decision: `Local` writes to TUN, `Forward` re-emits to next-hop
+  - Address-thumbprint reverse lookup against the local membership view (Phase 2D's anti-entropy grows the view; pre-2D, only direct-peer destinations resolve)
+- **Gate:** QUIC handshake transcripts in `spec/vectors/interop/` byte-match across Rust + Go; migration p99 < 2× steady-state RTT; end-to-end `ping6` between two TUN-attached Linux hosts wired via a 3-node mesh succeeds (apps see a normal IPv6 network).
 
 **2D — Anti-entropy and DoS**
 - `prudent_mesh::aem`: PinSketch (`minisketch-rs`) + Negentropy (via the separate `rbsr` crate)

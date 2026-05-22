@@ -252,8 +252,7 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
     let with_policy_decision = pick_next_hop_with_policy(&inputs, &policy);
 
     assert_eq!(
-        no_policy_decision,
-        with_policy_decision,
+        no_policy_decision, with_policy_decision,
         "policy-aware and deterministic paths must agree on a single-candidate (no-tie) input",
     );
     assert_eq!(

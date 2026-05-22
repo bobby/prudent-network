@@ -899,10 +899,7 @@ async fn handle_frame(
             // Snapshot the current root before stepping the state
             // machine so the grinding detector can distinguish a
             // root *change* from a same-root refresh.
-            let prev_root_thumb = s
-                .election
-                .current_root()
-                .map(|r| r.root_pubkey_thumbprint);
+            let prev_root_thumb = s.election.current_root().map(|r| r.root_pubkey_thumbprint);
 
             let witness = new_verified_root_announcement(&ann);
             let out = s

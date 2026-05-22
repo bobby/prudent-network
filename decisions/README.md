@@ -82,6 +82,7 @@ Sections (omit if N/A):
 | [0037](ADR-0037-phase-1d-closeout.md) | Phase 1D close-out + `ADMISSION.md` v0.9 publication (Phase 1D close-out) | Accepted | 2026-05-20 |
 | [0038](ADR-0038-l25-queue-closeout.md) | L25 queue close-out — `Rac` + `DisasterBatch` + `DisasterOfficerSet` + `StatusListBucket` signing inputs (post-1D follow-up) | Accepted | 2026-05-20 |
 | [0039](ADR-0039-address-module.md) | `prudent_core::address` — RFC 4193 + ORCHIDv2 + CGA Sec verify; shared `four_pubkey_ikm` helper; mesh-side L15 lock (Phase 2A.0) | Accepted | 2026-05-20 |
+| [0047](ADR-0047-ip-overlay-architecture.md) | Prudent Mesh is a Yggdrasil-class IP overlay; QUIC is the inter-peer link, not the application session abstraction — `MESH_ROUTING §4` rewrite + TUN integration added to Phase 2C (pre-2C clarification) | Accepted | 2026-05-22 |
 | [0046](ADR-0046-phase-2b-closeout.md) | Phase 2B (routing primitive) close-out — 100-node madsim convergence gate met; ADR-0041..ADR-0045 inventoried; deferred items routed to 2C+ (Phase 2B.5) | Accepted | 2026-05-22 |
 | [0045](ADR-0045-mesh-metrics-and-grinding-detector.md) | Mesh-runtime operator metrics (`MeshMetrics` + Prometheus text renderer) + per-root sliding-window root-grinding detector (alert at >10 re-elections/hour per `MESH_ROUTING §6.4`) (Phase 2B.4) | Accepted | 2026-05-22 |
 | [0044](ADR-0044-selection-policy-impls.md) | `SelectionPolicy` production impls (`RandomReachable`, `SignalStrengthTopK`) + `pick_next_hop_with_policy` + runner-side opt-in policy wiring (Phase 2B.3) | Accepted | 2026-05-22 |

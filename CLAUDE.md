@@ -232,7 +232,7 @@ Boundaries chosen deliberately. Future-session sessions: do not propose extendin
 - **No IPv6 multicast.** Group communication uses MLS (RFC 9420) at the application layer.
 - **No threshold-PQ signing.** Mis-issuance detection via transparency log replaces mis-issuance prevention via threshold cryptography until threshold ML-DSA standardises (2027–2029 estimate).
 - **No global trust root.** Federation is by mutual Cross-Site Trust Credentials, many-to-many.
-- **No custom session protocol on top of QUIC.** QUIC streams are the session abstraction.
+- **No custom session protocol on top of QUIC.** The mesh control plane uses QUIC streams + datagrams natively for inter-peer link traffic; we do not invent a new framing inside them. (QUIC is the *inter-peer link*, not the application-facing session abstraction — applications see a normal IPv6 interface per `MESH_ROUTING §4.4`. ADR-0047.)
 - **No source routing.** Each hop makes a local forwarding decision.
 - **No DHT-based bootstrap in v1.** Deferred to v2 once admission-layer maturity supports Sybil-resistant DHT participation.
 - **No claim on `fd00::/8` or `fc00::/8`.** Networks use their own pseudorandom `/48` per RFC 4193.

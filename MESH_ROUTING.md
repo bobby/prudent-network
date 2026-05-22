@@ -148,23 +148,58 @@ This concern was originally surfaced by the sim-actor Phase 0.B stub protocol (d
 
 ## 4. Transport
 
-### 4.1 QUIC with TLS 1.3 hybrid handshake
+Prudent Mesh is a **Yggdrasil-class IPv6 overlay**: applications see a normal IPv6 network and use any IP-speaking software unmodified (TCP, UDP, ICMPv6, SCTP, application-layer QUIC, anything). The mesh itself is two distinct layers:
 
-Sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **draft-ietf-tls-ecdhe-mlkem-04** (X25519 + ML-KEM-768). Authentication is the node's long-term hybrid Ed25519 + ML-DSA-44 signature, presented as a self-signed end-entity certificate whose Subject Common Name is the node's IPv6 address (per §2.1).
+1. **Inter-peer link** (§4.1–§4.2). Adjacent mesh peers communicate via authenticated, encrypted QUIC sessions. QUIC is the **link** abstraction between two directly-connected peers — not a session abstraction visible to applications.
+2. **User-facing IPv6 interface** (§4.4). The OS sees an ordinary IPv6 network interface (TUN-style). Outbound IPv6 packets are dispatched by the per-hop forwarding decision from §3.5; inbound packets from inter-peer links are injected into the TUN.
 
-**Why QUIC over Noise.** QUIC has shipping production stacks (quinn for Rust, msquic, ngtcp2, quiche); built-in connection migration which this protocol uses for multihoming; standard 0-RTT with documented replay properties; congestion control well-tuned for diverse link types.
+The forwarding decision (§3.5) consumes the inner IPv6 packet's destination address, looks up the corresponding `pubkey_thumbprint` in the local membership view (§2.1's address derivation gives both directions of the mapping), and picks the next-hop peer thumbprint. The encapsulated IPv6 payload then traverses the §4.1 QUIC link to that peer. Receivers decapsulate and either deliver locally (TUN injection) or forward (another §3.5 decision).
+
+### 4.1 QUIC with TLS 1.3 hybrid handshake (inter-peer link)
+
+Inter-peer sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **draft-ietf-tls-ecdhe-mlkem-04** (X25519 + ML-KEM-768). Authentication is the node's long-term hybrid Ed25519 + ML-DSA-44 signature, presented as a self-signed end-entity certificate whose Subject Common Name is the node's IPv6 address (per §2.1).
+
+**Why QUIC over Noise.** QUIC has shipping production stacks (`quinn` for Rust, msquic, ngtcp2, quiche); built-in connection migration which this protocol uses for multihoming; standard 0-RTT with documented replay properties; congestion control well-tuned for diverse link types.
 
 **Hybrid encoding follows draft-ietf-pquip-hybrid-signature-spectrums guidance.** Distinct IANA-allocated COSE/TLS algorithm identifiers — see *Prudent Protocols* for current and proposed codepoints. Verifiers MUST require both Ed25519 and ML-DSA-44 signatures to verify (stripping-attack defence). Single-signature acceptance is non-conformant.
 
+**Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221):
+
+- **Control frames** — the hybrid-signed `RootAnnouncement` and `PeerAdvertisement` envelopes from §3.2–§3.4. These are dropped on QUIC datagram size overflow (the receiver re-derives state from later announcements).
+- **Data frames** — encapsulated IPv6 datagrams forwarded under the §3.5 decision. Lossy by design: QUIC datagrams provide congestion control but not retransmit semantics, which matches IPv6's no-delivery-guarantee model. Applications above the mesh handle reliability the same way they would on any IP network (TCP retransmits, QUIC retransmits, etc.).
+
+QUIC streams (reliable, ordered) are reserved for control-plane traffic that needs delivery guarantees — e.g., the anti-entropy reconciliation flow in §6, where peers exchange PinSketch / Negentropy state. The mesh data plane stays datagram-based.
+
 ### 4.2 Connection migration handles multihoming and mobility
 
-A node with multiple physical interfaces (Wi-Fi + Ethernet + Starlink + WiFi HaLow) presents one IPv6 address. QUIC's path validation moves connections across interfaces under load or failure. **No custom multihoming layer.**
+A node with multiple physical interfaces (Wi-Fi + Ethernet + Starlink + WiFi HaLow) presents one IPv6 address (§2.1). QUIC's path validation moves inter-peer connections across interfaces under load or failure. **No custom multihoming layer.**
 
-### 4.3 What we explicitly do not specify
+### 4.3 What we explicitly do not specify at the inter-peer layer
 
-- **No custom session protocol on top of QUIC.** QUIC streams are the session abstraction.
-- **No SOCK_DGRAM transparency.** Applications wanting datagram semantics use QUIC datagrams (RFC 9221).
+- **No custom session protocol on top of QUIC.** The mesh control plane uses QUIC streams + datagrams natively; we do not invent a new framing inside them.
 - **No multicast.** IPv6 multicast over this overlay is deferred; group communication uses MLS (RFC 9420) at the application layer.
+
+### 4.4 User-facing IPv6 interface
+
+The OS sees a normal IPv6 interface (Linux: `tun` device via `/dev/net/tun`; macOS: `utun` via `SYS_CONTROL`; Windows: WinTUN per Wireguard's approach). Apps treat it as any other IPv6 network — they write IPv6 packets to a socket, the kernel routes through the TUN, the mesh handles per-hop delivery.
+
+**Outbound (host → mesh):**
+
+1. Application sends an IPv6 packet via its normal socket API.
+2. Kernel routes the packet to the TUN device (configured with the local node's `fd00::/8` ULA or operator-chosen `/48`).
+3. Mesh runtime reads the IPv6 datagram from the TUN.
+4. Mesh runtime calls the §3.5 forwarding decision: `pick_next_hop(dest_thumb)` where `dest_thumb` is reverse-derived from the destination IPv6 address (§2.1 derivation is invertible at the membership-state level).
+5. Encapsulate + send via the appropriate inter-peer QUIC datagram (§4.1).
+
+**Inbound (mesh → host):**
+
+1. Inter-peer QUIC datagram arrives; payload is an IPv6 datagram.
+2. Forwarding decision: `Local` → write to TUN; `Forward(peer)` → re-emit via §4.1 to next-hop.
+3. Kernel sees the inbound packet on the TUN and delivers it to the receiving socket.
+
+**Address-thumbprint mapping.** Step 4 above ("reverse-derive `dest_thumb` from the destination IPv6 address") depends on the local node's view of the membership state. A node forwards toward a destination it has heard advertised (via `PeerAdvertisement`, §3.3); destinations the local node has never heard about result in `ForwardingDecision::Drop` — same as any IP network's "no route to host". Anti-entropy (§6) reconciles membership across the mesh so the membership view density grows beyond direct-peer reach.
+
+**Stateless on the local mesh runtime.** The TUN integration carries no per-connection state — the mesh does not track TCP sessions, QUIC sessions, or anything above the IPv6 layer. Apps above the mesh handle their own session state; the mesh's job is per-hop IPv6 delivery and nothing more.
 
 ## 5. Bootstrap
 

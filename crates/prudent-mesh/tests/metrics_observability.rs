@@ -204,8 +204,7 @@ async fn runner_increments_load_bearing_metrics_under_normal_operation() {
         .map(|n| n.metrics.root_grinding_alerts_total())
         .sum();
     assert_eq!(
-        sum_grinding_alerts,
-        0,
+        sum_grinding_alerts, 0,
         "root-grinding alerts must not fire during normal ring operation \
          (same-root refreshes must not be observed by the grinding detector)",
     );
