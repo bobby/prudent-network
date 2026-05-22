@@ -127,6 +127,15 @@ pub struct RunnerConfig {
     /// `crate::peer::SignalStrengthTopK`, or any user-supplied
     /// impl). `None` keeps the deterministic baseline.
     pub policy: Option<Arc<dyn crate::peer::selection::SelectionPolicy>>,
+    /// Phase 2B.4 (ADR-0045): optional operator-metrics registry.
+    /// When `Some`, the runner increments typed counters at every
+    /// load-bearing decision point (election, forwarding, peer
+    /// table, rate-limit, grinding). When `None`, the runner
+    /// constructs a default registry and operators can read it
+    /// via [`TreeRunner::metrics`]. Either way, the metrics
+    /// `Arc<MeshMetrics>` is exposed on the runner so operator
+    /// dashboards can scrape it without taking the runner mutex.
+    pub metrics: Option<Arc<crate::metrics::MeshMetrics>>,
 }
 
 /// Snapshot the runner publishes via `watch::Sender`. Implements
@@ -272,6 +281,12 @@ struct RunnerState {
     /// Per-root sliding-window rate-limiter for accepted-and-
     /// flooded `RootAnnouncement`s (ADR-0042 §Implementation notes).
     root_ann_rate_limiter: RootAnnouncementRateLimiter,
+    /// Phase 2B.4 (ADR-0045): per-root re-election sliding-window
+    /// observer. Emits an operator alert (`tracing::warn!` +
+    /// `MeshMetrics::inc_root_grinding_alert`) when >10 re-elections
+    /// per hour for a single claimed root cross the threshold —
+    /// `MESH_ROUTING §6.4`.
+    grinding_detector: crate::metrics::RootGrindingDetector,
 }
 
 /// Production root-election runner. Implements
@@ -302,6 +317,10 @@ pub struct TreeRunner {
     /// [`pick_next_hop_with_policy`] so the policy tiebreaks among
     /// equidistant candidates.
     policy: Option<Arc<dyn crate::peer::selection::SelectionPolicy>>,
+    /// Phase 2B.4 (ADR-0045): typed operator-metrics counters.
+    /// Shared via `Arc` so external scrape endpoints can read the
+    /// counters without taking the runner mutex.
+    metrics: Arc<crate::metrics::MeshMetrics>,
 }
 
 impl Drop for TreeRunner {
@@ -343,6 +362,10 @@ impl TreeRunner {
             config,
         } = extra;
         let policy = config.policy.clone();
+        let metrics = config
+            .metrics
+            .clone()
+            .unwrap_or_else(crate::metrics::MeshMetrics::arc);
 
         let peer_table = PeerTable::arc();
         let state = Arc::new(Mutex::new(RunnerState {
@@ -360,6 +383,7 @@ impl TreeRunner {
             direct_peers: std::collections::BTreeSet::new(),
             peer_table: peer_table.clone(),
             root_ann_rate_limiter: RootAnnouncementRateLimiter::new(self_thumb),
+            grinding_detector: crate::metrics::RootGrindingDetector::new(self_thumb),
             secrets,
         }));
 
@@ -402,6 +426,7 @@ impl TreeRunner {
         let event_snapshot_tx = snapshot_tx.clone();
         let event_clock = config.clock.clone();
         let event_registry = registry.clone();
+        let event_metrics = metrics.clone();
         let event_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -435,6 +460,7 @@ impl TreeRunner {
                                         cap = MAX_DIRECT_PEERS,
                                         "tree runner: dropping PeerUp — direct-peer cap reached",
                                     );
+                                    event_metrics.inc_direct_peer_cap_dropped();
                                 } else {
                                     s.direct_peers.insert(p);
                                 }
@@ -450,6 +476,7 @@ impl TreeRunner {
                                     now,
                                     &event_snapshot_tx,
                                     &event_registry,
+                                    &event_metrics,
                                 ).await;
                             }
                         }
@@ -467,6 +494,7 @@ impl TreeRunner {
         let tick_mint = config.mint_nonce.clone();
         let tick_snapshot_tx = snapshot_tx.clone();
         let tick_registry = registry.clone();
+        let tick_metrics = metrics.clone();
         let tick_interval = config.tick_interval;
         let tick_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tick_interval);
@@ -487,12 +515,28 @@ impl TreeRunner {
                 let now = tick_clock.now_ms();
                 let nonce = (tick_mint)(now);
                 let mut s = tick_state.lock().await;
+                tick_metrics.inc_tick_elapsed();
                 let out = s.election.step(ElectionInput::Tick { nonce }, now);
                 match out {
                     ElectionOutput::InitiateReElection { epoch_id, .. } => {
                         // The state machine already installed `self`
                         // as current root; mint + sign + flood the
                         // announcement so peers learn about it.
+                        tick_metrics.inc_root_election_initiated();
+                        // Phase 2B.4 (ADR-0045): observe the
+                        // re-election in the grinding detector and
+                        // fire an operator alert if >10/hour for
+                        // this claimed root (self in this branch).
+                        let self_t = s.self_thumb;
+                        if s.grinding_detector.observe(self_t, now) {
+                            tracing::warn!(
+                                thumb = %self_thumb.short_hex(),
+                                claimed_root = %self_t.short_hex(),
+                                threshold = crate::metrics::MAX_REELECTIONS_PER_HOUR,
+                                "tree runner: root-grinding alert — >10 re-elections/hour for this root (MESH_ROUTING §6.4)",
+                            );
+                            tick_metrics.inc_root_grinding_alert();
+                        }
                         emit_root_announcement_for_current_root(
                             &mut s,
                             epoch_id,
@@ -537,6 +581,7 @@ impl TreeRunner {
                             ?rejection,
                             "tree runner: tick rejected (degenerate nonce or replay)",
                         );
+                        tick_metrics.inc_tick_rejected();
                     }
                     // `handle_tick` does not produce `Accepted` today.
                     // If a future variant introduces this path, fall
@@ -552,7 +597,7 @@ impl TreeRunner {
                 // gossip) stay populated. The advertisement
                 // carries our current `self_tree_coord` snapshot
                 // + signed via the L25 domain-tagged digest.
-                emit_peer_advertisement(&mut s, now, &tick_registry).await;
+                emit_peer_advertisement(&mut s, now, &tick_registry, &tick_metrics).await;
 
                 // Phase 2B.2 follow-up: actually invoke
                 // `prune_stale`. Without this, the peer table grows
@@ -565,6 +610,7 @@ impl TreeRunner {
                         pruned,
                         "tree runner: pruned stale peer table entries",
                     );
+                    tick_metrics.add_peer_table_stale_pruned(pruned as u64);
                 }
 
                 publish_snapshot(&s, &tick_snapshot_tx);
@@ -580,6 +626,7 @@ impl TreeRunner {
             self_thumb,
             state,
             policy,
+            metrics,
         }
     }
 
@@ -643,16 +690,58 @@ impl TreeRunner {
         // Phase 2B.3 (ADR-0044): when a policy is configured,
         // tiebreak greedy/snake equivalents via the policy. `None`
         // keeps the deterministic baseline (the 2B.2 behaviour).
-        match self.policy.as_ref() {
+        let decision = match self.policy.as_ref() {
             Some(p) => super::forward::pick_next_hop_with_policy(&inputs, p.as_ref()),
             None => pick_next_hop(&inputs),
+        };
+        // Phase 2B.4: record the forwarding outcome on the
+        // metrics surface. Snake-fallback detection: greedy
+        // engages iff `dest_coord` is known, both coordinates
+        // share a root, and self is not the placeholder. If any
+        // of those is false AND we returned a Forward, the
+        // decision came from snake (or, for the trivial direct-
+        // neighbour case, Step 2 short-circuited). Operators
+        // care about "how often does greedy fail to engage", so
+        // we count snake fallbacks specifically.
+        use crate::metrics::ForwardingOutcome;
+        match decision {
+            ForwardingDecision::Local => {
+                self.metrics.inc_forwarding(ForwardingOutcome::Local);
+            }
+            ForwardingDecision::Forward(_) => {
+                self.metrics.inc_forwarding(ForwardingOutcome::Forward);
+                let greedy_eligible = dest_coord.as_ref().is_some_and(|dc| {
+                    dc.root_pubkey_thumbprint == self_coord.root_pubkey_thumbprint
+                        && !(self_coord.path.is_empty()
+                            && self_coord.root_pubkey_thumbprint != self.self_thumb.0)
+                });
+                // Step 2 (direct-neighbour short-circuit) is the
+                // other "no greedy" path; we don't count it as
+                // snake fallback — it's structurally distinct.
+                let was_direct = candidates.iter().any(|c| c.thumb == dest_thumb);
+                if !greedy_eligible && !was_direct && inputs.dest_thumb != self.self_thumb {
+                    self.metrics.inc_forwarding_snake_fallback();
+                }
+            }
+            ForwardingDecision::Drop => {
+                self.metrics.inc_forwarding(ForwardingOutcome::Drop);
+            }
         }
+        decision
     }
 
     /// Borrow the underlying [`PeerTable`] (Phase 2B.2). Useful for
     /// diagnostics, operator metrics, and integration tests.
     pub fn peer_table(&self) -> Arc<PeerTable> {
         self.peer_table.clone()
+    }
+
+    /// Borrow the operator-metrics registry (Phase 2B.4 / ADR-0045).
+    /// Returns the `Arc<MeshMetrics>` the runner is incrementing;
+    /// operator scrape endpoints clone this `Arc` to read the
+    /// counters without taking the runner mutex.
+    pub fn metrics(&self) -> Arc<crate::metrics::MeshMetrics> {
+        self.metrics.clone()
     }
 
     /// Current snapshot.
@@ -766,6 +855,7 @@ async fn handle_frame(
     now_ms: u64,
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     registry: &TransportRegistry<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
 ) -> Result<(), ()> {
     match frame {
         RoutingFrame::RootAnn(env) => {
@@ -809,6 +899,58 @@ async fn handle_frame(
             let out = s
                 .election
                 .step(ElectionInput::RootAnnouncement(witness), now_ms);
+            // L11 + Phase 2B.4: record the accept-or-reject
+            // outcome on the metrics surface so operator
+            // dashboards see the election traffic shape.
+            match &out {
+                ElectionOutput::Accepted { .. } => {
+                    metrics.inc_root_announcement_accepted();
+                }
+                ElectionOutput::Rejected(rejection) => {
+                    use crate::metrics::RootAnnouncementRejectionKind as K;
+                    let kind = match rejection {
+                        crate::routing::election::ElectionRejection::AnnouncementTooOld {
+                            ..
+                        } => K::AnnouncementTooOld,
+                        crate::routing::election::ElectionRejection::AnnouncementInFuture {
+                            ..
+                        } => K::AnnouncementInFuture,
+                        crate::routing::election::ElectionRejection::KeysetThumbprintMismatch => {
+                            K::KeysetThumbprintMismatch
+                        }
+                        crate::routing::election::ElectionRejection::StaleSequence { .. } => {
+                            K::StaleSequence
+                        }
+                        crate::routing::election::ElectionRejection::WorseCandidate => {
+                            K::WorseCandidate
+                        }
+                        crate::routing::election::ElectionRejection::EpochIdReplay => {
+                            K::EpochIdReplay
+                        }
+                    };
+                    metrics.inc_root_announcement_rejected(kind);
+                }
+                _ => {}
+            }
+            // Phase 2B.4: a peer-originated accept that *changes
+            // the root* is a re-election from this node's
+            // perspective. Observe it in the grinding detector
+            // keyed by the (new) claimed root thumbprint — gives
+            // operator dashboards visibility into peer-driven
+            // grinding storms in addition to the locally-
+            // initiated path (handled in the tick task).
+            if matches!(out, ElectionOutput::Accepted { .. }) {
+                let ann_root = PubkeyThumbprint(ann.root_pubkey_thumbprint);
+                if s.grinding_detector.observe(ann_root, now_ms) {
+                    tracing::warn!(
+                        thumb = %s.self_thumb.short_hex(),
+                        claimed_root = %ann_root.short_hex(),
+                        threshold = crate::metrics::MAX_REELECTIONS_PER_HOUR,
+                        "tree runner: root-grinding alert — >10 re-elections/hour for this root (MESH_ROUTING §6.4)",
+                    );
+                    metrics.inc_root_grinding_alert();
+                }
+            }
             if matches!(out, ElectionOutput::Accepted { .. }) {
                 // Phase 2B.2: refresh `self_tree_coord` so the
                 // forwarding API has an up-to-date view of which
@@ -844,6 +986,7 @@ async fn handle_frame(
                         window_ms = ROOT_ANNOUNCEMENT_RATE_WINDOW_MS,
                         "tree runner: suppressing RootAnnouncement flood — per-root rate limit hit",
                     );
+                    metrics.inc_root_announcement_flood_rate_limited();
                 } else {
                     let forwarded = RoutingFrame::RootAnn(env);
                     let dests: Vec<PubkeyThumbprint> = s
@@ -909,13 +1052,23 @@ async fn handle_frame(
             let _ = s
                 .election
                 .step(ElectionInput::PeerAdvertisement(witness), now_ms);
+            metrics.inc_peer_advertisement_accepted();
             let outcome = s.peer_table.update_from_advert(&adv, now_ms);
-            if let crate::peer::table::UpdateOutcome::FullRefusedNew { thumb } = outcome {
-                tracing::warn!(
-                    self_thumb = %s.self_thumb.short_hex(),
-                    refused = %thumb.short_hex(),
-                    "tree runner: peer-table full — refused new PeerAdvertisement (L7 cap)",
-                );
+            match outcome {
+                crate::peer::table::UpdateOutcome::Inserted => {
+                    metrics.inc_peer_table_inserted();
+                }
+                crate::peer::table::UpdateOutcome::Refreshed => {
+                    metrics.inc_peer_table_refreshed();
+                }
+                crate::peer::table::UpdateOutcome::FullRefusedNew { thumb } => {
+                    tracing::warn!(
+                        self_thumb = %s.self_thumb.short_hex(),
+                        refused = %thumb.short_hex(),
+                        "tree runner: peer-table full — refused new PeerAdvertisement (L7 cap)",
+                    );
+                    metrics.inc_peer_table_full_refused();
+                }
             }
             Ok(())
         }
@@ -1050,6 +1203,7 @@ async fn emit_peer_advertisement(
     s: &mut RunnerState,
     now_ms: u64,
     registry: &TransportRegistry<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
 ) {
     // Derive this node's mesh IPv6 address from its keyset (L15
     // mesh-side cross-binding via `prudent_core::address`). The
@@ -1092,6 +1246,7 @@ async fn emit_peer_advertisement(
         payload,
         signature: sig,
     };
+    metrics.inc_peer_advertisement_emitted();
     let frame = RoutingFrame::PeerAd(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {

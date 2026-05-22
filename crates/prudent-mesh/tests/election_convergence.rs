@@ -85,6 +85,7 @@ fn spawn_node(
         clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,
+        metrics: None,
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
 

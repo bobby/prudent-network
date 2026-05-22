@@ -1,0 +1,239 @@
+//! Prometheus text-format renderer for [`MeshMetrics`]
+//! (Phase 2B.4, ADR-0045).
+//!
+//! Hand-rolled — same posture as
+//! `prudent_admission::operations::metrics::format` (ADR-0036). No
+//! `prometheus-client` / `metrics` crate dependency: the workspace
+//! already takes the L7-cap discipline of preferring hand-rolled
+//! text emission for surfaces this small, and the
+//! `application/openmetrics-text` body Prometheus accepts is well
+//! within spec for a 20-counter family.
+
+use super::registry::{MeshMetrics, RootAnnouncementRejectionKind};
+
+/// Render every counter into a Prometheus text-format
+/// `application/openmetrics-text; version=1.0.0`-compatible body.
+///
+/// `metric_prefix` is prepended to every metric name (typically
+/// `"prudent_mesh"`), so a deployment that scrapes both admission
+/// and mesh metrics from the same node can disambiguate.
+pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::new();
+
+    let emit = |s: &mut String, name: &str, help: &str, value: u64| {
+        let _ = writeln!(s, "# HELP {metric_prefix}_{name} {help}");
+        let _ = writeln!(s, "# TYPE {metric_prefix}_{name} counter");
+        let _ = writeln!(s, "{metric_prefix}_{name} {value}");
+    };
+
+    // --- election + RootAnnouncement ---
+    emit(
+        &mut s,
+        "root_elections_initiated_total",
+        "Re-elections initiated by this node since process start.",
+        metrics.root_elections_initiated_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcements_accepted_total",
+        "RootAnnouncements that passed the election state machine.",
+        metrics.root_announcements_accepted_total(),
+    );
+    for (kind, suffix, help) in [
+        (
+            RootAnnouncementRejectionKind::AnnouncementTooOld,
+            "rejected_too_old",
+            "RootAnnouncements rejected for announced_at > MAX_AGE_MS in the past.",
+        ),
+        (
+            RootAnnouncementRejectionKind::AnnouncementInFuture,
+            "rejected_in_future",
+            "RootAnnouncements rejected for announced_at > MAX_AGE_MS in the future.",
+        ),
+        (
+            RootAnnouncementRejectionKind::KeysetThumbprintMismatch,
+            "rejected_keyset_mismatch",
+            "RootAnnouncements rejected for L15 keyset-thumbprint mismatch.",
+        ),
+        (
+            RootAnnouncementRejectionKind::StaleSequence,
+            "rejected_stale_sequence",
+            "RootAnnouncements rejected for non-monotonic root_sequence (MESH_ROUTING §3.4 step 3).",
+        ),
+        (
+            RootAnnouncementRejectionKind::WorseCandidate,
+            "rejected_worse_candidate",
+            "RootAnnouncements rejected because the announced root is larger than the current root and the current root has not timed out.",
+        ),
+        (
+            RootAnnouncementRejectionKind::EpochIdReplay,
+            "rejected_epoch_replay",
+            "RootAnnouncements rejected for replay of a recently-seen epoch_id.",
+        ),
+    ] {
+        emit(
+            &mut s,
+            &format!("root_announcements_{suffix}_total"),
+            help,
+            metrics.root_announcements_rejected_total(kind),
+        );
+    }
+    emit(
+        &mut s,
+        "root_announcement_flood_rate_limited_total",
+        "Accepted RootAnnouncement floods suppressed by the per-root rate limiter (ADR-0042).",
+        metrics.root_announcement_flood_rate_limited_total(),
+    );
+    emit(
+        &mut s,
+        "root_grinding_alerts_total",
+        "Operator alerts emitted by the root-grinding detector (>10 re-elections/hour for a single claimed root; MESH_ROUTING §6.4).",
+        metrics.root_grinding_alerts_total(),
+    );
+
+    // --- PeerAdvertisement + peer-table ---
+    emit(
+        &mut s,
+        "peer_advertisements_emitted_total",
+        "PeerAdvertisements this node has signed and sent to direct peers.",
+        metrics.peer_advertisements_emitted_total(),
+    );
+    emit(
+        &mut s,
+        "peer_advertisements_accepted_total",
+        "PeerAdvertisements this node has hybrid-verified and ingested.",
+        metrics.peer_advertisements_accepted_total(),
+    );
+    emit(
+        &mut s,
+        "peer_table_inserted_total",
+        "PeerTable inserts (new thumbprint).",
+        metrics.peer_table_inserted_total(),
+    );
+    emit(
+        &mut s,
+        "peer_table_refreshed_total",
+        "PeerTable refreshes (existing thumbprint).",
+        metrics.peer_table_refreshed_total(),
+    );
+    emit(
+        &mut s,
+        "peer_table_full_refused_total",
+        "PeerAdvertisements refused because the table is at MAX_PEERS and the thumbprint is new (ADR-0043).",
+        metrics.peer_table_full_refused_total(),
+    );
+    emit(
+        &mut s,
+        "peer_table_stale_pruned_total",
+        "Peer-table entries removed by periodic prune_stale.",
+        metrics.peer_table_stale_pruned_total(),
+    );
+    emit(
+        &mut s,
+        "direct_peer_cap_dropped_total",
+        "TransportEvent::PeerUp events dropped because direct_peers was at MAX_DIRECT_PEERS.",
+        metrics.direct_peer_cap_dropped_total(),
+    );
+
+    // --- forwarding ---
+    emit(
+        &mut s,
+        "forwarding_local_total",
+        "ForwardingDecision::Local outcomes.",
+        metrics.forwarding_local_total(),
+    );
+    emit(
+        &mut s,
+        "forwarding_forward_total",
+        "ForwardingDecision::Forward outcomes (any next-hop).",
+        metrics.forwarding_forward_total(),
+    );
+    emit(
+        &mut s,
+        "forwarding_drop_total",
+        "ForwardingDecision::Drop outcomes.",
+        metrics.forwarding_drop_total(),
+    );
+    emit(
+        &mut s,
+        "forwarding_snake_fallback_total",
+        "Forwards resolved via snake (XOR-distance) rather than greedy (tree-distance).",
+        metrics.forwarding_snake_fallback_total(),
+    );
+
+    // --- ticks ---
+    emit(
+        &mut s,
+        "ticks_elapsed_total",
+        "Runner tick task iterations.",
+        metrics.ticks_elapsed_total(),
+    );
+    emit(
+        &mut s,
+        "ticks_rejected_total",
+        "Tick inputs that the election state machine rejected (e.g. caller-nonce replay).",
+        metrics.ticks_rejected_total(),
+    );
+
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::registry::ForwardingOutcome;
+    use super::*;
+
+    #[test]
+    fn defaults_render_all_zeroes() {
+        let m = MeshMetrics::new();
+        let body = render(&m, "prudent_mesh");
+        // Every counter line ends with " 0".
+        for line in body.lines() {
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            assert!(
+                line.ends_with(" 0"),
+                "non-zero line in default render: {line}",
+            );
+        }
+    }
+
+    #[test]
+    fn body_carries_help_and_type_lines() {
+        let m = MeshMetrics::new();
+        let body = render(&m, "prudent_mesh");
+        let help_count = body.lines().filter(|l| l.starts_with("# HELP ")).count();
+        let type_count = body.lines().filter(|l| l.starts_with("# TYPE ")).count();
+        assert_eq!(help_count, type_count, "every metric needs HELP + TYPE");
+        // Sanity: we have at least the 6 RootAnnouncement
+        // rejection variants + a handful of other counters.
+        assert!(help_count >= 18, "expected >=18 metrics, got {help_count}");
+    }
+
+    #[test]
+    fn after_increments_body_reflects_counts() {
+        let m = MeshMetrics::new();
+        m.inc_root_election_initiated();
+        m.inc_root_election_initiated();
+        m.inc_forwarding(ForwardingOutcome::Forward);
+        let body = render(&m, "prudent_mesh");
+        assert!(
+            body.contains("prudent_mesh_root_elections_initiated_total 2"),
+            "missing counter line: body = {body}",
+        );
+        assert!(
+            body.contains("prudent_mesh_forwarding_forward_total 1"),
+            "missing counter line: body = {body}",
+        );
+    }
+
+    #[test]
+    fn metric_prefix_is_applied() {
+        let m = MeshMetrics::new();
+        let body = render(&m, "node42_mesh");
+        assert!(body.contains("node42_mesh_root_elections_initiated_total"));
+        assert!(!body.contains("prudent_mesh_root_elections_initiated_total"));
+    }
+}
