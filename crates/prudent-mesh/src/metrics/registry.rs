@@ -154,6 +154,16 @@ pub struct MeshMetrics {
     /// closed, etc.). Discriminated cause is in error logs per L11.
     quic_datagram_send_failed: AtomicU64,
 
+    /// `quinn::Endpoint::rebind` calls — i.e., local-side path
+    /// changes (operator-driven socket swap, IP change, etc.). The
+    /// counter is bumped once per successful rebind; QUIC's path-
+    /// validation handshake on the wire is separate. Connection
+    /// migration is the spec's `MESH_ROUTING.md §4.2` mandate
+    /// ("QUIC's path validation moves inter-peer connections
+    /// across interfaces under load or failure. No custom
+    /// multihoming layer.").
+    quic_endpoint_rebinds: AtomicU64,
+
     // TUN device counters (Phase 2C.5, ADR-0052).
     /// IPv6 packets read FROM the TUN device — i.e., outbound traffic
     /// originated by the local host. Bumped once per successful
@@ -327,6 +337,10 @@ impl MeshMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_quic_endpoint_rebind(&self) {
+        self.quic_endpoint_rebinds.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- TUN device (Phase 2C.5) --------------------------------------
 
     pub fn inc_tun_packet_received(&self) {
@@ -448,6 +462,9 @@ impl MeshMetrics {
             FrameKind::Data => &self.inter_peer_frame_data_sent,
         };
         counter.load(Ordering::Relaxed)
+    }
+    pub fn quic_endpoint_rebinds_total(&self) -> u64 {
+        self.quic_endpoint_rebinds.load(Ordering::Relaxed)
     }
     pub fn tun_packets_received_total(&self) -> u64 {
         self.tun_packets_received.load(Ordering::Relaxed)

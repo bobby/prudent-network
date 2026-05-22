@@ -118,4 +118,27 @@ impl PeerEndpoint {
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.endpoint.close(quinn::VarInt::from_u32(code), reason);
     }
+
+    /// Switch the endpoint's underlying UDP socket to `new_bind_addr`
+    /// — the QUIC-layer mechanism behind `MESH_ROUTING.md §4.2`
+    /// ("QUIC's path validation moves inter-peer connections across
+    /// interfaces under load or failure. No custom multihoming
+    /// layer.") (Phase 2C.6, ADR-0053).
+    ///
+    /// Active connections survive the rebind: quinn issues
+    /// `PATH_CHALLENGE` on the new socket and resumes traffic once
+    /// the peer responds with `PATH_RESPONSE`. Incoming connections
+    /// to the old address are lost — operators that need both an
+    /// old and a new address simultaneously should run two endpoints
+    /// instead.
+    ///
+    /// On success the counter `quic_endpoint_rebinds_total` is bumped.
+    /// On failure the old socket is retained (quinn's documented
+    /// behaviour).
+    pub fn rebind(&self, new_bind_addr: SocketAddr) -> Result<(), QuicError> {
+        let new_socket = std::net::UdpSocket::bind(new_bind_addr)?;
+        self.endpoint.rebind(new_socket)?;
+        self.metrics.inc_quic_endpoint_rebind();
+        Ok(())
+    }
 }

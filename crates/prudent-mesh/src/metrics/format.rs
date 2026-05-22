@@ -234,6 +234,13 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         );
     }
 
+    emit(
+        &mut s,
+        "quic_endpoint_rebinds_total",
+        "Successful local UDP socket rebinds (operator-driven path change; MESH_ROUTING §4.2 connection migration).",
+        metrics.quic_endpoint_rebinds_total(),
+    );
+
     // --- TUN device (Phase 2C.5, ADR-0052) ---
     emit(
         &mut s,
