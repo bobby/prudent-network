@@ -23,6 +23,7 @@
 //!    root view; lex-min election emerges as the fleet exchanges
 //!    announcements.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +47,30 @@ use super::election::{
 };
 use super::forward::{pick_next_hop, ForwardingDecision, ForwardingInputs};
 use crate::peer::table::PeerTable;
+
+/// L7 cap on the direct-peer set. Bounded externally by the actor sim
+/// today (which gates link wiring); the cap exists so a future
+/// adversarial transport (QUIC, Phase 2C+) cannot grow the set
+/// unboundedly via `TransportEvent::PeerUp` flooding.
+pub const MAX_DIRECT_PEERS: usize = 1024;
+
+/// Maximum accepted-and-flooded [`RootAnnouncement`]s per claimed
+/// `root_pubkey_thumbprint` per [`ROOT_ANNOUNCEMENT_RATE_WINDOW_MS`].
+/// Mirrors `CLAUDE.md`'s "QUIC handshake rate limit: 10 / minute per
+/// source IP" — the same shape of cap applied to the routing control
+/// plane (ADR-0042 §Implementation notes). Bounds the propagation
+/// cost a fast-incrementing low-thumbprint attacker can impose on the
+/// fleet before 2B.4's root-grinding detector observes + alerts.
+pub const MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW: u32 = 10;
+
+/// Sliding window for [`MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`]. 60 s
+/// matches `ROOT_ANNOUNCEMENT_MAX_AGE_MS` from the state machine.
+pub const ROOT_ANNOUNCEMENT_RATE_WINDOW_MS: u64 = 60_000;
+
+/// L7 cap on the per-root rate-limiter map. Bounded by the number of
+/// distinct candidate roots the runner remembers across one window;
+/// on overflow the entry with the oldest window-start is evicted.
+pub const MAX_RATE_LIMITED_ROOTS: usize = 256;
 
 /// Wire-side frame routed by the actor sim. Discriminates between
 /// hybrid-signed [`RootAnnouncement`] envelopes and
@@ -133,6 +158,78 @@ impl TreeSnapshotLike for RunnerSnapshot {
     }
 }
 
+/// Sliding-window rate-limiter keyed by claimed root thumbprint
+/// (ADR-0042 §Implementation notes; addresses the option-1 DoS
+/// vector where a fast-incrementing low-thumbprint peer mints a
+/// stream of monotonically-valid `RootAnnouncement`s, each
+/// triggering a full N-1 fanout flood).
+///
+/// Per-root because the attack vector lives in the announcement's
+/// *claim* (the announced root thumbprint), not the transport-peer
+/// hop the bytes arrived on — bouncing the same announcement via
+/// many transport peers must not multiply the accepted-and-flooded
+/// rate.
+///
+/// Map bounded at [`MAX_RATE_LIMITED_ROOTS`]; on overflow the entry
+/// with the oldest `window_start_ms` is evicted (always re-creatable
+/// on the next accept). NEVER evicts `self_thumb` so the runner's
+/// self-announcement path is never starved by attacker-controlled
+/// candidate flooding.
+#[derive(Debug)]
+struct RootAnnouncementRateLimiter {
+    self_thumb: PubkeyThumbprint,
+    entries: BTreeMap<PubkeyThumbprint, RateEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RateEntry {
+    window_start_ms: u64,
+    count_in_window: u32,
+}
+
+impl RootAnnouncementRateLimiter {
+    fn new(self_thumb: PubkeyThumbprint) -> Self {
+        Self {
+            self_thumb,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` if a fresh accept-and-flood is permitted for
+    /// `root` at `now_ms`; updates the sliding window accordingly.
+    fn check_and_record(&mut self, root: PubkeyThumbprint, now_ms: u64) -> bool {
+        let entry = self.entries.entry(root).or_insert(RateEntry {
+            window_start_ms: now_ms,
+            count_in_window: 0,
+        });
+        if now_ms.saturating_sub(entry.window_start_ms) >= ROOT_ANNOUNCEMENT_RATE_WINDOW_MS {
+            entry.window_start_ms = now_ms;
+            entry.count_in_window = 0;
+        }
+        if entry.count_in_window >= MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW {
+            return false;
+        }
+        entry.count_in_window = entry.count_in_window.saturating_add(1);
+
+        // L7 eviction. Evict oldest-window entry that isn't us.
+        while self.entries.len() > MAX_RATE_LIMITED_ROOTS {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(t, _)| **t != self.self_thumb)
+                .min_by_key(|(_, e)| e.window_start_ms)
+                .map(|(t, _)| *t);
+            match victim {
+                Some(v) => {
+                    self.entries.remove(&v);
+                }
+                None => break, // only self remains; nothing to evict
+            }
+        }
+        true
+    }
+}
+
 /// Internal state shared between the event-loop task and the
 /// periodic-tick task. Held under `Arc<Mutex<...>>` so both tasks
 /// can read+write the election state machine + peer set.
@@ -153,12 +250,20 @@ struct RunnerState {
     /// to decide where to flood `RootAnnouncement`s. Distinct
     /// from [`PeerTable`] (which holds *every* peer this node has
     /// heard advertise itself, including multi-hop ones).
+    ///
+    /// Capped at [`MAX_DIRECT_PEERS`] per L7. The actor sim today
+    /// bounds wiring externally; the cap exists so a future
+    /// adversarial transport can't grow the set unboundedly via
+    /// repeated `PeerUp` events.
     direct_peers: std::collections::BTreeSet<PubkeyThumbprint>,
     /// Network-wide peer table populated by accepted
     /// `PeerAdvertisement`s. Shared with the forwarding API so
     /// `pick_next_hop` can read without contending with the
     /// election mutex.
     peer_table: Arc<PeerTable>,
+    /// Per-root sliding-window rate-limiter for accepted-and-
+    /// flooded `RootAnnouncement`s (ADR-0042 §Implementation notes).
+    root_ann_rate_limiter: RootAnnouncementRateLimiter,
 }
 
 /// Production root-election runner. Implements
@@ -240,6 +345,7 @@ impl TreeRunner {
             },
             direct_peers: std::collections::BTreeSet::new(),
             peer_table: peer_table.clone(),
+            root_ann_rate_limiter: RootAnnouncementRateLimiter::new(self_thumb),
             secrets,
         }));
 
@@ -302,7 +408,22 @@ impl TreeRunner {
                         let mut s = event_state.lock().await;
                         match event {
                             TransportEvent::PeerUp(p) => {
-                                s.direct_peers.insert(p);
+                                // L7: bounded direct-peer set. The actor
+                                // sim wires links externally; in 2C+
+                                // QUIC mode an adversarial peer-flood
+                                // would otherwise grow this unboundedly.
+                                if s.direct_peers.len() >= MAX_DIRECT_PEERS
+                                    && !s.direct_peers.contains(&p)
+                                {
+                                    tracing::warn!(
+                                        thumb = %self_thumb.short_hex(),
+                                        new_peer = %p.short_hex(),
+                                        cap = MAX_DIRECT_PEERS,
+                                        "tree runner: dropping PeerUp — direct-peer cap reached",
+                                    );
+                                } else {
+                                    s.direct_peers.insert(p);
+                                }
                             }
                             TransportEvent::PeerDown(p) => {
                                 s.direct_peers.remove(&p);
@@ -391,7 +512,24 @@ impl TreeRunner {
                             .await;
                         }
                     }
-                    _ => {}
+                    // L11: every drop path is visible. `handle_tick`
+                    // can produce `Rejected(EpochIdReplay)` if the
+                    // caller's nonce factory degenerates; surface it
+                    // so a misbehaving nonce source doesn't silently
+                    // stall re-election.
+                    ElectionOutput::Rejected(rejection) => {
+                        tracing::warn!(
+                            thumb = %self_thumb.short_hex(),
+                            ?rejection,
+                            "tree runner: tick rejected (degenerate nonce or replay)",
+                        );
+                    }
+                    // `handle_tick` does not produce `Accepted` today.
+                    // If a future variant introduces this path, fall
+                    // through and publish so the state change is visible.
+                    ElectionOutput::Accepted { .. } => {
+                        publish_snapshot(&s, &tick_snapshot_tx);
+                    }
                 }
 
                 // Phase 2B.2: every tick also emits a
@@ -401,6 +539,19 @@ impl TreeRunner {
                 // carries our current `self_tree_coord` snapshot
                 // + signed via the L25 domain-tagged digest.
                 emit_peer_advertisement(&mut s, now, &tick_registry).await;
+
+                // Phase 2B.2 follow-up: actually invoke
+                // `prune_stale`. Without this, the peer table grows
+                // monotonically (entries past STALE_PEER_AGE_MS are
+                // only ever removed by capacity eviction).
+                let pruned = s.peer_table.prune_stale(now);
+                if pruned > 0 {
+                    tracing::debug!(
+                        thumb = %self_thumb.short_hex(),
+                        pruned,
+                        "tree runner: pruned stale peer table entries",
+                    );
+                }
 
                 publish_snapshot(&s, &tick_snapshot_tx);
             }
@@ -418,17 +569,55 @@ impl TreeRunner {
     }
 
     /// Decide where to forward a packet destined to `dest_thumb`
-    /// per `MESH_ROUTING §3.5` (greedy + snake), reading the
-    /// current peer table + `self_tree_coord`. Pure: no state
-    /// mutation beyond a brief lock acquisition to snapshot the
-    /// local coord.
+    /// per `MESH_ROUTING §3.5` (greedy + snake). Reads:
+    ///
+    /// - `self_tree_coord` (snapshot under the runner mutex);
+    /// - the `direct_peers` set (snapshot under the runner mutex);
+    /// - the peer-table snapshot (for `dest_coord` lookup AND for
+    ///   the per-link-neighbour `tree_coord` needed by greedy);
+    ///
+    /// then builds `candidates` as the **intersection** of
+    /// `direct_peers` and the peer table (so every next-hop option
+    /// is reachable in one transport hop), and calls the pure
+    /// [`pick_next_hop`] (forward.rs).
     pub async fn pick_next_hop(&self, dest_thumb: PubkeyThumbprint) -> ForwardingDecision {
-        let (self_coord, _) = {
+        let (self_coord, link_thumbs) = {
             let s = self.state.lock().await;
-            (s.self_tree_coord.clone(), ())
+            let lt: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
+            (s.self_tree_coord.clone(), lt)
         };
-        let candidates = self.peer_table.snapshot();
         let dest_coord = self.peer_table.get(dest_thumb).map(|e| e.tree_coord);
+        // Build candidates = direct_peers ∩ peer_table, carrying
+        // the most-recent `tree_coord` per link. Link peers not yet
+        // in the peer table (haven't advertised) get a synthesized
+        // placeholder coord (root_thumb = peer_thumb, path = []) so
+        // they remain eligible for snake fallback; greedy's
+        // `tree_distance(self, peer)` returns `None` across that
+        // root mismatch and the peer is effectively snake-only
+        // until a real advertisement lands.
+        let candidates: Vec<crate::peer::selection::PeerCandidate> = link_thumbs
+            .iter()
+            .map(|t| match self.peer_table.get(*t) {
+                Some(e) => crate::peer::selection::PeerCandidate {
+                    thumb: *t,
+                    tree_coord: e.tree_coord,
+                    tier: e.tier,
+                    signal_strength: e.signal_strength,
+                    last_seen_ms: e.last_seen_ms,
+                },
+                None => crate::peer::selection::PeerCandidate {
+                    thumb: *t,
+                    tree_coord: TreeCoordinate {
+                        root_pubkey_thumbprint: t.0,
+                        root_sequence: 0,
+                        path: Vec::new(),
+                    },
+                    tier: crate::peer::selection::PeerTier::Single,
+                    signal_strength: None,
+                    last_seen_ms: 0,
+                },
+            })
+            .collect();
         let inputs = ForwardingInputs {
             self_thumb: self.self_thumb,
             self_coord: &self_coord,
@@ -588,6 +777,13 @@ async fn handle_frame(
                 );
                 return Err(());
             }
+            // L8 deferred: a Phase-2F admission-VC capability-chain
+            // check on `ann.root_keyset` against the network's
+            // admission scope lands with the trust-modes work.
+            // Today (2B.1+2B.2) anyone holding a valid hybrid keypair
+            // can claim root. Anchor here so future reviewers do not
+            // mistake the L4 envelope verification above for an
+            // admission scope check.
             let witness = new_verified_root_announcement(&ann);
             let out = s
                 .election
@@ -595,14 +791,12 @@ async fn handle_frame(
             if matches!(out, ElectionOutput::Accepted { .. }) {
                 // Phase 2B.2: refresh `self_tree_coord` so the
                 // forwarding API has an up-to-date view of which
-                // tree this node is positioned in. The path is
-                // placeholder (`[]`) — actual position-in-tree
-                // computation depends on spanning-tree building,
-                // which lands fully in a later sub-phase. The
-                // forwarding API tolerates this (greedy compares
-                // tree distance against the *destination's*
-                // coord, not against the local node's path
-                // length).
+                // tree this node is positioned in. The path is the
+                // placeholder sentinel for non-root self (root_thumb
+                // != self_thumb): until the spanning-tree-build
+                // sub-phase lands, `tree_distance` returns `None`
+                // for non-root self so greedy degrades cleanly to
+                // snake rather than misdirecting (ADR-0043 update).
                 s.self_tree_coord = TreeCoordinate {
                     root_pubkey_thumbprint: ann.root_pubkey_thumbprint,
                     root_sequence: ann.root_sequence,
@@ -610,21 +804,47 @@ async fn handle_frame(
                 };
                 // ADR-0042 option 1 + §3.4 forwarding step: peers
                 // forward RootAnnouncements through the tree.
-                // 2B.2 will refine forwarding (greedy / snake);
-                // 2B.1 floods on accept.
-                let forwarded = RoutingFrame::RootAnn(env);
-                let dests: Vec<PubkeyThumbprint> = s
-                    .direct_peers
-                    .iter()
-                    .copied()
-                    .filter(|p| *p != from)
-                    .collect();
-                for p in dests {
-                    if let Some(tx) = registry.get(p) {
-                        let _ = tx.try_send(TransportEvent::Frame {
-                            from: s.self_thumb,
-                            frame: forwarded.clone(),
-                        });
+                // 2B.2 still floods on accept (greedy/snake is for
+                // data packets, not control plane).
+                //
+                // L7 + ADR-0042 §Implementation notes: rate-limit
+                // the accept-and-flood per claimed root_thumb so a
+                // fast-incrementing low-thumbprint attacker cannot
+                // mint a stream of monotonic-sequence announcements
+                // and force a full N-1 fanout flood per accept.
+                let ann_root = PubkeyThumbprint(ann.root_pubkey_thumbprint);
+                let permit = s.root_ann_rate_limiter.check_and_record(ann_root, now_ms);
+                if !permit {
+                    tracing::warn!(
+                        thumb = %s.self_thumb.short_hex(),
+                        from = %from.short_hex(),
+                        root = %ann_root.short_hex(),
+                        cap = MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW,
+                        window_ms = ROOT_ANNOUNCEMENT_RATE_WINDOW_MS,
+                        "tree runner: suppressing RootAnnouncement flood — per-root rate limit hit",
+                    );
+                } else {
+                    let forwarded = RoutingFrame::RootAnn(env);
+                    let dests: Vec<PubkeyThumbprint> = s
+                        .direct_peers
+                        .iter()
+                        .copied()
+                        .filter(|p| *p != from)
+                        .collect();
+                    for p in dests {
+                        if let Some(tx) = registry.get(p) {
+                            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
+                                from: s.self_thumb,
+                                frame: forwarded.clone(),
+                            }) {
+                                tracing::warn!(
+                                    thumb = %s.self_thumb.short_hex(),
+                                    peer = %p.short_hex(),
+                                    error = ?send_err,
+                                    "tree runner: dropped RootAnnouncement flood frame",
+                                );
+                            }
+                        }
                     }
                 }
                 publish_snapshot(s, snapshot_tx);
@@ -668,7 +888,14 @@ async fn handle_frame(
             let _ = s
                 .election
                 .step(ElectionInput::PeerAdvertisement(witness), now_ms);
-            s.peer_table.update_from_advert(&adv, now_ms);
+            let outcome = s.peer_table.update_from_advert(&adv, now_ms);
+            if let crate::peer::table::UpdateOutcome::FullRefusedNew { thumb } = outcome {
+                tracing::warn!(
+                    self_thumb = %s.self_thumb.short_hex(),
+                    refused = %thumb.short_hex(),
+                    "tree runner: peer-table full — refused new PeerAdvertisement (L7 cap)",
+                );
+            }
             Ok(())
         }
     }
@@ -681,13 +908,20 @@ async fn mint_and_flood_self_root(
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     registry: &TransportRegistry<RoutingFrame>,
 ) {
-    // If we already have a current_root view of someone else, the
-    // initial self-bootstrap or a tick-driven refresh shouldn't
-    // override it. Only emit when we are (or are about to be) root.
+    // Bootstrap suboptimality fix: if a *worse* peer's
+    // RootAnnouncement arrived before the bootstrap task ran, we
+    // still want to announce ourselves so the fleet converges on
+    // the actual lex-min root immediately — not 30 s later via
+    // re-election. So `want_self_root` is true when:
+    //  - no current root yet (boot), OR
+    //  - we ARE the current root (refresh path), OR
+    //  - self_thumb < current root's thumbprint (smaller-thumb
+    //    takeover; the peer-side state machine will accept
+    //    our announcement under §3.4 step 2).
     let current_thumb = s.election.current_root().map(|r| r.root_pubkey_thumbprint);
     let want_self_root = match current_thumb {
-        None => true, // boot
-        Some(t) => t == s.self_thumb,
+        None => true,
+        Some(t) => t == s.self_thumb || s.self_thumb < t,
     };
     if !want_self_root {
         publish_snapshot(s, snapshot_tx);
@@ -725,10 +959,17 @@ async fn mint_and_flood_self_root(
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
         if let Some(tx) = registry.get(p) {
-            let _ = tx.try_send(TransportEvent::Frame {
+            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
                 from: s.self_thumb,
                 frame: frame.clone(),
-            });
+            }) {
+                tracing::warn!(
+                    thumb = %s.self_thumb.short_hex(),
+                    peer = %p.short_hex(),
+                    error = ?send_err,
+                    "tree runner: dropped self-root announcement frame",
+                );
+            }
         }
     }
     publish_snapshot(s, snapshot_tx);
@@ -765,10 +1006,17 @@ async fn emit_root_announcement_for_current_root(
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
         if let Some(tx) = registry.get(p) {
-            let _ = tx.try_send(TransportEvent::Frame {
+            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
                 from: s.self_thumb,
                 frame: frame.clone(),
-            });
+            }) {
+                tracing::warn!(
+                    thumb = %s.self_thumb.short_hex(),
+                    peer = %p.short_hex(),
+                    error = ?send_err,
+                    "tree runner: dropped current-root refresh frame",
+                );
+            }
         }
     }
 }
@@ -795,7 +1043,16 @@ async fn emit_peer_advertisement(
         &s.self_keyset,
     ) {
         Ok(a) => a,
-        Err(_) => return, // malformed keyset — shouldn't happen post-derive
+        Err(e) => {
+            // Shouldn't happen post-derive — but L11 says every
+            // silent-drop path is a metric or a log.
+            tracing::warn!(
+                thumb = %s.self_thumb.short_hex(),
+                error = ?e,
+                "tree runner: PeerAdvertisement emission skipped — address derivation failed",
+            );
+            return;
+        }
     };
 
     let adv = PeerAdvertisement {
@@ -818,10 +1075,17 @@ async fn emit_peer_advertisement(
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
         if let Some(tx) = registry.get(p) {
-            let _ = tx.try_send(TransportEvent::Frame {
+            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
                 from: s.self_thumb,
                 frame: frame.clone(),
-            });
+            }) {
+                tracing::warn!(
+                    thumb = %s.self_thumb.short_hex(),
+                    peer = %p.short_hex(),
+                    error = ?send_err,
+                    "tree runner: dropped PeerAdvertisement emit frame",
+                );
+            }
         }
     }
 }
@@ -832,4 +1096,92 @@ fn publish_snapshot(s: &RunnerState, tx: &watch::Sender<RunnerSnapshot>) {
         elected_root: s.election.current_root().cloned(),
         registered_peer_count: s.direct_peers.len(),
     });
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_allows_up_to_cap_then_suppresses() {
+        let self_thumb = PubkeyThumbprint([0xAA; 32]);
+        let mut rl = RootAnnouncementRateLimiter::new(self_thumb);
+        let attacker = PubkeyThumbprint([0x11; 32]);
+        // First MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW must pass.
+        for i in 0..MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW {
+            let now = 1_000_000 + i as u64 * 100;
+            assert!(
+                rl.check_and_record(attacker, now),
+                "permit #{i} within window should pass",
+            );
+        }
+        // Next one within window suppressed.
+        let now = 1_000_000 + MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW as u64 * 100;
+        assert!(
+            !rl.check_and_record(attacker, now),
+            "permit past the cap within the same window must be suppressed",
+        );
+    }
+
+    #[test]
+    fn rate_limiter_window_rolls_over() {
+        let self_thumb = PubkeyThumbprint([0xAA; 32]);
+        let mut rl = RootAnnouncementRateLimiter::new(self_thumb);
+        let src = PubkeyThumbprint([0x22; 32]);
+        // Burn the cap at t0.
+        for _ in 0..MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW {
+            assert!(rl.check_and_record(src, 1_000_000));
+        }
+        assert!(!rl.check_and_record(src, 1_001_000));
+        // After window expiry, fresh budget.
+        let after = 1_000_000 + ROOT_ANNOUNCEMENT_RATE_WINDOW_MS;
+        assert!(
+            rl.check_and_record(src, after),
+            "fresh window must reset the per-source budget",
+        );
+    }
+
+    #[test]
+    fn rate_limiter_keyed_by_root_thumb_not_source_peer() {
+        // Two distinct roots get independent budgets — that's the
+        // point of keying on the *claim* (the announced root thumb)
+        // rather than the transport-hop source.
+        let self_thumb = PubkeyThumbprint([0xAA; 32]);
+        let mut rl = RootAnnouncementRateLimiter::new(self_thumb);
+        let root_a = PubkeyThumbprint([0x11; 32]);
+        let root_b = PubkeyThumbprint([0x22; 32]);
+        for _ in 0..MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW {
+            assert!(rl.check_and_record(root_a, 1_000_000));
+        }
+        assert!(!rl.check_and_record(root_a, 1_000_000));
+        assert!(
+            rl.check_and_record(root_b, 1_000_000),
+            "a different root must have its own budget",
+        );
+    }
+
+    #[test]
+    fn rate_limiter_never_evicts_self_thumb() {
+        let self_thumb = PubkeyThumbprint([0xFF; 32]); // lex-max
+        let mut rl = RootAnnouncementRateLimiter::new(self_thumb);
+        // Seed self with one accept at t0.
+        assert!(rl.check_and_record(self_thumb, 1_000_000));
+        // Pile in MAX+50 distinct roots with fresh windows past t0.
+        for i in 0..(MAX_RATE_LIMITED_ROOTS as u64 + 50) {
+            let mut t = [0u8; 32];
+            t[0] = ((i >> 8) & 0xFF) as u8;
+            t[1] = (i & 0xFF) as u8;
+            t[31] = 0xEE;
+            // Time advances per insert so self's window_start is
+            // always the oldest — the naive "evict oldest" path
+            // would target self.
+            let now = 1_000_000 + (i + 1) * 100;
+            let _ = rl.check_and_record(PubkeyThumbprint(t), now);
+        }
+        assert!(
+            rl.entries.contains_key(&self_thumb),
+            "self_thumb evicted by rate-limiter flood — invariant broken",
+        );
+        assert!(rl.entries.len() <= MAX_RATE_LIMITED_ROOTS);
+    }
 }

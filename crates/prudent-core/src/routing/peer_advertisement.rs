@@ -24,8 +24,8 @@ use crate::address::Ipv6Address;
 use crate::codec::cose::HybridEnvelope44;
 use crate::codec::domain_separated_digest;
 use crate::credentials::{
-    extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
-    MAX_TYPE_DISCRIMINATOR_LEN,
+    extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
+    insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::KeySetBytes;
@@ -100,7 +100,8 @@ impl PeerAdvertisement {
         let node_pubkey_thumbprint = extract_bytes32(&map, "node_pubkey_thumbprint")
             .map_err(RoutingWireError::Credential)?;
         let node_keyset = decode_keyset_field_named(&map, "node_keyset")?;
-        let addr_bytes = extract_bytes32_to_fixed16(&map, "node_address")?;
+        let addr_bytes =
+            extract_bytes16(&map, "node_address").map_err(RoutingWireError::Credential)?;
         let node_address = Ipv6Address::new(addr_bytes);
 
         // Nested `tree_coord` map.
@@ -159,18 +160,6 @@ impl PeerAdvertisement {
         map.insert("advertised_at", self.advertised_at);
         map
     }
-}
-
-/// Extract a 16-byte address field. (The
-/// `prudent_core::credentials::extract_bytes32` helper is for 32-byte
-/// fields; addresses are 16 bytes. Inline this minor helper rather
-/// than adding a new public helper to `credentials/mod.rs`.)
-fn extract_bytes32_to_fixed16(map: &Map, key: &'static str) -> Result<[u8; 16], RoutingWireError> {
-    let bytes = crate::credentials::extract_bytes(map, key, Some(16))
-        .map_err(RoutingWireError::Credential)?;
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
 }
 
 #[cfg(test)]

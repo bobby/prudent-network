@@ -1,8 +1,14 @@
 ; TreeCoordinate per MESH_ROUTING.md §3.2 — Phase 2B.0 / ADR-0041.
 
+; The `path` array carries up to MAX_TREE_DEPTH (= 32) port numbers; each
+; entry fits in u16 (`uint .size 2`). The Rust decoder enforces the same
+; bounds (`prudent_core::routing::tree_coordinate::{MAX_TREE_DEPTH,
+; MAX_PORT_NUMBER}`); pinning them in the CDDL keeps the contract in
+; the schema (L1) rather than only in a hand-rolled Rust check.
+
 tree_coordinate = {
   "v":                      1,
   "root_pubkey_thumbprint": bstr .size 32,
   "root_sequence":          uint .size 8,
-  "path":                   [* uint]   ; each entry ≤ u16::MAX, length ≤ MAX_TREE_DEPTH (32)
+  "path":                   [*32 (uint .size 2)]
 }

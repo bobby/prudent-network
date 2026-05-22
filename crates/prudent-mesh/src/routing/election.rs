@@ -904,4 +904,42 @@ mod tests {
         }
         assert!(s.seen_sequences.len() <= MAX_KNOWN_ROOT_SEQUENCES);
     }
+
+    /// Load-bearing invariant: `seen_sequences` eviction NEVER
+    /// removes `self_thumb`. The runner's self-announcement path
+    /// depends on `self_thumb` staying in the map; an attacker
+    /// flooding low-thumbprint candidates must not be able to
+    /// clobber the entry. This test inserts entries past the cap
+    /// including `self_thumb` as the lex-highest thumbprint
+    /// (`[0xFF; 32]` for `self_thumb`) so the naive
+    /// "evict the largest" path would target self.
+    #[test]
+    fn seen_sequences_never_evicts_self_thumb_under_stress() {
+        // self_thumb = [0xFF; 32] — guaranteed lex-greatest, so the
+        // BTreeMap's `next_back()` always points to self until
+        // the guard fires.
+        let self_thumb = PubkeyThumbprint([0xFF; 32]);
+        // Use any keyset for the type, doesn't affect `record_sequence`.
+        let (_, kb) = keyset(0x10);
+        let mut s = ElectionState::new(self_thumb, kb);
+        // Seed self.
+        s.record_sequence(self_thumb, 42);
+        // Pile in MAX+50 distinct thumbprints, all < self_thumb
+        // (so eviction "should" choose self unless the guard works).
+        for i in 0..(MAX_KNOWN_ROOT_SEQUENCES + 50) {
+            let mut t = [0u8; 32];
+            t[0] = ((i >> 8) & 0xFF) as u8;
+            t[1] = (i & 0xFF) as u8;
+            // Force lex < self by zeroing the top byte.
+            t[31] = 0xEE;
+            assert!(t < [0xFFu8; 32], "test thumb must be < self_thumb");
+            s.record_sequence(PubkeyThumbprint(t), i as u64);
+        }
+        assert!(s.seen_sequences.len() <= MAX_KNOWN_ROOT_SEQUENCES);
+        assert!(
+            s.seen_sequences.contains_key(&self_thumb),
+            "self_thumb evicted by flood — invariant broken",
+        );
+        assert_eq!(s.seen_sequences.get(&self_thumb), Some(&42));
+    }
 }

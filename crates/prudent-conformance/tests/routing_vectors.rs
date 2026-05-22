@@ -147,3 +147,27 @@ fn negative_wrong_port_rejects() {
         }
     ));
 }
+
+/// Regression for commit 003b8a2 follow-up: the keyset decoder
+/// surfaces wrong-length pubkey fields via the top-level
+/// `RoutingWireError::KeysetFieldWrongLen` discriminator (was
+/// previously buried under `RoutingWireError::Credential(...)` via
+/// `WrongByteLen`). Negative vector: RootAnnouncement with
+/// `root_keyset.mldsa` truncated by 1 byte.
+#[test]
+fn negative_keyset_mldsa_wrong_len_rejects() {
+    let bytes =
+        load_vector("routing/negative/keyset-mldsa-wrong-len-001.cbor").expect("vector load");
+    let err = RootAnnouncement::decode_payload(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::KeysetFieldWrongLen {
+                field: "mldsa",
+                expected: 1312,
+                actual: 1311
+            }
+        ),
+        "wrong discriminator: {err:?}",
+    );
+}

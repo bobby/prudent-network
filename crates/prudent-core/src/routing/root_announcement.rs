@@ -166,29 +166,25 @@ pub(super) fn decode_keyset_field_named(
             ))
         }
     };
-    let ed25519 = extract_bytes32(&inner, "ed25519").map_err(RoutingWireError::Credential)?;
+    let ed25519 = extract_bytes32(&inner, "ed25519").map_err(|e| keyset_field_err(e, "ed25519"))?;
     let mldsa = crate::credentials::extract_bytes_capped(&inner, "mldsa", MLDSA44_PUBKEY_LEN)
-        .map_err(RoutingWireError::Credential)?;
-    let x25519 = extract_bytes32(&inner, "x25519").map_err(RoutingWireError::Credential)?;
+        .map_err(|e| keyset_field_err(e, "mldsa"))?;
+    let x25519 = extract_bytes32(&inner, "x25519").map_err(|e| keyset_field_err(e, "x25519"))?;
     let mlkem = crate::credentials::extract_bytes_capped(&inner, "mlkem", MLKEM768_PUBKEY_LEN)
-        .map_err(RoutingWireError::Credential)?;
+        .map_err(|e| keyset_field_err(e, "mlkem"))?;
     if mldsa.len() != MLDSA44_PUBKEY_LEN {
-        return Err(RoutingWireError::Credential(
-            crate::credentials::CredentialError::WrongByteLen {
-                field: "mldsa",
-                expected: MLDSA44_PUBKEY_LEN,
-                actual: mldsa.len(),
-            },
-        ));
+        return Err(RoutingWireError::KeysetFieldWrongLen {
+            field: "mldsa",
+            expected: MLDSA44_PUBKEY_LEN,
+            actual: mldsa.len(),
+        });
     }
     if mlkem.len() != MLKEM768_PUBKEY_LEN {
-        return Err(RoutingWireError::Credential(
-            crate::credentials::CredentialError::WrongByteLen {
-                field: "mlkem",
-                expected: MLKEM768_PUBKEY_LEN,
-                actual: mlkem.len(),
-            },
-        ));
+        return Err(RoutingWireError::KeysetFieldWrongLen {
+            field: "mlkem",
+            expected: MLKEM768_PUBKEY_LEN,
+            actual: mlkem.len(),
+        });
     }
     Ok(KeySetBytes {
         ed25519,
@@ -196,6 +192,25 @@ pub(super) fn decode_keyset_field_named(
         x25519,
         mlkem,
     })
+}
+
+/// Map a `CredentialError::WrongByteLen` on a keyset pubkey field up
+/// to the top-level `RoutingWireError::KeysetFieldWrongLen` so
+/// negative-vector tests match a single discriminator (L11).
+fn keyset_field_err(
+    err: crate::credentials::CredentialError,
+    field: &'static str,
+) -> RoutingWireError {
+    match err {
+        crate::credentials::CredentialError::WrongByteLen {
+            expected, actual, ..
+        } => RoutingWireError::KeysetFieldWrongLen {
+            field,
+            expected,
+            actual,
+        },
+        other => RoutingWireError::Credential(other),
+    }
 }
 
 #[cfg(test)]

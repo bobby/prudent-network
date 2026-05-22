@@ -180,6 +180,45 @@ fn write_negative_vectors(dir: &Path) {
         let bytes = CBOR::from(map).to_cbor_data();
         write_bytes(dir, "wrong-port-001.cbor", &bytes);
     }
+
+    // keyset-mldsa-wrong-len: a RootAnnouncement payload whose
+    // `root_keyset.mldsa` field is the right shape (bstr) but the
+    // wrong length — 1311 bytes instead of MLDSA44_PUBKEY_LEN=1312.
+    // Exercises the L7 per-field cap inside the keyset decoder + the
+    // promoted top-level `RoutingWireError::KeysetFieldWrongLen`
+    // discriminator (commit 003b8a2 follow-up).
+    {
+        let (root_ks, _) = derive_keyset_from_seed([0xDD; 32]);
+        let kb: KeySetBytes = (&root_ks).into();
+        let ra = RootAnnouncement {
+            root_pubkey_thumbprint: root_ks.thumbprint().0,
+            root_keyset: kb,
+            root_sequence: 1,
+            announced_at: T0,
+            epoch_id: [0x11; 16],
+        };
+        let bytes = ra.encode_payload();
+        // Surgically truncate the `mldsa` field inside the encoded
+        // payload by re-decoding, replacing the field, and re-encoding.
+        let mut map = match CBOR::try_from_data(&bytes).expect("decode").into_case() {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("not a map"),
+        };
+        // Replace root_keyset.mldsa with one-byte-short payload.
+        let ks_cbor = map
+            .get::<&str, CBOR>("root_keyset")
+            .expect("keyset present");
+        let mut ks_map = match ks_cbor.into_case() {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("keyset not a map"),
+        };
+        // Short by 1 byte.
+        let short_mldsa = vec![0u8; 1311];
+        ks_map.insert("mldsa", ByteString::from(short_mldsa.as_slice()));
+        map.insert("root_keyset", CBOR::from(ks_map));
+        let bytes_mut = CBOR::from(map).to_cbor_data();
+        write_bytes(dir, "keyset-mldsa-wrong-len-001.cbor", &bytes_mut);
+    }
 }
 
 fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) {

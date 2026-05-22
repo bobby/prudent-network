@@ -84,7 +84,7 @@ This:
 
 **Negative.**
 
-- `self_tree_coord` is a placeholder (`path: Vec::new()`) — the runner does not yet compute its own position in the spanning tree. Multi-hop greedy decisions therefore degrade to snake fallback in practice for non-root nodes. Full tree-position computation depends on the spanning-tree-build work (port assignments, parent selection) which is operationally complex and lands in a later sub-phase. The forwarding API + the peer-table integration + the algorithm are correct and self-contained today; what's missing is the input that makes greedy effective.
+- `self_tree_coord.path` is a placeholder (`Vec::new()`) for non-root self until the spanning-tree-build sub-phase lands. Naively running greedy with this placeholder would NOT just degrade to snake — it would *miscue* greedy: `tree_distance(self_coord, dest_coord)` would report `dest_coord.path.len()` regardless of subtree, admitting any peer whose `path.len() < dest_coord.path.len()`. Greedy would collapse into "pick the peer closer to the root", which is actively wrong. `pick_next_hop` detects the placeholder (`self_coord.path.is_empty() && self_coord.root_pubkey_thumbprint != self_thumb`) and **skips Step 3 entirely**, falling through to snake. Confirmed by the `non_root_placeholder_skips_greedy_falls_through_to_snake` test in `routing/forward.rs::tests`. Once spanning-tree-build lands, the guard becomes inactive (non-root self has a populated `path`) and greedy is enabled organically.
 - The peer-table flood is currently 1-hop only (direct peers receive `PeerAdvertisement`; no multi-hop forwarding). A node's view of non-neighbour peers is therefore initially empty + populated indirectly via `RootAnnouncement` flood-on-accept (which carries the root's identity but not other peers'). This is correct for 2B.2 — a node forwards based on what it knows, and the routing-table density grows as anti-entropy (Phase 2C+) reconciles peer state across the mesh.
 - Tree-distance breaks down across re-election epochs: a peer whose `tree_coord.root_pubkey_thumbprint` doesn't match this node's current root returns `tree_distance = None`, falling back to snake. This is the correct behaviour during partition / re-election, but operator dashboards should surface "fraction of forwarding decisions that fell back to snake" as a health metric. Deferred to 2B.4's metrics work.
 
@@ -92,7 +92,7 @@ This:
 
 - No new wire-format changes. The runner consumes the existing 2B.0 wire types via the existing 2B.1 envelope-verification path.
 - No new domain tags. ADR-0040's `project_wide_tag_and_length_prefix_pin` test still has the two routing tags from 2B.0; this ADR adds no new ones.
-- No security-discipline relitigation. The L7 cap on `MAX_PEERS` follows the existing pattern; L9 (no truncation in security comparisons) is irrelevant to forwarding decisions (which are not security gates — a misrouted packet is a delivery failure, not a security breach).
+- No security-discipline relitigation. The L7 cap on `MAX_PEERS` follows the existing pattern. L9 (full-32-byte identifiers in security comparisons) is satisfied by the implementation: `xor_distance` operates on the full 32-byte thumbprint; lex tiebreaks compare full `PubkeyThumbprint` values; nowhere does the forwarding path key off a truncated identifier. (Per `feedback_no_security_rule_relitigation.md`: we do not argue L9 "doesn't apply to forwarding" — it does, and the implementation complies.)
 
 ## Alternatives considered
 
@@ -113,6 +113,18 @@ Defer. 2B.2 emits `PeerAdvertisement` to direct peers; receivers do NOT re-flood
 Defer. The spanning-tree-build (parent selection + port assignment) is a non-trivial state machine in its own right and benefits from being designed alongside snake-routing correctness and root-grinding detection. Splitting it across 2B.2 (forwarding API), 2B.3 (selection policy impls), and 2B.4 (root grinding) is the natural sub-phasing per the ROADMAP §6.1 outline.
 
 ## Implementation notes
+
+### Step 2 sources from link-state, not the peer table
+
+`pick_next_hop`'s Step 2 ("direct neighbour") consults `ForwardingInputs::link_neighbours` — the runner's `direct_peers` set, populated by `TransportEvent::PeerUp`/`PeerDown`. It does NOT consult the peer-table snapshot. The peer table holds every peer this node has accepted a `PeerAdvertisement` from, which, once 2C+ anti-entropy reconciles multi-hop peer state, includes peers we have no transport link to. Short-circuiting on peer-table membership alone would silently mis-deliver a destination we *know about* but cannot *reach* in one hop, with no transport-layer fallback (the transport returns "no peer" rather than retrying via snake/greedy). The integration test `non_neighbour_in_peer_table_does_not_short_circuit_step_2` in `routing/forward.rs::tests` is the regression guard.
+
+### `SelectionPolicy` is held for 2B.3 integration, not orphaned
+
+Phase 2B.1's `SelectionPolicy` trait + `PeerTier` enum + `RoundRobin` reference impl (L14 day-one) are NOT consumed by `pick_next_hop` in 2B.2. The greedy + snake decision is deterministic and policy-independent — every peer is treated identically by the metrics. `SelectionPolicy` is the tier-aware tie-break filter 2B.3 layers on top: when greedy or snake produces multiple candidates at equal distance, the active policy picks among them. The `SelectionFailure` discriminator (added in this sub-batch) anticipates the 2B.3 surface so the production impls (`RandomReachable`, `SignalStrengthTopK`) can surface "no candidates" vs. "all filtered" without a follow-up API break.
+
+### Per-source rate-limit on PeerAdvertisement is deferred to 2B.4
+
+2B.2's peer-table flood-resistance is enforced by `MAX_PEERS` admission control (`UpdateOutcome::FullRefusedNew` rather than displacing existing entries) + periodic `prune_stale` from the runner tick. A per-source insert rate-limit (preventing an attacker from filling the table during boot before legitimate peers arrive) belongs in 2B.4 alongside the root-grinding detector — that work is the natural place for cross-source-rate-correlation analysis.
 
 ### `NodeActor::runner()` accessor
 

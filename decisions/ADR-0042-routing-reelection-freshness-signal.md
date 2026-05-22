@@ -44,6 +44,7 @@ Peers forward `RootAnnouncement` through the tree (re-broadcast on accept), subj
 
 - `RootAnnouncement` must propagate through the tree on accept, not only on origination. The 2B.1 runner ships a "flood on accept" path that is correct but not optimal; bandwidth is bounded by the existing `MESH_ROUTING §3.4` step 4 freshness cap (60s) + the monotonic-sequence rejection (only one announcement per `(root_thumb, sequence)` survives flooding).
 - A node that has never seen the current root's `RootAnnouncement` (only `PeerAdvertisement`s referencing it) will time out and initiate re-election even if the root is alive. This is correct behaviour — the node lacks a cryptographically-attested freshness signal — but does mean re-election can fire on a slow-convergence edge case where `RootAnnouncement` propagation is faster via the routing tree than the underlying flood. 2B.2's greedy forwarding will reduce this; 2B.4's root-grinding detector will surface persistent re-election storms as an operator alert (>10 re-elections/hour per `MESH_ROUTING §6.4`).
+- **DoS amplification on accept-and-flood.** Option 1 trades per-`PeerAdvertisement` verify cost for per-accepted-`RootAnnouncement` fanout cost. A peer holding the lex-min thumbprint in the connected component can mint a fast-incrementing stream of `RootAnnouncement(seq=N)`, each of which is structurally valid (monotonic sequence advance, intact L4 hybrid sig, intact L25 domain tag) and each of which triggers a full N-1 fanout flood. Monotonic-sequence dedup does NOT bound a *fast-incrementing* attacker. Implementations MUST rate-limit accepted-and-flooded `RootAnnouncement`s per claimed `root_pubkey_thumbprint`; see the **Per-root accept-and-flood rate-limit** implementation note below. The 2B.4 root-grinding detector surfaces this as an operator alert but is detection, not prevention, and is not a substitute for runtime rate-limiting.
 
 **Neutral / discipline.**
 
@@ -96,7 +97,25 @@ The `recent_epoch_ids` LRU caps replay-defence memory at 256 distinct epochs. Th
 
 ### Forwarding-on-accept is a 2B.1 stub
 
-The 2B.1 runner re-broadcasts an accepted `RootAnnouncement` to every connected peer except the source. 2B.2 will replace this with greedy + snake forwarding under `prudent_mesh::routing::forward`; the change is internal to the runner, with no wire-format impact.
+The 2B.1 runner re-broadcasts an accepted `RootAnnouncement` to every connected peer except the source. 2B.2 keeps the flood path for `RootAnnouncement` (control plane); greedy + snake under `prudent_mesh::routing::forward` is for data-packet forwarding only.
+
+### Per-root accept-and-flood rate-limit
+
+Implementations MUST cap accepted-and-flooded `RootAnnouncement`s per claimed `root_pubkey_thumbprint` per sliding window. The reference impl in `prudent_mesh::routing::runner` enforces:
+
+| Constant                                 | Default value | Source              |
+|------------------------------------------|--------------:|---------------------|
+| `MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`      | 10            | matches `CLAUDE.md`'s QUIC handshake rate-limit of 10 / minute / source IP |
+| `ROOT_ANNOUNCEMENT_RATE_WINDOW_MS`       | 60_000 ms     | matches `ROOT_ANNOUNCEMENT_MAX_AGE_MS` |
+| `MAX_RATE_LIMITED_ROOTS`                 | 256           | L7 cap on the rate-limiter map |
+
+The rate-limiter:
+
+- is keyed by the announcement's **claimed** `root_pubkey_thumbprint` (not the transport-peer source), so the same announcement bounced via many transport peers cannot multiply the accepted-and-flooded rate;
+- evicts the entry with the oldest `window_start_ms` on overflow, and **NEVER** evicts the runner's own `self_thumb` entry (the self-announcement path is never starved by attacker-controlled candidate flooding);
+- when the cap is hit, the runner still **accepts** the announcement into the election state machine (so the lowest-thumbprint-wins comparison continues to function) but **suppresses the fanout flood** and emits a `tracing::warn!` with the source thumbprint + claimed root thumbprint + cap + window — this is the L11 visible-failure path. Future operator dashboards (2B.4) can metric these warnings to detect the attack.
+
+Tests in `prudent_mesh::routing::runner::tests` exercise the cap; the L18 madsim multi-seed lane re-runs them under 10 different runtime seeds (ADR-0009) so the suppression is determinism-stable.
 
 ### State machine is testable in isolation
 

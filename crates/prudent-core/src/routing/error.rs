@@ -38,6 +38,18 @@ pub enum RoutingWireError {
         actual: alloc::string::String,
     },
 
+    /// One of the four pubkey fields inside an embedded keyset
+    /// (`root_keyset` / `node_keyset`) decoded with the wrong byte
+    /// length. Promoted to a top-level discriminated variant (L11) so
+    /// negative-vector consumers don't have to two-level-match into
+    /// `Credential(WrongByteLen { .. })`.
+    #[error("keyset field `{field}` has wrong byte length: expected {expected}, got {actual}")]
+    KeysetFieldWrongLen {
+        field: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+
     /// Forwarded from the shared `prudent_core::credentials` decode
     /// surface — missing field, wrong CBOR shape, oversize string,
     /// dcbor parse failure, etc.
