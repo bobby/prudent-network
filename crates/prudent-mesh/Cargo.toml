@@ -38,6 +38,11 @@ tracing    = { version = "0.1", default-features = false }
 # supply the seed (from any entropy source they trust); tests seed
 # deterministically so madsim multi-seed runs reproduce.
 rand_chacha = { workspace = true }
+# Phase 2C.2 (ADR-0049): the `tls` module builds rustls Client/Server
+# configs that pin the KX group to `X25519MLKEM768` (0x11EC) and the
+# protocol version to TLS 1.3 only. The actual quinn glue lands in
+# Phase 2C.4; the rustls configs are self-contained pre-flight.
+rustls      = { workspace = true }
 
 # `tokio` is cfg-split to match the prudent-admission + prudent-sim
 # pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the
@@ -48,6 +53,14 @@ tokio  = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "t
 [target.'cfg(madsim)'.dependencies]
 tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
 madsim = { workspace = true }
+
+[dev-dependencies]
+# Phase 2C.2 (ADR-0049): placeholder self-signed cert generator for
+# the rustls handshake conformance test fixture. Phase 2C.3 replaces
+# this with the production hybrid Ed25519 + ML-DSA-44 cert builder
+# under `prudent-core`; at that point rcgen drops out of the test
+# surface here.
+rcgen = { workspace = true }
 
 [target.'cfg(not(madsim))'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }

@@ -15,8 +15,10 @@
 //! | `routing::forward` | Greedy + snake forwarding | Phase 2B.2 |
 //! | `peer::selection` (other impls) | `RandomReachable`, `SignalStrengthTopK` | Phase 2B.3 |
 //! | `routing::grinding` | Root-grinding detector | Phase 2B.4 |
-//! | `aem` | Anti-entropy (PinSketch + Negentropy) | Phase 2C |
-//! | `quic` | QUIC + hybrid TLS 1.3 transport | Phase 2D |
+//! | [`tls`] | Hybrid TLS 1.3 (X25519MLKEM768) config builders | **Landed** (Phase 2C.2, ADR-0049) |
+//! | `quic` | `quinn` + `PeerTransport` glue | Phase 2C.4 |
+//! | `tun` | User-facing IPv6 interface (Linux + macOS) | Phase 2C.5 |
+//! | `aem` | Anti-entropy (PinSketch + Negentropy) | Phase 2D |
 //! | `bootstrap` | mDNS + static + admission-served bootstrap | Phase 2E |
 //! | `trust` | TOFU + admission-integrated trust modes | Phase 2F |
 //!
@@ -41,6 +43,7 @@
 pub mod metrics;
 pub mod peer;
 pub mod routing;
+pub mod tls;
 
 pub use peer::selection::{
     PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,

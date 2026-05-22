@@ -83,7 +83,21 @@ pqcrypto-traits   = { version = "0.3" }
 
 # D. Transport
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
-rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
+# `aws_lc_rs` is the only rustls CryptoProvider that ships
+# `X25519MLKEM768` (TLS group 0x11EC, draft-ietf-tls-ecdhe-mlkem-04);
+# `ring` does not. We pin it explicitly rather than relying on
+# transitive activation from `reqwest` / `sigstore-rekor` so the
+# prudent-mesh TLS configs (ADR-0049, Phase 2C.2) compile in the
+# `--no-default-features` workspace lane as well. `prefer-post-quantum`
+# moves the hybrid group to the head of the default group list — we
+# also pin the group set explicitly in the prudent-mesh `tls` module.
+rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
+# `rcgen` is the placeholder self-signed-cert builder used by the
+# Phase 2C.2 handshake test fixture (`prudent-mesh tls` module). It
+# is dev-only — Phase 2C.3 lands the production hybrid
+# Ed25519 + ML-DSA-44 self-signed end-entity cert builder, at which
+# point rcgen drops out of the prudent-mesh test surface entirely.
+rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
 tokio             = { version = "1.52",   default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 # E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency

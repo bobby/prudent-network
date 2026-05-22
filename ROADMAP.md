@@ -318,9 +318,9 @@ Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction
 - **Gate:** QUIC handshake transcripts in `spec/vectors/interop/` byte-match across Rust + Go; migration p99 < 2× steady-state RTT; end-to-end `ping6` between two TUN-attached Linux hosts wired via a 3-node mesh succeeds (apps see a normal IPv6 network).
 
 **2C sub-batch decomposition** (per the L24 stop-and-report cadence):
-- **2C.0** — Inter-peer datagram framing in `prudent_core::routing::framing`: leading-byte discriminator (0x01 RootAnnouncement, 0x02 PeerAdvertisement, 0x03 Data); CDDL in `spec/cddl/routing/datagram.cddl`; `MESH_ROUTING §4.1` payload-framing detail.
-- **2C.1** — Address-thumbprint reverse lookup: `node_address` cached in `PeerEntry`; `PeerTable::find_by_address(addr)` index.
-- **2C.2** — Hybrid TLS 1.3 handshake (X25519+ML-KEM-768 KEX) on `rustls`; cipher-suite + curve registration; conformance test fixtures vs. draft-ietf-tls-ecdhe-mlkem-04.
+- **2C.0** — ✅ Inter-peer datagram framing in `prudent_core::routing::framing`: leading-byte discriminator (0x01 RootAnnouncement, 0x02 PeerAdvertisement, 0x03 Data); CDDL in `spec/cddl/routing/datagram.cddl`; `MESH_ROUTING §4.1` payload-framing detail. (ADR-0048, commit `0fce8cd`)
+- **2C.1** — ✅ Address-thumbprint reverse lookup: `node_address` cached in `PeerEntry`; `PeerTable::find_by_address(addr)` index. (ADR-0048, commit `0fce8cd`)
+- **2C.2** — ✅ Hybrid TLS 1.3 handshake (X25519+ML-KEM-768 KEX) on `rustls`; `prudent_mesh::tls` module with `provider_hybrid_only()` + `client_config_with_verifier()` + `server_config_with_cert()`; positive + classical-only-rejected (L4-style stripping defence) + provider-invariant + IANA-pin conformance tests. (ADR-0049)
 - **2C.3** — Hybrid Ed25519+ML-DSA-44 self-signed end-entity cert builder + verifier; IPv6 address as SubjectCN; cross-protocol L15 check against the four-pubkey thumbprint.
 - **2C.4** — `quinn` server + client glue; `prudent_mesh::quic::PeerTransport` impl over the inter-peer link carrying the 2C.0 framed datagrams.
 - **2C.5** — `prudent_mesh::tun` user-facing IPv6 interface (Linux + macOS); outbound/inbound flow per `MESH_ROUTING §4.4`.
