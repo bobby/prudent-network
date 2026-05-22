@@ -92,13 +92,10 @@ pub struct MeshMetrics {
     forwarding_snake_fallback: AtomicU64,
 
     // Tick counters.
-    /// Ticks that returned `InitiateReElection` from the state
-    /// machine (counted alongside `root_elections_initiated` so
-    /// operators can correlate). `inc_root_election_initiated` is
-    /// the canonical "election fired" counter; this redundant
-    /// counter exists so the tick-task hot path doesn't have to
-    /// distinguish (it's a single increment from the same code
-    /// path).
+    /// Every timer-task iteration, regardless of election outcome.
+    /// The canonical "election fired" counter is
+    /// `root_elections_initiated`; `ticks_elapsed` counts all ticks
+    /// so operators can correlate election rate against tick rate.
     ticks_elapsed: AtomicU64,
     ticks_rejected: AtomicU64,
 }

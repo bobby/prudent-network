@@ -29,6 +29,8 @@ pub mod detector;
 pub mod format;
 pub mod registry;
 
-pub use detector::{RootGrindingDetector, MAX_REELECTIONS_PER_HOUR, ROOT_GRINDING_WINDOW_MS};
+pub use detector::{
+    RootGrindingDetector, MAX_REELECTIONS_PER_HOUR, MAX_TRACKED_ROOTS, ROOT_GRINDING_WINDOW_MS,
+};
 pub use format::render;
 pub use registry::{ForwardingOutcome, MeshMetrics, RootAnnouncementRejectionKind};

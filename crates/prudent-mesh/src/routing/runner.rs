@@ -895,6 +895,15 @@ async fn handle_frame(
             // can claim root. Anchor here so future reviewers do not
             // mistake the L4 envelope verification above for an
             // admission scope check.
+
+            // Snapshot the current root before stepping the state
+            // machine so the grinding detector can distinguish a
+            // root *change* from a same-root refresh.
+            let prev_root_thumb = s
+                .election
+                .current_root()
+                .map(|r| r.root_pubkey_thumbprint);
+
             let witness = new_verified_root_announcement(&ann);
             let out = s
                 .election
@@ -932,16 +941,20 @@ async fn handle_frame(
                 }
                 _ => {}
             }
-            // Phase 2B.4: a peer-originated accept that *changes
-            // the root* is a re-election from this node's
-            // perspective. Observe it in the grinding detector
-            // keyed by the (new) claimed root thumbprint — gives
-            // operator dashboards visibility into peer-driven
-            // grinding storms in addition to the locally-
-            // initiated path (handled in the tick task).
+            // Phase 2B.4: only observe root *changes* in the grinding
+            // detector. The current root periodically re-broadcasts
+            // its RootAnnouncement at ~30s cadence; every non-root
+            // node accepts each as a same_thumb_refresh, producing
+            // ~120 observations/hour — 12× the 10/hour alert
+            // threshold. Filtering to root-changes keeps the counter
+            // meaningful (a grinding attack cycles through distinct
+            // claimed roots, not the same root).
             if matches!(out, ElectionOutput::Accepted { .. }) {
                 let ann_root = PubkeyThumbprint(ann.root_pubkey_thumbprint);
-                if s.grinding_detector.observe(ann_root, now_ms) {
+                let is_root_change = prev_root_thumb
+                    .map(|p| p.0 != ann.root_pubkey_thumbprint)
+                    .unwrap_or(true);
+                if is_root_change && s.grinding_detector.observe(ann_root, now_ms) {
                     tracing::warn!(
                         thumb = %s.self_thumb.short_hex(),
                         claimed_root = %ann_root.short_hex(),

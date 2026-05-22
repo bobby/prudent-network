@@ -195,6 +195,21 @@ async fn runner_increments_load_bearing_metrics_under_normal_operation() {
     );
     assert_eq!(sum_drop, 0, "no Drop outcomes expected in a connected ring");
 
+    // The grinding detector must NOT fire during normal operation:
+    // same-root refreshes (the current root re-broadcasting every
+    // ~30s) must not count as re-elections. Any non-zero value
+    // here indicates the runner.rs fix regressed.
+    let sum_grinding_alerts: u64 = nodes
+        .iter()
+        .map(|n| n.metrics.root_grinding_alerts_total())
+        .sum();
+    assert_eq!(
+        sum_grinding_alerts,
+        0,
+        "root-grinding alerts must not fire during normal ring operation \
+         (same-root refreshes must not be observed by the grinding detector)",
+    );
+
     // Render the Prometheus body for one node and verify it
     // parses + contains a recognisable counter line.
     let m0 = &nodes[0].metrics;

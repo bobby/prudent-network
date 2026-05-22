@@ -1,7 +1,7 @@
 //! Phase 2B.3 (ADR-0044): forwarding integration test with a
 //! [`SelectionPolicy`] wired into the runner.
 //!
-//! Two 3-node configs:
+//! Two scenarios:
 //!
 //! 1. `runner_with_random_reachable_policy_routes_via_link_neighbours`
 //!    — spins up 3 nodes with a `RandomReachable` policy, populates
@@ -12,18 +12,25 @@
 //!    structural invariants as the no-policy test from 2B.2.
 //!
 //! 2. `runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input`
-//!    — checks that for unambiguous inputs (no equidistant ties),
-//!    the policy-aware path and the deterministic path agree.
+//!    — verifies the invariant directly against the pure forwarding
+//!    functions: for inputs with a single best candidate (no
+//!    equidistant tie), `pick_next_hop` and `pick_next_hop_with_policy`
+//!    must agree. The policy only intervenes on tie sets; a tie set of
+//!    size one cannot produce a different result regardless of the
+//!    policy implementation.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
+use prudent_core::routing::TreeCoordinate;
 use prudent_mesh::routing::election::NonceMaterial;
-use prudent_mesh::routing::forward::ForwardingDecision;
+use prudent_mesh::routing::forward::{
+    pick_next_hop, pick_next_hop_with_policy, ForwardingDecision, ForwardingInputs,
+};
 use prudent_mesh::routing::runner::{AdapterConfig, RunnerConfig, TreeRunner};
-use prudent_mesh::{RandomReachable, SelectionPolicy};
+use prudent_mesh::{PeerCandidate, PeerTier, RandomReachable, SelectionPolicy};
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
 use prudent_sim::link::LinkKind;
@@ -191,4 +198,67 @@ async fn runner_with_random_reachable_policy_routes_via_link_neighbours() {
     drop(aggregator_tx);
     let _ = drain.await;
     let _ = clock;
+}
+
+/// Verifies that `pick_next_hop` (no policy) and
+/// `pick_next_hop_with_policy` (RandomReachable) agree on inputs
+/// with a single greedy-eligible candidate — no equidistant tie
+/// means the policy cannot change the outcome.
+#[test]
+fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input() {
+    // Self is root (path=[]), single candidate at path=[1] is strictly
+    // closer to dest (path=[1,2,3]). Distances:
+    //   self_d = tree_distance([], [1,2,3]) = 0 + 3 = 3
+    //   cand_d = tree_distance([1], [1,2,3]) = 0 + 2 = 2  (<  self_d)
+    // The greedy tie set has exactly one element; the policy receives
+    // it and must return it regardless of its internal logic.
+    let root = [0xAA; 32];
+    let self_thumb = PubkeyThumbprint(root);
+    let dest_thumb = PubkeyThumbprint([0x99; 32]);
+    let self_coord = TreeCoordinate {
+        root_pubkey_thumbprint: root,
+        root_sequence: 1,
+        path: vec![],
+    };
+    let dest_coord = TreeCoordinate {
+        root_pubkey_thumbprint: root,
+        root_sequence: 1,
+        path: vec![1, 2, 3],
+    };
+    let only_hop = PeerCandidate {
+        thumb: PubkeyThumbprint([0x50; 32]),
+        tree_coord: TreeCoordinate {
+            root_pubkey_thumbprint: root,
+            root_sequence: 1,
+            path: vec![1],
+        },
+        tier: PeerTier::Single,
+        signal_strength: None,
+        last_seen_ms: 1_000_000,
+    };
+    let candidates = [only_hop.clone()];
+    let inputs = ForwardingInputs {
+        self_thumb,
+        self_coord: &self_coord,
+        dest_thumb,
+        dest_coord: Some(&dest_coord),
+        candidates: &candidates,
+    };
+
+    let no_policy_decision = pick_next_hop(&inputs);
+
+    let clock = std::sync::Arc::new(FixedClock::new(1_000_000));
+    let policy = RandomReachable::with_default_window([0u8; 32], clock);
+    let with_policy_decision = pick_next_hop_with_policy(&inputs, &policy);
+
+    assert_eq!(
+        no_policy_decision,
+        with_policy_decision,
+        "policy-aware and deterministic paths must agree on a single-candidate (no-tie) input",
+    );
+    assert_eq!(
+        no_policy_decision,
+        ForwardingDecision::Forward(only_hop.thumb),
+        "single greedy-eligible candidate must always be selected",
+    );
 }
