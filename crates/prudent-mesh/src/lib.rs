@@ -40,6 +40,7 @@
 //! - **L7 / L11** — discriminated [`routing::election::ElectionRejection`]
 //!   variants; bounded `seen_sequences` + `recent_epoch_ids` LRU.
 
+pub mod data_plane;
 pub mod metrics;
 pub mod peer;
 pub mod quic;
