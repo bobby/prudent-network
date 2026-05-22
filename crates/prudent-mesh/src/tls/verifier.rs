@@ -656,8 +656,7 @@ mod tests {
     fn expired_cert_is_rejected() {
         let (bundle, gid) = build_default_bundle();
         let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
-        let past_expiry =
-            UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after + 1));
+        let past_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after + 1));
         let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
         let err = verifier
             .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], past_expiry)
@@ -675,8 +674,7 @@ mod tests {
     fn cert_at_exact_not_after_is_valid() {
         let (bundle, gid) = build_default_bundle();
         let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
-        let at_expiry =
-            UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after));
+        let at_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after));
         let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
         verifier
             .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], at_expiry)

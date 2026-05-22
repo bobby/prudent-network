@@ -77,6 +77,18 @@ quinn        = { workspace = true }
 # of the IPv6 payload into the §3.5 forwarding decision.
 bytes        = { version = "1.10", default-features = false, features = ["std"] }
 
+# Phase 2C.5 (ADR-0052): `prudent_mesh::tun::kernel` wraps `tappers`'
+# `AsyncTun` for the production TUN device on Linux + macOS. Picked
+# over `tun 0.7+` (WTFPL — outside ADR-0001's license allowlist) and
+# over `tun-rs` (newer fork lineage, more flux). `tappers` is
+# MIT OR Apache-2.0 from the pkts-rs org, has native tokio support
+# (`async fn send` / `async fn recv`), and dispatches per platform
+# via `cfg(target_os = "…")` inside the crate. Only consumed by the
+# `tun::kernel` submodule; the `MemoryTunDevice` test impl needs no
+# external dep.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+tappers      = { version = "0.4", default-features = false, features = ["tokio"] }
+
 # `tokio` is cfg-split to match the prudent-admission + prudent-sim
 # pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the
 # determinism lane (ADR-0009) gets the deterministic runtime.

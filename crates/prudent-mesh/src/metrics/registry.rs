@@ -153,6 +153,22 @@ pub struct MeshMetrics {
     /// the send: datagram too large for negotiated max, connection
     /// closed, etc.). Discriminated cause is in error logs per L11.
     quic_datagram_send_failed: AtomicU64,
+
+    // TUN device counters (Phase 2C.5, ADR-0052).
+    /// IPv6 packets read FROM the TUN device — i.e., outbound traffic
+    /// originated by the local host. Bumped once per successful
+    /// `TunDevice::read_packet` that returns a packet whose length is
+    /// at least the IPv6 header floor.
+    tun_packets_received: AtomicU64,
+    /// IPv6 packets written TO the TUN device — i.e., inbound traffic
+    /// delivered to the local host. Bumped once per successful
+    /// `TunDevice::write_packet`.
+    tun_packets_written: AtomicU64,
+    /// Packets read from the TUN device that failed IPv6 parsing
+    /// (too short, wrong version nibble). Operator alert if this
+    /// climbs — the kernel shouldn't normally hand us IPv4 packets,
+    /// but a misconfigured TUN device or a kernel bug could.
+    tun_invalid_packets: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -311,6 +327,20 @@ impl MeshMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- TUN device (Phase 2C.5) --------------------------------------
+
+    pub fn inc_tun_packet_received(&self) {
+        self.tun_packets_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_tun_packet_written(&self) {
+        self.tun_packets_written.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_tun_invalid_packet(&self) {
+        self.tun_invalid_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- getters (alphabetised for the format renderer) ---------------
 
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
@@ -418,6 +448,15 @@ impl MeshMetrics {
             FrameKind::Data => &self.inter_peer_frame_data_sent,
         };
         counter.load(Ordering::Relaxed)
+    }
+    pub fn tun_packets_received_total(&self) -> u64 {
+        self.tun_packets_received.load(Ordering::Relaxed)
+    }
+    pub fn tun_packets_written_total(&self) -> u64 {
+        self.tun_packets_written.load(Ordering::Relaxed)
+    }
+    pub fn tun_invalid_packets_total(&self) -> u64 {
+        self.tun_invalid_packets.load(Ordering::Relaxed)
     }
 }
 

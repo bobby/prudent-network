@@ -234,6 +234,26 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         );
     }
 
+    // --- TUN device (Phase 2C.5, ADR-0052) ---
+    emit(
+        &mut s,
+        "tun_packets_received_total",
+        "IPv6 packets read from the TUN device (host-originated, outbound to mesh).",
+        metrics.tun_packets_received_total(),
+    );
+    emit(
+        &mut s,
+        "tun_packets_written_total",
+        "IPv6 packets written to the TUN device (mesh-delivered, inbound to host).",
+        metrics.tun_packets_written_total(),
+    );
+    emit(
+        &mut s,
+        "tun_invalid_packets_total",
+        "Packets read from the TUN device that failed IPv6 header parsing (too short or wrong version).",
+        metrics.tun_invalid_packets_total(),
+    );
+
     s
 }
 

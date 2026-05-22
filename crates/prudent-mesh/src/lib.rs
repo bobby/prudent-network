@@ -45,6 +45,7 @@ pub mod peer;
 pub mod quic;
 pub mod routing;
 pub mod tls;
+pub mod tun;
 
 pub use peer::selection::{
     PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,
