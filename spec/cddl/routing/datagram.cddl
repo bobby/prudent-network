@@ -1,0 +1,30 @@
+; Inter-peer datagram framing per MESH_ROUTING.md §4.1.
+;
+; This file describes the bytes that ride one QUIC datagram (RFC 9221)
+; between two adjacent mesh peers. The framing is NOT CBOR-encoded as a
+; whole — it is a one-byte tag followed by tag-specific body bytes.
+; CDDL is used here for the *control* tags whose bodies happen to be
+; canonical-CBOR HybridEnvelope44 structures (per ADR-0041); the
+; data-frame body (tag 0x03) is opaque IPv6 datagram bytes and not
+; expressible in CDDL.
+;
+; Phase 2C.0 / ADR-0048.
+
+; The leading-byte tag.
+inter-peer-datagram-tag = uint .size 1
+
+; Control-frame body shape — references the existing HybridEnvelope44
+; encoding from spec/cddl/credentials/cose-envelope.cddl (informative;
+; the actual byte layout is the COSE_Sign with two recipients as
+; specified by ADR-0041).
+hybrid-envelope-44 = bstr  ; canonical-encoded COSE_Sign44 bytes
+
+; The full datagram shape (informative; the byte layout is NOT
+; CBOR-encoded — it is literal one-byte tag + body).
+inter-peer-datagram = root-announcement-frame
+                    / peer-advertisement-frame
+                    / data-frame
+
+root-announcement-frame  = [0x01, hybrid-envelope-44]
+peer-advertisement-frame = [0x02, hybrid-envelope-44]
+data-frame               = [0x03, bstr]  ; IPv6 datagram, ≥ 40 bytes (IPv6 header floor)

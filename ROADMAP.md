@@ -99,6 +99,8 @@ Key properties:
 
 **L26 — Non-deterministic library inputs are caller-supplied. The narrow framing "no internal randomness" (L18) is one instance of the broader principle.** Any input that madsim doesn't virtualize — wall-clock time (`SystemTime::now()`, non-`tokio::time` `Instant::now()`), OS randomness (`getrandom`, `thread_rng`, `OsRng`), environment (`std::env::var`), process / host identity (`process::id`, `gethostname`), file-system ordering — MUST be caller-supplied or behind a trait the test / sim lane swaps. Two post-merge review commits caught the same generalization gap: `0a48252` for `bloomfilter::Bloom::new_for_fp_rate` (randomness), `8fa4ca7` for `RevocationPoller::run()`'s `SystemTime::now()` (wall clock). The original L18 + `feedback_no_internal_random` framing was specifically about randomness; the recurrence makes it clear the principle is broader. Reference patterns: `NonceMaterial { nonce, challenge_id }` (caller-supplied randomness per call); `Clock` trait at `prudent_admission::agents::common::clock` with `SystemClock` / `FixedClock` dual impl (caller-supplied wall clock). Before claiming a library is L18-deterministic, walk the full checklist — randomness, clock, env, process, host, fs ordering — not just `getrandom`.
 
+**L27 — Integration tests must assert negative invariants alongside positive ones.** A test that asserts only "counter X went up after Y happened" misses the regression "counter X ALSO went up when nothing should have happened". The Phase 2B.4 root-grinding detector shipped with `metrics_observability.rs` asserting that load-bearing counters were non-zero after 150 ticks of normal operation, but did NOT assert that the grinding-alert counter was zero. The detector was firing on every same-root refresh — projecting to ~120 false alerts per hour at the spec's 30s production cadence (commit `608cea5` review). The original test was structurally incapable of catching it; only positive assertions, never negative ones. The review-followup added `assert_eq!(sum_grinding_alerts, 0, ...)` as the regression guard. **How to apply:** for every counter whose expected steady-state value is zero (alert counters, error counters, rejection counters during normal operation), write `assert_eq!(counter, 0, ...)` in the integration test. Counters that should grow get `assert!(counter > 0)`; counters that should stay quiet get `assert_eq!(counter, 0)`. Both assertions belong in every test that runs the system end-to-end. Sharpens L12 ("integration tests round-trip through the production API") — the production API can succeed in routing bytes correctly while a side counter is silently misbehaving.
+
 ## 3. Crate and repository layout
 
 Per `decisions/ADR-0003-crate-consolidation.md`, prudent ships **six Rust crates** grouped by deployable artifact, plus the sibling Go workspace. The earlier per-concern 25-crate layout (one crate per protocol module) was sylvan-shaped and incurred coordination cost that did not match prudent's deployment model — see ADR-0003 §"Context" for the rationale and alternatives.
@@ -314,6 +316,16 @@ Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction
   - Inbound: QUIC datagram → decap → forwarding decision: `Local` writes to TUN, `Forward` re-emits to next-hop
   - Address-thumbprint reverse lookup against the local membership view (Phase 2D's anti-entropy grows the view; pre-2D, only direct-peer destinations resolve)
 - **Gate:** QUIC handshake transcripts in `spec/vectors/interop/` byte-match across Rust + Go; migration p99 < 2× steady-state RTT; end-to-end `ping6` between two TUN-attached Linux hosts wired via a 3-node mesh succeeds (apps see a normal IPv6 network).
+
+**2C sub-batch decomposition** (per the L24 stop-and-report cadence):
+- **2C.0** — Inter-peer datagram framing in `prudent_core::routing::framing`: leading-byte discriminator (0x01 RootAnnouncement, 0x02 PeerAdvertisement, 0x03 Data); CDDL in `spec/cddl/routing/datagram.cddl`; `MESH_ROUTING §4.1` payload-framing detail.
+- **2C.1** — Address-thumbprint reverse lookup: `node_address` cached in `PeerEntry`; `PeerTable::find_by_address(addr)` index.
+- **2C.2** — Hybrid TLS 1.3 handshake (X25519+ML-KEM-768 KEX) on `rustls`; cipher-suite + curve registration; conformance test fixtures vs. draft-ietf-tls-ecdhe-mlkem-04.
+- **2C.3** — Hybrid Ed25519+ML-DSA-44 self-signed end-entity cert builder + verifier; IPv6 address as SubjectCN; cross-protocol L15 check against the four-pubkey thumbprint.
+- **2C.4** — `quinn` server + client glue; `prudent_mesh::quic::PeerTransport` impl over the inter-peer link carrying the 2C.0 framed datagrams.
+- **2C.5** — `prudent_mesh::tun` user-facing IPv6 interface (Linux + macOS); outbound/inbound flow per `MESH_ROUTING §4.4`.
+- **2C.6** — Connection migration verification under simulated path flap.
+- **2C.7** — End-to-end `ping6` integration test through a 3-node mesh + Phase 2C close-out attestation.
 
 **2D — Anti-entropy and DoS**
 - `prudent_mesh::aem`: PinSketch (`minisketch-rs`) + Negentropy (via the separate `rbsr` crate)

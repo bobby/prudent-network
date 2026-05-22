@@ -71,7 +71,12 @@ impl Ipv6Iid {
 }
 
 /// Full 128-bit IPv6 address.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+///
+/// `Ord` + `PartialOrd` are derived over the inner `[u8; 16]` (lex
+/// order = standard big-endian address comparison) — used as a
+/// `BTreeMap` key by the address-to-thumbprint reverse index in
+/// `prudent_mesh::peer::table::PeerTable` (Phase 2C.1, ADR-0048).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct Ipv6Address(pub [u8; 16]);
 
 impl Ipv6Address {

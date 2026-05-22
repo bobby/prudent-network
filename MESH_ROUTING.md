@@ -163,10 +163,18 @@ Inter-peer sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **d
 
 **Hybrid encoding follows draft-ietf-pquip-hybrid-signature-spectrums guidance.** Distinct IANA-allocated COSE/TLS algorithm identifiers — see *Prudent Protocols* for current and proposed codepoints. Verifiers MUST require both Ed25519 and ML-DSA-44 signatures to verify (stripping-attack defence). Single-signature acceptance is non-conformant.
 
-**Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221):
+**Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221), discriminated by a single leading byte:
 
-- **Control frames** — the hybrid-signed `RootAnnouncement` and `PeerAdvertisement` envelopes from §3.2–§3.4. These are dropped on QUIC datagram size overflow (the receiver re-derives state from later announcements).
-- **Data frames** — encapsulated IPv6 datagrams forwarded under the §3.5 decision. Lossy by design: QUIC datagrams provide congestion control but not retransmit semantics, which matches IPv6's no-delivery-guarantee model. Applications above the mesh handle reliability the same way they would on any IP network (TCP retransmits, QUIC retransmits, etc.).
+| Tag | Body | Family |
+|-----|------|--------|
+| `0x01` | `HybridEnvelope44(RootAnnouncement)` (CBOR/COSE_Sign per §3.4) | Control |
+| `0x02` | `HybridEnvelope44(PeerAdvertisement)` (CBOR/COSE_Sign per §3.3) | Control |
+| `0x03` | Encapsulated IPv6 datagram (raw bytes) | Data |
+
+Other leading-byte values (`0x00`, `0x04..=0xFF`) are RESERVED and MUST be dropped on receipt with an L11-visible counter increment (`mesh_inter_peer_frame_unknown_tag_total`). Future protocol additions allocate new values via the spec process.
+
+- **Control frames** (`0x01`, `0x02`) are the hybrid-signed `RootAnnouncement` and `PeerAdvertisement` envelopes from §3.2–§3.4. Dropped on QUIC datagram size overflow (the receiver re-derives state from later announcements).
+- **Data frames** (`0x03`) are encapsulated IPv6 datagrams forwarded under the §3.5 decision. Lossy by design: QUIC datagrams provide congestion control but not retransmit semantics, which matches IPv6's no-delivery-guarantee model. Applications above the mesh handle reliability the same way they would on any IP network (TCP retransmits, QUIC retransmits, etc.). The data-frame body MUST be at least 40 bytes (the minimum IPv6 header) and SHOULD be at least 1280 bytes available capacity (the IPv6 MTU floor from RFC 8200 §5); QUIC datagram max-size negotiation at handshake time accommodates this.
 
 QUIC streams (reliable, ordered) are reserved for control-plane traffic that needs delivery guarantees — e.g., the anti-entropy reconciliation flow in §6, where peers exchange PinSketch / Negentropy state. The mesh data plane stays datagram-based.
 

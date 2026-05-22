@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use prudent_core::address::Ipv6Address;
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::routing::{PeerAdvertisement, TreeCoordinate};
 
@@ -49,6 +50,12 @@ pub struct PeerEntry {
     pub signal_strength: Option<u8>,
     pub tier: PeerTier,
     pub neighbor_count: u32,
+    /// Phase 2C.1 (ADR-0048): the peer's mesh IPv6 address (as
+    /// declared in its `PeerAdvertisement.node_address`). Cached
+    /// here so the address-to-thumbprint reverse lookup
+    /// ([`PeerTable::find_by_address`]) is O(log N) instead of
+    /// O(N) over the table.
+    pub node_address: Ipv6Address,
 }
 
 /// Discriminated outcome of [`PeerTable::update_from_advert`] (L11).
@@ -67,12 +74,36 @@ pub enum UpdateOutcome {
 }
 
 /// Concurrent peer table. `Arc<RwLock<...>>` because the runner's
-/// event loop writes from one task while [`super::super::routing::forward::pick_next_hop`]
-/// reads from another (the future packet-forwarding path). The
-/// critical sections are O(log N) BTreeMap operations.
+/// event loop writes from one task while
+/// [`super::super::routing::forward::pick_next_hop`] reads from
+/// another (the future packet-forwarding path). The critical
+/// sections are O(log N) BTreeMap operations.
+///
+/// Phase 2C.1: a parallel `address_to_thumb: BTreeMap<Ipv6Address,
+/// PubkeyThumbprint>` index is maintained alongside the primary
+/// thumbprint-keyed map so the TUN ingress path
+/// (`outbound IPv6 packet → which peer thumbprint`) is O(log N).
+/// Both maps live under the same `RwLock` so they stay consistent
+/// across inserts / refreshes / removes.
 #[derive(Debug, Default)]
 pub struct PeerTable {
-    inner: RwLock<BTreeMap<PubkeyThumbprint, PeerEntry>>,
+    inner: RwLock<PeerTableInner>,
+}
+
+#[derive(Debug, Default)]
+struct PeerTableInner {
+    entries: BTreeMap<PubkeyThumbprint, PeerEntry>,
+    /// Reverse index: address → thumbprint. Maintained in lock-step
+    /// with `entries`. Per `MESH_ROUTING §2.1` IPv6 addresses derive
+    /// uniquely from the thumbprint (HKDF over the four pubkeys), so
+    /// a fresh `PeerAdvertisement` with a colliding address would
+    /// imply two distinct keysets HKDF-collide — astronomically
+    /// improbable. The reverse index nevertheless treats the
+    /// address as the key and the thumbprint as the value: an
+    /// incoming `update_from_advert` for a known thumbprint with a
+    /// changed address (which shouldn't happen — addresses are
+    /// derived, not declared) updates both entries atomically.
+    address_to_thumb: BTreeMap<Ipv6Address, PubkeyThumbprint>,
 }
 
 impl PeerTable {
@@ -103,33 +134,47 @@ impl PeerTable {
             signal_strength: None,
             tier: PeerTier::Single,
             neighbor_count: adv.neighbor_count,
+            node_address: adv.node_address,
         };
-        let mut map = self.inner.write().expect("peer table rwlock poisoned");
+        let mut inner = self.inner.write().expect("peer table rwlock poisoned");
         // Always honour a refresh: an already-known peer cannot be
         // bumped by an attacker (its slot is already occupied) and
         // the refresh is the legitimate path that keeps the entry
         // out of `prune_stale`'s reach.
-        if let Some(existing) = map.get_mut(&thumb) {
-            *existing = entry;
+        // 2C.1: if the entry exists, handle the address-changed
+        // edge before the &mut borrow on `entries` so we can also
+        // touch `address_to_thumb`. (Avoid splitting the borrow:
+        // grab the old address first, then do the swap.)
+        let prev_addr = inner.entries.get(&thumb).map(|e| e.node_address);
+        if let Some(prev) = prev_addr {
+            if prev != adv.node_address {
+                inner.address_to_thumb.remove(&prev);
+                inner.address_to_thumb.insert(adv.node_address, thumb);
+            }
+            inner.entries.insert(thumb, entry);
             return UpdateOutcome::Refreshed;
         }
-        if map.len() >= MAX_PEERS {
+        if inner.entries.len() >= MAX_PEERS {
             // L7 admission control: refuse the new thumbprint. See
             // module docs for the flood-displacement rationale.
             return UpdateOutcome::FullRefusedNew { thumb };
         }
-        map.insert(thumb, entry);
+        inner.address_to_thumb.insert(adv.node_address, thumb);
+        inner.entries.insert(thumb, entry);
         UpdateOutcome::Inserted
     }
 
     /// Remove a peer (e.g. on PeerDown). Returns `true` if the
-    /// entry existed.
+    /// entry existed. Also evicts the reverse-index entry for the
+    /// peer's IPv6 address (2C.1).
     pub fn remove(&self, thumb: PubkeyThumbprint) -> bool {
-        self.inner
-            .write()
-            .expect("peer table rwlock poisoned")
-            .remove(&thumb)
-            .is_some()
+        let mut inner = self.inner.write().expect("peer table rwlock poisoned");
+        if let Some(entry) = inner.entries.remove(&thumb) {
+            inner.address_to_thumb.remove(&entry.node_address);
+            true
+        } else {
+            false
+        }
     }
 
     /// Look up one entry. Returns `None` if the peer is unknown.
@@ -137,16 +182,36 @@ impl PeerTable {
         self.inner
             .read()
             .expect("peer table rwlock poisoned")
+            .entries
             .get(&thumb)
             .cloned()
+    }
+
+    /// Address-to-thumbprint reverse lookup per ADR-0048 / 2C.1.
+    /// Returns the thumbprint of the peer whose declared mesh
+    /// address is `address`, or `None` if no such peer is currently
+    /// in the table. The TUN ingress path uses this to translate
+    /// outbound IPv6 packets into next-hop forwarding decisions.
+    ///
+    /// O(log N) via the `address_to_thumb` index maintained in
+    /// lock-step with the primary entries map.
+    pub fn find_by_address(&self, address: Ipv6Address) -> Option<PubkeyThumbprint> {
+        self.inner
+            .read()
+            .expect("peer table rwlock poisoned")
+            .address_to_thumb
+            .get(&address)
+            .copied()
     }
 
     /// Snapshot the table as a `Vec<PeerCandidate>` for forwarding
     /// decisions. Snapshotting bounds the critical section + lets
     /// the caller compute against a stable view.
     pub fn snapshot(&self) -> Vec<PeerCandidate> {
-        let map = self.inner.read().expect("peer table rwlock poisoned");
-        map.iter()
+        let inner = self.inner.read().expect("peer table rwlock poisoned");
+        inner
+            .entries
+            .iter()
             .map(|(thumb, e)| PeerCandidate {
                 thumb: *thumb,
                 tree_coord: e.tree_coord.clone(),
@@ -158,17 +223,33 @@ impl PeerTable {
     }
 
     /// Prune entries older than [`STALE_PEER_AGE_MS`] relative to
-    /// `now_ms`. Returns the number of entries removed.
+    /// `now_ms`. Returns the number of entries removed. Also evicts
+    /// matching reverse-index entries (2C.1).
     pub fn prune_stale(&self, now_ms: u64) -> usize {
-        let mut map = self.inner.write().expect("peer table rwlock poisoned");
-        let before = map.len();
-        map.retain(|_, e| now_ms.saturating_sub(e.last_seen_ms) <= STALE_PEER_AGE_MS);
-        before - map.len()
+        let mut inner = self.inner.write().expect("peer table rwlock poisoned");
+        let before = inner.entries.len();
+        let stale_addrs: Vec<Ipv6Address> = inner
+            .entries
+            .iter()
+            .filter(|(_, e)| now_ms.saturating_sub(e.last_seen_ms) > STALE_PEER_AGE_MS)
+            .map(|(_, e)| e.node_address)
+            .collect();
+        inner
+            .entries
+            .retain(|_, e| now_ms.saturating_sub(e.last_seen_ms) <= STALE_PEER_AGE_MS);
+        for addr in stale_addrs {
+            inner.address_to_thumb.remove(&addr);
+        }
+        before - inner.entries.len()
     }
 
     /// Number of entries (for tests + diagnostics).
     pub fn len(&self) -> usize {
-        self.inner.read().expect("peer table rwlock poisoned").len()
+        self.inner
+            .read()
+            .expect("peer table rwlock poisoned")
+            .entries
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -185,10 +266,18 @@ mod tests {
     fn advert(seed: u8, root_thumb: [u8; 32], path: Vec<u16>, ms: u64) -> PeerAdvertisement {
         let (ks, _) = derive_keyset_from_seed([seed; 32]);
         let kb: KeySetBytes = (&ks).into();
+        // 2C.1: distinct addresses per seed so tests can exercise
+        // the address-to-thumbprint reverse index. (In production
+        // the address derives deterministically from the keyset
+        // per `MESH_ROUTING §2.1`; here we synthesise a unique
+        // address keyed on the seed for test convenience.)
+        let mut addr = [0u8; 16];
+        addr[0] = 0xFD; // ULA prefix per RFC 4193
+        addr[15] = seed;
         PeerAdvertisement {
             node_pubkey_thumbprint: ks.thumbprint().0,
             node_keyset: kb,
-            node_address: Ipv6Address::new([0u8; 16]),
+            node_address: Ipv6Address::new(addr),
             tree_coord: TreeCoordinate {
                 root_pubkey_thumbprint: root_thumb,
                 root_sequence: 1,
@@ -235,6 +324,76 @@ mod tests {
         assert!(t.get(thumb).is_none());
         // Second remove returns false.
         assert!(!t.remove(thumb));
+    }
+
+    // --- 2C.1 / ADR-0048: address reverse-lookup ----------------------
+
+    #[test]
+    fn find_by_address_after_insert() {
+        let t = PeerTable::new();
+        let a = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        let _ = t.update_from_advert(&a, 1_000);
+        let thumb = PubkeyThumbprint(a.node_pubkey_thumbprint);
+        // Direct lookup by the address the advert declared.
+        let pick = t.find_by_address(a.node_address).expect("address indexed");
+        assert_eq!(pick, thumb);
+    }
+
+    #[test]
+    fn find_by_address_returns_none_for_unknown_address() {
+        let t = PeerTable::new();
+        let a = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        let _ = t.update_from_advert(&a, 1_000);
+        let unknown = Ipv6Address::new([0xCC; 16]);
+        assert!(t.find_by_address(unknown).is_none());
+    }
+
+    #[test]
+    fn find_by_address_after_remove_returns_none() {
+        let t = PeerTable::new();
+        let a = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        let _ = t.update_from_advert(&a, 1_000);
+        let thumb = PubkeyThumbprint(a.node_pubkey_thumbprint);
+        assert!(t.remove(thumb));
+        assert!(
+            t.find_by_address(a.node_address).is_none(),
+            "reverse-index entry must be evicted alongside the primary entry",
+        );
+    }
+
+    #[test]
+    fn find_by_address_after_prune_returns_none() {
+        let t = PeerTable::new();
+        // STALE_PEER_AGE_MS = 5 minutes; insert at t=1_000 and
+        // prune at t=10_000_000 ms (well past 5 min) → evicted.
+        let a = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        let _ = t.update_from_advert(&a, 1_000);
+        let pruned = t.prune_stale(10_000_000);
+        assert_eq!(pruned, 1);
+        assert!(
+            t.find_by_address(a.node_address).is_none(),
+            "reverse-index entry must be evicted alongside `prune_stale`",
+        );
+    }
+
+    #[test]
+    fn refresh_with_changed_address_rekeys_index() {
+        // 2C.1 edge case: the spec says addresses derive from
+        // keysets, so a refresh shouldn't change the address. But
+        // if a peer DID send a different address on refresh, the
+        // reverse index must re-key atomically (no stale entry).
+        let t = PeerTable::new();
+        let mut a = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        let original_addr = a.node_address;
+        let _ = t.update_from_advert(&a, 1_000);
+        // Mutate the address (same thumbprint).
+        let new_addr = Ipv6Address::new([0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99]);
+        a.node_address = new_addr;
+        let _ = t.update_from_advert(&a, 2_000);
+        // Old address no longer maps; new address does.
+        assert!(t.find_by_address(original_addr).is_none());
+        let thumb = PubkeyThumbprint(a.node_pubkey_thumbprint);
+        assert_eq!(t.find_by_address(new_addr), Some(thumb));
     }
 
     #[test]
