@@ -293,12 +293,12 @@ Goal: deployable mesh routing without admission-layer integration. Per `PROTOCOL
 - Cross-binding validation: derive expected IPv6 from `KeySet`, compare with QUIC peer address (L15)
 - **Gate:** address derivation vectors round-trip; explicit cross-protocol binding test (admission VC → mesh address).
 
-**2B — Routing primitive** (modules in `prudent-mesh`)
-- `prudent_mesh::routing`: TreeCoordinate, RootAnnouncement, PeerAdvertisement, root election with sequence + epoch
-- Greedy + snake forwarding decisions
-- Root grinding detection (operator alert on >10 re-elections/hour per `MESH_ROUTING.md §6.4`)
-- Tier-aware peer selection policy from day one (L14)
-- **Gate:** 100-node madsim convergence in <60s; root-grinding detector fires on adversarial seed; snake fallback exercised on coordinate-collision seed.
+**2B — Routing primitive** (modules in `prudent-mesh`) ✅ **complete (ADR-0046)**
+- `prudent_mesh::routing`: TreeCoordinate, RootAnnouncement, PeerAdvertisement, root election with sequence + epoch (ADR-0041, ADR-0042)
+- Greedy + snake forwarding decisions (ADR-0043)
+- Root grinding detection (operator alert on >10 re-elections/hour per `MESH_ROUTING.md §6.4`) (ADR-0045)
+- Tier-aware peer selection policy from day one (L14) (ADR-0044)
+- **Gate (met):** 100-node madsim convergence in <60s (`tests/scale_100_node_ring.rs`); root-grinding detector fires on adversarial seed (`metrics::detector::tests::over_threshold_fires`); snake fallback exercised on coordinate-collision seed (`forward::tests::non_root_placeholder_skips_greedy_falls_through_to_snake`).
 
 **2C — Transport**
 - `prudent_mesh::quic` on `quinn` with TLS 1.3 hybrid handshake (X25519+ML-KEM-768)
