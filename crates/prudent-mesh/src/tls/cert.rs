@@ -16,7 +16,7 @@
 //!   `MESH_ROUTING.md §2.1`, derived from
 //!   [`prudent_core::address::derive_address_rfc4193`] over the
 //!   four-pubkey identity + network GID.
-//! - **Five custom critical extensions** (see [`super::oid`]):
+//! - **Five custom non-critical extensions** (see [`super::oid`]):
 //!   - long-term Ed25519 pubkey (32 B)
 //!   - long-term ML-DSA-44 pubkey (1312 B)
 //!   - long-term X25519 pubkey (32 B)

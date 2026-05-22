@@ -147,6 +147,12 @@ pub struct MeshMetrics {
     /// "malformed wire data" from the operator's point of view; the
     /// discriminated cause is in error logs.
     inter_peer_frame_decode_failed: AtomicU64,
+    /// `Connection::send_datagram` failures — any frame kind (framing
+    /// encode errors are caught before this point by `encode_*` helpers;
+    /// this counter fires only when the QUIC transport itself rejects
+    /// the send: datagram too large for negotiated max, connection
+    /// closed, etc.). Discriminated cause is in error logs per L11.
+    quic_datagram_send_failed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -282,6 +288,11 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_quic_datagram_send_failed(&self) {
+        self.quic_datagram_send_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_inter_peer_frame_received(&self, kind: FrameKind) {
         let counter = match kind {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
@@ -379,6 +390,9 @@ impl MeshMetrics {
     }
     pub fn quic_handshakes_succeeded_total(&self) -> u64 {
         self.quic_handshakes_succeeded.load(Ordering::Relaxed)
+    }
+    pub fn quic_datagram_send_failed_total(&self) -> u64 {
+        self.quic_datagram_send_failed.load(Ordering::Relaxed)
     }
     pub fn quic_handshakes_failed_total(&self) -> u64 {
         self.quic_handshakes_failed.load(Ordering::Relaxed)

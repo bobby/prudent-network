@@ -77,7 +77,9 @@ impl PeerConnection {
     /// subsequent announcements (`MESH_ROUTING §4.1`).
     pub fn send_root_announcement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
         let framed = encode_root_announcement_frame(envelope_bytes)?;
-        self.connection.send_datagram(Bytes::from(framed))?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
         self.endpoint
             .metrics()
             .inc_inter_peer_frame_sent(FrameKind::RootAnnouncement);
@@ -87,7 +89,9 @@ impl PeerConnection {
     /// Send a hybrid-signed `PeerAdvertisement` envelope.
     pub fn send_peer_advertisement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
         let framed = encode_peer_advertisement_frame(envelope_bytes)?;
-        self.connection.send_datagram(Bytes::from(framed))?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
         self.endpoint
             .metrics()
             .inc_inter_peer_frame_sent(FrameKind::PeerAdvertisement);
@@ -99,7 +103,9 @@ impl PeerConnection {
     /// [`encode_data_frame`]).
     pub fn send_data(&self, ipv6_payload: &[u8]) -> Result<(), QuicError> {
         let framed = encode_data_frame(ipv6_payload)?;
-        self.connection.send_datagram(Bytes::from(framed))?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
         self.endpoint
             .metrics()
             .inc_inter_peer_frame_sent(FrameKind::Data);

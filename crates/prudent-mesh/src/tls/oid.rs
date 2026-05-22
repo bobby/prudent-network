@@ -1,7 +1,7 @@
 //! X.509 custom-extension OIDs for the prudent-mesh hybrid cert
 //! (Phase 2C.3, ADR-0050).
 //!
-//! The hybrid cert carries five custom critical extensions:
+//! The hybrid cert carries five custom non-critical extensions:
 //!
 //! | OID | Content |
 //! |-----|---------|

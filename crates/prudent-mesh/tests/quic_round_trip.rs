@@ -147,6 +147,8 @@ async fn quic_round_trip_with_hybrid_handshake() {
     assert_eq!(server_metrics.inter_peer_frame_unknown_tag_total(), 0);
     assert_eq!(client_metrics.inter_peer_frame_decode_failed_total(), 0);
     assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
+    assert_eq!(client_metrics.quic_datagram_send_failed_total(), 0);
+    assert_eq!(server_metrics.quic_datagram_send_failed_total(), 0);
 }
 
 /// Two peers built from the same `long_term_seed` would produce two

@@ -191,6 +191,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "quic_datagram_send_failed_total",
+        "send_datagram failures on established connections (datagram too large, connection closed, etc.; discriminated cause in error logs).",
+        metrics.quic_datagram_send_failed_total(),
+    );
+    emit(
+        &mut s,
         "inter_peer_frame_unknown_tag_total",
         "Inbound datagrams whose leading tag was in the RESERVED range per MESH_ROUTING §4.1.",
         metrics.inter_peer_frame_unknown_tag_total(),
@@ -261,7 +267,7 @@ mod tests {
         assert_eq!(help_count, type_count, "every metric needs HELP + TYPE");
         // Sanity: we have at least the 6 RootAnnouncement
         // rejection variants + a handful of other counters.
-        assert!(help_count >= 18, "expected >=18 metrics, got {help_count}");
+        assert!(help_count >= 19, "expected >=19 metrics, got {help_count}");
     }
 
     #[test]

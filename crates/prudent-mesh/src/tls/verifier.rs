@@ -184,6 +184,13 @@ pub enum VerifyRejection {
     /// non-negative u64 of seconds since epoch.
     #[error("cert not_after timestamp out of range")]
     NotAfterOutOfRange,
+
+    /// The cert's validity window has passed (`now > not_after`). In
+    /// TOFU mode, cert expiry is the primary revocation tool — an
+    /// expired cert must be rejected even when its hybrid delegation
+    /// signature is still valid.
+    #[error("cert expired: not_after {not_after} < now {now} (UNIX seconds)")]
+    CertExpired { not_after: u64, now: u64 },
 }
 
 impl From<VerifyRejection> for rustls::Error {
@@ -196,9 +203,14 @@ impl HybridCertVerifier {
     /// Internal verify path returning the discriminated
     /// [`VerifyRejection`] type. `verify_server_cert` wraps this and
     /// erases the error into `rustls::Error::General`.
+    ///
+    /// `now_secs` is the current time as UNIX seconds, forwarded from
+    /// the rustls `UnixTime` parameter. It is used for the cert-expiry
+    /// check (step 5a) before the expensive delegation-sig verify.
     fn verify_server_cert_inner(
         &self,
         end_entity: &CertificateDer<'_>,
+        now_secs: u64,
     ) -> Result<(), VerifyRejection> {
         // L7 — cap the cert DER before any allocation-heavy parse.
         if end_entity.as_ref().len() > MAX_CERT_DER_LEN {
@@ -289,18 +301,29 @@ impl HybridCertVerifier {
             });
         }
 
-        // 5. Hybrid delegation signature verify (L4 — both legs).
-        let mut ed_sig = [0u8; 64];
-        ed_sig.copy_from_slice(&delegation_bytes[..64]);
-        let mldsa_sig = delegation_bytes[64..].to_vec();
-        let delegation = HybridSignature44::new(ed_sig, mldsa_sig)?;
-
+        // 5a. Expiry check — before the expensive delegation-sig verify.
+        //     In TOFU mode, cert expiry is the primary revocation tool:
+        //     an expired cert MUST be rejected even though its hybrid
+        //     delegation signature remains cryptographically valid.
         let not_after_unix = cert
             .tbs_certificate
             .validity
             .not_after
             .to_unix_duration()
             .as_secs();
+        if now_secs > not_after_unix {
+            return Err(VerifyRejection::CertExpired {
+                not_after: not_after_unix,
+                now: now_secs,
+            });
+        }
+
+        // 5b. Hybrid delegation signature verify (L4 — both legs).
+        let mut ed_sig = [0u8; 64];
+        ed_sig.copy_from_slice(&delegation_bytes[..64]);
+        let mldsa_sig = delegation_bytes[64..].to_vec();
+        let delegation = HybridSignature44::new(ed_sig, mldsa_sig)?;
+
         let signing_input = tls_cert_delegation_signing_input(
             &tls_ed25519_pub,
             &expected_address.0,
@@ -329,9 +352,9 @@ impl ServerCertVerifier for HybridCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        self.verify_server_cert_inner(end_entity)?;
+        self.verify_server_cert_inner(end_entity, now.as_secs())?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -622,6 +645,42 @@ mod tests {
         // Just confirms verify_server_cert returns an error rather
         // than panicking on malformed input.
         let _ = format!("{err}");
+    }
+
+    /// Cert expired: a `now` one second past `not_after` is rejected
+    /// with `CertExpired` before the delegation-sig verify runs.
+    ///
+    /// The bundle is built with `not_after = 1_900_000_000 + 31_536_000`.
+    /// Passing `now = not_after + 1` triggers the expiry check.
+    #[test]
+    fn expired_cert_is_rejected() {
+        let (bundle, gid) = build_default_bundle();
+        let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
+        let past_expiry =
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after + 1));
+        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let err = verifier
+            .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], past_expiry)
+            .unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("expired"),
+            "expected cert expired rejection, got: {msg}",
+        );
+    }
+
+    /// Cert at exactly `not_after` is still valid (`now == not_after`
+    /// is NOT expired — X.509 validity is inclusive on both bounds).
+    #[test]
+    fn cert_at_exact_not_after_is_valid() {
+        let (bundle, gid) = build_default_bundle();
+        let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
+        let at_expiry =
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after));
+        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        verifier
+            .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], at_expiry)
+            .expect("cert at exact not_after boundary must still be valid");
     }
 
     /// Sanity: `supported_verify_schemes` includes ED25519.
