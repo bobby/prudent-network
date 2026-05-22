@@ -33,6 +33,11 @@ lru        = { workspace = true }
 # emits `tracing::trace!` / `tracing::warn!` from its event loop;
 # the production `TreeRunner` mirrors that pattern.
 tracing    = { version = "0.1", default-features = false }
+# Phase 2B.3 (ADR-0044): `RandomReachable` SelectionPolicy holds a
+# caller-seeded ChaCha20Rng inside a Mutex. L26: production callers
+# supply the seed (from any entropy source they trust); tests seed
+# deterministically so madsim multi-seed runs reproduce.
+rand_chacha = { workspace = true }
 
 # `tokio` is cfg-split to match the prudent-admission + prudent-sim
 # pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the
@@ -43,13 +48,6 @@ tokio  = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "t
 [target.'cfg(madsim)'.dependencies]
 tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
 madsim = { workspace = true }
-
-[dev-dependencies]
-# `rand_chacha` is the seeded RNG tests feed into the runner's
-# caller-supplied `NonceMaterial` slot (L26: non-deterministic inputs
-# are caller-supplied; tests get a seeded ChaCha20Rng for
-# reproducibility, production gets OsRng).
-rand_chacha = { workspace = true }
 
 [target.'cfg(not(madsim))'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }

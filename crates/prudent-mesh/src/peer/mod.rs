@@ -7,3 +7,9 @@
 
 pub mod selection;
 pub mod table;
+
+pub use selection::{
+    PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,
+    SignalStrengthTopK, DEFAULT_REACHABLE_WINDOW_MS, DEFAULT_SIGNAL_STRENGTH_K,
+};
+pub use table::{PeerEntry, PeerTable, UpdateOutcome, MAX_PEERS, STALE_PEER_AGE_MS};

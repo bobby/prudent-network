@@ -171,6 +171,134 @@ pub fn pick_next_hop(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
     }
 }
 
+/// Policy-aware variant of [`pick_next_hop`] (Phase 2B.3, ADR-0044).
+///
+/// Same five-step algorithm; the difference is in Steps 3 (greedy)
+/// and 4 (snake): instead of breaking ties with the hardcoded
+/// `(XOR distance, lex-min thumb)` ordering, the algorithm collects
+/// every candidate at the minimum tree-distance (greedy) or minimum
+/// XOR-distance (snake) and passes that **tie set** through the
+/// supplied [`crate::peer::SelectionPolicy`].
+///
+/// Semantics of policy failure modes:
+///
+/// - `SelectionFailure::NoCandidates` shouldn't happen because we
+///   only invoke the policy with a non-empty tie set; if it does
+///   (impl bug), we fall back to the deterministic `(XOR, lex)`
+///   ordering inside the tie set.
+/// - `SelectionFailure::AllFiltered` means the policy's per-tier /
+///   per-link-quality predicate rejected every candidate. The
+///   algorithm advances to the next step (greedy → snake; snake →
+///   deterministic XOR/lex fallback over the full candidate set)
+///   so a strict policy doesn't strand traffic when an
+///   out-of-policy peer is still reachable.
+///
+/// Lexical-tiebreak-only policies (like
+/// `crate::peer::SignalStrengthTopK`) stay deterministic.
+/// Randomised policies (like `crate::peer::RandomReachable`) carry
+/// their own seeded RNG — reproducible under the L18 madsim
+/// multi-seed lane.
+pub fn pick_next_hop_with_policy(
+    inputs: &ForwardingInputs<'_>,
+    policy: &dyn crate::peer::selection::SelectionPolicy,
+) -> ForwardingDecision {
+    // Steps 1, 2, drop-empty: same as the no-policy path (these are
+    // structural decisions, not policy choices).
+    if inputs.dest_thumb == inputs.self_thumb {
+        return ForwardingDecision::Local;
+    }
+    if inputs
+        .candidates
+        .iter()
+        .any(|c| c.thumb == inputs.dest_thumb)
+    {
+        return ForwardingDecision::Forward(inputs.dest_thumb);
+    }
+    if inputs.candidates.is_empty() {
+        return ForwardingDecision::Drop;
+    }
+
+    // Step 3 with policy tiebreak: collect every peer strictly
+    // closer than self (by tree distance), find the minimum
+    // distance, and hand the min-distance tie set to the policy.
+    if let Some(dest_coord) = inputs.dest_coord {
+        if !is_non_root_placeholder(inputs.self_thumb, inputs.self_coord) {
+            if let Some(self_d) = tree_distance(inputs.self_coord, dest_coord) {
+                let mut closer: Vec<(&PeerCandidate, usize)> = inputs
+                    .candidates
+                    .iter()
+                    .filter_map(|c| {
+                        tree_distance(&c.tree_coord, dest_coord).and_then(|d| {
+                            if d < self_d {
+                                Some((c, d))
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                if !closer.is_empty() {
+                    let min_d = closer.iter().map(|(_, d)| *d).min().expect("non-empty");
+                    closer.retain(|(_, d)| *d == min_d);
+                    let tie_set: Vec<PeerCandidate> =
+                        closer.iter().map(|(c, _)| (*c).clone()).collect();
+                    match policy.pick_next_hop(&tie_set, inputs.dest_thumb) {
+                        Ok(t) => return ForwardingDecision::Forward(t),
+                        Err(crate::peer::selection::SelectionFailure::AllFiltered) => {
+                            // Policy rejected every candidate at this
+                            // distance; advance to snake rather than
+                            // strand traffic.
+                        }
+                        Err(crate::peer::selection::SelectionFailure::NoCandidates) => {
+                            // Impl bug — fall back to deterministic
+                            // pick within the same tie set.
+                            if let Some((c, _)) = tie_set
+                                .iter()
+                                .map(|c| (c, xor_distance(&c.thumb, &inputs.dest_thumb)))
+                                .min_by(|a, b| {
+                                    a.1.cmp(&b.1).then_with(|| a.0.thumb.cmp(&b.0.thumb))
+                                })
+                            {
+                                return ForwardingDecision::Forward(c.thumb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 4 with policy tiebreak: find the minimum XOR distance,
+    // collect the tie set, run policy. On AllFiltered, fall back
+    // to the full deterministic `pick_next_hop` over the same
+    // candidate set so an out-of-policy peer still routes a packet.
+    let min_xor = inputs
+        .candidates
+        .iter()
+        .map(|c| xor_distance(&c.thumb, &inputs.dest_thumb))
+        .min()
+        .expect("non-empty");
+    let tie_set: Vec<PeerCandidate> = inputs
+        .candidates
+        .iter()
+        .filter(|c| xor_distance(&c.thumb, &inputs.dest_thumb) == min_xor)
+        .cloned()
+        .collect();
+    match policy.pick_next_hop(&tie_set, inputs.dest_thumb) {
+        Ok(t) => ForwardingDecision::Forward(t),
+        Err(_) => {
+            // Deterministic fallback: lex-min thumb within the tie
+            // set. Guarantees the packet still moves toward dest by
+            // XOR distance even if the policy rejected everyone.
+            let pick = tie_set
+                .iter()
+                .min_by_key(|c| c.thumb)
+                .expect("tie_set is non-empty");
+            ForwardingDecision::Forward(pick.thumb)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -431,5 +559,215 @@ mod tests {
         };
         // Snake picks `b` (XOR(0x99, 0x98)=0x01 < XOR(0x99, 0xAA)=0x33).
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Forward(b.thumb));
+    }
+
+    // --- pick_next_hop_with_policy (Phase 2B.3 / ADR-0044) ---------------
+
+    use crate::peer::selection::{RandomReachable, SignalStrengthTopK};
+
+    /// Adapter so we can pass the deterministic-policy impls
+    /// directly. The trait is object-safe (no generics, no
+    /// associated types).
+    fn run_with<P: crate::peer::selection::SelectionPolicy>(
+        inputs: &ForwardingInputs<'_>,
+        policy: &P,
+    ) -> ForwardingDecision {
+        pick_next_hop_with_policy(inputs, policy)
+    }
+
+    #[test]
+    fn policy_path_passes_through_local_and_direct() {
+        // Steps 1+2 should bypass the policy entirely.
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let dest_thumb = PubkeyThumbprint([0x22; 32]);
+        let cs = [cand([0x22; 32], coord(r, vec![1]))];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x22; 32]),
+            self_coord: &self_c,
+            dest_thumb,
+            dest_coord: None,
+            candidates: &cs,
+        };
+        let policy = SignalStrengthTopK::new(1);
+        assert_eq!(run_with(&inputs, &policy), ForwardingDecision::Local);
+
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x10; 32]),
+            self_coord: &self_c,
+            dest_thumb,
+            dest_coord: None,
+            candidates: &cs,
+        };
+        assert_eq!(
+            run_with(&inputs, &policy),
+            ForwardingDecision::Forward(dest_thumb),
+        );
+    }
+
+    #[test]
+    fn policy_breaks_greedy_tie_via_signal_strength() {
+        // Two peers at IDENTICAL tree distance to dest; the policy
+        // chooses by signal strength. Without the policy, the
+        // deterministic tiebreak would be (XOR, lex-min thumb).
+        //
+        // (XOR ties don't exist for distinct thumbprints — equal
+        // XOR-distance over 32 bytes forces equal thumbs — so the
+        // realistic tie case is greedy, where multiple peers can
+        // sit at the same tree-distance from `dest_coord`.)
+        let self_thumb_bytes = [0xAA; 32];
+        let r = self_thumb_bytes; // self is root → path = []
+        let self_c = coord(r, vec![]);
+        let dest_thumb = PubkeyThumbprint([0xCC; 32]);
+        let dest_c = coord(r, vec![5, 5, 5]); // depth 3
+                                              // Three peers all at depth 1: each has tree_distance = 3 to dest.
+        let p_low_sig = PeerCandidate {
+            thumb: PubkeyThumbprint([0x10; 32]),
+            tree_coord: coord(r, vec![1]),
+            tier: PeerTier::Single,
+            signal_strength: Some(50),
+            last_seen_ms: 0,
+        };
+        let p_mid_sig = PeerCandidate {
+            thumb: PubkeyThumbprint([0x20; 32]),
+            tree_coord: coord(r, vec![2]),
+            tier: PeerTier::Single,
+            signal_strength: Some(100),
+            last_seen_ms: 0,
+        };
+        let p_high_sig = PeerCandidate {
+            thumb: PubkeyThumbprint([0x30; 32]),
+            tree_coord: coord(r, vec![3]),
+            tier: PeerTier::Single,
+            signal_strength: Some(200),
+            last_seen_ms: 0,
+        };
+        // Explanatory shape — the real test runs against `inputs2`
+        // below, which uses depth-1 peers + a dest with first port
+        // matching the peers' port (so peer_d < self_d).
+        let _cs_unused = [p_low_sig.clone(), p_mid_sig.clone(), p_high_sig.clone()];
+        let _dest_c_unused = dest_c;
+        // Sanity: self_d = 3 (path=[] to path=[5,5,5]); all peers at
+        // depth 1 have distance 3 too — wait, that means none are
+        // STRICTLY closer. The greedy step requires `< self_d`.
+        //
+        // Fix: bring dest deeper so self_d > peer_d. dest at depth 4:
+        // self_d = 4; peers at depth 1 → peer_d = 1 + 3 = 4 still.
+        // Actually with self at root (path=[]) and a peer at [p],
+        // dist(self, peer) = 1 + 0 = 1 (the path differs at index 0).
+        // Then dist(peer, dest) = (1 + 3) - 0 = 4 if peer's first
+        // port doesn't match dest's. Hmm — re-derive.
+        //
+        // tree_distance(a,b) = (a.path - common) + (b.path - common).
+        // self=[], peer=[1], dest=[5,5,5]:
+        //   self<->peer: common=0; (0-0)+(1-0) = 1
+        //   self<->dest: common=0; (0-0)+(3-0) = 3
+        //   peer<->dest: common=0 (peer[0]=1, dest[0]=5); (1-0)+(3-0) = 4
+        // So peer is FURTHER than self from dest → not eligible for greedy.
+        //
+        // To force a tie at minimum distance < self_d, we need peers
+        // whose path[0] == dest.path[0]. Use dest=[1,1,1] (depth 3,
+        // self_d=3) and peers at [1]: peer_d=(1-1)+(3-1)=2 < 3.
+        let dest_c2 = coord(r, vec![1, 1, 1]);
+        let inputs2 = ForwardingInputs {
+            self_thumb: PubkeyThumbprint(self_thumb_bytes),
+            self_coord: &self_c,
+            dest_thumb,
+            dest_coord: Some(&dest_c2),
+            candidates: &[
+                PeerCandidate {
+                    tree_coord: coord(r, vec![1]),
+                    ..p_low_sig.clone()
+                },
+                PeerCandidate {
+                    tree_coord: coord(r, vec![1]),
+                    ..p_mid_sig.clone()
+                },
+                PeerCandidate {
+                    tree_coord: coord(r, vec![1]),
+                    ..p_high_sig.clone()
+                },
+            ],
+        };
+        // self_d = 3; all three peers at distance (1-1)+(3-1) = 2 → tie.
+        // Without policy: (XOR to 0xCC, then lex-min thumb).
+        //   XOR(0x10, 0xCC) = 0xDC (then 32-byte 0xCC)
+        //   XOR(0x20, 0xCC) = 0xEC
+        //   XOR(0x30, 0xCC) = 0xFC
+        // p_low has the smallest XOR distance → wins without policy.
+        assert_eq!(
+            pick_next_hop(&inputs2),
+            ForwardingDecision::Forward(p_low_sig.thumb),
+        );
+        // With SignalStrengthTopK(1): top-1 by signal = p_high_sig.
+        let policy = SignalStrengthTopK::new(1);
+        assert_eq!(
+            run_with(&inputs2, &policy),
+            ForwardingDecision::Forward(p_high_sig.thumb),
+        );
+    }
+
+    #[test]
+    fn policy_all_filtered_falls_through_to_deterministic_snake() {
+        // Single candidate with NO signal strength → SignalStrengthTopK
+        // rejects (AllFiltered). The wrapper must fall back to the
+        // deterministic XOR-lex pick rather than dropping.
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let dest_thumb = PubkeyThumbprint([0x80; 32]);
+        let p = cand([0x70; 32], coord(r, vec![2])); // signal_strength = None
+        let cs = [p.clone()];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x05; 32]),
+            self_coord: &self_c,
+            dest_thumb,
+            dest_coord: None,
+            candidates: &cs,
+        };
+        let policy = SignalStrengthTopK::new(1);
+        // AllFiltered → fallback to lex-min thumb in the tie set
+        // (single-element tie set = the peer itself).
+        assert_eq!(
+            run_with(&inputs, &policy),
+            ForwardingDecision::Forward(p.thumb),
+        );
+    }
+
+    #[test]
+    fn random_reachable_under_policy_is_deterministic_with_seed() {
+        // Two seeded RandomReachable policies with the same seed
+        // must produce identical forwarding decisions over the same
+        // input sequence (L18).
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let dest_thumb = PubkeyThumbprint([0x80; 32]);
+        let p_a = PeerCandidate {
+            thumb: PubkeyThumbprint([0x70; 32]),
+            tree_coord: coord(r, vec![2]),
+            tier: PeerTier::Single,
+            signal_strength: None,
+            last_seen_ms: 1_000,
+        };
+        let p_b = PeerCandidate {
+            thumb: PubkeyThumbprint([0x90; 32]),
+            tree_coord: coord(r, vec![3]),
+            tier: PeerTier::Single,
+            signal_strength: None,
+            last_seen_ms: 1_000,
+        };
+        let cs = [p_a, p_b];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x05; 32]),
+            self_coord: &self_c,
+            dest_thumb,
+            dest_coord: None,
+            candidates: &cs,
+        };
+        let clock = std::sync::Arc::new(prudent_core::clock::FixedClock::new(1_000));
+        let policy_1 = RandomReachable::from_seed([0x42; 32], clock.clone(), u64::MAX);
+        let policy_2 = RandomReachable::from_seed([0x42; 32], clock, u64::MAX);
+        let d1 = run_with(&inputs, &policy_1);
+        let d2 = run_with(&inputs, &policy_2);
+        assert_eq!(d1, d2);
     }
 }

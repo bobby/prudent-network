@@ -41,7 +41,11 @@
 pub mod peer;
 pub mod routing;
 
-pub use peer::selection::{PeerCandidate, PeerTier, RoundRobin, SelectionPolicy};
+pub use peer::selection::{
+    PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,
+    SignalStrengthTopK, DEFAULT_REACHABLE_WINDOW_MS, DEFAULT_SIGNAL_STRENGTH_K,
+};
+pub use peer::table::PeerTable;
 pub use routing::election::{
     ElectedRoot, ElectionInput, ElectionOutput, ElectionRejection, ElectionState, NonceMaterial,
     VerifiedRootAnnouncement, MAX_KNOWN_ROOT_SEQUENCES, MAX_RECENT_EPOCH_IDS,

@@ -119,6 +119,14 @@ pub struct RunnerConfig {
     /// reads OS randomness. Tests pass a seeded ChaCha20Rng-backed
     /// closure; production passes one that draws from `OsRng`.
     pub mint_nonce: Arc<dyn Fn(u64) -> NonceMaterial + Send + Sync>,
+    /// Phase 2B.3 (ADR-0044): optional tier-aware forwarding
+    /// policy. When `Some`, [`TreeRunner::pick_next_hop`] routes
+    /// through `super::forward::pick_next_hop_with_policy` so the
+    /// active policy tiebreaks among equidistant candidates
+    /// (`crate::peer::RandomReachable`,
+    /// `crate::peer::SignalStrengthTopK`, or any user-supplied
+    /// impl). `None` keeps the deterministic baseline.
+    pub policy: Option<Arc<dyn crate::peer::selection::SelectionPolicy>>,
 }
 
 /// Snapshot the runner publishes via `watch::Sender`. Implements
@@ -289,6 +297,11 @@ pub struct TreeRunner {
     /// into a separate atomic. Reads are short — borrow, clone the
     /// coord, release.
     state: Arc<Mutex<RunnerState>>,
+    /// Phase 2B.3 (ADR-0044): active forwarding policy. `None`
+    /// keeps the deterministic baseline; `Some` routes through
+    /// [`pick_next_hop_with_policy`] so the policy tiebreaks among
+    /// equidistant candidates.
+    policy: Option<Arc<dyn crate::peer::selection::SelectionPolicy>>,
 }
 
 impl Drop for TreeRunner {
@@ -329,6 +342,7 @@ impl TreeRunner {
             secrets,
             config,
         } = extra;
+        let policy = config.policy.clone();
 
         let peer_table = PeerTable::arc();
         let state = Arc::new(Mutex::new(RunnerState {
@@ -565,6 +579,7 @@ impl TreeRunner {
             peer_table,
             self_thumb,
             state,
+            policy,
         }
     }
 
@@ -625,7 +640,13 @@ impl TreeRunner {
             dest_coord: dest_coord.as_ref(),
             candidates: &candidates,
         };
-        pick_next_hop(&inputs)
+        // Phase 2B.3 (ADR-0044): when a policy is configured,
+        // tiebreak greedy/snake equivalents via the policy. `None`
+        // keeps the deterministic baseline (the 2B.2 behaviour).
+        match self.policy.as_ref() {
+            Some(p) => super::forward::pick_next_hop_with_policy(&inputs, p.as_ref()),
+            None => pick_next_hop(&inputs),
+        }
     }
 
     /// Borrow the underlying [`PeerTable`] (Phase 2B.2). Useful for
