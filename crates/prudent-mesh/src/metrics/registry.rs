@@ -37,6 +37,18 @@ pub enum RootAnnouncementRejectionKind {
     EpochIdReplay,
 }
 
+/// Inter-peer frame family — discriminator for the per-frame-type
+/// QUIC datagram counters (Phase 2C.4, ADR-0051). Mirrors the
+/// leading-byte tags in [`prudent_core::routing::framing`]
+/// (ADR-0048): `0x01` RootAnnouncement / `0x02` PeerAdvertisement /
+/// `0x03` Data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameKind {
+    RootAnnouncement,
+    PeerAdvertisement,
+    Data,
+}
+
 /// Operator-metrics registry for `prudent-mesh`.
 ///
 /// Construct one per node at spawn time; share across the
@@ -98,6 +110,43 @@ pub struct MeshMetrics {
     /// so operators can correlate election rate against tick rate.
     ticks_elapsed: AtomicU64,
     ticks_rejected: AtomicU64,
+
+    // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
+    /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
+    /// cert passed the L15 binding + delegation-signature check AND
+    /// `X25519MLKEM768` was negotiated AND the TLS 1.3 1-RTT flight
+    /// completed.
+    quic_handshakes_succeeded: AtomicU64,
+    /// Failed QUIC handshakes — any cause (cert mismatch, transport
+    /// error, classical-only KX, peer disconnect mid-flight). Per
+    /// ADR-0051's discipline this is a single counter, not a tagged
+    /// distribution; operator logs surface the discriminated cause.
+    quic_handshakes_failed: AtomicU64,
+    /// Inbound datagrams whose leading tag was in the RESERVED range
+    /// per `MESH_ROUTING §4.1` (ADR-0048's named counter
+    /// `mesh_inter_peer_frame_unknown_tag_total`). Receivers drop the
+    /// datagram and bump this counter.
+    inter_peer_frame_unknown_tag: AtomicU64,
+    /// Inbound datagrams that decoded as `RootAnnouncement` framing.
+    inter_peer_frame_root_announcement_received: AtomicU64,
+    /// Inbound datagrams that decoded as `PeerAdvertisement` framing.
+    inter_peer_frame_peer_advertisement_received: AtomicU64,
+    /// Inbound datagrams that decoded as `Data` framing.
+    inter_peer_frame_data_received: AtomicU64,
+    /// Outbound `RootAnnouncement` frames passed to the QUIC datagram
+    /// channel (whether or not transport delivery succeeded — quinn
+    /// drops on send_datagram return-error are not separately counted).
+    inter_peer_frame_root_announcement_sent: AtomicU64,
+    /// Outbound `PeerAdvertisement` frames.
+    inter_peer_frame_peer_advertisement_sent: AtomicU64,
+    /// Outbound `Data` frames.
+    inter_peer_frame_data_sent: AtomicU64,
+    /// Inbound datagrams that failed `decode_frame` for a reason
+    /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
+    /// DataFrameTooShort). One bucket because the three are equally
+    /// "malformed wire data" from the operator's point of view; the
+    /// discriminated cause is in error logs.
+    inter_peer_frame_decode_failed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -212,6 +261,45 @@ impl MeshMetrics {
         self.ticks_rejected.fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- QUIC + inter-peer framing (Phase 2C.4) -----------------------
+
+    pub fn inc_quic_handshake_succeeded(&self) {
+        self.quic_handshakes_succeeded
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_quic_handshake_failed(&self) {
+        self.quic_handshakes_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_inter_peer_frame_unknown_tag(&self) {
+        self.inter_peer_frame_unknown_tag
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_inter_peer_frame_decode_failed(&self) {
+        self.inter_peer_frame_decode_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_inter_peer_frame_received(&self, kind: FrameKind) {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
+            FrameKind::Data => &self.inter_peer_frame_data_received,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_inter_peer_frame_sent(&self, kind: FrameKind) {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_sent,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
+            FrameKind::Data => &self.inter_peer_frame_data_sent,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- getters (alphabetised for the format renderer) ---------------
 
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
@@ -288,6 +376,34 @@ impl MeshMetrics {
     }
     pub fn ticks_rejected_total(&self) -> u64 {
         self.ticks_rejected.load(Ordering::Relaxed)
+    }
+    pub fn quic_handshakes_succeeded_total(&self) -> u64 {
+        self.quic_handshakes_succeeded.load(Ordering::Relaxed)
+    }
+    pub fn quic_handshakes_failed_total(&self) -> u64 {
+        self.quic_handshakes_failed.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_unknown_tag_total(&self) -> u64 {
+        self.inter_peer_frame_unknown_tag.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_decode_failed_total(&self) -> u64 {
+        self.inter_peer_frame_decode_failed.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_received_total(&self, kind: FrameKind) -> u64 {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
+            FrameKind::Data => &self.inter_peer_frame_data_received,
+        };
+        counter.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_sent_total(&self, kind: FrameKind) -> u64 {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_sent,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
+            FrameKind::Data => &self.inter_peer_frame_data_sent,
+        };
+        counter.load(Ordering::Relaxed)
     }
 }
 

@@ -33,4 +33,4 @@ pub use detector::{
     RootGrindingDetector, MAX_REELECTIONS_PER_HOUR, MAX_TRACKED_ROOTS, ROOT_GRINDING_WINDOW_MS,
 };
 pub use format::render;
-pub use registry::{ForwardingOutcome, MeshMetrics, RootAnnouncementRejectionKind};
+pub use registry::{ForwardingOutcome, FrameKind, MeshMetrics, RootAnnouncementRejectionKind};

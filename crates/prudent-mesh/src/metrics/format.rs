@@ -9,7 +9,7 @@
 //! `application/openmetrics-text` body Prometheus accepts is well
 //! within spec for a 20-counter family.
 
-use super::registry::{MeshMetrics, RootAnnouncementRejectionKind};
+use super::registry::{FrameKind, MeshMetrics, RootAnnouncementRejectionKind};
 
 /// Render every counter into a Prometheus text-format
 /// `application/openmetrics-text; version=1.0.0`-compatible body.
@@ -175,6 +175,58 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Tick inputs that the election state machine rejected (e.g. caller-nonce replay).",
         metrics.ticks_rejected_total(),
     );
+
+    // --- QUIC + inter-peer framing (Phase 2C.4, ADR-0051) ---
+    emit(
+        &mut s,
+        "quic_handshakes_succeeded_total",
+        "Inter-peer QUIC handshakes that completed: hybrid cert verified, X25519MLKEM768 negotiated, 1-RTT flight done.",
+        metrics.quic_handshakes_succeeded_total(),
+    );
+    emit(
+        &mut s,
+        "quic_handshakes_failed_total",
+        "Inter-peer QUIC handshakes that failed (any cause; discriminated cause in error logs).",
+        metrics.quic_handshakes_failed_total(),
+    );
+    emit(
+        &mut s,
+        "inter_peer_frame_unknown_tag_total",
+        "Inbound datagrams whose leading tag was in the RESERVED range per MESH_ROUTING §4.1.",
+        metrics.inter_peer_frame_unknown_tag_total(),
+    );
+    emit(
+        &mut s,
+        "inter_peer_frame_decode_failed_total",
+        "Inbound datagrams that failed decode_frame for Empty/BodyTooLarge/DataFrameTooShort.",
+        metrics.inter_peer_frame_decode_failed_total(),
+    );
+    for (kind, suffix, help) in [
+        (
+            FrameKind::RootAnnouncement,
+            "root_announcement",
+            "RootAnnouncement-tagged frames (0x01)",
+        ),
+        (
+            FrameKind::PeerAdvertisement,
+            "peer_advertisement",
+            "PeerAdvertisement-tagged frames (0x02)",
+        ),
+        (FrameKind::Data, "data", "Data-tagged frames (0x03)"),
+    ] {
+        emit(
+            &mut s,
+            &format!("inter_peer_frame_{suffix}_sent_total"),
+            &format!("Outbound {help}."),
+            metrics.inter_peer_frame_sent_total(kind),
+        );
+        emit(
+            &mut s,
+            &format!("inter_peer_frame_{suffix}_received_total"),
+            &format!("Inbound {help} that decoded successfully."),
+            metrics.inter_peer_frame_received_total(kind),
+        );
+    }
 
     s
 }

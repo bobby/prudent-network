@@ -1,0 +1,64 @@
+//! Discriminated errors for the `prudent_mesh::quic` module
+//! (Phase 2C.4, ADR-0051).
+//!
+//! Every silent-drop path in the QUIC layer corresponds to one
+//! variant (L11). The variants are NOT tagged metrics labels — the
+//! [`crate::metrics::MeshMetrics`] counters are deliberately coarse
+//! (`quic_handshakes_failed_total` is a single counter); the
+//! discriminated cause lives in operator error logs.
+
+use thiserror::Error;
+
+use crate::tls::TlsConfigError;
+
+/// Errors surfaced by `prudent_mesh::quic`.
+#[derive(Debug, Error)]
+pub enum QuicError {
+    /// Building the prudent-mesh hybrid TLS config (`prudent_mesh::tls`)
+    /// rejected the inputs.
+    #[error("tls config error: {0}")]
+    Tls(#[from] TlsConfigError),
+
+    /// Wrapping a `rustls::ClientConfig` into a `QuicClientConfig`
+    /// failed — typically `NoInitialCipherSuite` because the
+    /// configured `CryptoProvider` did not expose
+    /// `TLS13_AES_128_GCM_SHA256` (the QUIC initial-keys suite).
+    /// `prudent_mesh::tls::provider_hybrid_only` always includes it,
+    /// so a real-world hit here means a non-default provider got
+    /// plugged in upstream.
+    #[error("no QUIC-compatible initial cipher suite in provider")]
+    NoInitialCipherSuite,
+
+    /// Building the cert via [`crate::tls::build_self_signed_hybrid_cert`]
+    /// failed.
+    #[error("hybrid cert build failed: {0}")]
+    CertBuild(#[from] crate::tls::CertBuildError),
+
+    /// Binding the `quinn::Endpoint` to a UDP socket failed (port
+    /// in use, permission denied, etc.).
+    #[error("endpoint bind / IO error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// `quinn::Endpoint::connect` rejected the connect parameters
+    /// (e.g., malformed `server_name`). Wrapping is verbatim so
+    /// operators see quinn's discriminated cause.
+    #[error("quinn connect setup error: {0}")]
+    Connect(#[from] quinn::ConnectError),
+
+    /// The QUIC connection's handshake / running state failed.
+    #[error("quinn connection error: {0}")]
+    Connection(#[from] quinn::ConnectionError),
+
+    /// `Connection::send_datagram` returned a transport-side error
+    /// (datagram too big for negotiated max-size, connection closed
+    /// underneath the send, etc.).
+    #[error("send_datagram error: {0}")]
+    SendDatagram(#[from] quinn::SendDatagramError),
+
+    /// `framing::decode_frame` rejected an inbound datagram.
+    /// Operator logs the variant; the counter side bumps
+    /// `inter_peer_frame_decode_failed_total` /
+    /// `inter_peer_frame_unknown_tag_total` per cause.
+    #[error("inter-peer datagram decode failed: {0}")]
+    Framing(#[from] prudent_core::routing::framing::FramingError),
+}

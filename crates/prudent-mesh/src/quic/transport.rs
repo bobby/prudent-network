@@ -1,0 +1,259 @@
+//! Inter-peer QUIC transport — connect, accept, send + receive
+//! framed datagrams (Phase 2C.4, ADR-0051).
+//!
+//! `PeerConnection` is the per-peer handle that the routing runtime
+//! uses to push outbound RootAnnouncements / PeerAdvertisements / IPv6
+//! data datagrams to a specific peer and pull the matching inbound
+//! frames. It wraps a single `quinn::Connection` and brackets every
+//! send + receive call with the matching `MeshMetrics` increment.
+//!
+//! # Framing
+//!
+//! Every datagram sent via `PeerConnection::send_*` is built by the
+//! corresponding `prudent_core::routing::framing::encode_*` helper
+//! (ADR-0048). The leading-byte tag (0x01 / 0x02 / 0x03) is the only
+//! discriminator; the QUIC datagram body is opaque to quinn and
+//! transparent to receivers via [`PeerConnection::recv_frame`].
+//!
+//! # Connection lifecycle
+//!
+//! `quinn::Connection` is `Arc`-shaped internally + cheap to clone,
+//! so the runner can store a `PeerConnection` keyed by peer thumbprint
+//! and share it freely across the accept-loop + tick tasks. The QUIC
+//! transport itself handles keepalive, RTT estimation, congestion
+//! control, and idle-timeout — there is no per-prudent-mesh
+//! keepalive layered on top.
+
+use std::net::SocketAddr;
+
+use bytes::Bytes;
+use quinn::{Connecting, Connection, Incoming};
+
+use prudent_core::routing::framing::{
+    decode_frame, encode_data_frame, encode_peer_advertisement_frame,
+    encode_root_announcement_frame, InterPeerDatagram,
+};
+
+use crate::metrics::FrameKind;
+
+use super::endpoint::PeerEndpoint;
+use super::error::QuicError;
+
+/// Established inter-peer QUIC connection.
+///
+/// Cheap to clone — wraps a `quinn::Connection` which is `Arc`-shaped
+/// internally.
+#[derive(Clone, Debug)]
+pub struct PeerConnection {
+    connection: Connection,
+    endpoint: PeerEndpoint,
+}
+
+impl PeerConnection {
+    fn from_quinn(connection: Connection, endpoint: PeerEndpoint) -> Self {
+        Self {
+            connection,
+            endpoint,
+        }
+    }
+
+    /// Remote socket address (post-handshake, validated path).
+    pub fn remote_address(&self) -> SocketAddr {
+        self.connection.remote_address()
+    }
+
+    /// Borrow the underlying `quinn::Connection`. Exposed for tests +
+    /// the runner's accept-loop task; not part of the long-term API.
+    pub fn quinn(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// Send a hybrid-signed `RootAnnouncement` envelope to this peer.
+    ///
+    /// `envelope_bytes` is the canonical-encoded
+    /// `HybridEnvelope44(RootAnnouncement)` from the routing layer —
+    /// already-signed bytes, ready to wire-frame. The QUIC datagram
+    /// channel is lossy (no retransmit); peers re-derive state from
+    /// subsequent announcements (`MESH_ROUTING §4.1`).
+    pub fn send_root_announcement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
+        let framed = encode_root_announcement_frame(envelope_bytes)?;
+        self.connection.send_datagram(Bytes::from(framed))?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::RootAnnouncement);
+        Ok(())
+    }
+
+    /// Send a hybrid-signed `PeerAdvertisement` envelope.
+    pub fn send_peer_advertisement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
+        let framed = encode_peer_advertisement_frame(envelope_bytes)?;
+        self.connection.send_datagram(Bytes::from(framed))?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::PeerAdvertisement);
+        Ok(())
+    }
+
+    /// Send an encapsulated IPv6 datagram. `ipv6_payload` must begin
+    /// with a valid IPv6 header (40-byte floor enforced by
+    /// [`encode_data_frame`]).
+    pub fn send_data(&self, ipv6_payload: &[u8]) -> Result<(), QuicError> {
+        let framed = encode_data_frame(ipv6_payload)?;
+        self.connection.send_datagram(Bytes::from(framed))?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::Data);
+        Ok(())
+    }
+
+    /// Receive one inter-peer datagram from this peer.
+    ///
+    /// Returns `Ok(Some(...))` on a successfully-decoded frame,
+    /// `Ok(None)` if the peer closed cleanly, and `Err(...)` on a
+    /// transport error or a framing-decode failure. The metrics
+    /// side bumps the corresponding `inter_peer_frame_*_received`
+    /// counter on success, or `inter_peer_frame_unknown_tag_total` /
+    /// `inter_peer_frame_decode_failed_total` on failure.
+    pub async fn recv_frame(&self) -> Result<Option<ReceivedFrame>, QuicError> {
+        match self.connection.read_datagram().await {
+            Ok(bytes) => match decode_frame(&bytes) {
+                Ok(InterPeerDatagram::RootAnnouncement(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::RootAnnouncement);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::RootAnnouncement(body_bytes)))
+                }
+                Ok(InterPeerDatagram::PeerAdvertisement(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::PeerAdvertisement);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::PeerAdvertisement(body_bytes)))
+                }
+                Ok(InterPeerDatagram::Data(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::Data);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::Data(body_bytes)))
+                }
+                Err(prudent_core::routing::framing::FramingError::UnknownTag { tag }) => {
+                    self.endpoint.metrics().inc_inter_peer_frame_unknown_tag();
+                    Err(QuicError::Framing(
+                        prudent_core::routing::framing::FramingError::UnknownTag { tag },
+                    ))
+                }
+                Err(other) => {
+                    self.endpoint.metrics().inc_inter_peer_frame_decode_failed();
+                    Err(QuicError::Framing(other))
+                }
+            },
+            Err(quinn::ConnectionError::ApplicationClosed(_)) => Ok(None),
+            Err(quinn::ConnectionError::LocallyClosed) => Ok(None),
+            Err(e) => Err(QuicError::Connection(e)),
+        }
+    }
+}
+
+/// Owned variant of [`InterPeerDatagram`] — same wire-tag discriminator,
+/// but the body is a `Bytes` slice into the inbound QUIC datagram so
+/// callers can hold it across await points and clone cheaply for
+/// fan-out to multiple handlers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReceivedFrame {
+    RootAnnouncement(Bytes),
+    PeerAdvertisement(Bytes),
+    Data(Bytes),
+}
+
+impl ReceivedFrame {
+    /// The frame's [`FrameKind`] discriminator.
+    pub fn kind(&self) -> FrameKind {
+        match self {
+            Self::RootAnnouncement(_) => FrameKind::RootAnnouncement,
+            Self::PeerAdvertisement(_) => FrameKind::PeerAdvertisement,
+            Self::Data(_) => FrameKind::Data,
+        }
+    }
+
+    /// Borrow the inner body bytes (already-stripped of the leading
+    /// tag).
+    pub fn body(&self) -> &[u8] {
+        match self {
+            Self::RootAnnouncement(b) | Self::PeerAdvertisement(b) | Self::Data(b) => b,
+        }
+    }
+
+    /// Consume into the owned body bytes.
+    pub fn into_body(self) -> Bytes {
+        match self {
+            Self::RootAnnouncement(b) | Self::PeerAdvertisement(b) | Self::Data(b) => b,
+        }
+    }
+}
+
+/// Originate an outbound QUIC connection from `endpoint` to
+/// `peer_addr`.
+///
+/// `server_name` is the SNI value the client sends; the prudent-mesh
+/// hybrid cert verifier doesn't gate on SNI (the L15 binding is
+/// authoritative), but `quinn` needs a non-empty value. Callers
+/// typically pass the peer's IPv6 address as a string.
+///
+/// Returns the [`PeerConnection`] once the TLS 1.3 1-RTT handshake
+/// completes. On failure, bumps `quic_handshakes_failed_total` and
+/// surfaces the discriminated cause.
+pub async fn connect(
+    endpoint: &PeerEndpoint,
+    peer_addr: SocketAddr,
+    server_name: &str,
+) -> Result<PeerConnection, QuicError> {
+    let connecting: Connecting = endpoint.quinn().connect(peer_addr, server_name)?;
+    match connecting.await {
+        Ok(connection) => {
+            endpoint.metrics().inc_quic_handshake_succeeded();
+            Ok(PeerConnection::from_quinn(connection, endpoint.clone()))
+        }
+        Err(e) => {
+            endpoint.metrics().inc_quic_handshake_failed();
+            Err(QuicError::Connection(e))
+        }
+    }
+}
+
+/// Pull a single inbound connection off the endpoint's accept queue
+/// and complete its handshake.
+///
+/// `accept` is intentionally single-shot — the runner's accept-loop
+/// task calls this in a loop, dispatching each completed handshake
+/// to peer-table bookkeeping + the inbound-frame pump.
+///
+/// `Ok(None)` indicates the endpoint has been closed and the accept
+/// queue is drained.
+pub async fn accept(endpoint: &PeerEndpoint) -> Result<Option<PeerConnection>, QuicError> {
+    let incoming: Incoming = match endpoint.quinn().accept().await {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+    let connecting = match incoming.accept() {
+        Ok(c) => c,
+        Err(e) => {
+            endpoint.metrics().inc_quic_handshake_failed();
+            return Err(QuicError::Connection(e));
+        }
+    };
+    match connecting.await {
+        Ok(connection) => {
+            endpoint.metrics().inc_quic_handshake_succeeded();
+            Ok(Some(PeerConnection::from_quinn(
+                connection,
+                endpoint.clone(),
+            )))
+        }
+        Err(e) => {
+            endpoint.metrics().inc_quic_handshake_failed();
+            Err(QuicError::Connection(e))
+        }
+    }
+}

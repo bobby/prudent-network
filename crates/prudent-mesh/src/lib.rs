@@ -42,6 +42,7 @@
 
 pub mod metrics;
 pub mod peer;
+pub mod quic;
 pub mod routing;
 pub mod tls;
 

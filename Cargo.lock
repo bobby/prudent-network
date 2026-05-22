@@ -3549,6 +3549,7 @@ dependencies = [
 name = "prudent-mesh"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "der 0.7.10",
  "ed25519-dalek",
  "lru",
@@ -3556,6 +3557,7 @@ dependencies = [
  "madsim-tokio",
  "prudent-core",
  "prudent-sim",
+ "quinn",
  "rand_chacha 0.10.0",
  "rcgen",
  "rustls 0.23.40",
@@ -4033,6 +4035,7 @@ checksum = "ef86cd5876211988985292b91c96a8f2d298df24e75989a43a3c73f2d4d8168b"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki 0.103.13",
  "subtle",
