@@ -94,6 +94,14 @@ impl KernelTunDevice {
 
 impl TunDevice for KernelTunDevice {
     async fn read_packet(&self, buf: &mut [u8]) -> Result<usize, TunError> {
+        // Enforce the same contract as `MemoryTunDevice`: a buffer
+        // smaller than `MAX_TUN_PACKET_LEN` is a caller API violation.
+        // The kernel's `read(2)` would silently truncate; we reject
+        // early so the caller gets a discriminated error instead of
+        // corrupted packet data.
+        if buf.len() < MAX_TUN_PACKET_LEN {
+            return Err(TunError::BufferTooSmall { len: buf.len() });
+        }
         let n = self.tun.recv(buf).await?;
         Ok(n)
     }

@@ -123,7 +123,7 @@ fn spawn_forwarder<N>(
     peer_connections: PeerConnections,
     metrics: Arc<MeshMetrics>,
 ) where
-    N: NextHopTable + 'static,
+    N: NextHopTable,
 {
     let nh_out = Arc::clone(&next_hop);
     let conns_out = Arc::clone(&peer_connections);
@@ -242,12 +242,26 @@ async fn two_node_direct_round_trip() {
         .unwrap();
     expect_tun_inbound(&mut node_a.tun_control, &packet_ba, Duration::from_secs(5)).await;
 
+    // Positive forwarding counters: each node sent one packet (Forward)
+    // and received one (Local). Metrics verify the loops completed
+    // the full outbound → QUIC → inbound → TUN path in both directions.
+    assert_eq!(node_a.metrics.forwarding_forward_total(), 1);
+    assert_eq!(node_a.metrics.forwarding_local_total(), 1);
+    assert_eq!(node_a.metrics.tun_packets_received_total(), 1);
+    assert_eq!(node_a.metrics.tun_packets_written_total(), 1);
+    assert_eq!(node_b.metrics.forwarding_forward_total(), 1);
+    assert_eq!(node_b.metrics.forwarding_local_total(), 1);
+    assert_eq!(node_b.metrics.tun_packets_received_total(), 1);
+    assert_eq!(node_b.metrics.tun_packets_written_total(), 1);
+
     // L27 negatives.
     for m in [&node_a.metrics, &node_b.metrics] {
         assert_eq!(m.quic_handshakes_failed_total(), 0);
         assert_eq!(m.inter_peer_frame_unknown_tag_total(), 0);
         assert_eq!(m.inter_peer_frame_decode_failed_total(), 0);
         assert_eq!(m.tun_invalid_packets_total(), 0);
+        assert_eq!(m.data_frames_malformed_total(), 0);
+        assert_eq!(m.forwarding_drop_total(), 0);
     }
 }
 
@@ -396,6 +410,7 @@ async fn three_node_linear_relay_to_c() {
         assert_eq!(m.inter_peer_frame_unknown_tag_total(), 0);
         assert_eq!(m.inter_peer_frame_decode_failed_total(), 0);
         assert_eq!(m.tun_invalid_packets_total(), 0);
+        assert_eq!(m.data_frames_malformed_total(), 0);
         // A and C never originate a Forward (they're not relays);
         // B does. None of them ever Drop a packet in this test.
         assert_eq!(m.forwarding_drop_total(), 0);

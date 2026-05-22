@@ -257,8 +257,14 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "tun_invalid_packets_total",
-        "Packets read from the TUN device that failed IPv6 header parsing (too short or wrong version).",
+        "Packets read FROM the TUN device that failed IPv6 header parsing (too short or wrong version). Tracks kernel-TUN egress only; QUIC peer misbehaviour is tracked separately.",
         metrics.tun_invalid_packets_total(),
+    );
+    emit(
+        &mut s,
+        "data_frames_malformed_total",
+        "QUIC Data frames received from a peer whose body failed IPv6 header parsing (distinct from tun_invalid_packets_total which tracks kernel-TUN reads). Sustained increment suggests a misbehaving peer.",
+        metrics.data_frames_malformed_total(),
     );
 
     s

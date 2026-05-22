@@ -114,7 +114,11 @@ where
                 let dest = match parse_destination(bytes) {
                     Ok(d) => d,
                     Err(_) => {
-                        metrics.inc_tun_invalid_packet();
+                        // Not a TUN-device failure — a peer sent a
+                        // non-IPv6 payload. Use the dedicated counter
+                        // so operators can distinguish peer misbehaviour
+                        // from kernel-TUN parse errors.
+                        metrics.inc_data_frame_malformed();
                         continue;
                     }
                 };

@@ -174,11 +174,16 @@ pub struct MeshMetrics {
     /// delivered to the local host. Bumped once per successful
     /// `TunDevice::write_packet`.
     tun_packets_written: AtomicU64,
-    /// Packets read from the TUN device that failed IPv6 parsing
+    /// Packets read FROM the TUN device that failed IPv6 header parsing
     /// (too short, wrong version nibble). Operator alert if this
-    /// climbs — the kernel shouldn't normally hand us IPv4 packets,
+    /// climbs — the kernel shouldn't normally hand us non-IPv6 packets,
     /// but a misconfigured TUN device or a kernel bug could.
     tun_invalid_packets: AtomicU64,
+    /// QUIC `Data` frames received from a peer whose body failed IPv6
+    /// header parsing. Distinct from `tun_invalid_packets` (which
+    /// tracks kernel-TUN egress only). Sustained increment suggests
+    /// a misbehaving or misconfigured peer sending non-IPv6 payloads.
+    data_frames_malformed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -355,6 +360,10 @@ impl MeshMetrics {
         self.tun_invalid_packets.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_data_frame_malformed(&self) {
+        self.data_frames_malformed.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- getters (alphabetised for the format renderer) ---------------
 
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
@@ -474,6 +483,9 @@ impl MeshMetrics {
     }
     pub fn tun_invalid_packets_total(&self) -> u64 {
         self.tun_invalid_packets.load(Ordering::Relaxed)
+    }
+    pub fn data_frames_malformed_total(&self) -> u64 {
+        self.data_frames_malformed.load(Ordering::Relaxed)
     }
 }
 

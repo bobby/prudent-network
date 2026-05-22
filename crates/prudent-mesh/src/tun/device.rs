@@ -54,6 +54,13 @@ pub enum TunError {
     /// adversarial / debugging input. Either way, drop + log.
     #[error("TUN packet length {len} exceeds L7 cap {max}", max = MAX_TUN_PACKET_LEN)]
     TooLarge { len: usize },
+
+    /// The buffer supplied to `read_packet` is smaller than
+    /// [`MAX_TUN_PACKET_LEN`] bytes. The kernel's `read(2)` would
+    /// silently truncate; the impl rejects early so callers fix their
+    /// allocation rather than seeing subtly corrupted packets.
+    #[error("read_packet buffer {len}B < required minimum {min}B", min = MAX_TUN_PACKET_LEN)]
+    BufferTooSmall { len: usize },
 }
 
 /// Uniform async TUN surface.
@@ -65,8 +72,8 @@ pub trait TunDevice: Send + Sync + 'static {
     /// Read the next IPv6 packet from the device into a caller-owned
     /// buffer. Returns the number of bytes written (always at least
     /// [`super::packet::IPV6_HEADER_LEN`] on success). The caller
-    /// passes a buffer of at least [`MAX_TUN_PACKET_LEN`] bytes —
-    /// shorter buffers risk truncation.
+    /// MUST pass a buffer of at least [`MAX_TUN_PACKET_LEN`] bytes —
+    /// shorter buffers return [`TunError::BufferTooSmall`].
     ///
     /// The kernel TUN impl reads one packet per call (one-to-one
     /// with the kernel's `read(2)` syscall); the memory impl pops
