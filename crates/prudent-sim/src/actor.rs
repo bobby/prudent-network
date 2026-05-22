@@ -194,6 +194,15 @@ where
         self.runner.snapshot()
     }
 
+    /// Borrow the underlying runner. Useful in tests + diagnostics
+    /// to call runner-specific APIs (e.g.
+    /// `prudent_mesh::routing::runner::TreeRunner::pick_next_hop`)
+    /// without going through the actor's narrow [`Self::snapshot`]
+    /// surface.
+    pub fn runner(&self) -> &R {
+        &self.runner
+    }
+
     /// Broadcast shutdown to the runner + tick task, then await the
     /// tick task.
     pub async fn shutdown(self) {

@@ -327,7 +327,12 @@ async fn root_death_triggers_reelection() {
     nodes[new_left_idx]
         .actor
         .transport()
-        .wire_link(right_thumb, mailbox_right, LinkKind::Loopback, params.clone())
+        .wire_link(
+            right_thumb,
+            mailbox_right,
+            LinkKind::Loopback,
+            params.clone(),
+        )
         .await;
     let mailbox_left = nodes[new_left_idx].actor.mailbox_tx();
     nodes[new_right_idx]

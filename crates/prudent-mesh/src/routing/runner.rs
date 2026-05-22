@@ -32,7 +32,7 @@ use prudent_core::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44_bytes};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
-    RootAnnouncement,
+    RootAnnouncement, TreeCoordinate,
 };
 use prudent_sim::peer::{TransportEvent, TransportRegistry};
 use prudent_sim::runner::{TreeRunnerLike, TreeSnapshotLike};
@@ -44,6 +44,8 @@ use super::election::{
     new_verified_peer_advertisement, new_verified_root_announcement, ElectedRoot, ElectionInput,
     ElectionOutput, ElectionState, NonceMaterial,
 };
+use super::forward::{pick_next_hop, ForwardingDecision, ForwardingInputs};
+use crate::peer::table::PeerTable;
 
 /// Wire-side frame routed by the actor sim. Discriminates between
 /// hybrid-signed [`RootAnnouncement`] envelopes and
@@ -134,12 +136,29 @@ impl TreeSnapshotLike for RunnerSnapshot {
 /// Internal state shared between the event-loop task and the
 /// periodic-tick task. Held under `Arc<Mutex<...>>` so both tasks
 /// can read+write the election state machine + peer set.
+///
+/// The [`PeerTable`] is its own `Arc<RwLock<...>>` (Phase 2B.2) so
+/// the future packet-forwarding path can read the table without
+/// contending with the election state machine's mutex.
 struct RunnerState {
     election: ElectionState,
     self_thumb: PubkeyThumbprint,
     self_keyset: KeySetBytes,
+    /// This node's own current tree coordinate (kept fresh from
+    /// accepted RootAnnouncements + tick-driven refreshes).
+    self_tree_coord: TreeCoordinate,
     secrets: SecretKeyBundle,
-    peers: std::collections::BTreeSet<PubkeyThumbprint>,
+    /// Set of *directly-connected* peers (populated by
+    /// `TransportEvent::PeerUp`/`PeerDown`). Used by the runner
+    /// to decide where to flood `RootAnnouncement`s. Distinct
+    /// from [`PeerTable`] (which holds *every* peer this node has
+    /// heard advertise itself, including multi-hop ones).
+    direct_peers: std::collections::BTreeSet<PubkeyThumbprint>,
+    /// Network-wide peer table populated by accepted
+    /// `PeerAdvertisement`s. Shared with the forwarding API so
+    /// `pick_next_hop` can read without contending with the
+    /// election mutex.
+    peer_table: Arc<PeerTable>,
 }
 
 /// Production root-election runner. Implements
@@ -151,6 +170,20 @@ pub struct TreeRunner {
     snapshot_tx: watch::Sender<RunnerSnapshot>,
     event_task: JoinHandle<()>,
     tick_task: JoinHandle<()>,
+    /// Shared peer table — Phase 2B.2 ADR-0043. Exposed via
+    /// [`TreeRunner::pick_next_hop`] and
+    /// [`TreeRunner::peer_table`] so the future packet-forwarding
+    /// path can read it without taking the election mutex.
+    peer_table: Arc<PeerTable>,
+    /// Snapshot of the runner's identity (immutable post-spawn) so
+    /// the public forwarding API can build [`ForwardingInputs`]
+    /// without locking.
+    self_thumb: PubkeyThumbprint,
+    /// Cached `Arc<Mutex<...>>` of the runner state, exposed so the
+    /// forwarding API can read `self_tree_coord` without copying it
+    /// into a separate atomic. Reads are short — borrow, clone the
+    /// coord, release.
+    state: Arc<Mutex<RunnerState>>,
 }
 
 impl Drop for TreeRunner {
@@ -192,12 +225,22 @@ impl TreeRunner {
             config,
         } = extra;
 
+        let peer_table = PeerTable::arc();
         let state = Arc::new(Mutex::new(RunnerState {
             election: ElectionState::new(self_thumb, self_keyset.clone()),
             self_thumb,
             self_keyset: self_keyset.clone(),
+            // Boot: self is its own root (path=[]). Refreshed
+            // whenever a new root is accepted (see
+            // `refresh_self_tree_coord`).
+            self_tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: self_thumb.0,
+                root_sequence: 0,
+                path: Vec::new(),
+            },
+            direct_peers: std::collections::BTreeSet::new(),
+            peer_table: peer_table.clone(),
             secrets,
-            peers: std::collections::BTreeSet::new(),
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -259,10 +302,10 @@ impl TreeRunner {
                         let mut s = event_state.lock().await;
                         match event {
                             TransportEvent::PeerUp(p) => {
-                                s.peers.insert(p);
+                                s.direct_peers.insert(p);
                             }
                             TransportEvent::PeerDown(p) => {
-                                s.peers.remove(&p);
+                                s.direct_peers.remove(&p);
                             }
                             TransportEvent::Frame { from, frame } => {
                                 let _ = handle_frame(
@@ -350,6 +393,15 @@ impl TreeRunner {
                     }
                     _ => {}
                 }
+
+                // Phase 2B.2: every tick also emits a
+                // PeerAdvertisement so direct peers' peer tables
+                // (and indirectly, multi-hop peers via flood
+                // gossip) stay populated. The advertisement
+                // carries our current `self_tree_coord` snapshot
+                // + signed via the L25 domain-tagged digest.
+                emit_peer_advertisement(&mut s, now, &tick_registry).await;
+
                 publish_snapshot(&s, &tick_snapshot_tx);
             }
         });
@@ -359,7 +411,38 @@ impl TreeRunner {
             snapshot_tx,
             event_task,
             tick_task,
+            peer_table,
+            self_thumb,
+            state,
         }
+    }
+
+    /// Decide where to forward a packet destined to `dest_thumb`
+    /// per `MESH_ROUTING §3.5` (greedy + snake), reading the
+    /// current peer table + `self_tree_coord`. Pure: no state
+    /// mutation beyond a brief lock acquisition to snapshot the
+    /// local coord.
+    pub async fn pick_next_hop(&self, dest_thumb: PubkeyThumbprint) -> ForwardingDecision {
+        let (self_coord, _) = {
+            let s = self.state.lock().await;
+            (s.self_tree_coord.clone(), ())
+        };
+        let candidates = self.peer_table.snapshot();
+        let dest_coord = self.peer_table.get(dest_thumb).map(|e| e.tree_coord);
+        let inputs = ForwardingInputs {
+            self_thumb: self.self_thumb,
+            self_coord: &self_coord,
+            dest_thumb,
+            dest_coord: dest_coord.as_ref(),
+            candidates: &candidates,
+        };
+        pick_next_hop(&inputs)
+    }
+
+    /// Borrow the underlying [`PeerTable`] (Phase 2B.2). Useful for
+    /// diagnostics, operator metrics, and integration tests.
+    pub fn peer_table(&self) -> Arc<PeerTable> {
+        self.peer_table.clone()
     }
 
     /// Current snapshot.
@@ -510,13 +593,32 @@ async fn handle_frame(
                 .election
                 .step(ElectionInput::RootAnnouncement(witness), now_ms);
             if matches!(out, ElectionOutput::Accepted { .. }) {
+                // Phase 2B.2: refresh `self_tree_coord` so the
+                // forwarding API has an up-to-date view of which
+                // tree this node is positioned in. The path is
+                // placeholder (`[]`) — actual position-in-tree
+                // computation depends on spanning-tree building,
+                // which lands fully in a later sub-phase. The
+                // forwarding API tolerates this (greedy compares
+                // tree distance against the *destination's*
+                // coord, not against the local node's path
+                // length).
+                s.self_tree_coord = TreeCoordinate {
+                    root_pubkey_thumbprint: ann.root_pubkey_thumbprint,
+                    root_sequence: ann.root_sequence,
+                    path: Vec::new(),
+                };
                 // ADR-0042 option 1 + §3.4 forwarding step: peers
                 // forward RootAnnouncements through the tree.
                 // 2B.2 will refine forwarding (greedy / snake);
                 // 2B.1 floods on accept.
                 let forwarded = RoutingFrame::RootAnn(env);
-                let dests: Vec<PubkeyThumbprint> =
-                    s.peers.iter().copied().filter(|p| *p != from).collect();
+                let dests: Vec<PubkeyThumbprint> = s
+                    .direct_peers
+                    .iter()
+                    .copied()
+                    .filter(|p| *p != from)
+                    .collect();
                 for p in dests {
                     if let Some(tx) = registry.get(p) {
                         let _ = tx.try_send(TransportEvent::Frame {
@@ -558,11 +660,15 @@ async fn handle_frame(
                 return Err(());
             }
             let witness = new_verified_peer_advertisement(&adv);
-            // ADR-0042 option 1: state machine returns NoChange;
-            // routing-table update happens in 2B.2.
+            // ADR-0042 option 1: state machine returns NoChange
+            // for the freshness timer. The peer-table update is
+            // the 2B.2 contribution (ADR-0043): every accepted
+            // PeerAdvertisement refreshes the table entry for the
+            // advertising peer.
             let _ = s
                 .election
                 .step(ElectionInput::PeerAdvertisement(witness), now_ms);
+            s.peer_table.update_from_advert(&adv, now_ms);
             Ok(())
         }
     }
@@ -616,7 +722,7 @@ async fn mint_and_flood_self_root(
         signature: sig,
     };
     let frame = RoutingFrame::RootAnn(env);
-    let peers: Vec<PubkeyThumbprint> = s.peers.iter().copied().collect();
+    let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
         if let Some(tx) = registry.get(p) {
             let _ = tx.try_send(TransportEvent::Frame {
@@ -656,7 +762,60 @@ async fn emit_root_announcement_for_current_root(
         signature: sig,
     };
     let frame = RoutingFrame::RootAnn(env);
-    let peers: Vec<PubkeyThumbprint> = s.peers.iter().copied().collect();
+    let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
+    for p in peers {
+        if let Some(tx) = registry.get(p) {
+            let _ = tx.try_send(TransportEvent::Frame {
+                from: s.self_thumb,
+                frame: frame.clone(),
+            });
+        }
+    }
+}
+
+/// Phase 2B.2: emit a hybrid-signed [`PeerAdvertisement`] to every
+/// direct peer. Carries this node's current [`TreeCoordinate`] +
+/// the L25-domain-separated signature so receivers can populate
+/// their [`PeerTable`] entries for this node.
+async fn emit_peer_advertisement(
+    s: &mut RunnerState,
+    now_ms: u64,
+    registry: &TransportRegistry<RoutingFrame>,
+) {
+    // Derive this node's mesh IPv6 address from its keyset (L15
+    // mesh-side cross-binding via `prudent_core::address`). The
+    // RFC-4193 form is the default v1 mode.
+    let address = match prudent_core::address::derive_address_rfc4193(
+        // Use a fixed all-zero network GID at the runner level;
+        // future deploys will wire this from operator config (Phase
+        // 2E bootstrap). The byte value is not load-bearing for
+        // 2B.2 forwarding tests since `PeerAdvertisement` carries
+        // the address as data.
+        prudent_core::address::NetworkGid::new([0u8; 5]),
+        &s.self_keyset,
+    ) {
+        Ok(a) => a,
+        Err(_) => return, // malformed keyset — shouldn't happen post-derive
+    };
+
+    let adv = PeerAdvertisement {
+        node_pubkey_thumbprint: s.self_thumb.0,
+        node_keyset: s.self_keyset.clone(),
+        node_address: address,
+        tree_coord: s.self_tree_coord.clone(),
+        neighbor_count: s.direct_peers.len() as u32,
+        uptime_ms: 0,
+        advertised_at: now_ms,
+    };
+    let payload = adv.encode_payload();
+    let digest = peer_advertisement_signing_input(&payload);
+    let sig = sign_hybrid_44(&s.secrets.ed25519, &s.secrets.mldsa, &digest);
+    let env = HybridEnvelope44 {
+        payload,
+        signature: sig,
+    };
+    let frame = RoutingFrame::PeerAd(env);
+    let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
         if let Some(tx) = registry.get(p) {
             let _ = tx.try_send(TransportEvent::Frame {
@@ -671,6 +830,6 @@ fn publish_snapshot(s: &RunnerState, tx: &watch::Sender<RunnerSnapshot>) {
     let _ = tx.send(RunnerSnapshot {
         self_thumb: s.self_thumb,
         elected_root: s.election.current_root().cloned(),
-        registered_peer_count: s.peers.len(),
+        registered_peer_count: s.direct_peers.len(),
     });
 }
