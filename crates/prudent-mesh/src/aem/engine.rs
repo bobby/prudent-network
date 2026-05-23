@@ -1,0 +1,790 @@
+//! `ReconciliationEngine` — pure state machine driving the §6
+//! anti-entropy protocol (Phase 2D.0, ADR-0055).
+//!
+//! Pure-function style, mirroring
+//! [`crate::routing::election::ElectionState`]: no I/O, no clock,
+//! no async. The engine takes `now_ms: u64` on every `step()` call;
+//! all non-determinism is caller-supplied per L26.
+//!
+//! Algorithm integration is deferred to later sub-batches:
+//!
+//! - **PinSketch (2D.1)** — fills the `SendPinSketch` output with
+//!   actual sketch bytes; processes `PinSketchReceived` via the
+//!   `minisketch-rs` decoder.
+//! - **Negentropy (2D.3)** — fills the `SendNegentropyFrame` output;
+//!   processes `NegentropyFrame` via the `rbsr` crate.
+//!
+//! The 2D.0 engine emits *empty* `SendPinSketch` / `SendNegentropyFrame`
+//! outputs whose bytes-vec is empty — the contract is "the engine
+//! has decided this peer should send a frame of this kind; the
+//! algorithm layer plugs in the actual bytes." This keeps the
+//! engine boundary stable across 2D.1 + 2D.3.
+
+use std::collections::BTreeMap;
+
+use lru::LruCache;
+use std::num::NonZeroUsize;
+
+use prudent_core::identity::PubkeyThumbprint;
+
+use super::error::{AemRejection, FrameKind, PhaseKind};
+use super::schedule::{PeerReconciliationState, SchedulePhase};
+use super::transition::PinSketchFailureReason;
+
+/// L7 cap on the engine's per-peer state table.
+///
+/// Matches `prudent_mesh::peer::table::MAX_PEERS = 4096` — the engine
+/// tracks at most one reconciliation-state entry per peer in the
+/// peer-table.
+pub const MAX_TRACKED_PEERS: usize = 4096;
+
+/// L7 cap on the engine's "recently completed cycles" LRU.
+///
+/// Used to suppress duplicate `CycleCompleted` events when a delayed
+/// frame arrives after the cycle resolved through another path.
+pub const MAX_RECENTLY_COMPLETED: usize = 1024;
+
+/// `MESH_ROUTING.md §6.4` demerit threshold — peers with this many
+/// or more "destination unreachable" replies within the 60-second
+/// observation window are demerited.
+///
+/// Whichever-fires-first with the 5% percentage from ADR-0055; the
+/// absolute count guards against low-volume amplification (an
+/// attacker that produces 49 unreachable replies + 0 successes
+/// would underflow the 5% threshold but exceed the absolute floor
+/// if it were lower than 50).
+pub const DEMERIT_ABSOLUTE_THRESHOLD: u32 = 50;
+
+/// `MESH_ROUTING.md §6.4` sustained-demerit-to-disconnect threshold.
+///
+/// Once a peer's demerit state has been "demerited" for this many
+/// consecutive observation windows (60-second buckets), the engine
+/// emits `DisconnectPeer` and the transport layer closes the
+/// underlying QUIC connection.
+///
+/// 5 minutes / 60 seconds = 5 windows.
+pub const SUSTAINED_DEMERIT_WINDOWS: u8 = 5;
+
+/// Engine inputs (L11-discriminated).
+///
+/// The engine consumes one input per `step()` call and returns an
+/// `AemOutput` event. Inputs are caller-supplied — there's no
+/// internal clock, no internal randomness, no internal I/O.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AemInput<'a> {
+    /// Periodic tick. The engine emits `InitiateBaseline` for any
+    /// peer whose `next_scheduled_at_ms <= now_ms`. (2D.0 doesn't
+    /// populate `next_scheduled_at_ms`; the schedule layer in 2D.4
+    /// does. In 2D.0, this is essentially a no-op-unless-an-input
+    /// has staged work.)
+    Tick { now_ms: u64 },
+
+    /// New thumbprint observed via PeerAdvertisement. Engine
+    /// schedules an expedited cycle with the advertising peer per
+    /// ADR-0055 §6.3 (100–500 ms jitter, per-peer coalesce).
+    ///
+    /// `jitter_ms` is caller-supplied (L26 — typically sourced from
+    /// `OsRng::gen_range(100..500)` in production; from a seeded
+    /// ChaCha20Rng in tests).
+    PeerAdvertisementNewThumb {
+        peer: PubkeyThumbprint,
+        jitter_ms: u32,
+    },
+
+    /// Inbound PinSketch from a peer. Algorithm-level decoding
+    /// plugs in 2D.1; in 2D.0 the engine validates phase
+    /// (`PinSketchInflight` expected) and surfaces the bytes for
+    /// the algorithm layer to process.
+    PinSketchReceived {
+        from: PubkeyThumbprint,
+        sketch_bytes: &'a [u8],
+    },
+
+    /// Peer signalled PinSketch decode failure — transition to
+    /// Negentropy fallback (`MESH_ROUTING §6.2` per ADR-0055).
+    PinSketchFailure {
+        from: PubkeyThumbprint,
+        reason: PinSketchFailureReason,
+    },
+
+    /// Inbound Negentropy frame. Algorithm-level processing plugs
+    /// in 2D.3.
+    NegentropyFrame {
+        from: PubkeyThumbprint,
+        frame: &'a [u8],
+    },
+
+    /// Peer demerit observation per `MESH_ROUTING §6.4`. Caller
+    /// supplies the absolute count of "destination unreachable"
+    /// replies observed in the most recent 60-second window. The
+    /// engine's `DEMERIT_ABSOLUTE_THRESHOLD` + the percentage
+    /// threshold (calculated at the call site by 2D.5) drive the
+    /// `DemeritPeer` / `DisconnectPeer` emissions.
+    PeerDemerit {
+        peer: PubkeyThumbprint,
+        unreachable_replies_in_window: u32,
+    },
+}
+
+/// Engine outputs (L11-discriminated, `#[must_use]`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum AemOutput {
+    /// No state change.
+    NoChange,
+    /// Engine has decided to initiate a baseline reconciliation
+    /// cycle with this peer. Caller invokes the PinSketch
+    /// algorithm layer to build the actual sketch bytes (2D.1).
+    InitiateBaseline {
+        peer: PubkeyThumbprint,
+        cycle_id: [u8; 16],
+    },
+    /// Engine has decided to initiate an expedited reconciliation
+    /// cycle with this peer. `fire_at_ms` is `now_ms +
+    /// jitter_ms` — caller stages it on the scheduler.
+    InitiateExpedited {
+        peer: PubkeyThumbprint,
+        fire_at_ms: u64,
+        cycle_id: [u8; 16],
+    },
+    /// Engine has decided this peer's current cycle should
+    /// transition from PinSketch to Negentropy fallback (§6.2).
+    /// Caller invokes the Negentropy algorithm layer to build the
+    /// first Negentropy frame (2D.3).
+    BeginNegentropyFallback {
+        peer: PubkeyThumbprint,
+        cycle_id: [u8; 16],
+        reason: PinSketchFailureReason,
+    },
+    /// Peer is demerited; the forwarding layer should deprioritise
+    /// it.
+    DemeritPeer { peer: PubkeyThumbprint },
+    /// Sustained demerit; transport layer should disconnect.
+    DisconnectPeer { peer: PubkeyThumbprint },
+    /// Cycle completed successfully — PinSketch decoded, or
+    /// Negentropy converged. Caller materialises the diff against
+    /// membership state.
+    CycleCompleted {
+        peer: PubkeyThumbprint,
+        cycle_id: [u8; 16],
+    },
+    /// Input rejected (L11-discriminated cause).
+    Rejected(AemRejection),
+}
+
+/// Pure reconciliation-state machine.
+///
+/// Construct one per node; share across the runner's event-loop +
+/// tick tasks via `Arc<Mutex<ReconciliationEngine>>`. The engine
+/// holds no I/O resources — it's pure data.
+#[derive(Debug)]
+pub struct ReconciliationEngine {
+    self_thumb: PubkeyThumbprint,
+    peer_state: BTreeMap<PubkeyThumbprint, PeerReconciliationState>,
+    /// Recently-completed cycles. Suppresses duplicate
+    /// `CycleCompleted` events when delayed inputs arrive after a
+    /// cycle has already resolved.
+    recently_completed: LruCache<(PubkeyThumbprint, [u8; 16]), ()>,
+    /// Sustained-demerit counter per peer. Reset to zero on the
+    /// first non-demerit-triggering observation.
+    sustained_demerit: BTreeMap<PubkeyThumbprint, u8>,
+    /// Monotonically-increasing cycle counter (cheap source of
+    /// unique cycle IDs for tests; production callers in 2D.4 will
+    /// hand in caller-supplied UUIDv7s).
+    cycle_id_counter: u64,
+}
+
+impl ReconciliationEngine {
+    /// Construct a fresh engine.
+    pub fn new(self_thumb: PubkeyThumbprint) -> Self {
+        Self {
+            self_thumb,
+            peer_state: BTreeMap::new(),
+            recently_completed: LruCache::new(
+                NonZeroUsize::new(MAX_RECENTLY_COMPLETED).expect("MAX_RECENTLY_COMPLETED nonzero"),
+            ),
+            sustained_demerit: BTreeMap::new(),
+            cycle_id_counter: 0,
+        }
+    }
+
+    /// Borrow the engine's `self_thumb`.
+    pub fn self_thumb(&self) -> PubkeyThumbprint {
+        self.self_thumb
+    }
+
+    /// Borrow a peer's reconciliation state.
+    pub fn peer_state(&self, peer: PubkeyThumbprint) -> Option<&PeerReconciliationState> {
+        self.peer_state.get(&peer)
+    }
+
+    /// Number of peers currently tracked.
+    pub fn tracked_peer_count(&self) -> usize {
+        self.peer_state.len()
+    }
+
+    /// Process one input. Returns the resulting `AemOutput` event.
+    pub fn step(&mut self, input: AemInput<'_>, now_ms: u64) -> AemOutput {
+        match input {
+            AemInput::Tick { now_ms: tick_now } => self.step_tick(tick_now),
+            AemInput::PeerAdvertisementNewThumb { peer, jitter_ms } => {
+                self.step_new_thumb(peer, jitter_ms, now_ms)
+            }
+            AemInput::PinSketchReceived { from, .. } => self.step_pinsketch_received(from),
+            AemInput::PinSketchFailure { from, reason } => {
+                self.step_pinsketch_failure(from, reason)
+            }
+            AemInput::NegentropyFrame { from, .. } => self.step_negentropy_frame(from),
+            AemInput::PeerDemerit {
+                peer,
+                unreachable_replies_in_window,
+            } => self.step_peer_demerit(peer, unreachable_replies_in_window),
+        }
+    }
+
+    // --- per-input handlers -----------------------------------------
+
+    fn step_tick(&mut self, _now_ms: u64) -> AemOutput {
+        // 2D.0: tick is a no-op pending the schedule layer in 2D.4.
+        // The placeholder ensures the input variant exists so the
+        // runner integration can drive it from day one.
+        AemOutput::NoChange
+    }
+
+    fn step_new_thumb(&mut self, peer: PubkeyThumbprint, jitter_ms: u32, now_ms: u64) -> AemOutput {
+        // Capacity guard.
+        if !self.peer_state.contains_key(&peer) && self.peer_state.len() >= MAX_TRACKED_PEERS {
+            return AemOutput::Rejected(AemRejection::PeerStateAtCapacity {
+                cap: MAX_TRACKED_PEERS,
+            });
+        }
+
+        // Per-peer coalesce check (read-only borrow).
+        if let Some(state) = self.peer_state.get(&peer) {
+            match state.phase {
+                SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => {
+                    // Cycle already in flight — coalesce, no new emit.
+                    return AemOutput::NoChange;
+                }
+                SchedulePhase::Idle | SchedulePhase::Backoff => {
+                    // Fall through to schedule the expedited cycle.
+                }
+            }
+        }
+
+        // Cap the jitter to the spec range (100..500 ms per
+        // ADR-0055). A caller passing a value outside this range
+        // gets clamped rather than rejected — the engine prefers
+        // to take the work over surfacing an error for what's
+        // arguably a configuration choice.
+        let jitter_capped = jitter_ms.clamp(100, 500) as u64;
+        let fire_at_ms = now_ms.saturating_add(jitter_capped);
+        let cycle_id = self.mint_cycle_id();
+
+        let entry = self
+            .peer_state
+            .entry(peer)
+            .or_insert_with(|| PeerReconciliationState::new_idle(peer));
+        entry.phase = SchedulePhase::PinSketchInflight;
+        entry.current_cycle_id = Some(cycle_id);
+        entry.next_scheduled_at_ms = Some(fire_at_ms);
+
+        AemOutput::InitiateExpedited {
+            peer,
+            fire_at_ms,
+            cycle_id,
+        }
+    }
+
+    fn step_pinsketch_received(&mut self, from: PubkeyThumbprint) -> AemOutput {
+        let state = match self.peer_state.get(&from) {
+            Some(s) => s,
+            None => {
+                return AemOutput::Rejected(AemRejection::OutOfPhase {
+                    frame_kind: FrameKind::PinSketch,
+                    phase: PhaseKind::Idle,
+                });
+            }
+        };
+        match state.phase {
+            SchedulePhase::PinSketchInflight => {
+                // 2D.1 plugs the algorithm-side decoder here. For
+                // 2D.0, the engine simply records that a frame was
+                // received in the expected phase — the algorithm-
+                // level outcome (decode success vs. failure) comes
+                // via subsequent `PinSketchFailure` or completion
+                // signals from the caller.
+                AemOutput::NoChange
+            }
+            other => AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::PinSketch,
+                phase: phase_kind(other),
+            }),
+        }
+    }
+
+    fn step_pinsketch_failure(
+        &mut self,
+        from: PubkeyThumbprint,
+        reason: PinSketchFailureReason,
+    ) -> AemOutput {
+        let state = match self.peer_state.get_mut(&from) {
+            Some(s) => s,
+            None => {
+                return AemOutput::Rejected(AemRejection::OutOfPhase {
+                    frame_kind: FrameKind::PinSketchFailure,
+                    phase: PhaseKind::Idle,
+                });
+            }
+        };
+        match state.phase {
+            SchedulePhase::PinSketchInflight => {
+                // §6.2 transition: signalled failure → switch to
+                // Negentropy fallback for the remainder of this
+                // cycle.
+                let cycle_id = state.current_cycle_id.unwrap_or([0u8; 16]);
+                state.phase = SchedulePhase::NegentropyInflight;
+                state.last_failure_reason = Some(reason);
+                AemOutput::BeginNegentropyFallback {
+                    peer: from,
+                    cycle_id,
+                    reason,
+                }
+            }
+            other => AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::PinSketchFailure,
+                phase: phase_kind(other),
+            }),
+        }
+    }
+
+    fn step_negentropy_frame(&mut self, from: PubkeyThumbprint) -> AemOutput {
+        let state = match self.peer_state.get(&from) {
+            Some(s) => s,
+            None => {
+                return AemOutput::Rejected(AemRejection::OutOfPhase {
+                    frame_kind: FrameKind::NegentropyFrame,
+                    phase: PhaseKind::Idle,
+                });
+            }
+        };
+        match state.phase {
+            SchedulePhase::NegentropyInflight => {
+                // 2D.3 plugs the algorithm-side processing here.
+                AemOutput::NoChange
+            }
+            other => AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::NegentropyFrame,
+                phase: phase_kind(other),
+            }),
+        }
+    }
+
+    fn step_peer_demerit(
+        &mut self,
+        peer: PubkeyThumbprint,
+        unreachable_replies_in_window: u32,
+    ) -> AemOutput {
+        if !self.peer_state.contains_key(&peer) {
+            return AemOutput::Rejected(AemRejection::UnknownPeerForDemerit);
+        }
+        if unreachable_replies_in_window >= DEMERIT_ABSOLUTE_THRESHOLD {
+            let count = self.sustained_demerit.entry(peer).or_insert(0);
+            *count = count.saturating_add(1);
+            if *count >= SUSTAINED_DEMERIT_WINDOWS {
+                return AemOutput::DisconnectPeer { peer };
+            }
+            return AemOutput::DemeritPeer { peer };
+        }
+        // Threshold not crossed — reset sustained counter.
+        self.sustained_demerit.remove(&peer);
+        AemOutput::NoChange
+    }
+
+    // --- helpers ----------------------------------------------------
+
+    /// Mint a deterministic-counter-derived cycle ID. Production
+    /// callers in 2D.4 will swap this for caller-supplied UUIDv7s
+    /// from a `NonceMaterial` parameter (L26).
+    fn mint_cycle_id(&mut self) -> [u8; 16] {
+        self.cycle_id_counter = self.cycle_id_counter.saturating_add(1);
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&self.cycle_id_counter.to_be_bytes());
+        bytes
+    }
+
+    /// **Test-only**: mark a peer's current cycle complete. Phase
+    /// 2D.1 / 2D.3 will trigger this from the algorithm layer when
+    /// PinSketch decodes successfully OR Negentropy converges.
+    /// Exposed here so 2D.0's integration test can drive the full
+    /// Idle → … → Completed flow without needing the algorithms.
+    pub fn force_complete_cycle(&mut self, peer: PubkeyThumbprint, now_ms: u64) -> AemOutput {
+        let state = match self.peer_state.get_mut(&peer) {
+            Some(s) => s,
+            None => {
+                return AemOutput::Rejected(AemRejection::OutOfPhase {
+                    frame_kind: FrameKind::PinSketch,
+                    phase: PhaseKind::Idle,
+                });
+            }
+        };
+        let cycle_id = state.current_cycle_id.unwrap_or([0u8; 16]);
+        if self.recently_completed.contains(&(peer, cycle_id)) {
+            return AemOutput::NoChange;
+        }
+        state.phase = SchedulePhase::Idle;
+        state.current_cycle_id = None;
+        state.last_completed_at_ms = Some(now_ms);
+        state.backoff_cascade_index = 0;
+        state.last_failure_reason = None;
+        self.recently_completed.put((peer, cycle_id), ());
+        AemOutput::CycleCompleted { peer, cycle_id }
+    }
+}
+
+fn phase_kind(p: SchedulePhase) -> PhaseKind {
+    match p {
+        SchedulePhase::Idle => PhaseKind::Idle,
+        SchedulePhase::PinSketchInflight => PhaseKind::PinSketchInflight,
+        SchedulePhase::NegentropyInflight => PhaseKind::NegentropyInflight,
+        SchedulePhase::Backoff => PhaseKind::Backoff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn thumb(byte: u8) -> PubkeyThumbprint {
+        let mut a = [0u8; 32];
+        a[0] = byte;
+        PubkeyThumbprint(a)
+    }
+
+    fn me() -> PubkeyThumbprint {
+        thumb(0xAA)
+    }
+
+    fn peer_a() -> PubkeyThumbprint {
+        thumb(0x01)
+    }
+
+    fn peer_b() -> PubkeyThumbprint {
+        thumb(0x02)
+    }
+
+    #[test]
+    fn tick_in_isolation_is_no_change() {
+        let mut e = ReconciliationEngine::new(me());
+        assert_eq!(e.step(AemInput::Tick { now_ms: 0 }, 0), AemOutput::NoChange);
+    }
+
+    #[test]
+    fn new_thumb_schedules_expedited_cycle() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 250,
+            },
+            now,
+        );
+        match out {
+            AemOutput::InitiateExpedited {
+                peer,
+                fire_at_ms,
+                cycle_id: _,
+            } => {
+                assert_eq!(peer, peer_a());
+                assert_eq!(fire_at_ms, now + 250);
+            }
+            other => panic!("expected InitiateExpedited, got {other:?}"),
+        }
+        // State updated.
+        let state = e.peer_state(peer_a()).unwrap();
+        assert_eq!(state.phase, SchedulePhase::PinSketchInflight);
+        assert!(state.current_cycle_id.is_some());
+    }
+
+    #[test]
+    fn new_thumb_coalesces_when_cycle_already_inflight() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now,
+        );
+        // Second observation for the same peer while inflight → no change.
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 300,
+            },
+            now + 50,
+        );
+        assert_eq!(out, AemOutput::NoChange);
+    }
+
+    #[test]
+    fn jitter_below_floor_clamps_to_100() {
+        let mut e = ReconciliationEngine::new(me());
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 10,
+            },
+            1000,
+        );
+        match out {
+            AemOutput::InitiateExpedited { fire_at_ms, .. } => {
+                assert_eq!(fire_at_ms, 1000 + 100);
+            }
+            other => panic!("expected InitiateExpedited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn jitter_above_ceiling_clamps_to_500() {
+        let mut e = ReconciliationEngine::new(me());
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 10_000,
+            },
+            1000,
+        );
+        match out {
+            AemOutput::InitiateExpedited { fire_at_ms, .. } => {
+                assert_eq!(fire_at_ms, 1000 + 500);
+            }
+            other => panic!("expected InitiateExpedited, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinsketch_failure_transitions_to_negentropy_fallback() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        // Now signal a PinSketch failure from peer_a.
+        let out = e.step(
+            AemInput::PinSketchFailure {
+                from: peer_a(),
+                reason: PinSketchFailureReason::CapacityExceeded,
+            },
+            2000,
+        );
+        match out {
+            AemOutput::BeginNegentropyFallback { peer, reason, .. } => {
+                assert_eq!(peer, peer_a());
+                assert_eq!(reason, PinSketchFailureReason::CapacityExceeded);
+            }
+            other => panic!("expected BeginNegentropyFallback, got {other:?}"),
+        }
+        let state = e.peer_state(peer_a()).unwrap();
+        assert_eq!(state.phase, SchedulePhase::NegentropyInflight);
+        assert_eq!(
+            state.last_failure_reason,
+            Some(PinSketchFailureReason::CapacityExceeded),
+        );
+    }
+
+    #[test]
+    fn pinsketch_failure_for_idle_peer_is_rejected_out_of_phase() {
+        let mut e = ReconciliationEngine::new(me());
+        let out = e.step(
+            AemInput::PinSketchFailure {
+                from: peer_a(),
+                reason: PinSketchFailureReason::CapacityExceeded,
+            },
+            1000,
+        );
+        match out {
+            AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::PinSketchFailure,
+                phase: PhaseKind::Idle,
+            }) => {}
+            other => panic!("expected OutOfPhase rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinsketch_received_for_idle_peer_is_rejected_out_of_phase() {
+        let mut e = ReconciliationEngine::new(me());
+        let out = e.step(
+            AemInput::PinSketchReceived {
+                from: peer_a(),
+                sketch_bytes: &[1, 2, 3],
+            },
+            1000,
+        );
+        assert!(matches!(
+            out,
+            AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::PinSketch,
+                phase: PhaseKind::Idle,
+            }),
+        ));
+    }
+
+    #[test]
+    fn negentropy_frame_for_pinsketch_inflight_peer_is_rejected_out_of_phase() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        let out = e.step(
+            AemInput::NegentropyFrame {
+                from: peer_a(),
+                frame: &[],
+            },
+            2000,
+        );
+        match out {
+            AemOutput::Rejected(AemRejection::OutOfPhase {
+                frame_kind: FrameKind::NegentropyFrame,
+                phase: PhaseKind::PinSketchInflight,
+            }) => {}
+            other => panic!("expected OutOfPhase rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn peer_demerit_below_threshold_returns_no_change_and_resets_counter() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        // First demerit above threshold.
+        let _ = e.step(
+            AemInput::PeerDemerit {
+                peer: peer_a(),
+                unreachable_replies_in_window: 60,
+            },
+            2000,
+        );
+        // Now a below-threshold observation: counter resets.
+        let out = e.step(
+            AemInput::PeerDemerit {
+                peer: peer_a(),
+                unreachable_replies_in_window: 10,
+            },
+            3000,
+        );
+        assert_eq!(out, AemOutput::NoChange);
+    }
+
+    #[test]
+    fn peer_demerit_for_unknown_peer_is_rejected() {
+        let mut e = ReconciliationEngine::new(me());
+        let out = e.step(
+            AemInput::PeerDemerit {
+                peer: peer_a(),
+                unreachable_replies_in_window: 100,
+            },
+            1000,
+        );
+        assert_eq!(
+            out,
+            AemOutput::Rejected(AemRejection::UnknownPeerForDemerit),
+        );
+    }
+
+    #[test]
+    fn peer_demerit_sustained_disconnects_at_five_windows() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        // First 4 above-threshold windows: DemeritPeer.
+        for window in 0..(SUSTAINED_DEMERIT_WINDOWS - 1) {
+            let out = e.step(
+                AemInput::PeerDemerit {
+                    peer: peer_a(),
+                    unreachable_replies_in_window: 75,
+                },
+                2000 + window as u64 * 60_000,
+            );
+            assert_eq!(out, AemOutput::DemeritPeer { peer: peer_a() });
+        }
+        // 5th above-threshold window: DisconnectPeer.
+        let out = e.step(
+            AemInput::PeerDemerit {
+                peer: peer_a(),
+                unreachable_replies_in_window: 75,
+            },
+            2000 + 5 * 60_000,
+        );
+        assert_eq!(out, AemOutput::DisconnectPeer { peer: peer_a() });
+    }
+
+    #[test]
+    fn force_complete_cycle_returns_to_idle() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        let out = e.force_complete_cycle(peer_a(), 2000);
+        match out {
+            AemOutput::CycleCompleted { peer, .. } => assert_eq!(peer, peer_a()),
+            other => panic!("expected CycleCompleted, got {other:?}"),
+        }
+        let state = e.peer_state(peer_a()).unwrap();
+        assert_eq!(state.phase, SchedulePhase::Idle);
+        assert!(state.current_cycle_id.is_none());
+        assert_eq!(state.last_completed_at_ms, Some(2000));
+    }
+
+    #[test]
+    fn distinct_peers_get_distinct_state_entries() {
+        let mut e = ReconciliationEngine::new(me());
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            1000,
+        );
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_b(),
+                jitter_ms: 300,
+            },
+            1100,
+        );
+        assert_eq!(e.tracked_peer_count(), 2);
+        assert_eq!(
+            e.peer_state(peer_a()).unwrap().phase,
+            SchedulePhase::PinSketchInflight,
+        );
+        assert_eq!(
+            e.peer_state(peer_b()).unwrap().phase,
+            SchedulePhase::PinSketchInflight,
+        );
+    }
+}

@@ -74,6 +74,7 @@
 extern crate alloc;
 
 pub mod address;
+pub mod aem;
 pub mod capability;
 pub mod cert;
 pub mod clock;

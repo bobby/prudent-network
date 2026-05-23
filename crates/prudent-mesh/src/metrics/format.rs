@@ -267,6 +267,50 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.data_frames_malformed_total(),
     );
 
+    // --- anti-entropy (Phase 2D.0, ADR-0055) ---
+    emit(
+        &mut s,
+        "aem_baseline_cycles_initiated_total",
+        "Anti-entropy baseline reconciliation cycles initiated (30±5s per peer; MESH_ROUTING §6.3).",
+        metrics.aem_baseline_cycles_initiated_total(),
+    );
+    emit(
+        &mut s,
+        "aem_expedited_cycles_initiated_total",
+        "Anti-entropy expedited reconciliation cycles initiated (100–500 ms jittered response to new-thumbprint PeerAdvertisement; ADR-0055 §6.3).",
+        metrics.aem_expedited_cycles_initiated_total(),
+    );
+    emit(
+        &mut s,
+        "aem_pinsketch_decode_failed_total",
+        "PinSketch decode failures signalled by a peer (PinSketchFailure wire artifact received); drives the §6.2 transition to Negentropy fallback.",
+        metrics.aem_pinsketch_decode_failed_total(),
+    );
+    emit(
+        &mut s,
+        "aem_negentropy_fallback_total",
+        "Reconciliation cycles that transitioned from PinSketch to Negentropy fallback per ADR-0055 §6.2.",
+        metrics.aem_negentropy_fallback_total(),
+    );
+    emit(
+        &mut s,
+        "aem_cycles_completed_total",
+        "Reconciliation cycles that completed successfully (PinSketch decoded or Negentropy converged).",
+        metrics.aem_cycles_completed_total(),
+    );
+    emit(
+        &mut s,
+        "aem_out_of_phase_inputs_rejected_total",
+        "Engine inputs rejected as out-of-phase (L11 visibility; e.g., NegentropyFrame for a peer in PinSketchInflight phase).",
+        metrics.aem_out_of_phase_inputs_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "aem_demerit_observed_total",
+        "Peer-demerit observations processed by the engine (placeholder for the full Phase 2D.5 demerit logic).",
+        metrics.aem_demerit_observed_total(),
+    );
+
     s
 }
 

@@ -293,7 +293,7 @@ The membership state Prudent Mesh reconciles between peers is:
 - Range-based hashing with adaptive bucket splitting (per Negentropy v1)
 - Multiple round-trips until reconciled
 
-**Selection rule.** Both peers begin with PinSketch. If PinSketch decoder fails after one exchange, both transition to Negentropy for this reconciliation cycle. Future cycles begin again with PinSketch (the previous failure was a difference spike, not a permanent state).
+**Selection rule.** Both peers begin with PinSketch. If PinSketch decoder fails after one exchange, both transition to Negentropy for this reconciliation cycle. Future cycles begin again with PinSketch (the previous failure was a difference spike, not a permanent state). **The transition is signalled** per ADR-0055: the receiver of a sketch that fails to decode emits an explicit `PinSketchFailure` wire artifact carrying `(reason, cycle_id)`; both sides then drive Negentropy from a known start state. The artifact rides the inter-peer TLS channel (ADR-0049) and inherits per-connection authentication; the project-wide L25 tag `prudent-mesh-aem-pinsketch-failure-v1\0` covers the signing-input shape that a future relayed-delivery revision would consume.
 
 ### 6.3 Schedule
 
@@ -301,7 +301,7 @@ The membership state Prudent Mesh reconciles between peers is:
 |---------|--------|-------|
 | Per-peer, every 30 s ± 5 s jitter | Run anti-entropy if peer's `last_advertised` differs from local view | Steady-state baseline |
 | On peer connect | Immediate anti-entropy cycle | Bootstrap recovery |
-| On receipt of `PeerAdvertisement` referencing unknown thumbprint | Schedule expedited anti-entropy with the advertising peer | Faster propagation of new members |
+| On receipt of `PeerAdvertisement` referencing unknown thumbprint | Schedule expedited anti-entropy with the advertising peer **within a 100–500 ms uniformly-jittered window**; multiple unknown thumbprints from the same peer **coalesce into one expedited cycle** per ADR-0055 | Faster propagation of new members; bursty advertisements don't fan out into a storm |
 | On receipt of admission-layer revocation mutation | Schedule expedited anti-entropy with all peers | Faster revocation propagation |
 | Backoff on PinSketch decode failure | Exponential: 1 m, 2 m, 5 m, 15 m, 30 m max | Per-peer; resets on success |
 
@@ -310,8 +310,8 @@ The membership state Prudent Mesh reconciles between peers is:
 **Cuckoo filter false-positive exploitation.** A malicious peer could advertise a high-false-positive-rate cuckoo filter to trick the local node into forwarding packets that the malicious peer then drops. Mitigations:
 
 - Per-peer cuckoo filter FPR is bounded by the protocol-fixed parameters (1% FPR target, 8 hash entries per bucket)
-- A peer that returns "destination unreachable" for more than 5% of forwarded packets in a 60-second window is **demerited**: its cuckoo filter is treated as suspect, and forwarding decisions prefer alternative neighbours
-- Sustained demerit (>5 minutes) triggers peer disconnection
+- A peer that returns "destination unreachable" for more than 5% of forwarded packets in a 60-second window **per ADR-0055 per-peer sliding window** (NOT per destination IP) is **demerited**: its cuckoo filter is treated as suspect, and forwarding decisions prefer alternative neighbours. The threshold is "≥5% OR ≥50 absolute unreachable replies, whichever fires first"; the absolute count guards against low-volume amplification.
+- Sustained demerit (≥5 consecutive 60-second windows = 5 minutes) triggers peer disconnection via `quinn::Connection::close`. **No admission-VC exemption** per ADR-0055 — admission gates membership, not forwarding behaviour.
 
 **PinSketch reconciliation amplification.** A malicious peer could request reconciliation with a peer holding a much larger set, forcing computation amplification. Mitigations:
 

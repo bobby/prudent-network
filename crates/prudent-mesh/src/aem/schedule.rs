@@ -1,0 +1,79 @@
+//! Per-peer reconciliation-state shapes (Phase 2D.0, ADR-0055).
+//!
+//! The full schedule + exponential-backoff state machine lands in
+//! Phase 2D.4 per `MESH_ROUTING.md §6.3`. Phase 2D.0 ships the type
+//! shapes the engine references; the actual scheduling decisions
+//! (when to fire baseline / expedited / backoff transitions) are
+//! caller-supplied via [`crate::aem::AemInput::Tick`] in 2D.0 and
+//! delegated to a dedicated scheduler in 2D.4.
+
+use prudent_core::identity::PubkeyThumbprint;
+
+use super::transition::PinSketchFailureReason;
+
+/// Reconciliation phase for a single peer.
+///
+/// Drives the engine's "out of phase" rejection logic
+/// ([`crate::aem::error::AemRejection::OutOfPhase`]): inbound
+/// `PinSketchReceived` / `NegentropyFrame` / `PinSketchFailure`
+/// frames are only valid when the corresponding inflight phase
+/// is active.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchedulePhase {
+    /// No reconciliation cycle is in flight for this peer.
+    Idle,
+    /// A PinSketch cycle is in flight; awaiting PinSketch reply OR
+    /// PinSketchFailure signal from the peer.
+    PinSketchInflight,
+    /// A Negentropy cycle is in flight (post-fallback); awaiting
+    /// NegentropyFrame from the peer.
+    NegentropyInflight,
+    /// Most recent cycle failed; cycle is in exponential-backoff
+    /// cooldown. New baseline/expedited ticks are suppressed until
+    /// the cooldown elapses. (Full cooldown timing lives in 2D.4.)
+    Backoff,
+}
+
+/// Per-peer state the engine maintains in its `peer_state` map.
+///
+/// Fields are pub for direct access from the engine; the schedule +
+/// backoff logic in 2D.4 will reshape this into a struct with
+/// invariants — the 2D.0 shape is a minimal placeholder.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerReconciliationState {
+    /// The peer this state corresponds to.
+    pub peer: PubkeyThumbprint,
+    /// Current phase.
+    pub phase: SchedulePhase,
+    /// 16-byte cycle identifier for the most recent in-flight cycle.
+    /// `None` when `phase == Idle`.
+    pub current_cycle_id: Option<[u8; 16]>,
+    /// Wall-clock ms at which the last cycle completed (success OR
+    /// fallback termination).
+    pub last_completed_at_ms: Option<u64>,
+    /// Wall-clock ms at which the engine should fire the next
+    /// baseline cycle. Populated by the schedule layer in 2D.4;
+    /// `None` in 2D.0's placeholder pending caller-driven ticks.
+    pub next_scheduled_at_ms: Option<u64>,
+    /// Number of consecutive backoff cycles since the last
+    /// successful completion (drives the 1/2/5/15/30 min cascade
+    /// per `MESH_ROUTING §6.3`).
+    pub backoff_cascade_index: u8,
+    /// Most recent failure reason, if the current `phase == Backoff`.
+    pub last_failure_reason: Option<PinSketchFailureReason>,
+}
+
+impl PeerReconciliationState {
+    /// Construct an Idle entry for a freshly-tracked peer.
+    pub fn new_idle(peer: PubkeyThumbprint) -> Self {
+        Self {
+            peer,
+            phase: SchedulePhase::Idle,
+            current_cycle_id: None,
+            last_completed_at_ms: None,
+            next_scheduled_at_ms: None,
+            backoff_cascade_index: 0,
+            last_failure_reason: None,
+        }
+    }
+}

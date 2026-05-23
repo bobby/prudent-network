@@ -335,6 +335,15 @@ Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction
 - Rate limits and memory bounds
 - **Gate:** push/pull convergence at 1k nodes under madsim; cuckoo demerit defeats simulated black-hole attacker in <5 min.
 
+**2D sub-batch decomposition** (per the L24 stop-and-report cadence):
+- **2D.0** — ✅ `prudent_mesh::aem` scaffold + ADR-0055 (architecture: §6.2 signalled transition / §6.3 jittered expedited / §6.4 per-peer demerit) + `ReconciliationEngine` state machine skeleton + `PinSketchFailure` wire type in `prudent_core::aem` + new L25 tag + 7 new MeshMetrics aem counters. (ADR-0055)
+- **2D.1** — PinSketch primary-path integration via `minisketch-rs` + 2-node convergence test.
+- **2D.2** — `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors against Hoyte's C++ reference.
+- **2D.3** — Negentropy fallback integration into `aem` + §6.2 transition handshake per ADR-0055.
+- **2D.4** — Schedule + backoff per §6.3 (baseline timer, expedited triggers, per-peer exponential backoff).
+- **2D.5** — Cuckoo-filter FPR demerit + DoS rate limits per §6.4.
+- **2D.6** — 1k-node madsim convergence + cuckoo-demerit gate + Phase 2D close-out.
+
 **2E — Bootstrap**
 - mDNS discovery (`_mesh-routing._udp.local.`)
 - Static bootstrap list

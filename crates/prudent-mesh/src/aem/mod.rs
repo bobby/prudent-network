@@ -1,0 +1,63 @@
+//! Anti-entropy mesh (AEM) — reconciliation engine + DoS-resistance
+//! per `MESH_ROUTING.md §6` (Phase 2D.0, ADR-0055).
+//!
+//! Phase 2D ships in seven sub-batches (per the 2D.0 plan):
+//!
+//! | Sub-batch | Scope | Status |
+//! |-----------|-------|--------|
+//! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton + transition wire types** | **Landed** |
+//! | 2D.1 | PinSketch primary path via `minisketch-rs` | Future |
+//! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | Future |
+//! | 2D.3 | Negentropy fallback integration + §6.2 transition handshake | Future |
+//! | 2D.4 | Schedule + backoff per §6.3 | Future |
+//! | 2D.5 | Cuckoo-filter FPR demerit + DoS rate limits per §6.4 | Future |
+//! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
+//!
+//! # Module layout
+//!
+//! | Submodule | Role |
+//! |-----------|------|
+//! | [`engine`] | Pure `ReconciliationEngine` state machine |
+//! | [`reconciler`] | `Reconciler` trait — the seam PinSketch + Negentropy fill |
+//! | [`schedule`] | `PeerReconciliationState` + `SchedulePhase` |
+//! | [`transition`] | Re-exports of `prudent_core::aem::pinsketch_failure` |
+//! | [`error`] | `AemError` (wire-level) + `AemRejection` (protocol-level) |
+//!
+//! # Discipline
+//!
+//! - **L7** — `MAX_TRACKED_PEERS = 4096` engine-state cap;
+//!   `MAX_RECENTLY_COMPLETED = 1024` LRU cap; per-wire-type
+//!   `MAX_PINSKETCH_FAILURE_PAYLOAD` decode cap.
+//! - **L11** — every silent-drop path is a discriminated variant
+//!   ([`error::AemError`] for wire; [`error::AemRejection`] for
+//!   protocol). Out-of-phase inputs are rejected, not absorbed.
+//! - **L14** — [`reconciler::Reconciler`] trait + supporting types
+//!   land day-one even though PinSketch (2D.1) + Negentropy (2D.3)
+//!   impls follow. Trait shape stable across the phase.
+//! - **L18** — pure state machine; deterministic given inputs.
+//!   Tests under both tokio and madsim CI lanes.
+//! - **L25** — [`transition::pinsketch_failure_signing_input`]
+//!   uses the project-wide-pinned `prudent-mesh-aem-pinsketch-failure-v1`
+//!   domain tag; pinned in
+//!   `prudent_core::codec::domain_separated::tests::project_wide_tag_and_length_prefix_pin`.
+//! - **L26** — engine takes `now_ms: u64` as explicit parameter;
+//!   `jitter_ms` for expedited-cycle scheduling is caller-supplied.
+
+pub mod engine;
+pub mod error;
+pub mod reconciler;
+pub mod schedule;
+pub mod transition;
+
+pub use engine::{
+    AemInput, AemOutput, ReconciliationEngine, DEMERIT_ABSOLUTE_THRESHOLD, MAX_RECENTLY_COMPLETED,
+    MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
+};
+pub use error::{AemError, AemRejection, FrameKind, PhaseKind};
+pub use reconciler::{Reconciler, ReconcilerStep};
+pub use schedule::{PeerReconciliationState, SchedulePhase};
+pub use transition::{
+    pinsketch_failure_signing_input, PinSketchFailure, PinSketchFailureDecodeError,
+    PinSketchFailureReason, MAX_PINSKETCH_FAILURE_PAYLOAD, PINSKETCH_FAILURE_DOMAIN_TAG,
+    PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
+};

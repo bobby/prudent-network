@@ -166,6 +166,7 @@ mod tests {
     /// ```
     #[test]
     fn project_wide_tag_and_length_prefix_pin() {
+        use crate::aem::PINSKETCH_FAILURE_DOMAIN_TAG;
         use crate::cert::TLS_CERT_DELEGATION_DOMAIN_TAG;
         use crate::credentials::capability_delta::CAPABILITY_DELTA_DOMAIN_TAG;
         use crate::credentials::federation_group::FEDERATION_GROUP_DOMAIN_TAG;
@@ -268,6 +269,11 @@ mod tests {
                 TLS_CERT_DELEGATION_DOMAIN_TAG,
                 "prudent-mesh-tls-cert-delegation-v1\0",
                 "05ee54ff3c289f64036032c126fe0ee5e90af0f9114e40fb907c42a4937a13c1",
+            ),
+            (
+                PINSKETCH_FAILURE_DOMAIN_TAG,
+                "prudent-mesh-aem-pinsketch-failure-v1\0",
+                "e89a02c9fec392d1d21a1ae31a0bc68ce474d722306187be825e1e89e2774739",
             ),
         ];
 

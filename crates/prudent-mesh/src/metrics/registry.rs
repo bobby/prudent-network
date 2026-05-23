@@ -184,6 +184,31 @@ pub struct MeshMetrics {
     /// tracks kernel-TUN egress only). Sustained increment suggests
     /// a misbehaving or misconfigured peer sending non-IPv6 payloads.
     data_frames_malformed: AtomicU64,
+
+    // Anti-entropy (aem) counters (Phase 2D.0, ADR-0055).
+    /// Baseline reconciliation cycles initiated by the engine
+    /// (one per 30±5s baseline tick per peer; ADR-0055 §6.3).
+    aem_baseline_cycles_initiated: AtomicU64,
+    /// Expedited reconciliation cycles initiated by the engine
+    /// (response to a new-thumbprint PeerAdvertisement; 100–500 ms
+    /// jittered per ADR-0055 §6.3).
+    aem_expedited_cycles_initiated: AtomicU64,
+    /// PinSketch decode failures signalled by a peer
+    /// (`PinSketchFailure` wire artifact received) — drives the
+    /// §6.2 transition to Negentropy fallback.
+    aem_pinsketch_decode_failed: AtomicU64,
+    /// Reconciliation cycles that transitioned from PinSketch to
+    /// Negentropy fallback per ADR-0055 §6.2.
+    aem_negentropy_fallback: AtomicU64,
+    /// Reconciliation cycles that completed successfully (PinSketch
+    /// decoded or Negentropy converged).
+    aem_cycles_completed: AtomicU64,
+    /// Inputs the engine rejected as out-of-phase (L11 visibility).
+    aem_out_of_phase_inputs_rejected: AtomicU64,
+    /// Peer-demerit observations the engine processed. Placeholder
+    /// for full Phase 2D.5 demerit logic; bumped any time
+    /// `PeerDemerit` is supplied to the engine.
+    aem_demerit_observed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -364,6 +389,40 @@ impl MeshMetrics {
         self.data_frames_malformed.fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- anti-entropy (Phase 2D.0, ADR-0055) --------------------------
+
+    pub fn inc_aem_baseline_cycle_initiated(&self) {
+        self.aem_baseline_cycles_initiated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_expedited_cycle_initiated(&self) {
+        self.aem_expedited_cycles_initiated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_pinsketch_decode_failed(&self) {
+        self.aem_pinsketch_decode_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_negentropy_fallback(&self) {
+        self.aem_negentropy_fallback.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_cycle_completed(&self) {
+        self.aem_cycles_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_out_of_phase_input_rejected(&self) {
+        self.aem_out_of_phase_inputs_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_aem_demerit_observed(&self) {
+        self.aem_demerit_observed.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- getters (alphabetised for the format renderer) ---------------
 
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
@@ -486,6 +545,28 @@ impl MeshMetrics {
     }
     pub fn data_frames_malformed_total(&self) -> u64 {
         self.data_frames_malformed.load(Ordering::Relaxed)
+    }
+    pub fn aem_baseline_cycles_initiated_total(&self) -> u64 {
+        self.aem_baseline_cycles_initiated.load(Ordering::Relaxed)
+    }
+    pub fn aem_expedited_cycles_initiated_total(&self) -> u64 {
+        self.aem_expedited_cycles_initiated.load(Ordering::Relaxed)
+    }
+    pub fn aem_pinsketch_decode_failed_total(&self) -> u64 {
+        self.aem_pinsketch_decode_failed.load(Ordering::Relaxed)
+    }
+    pub fn aem_negentropy_fallback_total(&self) -> u64 {
+        self.aem_negentropy_fallback.load(Ordering::Relaxed)
+    }
+    pub fn aem_cycles_completed_total(&self) -> u64 {
+        self.aem_cycles_completed.load(Ordering::Relaxed)
+    }
+    pub fn aem_out_of_phase_inputs_rejected_total(&self) -> u64 {
+        self.aem_out_of_phase_inputs_rejected
+            .load(Ordering::Relaxed)
+    }
+    pub fn aem_demerit_observed_total(&self) -> u64 {
+        self.aem_demerit_observed.load(Ordering::Relaxed)
     }
 }
 
