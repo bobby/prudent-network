@@ -98,9 +98,7 @@ impl Gf2Field {
     /// over GF(2) using the irreducible polynomial as modulus.
     pub fn inv(&self, x: u64) -> u64 {
         let x = self.mask(x);
-        if x == 0 {
-            return 0;
-        }
+        assert!(x != 0, "multiplicative inverse of zero is undefined");
 
         // The irreducible polynomial is x^b + MODULUS.  We store it as a
         // (b+1)-bit value with the x^b term explicit.
@@ -129,8 +127,8 @@ impl Gf2Field {
                 63 - r.leading_zeros() as i32
             };
             if r_deg_after < new_r_deg_after {
-                std::mem::swap(&mut r, &mut new_r);
-                std::mem::swap(&mut t, &mut new_t);
+                core::mem::swap(&mut r, &mut new_r);
+                core::mem::swap(&mut t, &mut new_t);
             }
         }
 

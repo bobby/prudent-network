@@ -49,6 +49,10 @@ pub const DEFAULT_PINSKETCH_BITS: u32 = 7;
 /// Hard cap: 2^10 = 1,024 elements.
 pub const MAX_PINSKETCH_BITS: u32 = 10;
 
+/// Maximum number of elements that may be inserted in a single
+/// `insert` call (L7 corollary — cap caller-controlled iteration).
+pub const MAX_INSERT_BATCH: usize = 4096;
+
 /// Minisketch implementation selector. Value 0 is the fastest
 /// available implementation for the given bit-width on this
 /// platform; `minisketch-rs` picks it automatically.
@@ -87,8 +91,18 @@ impl PinSketchReconciler {
     }
 
     /// Insert a batch of elements into the local set.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator yields more than [`MAX_INSERT_BATCH`] elements
+    /// (L7 corollary — cap caller-controlled iteration).
     pub fn insert(&mut self, elements: impl IntoIterator<Item = u64>) {
-        self.local_elements.extend(elements);
+        let batch: Vec<u64> = elements.into_iter().take(MAX_INSERT_BATCH + 1).collect();
+        assert!(
+            batch.len() <= MAX_INSERT_BATCH,
+            "insert batch exceeds MAX_INSERT_BATCH ({MAX_INSERT_BATCH})"
+        );
+        self.local_elements.extend(batch);
     }
 
     /// Remove elements from the local set (peer departed, expiry).
@@ -112,8 +126,10 @@ impl PinSketchReconciler {
     /// capacity. Returns `None` if `minisketch` rejects the parameters
     /// (bits out of range, capacity zero).
     ///
-    /// At most `capacity` elements are added; beyond that the sketch
-    /// becomes oversaturated and decode reliability degrades.
+    /// At most `capacity` elements are added; larger local sets are
+    /// silently truncated. This is correct PinSketch behaviour, but
+    /// callers should monitor set growth and raise `bits` before
+    /// truncation becomes frequent (L11 — make silent failures visible).
     fn build_sketch(&self, bits: u32) -> Option<Minisketch> {
         let capacity = 1usize << bits;
         let mut sketch = match Minisketch::try_new(bits, IMPLEMENTATION, capacity) {
@@ -220,6 +236,9 @@ impl Reconciler for PinSketchReconciler {
                 // n = number of differences decoded. 0 means the
                 // sets are identical; >0 means the caller should
                 // apply the differences. Both outcomes are "done."
+                //
+                // TODO(2D.3): surface `out_buf[..n]` to the engine so
+                // the receiver knows which elements to request.
                 let _diff_count = n;
                 ReconcilerStep::Done
             }
@@ -233,12 +252,26 @@ impl Reconciler for PinSketchReconciler {
 /// Infer the sketch bit-width from the length of a serialized
 /// minisketch. The serialized size is `bits * 2^(bits-3)` bytes.
 ///
+/// This formula only holds because `build_sketch` sets
+/// `capacity = 1 << bits`. If that coupling changes, inference
+/// will break and produce `DecodeError` for valid sketches.
+///
 /// Returns `None` if the length doesn't match any valid bit-width
 /// in [0, 64].
 fn infer_bits_from_serialized_len(len: usize) -> Option<u32> {
     for bits in 0..=64u32 {
         let expected = (bits as usize) * (1usize << bits) / 8;
         if expected == len {
+            // Only assert for valid bit-widths (2..=16) where try_new succeeds.
+            if (2..=16).contains(&bits) {
+                debug_assert_eq!(
+                    expected,
+                    Minisketch::try_new(bits, 0, 1usize << bits)
+                        .unwrap()
+                        .serialized_size(),
+                    "serialized_size formula must match build_sketch coupling"
+                );
+            }
             return Some(bits);
         }
         if expected > len {

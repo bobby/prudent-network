@@ -92,3 +92,29 @@ fn merge_symmetric_difference() {
         }
     }
 }
+
+/// Capacity-exceeded decode must fail so the engine can fall back to
+/// Negentropy (the primary PinSketch failure mode).
+#[test]
+fn capacity_exceeded_decode_fails() {
+    let bits = 4u32;
+    let capacity = 4usize;
+    let mut sketch_a = Minisketch::try_new(bits, 0, capacity).unwrap();
+    let mut sketch_b = Minisketch::try_new(bits, 0, capacity).unwrap();
+
+    // Insert 8 disjoint elements into each sketch. The symmetric
+    // difference is 16 elements, far exceeding capacity 4.
+    for i in 1..=8u64 {
+        sketch_a.add(i);
+        sketch_b.add(i + 100);
+    }
+
+    sketch_a.merge(&sketch_b).unwrap();
+
+    let mut decoded = vec![0u64; capacity];
+    let result = sketch_a.decode(&mut decoded);
+    assert!(
+        result.is_err(),
+        "decode should fail when symmetric difference exceeds capacity"
+    );
+}

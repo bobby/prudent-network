@@ -69,7 +69,7 @@ pub fn make_monic(a: &mut [u64], field: &Gf2Field) -> u64 {
 /// Polynomial GCD.  Result is placed in `a`; `b` is cleared.
 pub fn gcd(a: &mut Vec<u64>, b: &mut Vec<u64>, field: &Gf2Field) {
     if a.len() < b.len() {
-        std::mem::swap(a, b);
+        core::mem::swap(a, b);
     }
     while !b.is_empty() {
         if b.len() == 1 {
@@ -79,7 +79,7 @@ pub fn gcd(a: &mut Vec<u64>, b: &mut Vec<u64>, field: &Gf2Field) {
         }
         make_monic(b, field);
         poly_mod(a, b, field);
-        std::mem::swap(a, b);
+        core::mem::swap(a, b);
     }
 }
 
