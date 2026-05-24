@@ -1,0 +1,23 @@
+[package]
+name         = "rbsr"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0 OR MIT"
+publish      = false
+description  = "Range-Based Set Reconciliation — Rust implementation of the Negentropy V1 protocol"
+
+[lib]
+name = "rbsr"
+path = "src/lib.rs"
+
+[dependencies]
+# SHA-256 for fingerprint computation.  Default-features off for no_std.
+sha2 = { version = "0.11.0", default-features = false }
+
+[features]
+default = ["std"]
+std = []
+
+[lints]
+workspace = true

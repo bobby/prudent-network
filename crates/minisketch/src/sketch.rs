@@ -47,7 +47,10 @@ impl Sketch {
     }
 
     pub fn serialize(&self, buf: &mut [u8]) {
-        assert!(buf.len() >= self.serialized_size(), "serialize buffer too small");
+        assert!(
+            buf.len() >= self.serialized_size(),
+            "serialize buffer too small"
+        );
         let mut writer = BitWriter::new(buf.as_mut_ptr());
         for &val in &self.syndromes {
             writer.write(self.field.bits as usize, val);
@@ -56,7 +59,10 @@ impl Sketch {
     }
 
     pub fn deserialize(&mut self, buf: &[u8]) {
-        assert!(buf.len() >= self.serialized_size(), "deserialize buffer too small");
+        assert!(
+            buf.len() >= self.serialized_size(),
+            "deserialize buffer too small"
+        );
         let mut reader = BitReader::new(buf.as_ptr());
         for val in &mut self.syndromes {
             *val = reader.read(self.field.bits as usize);

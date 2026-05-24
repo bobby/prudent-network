@@ -61,7 +61,16 @@ fn round_trip_many_configs() {
 /// range even if the caller (e.g. wire-type decoder) missed it.
 #[test]
 fn bits_out_of_range_rejected() {
-    assert!(Minisketch::try_new(1, 0, 4).is_err(), "bits=1 is below minimum");
-    assert!(Minisketch::try_new(17, 0, 4).is_err(), "bits=17 is above maximum");
-    assert!(Minisketch::try_new(64, 0, 4).is_err(), "bits=64 is above maximum");
+    assert!(
+        Minisketch::try_new(1, 0, 4).is_err(),
+        "bits=1 is below minimum"
+    );
+    assert!(
+        Minisketch::try_new(17, 0, 4).is_err(),
+        "bits=17 is above maximum"
+    );
+    assert!(
+        Minisketch::try_new(64, 0, 4).is_err(),
+        "bits=64 is above maximum"
+    );
 }

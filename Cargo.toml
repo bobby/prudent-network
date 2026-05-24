@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/minisketch",
+    "crates/rbsr",
     "crates/prudent-admission",
     "crates/prudent-conformance",
     "crates/prudent-core",
