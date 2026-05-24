@@ -11,6 +11,12 @@ description  = "Prudent Mesh data-plane runtime: root election state machine + g
 name = "prudent_mesh"
 path = "src/lib.rs"
 
+[features]
+default = []
+# Phase 2E: admission-layer-served bootstrap via DID Document service entry.
+# Pulls in `prudent-admission` + `reqwest` for the HTTP fetch path.
+admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
+
 [dependencies]
 # Wire types + identity + hybrid signing/verify primitives + the
 # project-wide `Clock` trait. ADR-0041 wire types live here; ADR-0042
@@ -83,6 +89,18 @@ quinn        = { workspace = true }
 # across the framing boundary so receivers can hand a zero-copy view
 # of the IPv6 payload into the §3.5 forwarding decision.
 bytes        = { version = "1.10", default-features = false, features = ["std"] }
+# dCBOR deterministic encoding for bootstrap list wire format (L3).
+dcbor        = { workspace = true }
+# Phase 2E: mDNS service discovery (pure Rust, no C deps).
+mdns-sd      = { workspace = true }
+# `hex` is used for debug formatting of thumbprints in bootstrap
+# candidate display.
+hex          = { workspace = true }
+# Phase 2E (feature-gated): admission-layer-served bootstrap via DID
+# Document service entry. Only pulled in when `admission-bootstrap`
+# feature is enabled.
+prudent-admission = { path = "../prudent-admission", optional = true }
+reqwest      = { workspace = true, optional = true }
 
 # Phase 2C.5 (ADR-0052): `prudent_mesh::tun::kernel` wraps `tappers`'
 # `AsyncTun` for the production TUN device on Linux + macOS. Picked

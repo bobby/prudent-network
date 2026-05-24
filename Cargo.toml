@@ -139,6 +139,7 @@ url               = { version = "2", default-features = false }
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
 lru               = { version = "0.12", default-features = false }
 base64            = { version = "0.22", default-features = false, features = ["std"] }
+hex               = { version = "0.4", default-features = false, features = ["std"] }
 # `futures-util` brings `StreamExt` for the bounded-streaming body cap
 # in `transparency::client::refresh_sth` (L7 — enforce
 # MAX_RESPONSE_BYTES *before* the body is fully buffered).
@@ -172,6 +173,8 @@ insta             = { version = "1.47.2", default-features = false, features = [
 thiserror         = { version = "2" }
 serde             = { version = "1", features = ["derive"] }
 serde_bytes       = { version = "0.11" }
+# Phase 2E: mDNS service discovery (pure Rust, no C deps, MIT/Apache-2.0).
+mdns-sd           = { version = "0.19", default-features = false }
 
 # --- Madsim deterministic-runtime integration (LANDED — Phase 0.H / ADR-0007) ---
 #

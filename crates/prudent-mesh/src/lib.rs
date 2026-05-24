@@ -41,6 +41,7 @@
 //!   variants; bounded `seen_sequences` + `recent_epoch_ids` LRU.
 
 pub mod aem;
+pub mod bootstrap;
 pub mod data_plane;
 pub mod metrics;
 pub mod peer;

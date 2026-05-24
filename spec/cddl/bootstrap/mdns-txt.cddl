@@ -1,0 +1,8 @@
+;;; mDNS TXT record for _mesh-routing._udp.local. per MESH_ROUTING.md §5.1
+;;; All values are UTF-8 text strings.
+
+mdns-txt = {
+    "v"     : "1",                      ; wire-format version
+    "thumb" : tstr .size 64,           ; hex-encoded 32-byte thumbprint
+    "net"   : tstr .size 10,           ; hex-encoded 5-byte network GID
+}

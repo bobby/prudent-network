@@ -1,0 +1,16 @@
+;;; BootstrapList wire format per MESH_ROUTING.md §5.2
+;;; dCBOR deterministic encoding (PROTOCOLS §2)
+
+bootstrap-list = {
+    "v"           : uint,             ; format version (currently 1)
+    "network_gid" : bytes .size 5,    ; 40-bit RFC 4193 Global ID
+    "peers"       : [* bootstrap-peer],
+}
+
+bootstrap-peer = {
+    "thumbprint" : bytes .size 32,     ; PubkeyThumbprint
+    "addresses"  : [* address-string], ; 1..8 socket addresses
+    ? "comment"  : tstr .size (1..256),
+}
+
+address-string = tstr

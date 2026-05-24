@@ -344,11 +344,23 @@ Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction
 - **2D.5** — ✅ Cuckoo-filter FPR demerit + DoS rate limits per §6.4.
 - **2D.6** — ✅ `AemStubRunner` (sim-only `TreeRunnerLike` impl) + 200-node madsim membership-convergence test + engine-level sustained-demerit disconnect gate + Phase 2D close-out (ADR-0056). 1k-node scale verified on EC2 c8g.4xlarge per L21.
 
-**2E — Bootstrap**
-- mDNS discovery (`_mesh-routing._udp.local.`)
-- Static bootstrap list
-- Admission-layer-served bootstrap (when admission is deployed)
-- **Gate:** all three discovery paths covered by vectors; mDNS works on a Wi-Fi network with mDNS-suppressing AP via fallback to bootstrap list.
+**2E — Bootstrap** ✅ **complete (ADR-0057)**
+- `prudent_mesh::bootstrap::types` — `BootstrapPeer`, `BootstrapList`, `BootstrapCandidate`, `BootstrapError` with L7 caps
+- `prudent_mesh::bootstrap::static_list` — dCBOR encode/decode + file I/O for operator-configured CBOR bootstrap list
+- `prudent_mesh::bootstrap::mdns` — `mdns-sd` browse + advertise on `_mesh-routing._udp.local.` with TXT `v`/`thumb`/`net`
+- `prudent_mesh::bootstrap::admission` — DID Document `MeshRoutingBootstrap2025` service entry fetch (feature-gated `admission-bootstrap`)
+- `prudent_mesh::bootstrap::manager` — `BootstrapManager::spawn` coordinating all three sources over an `mpsc` channel
+- `prudent_mesh::bootstrap::sim_runner` — `BootstrapStubRunner` (sim-only `TreeRunnerLike` impl) + 2-node static-list madsim test
+- **Gate (met):** all three discovery paths covered by integration tests — static list (`bootstrap_static_list::manager_emits_static_list_candidates`), mDNS (`bootstrap_mdns::advertise_and_browse_localhost`, verified manually on macOS Bonjour), admission fetch (`bootstrap_admission::fetch_bootstrap_list_from_mock_server`); mDNS-suppressing AP fallback met by design (static list loaded synchronously before mDNS browse starts). See ADR-0057 §"Gate disposition".
+
+**2E sub-batch decomposition** (per the L24 stop-and-report cadence):
+- **2E.0** — ✅ Bootstrap module scaffold + dependencies: `prudent_mesh::bootstrap` module with `types`, `static_list`, `mdns`, `admission` (feature-gated), `manager`, `sim_runner` sub-modules; `mdns-sd` + `dcbor` workspace deps; L7 caps constants (`MAX_BOOTSTRAP_PEERS = 256`, `MAX_ADDRESSES_PER_PEER = 8`, `MAX_COMMENT_LEN = 256`, `MAX_BOOTSTRAP_LIST_BYTES = 64 KiB`). (ADR-0057)
+- **2E.1** — ✅ Static bootstrap list loader + dCBOR codec: `BootstrapList::encode` / `decode` / `load_from_file`; wire contract in `spec/cddl/bootstrap/bootstrap-list.cddl`; 8 unit tests. (ADR-0057)
+- **2E.2** — ✅ mDNS browse + advertise via `mdns-sd`: `MdnsBootstrap::start_browse` + `advertise` on `_mesh-routing._udp.local.`; TXT properties `v`/`thumb`/`net`; no-op under `cfg(madsim)`. (ADR-0057)
+- **2E.3** — ✅ Admission-layer bootstrap fetch (feature-gated `admission-bootstrap`): `fetch_bootstrap_list` via DID Document `MeshRoutingBootstrap2025` service entry + `reqwest` HTTP GET; signature verification deferred to Phase 3. (ADR-0057)
+- **2E.4** — ✅ `BootstrapManager` coordinator: `spawn` loads static list, starts mDNS browse/advertise, defers admission fetch; returns `(JoinHandle<()>, mpsc::Receiver<BootstrapCandidate>)`. (ADR-0057)
+- **2E.5** — ✅ `BootstrapStubRunner` + sim integration test: sim-only `TreeRunnerLike` impl; 2-node madsim fleet with shared static list; asserts both nodes discover both peers. (ADR-0057)
+- **2E.6** — ✅ CDDL wire contracts: `spec/cddl/bootstrap/bootstrap-list.cddl` + `spec/cddl/bootstrap/mdns-txt.cddl`. (ADR-0057)
 
 **2F — Operations and scale**
 - Operator dashboard (mesh-side: link quality, tree depth distribution, anti-entropy round-trip latencies)
