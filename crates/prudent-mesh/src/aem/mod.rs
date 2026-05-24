@@ -8,10 +8,10 @@
 //! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton + transition wire types** | **Landed** |
 //! | 2D.1 | PinSketch primary path via `minisketch-rs` | **Landed** |
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
-//! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **This sub-batch** |
+//! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **Landed** |
 //! | **2D.4** | **Schedule + backoff per §6.3** | **Landed** |
 //! | **2D.5** | **Cuckoo-filter FPR demerit + DoS rate limits per §6.4** | **Landed** |
-//! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
+//! | **2D.6** | **1k-node madsim convergence + cuckoo-demerit gate + Phase 2D close-out (ADR-0056)** | **Landed** |
 //!
 //! # Module layout
 //!
@@ -51,6 +51,7 @@ pub mod negentropy_reconciler;
 pub mod pinsketch_reconciler;
 pub mod reconciler;
 pub mod schedule;
+pub mod sim_runner;
 pub mod transition;
 
 pub use cuckoo_filter::{CuckooFilter, CuckooInsertError, ENTRIES_PER_BUCKET, FINGERPRINT_BITS};
