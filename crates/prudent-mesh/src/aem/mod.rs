@@ -9,7 +9,7 @@
 //! | 2D.1 | PinSketch primary path via `minisketch-rs` | **Landed** |
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
 //! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **This sub-batch** |
-//! | 2D.4 | Schedule + backoff per §6.3 | Future |
+//! | **2D.4** | **Schedule + backoff per §6.3** | **Landed** |
 //! | 2D.5 | Cuckoo-filter FPR demerit + DoS rate limits per §6.4 | Future |
 //! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
 //!
@@ -61,7 +61,10 @@ pub use negentropy_reconciler::{
 };
 pub use pinsketch_reconciler::{PinSketchReconciler, DEFAULT_PINSKETCH_BITS};
 pub use reconciler::{Reconciler, ReconcilerStep};
-pub use schedule::{PeerReconciliationState, SchedulePhase};
+pub use schedule::{
+    PeerReconciliationState, SchedulePhase, BACKOFF_CASCADE_MS, BASELINE_INTERVAL_MS,
+    BASELINE_JITTER_MAX_MS,
+};
 pub use transition::{
     pinsketch_failure_signing_input, PinSketch, PinSketchDecodeError, PinSketchFailure,
     PinSketchFailureDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,

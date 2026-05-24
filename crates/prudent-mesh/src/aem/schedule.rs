@@ -1,15 +1,29 @@
-//! Per-peer reconciliation-state shapes (Phase 2D.0, ADR-0055).
+//! Per-peer reconciliation-state shapes (Phase 2D.0 + 2D.4, ADR-0055).
 //!
 //! The full schedule + exponential-backoff state machine lands in
-//! Phase 2D.4 per `MESH_ROUTING.md §6.3`. Phase 2D.0 ships the type
-//! shapes the engine references; the actual scheduling decisions
-//! (when to fire baseline / expedited / backoff transitions) are
-//! caller-supplied via [`crate::aem::AemInput::Tick`] in 2D.0 and
-//! delegated to a dedicated scheduler in 2D.4.
+//! Phase 2D.4 per `MESH_ROUTING.md §6.3`.
 
 use prudent_core::identity::PubkeyThumbprint;
 
 use super::transition::PinSketchFailureReason;
+
+/// Baseline anti-entropy interval per `MESH_ROUTING.md §6.3`.
+pub const BASELINE_INTERVAL_MS: u64 = 30_000;
+
+/// Maximum baseline jitter in milliseconds (±5 s).
+pub const BASELINE_JITTER_MAX_MS: u32 = 5_000;
+
+/// Backoff cascade durations in milliseconds per `MESH_ROUTING.md §6.3`.
+///
+/// Indexed by `backoff_cascade_index` (0-based). Values are
+/// 1 min, 2 min, 5 min, 15 min, 30 min. Index ≥ 5 clamps to 30 min.
+pub const BACKOFF_CASCADE_MS: &[u64] = &[
+    60_000,    // 1 min
+    120_000,   // 2 min
+    300_000,   // 5 min
+    900_000,   // 15 min
+    1_800_000, // 30 min
+];
 
 /// Reconciliation phase for a single peer.
 ///
