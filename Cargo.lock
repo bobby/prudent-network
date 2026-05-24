@@ -3564,6 +3564,7 @@ dependencies = [
  "prudent-sim",
  "quinn",
  "rand_chacha 0.10.0",
+ "rbsr",
  "rcgen",
  "rustls 0.23.40",
  "tappers",

@@ -6,9 +6,9 @@
 //! | Sub-batch | Scope | Status |
 //! |-----------|-------|--------|
 //! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton + transition wire types** | **Landed** |
-//! | 2D.1 | PinSketch primary path via `minisketch-rs` | **This sub-batch** |
-//! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | Future |
-//! | 2D.3 | Negentropy fallback integration + §6.2 transition handshake | Future |
+//! | 2D.1 | PinSketch primary path via `minisketch-rs` | **Landed** |
+//! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
+//! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **This sub-batch** |
 //! | 2D.4 | Schedule + backoff per §6.3 | Future |
 //! | 2D.5 | Cuckoo-filter FPR demerit + DoS rate limits per §6.4 | Future |
 //! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
@@ -45,6 +45,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod negentropy_reconciler;
 pub mod pinsketch_reconciler;
 pub mod reconciler;
 pub mod schedule;
@@ -55,6 +56,9 @@ pub use engine::{
     MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
 };
 pub use error::{AemError, AemRejection, FrameKind, PhaseKind};
+pub use negentropy_reconciler::{
+    NegentropyFailureReason, NegentropyReconciler, MAX_INSERT_BATCH as MAX_NEGENTROPY_INSERT_BATCH,
+};
 pub use pinsketch_reconciler::{PinSketchReconciler, DEFAULT_PINSKETCH_BITS};
 pub use reconciler::{Reconciler, ReconcilerStep};
 pub use schedule::{PeerReconciliationState, SchedulePhase};

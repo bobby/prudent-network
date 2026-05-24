@@ -64,6 +64,17 @@ impl<S: Storage> Reconciler<S> {
         })
     }
 
+    /// Construct a reconciler that is already in initiator mode.
+    ///
+    /// Used by multi-round callers that reconstruct the reconciler
+    /// from saved state between rounds.
+    pub fn for_initiator(storage: S, frame_size_limit: usize) -> Result<Self, Error> {
+        let mut reconciler = Self::new(storage, frame_size_limit)?;
+        reconciler.initiated = true;
+        reconciler.is_initiator = true;
+        Ok(reconciler)
+    }
+
     /// Build the initiator's first message.
     ///
     /// Sets `is_initiator = true`.  Returns the version byte (`0x61`)
