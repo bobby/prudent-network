@@ -67,6 +67,18 @@ pub struct NegentropyReconciler {
     /// Per-peer in-flight reconcilers.  An entry exists from the
     /// first `initiate()` / responder `step_inbound()` until the
     /// cycle returns `Done` or `Failed`.
+    ///
+    /// # SAFETY — sync Mutex in an async context
+    ///
+    /// `std::sync::Mutex` is used because the `Reconciler` trait
+    /// requires `step_inbound` to be synchronous (`&self`). The lock
+    /// is only held for the duration of a single synchronous
+    /// `rbsr::Reconciler` operation — never across an `.await` point.
+    /// Future code MUST NOT add any `.await` inside the critical
+    /// section or deadlock will result.
+    ///
+    /// TODO(2D.6): consider moving per-peer cycle state to the runner
+    /// so the reconciler is truly stateless, matching `PinSketchReconciler`.
     active_cycles: Mutex<BTreeMap<PubkeyThumbprint, rbsr::Reconciler<rbsr::VecStorage>>>,
 }
 

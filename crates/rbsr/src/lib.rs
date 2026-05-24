@@ -74,6 +74,13 @@ pub enum Error {
         /// Actual payload size in bytes.
         bytes: usize,
     },
+    /// Reconciliation exceeded the maximum number of rounds (DoS
+    /// mitigation — an adversarial peer could otherwise force
+    /// unbounded back-and-forth).
+    TooManyRounds {
+        /// Maximum allowed rounds.
+        max: u32,
+    },
 }
 
 impl core::fmt::Display for Error {

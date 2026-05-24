@@ -9,6 +9,7 @@ pub struct Reconciler<S: Storage> {
     frame_size_limit: usize,
     initiated: bool,
     is_initiator: bool,
+    rounds: u32,
 }
 
 /// Outcome of one reconcile step.
@@ -45,6 +46,10 @@ const ID_LIST_THRESHOLD: usize = 16;
 /// Default number of buckets per partition level.
 const BUCKET_COUNT: usize = 16;
 
+/// Maximum rounds before giving up (DoS mitigation). 100 rounds is
+/// far above the expected depth for any realistic set size.
+const MAX_ROUNDS: u32 = 100;
+
 impl<S: Storage> Reconciler<S> {
     /// Construct a new reconciler.
     ///
@@ -61,6 +66,7 @@ impl<S: Storage> Reconciler<S> {
             frame_size_limit,
             initiated: false,
             is_initiator: false,
+            rounds: 0,
         })
     }
 
@@ -73,6 +79,11 @@ impl<S: Storage> Reconciler<S> {
         reconciler.initiated = true;
         reconciler.is_initiator = true;
         Ok(reconciler)
+    }
+
+    /// Current round count.
+    pub fn rounds(&self) -> u32 {
+        self.rounds
     }
 
     /// Build the initiator's first message.
@@ -99,6 +110,11 @@ impl<S: Storage> Reconciler<S> {
             // Responder's first call — mark as started.
             self.initiated = true;
             self.is_initiator = false;
+        }
+
+        self.rounds = self.rounds.saturating_add(1);
+        if self.rounds > MAX_ROUNDS {
+            return Err(Error::TooManyRounds { max: MAX_ROUNDS });
         }
 
         let inbound = Message::decode(msg)?;
@@ -130,7 +146,10 @@ impl<S: Storage> Reconciler<S> {
 
                     // IDs we have that peer doesn't = local_ids - ids
                     // IDs we need = ids - local_ids
-                    // Naïve O(n²) comparison — acceptable for small ranges.
+                    //
+                    // Naïve O(count²) comparison. `count` is capped at
+                    // 1_000 by `OversizedIdList`, so at most ~1 M
+                    // comparisons — acceptable for a single frame.
                     for local_id in &local_ids {
                         if !ids.contains(local_id) {
                             have.push(*local_id);

@@ -10,13 +10,14 @@
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
 //! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **This sub-batch** |
 //! | **2D.4** | **Schedule + backoff per §6.3** | **Landed** |
-//! | 2D.5 | Cuckoo-filter FPR demerit + DoS rate limits per §6.4 | Future |
+//! | **2D.5** | **Cuckoo-filter FPR demerit + DoS rate limits per §6.4** | **This sub-batch** |
 //! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
 //!
 //! # Module layout
 //!
 //! | Submodule | Role |
 //! |-----------|------|
+//! | [`cuckoo_filter`] | Reachability-advertisement cuckoo filter (§6.4) |
 //! | [`engine`] | Pure `ReconciliationEngine` state machine |
 //! | [`reconciler`] | `Reconciler` trait — the seam PinSketch + Negentropy fill |
 //! | [`schedule`] | `PeerReconciliationState` + `SchedulePhase` |
@@ -43,6 +44,7 @@
 //! - **L26** — engine takes `now_ms: u64` as explicit parameter;
 //!   `jitter_ms` for expedited-cycle scheduling is caller-supplied.
 
+pub mod cuckoo_filter;
 pub mod engine;
 pub mod error;
 pub mod negentropy_reconciler;
@@ -54,6 +56,9 @@ pub mod transition;
 pub use engine::{
     AemInput, AemOutput, ReconciliationEngine, DEMERIT_ABSOLUTE_THRESHOLD, MAX_RECENTLY_COMPLETED,
     MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
+};
+pub use cuckoo_filter::{
+    CuckooFilter, CuckooInsertError, ENTRIES_PER_BUCKET, FINGERPRINT_BITS,
 };
 pub use error::{AemError, AemRejection, FrameKind, PhaseKind};
 pub use negentropy_reconciler::{

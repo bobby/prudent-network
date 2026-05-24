@@ -17,7 +17,7 @@ pub const BASELINE_JITTER_MAX_MS: u32 = 5_000;
 ///
 /// Indexed by `backoff_cascade_index` (0-based). Values are
 /// 1 min, 2 min, 5 min, 15 min, 30 min. Index ≥ 5 clamps to 30 min.
-pub const BACKOFF_CASCADE_MS: &[u64] = &[
+pub const BACKOFF_CASCADE_MS: [u64; 5] = [
     60_000,    // 1 min
     120_000,   // 2 min
     300_000,   // 5 min

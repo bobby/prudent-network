@@ -83,8 +83,11 @@ pub enum AemInput<'a> {
     ///
     /// `baseline_jitter_ms` is caller-supplied per L26; clamped to
     /// `0..=BASELINE_JITTER_MAX_MS` by the engine.
+    ///
+    /// `now_ms` is taken from the outer `step(now_ms)` parameter, not
+    /// duplicated here, to prevent caller bugs from passing mismatched
+    /// values.
     Tick {
-        now_ms: u64,
         baseline_jitter_ms: u32,
     },
 
@@ -203,15 +206,27 @@ pub struct ReconciliationEngine {
     /// Sustained-demerit counter per peer. Reset to zero on the
     /// first non-demerit-triggering observation.
     sustained_demerit: BTreeMap<PubkeyThumbprint, u8>,
-    /// Monotonically-increasing cycle counter (cheap source of
-    /// unique cycle IDs for tests; production callers in 2D.4 will
-    /// hand in caller-supplied UUIDv7s).
+    /// Monotonically-increasing cycle counter.
     cycle_id_counter: u64,
+    /// 8-byte nonce mixed into every cycle ID via XOR.  Production
+    /// callers MUST supply a nonzero nonce (e.g. the first 8 bytes of
+    /// a UUIDv7 or a `NonceMaterial` derivation).  The `new()`
+    /// constructor uses all-zeroes for tests; `with_nonce_seed()`
+    /// exists for production.
+    cycle_id_nonce: [u8; 8],
 }
 
 impl ReconciliationEngine {
-    /// Construct a fresh engine.
+    /// Construct a fresh engine (test convenience — zero nonce seed).
     pub fn new(self_thumb: PubkeyThumbprint) -> Self {
+        Self::with_nonce_seed(self_thumb, [0u8; 8])
+    }
+
+    /// Construct an engine with a caller-supplied nonce seed.
+    ///
+    /// `cycle_id_nonce` is XORed into every minted cycle ID so that
+    /// cycle IDs are unpredictable without knowing the nonce.
+    pub fn with_nonce_seed(self_thumb: PubkeyThumbprint, cycle_id_nonce: [u8; 8]) -> Self {
         Self {
             self_thumb,
             peer_state: BTreeMap::new(),
@@ -220,6 +235,7 @@ impl ReconciliationEngine {
             ),
             sustained_demerit: BTreeMap::new(),
             cycle_id_counter: 0,
+            cycle_id_nonce,
         }
     }
 
@@ -241,10 +257,9 @@ impl ReconciliationEngine {
     /// Process one input. Returns the resulting `AemOutput` event.
     pub fn step(&mut self, input: AemInput<'_>, now_ms: u64) -> AemOutput {
         match input {
-            AemInput::Tick {
-                now_ms: tick_now,
-                baseline_jitter_ms,
-            } => self.step_tick(tick_now, baseline_jitter_ms),
+            AemInput::Tick { baseline_jitter_ms } => {
+                self.step_tick(now_ms, baseline_jitter_ms)
+            }
             AemInput::PeerAdvertisementNewThumb { peer, jitter_ms } => {
                 self.step_new_thumb(peer, jitter_ms, now_ms)
             }
@@ -482,24 +497,28 @@ impl ReconciliationEngine {
 
     // --- helpers ----------------------------------------------------
 
-    /// Mint a deterministic-counter-derived cycle ID. Production
-    /// callers in 2D.4 will swap this for caller-supplied UUIDv7s
-    /// from a `NonceMaterial` parameter (L26).
+    /// Mint a cycle ID from `counter XOR nonce`.
+    ///
+    /// The counter is monotonic but the XOR with the nonce makes the
+    /// resulting ID unpredictable to an observer that doesn't know the
+    /// nonce. The remaining 8 bytes are zero (reserved for future
+    /// expansion, e.g. timestamp or additional entropy).
     fn mint_cycle_id(&mut self) -> [u8; 16] {
         self.cycle_id_counter = self.cycle_id_counter.saturating_add(1);
+        let counter = self.cycle_id_counter.to_be_bytes();
         let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&self.cycle_id_counter.to_be_bytes());
+        for i in 0..8 {
+            bytes[i] = counter[i] ^ self.cycle_id_nonce[i];
+        }
         bytes
     }
 
-    /// **Test-only**: mark a peer's current cycle complete. Phase
-    /// 2D.1 / 2D.3 will trigger this from the algorithm layer when
-    /// PinSketch decodes successfully OR Negentropy converges.
-    /// Exposed here so 2D.0's integration test can drive the full
-    /// Idle → … → Completed flow without needing the algorithms.
+    /// Test helper: mark a peer's current cycle complete.
     ///
-    /// Schedules the next baseline at `now_ms + BASELINE_INTERVAL_MS`
-    /// (no jitter in test helper — determinism).
+    /// **DO NOT CALL FROM PRODUCTION CODE.** This exists only to let
+    /// tests drive the Idle → … → Completed flow without needing the
+    /// full algorithm layer.
+    #[doc(hidden)]
     pub fn force_complete_cycle(&mut self, peer: PubkeyThumbprint, now_ms: u64) -> AemOutput {
         let state = match self.peer_state.get_mut(&peer) {
             Some(s) => s,
@@ -524,8 +543,10 @@ impl ReconciliationEngine {
         AemOutput::CycleCompleted { peer, cycle_id }
     }
 
-    /// **Test-only**: mark a peer's current cycle as failed.
-    /// Transitions to `Backoff` with exponential cooldown.
+    /// Test helper: mark a peer's current cycle as failed.
+    ///
+    /// **DO NOT CALL FROM PRODUCTION CODE.**
+    #[doc(hidden)]
     pub fn force_fail_cycle(&mut self, peer: PubkeyThumbprint, now_ms: u64) -> AemOutput {
         let state = match self.peer_state.get_mut(&peer) {
             Some(s) => s,
@@ -594,7 +615,6 @@ mod tests {
         assert_eq!(
             e.step(
                 AemInput::Tick {
-                    now_ms: 0,
                     baseline_jitter_ms: 0
                 },
                 0
@@ -933,10 +953,9 @@ mod tests {
         assert_eq!(
             e.step(
                 AemInput::Tick {
-                    now_ms: now + 500 + BASELINE_INTERVAL_MS - 1,
                     baseline_jitter_ms: 0,
                 },
-                now + 500,
+                now + 500 + BASELINE_INTERVAL_MS - 1,
             ),
             AemOutput::NoChange,
         );
@@ -944,10 +963,9 @@ mod tests {
         // Tick at schedule → InitiateBaseline.
         let out = e.step(
             AemInput::Tick {
-                now_ms: now + 500 + BASELINE_INTERVAL_MS,
-                baseline_jitter_ms: 0,
-            },
-            now + 500,
+                    baseline_jitter_ms: 0,
+                },
+                now + 500 + BASELINE_INTERVAL_MS,
         );
         match out {
             AemOutput::InitiateBaseline { peer, cycle_id: _ } => {
@@ -977,7 +995,6 @@ mod tests {
         assert_eq!(
             e.step(
                 AemInput::Tick {
-                    now_ms: now + 10_000,
                     baseline_jitter_ms: 0,
                 },
                 now + 10_000,
@@ -1008,7 +1025,6 @@ mod tests {
         assert_eq!(
             e.step(
                 AemInput::Tick {
-                    now_ms: scheduled - 1,
                     baseline_jitter_ms: 0,
                 },
                 scheduled - 1,
@@ -1019,10 +1035,9 @@ mod tests {
         // Tick at cooldown expiry → InitiateBaseline.
         let out = e.step(
             AemInput::Tick {
-                now_ms: scheduled,
-                baseline_jitter_ms: 0,
-            },
-            scheduled,
+                    baseline_jitter_ms: 0,
+                },
+                scheduled,
         );
         assert!(
             matches!(out, AemOutput::InitiateBaseline { peer, .. } if peer == peer_a()),
@@ -1102,10 +1117,9 @@ mod tests {
         // Backoff expires, tick fires baseline, fail again.
         let _ = e.step(
             AemInput::Tick {
-                now_ms: t1,
-                baseline_jitter_ms: 0,
-            },
-            t1,
+                    baseline_jitter_ms: 0,
+                },
+                t1,
         );
         let _ = e.force_fail_cycle(peer_a(), t1 + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1119,10 +1133,9 @@ mod tests {
         let t2 = state.next_scheduled_at_ms.unwrap();
         let _ = e.step(
             AemInput::Tick {
-                now_ms: t2,
-                baseline_jitter_ms: 0,
-            },
-            t2,
+                    baseline_jitter_ms: 0,
+                },
+                t2,
         );
         let _ = e.force_fail_cycle(peer_a(), t2 + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1172,10 +1185,9 @@ mod tests {
                 let expiry = state.next_scheduled_at_ms.unwrap();
                 let _ = e.step(
                     AemInput::Tick {
-                        now_ms: expiry,
-                        baseline_jitter_ms: 0,
-                    },
-                    expiry,
+                    baseline_jitter_ms: 0,
+                },
+                expiry,
                 );
             }
         }
@@ -1204,10 +1216,9 @@ mod tests {
             .unwrap();
         let _ = e.step(
             AemInput::Tick {
-                now_ms: t,
-                baseline_jitter_ms: 0,
-            },
-            t,
+                    baseline_jitter_ms: 0,
+                },
+                t,
         );
         let _ = e.force_complete_cycle(peer_a(), t + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1233,10 +1244,9 @@ mod tests {
         let tick_now = now + 500 + BASELINE_INTERVAL_MS;
         let out = e.step(
             AemInput::Tick {
-                now_ms: tick_now,
-                baseline_jitter_ms: 10_000,
-            },
-            tick_now,
+                    baseline_jitter_ms: 10_000,
+                },
+                tick_now,
         );
         assert!(matches!(out, AemOutput::InitiateBaseline { .. }));
         let state = e.peer_state(peer_a()).unwrap();
@@ -1274,10 +1284,9 @@ mod tests {
         // Tick at t=650 should fire peer_b first (earliest).
         let out = e.step(
             AemInput::Tick {
-                now_ms: now + 650,
-                baseline_jitter_ms: 0,
-            },
-            now + 650,
+                    baseline_jitter_ms: 0,
+                },
+                now + 650,
         );
         match out {
             AemOutput::InitiateBaseline { peer, .. } => assert_eq!(peer, peer_b()),
