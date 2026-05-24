@@ -10,7 +10,9 @@
 //! sibling crate.
 
 pub use prudent_core::aem::{
-    pinsketch_failure_signing_input, PinSketchFailure, PinSketchFailureDecodeError,
-    PinSketchFailureReason, MAX_PINSKETCH_FAILURE_PAYLOAD, PINSKETCH_FAILURE_DOMAIN_TAG,
-    PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
+    pinsketch_failure_signing_input, PinSketch, PinSketchDecodeError, PinSketchFailure,
+    PinSketchFailureDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,
+    MAX_PINSKETCH_FAILURE_PAYLOAD, MAX_PINSKETCH_PAYLOAD, MAX_PINSKETCH_SKETCH_BYTES,
+    PINSKETCH_FAILURE_DOMAIN_TAG, PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
+    PINSKETCH_TYPE_TAG,
 };

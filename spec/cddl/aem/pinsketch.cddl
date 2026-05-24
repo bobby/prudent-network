@@ -1,0 +1,19 @@
+; PinSketch wire format — MESH_ROUTING.md §6.1 primary reconciliation path
+; Phase 2D.1, ADR-0055 (engine scaffold) + §6.1 (this artifact)
+;
+; A sender encodes its local membership set as a minisketch sketch and
+; transmits it in this envelope. The receiver deserialises, merges with
+; its own local sketch, and attempts decode. On failure the receiver
+; signals PinSketchFailure (§6.2 / ADR-0055) and both peers transition
+; to the Negentropy fallback for the remainder of the cycle.
+
+pinsketch = {
+  ? "v": uint .eq 1,
+    "type": tstr .eq "pinsketch",
+    ; Capacity expressed as log2 — 2^bits elements. Hard cap 10
+    ; per CLAUDE.md Key Constants (1,024 elements).
+    "bits": uint .le 10,
+    ; Serialized minisketch bytes. Size at bits=7 is 112 bytes;
+    ; at bits=10 is 1,280 bytes. Zero-length only valid at bits=0.
+    "sketch": bstr .size (0..1280),
+}

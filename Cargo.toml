@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/minisketch",
     "crates/prudent-admission",
     "crates/prudent-conformance",
     "crates/prudent-core",
@@ -115,9 +116,6 @@ tokio             = { version = "1.52",   default-features = false, features = [
 # E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency
 sigstore          = { version = "0.13.0", default-features = false }
 
-# F. Set reconciliation
-minisketch-rs     = { version = "0.1.9" }   # vendored; pin to git rev in mesh-routing-aem
-
 # G. DID / VC
 ssi               = { version = "0.16.0", default-features = false, features = ["w3c"] }
 did-web           = { version = "0.5.0",  default-features = false }
@@ -204,3 +202,4 @@ serde_bytes       = { version = "0.11" }
 # 0.2.x is NOT semver-compatible with tokio 1.x, so cargo's patch system
 # refuses the swap. The per-crate target dependency table is the right
 # tool for this kind of compile-time switch.
+

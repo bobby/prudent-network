@@ -67,6 +67,8 @@ ignore = [
     "RUSTSEC-2025-0141",  # bincode (madsim stack)
     "RUSTSEC-2026-0002",  # lru IterMut Stacked Borrows — we don't
                           # call IterMut on the LRU caches.
+    # minisketch-rs build-dependency chain removed in Phase 2D.1
+    # (pure-Rust port eliminates bindgen + C++ wrapper entirely).
 ]
 
 [bans]

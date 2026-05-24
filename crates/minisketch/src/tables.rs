@@ -1,0 +1,158 @@
+/// Basis-vector images for the squaring and half-trace (QRT) linear
+/// transformations in GF(2^b), extracted verbatim from the C++ minisketch
+/// generic field implementations.
+///
+/// For each bit-width `b`, `SQR_BASIS[b][i]` is the image of basis vector
+/// `x^i` (i.e. the element `1 << i`) under the Frobenius endomorphism
+/// `a → a^2`.  `QRT_BASIS[b][i]` is the image under the half-trace, which
+/// solves `x^2 + x = a`.
+///
+/// To compute `sqr(x)` or `qrt(x)` for an arbitrary element, XOR-together
+/// the basis images for every set bit of `x`.  This is a linear operation
+/// over GF(2).
+pub struct BasisTables {
+    pub sqr: &'static [u64],
+    pub qrt: &'static [u64],
+}
+
+pub fn basis_tables(bits: u8) -> Option<BasisTables> {
+    match bits {
+        2 => Some(BasisTables {
+            sqr: &SQR_BASIS_2,
+            qrt: &QRT_BASIS_2,
+        }),
+        3 => Some(BasisTables {
+            sqr: &SQR_BASIS_3,
+            qrt: &QRT_BASIS_3,
+        }),
+        4 => Some(BasisTables {
+            sqr: &SQR_BASIS_4,
+            qrt: &QRT_BASIS_4,
+        }),
+        5 => Some(BasisTables {
+            sqr: &SQR_BASIS_5,
+            qrt: &QRT_BASIS_5,
+        }),
+        6 => Some(BasisTables {
+            sqr: &SQR_BASIS_6,
+            qrt: &QRT_BASIS_6,
+        }),
+        7 => Some(BasisTables {
+            sqr: &SQR_BASIS_7,
+            qrt: &QRT_BASIS_7,
+        }),
+        8 => Some(BasisTables {
+            sqr: &SQR_BASIS_8,
+            qrt: &QRT_BASIS_8,
+        }),
+        9 => Some(BasisTables {
+            sqr: &SQR_BASIS_9,
+            qrt: &QRT_BASIS_9,
+        }),
+        10 => Some(BasisTables {
+            sqr: &SQR_BASIS_10,
+            qrt: &QRT_BASIS_10,
+        }),
+        11 => Some(BasisTables {
+            sqr: &SQR_BASIS_11,
+            qrt: &QRT_BASIS_11,
+        }),
+        12 => Some(BasisTables {
+            sqr: &SQR_BASIS_12,
+            qrt: &QRT_BASIS_12,
+        }),
+        13 => Some(BasisTables {
+            sqr: &SQR_BASIS_13,
+            qrt: &QRT_BASIS_13,
+        }),
+        14 => Some(BasisTables {
+            sqr: &SQR_BASIS_14,
+            qrt: &QRT_BASIS_14,
+        }),
+        15 => Some(BasisTables {
+            sqr: &SQR_BASIS_15,
+            qrt: &QRT_BASIS_15,
+        }),
+        16 => Some(BasisTables {
+            sqr: &SQR_BASIS_16,
+            qrt: &QRT_BASIS_16,
+        }),
+        _ => None,
+    }
+}
+
+const SQR_BASIS_2: [u64; 2] = [0x1, 0x3];
+const QRT_BASIS_2: [u64; 2] = [0x2, 0x0];
+
+const SQR_BASIS_3: [u64; 3] = [0x1, 0x4, 0x6];
+const QRT_BASIS_3: [u64; 3] = [0x0, 0x4, 0x6];
+
+const SQR_BASIS_4: [u64; 4] = [0x1, 0x4, 0x3, 0xc];
+const QRT_BASIS_4: [u64; 4] = [0x6, 0xa, 0x8, 0x0];
+
+const SQR_BASIS_5: [u64; 5] = [0x1, 0x4, 0x10, 0xa, 0xd];
+const QRT_BASIS_5: [u64; 5] = [0x14, 0x8, 0xa, 0x0, 0xe];
+
+const SQR_BASIS_6: [u64; 6] = [0x1, 0x4, 0x10, 0x3, 0xc, 0x30];
+const QRT_BASIS_6: [u64; 6] = [0x3a, 0x26, 0x24, 0x14, 0x20, 0x0];
+
+const SQR_BASIS_7: [u64; 7] = [0x1, 0x4, 0x10, 0x40, 0x6, 0x18, 0x60];
+const QRT_BASIS_7: [u64; 7] = [0x0, 0x14, 0x16, 0x72, 0x12, 0x40, 0x7a];
+
+const SQR_BASIS_8: [u64; 8] = [0x1, 0x4, 0x10, 0x40, 0x1b, 0x6c, 0xab, 0x9a];
+const QRT_BASIS_8: [u64; 8] = [0xbc, 0x2a, 0x28, 0x86, 0x2c, 0xde, 0x8e, 0x0];
+
+const SQR_BASIS_9: [u64; 9] = [0x1, 0x4, 0x10, 0x40, 0x100, 0x6, 0x18, 0x60, 0x180];
+const QRT_BASIS_9: [u64; 9] = [0x0, 0x4e, 0x4c, 0x1aa, 0x48, 0x22, 0x1a2, 0x100, 0x58];
+
+const SQR_BASIS_10: [u64; 10] = [0x1, 0x4, 0x10, 0x40, 0x100, 0x9, 0x24, 0x90, 0x240, 0x112];
+const QRT_BASIS_10: [u64; 10] = [
+    0xec, 0x86, 0x84, 0x30e, 0x80, 0x3c2, 0x306, 0x0, 0x90, 0x296,
+];
+
+const SQR_BASIS_11: [u64; 11] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0xa, 0x28, 0xa0, 0x280, 0x205,
+];
+const QRT_BASIS_11: [u64; 11] = [
+    0x734, 0x48, 0x4a, 0x1de, 0x4e, 0x35e, 0x1d6, 0x200, 0x5e, 0x0, 0x37e,
+];
+
+const SQR_BASIS_12: [u64; 12] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0x9, 0x24, 0x90, 0x240, 0x900, 0x412,
+];
+const QRT_BASIS_12: [u64; 12] = [
+    0x48, 0xc10, 0xc12, 0x208, 0xc16, 0xd82, 0x200, 0x110, 0xc06, 0x0, 0xda2, 0x5a4,
+];
+
+const SQR_BASIS_13: [u64; 13] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0x1000, 0x36, 0xd8, 0x360, 0xd80, 0x161b, 0x185a,
+];
+const QRT_BASIS_13: [u64; 13] = [
+    0xcfc, 0x1500, 0x1502, 0x382, 0x1506, 0x149c, 0x38a, 0x118, 0x1516, 0x0, 0x14bc, 0x100e, 0x3ca,
+];
+
+const SQR_BASIS_14: [u64; 14] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0x1000, 0x21, 0x84, 0x210, 0x840, 0x2100, 0x442, 0x1108,
+];
+const QRT_BASIS_14: [u64; 14] = [
+    0x13f2, 0x206, 0x204, 0x3e06, 0x200, 0x1266, 0x3e0e, 0x114, 0x210, 0x0, 0x1246, 0x2848, 0x3e4e,
+    0x2258,
+];
+
+const SQR_BASIS_15: [u64; 15] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0x1000, 0x4000, 0x6, 0x18, 0x60, 0x180, 0x600, 0x1800,
+    0x6000,
+];
+const QRT_BASIS_15: [u64; 15] = [
+    0x0, 0x114, 0x116, 0x428, 0x112, 0x137a, 0x420, 0x6d62, 0x102, 0x73a, 0x135a, 0x6460, 0x460,
+    0x4000, 0x6de2,
+];
+
+const SQR_BASIS_16: [u64; 16] = [
+    0x1, 0x4, 0x10, 0x40, 0x100, 0x400, 0x1000, 0x4000, 0x2b, 0xac, 0x2b0, 0xac0, 0x2b00, 0xac00,
+    0xb056, 0xc10e,
+];
+const QRT_BASIS_16: [u64; 16] = [
+    0x732, 0x72b8, 0x72ba, 0x7e96, 0x72be, 0x78b2, 0x7e9e, 0x8cba, 0x72ae, 0xfa24, 0x7892, 0x5892,
+    0x7ede, 0xbec6, 0x8c3a, 0x0,
+];

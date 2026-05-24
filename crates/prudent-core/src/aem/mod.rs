@@ -26,9 +26,14 @@
 //!   implement, the schedule + backoff (Phase 2D.4), and the operator
 //!   metrics surface.
 
+pub mod pinsketch;
 pub mod pinsketch_failure;
 pub mod signing_input;
 
+pub use pinsketch::{
+    PinSketch, PinSketchDecodeError, MAX_PINSKETCH_BITS, MAX_PINSKETCH_PAYLOAD,
+    MAX_PINSKETCH_SKETCH_BYTES, PINSKETCH_TYPE_TAG,
+};
 pub use pinsketch_failure::{
     PinSketchFailure, PinSketchFailureDecodeError, PinSketchFailureReason,
     MAX_PINSKETCH_FAILURE_PAYLOAD, PINSKETCH_FAILURE_TYPE_TAG,

@@ -6,7 +6,7 @@
 //! | Sub-batch | Scope | Status |
 //! |-----------|-------|--------|
 //! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton + transition wire types** | **Landed** |
-//! | 2D.1 | PinSketch primary path via `minisketch-rs` | Future |
+//! | 2D.1 | PinSketch primary path via `minisketch-rs` | **This sub-batch** |
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | Future |
 //! | 2D.3 | Negentropy fallback integration + §6.2 transition handshake | Future |
 //! | 2D.4 | Schedule + backoff per §6.3 | Future |
@@ -45,6 +45,7 @@
 
 pub mod engine;
 pub mod error;
+pub mod pinsketch_reconciler;
 pub mod reconciler;
 pub mod schedule;
 pub mod transition;
@@ -54,10 +55,13 @@ pub use engine::{
     MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
 };
 pub use error::{AemError, AemRejection, FrameKind, PhaseKind};
+pub use pinsketch_reconciler::{PinSketchReconciler, DEFAULT_PINSKETCH_BITS};
 pub use reconciler::{Reconciler, ReconcilerStep};
 pub use schedule::{PeerReconciliationState, SchedulePhase};
 pub use transition::{
-    pinsketch_failure_signing_input, PinSketchFailure, PinSketchFailureDecodeError,
-    PinSketchFailureReason, MAX_PINSKETCH_FAILURE_PAYLOAD, PINSKETCH_FAILURE_DOMAIN_TAG,
-    PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
+    pinsketch_failure_signing_input, PinSketch, PinSketchDecodeError, PinSketchFailure,
+    PinSketchFailureDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,
+    MAX_PINSKETCH_FAILURE_PAYLOAD, MAX_PINSKETCH_PAYLOAD, MAX_PINSKETCH_SKETCH_BYTES,
+    PINSKETCH_FAILURE_DOMAIN_TAG, PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
+    PINSKETCH_TYPE_TAG,
 };
