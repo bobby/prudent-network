@@ -218,7 +218,7 @@ pub async fn connect(
     let connecting: Connecting = endpoint.quinn().connect(peer_addr, server_name)?;
     match connecting.await {
         Ok(connection) => {
-            let rtt_ms = connection.stats().path.rtt.as_millis() as u64;
+            let rtt_ms = connection.stats().path.rtt.as_micros() as u64 / 1000;
             endpoint.metrics().record_link_rtt_ms(rtt_ms);
             endpoint.metrics().inc_quic_handshake_succeeded();
             Ok(PeerConnection::from_quinn(connection, endpoint.clone()))
@@ -253,7 +253,7 @@ pub async fn accept(endpoint: &PeerEndpoint) -> Result<Option<PeerConnection>, Q
     };
     match connecting.await {
         Ok(connection) => {
-            let rtt_ms = connection.stats().path.rtt.as_millis() as u64;
+            let rtt_ms = connection.stats().path.rtt.as_micros() as u64 / 1000;
             endpoint.metrics().record_link_rtt_ms(rtt_ms);
             endpoint.metrics().inc_quic_handshake_succeeded();
             Ok(Some(PeerConnection::from_quinn(

@@ -21,9 +21,8 @@
 //! Both are intentionally crate-internal-but-public types: the
 //! runner instantiates them at spawn time; operators compose
 //! `Arc<MeshMetrics>` into their own scrape endpoint or read the
-//! counters directly via the typed getters. No HTTP server is
-//! shipped here — `prudent-admission`'s `metrics::scrape` is one
-//! way to serve them, but the mesh side stays transport-agnostic.
+//! counters directly via the typed getters. The HTTP scrape server
+//! is shipped as `scrape::MeshMetricsServer`.
 
 pub mod detector;
 pub mod format;

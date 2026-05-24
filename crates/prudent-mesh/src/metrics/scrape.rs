@@ -92,7 +92,8 @@ impl MeshMetricsServer {
                 Ok((stream, _peer)) => {
                     let metrics = self.metrics.clone();
                     tokio::spawn(async move {
-                        if handle_connection(stream, metrics.clone()).await.is_err() {
+                        let m = metrics.clone();
+                        if handle_connection(stream, m).await.is_err() {
                             metrics.inc_scrape_error();
                         }
                     });

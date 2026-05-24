@@ -30,11 +30,15 @@ use prudent_sim::topology::random_mesh;
 
 /// Node count for the soak. Override at compile time for EC2 runs:
 /// `RUSTFLAGS="--cfg madsim" SOAK_NODE_COUNT=1000 cargo test ...`
-const SOAK_NODE_COUNT: u32 = 200;
+const SOAK_NODE_COUNT: u32 = option_env!("SOAK_NODE_COUNT")
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(200);
 
 /// Soak duration in virtual seconds. Default 5 minutes for local smoke;
 /// EC2 script overrides to 86400 (24h).
-const SOAK_DURATION_SECS: u64 = 300;
+const SOAK_DURATION_SECS: u64 = option_env!("SOAK_DURATION_SECS")
+    .and_then(|s| s.parse().ok())
+    .unwrap_or(300);
 
 /// Churn interval in virtual seconds: kill one node every 60s (0.1% of
 /// 1000 nodes = 1 node / 1000 per second ≈ 1 node / 60s at N=1000).
@@ -129,7 +133,7 @@ async fn soak_with_packet_loss_and_churn() {
     let churn_interval = Duration::from_secs(CHURN_INTERVAL_SECS);
     let respawn_delay = Duration::from_secs(RESPAWN_DELAY_SECS);
 
-    let soak_start = std::time::Instant::now();
+    let soak_start = tokio::time::Instant::now();
     let mut churn_count = 0u64;
 
     while soak_start.elapsed() < soak_duration {

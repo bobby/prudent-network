@@ -42,6 +42,13 @@ if [[ -z "${AWS_SECURITY_GROUP}" ]]; then
     exit 1
 fi
 
+if [[ "${AMI_ID}" == "ami-0abcdef1234567890" ]]; then
+    echo "ERROR: AMI_ID is the placeholder default."
+    echo "Set it to a valid Amazon Linux 2023 ARM64 AMI for your AWS region."
+    echo "Example: export AMI_ID=ami-xxxxxxxxxxxxxxxxx"
+    exit 1
+fi
+
 if [[ ! -f "${AWS_KEY_PATH}" ]]; then
     echo "ERROR: SSH key not found at ${AWS_KEY_PATH}"
     echo "Generate one with: aws ec2 create-key-pair --key-name ${AWS_KEY_NAME} --query 'KeyMaterial' --output text > ${AWS_KEY_PATH}"
@@ -125,7 +132,7 @@ rsync -az --exclude='target' --exclude='.git' \
 # ------------------------------------------------------------------
 echo "Running ${SOAK_TEST} soak for ${SOAK_DURATION_HOURS}h..."
 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${AWS_KEY_PATH}" "ec2-user@${PUBLIC_IP}" \
-    "cd ~/prudent && source \$HOME/.cargo/env && cargo test --release -p prudent-mesh --test ${SOAK_TEST} -- --ignored --nocapture 2>&1 | tee /tmp/soak-output.log" &
+    "cd ~/prudent && source \$HOME/.cargo/env && SOAK_NODE_COUNT=1000 SOAK_DURATION_SECS=86400 cargo test --release -p prudent-mesh --test ${SOAK_TEST} -- --ignored --nocapture 2>&1 | tee /tmp/soak-output.log" &
 SSH_PID=$!
 
 # ------------------------------------------------------------------
@@ -138,7 +145,7 @@ monitor_memory() {
     while kill -0 "${SSH_PID}" 2>/dev/null; do
         ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i "${AWS_KEY_PATH}" "ec2-user@${PUBLIC_IP}" '
             PID=$(pgrep -f "soak_1k_node" | head -1)
-            if [[ -n "$PID" ]]; then
+            if [[ -n "$PID" && -d /proc/$PID ]]; then
                 RSS=$(awk "/^VmRSS:/ {print \$2}" /proc/$PID/status)
                 HWM=$(awk "/^VmHWM:/ {print \$2}" /proc/$PID/status)
                 SIZE=$(awk "/^VmSize:/ {print \$2}" /proc/$PID/status)
