@@ -310,6 +310,42 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Peer-demerit observations processed by the engine (placeholder for the full Phase 2D.5 demerit logic).",
         metrics.aem_demerit_observed_total(),
     );
+    emit(
+        &mut s,
+        "scrape_errors_total",
+        "Infrastructure failures in the HTTP /metrics scrape server (accept/read/write/timeout errors). 4xx outcomes are NOT counted.",
+        metrics.scrape_errors_total(),
+    );
+
+    // --- link quality (Phase 2F.1) ---
+    emit(
+        &mut s,
+        "link_rtt_samples_total",
+        "Samples of inter-peer RTT collected from QUIC path stats.",
+        metrics.link_rtt_samples_total(),
+    );
+    emit(
+        &mut s,
+        "link_rtt_sum_ms_total",
+        "Sum of RTT samples in milliseconds. Average RTT = sum / samples.",
+        metrics.link_rtt_sum_ms_total(),
+    );
+
+    // --- tree depth (Phase 2F.1) ---
+    emit(
+        &mut s,
+        "tree_depth_current",
+        "Current tree-coordinate depth of this node (updated when self_tree_coord changes).",
+        metrics.tree_depth_current(),
+    );
+
+    // --- aem round-trip latency (Phase 2F.1) ---
+    emit(
+        &mut s,
+        "aem_cycle_duration_ms_sum_total",
+        "Sum of successful reconciliation cycle durations in milliseconds. Paired with aem_cycles_completed_total for average RTT.",
+        metrics.aem_cycle_duration_ms_sum_total(),
+    );
 
     s
 }

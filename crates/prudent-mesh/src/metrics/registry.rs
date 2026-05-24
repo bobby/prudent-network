@@ -209,6 +209,30 @@ pub struct MeshMetrics {
     /// for full Phase 2D.5 demerit logic; bumped any time
     /// `PeerDemerit` is supplied to the engine.
     aem_demerit_observed: AtomicU64,
+
+    // Scrape server errors (Phase 2F.0, ADR-0058).
+    /// Infrastructure-level failures in the HTTP `/metrics` scrape
+    /// server: accept() error, request read timeout, oversized request,
+    /// response write timeout. 4xx outcomes from well-formed requests
+    /// do NOT bump this counter (those are normal HTTP semantics).
+    scrape_errors_total: AtomicU64,
+
+    // Link quality (Phase 2F.1, ADR-0058).
+    /// Samples of inter-peer RTT collected from QUIC path stats.
+    link_rtt_samples_total: AtomicU64,
+    /// Sum of RTT samples in milliseconds. Operators compute average
+    /// RTT = link_rtt_sum_ms_total / link_rtt_samples_total.
+    link_rtt_sum_ms_total: AtomicU64,
+
+    // Tree depth (Phase 2F.1, ADR-0058).
+    /// Current tree-coordinate depth of this node. Updated whenever
+    /// `self_tree_coord` changes. Exposed as a gauge (value = depth).
+    tree_depth_current: AtomicU64,
+
+    // AEM round-trip latency (Phase 2F.1, ADR-0058).
+    /// Sum of successful reconciliation cycle durations in milliseconds.
+    /// Paired with `aem_cycles_completed_total` for average RTT.
+    aem_cycle_duration_ms_sum_total: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -423,6 +447,25 @@ impl MeshMetrics {
         self.aem_demerit_observed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_scrape_error(&self) {
+        self.scrape_errors_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_link_rtt_ms(&self, rtt_ms: u64) {
+        self.link_rtt_samples_total.fetch_add(1, Ordering::Relaxed);
+        self.link_rtt_sum_ms_total
+            .fetch_add(rtt_ms, Ordering::Relaxed);
+    }
+
+    pub fn set_tree_depth(&self, depth: u64) {
+        self.tree_depth_current.store(depth, Ordering::Relaxed);
+    }
+
+    pub fn record_aem_cycle_duration_ms(&self, duration_ms: u64) {
+        self.aem_cycle_duration_ms_sum_total
+            .fetch_add(duration_ms, Ordering::Relaxed);
+    }
+
     // --- getters (alphabetised for the format renderer) ---------------
 
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
@@ -567,6 +610,21 @@ impl MeshMetrics {
     }
     pub fn aem_demerit_observed_total(&self) -> u64 {
         self.aem_demerit_observed.load(Ordering::Relaxed)
+    }
+    pub fn scrape_errors_total(&self) -> u64 {
+        self.scrape_errors_total.load(Ordering::Relaxed)
+    }
+    pub fn link_rtt_samples_total(&self) -> u64 {
+        self.link_rtt_samples_total.load(Ordering::Relaxed)
+    }
+    pub fn link_rtt_sum_ms_total(&self) -> u64 {
+        self.link_rtt_sum_ms_total.load(Ordering::Relaxed)
+    }
+    pub fn tree_depth_current(&self) -> u64 {
+        self.tree_depth_current.load(Ordering::Relaxed)
+    }
+    pub fn aem_cycle_duration_ms_sum_total(&self) -> u64 {
+        self.aem_cycle_duration_ms_sum_total.load(Ordering::Relaxed)
     }
 }
 

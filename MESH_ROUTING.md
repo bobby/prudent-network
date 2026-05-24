@@ -1,6 +1,6 @@
 # Prudent Mesh — Single-Tier Mesh Routing with Proven Primitives
 
-**Status:** Design draft, v0.2
+**Status:** First public draft, v1.0
 **Scope:** One tier (IP-capable links), one address scheme, one routing primitive, one transport
 **Companion documents:** *Prudent Admission* (control plane), *Prudent Protocols* (shared crypto IDs, phasing roadmap)
 

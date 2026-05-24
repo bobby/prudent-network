@@ -471,7 +471,10 @@ async fn handle_engine_output(
             tracing::warn!(?peer, "aem runner: peer demerited (deferred to Phase 3)");
         }
         AemOutput::DisconnectPeer { peer } => {
-            tracing::warn!(?peer, "aem runner: peer disconnect requested (deferred to Phase 3)");
+            tracing::warn!(
+                ?peer,
+                "aem runner: peer disconnect requested (deferred to Phase 3)"
+            );
         }
         AemOutput::Rejected(ref rej) => {
             tracing::trace!(?rej, "aem runner: engine rejected input");

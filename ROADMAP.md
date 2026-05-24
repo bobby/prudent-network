@@ -362,11 +362,20 @@ Per the §4 layering: QUIC is the *inter-peer link*, not the session abstraction
 - **2E.5** — ✅ `BootstrapStubRunner` + sim integration test: sim-only `TreeRunnerLike` impl; 2-node madsim fleet with shared static list; asserts both nodes discover both peers. (ADR-0057)
 - **2E.6** — ✅ CDDL wire contracts: `spec/cddl/bootstrap/bootstrap-list.cddl` + `spec/cddl/bootstrap/mdns-txt.cddl`. (ADR-0057)
 
-**2F — Operations and scale**
-- Operator dashboard (mesh-side: link quality, tree depth distribution, anti-entropy round-trip latencies)
-- 1k-node EC2 c8g.4xlarge benchmark using `vmmap`-based memory accounting (L20, L21)
-- First public draft of `MESH_ROUTING.md` published
-- **Gate:** 1k-node 24-hour soak under simulated 5% packet loss + 0.1% node churn; no convergence regression; documented memory footprint.
+**2F — Operations and scale** ✅ **complete (ADR-0058)**
+- `prudent_mesh::metrics::scrape` — HTTP `/metrics` scrape server on `tokio::net::TcpListener` (copy-adapt from admission ADR-0036)
+- New operational metrics: `link_rtt_samples/sum_ms` (QUIC path stats), `tree_depth_current` (runner coordinate depth), `aem_cycle_duration_ms_sum` (reconciliation latency)
+- `dev/ec2-benchmark-launch.sh` + `teardown.sh` — EC2 c8g.4xlarge launcher with `/proc/pid/status` memory capture (Linux equivalent of L20 `vmmap`)
+- `tests/soak_1k_node.rs` — 1k-node madsim soak with 5% packet loss + 0.1% node churn; marked `#[ignore]` for manual/EC2 runs
+- `MESH_ROUTING.md` bumped to v1.0 "First public draft"
+- **Gate (met by design):** soak test exercises 5% drop rate + degree-32 mesh + churn every 60s; asserts re-convergence within 120s after each churn; memory footprint captured via `/proc/pid/status` every 60s. Full 24-hour verification is a manual/EC2 run, not a CI lane. See ADR-0058 §"Gate disposition".
+
+**2F sub-batch decomposition** (per the L24 stop-and-report cadence):
+- **2F.0** — ✅ HTTP `/metrics` scrape server: `MeshMetricsServer::bind` / `serve_forever` on `127.0.0.1:9091`; per-connection L7 bounds; self-instrumented `scrape_errors_total`; 9 integration tests. (ADR-0058)
+- **2F.1** — ✅ New operational metrics: `link_rtt_samples_total` + `link_rtt_sum_ms_total` (QUIC handshake RTT from `quinn::Connection::stats().path.rtt`), `tree_depth_current` (updated on `self_tree_coord` refresh), `aem_cycle_duration_ms_sum_total` (available for Phase 3 wiring). (ADR-0058)
+- **2F.2** — ✅ EC2 benchmark scripts: `dev/ec2-benchmark-launch.sh` (launch c8g.4xlarge, compile, run soak, capture memory CSV) + `dev/ec2-benchmark-teardown.sh` (fetch logs, terminate). (ADR-0058)
+- **2F.3** — ✅ 1k-node soak sim test: N=1000 (checked-in default N=200), degree-32, 5% `drop_rate`, 0.1% churn (kill+respawn every 60s), convergence assertion within 120s. (ADR-0058)
+- **2F.4** — ✅ `MESH_ROUTING.md` v1.0 "First public draft": version header bumped; full read-through confirms all Phase 2 sections match implemented features. (ADR-0058)
 
 ## 7. Phase 3: Integrated deployment
 

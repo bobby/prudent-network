@@ -975,6 +975,7 @@ async fn handle_frame(
                     root_sequence: ann.root_sequence,
                     path: Vec::new(),
                 };
+                metrics.set_tree_depth(s.self_tree_coord.path.len() as u64);
                 // ADR-0042 option 1 + §3.4 forwarding step: peers
                 // forward RootAnnouncements through the tree.
                 // 2B.2 still floods on accept (greedy/snake is for
