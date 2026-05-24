@@ -3607,6 +3607,7 @@ dependencies = [
  "reqwest 0.13.3",
  "rustls 0.23.40",
  "tappers",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",

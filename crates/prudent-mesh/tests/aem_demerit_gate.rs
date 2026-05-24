@@ -9,7 +9,8 @@
 //! 2. Engine counts this as one sustained-demerit window.
 //! 3. After 5 consecutive windows, engine emits `DisconnectPeer`.
 //!
-//! 5 windows × 60 s = 300 s = 5 min virtual time.
+//! 4 intervals × 60 s = 240 s < 5 min virtual time. The 5th window
+//! triggers DisconnectPeer.
 
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_mesh::aem::{AemInput, AemOutput, ReconciliationEngine, SUSTAINED_DEMERIT_WINDOWS};

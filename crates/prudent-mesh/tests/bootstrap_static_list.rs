@@ -37,12 +37,13 @@ async fn manager_emits_static_list_candidates() {
         ],
     };
 
-    // Write to a temp file.
-    let tmp = std::env::temp_dir().join("prudent-bootstrap-static-test.cbor");
-    std::fs::write(&tmp, list.encode()).expect("write tmp file");
+    // Write to a temp file using tempfile for RAII cleanup and
+    // unique naming (prevents races under parallel test execution).
+    let tmp = tempfile::NamedTempFile::with_suffix(".cbor").expect("create temp file");
+    std::fs::write(tmp.path(), list.encode()).expect("write tmp file");
 
     let config = BootstrapConfig {
-        static_list_path: Some(tmp.clone()),
+        static_list_path: Some(tmp.path().to_path_buf()),
         mdns_enabled: false,
         admission_enabled: false,
     };
@@ -75,5 +76,5 @@ async fn manager_emits_static_list_candidates() {
     // Clean up.
     drop(rx);
     let _ = handle.await;
-    let _ = std::fs::remove_file(&tmp);
+    // `tmp` is deleted automatically by NamedTempFile's Drop.
 }

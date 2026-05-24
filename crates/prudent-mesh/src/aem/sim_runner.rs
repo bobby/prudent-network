@@ -218,6 +218,9 @@ impl TreeRunnerLike for AemStubRunner {
     ) -> Self {
         let mut tick_shutdown_rx = shutdown_rx.resubscribe();
         let state = Arc::new(Mutex::new(AemRunnerState::new(self_thumb)));
+        // `blocking_lock` is safe here because `spawn` is called from
+        // a blocking context in the sim framework (not inside an async
+        // task). Do not copy this pattern into production async code.
         let initial = {
             let s = state.blocking_lock();
             s.snapshot()
@@ -464,10 +467,16 @@ async fn handle_engine_output(
         AemOutput::CycleCompleted { .. } => {
             let _ = snapshot_tx.send(s.snapshot());
         }
+        AemOutput::DemeritPeer { peer } => {
+            tracing::warn!(?peer, "aem runner: peer demerited (deferred to Phase 3)");
+        }
+        AemOutput::DisconnectPeer { peer } => {
+            tracing::warn!(?peer, "aem runner: peer disconnect requested (deferred to Phase 3)");
+        }
         AemOutput::Rejected(ref rej) => {
             tracing::trace!(?rej, "aem runner: engine rejected input");
         }
-        _ => {}
+        AemOutput::NoChange => {}
     }
 }
 

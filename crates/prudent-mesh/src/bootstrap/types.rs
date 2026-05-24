@@ -72,6 +72,10 @@ pub enum BootstrapError {
     #[error("too many addresses for peer: {0} > {MAX_ADDRESSES_PER_PEER}")]
     TooManyAddresses(usize),
 
+    /// Peer has no addresses (minimum 1 required per CDDL).
+    #[error("peer has no addresses")]
+    NoAddresses,
+
     /// Comment string exceeded `MAX_COMMENT_LEN`.
     #[error("comment too long: {0} > {MAX_COMMENT_LEN}")]
     CommentTooLong(usize),
@@ -108,6 +112,9 @@ impl BootstrapPeer {
     /// Validate against L7 caps. Returns `Ok(())` or a discriminated
     /// `BootstrapError`.
     pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.addresses.is_empty() {
+            return Err(BootstrapError::NoAddresses);
+        }
         if self.addresses.len() > MAX_ADDRESSES_PER_PEER {
             return Err(BootstrapError::TooManyAddresses(self.addresses.len()));
         }

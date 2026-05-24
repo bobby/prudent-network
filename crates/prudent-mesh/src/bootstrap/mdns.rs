@@ -36,7 +36,10 @@ impl MdnsBootstrap {
     /// its internal sockets.
     pub fn new() -> Result<Self, BootstrapError> {
         let daemon = ServiceDaemon::new()
-            .map_err(|e| BootstrapError::Decode(format!("mdns daemon init: {e}")))?;
+            .map_err(|e| BootstrapError::Io(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("mdns daemon init: {e}"),
+            )))?;
         Ok(Self {
             daemon: Arc::new(daemon),
         })

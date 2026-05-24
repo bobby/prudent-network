@@ -158,6 +158,7 @@ The Phase 2E gate has two clauses (`ROADMAP §6.3`):
 **Negative.**
 
 - `mdns-sd` is a new workspace dependency (MIT, pure Rust). It increases the build graph by ~10 crates (`socket2`, `if-addrs`, `flume`, etc.). Mitigation: it is well-maintained, has no C deps, and is gated behind the `mdns_enabled` flag at runtime.
+- `reqwest` (and its transitive deps: `hyper`, `h2`, `rustls`, etc.) is pulled in by the `admission-bootstrap` feature. A deployment that does not enable this feature pays zero compile cost for the HTTP stack.
 - The admission-layer fetch test uses a hand-rolled TCP mock rather than `wiremock`. The mock is sufficient for Phase 2E but will be replaced by a `wiremock`-based test in Phase 1A.5.
 
 **Neutral / discipline.**

@@ -73,6 +73,8 @@ fn list_to_map(list: &BootstrapList) -> Map {
     );
     let peers: Vec<Map> = list.peers.iter().map(peer_to_map).collect();
     m.insert("peers", peers);
+    // `dcbor::Map::to_cbor_data()` canonicalises keys in lexicographic order,
+    // so insertion order above does not affect wire bytes (L3).
     m
 }
 

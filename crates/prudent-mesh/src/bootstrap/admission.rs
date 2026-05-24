@@ -31,11 +31,14 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// - `did_uri` — the DID of the Site whose bootstrap list we want.
 /// - `resolver` — a `DidResolver` (reused across calls for caching).
+/// - `client` — a `reqwest::Client` (reused across calls for connection
+///   pooling; callers should build one with the desired TLS config).
 ///
 /// Returns the decoded `BootstrapList` on success.
 pub async fn fetch_bootstrap_list(
     did_uri: &str,
     resolver: &DidResolver,
+    client: &reqwest::Client,
 ) -> Result<BootstrapList, AdmissionBootstrapError> {
     let doc = resolver
         .resolve(did_uri)
@@ -49,12 +52,6 @@ pub async fn fetch_bootstrap_list(
         .ok_or(AdmissionBootstrapError::MissingService)?;
 
     let url = &entry.service_endpoint;
-    let client = reqwest::Client::builder()
-        .timeout(FETCH_TIMEOUT)
-        .https_only(true)
-        .build()
-        .map_err(|e| AdmissionBootstrapError::Http(e.to_string()))?;
-
     let resp = client
         .get(url)
         .send()

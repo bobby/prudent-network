@@ -164,6 +164,8 @@ Two tokio tasks: an event-loop task (processes `TransportEvent` from the mailbox
 
 No `thread_rng`, no `getrandom`, no `SystemTime::now`. Peer selection uses a `ChaCha20Rng` seeded from `peer_select_seed` (derived from the fleet `top_seed`). `now_ms` is computed from a `tokio::time::Instant` anchor captured at spawn time.
 
+`AemStubRunner::spawn` uses `state.blocking_lock()` to take the initial snapshot. This is safe because the sim framework calls `spawn` from a blocking context, not from inside an async task. Do not copy this pattern into production async code.
+
 ### Convergence detection
 
 The test's `await_membership_convergence` helper polls `fleet.snapshot(id).membership` for every node until all sets equal the expected full-fleet set continuously for a stability window. This is orthogonal to `Fleet::await_convergence` (which checks `elected_root` and is designed for tree-routing convergence).

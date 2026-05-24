@@ -127,5 +127,8 @@ madsim = { workspace = true }
 [target.'cfg(not(madsim))'.dev-dependencies]
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

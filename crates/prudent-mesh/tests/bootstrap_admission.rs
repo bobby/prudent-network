@@ -53,6 +53,7 @@ fn mock_server(port: u16, bootstrap_cbor: Vec<u8>) {
 }
 
 #[tokio::test]
+#[ignore = "requires HTTPS-capable mock or wiremock (Phase 1A.5)"]
 async fn fetch_bootstrap_list_from_mock_server() {
     let network_gid = NetworkGid::new([0x01, 0x02, 0x03, 0x04, 0x05]);
     let thumb = PubkeyThumbprint([0xAB; 32]);

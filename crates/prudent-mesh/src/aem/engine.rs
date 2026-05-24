@@ -308,6 +308,9 @@ impl ReconciliationEngine {
                             let elapsed = now_ms.saturating_sub(last);
                             if elapsed < MIN_RECONCILIATION_INTERVAL_MS {
                                 let retry_after = MIN_RECONCILIATION_INTERVAL_MS - elapsed;
+                                let state = self.peer_state.get_mut(&peer).unwrap();
+                                state.next_scheduled_at_ms =
+                                    Some(now_ms.saturating_add(retry_after));
                                 return AemOutput::Rejected(AemRejection::RateLimited {
                                     retry_after_ms: retry_after,
                                 });
@@ -315,6 +318,9 @@ impl ReconciliationEngine {
                         }
                         // 2D.5: session-cap check.
                         if self.inflight_session_count >= MAX_SIMULTANEOUS_SESSIONS {
+                            let state = self.peer_state.get_mut(&peer).unwrap();
+                            state.next_scheduled_at_ms =
+                                Some(now_ms.saturating_add(BASELINE_INTERVAL_MS));
                             return AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap {
                                 cap: MAX_SIMULTANEOUS_SESSIONS,
                             });

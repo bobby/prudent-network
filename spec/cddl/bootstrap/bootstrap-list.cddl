@@ -9,7 +9,7 @@ bootstrap-list = {
 
 bootstrap-peer = {
     "thumbprint" : bytes .size 32,     ; PubkeyThumbprint
-    "addresses"  : [* address-string], ; 1..8 socket addresses
+    "addresses"  : [+ address-string], ; 1..8 socket addresses
     ? "comment"  : tstr .size (1..256),
 }
 

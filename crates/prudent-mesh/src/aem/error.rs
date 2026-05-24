@@ -20,8 +20,6 @@
 
 use thiserror::Error;
 
-use prudent_core::credentials::CredentialError;
-
 use super::transition::PinSketchFailureReason;
 
 /// Wire-level + I/O errors raised by the [`crate::aem`] module (L11).
@@ -34,9 +32,11 @@ pub enum AemError {
     PayloadTooLarge { size: usize, max: usize },
 
     /// The wire artifact failed canonical dCBOR decoding (per
-    /// `prudent_core::codec::cbor`).
+    /// `prudent_core::codec::cbor`). Kept as a free-form string so
+    /// the error surface does not couple to the admission credentials
+    /// module.
     #[error("aem wire decode failed: {0}")]
-    Decode(#[from] CredentialError),
+    Decode(String),
 
     /// The wire artifact's `type` discriminator did not match the
     /// expected value. Surfaces an L11-visible cause rather than

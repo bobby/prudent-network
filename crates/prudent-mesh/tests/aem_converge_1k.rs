@@ -133,7 +133,10 @@ async fn await_membership_convergence(
             true => {
                 if let Some(since) = stable_since {
                     if since.elapsed() >= stability_for {
-                        return Ok(timeout - deadline.duration_since(Instant::now()));
+                        let remaining = deadline
+                            .checked_duration_since(Instant::now())
+                            .unwrap_or(Duration::ZERO);
+                        return Ok(timeout - remaining);
                     }
                 } else {
                     stable_since = Some(Instant::now());
