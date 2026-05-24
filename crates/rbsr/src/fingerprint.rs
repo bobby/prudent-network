@@ -30,7 +30,7 @@ impl Fingerprint {
                 carry = total >> 8;
             }
             // Mod 2^256: the final carry (if any) is intentionally
-        // discarded — the sum wraps naturally.
+            // discarded — the sum wraps naturally.
         }
 
         // 2. Append varint-encoded count.

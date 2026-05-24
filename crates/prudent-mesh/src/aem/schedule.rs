@@ -13,6 +13,10 @@ pub const BASELINE_INTERVAL_MS: u64 = 30_000;
 /// Maximum baseline jitter in milliseconds (±5 s).
 pub const BASELINE_JITTER_MAX_MS: u32 = 5_000;
 
+/// Minimum time between reconciliation attempts with the same peer
+/// per `MESH_ROUTING.md §6.4` (DoS rate limit).
+pub const MIN_RECONCILIATION_INTERVAL_MS: u64 = 30_000;
+
 /// Backoff cascade durations in milliseconds per `MESH_ROUTING.md §6.3`.
 ///
 /// Indexed by `backoff_cascade_index` (0-based). Values are
@@ -75,6 +79,10 @@ pub struct PeerReconciliationState {
     pub backoff_cascade_index: u8,
     /// Most recent failure reason, if the current `phase == Backoff`.
     pub last_failure_reason: Option<PinSketchFailureReason>,
+    /// Wall-clock ms at which the last reconciliation cycle was
+    /// initiated with this peer.  Drives the per-peer 30 s rate
+    /// floor per `MESH_ROUTING.md §6.4`.
+    pub last_reconciliation_attempt_at_ms: Option<u64>,
 }
 
 impl PeerReconciliationState {
@@ -88,6 +96,7 @@ impl PeerReconciliationState {
             next_scheduled_at_ms: None,
             backoff_cascade_index: 0,
             last_failure_reason: None,
+            last_reconciliation_attempt_at_ms: None,
         }
     }
 }

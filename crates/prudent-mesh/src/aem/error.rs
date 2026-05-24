@@ -90,6 +90,20 @@ pub enum AemRejection {
     /// must evict before this input can be re-processed.
     #[error("aem peer-state table at capacity ({cap})")]
     PeerStateAtCapacity { cap: usize },
+
+    /// A reconciliation cycle was requested for a peer less than
+    /// `MIN_RECONCILIATION_INTERVAL_MS` after the last attempt.
+    /// The caller should schedule the next tick for
+    /// `retry_after_ms`.
+    #[error("aem rate limit: peer reconciliation too soon, retry after {retry_after_ms} ms")]
+    RateLimited { retry_after_ms: u64 },
+
+    /// The number of simultaneously-inflight reconciliation
+    /// sessions has reached `MAX_SIMULTANEOUS_SESSIONS`. New
+    /// baseline/expedited cycles are rejected until an existing
+    /// session completes or fails.
+    #[error("aem simultaneous sessions at capacity ({cap})")]
+    SimultaneousSessionsAtCap { cap: usize },
 }
 
 /// Frame-kind discriminator for [`AemRejection::OutOfPhase`].

@@ -10,7 +10,7 @@
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
 //! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **This sub-batch** |
 //! | **2D.4** | **Schedule + backoff per §6.3** | **Landed** |
-//! | **2D.5** | **Cuckoo-filter FPR demerit + DoS rate limits per §6.4** | **This sub-batch** |
+//! | **2D.5** | **Cuckoo-filter FPR demerit + DoS rate limits per §6.4** | **Landed** |
 //! | 2D.6 | 1k-node madsim convergence + Phase 2D close-out | Future |
 //!
 //! # Module layout
@@ -53,12 +53,10 @@ pub mod reconciler;
 pub mod schedule;
 pub mod transition;
 
+pub use cuckoo_filter::{CuckooFilter, CuckooInsertError, ENTRIES_PER_BUCKET, FINGERPRINT_BITS};
 pub use engine::{
     AemInput, AemOutput, ReconciliationEngine, DEMERIT_ABSOLUTE_THRESHOLD, MAX_RECENTLY_COMPLETED,
-    MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
-};
-pub use cuckoo_filter::{
-    CuckooFilter, CuckooInsertError, ENTRIES_PER_BUCKET, FINGERPRINT_BITS,
+    MAX_SIMULTANEOUS_SESSIONS, MAX_TRACKED_PEERS, SUSTAINED_DEMERIT_WINDOWS,
 };
 pub use error::{AemError, AemRejection, FrameKind, PhaseKind};
 pub use negentropy_reconciler::{
@@ -68,7 +66,7 @@ pub use pinsketch_reconciler::{PinSketchReconciler, DEFAULT_PINSKETCH_BITS};
 pub use reconciler::{Reconciler, ReconcilerStep};
 pub use schedule::{
     PeerReconciliationState, SchedulePhase, BACKOFF_CASCADE_MS, BASELINE_INTERVAL_MS,
-    BASELINE_JITTER_MAX_MS,
+    BASELINE_JITTER_MAX_MS, MIN_RECONCILIATION_INTERVAL_MS,
 };
 pub use transition::{
     pinsketch_failure_signing_input, PinSketch, PinSketchDecodeError, PinSketchFailure,

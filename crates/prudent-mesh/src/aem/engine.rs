@@ -30,7 +30,7 @@ use prudent_core::identity::PubkeyThumbprint;
 use super::error::{AemRejection, FrameKind, PhaseKind};
 use super::schedule::{
     PeerReconciliationState, SchedulePhase, BACKOFF_CASCADE_MS, BASELINE_INTERVAL_MS,
-    BASELINE_JITTER_MAX_MS,
+    BASELINE_JITTER_MAX_MS, MIN_RECONCILIATION_INTERVAL_MS,
 };
 use super::transition::PinSketchFailureReason;
 
@@ -68,6 +68,12 @@ pub const DEMERIT_ABSOLUTE_THRESHOLD: u32 = 50;
 /// 5 minutes / 60 seconds = 5 windows.
 pub const SUSTAINED_DEMERIT_WINDOWS: u8 = 5;
 
+/// `MESH_ROUTING.md §6.4` maximum simultaneous anti-entropy sessions.
+///
+/// The engine rejects new baseline/expedited cycles when this many
+/// peers are already in `PinSketchInflight` or `NegentropyInflight`.
+pub const MAX_SIMULTANEOUS_SESSIONS: usize = 1_000;
+
 /// Engine inputs (L11-discriminated).
 ///
 /// The engine consumes one input per `step()` call and returns an
@@ -87,9 +93,7 @@ pub enum AemInput<'a> {
     /// `now_ms` is taken from the outer `step(now_ms)` parameter, not
     /// duplicated here, to prevent caller bugs from passing mismatched
     /// values.
-    Tick {
-        baseline_jitter_ms: u32,
-    },
+    Tick { baseline_jitter_ms: u32 },
 
     /// New thumbprint observed via PeerAdvertisement. Engine
     /// schedules an expedited cycle with the advertising peer per
@@ -214,6 +218,9 @@ pub struct ReconciliationEngine {
     /// constructor uses all-zeroes for tests; `with_nonce_seed()`
     /// exists for production.
     cycle_id_nonce: [u8; 8],
+    /// Number of peers currently in `PinSketchInflight` or
+    /// `NegentropyInflight`.  Guards `MAX_SIMULTANEOUS_SESSIONS`.
+    inflight_session_count: usize,
 }
 
 impl ReconciliationEngine {
@@ -236,6 +243,7 @@ impl ReconciliationEngine {
             sustained_demerit: BTreeMap::new(),
             cycle_id_counter: 0,
             cycle_id_nonce,
+            inflight_session_count: 0,
         }
     }
 
@@ -257,9 +265,7 @@ impl ReconciliationEngine {
     /// Process one input. Returns the resulting `AemOutput` event.
     pub fn step(&mut self, input: AemInput<'_>, now_ms: u64) -> AemOutput {
         match input {
-            AemInput::Tick { baseline_jitter_ms } => {
-                self.step_tick(now_ms, baseline_jitter_ms)
-            }
+            AemInput::Tick { baseline_jitter_ms } => self.step_tick(now_ms, baseline_jitter_ms),
             AemInput::PeerAdvertisementNewThumb { peer, jitter_ms } => {
                 self.step_new_thumb(peer, jitter_ms, now_ms)
             }
@@ -292,14 +298,37 @@ impl ReconciliationEngine {
                 // Read phase immutably, mint cycle ID, then mutate.
                 match self.peer_state.get(&peer).unwrap().phase {
                     SchedulePhase::Idle | SchedulePhase::Backoff => {
+                        // 2D.5: rate-limit check.
+                        if let Some(last) = self
+                            .peer_state
+                            .get(&peer)
+                            .unwrap()
+                            .last_reconciliation_attempt_at_ms
+                        {
+                            let elapsed = now_ms.saturating_sub(last);
+                            if elapsed < MIN_RECONCILIATION_INTERVAL_MS {
+                                let retry_after = MIN_RECONCILIATION_INTERVAL_MS - elapsed;
+                                return AemOutput::Rejected(AemRejection::RateLimited {
+                                    retry_after_ms: retry_after,
+                                });
+                            }
+                        }
+                        // 2D.5: session-cap check.
+                        if self.inflight_session_count >= MAX_SIMULTANEOUS_SESSIONS {
+                            return AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap {
+                                cap: MAX_SIMULTANEOUS_SESSIONS,
+                            });
+                        }
                         let cycle_id = self.mint_cycle_id();
                         let state = self.peer_state.get_mut(&peer).unwrap();
                         state.phase = SchedulePhase::PinSketchInflight;
                         state.current_cycle_id = Some(cycle_id);
+                        state.last_reconciliation_attempt_at_ms = Some(now_ms);
                         let jitter =
                             (baseline_jitter_ms as u64).clamp(0, BASELINE_JITTER_MAX_MS as u64);
                         state.next_scheduled_at_ms =
                             Some(now_ms.saturating_add(BASELINE_INTERVAL_MS + jitter));
+                        self.inflight_session_count += 1;
                         AemOutput::InitiateBaseline { peer, cycle_id }
                     }
                     SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => {
@@ -336,6 +365,28 @@ impl ReconciliationEngine {
             }
         }
 
+        // 2D.5: rate-limit check.
+        if let Some(last) = self
+            .peer_state
+            .get(&peer)
+            .and_then(|s| s.last_reconciliation_attempt_at_ms)
+        {
+            let elapsed = now_ms.saturating_sub(last);
+            if elapsed < MIN_RECONCILIATION_INTERVAL_MS {
+                let retry_after = MIN_RECONCILIATION_INTERVAL_MS - elapsed;
+                return AemOutput::Rejected(AemRejection::RateLimited {
+                    retry_after_ms: retry_after,
+                });
+            }
+        }
+
+        // 2D.5: session-cap check.
+        if self.inflight_session_count >= MAX_SIMULTANEOUS_SESSIONS {
+            return AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap {
+                cap: MAX_SIMULTANEOUS_SESSIONS,
+            });
+        }
+
         // Cap the jitter to the spec range (100..500 ms per
         // ADR-0055). A caller passing a value outside this range
         // gets clamped rather than rejected — the engine prefers
@@ -351,7 +402,9 @@ impl ReconciliationEngine {
             .or_insert_with(|| PeerReconciliationState::new_idle(peer));
         entry.phase = SchedulePhase::PinSketchInflight;
         entry.current_cycle_id = Some(cycle_id);
+        entry.last_reconciliation_attempt_at_ms = Some(now_ms);
         entry.next_scheduled_at_ms = Some(fire_at_ms);
+        self.inflight_session_count += 1;
 
         AemOutput::InitiateExpedited {
             peer,
@@ -456,6 +509,7 @@ impl ReconciliationEngine {
         };
         match state.phase {
             SchedulePhase::NegentropyInflight => {
+                self.inflight_session_count = self.inflight_session_count.saturating_sub(1);
                 let idx = state.backoff_cascade_index as usize;
                 let backoff_ms = BACKOFF_CASCADE_MS
                     .get(idx)
@@ -520,6 +574,11 @@ impl ReconciliationEngine {
     /// full algorithm layer.
     #[doc(hidden)]
     pub fn force_complete_cycle(&mut self, peer: PubkeyThumbprint, now_ms: u64) -> AemOutput {
+        // 2D.5: check phase before mutable borrow.
+        let was_inflight = matches!(
+            self.peer_state.get(&peer).map(|s| s.phase),
+            Some(SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight)
+        );
         let state = match self.peer_state.get_mut(&peer) {
             Some(s) => s,
             None => {
@@ -532,6 +591,9 @@ impl ReconciliationEngine {
         let cycle_id = state.current_cycle_id.unwrap_or([0u8; 16]);
         if self.recently_completed.contains(&(peer, cycle_id)) {
             return AemOutput::NoChange;
+        }
+        if was_inflight {
+            self.inflight_session_count = self.inflight_session_count.saturating_sub(1);
         }
         state.phase = SchedulePhase::Idle;
         state.current_cycle_id = None;
@@ -559,6 +621,7 @@ impl ReconciliationEngine {
         };
         match state.phase {
             SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => {
+                self.inflight_session_count = self.inflight_session_count.saturating_sub(1);
                 let idx = state.backoff_cascade_index as usize;
                 let backoff_ms = BACKOFF_CASCADE_MS
                     .get(idx)
@@ -963,9 +1026,9 @@ mod tests {
         // Tick at schedule → InitiateBaseline.
         let out = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                now + 500 + BASELINE_INTERVAL_MS,
+                baseline_jitter_ms: 0,
+            },
+            now + 500 + BASELINE_INTERVAL_MS,
         );
         match out {
             AemOutput::InitiateBaseline { peer, cycle_id: _ } => {
@@ -1035,9 +1098,9 @@ mod tests {
         // Tick at cooldown expiry → InitiateBaseline.
         let out = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                scheduled,
+                baseline_jitter_ms: 0,
+            },
+            scheduled,
         );
         assert!(
             matches!(out, AemOutput::InitiateBaseline { peer, .. } if peer == peer_a()),
@@ -1117,9 +1180,9 @@ mod tests {
         // Backoff expires, tick fires baseline, fail again.
         let _ = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                t1,
+                baseline_jitter_ms: 0,
+            },
+            t1,
         );
         let _ = e.force_fail_cycle(peer_a(), t1 + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1133,9 +1196,9 @@ mod tests {
         let t2 = state.next_scheduled_at_ms.unwrap();
         let _ = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                t2,
+                baseline_jitter_ms: 0,
+            },
+            t2,
         );
         let _ = e.force_fail_cycle(peer_a(), t2 + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1185,9 +1248,9 @@ mod tests {
                 let expiry = state.next_scheduled_at_ms.unwrap();
                 let _ = e.step(
                     AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                expiry,
+                        baseline_jitter_ms: 0,
+                    },
+                    expiry,
                 );
             }
         }
@@ -1216,9 +1279,9 @@ mod tests {
             .unwrap();
         let _ = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                t,
+                baseline_jitter_ms: 0,
+            },
+            t,
         );
         let _ = e.force_complete_cycle(peer_a(), t + 1_000);
         let state = e.peer_state(peer_a()).unwrap();
@@ -1244,9 +1307,9 @@ mod tests {
         let tick_now = now + 500 + BASELINE_INTERVAL_MS;
         let out = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 10_000,
-                },
-                tick_now,
+                baseline_jitter_ms: 10_000,
+            },
+            tick_now,
         );
         assert!(matches!(out, AemOutput::InitiateBaseline { .. }));
         let state = e.peer_state(peer_a()).unwrap();
@@ -1274,23 +1337,247 @@ mod tests {
         }
 
         // Manually set peer_b's schedule earlier than peer_a's.
+        // Also back-date last_reconciliation_attempt_at_ms so the 30 s
+        // rate limit doesn't block the test.
         if let Some(state) = e.peer_state.get_mut(&peer_b()) {
             state.next_scheduled_at_ms = Some(now + 600);
+            state.last_reconciliation_attempt_at_ms = Some(now - MIN_RECONCILIATION_INTERVAL_MS);
         }
         if let Some(state) = e.peer_state.get_mut(&peer_a()) {
             state.next_scheduled_at_ms = Some(now + 700);
+            state.last_reconciliation_attempt_at_ms = Some(now - MIN_RECONCILIATION_INTERVAL_MS);
         }
 
         // Tick at t=650 should fire peer_b first (earliest).
         let out = e.step(
             AemInput::Tick {
-                    baseline_jitter_ms: 0,
-                },
-                now + 650,
+                baseline_jitter_ms: 0,
+            },
+            now + 650,
         );
         match out {
             AemOutput::InitiateBaseline { peer, .. } => assert_eq!(peer, peer_b()),
             other => panic!("expected InitiateBaseline, got {other:?}"),
+        }
+    }
+
+    // --- 2D.5 rate limit + session cap tests --------------------------
+
+    #[test]
+    fn expedited_cycle_respects_rate_limit() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        // First expedited cycle succeeds.
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now,
+        );
+        assert!(matches!(out, AemOutput::InitiateExpedited { .. }));
+
+        // Complete it.
+        let _ = e.force_complete_cycle(peer_a(), now + 500);
+
+        // Second expedited cycle within 30 s is rate-limited.
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now + 1_000,
+        );
+        assert!(
+            matches!(out, AemOutput::Rejected(AemRejection::RateLimited { .. })),
+            "expected RateLimited, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn tick_respects_rate_limit() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        // Start and complete a cycle.
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now,
+        );
+        let _ = e.force_complete_cycle(peer_a(), now + 500);
+
+        // Set schedule in the past so tick would fire, but rate limit blocks.
+        if let Some(state) = e.peer_state.get_mut(&peer_a()) {
+            state.next_scheduled_at_ms = Some(now + 600);
+        }
+
+        let out = e.step(
+            AemInput::Tick {
+                baseline_jitter_ms: 0,
+            },
+            now + 600,
+        );
+        assert!(
+            matches!(out, AemOutput::Rejected(AemRejection::RateLimited { .. })),
+            "expected RateLimited, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn rate_limit_expires_after_30_seconds() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now,
+        );
+        let _ = e.force_complete_cycle(peer_a(), now + 500);
+
+        // Advance past the 30 s rate-limit window.
+        if let Some(state) = e.peer_state.get_mut(&peer_a()) {
+            state.next_scheduled_at_ms = Some(now + 500 + BASELINE_INTERVAL_MS);
+            state.last_reconciliation_attempt_at_ms = Some(now);
+        }
+
+        let out = e.step(
+            AemInput::Tick {
+                baseline_jitter_ms: 0,
+            },
+            now + 500 + BASELINE_INTERVAL_MS,
+        );
+        // Should succeed because elapsed >= 30_000 ms.
+        assert!(
+            matches!(out, AemOutput::InitiateBaseline { .. }),
+            "expected InitiateBaseline after rate-limit expiry, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn session_cap_rejects_new_cycles() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        // Start MAX_SIMULTANEOUS_SESSIONS cycles without completing.
+        // Use distinct thumbprints (u8 wraps at 256, so spread across
+        // multiple bytes).
+        for i in 0..MAX_SIMULTANEOUS_SESSIONS {
+            let mut a = [0u8; 32];
+            a[0] = (i & 0xFF) as u8;
+            a[1] = ((i >> 8) & 0xFF) as u8;
+            let p = PubkeyThumbprint(a);
+            let out = e.step(
+                AemInput::PeerAdvertisementNewThumb {
+                    peer: p,
+                    jitter_ms: 200,
+                },
+                now,
+            );
+            assert!(
+                matches!(out, AemOutput::InitiateExpedited { .. }),
+                "iteration {i} should succeed"
+            );
+        }
+
+        // One more should be rejected at the session cap.
+        let mut a = [0u8; 32];
+        a[0] = (MAX_SIMULTANEOUS_SESSIONS & 0xFF) as u8;
+        a[1] = ((MAX_SIMULTANEOUS_SESSIONS >> 8) & 0xFF) as u8;
+        let p = PubkeyThumbprint(a);
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: p,
+                jitter_ms: 200,
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                out,
+                AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap { .. })
+            ),
+            "expected SimultaneousSessionsAtCap, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn session_cap_frees_after_completion() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        // Start MAX_SIMULTANEOUS_SESSIONS cycles.
+        let mut peers = Vec::new();
+        for i in 0..MAX_SIMULTANEOUS_SESSIONS {
+            let mut a = [0u8; 32];
+            a[0] = (i & 0xFF) as u8;
+            a[1] = ((i >> 8) & 0xFF) as u8;
+            let p = PubkeyThumbprint(a);
+            peers.push(p);
+            let _ = e.step(
+                AemInput::PeerAdvertisementNewThumb {
+                    peer: p,
+                    jitter_ms: 200,
+                },
+                now,
+            );
+        }
+
+        // Complete the first one.
+        let _ = e.force_complete_cycle(peers[0], now + 500);
+
+        // Now a new peer should succeed.
+        let mut a = [0u8; 32];
+        a[0] = (MAX_SIMULTANEOUS_SESSIONS & 0xFF) as u8;
+        a[1] = ((MAX_SIMULTANEOUS_SESSIONS >> 8) & 0xFF) as u8;
+        let p = PubkeyThumbprint(a);
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: p,
+                jitter_ms: 200,
+            },
+            now + 1_000,
+        );
+        assert!(
+            matches!(out, AemOutput::InitiateExpedited { .. }),
+            "expected InitiateExpedited after freeing a slot, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn rate_limit_retry_after_is_accurate() {
+        let mut e = ReconciliationEngine::new(me());
+        let now = 1_000_000u64;
+
+        let _ = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now,
+        );
+        let _ = e.force_complete_cycle(peer_a(), now + 500);
+
+        // Try again 10_000 ms after completion — elapsed since last
+        // attempt = 10_500 ms, so retry_after = 19_500 ms.
+        let out = e.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_a(),
+                jitter_ms: 200,
+            },
+            now + 500 + 10_000,
+        );
+        match out {
+            AemOutput::Rejected(AemRejection::RateLimited { retry_after_ms }) => {
+                assert_eq!(retry_after_ms, 19_500);
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
         }
     }
 }
