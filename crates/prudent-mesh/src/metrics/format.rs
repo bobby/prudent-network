@@ -71,6 +71,11 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             "rejected_epoch_replay",
             "RootAnnouncements rejected for replay of a recently-seen epoch_id.",
         ),
+        (
+            RootAnnouncementRejectionKind::NotAuthorizedRoot,
+            "rejected_not_authorized",
+            "RootAnnouncements rejected because candidate is not in authorized_roots (V2AdmissionAttested mode, Phase 3C ADR-0061).",
+        ),
     ] {
         emit(
             &mut s,

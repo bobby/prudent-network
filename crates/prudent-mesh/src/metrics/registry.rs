@@ -35,6 +35,9 @@ pub enum RootAnnouncementRejectionKind {
     StaleSequence,
     WorseCandidate,
     EpochIdReplay,
+    /// Phase 3C (ADR-0061): candidate not in `authorized_roots`
+    /// under `ElectionMode::V2AdmissionAttested`.
+    NotAuthorizedRoot,
 }
 
 /// Inter-peer frame family — discriminator for the per-frame-type
@@ -69,6 +72,9 @@ pub struct MeshMetrics {
     root_announcements_rejected_stale_sequence: AtomicU64,
     root_announcements_rejected_worse_candidate: AtomicU64,
     root_announcements_rejected_epoch_replay: AtomicU64,
+    /// Phase 3C (ADR-0061): rejections from `authorized_roots`
+    /// check in `V2AdmissionAttested` mode (L11 visibility).
+    root_announcements_rejected_not_authorized: AtomicU64,
     /// Counts how many times the per-root accept-and-flood
     /// rate-limit (`MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`, ADR-0042
     /// §Implementation notes) suppressed a fanout flood.
@@ -329,6 +335,9 @@ impl MeshMetrics {
             RootAnnouncementRejectionKind::EpochIdReplay => {
                 &self.root_announcements_rejected_epoch_replay
             }
+            RootAnnouncementRejectionKind::NotAuthorizedRoot => {
+                &self.root_announcements_rejected_not_authorized
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -584,6 +593,9 @@ impl MeshMetrics {
             }
             RootAnnouncementRejectionKind::EpochIdReplay => {
                 &self.root_announcements_rejected_epoch_replay
+            }
+            RootAnnouncementRejectionKind::NotAuthorizedRoot => {
+                &self.root_announcements_rejected_not_authorized
             }
         };
         counter.load(Ordering::Relaxed)

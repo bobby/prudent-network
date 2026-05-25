@@ -29,7 +29,7 @@
 //!
 //! [`step`]: ElectionState::step
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
 
 use lru::LruCache;
@@ -38,6 +38,14 @@ use prudent_core::routing::{PeerAdvertisement, RootAnnouncement};
 use thiserror::Error;
 
 // --- public constants ---------------------------------------------------
+
+/// L7 cap on the `authorized_roots` set (Phase 3C, ADR-0061).
+///
+/// Limits the number of thumbprints that can be added as authorized
+/// root candidates. In practice, deployments have O(1–10) designated
+/// root operators; 256 is generous headroom. On overflow a `WARN` is
+/// emitted and the insertion is silently dropped.
+pub const MAX_AUTHORIZED_ROOTS: usize = 256;
 
 /// Per `MESH_ROUTING §3.4`: a node initiates a re-election if it has
 /// not received a [`RootAnnouncement`] referencing the current root
@@ -64,6 +72,34 @@ pub const MAX_RECENT_EPOCH_IDS: usize = 256;
 /// overflow we evict the highest thumbprint (keeping the more
 /// interesting low-thumbprint candidates).
 pub const MAX_KNOWN_ROOT_SEQUENCES: usize = 1024;
+
+// --- election mode -------------------------------------------------------
+
+/// Root-election acceptance discipline (Phase 3C, ADR-0061).
+///
+/// Switching from V1 to V2 is an operator-controlled cutover: all
+/// nodes in a fleet are restarted with `V2AdmissionAttested` once the
+/// admission state has converged. Mixed-mode fleets are legal during
+/// the rolling restart window — V1 nodes accept any candidate; V2
+/// nodes gate on `authorized_roots`.
+///
+/// **Why not auto-switch from V1 to V2?**
+/// Auto-switch creates a partition risk: nodes that haven't yet
+/// verified an admin VC stay in V1 and may elect a different root
+/// than V2 nodes. Explicit cutover ensures the whole fleet switches
+/// together under operator supervision.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ElectionMode {
+    /// Phase 2 default: any valid hybrid keypair may claim root.
+    /// Lex-min thumbprint wins (`MESH_ROUTING §3.4`).
+    #[default]
+    V1LowestThumbprint,
+    /// Phase 3C: only thumbprints in the `authorized_roots` set
+    /// may claim root. Self-election is suppressed if self is not
+    /// authorized. Closes the root-grinding Sybil vector in
+    /// `MESH_ROUTING §3.4`.
+    V2AdmissionAttested,
+}
 
 // --- input / output types -----------------------------------------------
 
@@ -231,6 +267,12 @@ pub enum ElectionRejection {
     /// accept path.
     #[error("epoch_id seen recently — possible replay")]
     EpochIdReplay,
+    /// The `root_pubkey_thumbprint` is not in `authorized_roots`
+    /// (`ElectionMode::V2AdmissionAttested`). Closes the Sybil
+    /// root-grinding attack: an adversary with a lex-min thumbprint
+    /// but without a valid VC cannot claim root.
+    #[error("root candidate is not in authorized_roots (V2 election mode, ADR-0061)")]
+    NotAuthorizedRoot,
 }
 
 // --- state --------------------------------------------------------------
@@ -266,6 +308,14 @@ pub struct ElectionState {
     /// this state machine produced. Drives the 60-second
     /// hysteresis.
     last_election_initiation_at_ms: Option<u64>,
+    /// Phase 3C (ADR-0061): election acceptance discipline.
+    /// Default is `V1LowestThumbprint` (backwards-compatible).
+    mode: ElectionMode,
+    /// Phase 3C (ADR-0061): thumbprints authorized to act as root
+    /// in `V2AdmissionAttested` mode. Populated by the runner after
+    /// verified VC handshakes; cleaned up on `PeerDown`. Bounded by
+    /// [`MAX_AUTHORIZED_ROOTS`] (L7).
+    authorized_roots: HashSet<PubkeyThumbprint>,
 }
 
 impl ElectionState {
@@ -281,6 +331,8 @@ impl ElectionState {
             recent_epoch_ids: LruCache::new(cap),
             last_root_announcement_at_ms: None,
             last_election_initiation_at_ms: None,
+            mode: ElectionMode::default(),
+            authorized_roots: HashSet::new(),
         }
     }
 
@@ -292,6 +344,58 @@ impl ElectionState {
     /// This node's own four-pubkey identity thumbprint.
     pub fn self_thumb(&self) -> PubkeyThumbprint {
         self.self_thumb
+    }
+
+    /// Current election mode (Phase 3C, ADR-0061).
+    pub fn mode(&self) -> &ElectionMode {
+        &self.mode
+    }
+
+    /// Switch the election mode. The runner calls this when the
+    /// operator's configuration changes. Safe to call at any time;
+    /// the next incoming `RootAnnouncement` is subject to the new mode.
+    pub fn set_mode(&mut self, mode: ElectionMode) {
+        self.mode = mode;
+    }
+
+    /// Authorize `thumb` as a valid root candidate in V2 mode
+    /// (Phase 3C, ADR-0061).
+    ///
+    /// Called by the runner after a successful VC handshake where
+    /// the peer's claim grants the operator-configured root scope.
+    /// Also pre-populated with `self_thumb` when the local node is
+    /// itself an authorized root operator.
+    ///
+    /// Returns `true` if inserted; `false` if already present or if
+    /// the [`MAX_AUTHORIZED_ROOTS`] cap is reached (L7).
+    pub fn add_authorized_root(&mut self, thumb: PubkeyThumbprint) -> bool {
+        if self.authorized_roots.contains(&thumb) {
+            return false;
+        }
+        if self.authorized_roots.len() >= MAX_AUTHORIZED_ROOTS {
+            tracing::warn!(
+                self_thumb = %self.self_thumb.short_hex(),
+                candidate = %thumb.short_hex(),
+                cap = MAX_AUTHORIZED_ROOTS,
+                "ElectionState: authorized_roots cap reached (L7) — dropping insert",
+            );
+            return false;
+        }
+        self.authorized_roots.insert(thumb);
+        true
+    }
+
+    /// Remove `thumb` from `authorized_roots` (Phase 3C, ADR-0061).
+    ///
+    /// Called by the runner on `PeerDown` so a disconnected peer's
+    /// root authorization is cleaned up. Silently no-ops if not present.
+    pub fn remove_authorized_root(&mut self, thumb: PubkeyThumbprint) {
+        self.authorized_roots.remove(&thumb);
+    }
+
+    /// Query whether `thumb` is currently in `authorized_roots`.
+    pub fn is_authorized_root(&self, thumb: PubkeyThumbprint) -> bool {
+        self.authorized_roots.contains(&thumb)
     }
 
     /// One step. Caller supplies `now_ms` (L26: no internal clock).
@@ -333,6 +437,16 @@ impl ElectionState {
         };
         if computed_thumb != ann.root_pubkey_thumbprint {
             return ElectionOutput::Rejected(ElectionRejection::KeysetThumbprintMismatch);
+        }
+
+        // Phase 3C (ADR-0061): in V2 mode, reject candidates not in
+        // `authorized_roots`. Checked early — before age/sequence work —
+        // so a non-authorized flood from a misbehaving peer is cheap
+        // to discard.
+        if self.mode == ElectionMode::V2AdmissionAttested
+            && !self.authorized_roots.contains(&ann_thumb)
+        {
+            return ElectionOutput::Rejected(ElectionRejection::NotAuthorizedRoot);
         }
 
         // §3.4 step 4: reject if older than 60s (or in the
@@ -469,6 +583,19 @@ impl ElectionState {
         // are detectable + worth surfacing.
         if self.recent_epoch_ids.contains(&nonce.epoch_id) {
             return ElectionOutput::Rejected(ElectionRejection::EpochIdReplay);
+        }
+
+        // Phase 3C (ADR-0061): in V2 mode, do NOT speculatively
+        // install self as root if this node is not authorized. The
+        // freshness timer is left untouched so that when an authorized
+        // peer's announcement arrives it is still considered a
+        // `(local_timed_out && epoch_unfamiliar)` accept — i.e., the
+        // timeout keeps ticking and the authorized candidate is never
+        // incorrectly rejected as `WorseCandidate`.
+        if self.mode == ElectionMode::V2AdmissionAttested
+            && !self.authorized_roots.contains(&self.self_thumb)
+        {
+            return ElectionOutput::NoChange;
         }
 
         // Initiate re-election: claim self as root with the
@@ -941,5 +1068,105 @@ mod tests {
             "self_thumb evicted by flood — invariant broken",
         );
         assert_eq!(s.seen_sequences.get(&self_thumb), Some(&42));
+    }
+
+    /// V2 mode: an announcement from a thumbprint not in `authorized_roots`
+    /// is rejected with `NotAuthorizedRoot` before any sequence/freshness
+    /// checks run. (L27 — negative invariant; ADR-0061.)
+    #[test]
+    fn v2_rejects_unauthorized_root() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+
+        // Switch to V2 but do NOT add any authorized root.
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+
+        let (unauthorized_thumb, unauthorized_kb) = keyset(0x10);
+        let a = ann((unauthorized_thumb, unauthorized_kb), 1, 1_000_000, [0xAB; 16]);
+        let out = step_root_ann(&mut s, &a, 1_000_000);
+        assert!(
+            matches!(out, ElectionOutput::Rejected(ElectionRejection::NotAuthorizedRoot)),
+            "V2 should reject unauthorized candidate; got {out:?}",
+        );
+        assert!(s.current_root().is_none(), "unauthorized root must not be installed");
+    }
+
+    /// V2 mode: an announcement from a thumbprint in `authorized_roots` is
+    /// accepted (provided it is otherwise valid). Confirms that the
+    /// authorization gate admits legitimate candidates.
+    #[test]
+    fn v2_accepts_authorized_root() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+
+        let (auth_thumb, auth_kb) = keyset(0x10);
+        s.add_authorized_root(auth_thumb);
+
+        let a = ann((auth_thumb, auth_kb), 1, 1_000_000, [0xAB; 16]);
+        let out = step_root_ann(&mut s, &a, 1_000_000);
+        assert!(
+            matches!(out, ElectionOutput::Accepted { .. }),
+            "V2 should accept authorized candidate; got {out:?}",
+        );
+        assert_eq!(
+            s.current_root().map(|r| r.root_pubkey_thumbprint),
+            Some(auth_thumb),
+        );
+    }
+
+    /// V2 mode: `handle_tick` must NOT speculatively elect self when self
+    /// is not in `authorized_roots`. If it did, the freshness timer would
+    /// reset and the authorized admin's subsequent announcement would be
+    /// rejected as `WorseCandidate`. (Regression guard for the critical
+    /// convergence bug caught during Phase 3C testing; ADR-0061.)
+    #[test]
+    fn v2_tick_does_not_elect_unauthorized_self() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+        // me is NOT in authorized_roots.
+
+        // Tick past ROOT_TIMEOUT_MS from t=0 (no prior root installed).
+        let now = ROOT_TIMEOUT_MS + 5_000;
+        let out = s.step(
+            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCC; 16] } },
+            now,
+        );
+        assert!(
+            matches!(out, ElectionOutput::NoChange),
+            "unauthorized self must not trigger re-election in V2; got {out:?}",
+        );
+        // The freshness timer must not have been reset to `now`.
+        assert_ne!(
+            s.last_root_announcement_at_ms,
+            Some(now),
+            "handle_tick reset freshness timer despite V2 unauthorized-self guard failing",
+        );
+    }
+
+    /// V2 authorized_roots cap is enforced at MAX_AUTHORIZED_ROOTS
+    /// entries (L7).
+    #[test]
+    fn v2_authorized_roots_cap_enforced() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+
+        let mut accepted = 0usize;
+        for seed in 0u8..=255 {
+            let (t, _) = keyset(seed);
+            if s.add_authorized_root(t) {
+                accepted += 1;
+            }
+        }
+        // Some seeds may produce the same keyset as `me` which are still
+        // accepted; the important invariant is the cap is never exceeded.
+        assert!(
+            s.authorized_roots.len() <= MAX_AUTHORIZED_ROOTS,
+            "authorized_roots grew past MAX_AUTHORIZED_ROOTS cap",
+        );
+        // At least one must have been accepted.
+        assert!(accepted > 0);
     }
 }

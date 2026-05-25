@@ -396,10 +396,11 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 - Runner flood handler: dedup → `revocations_received_total` → forward to `direct_peers - {sender}`; `sha2` promoted from dev-dep to regular dep
 - **Gate met (200-node proxy):** `revocation_propagates_to_all_200_nodes` passes in 2s window (ring diameter = 100 hops); `revocation_dedup_at_source` confirms `revocations_received_total == 1` on double-inject. 1k-node EC2 gate deferred to Phase 3B production integration.
 
-**3C — Admission-attested root election**
-- Only members carrying `admin.federation` capability scope may claim root (`MESH_ROUTING.md §3.4` v2 fix for root grinding)
-- Cutover from v1 lowest-thumbprint election with deployment-controlled flag
-- **Gate:** root-grinding attack with low-thumbprint Sybils is defeated; legitimate root election still converges in <60s.
+**3C — Admission-attested root election** ✅ (ADR-0061, this commit)
+- `ElectionMode::V2AdmissionAttested` added to `election.rs`; `authorized_roots: HashSet<PubkeyThumbprint>` (L7-capped at 256) gates `RootAnnouncement` acceptance and self-election.
+- Critical V2 guard in `handle_tick`: unauthorized nodes return `NoChange` instead of speculatively self-electing, which would reset the freshness timer and cause the authorized admin's announcement to be rejected as `WorseCandidate`.
+- `NotAuthorizedRoot` rejection kind with L11 counter; `PeerDown` cleanup removes disconnected peers from `authorized_roots`.
+- **Gate met:** `v2_admin_wins_over_sybil` — lex-MAX admin defeats 4 Sybil lex-min nodes; `v1_sybil_wins_lex_min` confirms V1 behavior unaffected; 4 new unit tests including regression guard for the `handle_tick` convergence bug.
 
 **3D — Disaster Mode integrated path**
 - Disaster-mode-issued credentials accepted by mesh routing under matching partition declaration
@@ -413,7 +414,6 @@ Per `PROTOCOLS.md §5.4`. v2 spec work begins **only after**: (a) v1 conformance
 
 - Threshold ML-DSA (admission) when standardised (NIST 2027–2029 estimate)
 - DHT-based bootstrap (mesh routing)
-- Admission-attested root election (mesh routing — may land earlier in 3C if signal is strong)
 - did:plc-style rotation log (admission)
 - Nym integration (admission)
 - MLS for group messaging (admission + applications)

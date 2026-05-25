@@ -493,6 +493,10 @@ impl TreeRunner {
                             }
                             TransportEvent::PeerDown(p) => {
                                 s.direct_peers.remove(&p);
+                                // Phase 3C (ADR-0061): clean up authorized_roots
+                                // when a peer disconnects so a later re-connection
+                                // must go through VC verification again.
+                                s.election.remove_authorized_root(p);
                             }
                             TransportEvent::Frame { from, frame } => {
                                 let _ = handle_frame(
@@ -580,11 +584,18 @@ impl TreeRunner {
                         // If we ARE the current root, periodically
                         // re-broadcast so peers' freshness timers
                         // stay reset.
-                        if s.election
+                        // Phase 3C (ADR-0061): skip in V2 mode if self
+                        // is not authorized — an unauthorized node must
+                        // not re-broadcast itself as root.
+                        let is_self_root = s
+                            .election
                             .current_root()
                             .map(|r| r.root_pubkey_thumbprint == s.self_thumb)
-                            .unwrap_or(false)
-                        {
+                            .unwrap_or(false);
+                        let v2_authorized = s.election.mode()
+                            != &crate::routing::election::ElectionMode::V2AdmissionAttested
+                            || s.election.is_authorized_root(s.self_thumb);
+                        if is_self_root && v2_authorized {
                             // Bump our sequence and re-emit.
                             let epoch_id = s
                                 .election
@@ -837,6 +848,43 @@ impl TreeRunner {
     pub async fn seen_revocation(&self, mutation_id: [u8; 32]) -> bool {
         let s = self.state.lock().await;
         s.revocation_cache.contains(&mutation_id)
+    }
+
+    /// Switch the root-election mode (Phase 3C, ADR-0061).
+    ///
+    /// In production the operator restarts the fleet with the new mode
+    /// in config; this method also enables integration tests to switch
+    /// modes on a live runner without a restart.
+    pub async fn set_election_mode(
+        &self,
+        mode: crate::routing::election::ElectionMode,
+    ) {
+        let mut s = self.state.lock().await;
+        s.election.set_mode(mode);
+    }
+
+    /// Authorize `thumb` as a valid root candidate in V2 election
+    /// mode (Phase 3C, ADR-0061).
+    ///
+    /// In production, called by the runner after `vc_negotiate` when
+    /// the verified claim grants the operator-configured root scope.
+    /// In integration tests, called directly to set up V2 scenarios
+    /// without a full admission stack.
+    ///
+    /// Returns `true` if inserted, `false` if already present or cap
+    /// reached (see [`crate::routing::election::MAX_AUTHORIZED_ROOTS`]).
+    pub async fn add_authorized_root(&self, thumb: PubkeyThumbprint) -> bool {
+        let mut s = self.state.lock().await;
+        s.election.add_authorized_root(thumb)
+    }
+
+    /// Remove `thumb` from `authorized_roots` (Phase 3C, ADR-0061).
+    ///
+    /// Exposed for tests; in production the `PeerDown` event calls
+    /// this automatically.
+    pub async fn remove_authorized_root(&self, thumb: PubkeyThumbprint) {
+        let mut s = self.state.lock().await;
+        s.election.remove_authorized_root(thumb);
     }
 
     /// Caller must check
@@ -1095,6 +1143,9 @@ async fn handle_frame(
                         crate::routing::election::ElectionRejection::EpochIdReplay => {
                             K::EpochIdReplay
                         }
+                        crate::routing::election::ElectionRejection::NotAuthorizedRoot => {
+                            K::NotAuthorizedRoot
+                        }
                     };
                     metrics.inc_root_announcement_rejected(kind);
                 }
@@ -1339,6 +1390,18 @@ async fn mint_and_flood_self_root(
         return;
     }
 
+    // Phase 3C (ADR-0061): in V2 mode, suppress self-root announcement
+    // if this node is not in `authorized_roots`. A non-authorized node
+    // keeps running the state machine (accepting authorized candidates
+    // it hears from peers) but never broadcasts itself as a root
+    // candidate — closing the Sybil root-grinding attack vector.
+    if s.election.mode() == &crate::routing::election::ElectionMode::V2AdmissionAttested
+        && !s.election.is_authorized_root(s.self_thumb)
+    {
+        publish_snapshot(s, snapshot_tx);
+        return;
+    }
+
     let next_seq = s
         .election
         .current_root()
@@ -1397,6 +1460,16 @@ async fn emit_root_announcement_for_current_root(
         None => return,
     };
     if thumb != s.self_thumb {
+        return;
+    }
+    // Phase 3C (ADR-0061): defence-in-depth — do not broadcast
+    // a self-root announcement in V2 mode if self is not authorized.
+    // The state machine's handle_tick already returns NoChange in this
+    // case; this guard catches any future code path that calls this
+    // function directly without going through handle_tick.
+    if s.election.mode() == &crate::routing::election::ElectionMode::V2AdmissionAttested
+        && !s.election.is_authorized_root(s.self_thumb)
+    {
         return;
     }
     let ann = RootAnnouncement {
