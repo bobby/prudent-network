@@ -42,10 +42,15 @@ use crate::trust::{negotiate_vc, TrustError, TrustMode, VcPresentation};
 #[cfg(feature = "admission-trust")]
 use prudent_admission::verifier::VerifiedClaim;
 
-/// Placeholder `mesh.peer` scope used when [`TrustMode::Disaster`] runs
-/// `negotiate_vc` (TODO(3D.1): replace with a Disaster-specific scope
-/// derived from the cached snapshot). Lazily constructed once per
-/// process instead of per call.
+/// Required scope used when [`TrustMode::Disaster`] runs `negotiate_vc`.
+///
+/// `mesh.peer` is the broad default — strictly less authority elevation
+/// than any narrower scope a Disaster-issued credential might carry, so
+/// the fallback is safe. ROADMAP §4.3 OPEN "Disaster-Mode scope
+/// refinement" tracks the v1.x/v2 follow-up to derive a per-snapshot
+/// narrower scope from the cached `DisasterModeConfig`.
+///
+/// Lazily constructed once per process instead of per call.
 #[cfg(feature = "admission-trust")]
 static DISASTER_DEFAULT_SCOPE: LazyLock<prudent_core::capability::Scope> = LazyLock::new(|| {
     prudent_core::capability::Scope::admission("mesh.peer")
@@ -186,9 +191,9 @@ impl PeerConnection {
                 if !cached_snapshot.is_valid_at(now_ms) {
                     return Err(TrustError::PeerVcInvalid);
                 }
-                // TODO(3D.1): replace with a Disaster-specific scope
-                // derived from the cached snapshot. mesh.peer is the
-                // safe broad default until 3D.1 lands.
+                // Broad `mesh.peer` default — see DISASTER_DEFAULT_SCOPE
+                // comment above and ROADMAP §4.3 OPEN row for the
+                // per-snapshot scope refinement follow-up.
                 negotiate_vc(
                     &self.connection,
                     is_initiator,

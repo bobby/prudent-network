@@ -7,8 +7,12 @@
 //! 3. HTTP GET the endpoint.
 //! 4. Decode the body as a signed `BootstrapList` CBOR.
 //!
-//! Signature verification is deferred to Phase 3 (ADMISSION.md §5.3);
-//! Phase 2E records the fetch path only.
+//! Signature verification is a v1 follow-up — ROADMAP §4.3 OPEN row
+//! "Admission-served bootstrap signature verification". The
+//! `BootstrapList` wire format does not yet carry a signature; the
+//! production runner declines to wire the trust-on-fetch result into
+//! peer admission until the signed-envelope ADR lands. The fetch
+//! primitive below is exercised by integration tests.
 
 use std::time::Duration;
 

@@ -39,6 +39,16 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # L5 external-witness check: re-derives SHA-256 over 2560 zero
+      # bytes via Python and asserts byte-equality with the
+      # PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS constant in
+      # crates/prudent-core/src/identity/thumbprint.rs. Closes ROADMAP
+      # §4.3's "L5 external-witness format" OPEN item — the constant
+      # is now CI-witnessed on every push, independent of the Rust-side
+      # unit test (which only catches derivation drift per the self-
+      # circularity caveat in crates/prudent-core/tests/witness_check.md).
+      - name: L5 witness — pubkey_thumbprint locked vector
+        run: ./dev/check-l5-witness.sh
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       - name: cargo clippy
@@ -183,7 +193,62 @@ jobs:
           done < <(find spec/cddl -name '*.cddl' -print0)
           exit $fail
 
-  # Lane 6: docs build cleanly with no broken intra-doc links.
+  # Lane 6: per-agent feature matrix for prudent-admission.
+  #
+  # ADR-0003 §"Residual risks" / ROADMAP §4.3: consumer agents are
+  # feature-gated modules in `prudent-admission` (not separate crates per
+  # L22). That makes per-agent feature-unification testing important —
+  # a feature flag that silently adds a dep transitively when combined
+  # with another, or that breaks the no-agent baseline, would only
+  # surface to a customer deploying that one agent in isolation.
+  #
+  # The matrix exercises every meaningful subset:
+  #   * `none` — baseline, no agent features (matches the
+  #     `--no-default-features` lane but per-crate scoped here).
+  #   * Each agent alone — agent-nebula, agent-yggdrasil,
+  #     agent-meshcore, agent-tor.
+  #   * `all` — all four together (cross-feature unification).
+  #
+  # `cargo test --no-run` (compile-only) keeps the matrix cheap; the
+  # full test execution lives in lanes 1 / 2 / 3 with all-features
+  # or no-default-features. The goal here is "every per-agent
+  # configuration compiles," not "every test passes under every
+  # subset."
+  prudent-admission-feature-matrix:
+    name: prudent-admission features (${{ matrix.feature }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        feature:
+          - "none"
+          - "agent-nebula"
+          - "agent-yggdrasil"
+          - "agent-meshcore"
+          - "agent-tor"
+          - "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pa-features-${{ matrix.feature }}
+      - name: cargo check
+        run: |
+          if [ "${{ matrix.feature }}" = "none" ]; then
+            cargo check -p prudent-admission --no-default-features
+          else
+            cargo check -p prudent-admission --no-default-features --features "${{ matrix.feature }}"
+          fi
+      - name: cargo test --no-run
+        run: |
+          if [ "${{ matrix.feature }}" = "none" ]; then
+            cargo test -p prudent-admission --no-default-features --no-run
+          else
+            cargo test -p prudent-admission --no-default-features --features "${{ matrix.feature }}" --no-run
+          fi
+
+  # Lane 7: docs build cleanly with no broken intra-doc links.
   docs:
     name: cargo doc
     runs-on: ubuntu-24.04

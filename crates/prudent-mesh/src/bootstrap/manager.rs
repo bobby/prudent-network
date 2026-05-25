@@ -82,11 +82,16 @@ impl BootstrapManager {
             // --- admission layer (periodic, feature-gated) ----------------
             #[cfg(feature = "admission-bootstrap")]
             if config.admission_enabled {
-                // Phase 2E defers the admission-layer fetch loop to
-                // the integration-test harness; the production runner
-                // wires it in Phase 3 once signature verification is
-                // available.
-                tracing::debug!("admission-layer bootstrap enabled but deferred to Phase 3");
+                // The production admission-fetch loop is gated on signed
+                // BootstrapList support — ROADMAP §4.3 OPEN row
+                // "Admission-served bootstrap signature verification".
+                // The fetch primitive in bootstrap/admission.rs is
+                // exercised by integration tests; the production runner
+                // will not wire trust-on-fetch into peer admission.
+                tracing::debug!(
+                    "admission-layer bootstrap enabled — fetch loop gated on \
+                     signed BootstrapList (v1 follow-up, ROADMAP §4.3)"
+                );
             }
 
             // Keep the task alive so the mDNS browse handle (if any)

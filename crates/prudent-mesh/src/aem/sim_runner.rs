@@ -468,13 +468,18 @@ async fn handle_engine_output(
             let _ = snapshot_tx.send(s.snapshot());
         }
         AemOutput::DemeritPeer { peer } => {
-            tracing::warn!(?peer, "aem runner: peer demerited (deferred to Phase 3)");
+            // ROADMAP §4.3 OPEN: "AEM-driven peer disconnect" — the
+            // transport-layer kick path for AEM-flagged peers is a v1
+            // follow-up. Phase 3A's VC-time rejection
+            // (`admit_quic_peer_with_vc`) covers credential validity,
+            // not steady-state AEM behaviour, so this is a separate
+            // signal that still needs wiring. The sim_runner logs
+            // for observability until the production path lands.
+            tracing::warn!(?peer, "aem runner: peer demerited (v1 follow-up)");
         }
         AemOutput::DisconnectPeer { peer } => {
-            tracing::warn!(
-                ?peer,
-                "aem runner: peer disconnect requested (deferred to Phase 3)"
-            );
+            // See ROADMAP §4.3 OPEN row above — same v1 follow-up.
+            tracing::warn!(?peer, "aem runner: peer disconnect requested (v1 follow-up)");
         }
         AemOutput::Rejected(ref rej) => {
             tracing::trace!(?rej, "aem runner: engine rejected input");
