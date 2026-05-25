@@ -1153,7 +1153,23 @@ impl TreeRunner {
                     handle.store(Arc::new(mode));
                     true
                 }
-                _ => false,
+                (None, Some(_)) => {
+                    // Captured prior without an attached handle — unreachable
+                    // through the public API. `pre_disaster_trust_mode` is
+                    // only set in `enter_disaster_mode_with_config` when a
+                    // handle was attached at enter time, and
+                    // `attach_endpoint_trust_mode` refuses the mid-disaster
+                    // detach that would produce this state. Guard against
+                    // a future relaxation of either invariant.
+                    debug_assert!(
+                        false,
+                        "captured pre_disaster_trust_mode without an \
+                         attached handle at exit — attach_endpoint_trust_mode \
+                         should refuse the detach that would produce this state",
+                    );
+                    false
+                }
+                (Some(_), None) | (None, None) => false,
             };
             (endpoint_swap, restored)
         };
@@ -1319,7 +1335,24 @@ impl TreeRunner {
                 handle.store(Arc::new(mode));
                 true
             }
-            _ => false,
+            (None, Some(_)) => {
+                // Captured prior without an attached handle — unreachable
+                // through the public API. `pre_disaster_trust_mode` is only
+                // set in `enter_disaster_mode_with_config` when a handle
+                // was attached at enter time, and `attach_endpoint_trust_mode`
+                // refuses the mid-disaster detach that would produce this
+                // state. Guard against a future relaxation of either
+                // invariant.
+                debug_assert!(
+                    false,
+                    "captured pre_disaster_trust_mode without an attached \
+                     handle at exit_disaster_mode_with_batch — \
+                     attach_endpoint_trust_mode should refuse the detach \
+                     that would produce this state",
+                );
+                false
+            }
+            (Some(_), None) | (None, None) => false,
         };
         drop(s); // release the lock before any potentially-blocking I/O
 

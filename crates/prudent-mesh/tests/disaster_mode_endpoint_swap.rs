@@ -773,6 +773,11 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
         "expected EndpointHandleChangeForbidden, got {err:?}",
     );
 
+    // L27 belt-and-suspenders: the refused swap must not have cleared
+    // the disaster flag (which would imply the captured prior was also
+    // dropped and the next exit would silently no-op).
+    assert!(node.runner().is_disaster_mode_active().await);
+
     // Attempt 2: detach → also refused.
     let err = node
         .runner()
@@ -783,6 +788,9 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
         err,
         DisasterModeError::EndpointHandleChangeForbidden
     ));
+
+    // Same L27 check after the second refusal.
+    assert!(node.runner().is_disaster_mode_active().await);
 
     // Both A and B are exactly as before the refused attempts.
     assert!(matches!(
