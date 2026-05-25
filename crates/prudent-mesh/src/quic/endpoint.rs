@@ -10,6 +10,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::Endpoint;
 
@@ -23,6 +24,21 @@ use crate::trust::TrustMode;
 
 use super::error::QuicError;
 
+/// Shared, atomically-swappable handle to a [`TrustMode`] cell.
+///
+/// Phase 3E (ADR-0063): the runner's Disaster Mode state machine
+/// owns one of these via [`crate::routing::runner::TreeRunner::attach_endpoint_trust_mode`].
+/// On `enter_disaster_mode_with_config` the runner publishes
+/// `TrustMode::Disaster {..}` to the cell; the next
+/// [`super::transport::PeerConnection::vc_negotiate`] call loads it
+/// lock-free and dispatches to the disaster-mode verifier.
+///
+/// The cell is also shared with the [`HybridCertVerifier`] handle
+/// built at `bind` time so TLS-layer trust checks pick up the
+/// same swap (though today both `AdmissionGated` and `Disaster`
+/// produce the same TLS-time accept — the per-VC check is post-handshake).
+pub type TrustModeHandle = Arc<ArcSwap<TrustMode>>;
+
 /// Bound prudent-mesh QUIC endpoint.
 ///
 /// One per node. Drives both the inbound accept-loop and outbound
@@ -34,10 +50,13 @@ pub struct PeerEndpoint {
     endpoint: Endpoint,
     metrics: Arc<MeshMetrics>,
     network_gid: NetworkGid,
-    /// The trust mode in effect for this endpoint. Stored so that
-    /// `PeerConnection::vc_negotiate` can retrieve the verifier +
-    /// required scope without the runner re-passing them on every call.
-    trust_mode: TrustMode,
+    /// Atomically-swappable trust mode for this endpoint. The
+    /// [`super::transport::PeerConnection::vc_negotiate`] path loads
+    /// the current mode per call; the runner can publish a new
+    /// mode via [`Self::set_trust_mode`] to flip the entire
+    /// endpoint (and all in-flight `PeerConnection` clones) to
+    /// Disaster Mode atomically.
+    trust_mode: TrustModeHandle,
 }
 
 impl PeerEndpoint {
@@ -73,11 +92,20 @@ impl PeerEndpoint {
 
         let mut endpoint = Endpoint::server(server_cfg, bind_addr)?;
 
+        // Phase 3E (ADR-0063): the trust-mode cell is owned by the
+        // endpoint and shared with the HybridCertVerifier so a runner-
+        // initiated swap reaches both the TLS verifier path and the
+        // post-handshake `vc_negotiate` path through a single store.
+        let trust_mode: TrustModeHandle = Arc::new(ArcSwap::from_pointee(trust_mode));
+
         // Client-side rustls config → QuicClientConfig → quinn ClientConfig.
         // The client uses the same hybrid cert verifier the server presents
         // through; this is symmetric (both ends present hybrid certs and
         // both ends run the same verifier).
-        let verifier = Arc::new(HybridCertVerifier::new(network_gid, trust_mode.clone()));
+        let verifier = Arc::new(HybridCertVerifier::new(
+            network_gid,
+            Arc::clone(&trust_mode),
+        ));
         let rustls_client = client_config_with_verifier(verifier)?;
         let quic_client = QuicClientConfig::try_from(Arc::new(rustls_client))
             .map_err(|_| QuicError::NoInitialCipherSuite)?;
@@ -116,9 +144,39 @@ impl PeerEndpoint {
         self.network_gid
     }
 
-    /// The trust mode in effect for this endpoint.
-    pub fn trust_mode(&self) -> &TrustMode {
-        &self.trust_mode
+    /// Snapshot of the trust mode currently in effect for this endpoint.
+    ///
+    /// Loads the [`ArcSwap`] cell lock-free; the returned `Arc<TrustMode>`
+    /// is stable for the lifetime of the returned handle even if a
+    /// concurrent [`Self::set_trust_mode`] swap completes.
+    pub fn trust_mode(&self) -> Arc<TrustMode> {
+        self.trust_mode.load_full()
+    }
+
+    /// Atomically publish a new trust mode for this endpoint.
+    ///
+    /// All subsequent [`super::transport::PeerConnection::vc_negotiate`]
+    /// calls — including those on `PeerConnection` clones created
+    /// before this swap — observe `new_mode`. In-flight TLS handshakes
+    /// that have already loaded the prior mode complete against it;
+    /// the swap takes effect on the *next* load.
+    ///
+    /// Phase 3E (ADR-0063): the [`crate::routing::runner::TreeRunner`]
+    /// calls this when entering / exiting Disaster Mode.
+    pub fn set_trust_mode(&self, new_mode: TrustMode) {
+        self.trust_mode.store(Arc::new(new_mode));
+    }
+
+    /// Borrow the trust-mode handle so the runner can publish swaps
+    /// directly without retaining a `PeerEndpoint` clone.
+    ///
+    /// Phase 3E (ADR-0063): handed to
+    /// [`crate::routing::runner::TreeRunner::attach_endpoint_trust_mode`]
+    /// at runner construction. The runner stores it inside its locked
+    /// `RunnerState` and publishes `TrustMode::Disaster {..}` on
+    /// `enter_disaster_mode_with_config`.
+    pub fn trust_mode_handle(&self) -> TrustModeHandle {
+        Arc::clone(&self.trust_mode)
     }
 
     /// Gracefully close the endpoint. After `close`, in-flight

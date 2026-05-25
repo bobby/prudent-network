@@ -427,6 +427,24 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Retroactive Rekor batch submissions that returned an error on exit_disaster_mode_with_batch (Phase 3D, L11). Sustained increment → Rekor recovery incomplete; operator must retry externally.",
         metrics.retroactive_ingestion_failures_total(),
     );
+    emit(
+        &mut s,
+        "endpoint_trust_mode_set_to_disaster_total",
+        "Runner-initiated QUIC endpoint TrustMode swaps to Disaster Mode (Phase 3E, ADR-0063). Pairs with restored_total — diff > 0 means an endpoint is still in Disaster Mode.",
+        metrics.endpoint_trust_mode_set_to_disaster_total(),
+    );
+    emit(
+        &mut s,
+        "endpoint_trust_mode_restored_total",
+        "Runner-initiated QUIC endpoint TrustMode swaps back to the pre-disaster mode on exit_disaster_mode_with_batch (Phase 3E, ADR-0063).",
+        metrics.endpoint_trust_mode_restored_total(),
+    );
+    emit(
+        &mut s,
+        "endpoint_trust_mode_switch_skipped_total",
+        "Disaster Mode enter/exit invocations on a runner with no attached QUIC endpoint trust-mode handle (Phase 3E, ADR-0063, L11). Non-zero on a production deployment indicates a runner running disaster bookkeeping without a real endpoint behind it.",
+        metrics.endpoint_trust_mode_switch_skipped_total(),
+    );
 
     s
 }

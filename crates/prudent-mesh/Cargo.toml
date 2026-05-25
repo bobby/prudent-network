@@ -106,6 +106,12 @@ hex          = { workspace = true }
 # (Phase 3A vc_handshake test helper) to a regular dep so the
 # production binary includes it unconditionally.
 sha2         = { workspace = true }
+# Phase 3E (ADR-0063): `PeerEndpoint::trust_mode` is held in an
+# `Arc<ArcSwap<TrustMode>>` so the runner's disaster state machine
+# can swap the live trust mode atomically without taking a lock on
+# the QUIC handshake path. `arc-swap` provides a lock-free RCU-style
+# cell suitable for the read-heavy `vc_negotiate` path.
+arc-swap     = { version = "1.7", default-features = false }
 # Phase 2E (feature-gated): admission-layer-served bootstrap via DID
 # Document service entry. Only pulled in when `admission-bootstrap`
 # feature is enabled.

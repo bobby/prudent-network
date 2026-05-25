@@ -307,6 +307,28 @@ pub struct MeshMetrics {
     /// Sustained increment means Rekor recovery is incomplete and the
     /// operator should retry the batch externally.
     retroactive_ingestion_failures: AtomicU64,
+    /// Phase 3E (ADR-0063): runner-initiated swaps that pushed a
+    /// `TrustMode::Disaster {..}` to the attached
+    /// [`crate::quic::endpoint::PeerEndpoint`] on
+    /// `enter_disaster_mode_with_config`. Pairs with
+    /// `endpoint_trust_mode_restored_total` on the exit path; the diff
+    /// is a tripwire for "endpoint went into Disaster Mode and never
+    /// came back out."
+    endpoint_trust_mode_set_to_disaster: AtomicU64,
+    /// Phase 3E (ADR-0063): runner-initiated swaps that restored the
+    /// pre-disaster `TrustMode` on `exit_disaster_mode_with_batch`.
+    /// `restored - set_to_disaster < 0` over time indicates a stuck-in-
+    /// disaster endpoint.
+    endpoint_trust_mode_restored: AtomicU64,
+    /// Phase 3E (ADR-0063): `enter_disaster_mode_with_config` /
+    /// `exit_disaster_mode_with_batch` invocations that ran the
+    /// disaster state machine but had no attached
+    /// [`crate::quic::endpoint::TrustModeHandle`], so the endpoint
+    /// swap was a no-op (L11: visible rather than silent skip).
+    /// Steady-state production deployments should expect this to be
+    /// `0`; non-zero means a runner is running disaster bookkeeping
+    /// without a real endpoint behind it.
+    endpoint_trust_mode_switch_skipped: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -462,9 +484,7 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
-            FrameKind::RevocationMutation => {
-                &self.inter_peer_frame_revocation_mutation_received
-            }
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -657,9 +677,7 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
-            FrameKind::RevocationMutation => {
-                &self.inter_peer_frame_revocation_mutation_received
-            }
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -766,6 +784,27 @@ impl MeshMetrics {
         self.retroactive_ingestion_failures
             .fetch_add(1, Ordering::Relaxed);
     }
+    /// Phase 3E (ADR-0063): bumped each time the runner publishes
+    /// `TrustMode::Disaster {..}` to the attached endpoint on
+    /// `enter_disaster_mode_with_config`.
+    pub fn inc_endpoint_trust_mode_set_to_disaster(&self) {
+        self.endpoint_trust_mode_set_to_disaster
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    /// Phase 3E (ADR-0063): bumped each time the runner restores the
+    /// pre-disaster `TrustMode` on `exit_disaster_mode_with_batch`.
+    pub fn inc_endpoint_trust_mode_restored(&self) {
+        self.endpoint_trust_mode_restored
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    /// Phase 3E (ADR-0063): bumped each time `enter_disaster_mode_with_config`
+    /// or `exit_disaster_mode_with_batch` ran without an attached endpoint
+    /// trust-mode handle (so the QUIC swap was a no-op). L11 — make the
+    /// skipped path observable rather than silent.
+    pub fn inc_endpoint_trust_mode_switch_skipped(&self) {
+        self.endpoint_trust_mode_switch_skipped
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn vc_presentations_accepted_total(&self) -> u64 {
         self.vc_presentations_accepted.load(Ordering::Relaxed)
@@ -797,6 +836,17 @@ impl MeshMetrics {
     }
     pub fn retroactive_ingestion_failures_total(&self) -> u64 {
         self.retroactive_ingestion_failures.load(Ordering::Relaxed)
+    }
+    pub fn endpoint_trust_mode_set_to_disaster_total(&self) -> u64 {
+        self.endpoint_trust_mode_set_to_disaster
+            .load(Ordering::Relaxed)
+    }
+    pub fn endpoint_trust_mode_restored_total(&self) -> u64 {
+        self.endpoint_trust_mode_restored.load(Ordering::Relaxed)
+    }
+    pub fn endpoint_trust_mode_switch_skipped_total(&self) -> u64 {
+        self.endpoint_trust_mode_switch_skipped
+            .load(Ordering::Relaxed)
     }
 }
 

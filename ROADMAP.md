@@ -406,8 +406,15 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 - `CachedSnapshot` (status-list buckets + Rekor STH) with 30-day validity window + `build_verifier()` that flips `MemorySTHCache` into disaster mode for QUIC VC verification.
 - `DisasterModeConfig` (`admission-trust` feature-gated) carries pre-built verifier + optional `BatchSubmitter` for retroactive Rekor ingestion.
 - `TreeRunner` gains `enter_disaster_mode` / `exit_disaster_mode` (unconditional) and `enter_disaster_mode_with_config` / `exit_disaster_mode_with_batch` (feature-gated). On `exit_disaster_mode_with_batch`, runner calls `BatchSubmitter::submit(envelope)` and bumps `retroactive_ingestions_completed`.
-- QUIC `PeerEndpoint` trust mode switch is a Phase 3E production wiring task (hook point documented in ADR-0062); mesh runner and QUIC transport state are decoupled.
+- QUIC `PeerEndpoint` trust mode switch deferred to Phase 3E (closed by ADR-0063).
 - **Gate met:** 4 non-ignored tests pass; `seven_day_partition_and_24h_recovery` (#[ignore], FixedClock, 3-node ring) passes with `--ignored`; no spurious peer disconnections.
+
+**3E — QUIC trust-mode wiring** ✅ (ADR-0063, this commit)
+- `PeerEndpoint::trust_mode` now lives in an `Arc<arc_swap::ArcSwap<TrustMode>>` cell shared with `HybridCertVerifier`. `set_trust_mode` publishes lock-free; `vc_negotiate` reloads per call.
+- `TreeRunner::attach_endpoint_trust_mode(Option<TrustModeHandle>)` lets the runner publish `TrustMode::Disaster {..}` to the endpoint on `enter_disaster_mode_with_config` and restore the captured prior mode on `exit_disaster_mode_with_batch` (and the unconditional `exit_disaster_mode`).
+- Three new metrics: `endpoint_trust_mode_set_to_disaster_total`, `endpoint_trust_mode_restored_total`, `endpoint_trust_mode_switch_skipped_total` (L11: no-handle path is visible, not silent). Operator tripwire is `(set_to_disaster - restored) > 0`.
+- Late-attach safety: a handle attached *after* `enter_*` exits without restoring the endpoint (a captured-free restore could demote a live `AdmissionGated`). Tested by `late_attach_does_not_overwrite_foreign_endpoint_mode` (L27).
+- **Gate met:** 5 new integration tests pass under tokio; full `cargo test -p prudent-mesh --features admission-trust` clean (214 unit + 25+ integration, 0 failures); clippy clean; `no-default-features` clean; madsim lane unchanged (test gated `cfg(not(madsim))` because `quinn` uses syscalls madsim does not intercept).
 
 ## 8. Phase 4: Scale validation and v2
 

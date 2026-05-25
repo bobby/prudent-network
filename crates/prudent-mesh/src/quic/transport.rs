@@ -146,7 +146,13 @@ impl PeerConnection {
         local_vc: &VcPresentation,
         now_ms: u64,
     ) -> Result<VerifiedClaim, TrustError> {
-        match self.endpoint.trust_mode() {
+        // Snapshot the trust mode once per call. A concurrent runner
+        // swap (Phase 3E, ADR-0063) takes effect on the *next* call;
+        // an in-flight negotiation completes against the mode it
+        // loaded here, which keeps the symmetric two-message protocol
+        // self-consistent on both sides.
+        let mode = self.endpoint.trust_mode();
+        match &*mode {
             // Returning an error (rather than panicking) lets a runner
             // dispatch bug surface as a counted rejected-connection rather
             // than crashing the QUIC engine thread. Callers should still
@@ -159,7 +165,10 @@ impl PeerConnection {
                 );
                 Err(TrustError::NotApplicable)
             }
-            TrustMode::AdmissionGated { verifier, required_scope } => {
+            TrustMode::AdmissionGated {
+                verifier,
+                required_scope,
+            } => {
                 negotiate_vc(
                     &self.connection,
                     is_initiator,
@@ -170,7 +179,10 @@ impl PeerConnection {
                 )
                 .await
             }
-            TrustMode::Disaster { verifier, cached_snapshot } => {
+            TrustMode::Disaster {
+                verifier,
+                cached_snapshot,
+            } => {
                 if !cached_snapshot.is_valid_at(now_ms) {
                     return Err(TrustError::PeerVcInvalid);
                 }

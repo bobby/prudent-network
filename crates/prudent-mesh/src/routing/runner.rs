@@ -332,8 +332,23 @@ struct RunnerState {
     /// Fired by `exit_disaster_mode_with_batch` and then cleared.
     /// Only present when the `admission-trust` feature is enabled.
     #[cfg(feature = "admission-trust")]
-    disaster_batch_submitter:
-        Option<Arc<dyn prudent_admission::disaster::BatchSubmitter>>,
+    disaster_batch_submitter: Option<Arc<dyn prudent_admission::disaster::BatchSubmitter>>,
+    /// Phase 3E (ADR-0063): shared handle to the QUIC
+    /// [`crate::quic::endpoint::PeerEndpoint`]'s [`crate::trust::TrustMode`].
+    /// `None` = no endpoint attached (mesh-routing-only deployments or unit
+    /// tests that exercise the disaster state machine without a real QUIC
+    /// stack). When `Some`, `enter_disaster_mode_with_config` publishes the
+    /// `TrustMode::Disaster {..}` to it and `exit_disaster_mode_with_batch`
+    /// restores the prior mode.
+    #[cfg(feature = "admission-trust")]
+    endpoint_trust_mode: Option<crate::quic::endpoint::TrustModeHandle>,
+    /// Phase 3E (ADR-0063): pre-disaster `TrustMode` captured on
+    /// `enter_disaster_mode_with_config` so `exit_disaster_mode_with_batch`
+    /// can restore exactly the mode the endpoint was in (typically
+    /// `AdmissionGated { live_verifier, .. }`) rather than blindly
+    /// resetting to `TofuOpen`.
+    #[cfg(feature = "admission-trust")]
+    pre_disaster_trust_mode: Option<crate::trust::TrustMode>,
 }
 
 /// Production root-election runner. Implements
@@ -458,6 +473,10 @@ impl TreeRunner {
             disaster_entered_at_ms: None,
             #[cfg(feature = "admission-trust")]
             disaster_batch_submitter: None,
+            #[cfg(feature = "admission-trust")]
+            endpoint_trust_mode: None,
+            #[cfg(feature = "admission-trust")]
+            pre_disaster_trust_mode: None,
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -919,10 +938,7 @@ impl TreeRunner {
     /// In production the operator restarts the fleet with the new mode
     /// in config; this method also enables integration tests to switch
     /// modes on a live runner without a restart.
-    pub async fn set_election_mode(
-        &self,
-        mode: crate::routing::election::ElectionMode,
-    ) {
+    pub async fn set_election_mode(&self, mode: crate::routing::election::ElectionMode) {
         let mut s = self.state.lock().await;
         s.election.set_mode(mode);
     }
@@ -982,6 +998,55 @@ impl TreeRunner {
         self.state.lock().await.disaster_entered_at_ms
     }
 
+    /// Attach a QUIC [`crate::quic::endpoint::PeerEndpoint`]'s trust-mode
+    /// handle so this runner's Disaster Mode entry / exit also flips the
+    /// endpoint's live [`crate::trust::TrustMode`] (Phase 3E, ADR-0063).
+    ///
+    /// Production wiring:
+    ///
+    /// ```ignore
+    /// let endpoint = PeerEndpoint::bind(..)?;
+    /// let runner = TreeRunner::spawn_with(..);
+    /// runner.attach_endpoint_trust_mode(endpoint.trust_mode_handle()).await;
+    /// // ... later ...
+    /// runner.enter_disaster_mode_with_config(config, now_ms).await?;
+    /// // -> endpoint.trust_mode() now returns TrustMode::Disaster { .. }
+    /// ```
+    ///
+    /// Attachment is optional. A runner with no endpoint handle continues to
+    /// drive the disaster state machine + metrics correctly; the swap step
+    /// is a no-op tracked by `endpoint_trust_mode_switch_skipped_total`.
+    /// This keeps the mesh-routing-only unit tests + the Phase 3D
+    /// integration tests (which exercise the runner without a QUIC stack)
+    /// behaviour-compatible.
+    ///
+    /// Calling this with `Some` replaces any previously-attached handle.
+    /// Calling with `None` detaches.
+    ///
+    /// Requires the `admission-trust` Cargo feature.
+    #[cfg(feature = "admission-trust")]
+    pub async fn attach_endpoint_trust_mode(
+        &self,
+        handle: Option<crate::quic::endpoint::TrustModeHandle>,
+    ) {
+        let mut s = self.state.lock().await;
+        s.endpoint_trust_mode = handle;
+    }
+
+    /// Snapshot of the currently-attached endpoint trust mode, if any.
+    ///
+    /// Intended for tests + operator tooling that wants to inspect the
+    /// live mode without going through the endpoint handle directly.
+    #[cfg(feature = "admission-trust")]
+    pub async fn endpoint_trust_mode_snapshot(&self) -> Option<Arc<crate::trust::TrustMode>> {
+        self.state
+            .lock()
+            .await
+            .endpoint_trust_mode
+            .as_ref()
+            .map(|h| h.load_full())
+    }
+
     /// Enter Disaster Mode (unconditional variant).
     ///
     /// Sets the internal `disaster_entered_at_ms` flag and flips the
@@ -1029,11 +1094,35 @@ impl TreeRunner {
         // stale state behind a subsequent enter_with_config would silently
         // overwrite.
         #[cfg(feature = "admission-trust")]
-        {
+        let endpoint_swap = {
             s.disaster_batch_submitter = None;
-        }
+            // Phase 3E (ADR-0063): mirror exit_disaster_mode_with_batch's
+            // restore behaviour — drop the captured prior mode and
+            // restore it to the endpoint if both are present. The
+            // unconditional variant must not leave the endpoint stuck
+            // in Disaster after the runner has reset its own flag.
+            let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
+            let prior = s.pre_disaster_trust_mode.take();
+            let restored = match (endpoint_swap.as_ref(), prior) {
+                (Some(handle), Some(mode)) => {
+                    handle.store(Arc::new(mode));
+                    true
+                }
+                _ => false,
+            };
+            (endpoint_swap, restored)
+        };
         drop(s);
         self.metrics.set_disaster_mode_active(false);
+        #[cfg(feature = "admission-trust")]
+        {
+            let (endpoint_swap, restored) = endpoint_swap;
+            if restored {
+                self.metrics.inc_endpoint_trust_mode_restored();
+            } else if endpoint_swap.is_none() {
+                self.metrics.inc_endpoint_trust_mode_switch_skipped();
+            }
+        }
     }
 
     /// Enter Disaster Mode with a full [`crate::trust::disaster::DisasterModeConfig`].
@@ -1052,15 +1141,26 @@ impl TreeRunner {
     ///   already in disaster mode.
     ///
     /// On success, stores the batch submitter from `config` for use by
-    /// [`exit_disaster_mode_with_batch`]. The contained
-    /// `DisasterModeConfig::verifier` should be switched into the QUIC
-    /// `PeerEndpoint`'s `TrustMode::Disaster` variant by the caller
-    /// (the runner holds routing state, not QUIC endpoint state — the
-    /// hook point is documented here but the wiring is the caller's
-    /// responsibility, per Phase 3D.1 ADR-0062).
+    /// [`exit_disaster_mode_with_batch`] and — if an endpoint trust-mode
+    /// handle has been attached via [`attach_endpoint_trust_mode`] —
+    /// atomically publishes
+    /// `TrustMode::Disaster { verifier: config.verifier, cached_snapshot: config.cached_snapshot.clone() }`
+    /// to the endpoint (Phase 3E, ADR-0063). The next
+    /// [`crate::quic::transport::PeerConnection::vc_negotiate`] call
+    /// loads the disaster verifier lock-free. The prior `TrustMode` is
+    /// stashed in `pre_disaster_trust_mode` so
+    /// [`exit_disaster_mode_with_batch`] restores it exactly rather
+    /// than blindly resetting to `TofuOpen`.
+    ///
+    /// When no endpoint handle is attached the runner still records the
+    /// disaster state machine + the metric flip, and bumps
+    /// `endpoint_trust_mode_switch_skipped_total` (L11) so a deployment
+    /// that wired the disaster bookkeeping without the QUIC swap is
+    /// detectable from `/metrics` rather than appearing healthy.
     ///
     /// Requires the `admission-trust` Cargo feature.
     ///
+    /// [`attach_endpoint_trust_mode`]: TreeRunner::attach_endpoint_trust_mode
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
     /// [`DisasterModeError::SnapshotExpired`]: crate::trust::disaster::DisasterModeError::SnapshotExpired
     /// [`DisasterModeError::TooManyCachedBuckets`]: crate::trust::disaster::DisasterModeError::TooManyCachedBuckets
@@ -1087,14 +1187,37 @@ impl TreeRunner {
             });
         }
 
+        // Build the Disaster TrustMode value before taking the state
+        // lock so the (rare) clone work stays off the critical section.
+        let disaster_mode = crate::trust::TrustMode::Disaster {
+            verifier: Arc::clone(&config.verifier),
+            cached_snapshot: config.cached_snapshot.clone(),
+        };
+
         let mut s = self.state.lock().await;
         if let Some(entered_at_ms) = s.disaster_entered_at_ms {
             return Err(DisasterModeError::AlreadyInDisasterMode { entered_at_ms });
         }
         s.disaster_entered_at_ms = Some(now_ms);
         s.disaster_batch_submitter = config.batch_submitter;
+
+        // Phase 3E (ADR-0063): swap the endpoint's TrustMode if a
+        // handle is attached. The prior mode is captured so
+        // exit_disaster_mode_with_batch restores it exactly.
+        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
+        if let Some(handle) = &endpoint_swap {
+            let prior = handle.load_full();
+            s.pre_disaster_trust_mode = Some((*prior).clone());
+            handle.store(Arc::new(disaster_mode));
+        }
         drop(s);
+
         self.metrics.set_disaster_mode_active(true);
+        if endpoint_swap.is_some() {
+            self.metrics.inc_endpoint_trust_mode_set_to_disaster();
+        } else {
+            self.metrics.inc_endpoint_trust_mode_switch_skipped();
+        }
         Ok(())
     }
 
@@ -1131,6 +1254,22 @@ impl TreeRunner {
         let mut s = self.state.lock().await;
         s.disaster_entered_at_ms = None;
         let submitter = s.disaster_batch_submitter.take();
+
+        // Phase 3E (ADR-0063): if the runner attached an endpoint
+        // trust-mode handle on enter_disaster_mode_with_config, restore
+        // the captured pre-disaster mode. Without a captured prior mode
+        // (handle attached late, or never entered with the QUIC swap),
+        // leave the endpoint where it is — clobbering with a default
+        // would risk demoting a live AdmissionGated mode to TofuOpen.
+        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
+        let prior = s.pre_disaster_trust_mode.take();
+        let restored = match (endpoint_swap.as_ref(), prior) {
+            (Some(handle), Some(mode)) => {
+                handle.store(Arc::new(mode));
+                true
+            }
+            _ => false,
+        };
         drop(s); // release the lock before any potentially-blocking I/O
 
         if let (Some(submitter), Some(envelope)) = (submitter, batch_envelope) {
@@ -1153,6 +1292,19 @@ impl TreeRunner {
             }
         }
         self.metrics.set_disaster_mode_active(false);
+        if restored {
+            self.metrics.inc_endpoint_trust_mode_restored();
+        } else if endpoint_swap.is_none() {
+            // No handle attached at exit time — disaster bookkeeping ran
+            // without a real endpoint behind it. L11: surface visibly.
+            self.metrics.inc_endpoint_trust_mode_switch_skipped();
+        }
+        // Handle present but no prior-mode captured: deliberately no
+        // metric — this happens when an operator attached the handle
+        // after enter_disaster_mode_with_config, and clobbering the
+        // current mode could demote a live AdmissionGated to a default
+        // that hides the misconfiguration. Operators see the imbalance
+        // via (set_to_disaster - restored) > 0 instead.
     }
 
     /// Caller must check
@@ -1534,19 +1686,19 @@ async fn handle_frame(
                 metrics.inc_revocation_rate_limited();
                 return Ok(());
             }
-            let mutation =
-                match crate::trust::revocation::RevocationMutation::decode_dcbor(&bytes) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        tracing::warn!(
-                            thumb = %s.self_thumb.short_hex(),
-                            from = %from.short_hex(),
-                            error = %e,
-                            "tree runner: dropped malformed RevocationMutation",
-                        );
-                        return Err(());
-                    }
-                };
+            let mutation = match crate::trust::revocation::RevocationMutation::decode_dcbor(&bytes)
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(
+                        thumb = %s.self_thumb.short_hex(),
+                        from = %from.short_hex(),
+                        error = %e,
+                        "tree runner: dropped malformed RevocationMutation",
+                    );
+                    return Err(());
+                }
+            };
             // Dedup: if already seen, drop silently (not an error) and
             // bump the dedup-dropped counter so the silent path is
             // observable (L11).

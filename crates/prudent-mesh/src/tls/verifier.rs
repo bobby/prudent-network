@@ -62,23 +62,40 @@ pub use crate::trust::TrustMode;
 /// Custom `ServerCertVerifier` that walks the prudent-mesh hybrid
 /// cert's five custom extensions and validates the L15 binding +
 /// hybrid delegation.
+///
+/// Holds an [`Arc<ArcSwap<TrustMode>>`] (shared with the
+/// [`crate::quic::endpoint::PeerEndpoint`]) so a Phase 3E (ADR-0063)
+/// disaster-mode swap on the endpoint reaches the TLS verifier path
+/// on the next handshake without re-binding the endpoint.
 #[derive(Debug)]
 pub struct HybridCertVerifier {
     network_gid: NetworkGid,
-    mode: TrustMode,
+    mode: crate::quic::endpoint::TrustModeHandle,
     provider: Arc<CryptoProvider>,
 }
 
 impl HybridCertVerifier {
     /// Construct a verifier rooted at the supplied `NetworkGid` +
-    /// `TrustMode`. Uses [`super::provider_hybrid_only`] as the
-    /// underlying CryptoProvider for TLS 1.3 signature verification.
-    pub fn new(network_gid: NetworkGid, mode: TrustMode) -> Self {
+    /// shared trust-mode handle. Uses [`super::provider_hybrid_only`]
+    /// as the underlying CryptoProvider for TLS 1.3 signature verification.
+    ///
+    /// Most callers should obtain the handle via
+    /// [`crate::quic::endpoint::PeerEndpoint::trust_mode_handle`].
+    /// Tests that want a fresh, never-swapped handle can build one
+    /// via [`Self::with_owned_mode`].
+    pub fn new(network_gid: NetworkGid, mode: crate::quic::endpoint::TrustModeHandle) -> Self {
         Self {
             network_gid,
             mode,
             provider: super::provider_hybrid_only(),
         }
+    }
+
+    /// Convenience constructor for callers (mostly tests) that hold an
+    /// owned [`TrustMode`] and want the verifier to wrap it in a fresh,
+    /// independent [`ArcSwap`] cell.
+    pub fn with_owned_mode(network_gid: NetworkGid, mode: TrustMode) -> Self {
+        Self::new(network_gid, Arc::new(arc_swap::ArcSwap::from_pointee(mode)))
     }
 
     /// Construct with a caller-supplied CryptoProvider — escape hatch
@@ -87,7 +104,7 @@ impl HybridCertVerifier {
     /// across providers).
     pub fn with_provider(
         network_gid: NetworkGid,
-        mode: TrustMode,
+        mode: crate::quic::endpoint::TrustModeHandle,
         provider: Arc<CryptoProvider>,
     ) -> Self {
         Self {
@@ -102,9 +119,9 @@ impl HybridCertVerifier {
         self.network_gid
     }
 
-    /// Borrow the trust mode.
-    pub fn mode(&self) -> &TrustMode {
-        &self.mode
+    /// Snapshot of the trust mode currently configured.
+    pub fn mode(&self) -> Arc<TrustMode> {
+        self.mode.load_full()
     }
 }
 
@@ -333,7 +350,12 @@ impl HybridCertVerifier {
         //    VC check is the post-handshake protocol (trust::vc_present),
         //    NOT in the TLS cert verifier. Do NOT move admission checks
         //    into this function; see ADR-0059 §Design.
-        match &self.mode {
+        //
+        //    The mode is loaded fresh per call (lock-free via ArcSwap) so a
+        //    runner-initiated Disaster Mode swap reaches this path on the
+        //    next handshake.
+        let mode = self.mode.load();
+        match &**mode {
             TrustMode::TofuOpen => Ok(()),
             #[cfg(feature = "admission-trust")]
             TrustMode::AdmissionGated { .. } | TrustMode::Disaster { .. } => Ok(()),
@@ -526,7 +548,7 @@ mod tests {
     #[test]
     fn round_trip_cert_verifies() {
         let (bundle, gid) = build_default_bundle();
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         verifier
             .verify_server_cert(
                 &bundle.cert,
@@ -545,7 +567,7 @@ mod tests {
     fn wrong_network_gid_is_rejected() {
         let (bundle, _gid) = build_default_bundle();
         let wrong_gid = NetworkGid::new([0xDE, 0xAD, 0xBE, 0xEF, 0xFE]);
-        let verifier = HybridCertVerifier::new(wrong_gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(wrong_gid, TrustMode::TofuOpen);
         let err = verifier
             .verify_server_cert(
                 &bundle.cert,
@@ -600,7 +622,7 @@ mod tests {
         tampered[tamper_at] ^= 0xFF;
         let tampered_cert = CertificateDer::from(tampered);
 
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let result = verifier.verify_server_cert(
             &tampered_cert,
             &[],
@@ -620,7 +642,7 @@ mod tests {
         let huge = vec![0u8; MAX_CERT_DER_LEN + 1];
         let cert = CertificateDer::from(huge);
         let gid = NetworkGid::new([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let err = verifier
             .verify_server_cert(&cert, &[], &dummy_server_name(), &[], dummy_unix_time())
             .unwrap_err();
@@ -634,7 +656,7 @@ mod tests {
         let trash = vec![0u8; 64];
         let cert = CertificateDer::from(trash);
         let gid = NetworkGid::new([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let err = verifier
             .verify_server_cert(&cert, &[], &dummy_server_name(), &[], dummy_unix_time())
             .unwrap_err();
@@ -653,7 +675,7 @@ mod tests {
         let (bundle, gid) = build_default_bundle();
         let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
         let past_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after + 1));
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let err = verifier
             .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], past_expiry)
             .unwrap_err();
@@ -671,7 +693,7 @@ mod tests {
         let (bundle, gid) = build_default_bundle();
         let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
         let at_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after));
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         verifier
             .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], at_expiry)
             .expect("cert at exact not_after boundary must still be valid");
@@ -681,7 +703,7 @@ mod tests {
     #[test]
     fn supported_verify_schemes_includes_ed25519() {
         let gid = NetworkGid::new([0u8; 5]);
-        let verifier = HybridCertVerifier::new(gid, TrustMode::TofuOpen);
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let schemes = verifier.supported_verify_schemes();
         assert!(schemes.contains(&SignatureScheme::ED25519));
     }
