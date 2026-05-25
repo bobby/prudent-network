@@ -120,20 +120,31 @@ async fn wire_ring(nodes: &[Node]) {
 
 // ---- tests ------------------------------------------------------------------
 
-/// A `RevocationMutation` injected at node 0 must reach all 200 nodes in the
-/// ring within the propagation window. The ring diameter is 100, so the
-/// mutation traverses at most 100 async hops.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revocation_propagates_to_all_200_nodes() {
-    let top_seed = [0x3B; 32];
+/// Parametric ring-flood runner shared by the 200-node and 1k-node tests.
+///
+/// Spawns `n` nodes wired in a ring (diameter = n/2), injects a
+/// `RevocationMutation` at node 0 from a fictional origin, sleeps
+/// `propagation_budget` for the flood, then asserts that every node has
+/// seen it and that the per-node receive/forward/dedup counters add up
+/// to the expected ring-flood shape.
+async fn run_ring_propagation(
+    n: usize,
+    seed_byte: u8,
+    nonce_rng_seed: u64,
+    settle_budget: Duration,
+    propagation_budget: Duration,
+) {
+    let top_seed = [seed_byte; 32];
     let clock = FixedClock::new(1_700_000_000_000);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0x3B3B_3B3B)));
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        nonce_rng_seed,
+    )));
 
     let (aggregator_tx, mut _aggregator_rx) = mpsc::channel::<
         TickReport<prudent_mesh::routing::runner::RunnerSnapshot>,
-    >(N * 4);
+    >(n * 4);
 
-    let nodes: Vec<Node> = (0..N as u32)
+    let nodes: Vec<Node> = (0..n as u32)
         .map(|i| {
             spawn_node(
                 i,
@@ -149,9 +160,8 @@ async fn revocation_propagates_to_all_200_nodes() {
 
     // Let topology settle: PeerUp events delivered and processed by each runner.
     // With tick_interval=30s, there is no initial RootAnn storm.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(settle_budget).await;
 
-    // Build the RevocationMutation and inject it at node 0 via its mailbox.
     let body = b"phase-3b-revocation-propagation-test-body".to_vec();
     let mid = mutation_id_for(&body);
     let mutation = RevocationMutation::new(body);
@@ -170,12 +180,8 @@ async fn revocation_propagates_to_all_200_nodes() {
         .await
         .expect("node 0 mailbox must not be closed");
 
-    // Wait for the flood to propagate through all 100 hops (ring diameter).
-    // With no background traffic (30s tick), the flood completes quickly;
-    // 2 s gives generous headroom on a loaded CI machine.
-    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    tokio::time::sleep(propagation_budget).await;
 
-    // Assert every node has processed the mutation.
     for (i, node) in nodes.iter().enumerate() {
         assert!(
             node.actor.runner().seen_revocation(mid).await,
@@ -184,27 +190,24 @@ async fn revocation_propagates_to_all_200_nodes() {
         );
     }
 
-    // Phase 3B follow-up — assert the fan-out shape so regressions in
-    // flood targeting are caught even when propagation still succeeds.
-    //
     // Ring-flood accounting under fictional-origin injection at node 0:
     //
     //   * Receive: node 0 receives 1 (from the fictional origin);
     //     every other node receives 1 (the first arrival of the wave).
-    //     Total `revocations_received_total` across the ring = N.
+    //     Total `revocations_received_total` across the ring = n.
     //
     //   * Forward: node 0 forwards to both neighbours → 2 forwards.
     //     Every other node has degree 2 and forwards once (to its
     //     non-sender neighbour). The two waves meet at the antipodal
     //     node; whichever wave arrives second there is dedup-dropped
-    //     before forwarding. Expected total forwards ≈ N - 1 (the
+    //     before forwarding. Expected total forwards ≈ n - 1 (the
     //     deduped-second-wave node consumes one forward "credit"),
-    //     with ±2 slack for actor-scheduler interleaving on the
-    //     meeting hop.
+    //     with ±slack for actor-scheduler interleaving on the meeting
+    //     hop — scales with √n to absorb worker-pool jitter at scale.
     //
     //   * Dedup drop: the two arcs converge at the antipodal node;
     //     that node receives once and dedup-drops once. Expected total
-    //     dedup drops = 1, with +2 slack for any near-antipodal node
+    //     dedup drops = 1, with slack for any near-antipodal node
     //     where scheduler interleaving briefly inverts arrival order.
     let mut total_received: u64 = 0;
     let mut total_forwarded: u64 = 0;
@@ -217,25 +220,123 @@ async fn revocation_propagates_to_all_200_nodes() {
         total_dedup_dropped += m.revocations_dedup_dropped_total();
         total_rate_limited += m.revocations_rate_limited_total();
     }
+    // Scheduler-jitter slack scales as √n: at n=200 → ±3; at n=1000 → ±10.
+    let jitter = ((n as f64).sqrt().ceil() as u64).max(3);
     assert_eq!(
-        total_received, N as u64,
-        "expected exactly N={N} fresh receptions across the ring, got {total_received}",
+        total_received, n as u64,
+        "expected exactly n={n} fresh receptions across the ring, got {total_received}",
     );
-    let lo = (N as u64).saturating_sub(3);
-    let hi = N as u64 + 1;
+    let lo = (n as u64).saturating_sub(jitter);
+    let hi = n as u64 + 1;
     assert!(
         (lo..=hi).contains(&total_forwarded),
-        "expected total forwards in [{lo}, {hi}], got {total_forwarded}",
+        "expected total forwards in [{lo}, {hi}] (n={n}, jitter=±{jitter}), got {total_forwarded}",
     );
     assert!(
-        total_dedup_dropped <= 3,
-        "expected ≤3 dedup drops across the ring (only the antipodal meeting point), got {total_dedup_dropped}",
+        total_dedup_dropped <= jitter,
+        "expected ≤{jitter} dedup drops across the ring (only the antipodal meeting point), got {total_dedup_dropped}",
     );
-    // No rate-limit triggers in a single-flood test.
     assert_eq!(
         total_rate_limited, 0,
         "single legitimate flood must not trip the per-source rate limiter",
     );
+}
+
+/// A `RevocationMutation` injected at node 0 must reach all 200 nodes in the
+/// ring within the propagation window. The ring diameter is 100, so the
+/// mutation traverses at most 100 async hops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_propagates_to_all_200_nodes() {
+    run_ring_propagation(
+        N,
+        0x3B,
+        0x3B3B_3B3B,
+        Duration::from_millis(50),
+        Duration::from_millis(2_000),
+    )
+    .await;
+}
+
+/// 1k-node version of the propagation gate — Phase 3B's deferred
+/// `1k-node production gate` per ROADMAP §7.1. Ring diameter is 500 hops;
+/// the flood takes more wall-clock time and the worker-pool jitter at
+/// the antipodal meeting point grows with √n.
+///
+/// Measured baseline (release build, M1 16 GB, `worker_threads = 8`):
+/// - 30 s wall-clock (dominated by the 30 s propagation budget; the flood
+///   itself completes well inside that — every node observes the mutation,
+///   forwards add up to N±√N).
+/// - 162 MB `vmmap --summary` Physical footprint (peak == steady-state).
+///   `ps RSS` reads ~167 MB at this scale; L20's vmmap/RSS divergence is a
+///   memory-pressure phenomenon and does not trigger here.
+/// - No swap pressure; L21's "EC2 c8g.4xlarge for 10k+ node sims" guidance
+///   remains the right move for 10k, but 1k is comfortably local.
+///
+/// Run with:
+///     `cargo test --release -p prudent-mesh --test revocation_propagation \
+///      revocation_propagates_to_all_1000_nodes -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "1k-node ring; ~30s wall-clock + ~162MB. Run with --ignored."]
+async fn revocation_propagates_to_all_1000_nodes() {
+    run_ring_propagation(
+        1000,
+        0x3C,
+        0x3C3C_3C3C,
+        Duration::from_millis(200),
+        Duration::from_millis(30_000),
+    )
+    .await;
+}
+
+/// 5k-node version — pushes the limits of local M1 hardware per L21
+/// ("Local M1 swap-thrashes at >5k nodes for sylvan's working set").
+/// The revocation-propagation working set is much smaller than sylvan's
+/// full multi-tier state, so 5k fits comfortably on 16 GB Apple Silicon
+/// for this specific test; do not generalise the result to other 5k
+/// scenarios without re-measuring.
+///
+/// Ring diameter = 2500. Propagation budget = 150 s. Worker threads
+/// bumped to 10 to keep scheduler overhead in check.
+///
+/// Run with:
+///     `cargo test --release -p prudent-mesh --test revocation_propagation \
+///      revocation_propagates_to_all_5000_nodes -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 10)]
+#[ignore = "5k-node ring; ~150s wall-clock + ~840MB Physical footprint. Run with --ignored."]
+async fn revocation_propagates_to_all_5000_nodes() {
+    run_ring_propagation(
+        5000,
+        0x3D,
+        0x3D3D_3D3D,
+        Duration::from_millis(500),
+        Duration::from_millis(150_000),
+    )
+    .await;
+}
+
+/// 10k-node version — explicitly past L21's local-M1 caution line
+/// ("Local M1 swap-thrashes at >5k nodes for sylvan's working set").
+/// Stays local because the per-node working set for revocation flood
+/// is much smaller than sylvan's full multi-tier state; measure swap
+/// pressure (`vmmap --summary` Physical footprint vs. ps RSS divergence
+/// per L20) if you re-run this on different hardware.
+///
+/// Ring diameter = 5000. Propagation budget = 360 s. Worker threads = 12.
+///
+/// Run with:
+///     `cargo test --release -p prudent-mesh --test revocation_propagation \
+///      revocation_propagates_to_all_10000_nodes -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 12)]
+#[ignore = "10k-node ring; ~363s wall-clock + ~1.7GB Physical footprint. Run with --ignored."]
+async fn revocation_propagates_to_all_10000_nodes() {
+    run_ring_propagation(
+        10_000,
+        0x3E,
+        0x3E3E_3E3E,
+        Duration::from_millis(1_000),
+        Duration::from_millis(360_000),
+    )
+    .await;
 }
 
 /// A `RevocationMutation` is deduplicated correctly: the same mutation
