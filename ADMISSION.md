@@ -498,6 +498,10 @@ The batch is submitted to Rekor as a single entry of type `urn:admission:disaste
 
 **No coordinated partition-mode root rotation.** If a Site root is compromised during partition, the federation accepts the loss until recovery; the transparency log provides the audit trail. This is a known limitation, documented honestly.
 
+### 8.6 Capability scope of disaster-issued credentials
+
+Disaster-issued credentials carry the same `mesh.peer` capability as regular member credentials. Consumers that admit credentials under a disaster-mode trust path (e.g., Prudent Mesh's `TrustMode::Disaster`) require the same scope they would under normal-mode admission — `mesh.peer` — not a narrower disaster-specific scope. The 30-day cached-snapshot staleness window (§8.1) is the security bound on disaster admission; the admission scope is not. Decision pinned by `decisions/ADR-0065-disaster-mode-scope.md`; the consumer-side rationale (preserving partition-time communication, which is the point of disaster mode) is recorded there.
+
 ## 9. did:web Document schema
 
 Each Site publishes its DID Document at `https://site.example/.well-known/did.json`. The document follows W3C DID Core 1.1 (CR March 2026) plus admission-layer service entries:

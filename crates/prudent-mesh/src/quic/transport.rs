@@ -44,15 +44,16 @@ use prudent_admission::verifier::VerifiedClaim;
 
 /// Required scope used when [`TrustMode::Disaster`] runs `negotiate_vc`.
 ///
-/// `mesh.peer` is the broad default — strictly less authority elevation
-/// than any narrower scope a Disaster-issued credential might carry, so
-/// the fallback is safe. ROADMAP §4.3 OPEN "Disaster-Mode scope
-/// refinement" tracks the v1.x/v2 follow-up to derive a per-snapshot
-/// narrower scope from the cached `DisasterModeConfig`.
+/// ADR-0065 ratifies `mesh.peer` as *the* required scope under disaster
+/// mode — same scope as `AdmissionGated`, by deliberate design. The
+/// cached-snapshot staleness window (`CachedSnapshot::MAX_AGE_MS = 30
+/// days`) is the security bound; the admission scope is not. Narrowing
+/// the scope would not tighten the staleness bound, only disenfranchise
+/// members during a partition — the opposite of disaster mode's purpose.
 ///
 /// Lazily constructed once per process instead of per call.
 #[cfg(feature = "admission-trust")]
-static DISASTER_DEFAULT_SCOPE: LazyLock<prudent_core::capability::Scope> = LazyLock::new(|| {
+static DISASTER_REQUIRED_SCOPE: LazyLock<prudent_core::capability::Scope> = LazyLock::new(|| {
     prudent_core::capability::Scope::admission("mesh.peer")
         .expect("mesh.peer is a valid admission scope")
 });
@@ -191,15 +192,14 @@ impl PeerConnection {
                 if !cached_snapshot.is_valid_at(now_ms) {
                     return Err(TrustError::PeerVcInvalid);
                 }
-                // Broad `mesh.peer` default — see DISASTER_DEFAULT_SCOPE
-                // comment above and ROADMAP §4.3 OPEN row for the
-                // per-snapshot scope refinement follow-up.
+                // ADR-0065: `mesh.peer` is the required scope under disaster
+                // mode (not a fallback). See DISASTER_REQUIRED_SCOPE doc above.
                 negotiate_vc(
                     &self.connection,
                     is_initiator,
                     local_vc,
                     verifier,
-                    &DISASTER_DEFAULT_SCOPE,
+                    &DISASTER_REQUIRED_SCOPE,
                     now_ms,
                 )
                 .await
