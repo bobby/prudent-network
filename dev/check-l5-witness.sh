@@ -16,7 +16,8 @@
 # Exit codes:
 #   0 — witness matches the constant.
 #   1 — mismatch (drift detected; investigate before merging).
-#   2 — environment problem (Python missing, source file moved).
+#   2 — environment problem (Python missing, source file moved, or
+#       the const block is malformed / has wrong byte count).
 #
 # Run locally:
 #   ./dev/check-l5-witness.sh
@@ -35,43 +36,70 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 2
 fi
 
-# Independent derivation: SHA-256 over 2560 zero bytes (Ed25519 32 +
-# ML-DSA-44 1312 + X25519 32 + ML-KEM-768 1184 = 2560).
-expected_hex=$(python3 -c "import hashlib; print(hashlib.sha256(b'\\x00' * 2560).hexdigest())")
+# All extraction + comparison in a single Python invocation. Python is
+# already required for the independent SHA-256 derivation, so doing the
+# array parsing here too eliminates the awk extractor's two failure
+# modes:
+#   * a future comment inside the array literal containing a `0xNN`
+#     literal (line- and block-comments are stripped before extraction);
+#   * hex literals on the closing `];` line being dropped because the
+#     extractor's branch ordering reset state before scanning bytes.
+# The regex insists on `[u8; 32]` + exactly 32 `0xNN` bytes inside the
+# matched block, so any reformat that smuggles the wrong count fails
+# loudly rather than silently passing.
+python3 - "$SOURCE" <<'PY'
+import hashlib
+import re
+import sys
 
-# Extract the baked-in constant. The declaration spans two lines
-# (16 bytes per line) inside a fixed `[u8; 32]` literal. Pull every
-# `0xNN` between the opening `[` of the declaration and the matching
-# `];`, concatenate, lowercase.
-actual_hex=$(awk '
-    /pub const PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS: \[u8; 32\] = \[/ { in_const = 1; next }
-    in_const && /\];/ { in_const = 0 }
-    in_const {
-        while (match($0, /0x[0-9A-Fa-f]{2}/)) {
-            byte = substr($0, RSTART + 2, 2)
-            printf("%s", tolower(byte))
-            $0 = substr($0, RSTART + RLENGTH)
-        }
-    }
-' "$SOURCE")
+source_path = sys.argv[1]
+with open(source_path, "r", encoding="utf-8") as fh:
+    src = fh.read()
 
-if [[ -z "$actual_hex" ]]; then
-    echo "L5 witness: could not extract bytes from $SOURCE — has the constant moved or been reformatted?" >&2
-    exit 2
-fi
+block = re.search(
+    r"pub\s+const\s+PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS\s*:\s*"
+    r"\[\s*u8\s*;\s*32\s*\]\s*=\s*\[(?P<body>.*?)\]\s*;",
+    src,
+    re.DOTALL,
+)
+if block is None:
+    print(
+        f"L5 witness: could not find `pub const PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS: [u8; 32] = [ ... ];` "
+        f"in {source_path}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
 
-if [[ ${#actual_hex} -ne 64 ]]; then
-    echo "L5 witness: extracted ${#actual_hex} hex chars from $SOURCE, expected 64 (32 bytes)" >&2
-    echo "  actual: $actual_hex" >&2
-    exit 2
-fi
+body = block.group("body")
+# Strip line + block comments so a future explanatory comment inside
+# the array literal cannot smuggle a `0xNN` literal into the byte count.
+body_no_line_comments = re.sub(r"//[^\n]*", "", body)
+body_clean = re.sub(r"/\*.*?\*/", "", body_no_line_comments, flags=re.DOTALL)
 
-if [[ "$expected_hex" != "$actual_hex" ]]; then
-    echo "L5 witness MISMATCH:" >&2
-    echo "  Python SHA-256(0 * 2560):       $expected_hex" >&2
-    echo "  PUBKEY_THUMBPRINT_ALL_ZERO...:  $actual_hex" >&2
-    echo "  source: $SOURCE" >&2
-    exit 1
-fi
+bytes_found = re.findall(r"0x([0-9a-fA-F]{2})", body_clean)
+if len(bytes_found) != 32:
+    print(
+        f"L5 witness: extracted {len(bytes_found)} `0xNN` literals from "
+        f"PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS, expected exactly 32 — "
+        f"has the constant been reformatted?",
+        file=sys.stderr,
+    )
+    if bytes_found:
+        print("  bytes found: " + ", ".join("0x" + b for b in bytes_found), file=sys.stderr)
+    sys.exit(2)
 
-echo "L5 witness OK: $expected_hex (SHA-256 of 2560 zero bytes matches PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS)"
+actual_hex = "".join(b.lower() for b in bytes_found)
+expected_hex = hashlib.sha256(b"\x00" * 2560).hexdigest()
+
+if actual_hex != expected_hex:
+    print("L5 witness MISMATCH:", file=sys.stderr)
+    print(f"  Python SHA-256(0 * 2560):       {expected_hex}", file=sys.stderr)
+    print(f"  PUBKEY_THUMBPRINT_ALL_ZERO...:  {actual_hex}", file=sys.stderr)
+    print(f"  source: {source_path}", file=sys.stderr)
+    sys.exit(1)
+
+print(
+    f"L5 witness OK: {expected_hex} "
+    f"(SHA-256 of 2560 zero bytes matches PUBKEY_THUMBPRINT_ALL_ZERO_STAND_INS)"
+)
+PY

@@ -207,7 +207,13 @@ jobs:
   #     `--no-default-features` lane but per-crate scoped here).
   #   * Each agent alone — agent-nebula, agent-yggdrasil,
   #     agent-meshcore, agent-tor.
-  #   * `all` — all four together (cross-feature unification).
+  #   * `all-agents` — all four together with `--no-default-features`
+  #     (cross-feature unification under the embedded-target shape).
+  #   * `default+all-agents` — diagonal cell: default features ON plus
+  #     every agent. Catches feature-unification breaks that only show
+  #     up when an agent is combined with the default-feature set
+  #     (e.g., a transitive dep enabled by `default` colliding with a
+  #     dep an agent activates).
   #
   # `cargo test --no-run` (compile-only) keeps the matrix cheap; the
   # full test execution lives in lanes 1 / 2 / 3 with all-features
@@ -226,7 +232,8 @@ jobs:
           - "agent-yggdrasil"
           - "agent-meshcore"
           - "agent-tor"
-          - "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+          - "all-agents"
+          - "default+all-agents"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -235,18 +242,40 @@ jobs:
           key: pa-features-${{ matrix.feature }}
       - name: cargo check
         run: |
-          if [ "${{ matrix.feature }}" = "none" ]; then
-            cargo check -p prudent-admission --no-default-features
-          else
-            cargo check -p prudent-admission --no-default-features --features "${{ matrix.feature }}"
-          fi
+          case "${{ matrix.feature }}" in
+            "none")
+              cargo check -p prudent-admission --no-default-features
+              ;;
+            "all-agents")
+              cargo check -p prudent-admission --no-default-features \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+              ;;
+            "default+all-agents")
+              cargo check -p prudent-admission \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+              ;;
+            *)
+              cargo check -p prudent-admission --no-default-features --features "${{ matrix.feature }}"
+              ;;
+          esac
       - name: cargo test --no-run
         run: |
-          if [ "${{ matrix.feature }}" = "none" ]; then
-            cargo test -p prudent-admission --no-default-features --no-run
-          else
-            cargo test -p prudent-admission --no-default-features --features "${{ matrix.feature }}" --no-run
-          fi
+          case "${{ matrix.feature }}" in
+            "none")
+              cargo test -p prudent-admission --no-default-features --no-run
+              ;;
+            "all-agents")
+              cargo test -p prudent-admission --no-default-features \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor" --no-run
+              ;;
+            "default+all-agents")
+              cargo test -p prudent-admission \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor" --no-run
+              ;;
+            *)
+              cargo test -p prudent-admission --no-default-features --features "${{ matrix.feature }}" --no-run
+              ;;
+          esac
 
   # Lane 7: docs build cleanly with no broken intra-doc links.
   docs:

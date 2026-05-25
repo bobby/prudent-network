@@ -120,13 +120,16 @@ async fn wire_ring(nodes: &[Node]) {
 
 // ---- tests ------------------------------------------------------------------
 
-/// Parametric ring-flood runner shared by the 200-node and 1k-node tests.
+/// Parametric ring-flood runner shared by the 200-node and 1k/5k/10k tests.
 ///
 /// Spawns `n` nodes wired in a ring (diameter = n/2), injects a
-/// `RevocationMutation` at node 0 from a fictional origin, sleeps
-/// `propagation_budget` for the flood, then asserts that every node has
-/// seen it and that the per-node receive/forward/dedup counters add up
-/// to the expected ring-flood shape.
+/// `RevocationMutation` at node 0 from a fictional origin, polls until
+/// every node has seen it (bailing at `propagation_budget` as the
+/// regression deadline), then asserts the per-node receive/forward/dedup
+/// counters add up to the expected ring-flood shape. The poll-then-assert
+/// pattern means wall-clock under healthy conditions tracks real flood
+/// time — a regression that doubles the flood is visible in the
+/// `eprintln!` summary even when it stays inside the budget.
 async fn run_ring_propagation(
     n: usize,
     seed_byte: u8,
@@ -180,7 +183,41 @@ async fn run_ring_propagation(
         .await
         .expect("node 0 mailbox must not be closed");
 
-    tokio::time::sleep(propagation_budget).await;
+    // Poll-until-all-seen with `propagation_budget` as the deadline.
+    // Replaces the original blanket `sleep(propagation_budget)`; the
+    // budget remains the regression bound, but the healthy path ends
+    // as soon as the flood completes — wall-clock for the final
+    // per-node assertions reflects real flood time, not the sleep,
+    // so a regression that doubles the flood is visible in CI output
+    // even while staying inside the budget.
+    let poll_interval = if n >= 5000 {
+        Duration::from_millis(1_000)
+    } else if n >= 1000 {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(100)
+    };
+    let start = std::time::Instant::now();
+    let deadline = start + propagation_budget;
+    let last_seen: usize = loop {
+        let mut seen: usize = 0;
+        for node in nodes.iter() {
+            if node.actor.runner().seen_revocation(mid).await {
+                seen += 1;
+            }
+        }
+        if seen == n || std::time::Instant::now() >= deadline {
+            break seen;
+        }
+        tokio::time::sleep(poll_interval).await;
+    };
+    eprintln!(
+        "[revocation_propagation n={n}] flood reached {last_seen}/{n} after {:?} \
+         (budget {:?}, poll {:?})",
+        start.elapsed(),
+        propagation_budget,
+        poll_interval,
+    );
 
     for (i, node) in nodes.iter().enumerate() {
         assert!(
@@ -220,8 +257,16 @@ async fn run_ring_propagation(
         total_dedup_dropped += m.revocations_dedup_dropped_total();
         total_rate_limited += m.revocations_rate_limited_total();
     }
-    // Scheduler-jitter slack scales as √n: at n=200 → ±3; at n=1000 → ±10.
-    let jitter = ((n as f64).sqrt().ceil() as u64).max(3);
+    // Scheduler-jitter slack: ±3 at the original 200-node scale (preserves
+    // the assertion sensitivity the test had before parametrisation); ±√n
+    // at larger scales to absorb worker-pool interleaving at the antipodal
+    // meeting point. Concrete values: n=200 → ±3, n=1000 → ±32,
+    // n=5000 → ±71, n=10000 → ±100.
+    let jitter: u64 = if n <= 200 {
+        3
+    } else {
+        (n as f64).sqrt().ceil() as u64
+    };
     assert_eq!(
         total_received, n as u64,
         "expected exactly n={n} fresh receptions across the ring, got {total_received}",
@@ -263,9 +308,10 @@ async fn revocation_propagates_to_all_200_nodes() {
 /// the antipodal meeting point grows with √n.
 ///
 /// Measured baseline (release build, M1 16 GB, `worker_threads = 8`):
-/// - 30 s wall-clock (dominated by the 30 s propagation budget; the flood
-///   itself completes well inside that — every node observes the mutation,
-///   forwards add up to N±√N).
+/// - 30 s **propagation-budget ceiling**; healthy-run wall-clock tracks
+///   real flood time via the poll-until-all-seen loop and is well under
+///   the budget. Use `--nocapture` to see the `eprintln!` summary
+///   ("flood reached N/N after T").
 /// - 162 MB `vmmap --summary` Physical footprint (peak == steady-state).
 ///   `ps RSS` reads ~167 MB at this scale; L20's vmmap/RSS divergence is a
 ///   memory-pressure phenomenon and does not trigger here.
@@ -276,7 +322,7 @@ async fn revocation_propagates_to_all_200_nodes() {
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_1000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "1k-node ring; ~30s wall-clock + ~162MB. Run with --ignored."]
+#[ignore = "1k-node ring; 30s budget + ~162MB. Run with --ignored."]
 async fn revocation_propagates_to_all_1000_nodes() {
     run_ring_propagation(
         1000,
@@ -302,7 +348,7 @@ async fn revocation_propagates_to_all_1000_nodes() {
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_5000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
-#[ignore = "5k-node ring; ~150s wall-clock + ~840MB Physical footprint. Run with --ignored."]
+#[ignore = "5k-node ring; 150s budget + ~840MB Physical footprint. Run with --ignored."]
 async fn revocation_propagates_to_all_5000_nodes() {
     run_ring_propagation(
         5000,
@@ -327,7 +373,7 @@ async fn revocation_propagates_to_all_5000_nodes() {
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_10000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
-#[ignore = "10k-node ring; ~363s wall-clock + ~1.7GB Physical footprint. Run with --ignored."]
+#[ignore = "10k-node ring; 360s budget + ~1.7GB Physical footprint. Run with --ignored."]
 async fn revocation_propagates_to_all_10000_nodes() {
     run_ring_propagation(
         10_000,
