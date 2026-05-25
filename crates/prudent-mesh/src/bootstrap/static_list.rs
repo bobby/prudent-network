@@ -15,9 +15,11 @@ use prudent_core::codec::cbor::decode_with_limit;
 use prudent_core::identity::PubkeyThumbprint;
 
 use super::types::{
-    BootstrapError, BootstrapList, BootstrapPeer, MAX_ADDRESSES_PER_PEER, MAX_BOOTSTRAP_LIST_BYTES,
-    MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN,
+    BootstrapError, BootstrapList, BootstrapPeer, SignedBootstrapList, MAX_ADDRESSES_PER_PEER,
+    MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN,
+    MAX_SIGNED_BOOTSTRAP_CHAIN_LEN, MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
+use prudent_core::codec::cose::HybridEnvelope44;
 
 // ------------------------------------------------------------------
 // Encode
@@ -71,11 +73,114 @@ fn list_to_map(list: &BootstrapList) -> Map {
         "network_gid",
         ByteString::from(list.network_gid.as_bytes().as_slice()),
     );
+    m.insert("valid_from", list.valid_from);
+    m.insert("valid_until", list.valid_until);
     let peers: Vec<Map> = list.peers.iter().map(peer_to_map).collect();
     m.insert("peers", peers);
     // `dcbor::Map::to_cbor_data()` canonicalises keys in lexicographic order,
     // so insertion order above does not affect wire bytes (L3).
     m
+}
+
+// ------------------------------------------------------------------
+// SignedBootstrapList encode/decode (ADR-0064)
+// ------------------------------------------------------------------
+
+impl SignedBootstrapList {
+    /// Encode to canonical dCBOR bytes.
+    pub fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
+        let envelope = self
+            .envelope
+            .encode()
+            .map_err(|e| BootstrapError::Decode(format!("envelope encode: {e}")))?;
+        let signer = self
+            .signer_credential
+            .encode()
+            .map_err(|e| BootstrapError::Decode(format!("signer_credential encode: {e}")))?;
+        let chain: Result<Vec<Vec<u8>>, BootstrapError> = self
+            .chain
+            .iter()
+            .map(|env| {
+                env.encode()
+                    .map_err(|e| BootstrapError::Decode(format!("chain envelope encode: {e}")))
+            })
+            .collect();
+        let chain = chain?;
+
+        let mut m = Map::new();
+        m.insert("v", self.version as u64);
+        m.insert("envelope", ByteString::from(envelope));
+        m.insert("signer_credential", ByteString::from(signer));
+        let chain_bs: Vec<ByteString> = chain.into_iter().map(ByteString::from).collect();
+        m.insert("chain", chain_bs);
+
+        let cbor: CBOR = m.into();
+        Ok(cbor.to_cbor_data())
+    }
+
+    /// Decode from dCBOR bytes with L7 caps enforced at the decode
+    /// boundary.
+    pub fn decode(bytes: &[u8]) -> Result<Self, BootstrapError> {
+        if bytes.len() > MAX_SIGNED_BOOTSTRAP_LIST_BYTES {
+            return Err(BootstrapError::SignedTooLarge(bytes.len()));
+        }
+        let cbor = decode_with_limit(bytes, MAX_SIGNED_BOOTSTRAP_LIST_BYTES)
+            .map_err(|e| BootstrapError::Decode(e.to_string()))?;
+        let map = match cbor.into_case() {
+            CBORCase::Map(m) => m,
+            _ => return Err(BootstrapError::Decode("expected top-level map".into())),
+        };
+
+        let version: u64 = extract_u64(&map, "v")?;
+        let version: u8 = version.try_into().map_err(|_| {
+            BootstrapError::Decode(format!("signed v {version} out of u8 range"))
+        })?;
+
+        let envelope_bs: ByteString = map
+            .extract::<&str, ByteString>("envelope")
+            .map_err(|e| BootstrapError::Decode(format!("envelope: {e}")))?;
+        let envelope = HybridEnvelope44::decode(envelope_bs.data())
+            .map_err(|e| BootstrapError::Decode(format!("envelope decode: {e}")))?;
+
+        let signer_bs: ByteString = map
+            .extract::<&str, ByteString>("signer_credential")
+            .map_err(|e| BootstrapError::Decode(format!("signer_credential: {e}")))?;
+        let signer_credential = HybridEnvelope44::decode(signer_bs.data())
+            .map_err(|e| BootstrapError::Decode(format!("signer_credential decode: {e}")))?;
+
+        let chain_cbor = map
+            .get::<&str, CBOR>("chain")
+            .ok_or_else(|| BootstrapError::Decode("missing chain".into()))?;
+        let chain = decode_chain(&chain_cbor)?;
+
+        Ok(SignedBootstrapList {
+            version,
+            envelope,
+            signer_credential,
+            chain,
+        })
+    }
+}
+
+fn decode_chain(cbor: &CBOR) -> Result<Vec<HybridEnvelope44>, BootstrapError> {
+    let arr = match cbor.as_case() {
+        CBORCase::Array(a) => a,
+        _ => return Err(BootstrapError::Decode("chain must be array".into())),
+    };
+    if arr.len() > MAX_SIGNED_BOOTSTRAP_CHAIN_LEN {
+        return Err(BootstrapError::ChainTooLong(arr.len()));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let bs: ByteString = item
+            .clone()
+            .try_into()
+            .map_err(|e| BootstrapError::Decode(format!("chain entry: {e}")))?;
+        let env = HybridEnvelope44::decode(bs.data())
+            .map_err(|e| BootstrapError::Decode(format!("chain envelope decode: {e}")))?;
+        out.push(env);
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------
@@ -98,6 +203,15 @@ fn decode_inner(bytes: &[u8]) -> Result<BootstrapList, BootstrapError> {
     let network_gid = extract_bytes_exact(&map, "network_gid", 5)?;
     let network_gid = NetworkGid::new(network_gid.try_into().expect("length checked"));
 
+    let valid_from: u64 = extract_u64(&map, "valid_from")?;
+    let valid_until: u64 = extract_u64(&map, "valid_until")?;
+    if valid_until <= valid_from {
+        return Err(BootstrapError::InvalidValidityWindow {
+            valid_from,
+            valid_until,
+        });
+    }
+
     let peers_cbor = map
         .get::<&str, CBOR>("peers")
         .ok_or_else(|| BootstrapError::Decode("missing peers".into()))?;
@@ -106,6 +220,8 @@ fn decode_inner(bytes: &[u8]) -> Result<BootstrapList, BootstrapError> {
     Ok(BootstrapList {
         version,
         network_gid,
+        valid_from,
+        valid_until,
         peers,
     })
 }
@@ -236,6 +352,8 @@ mod tests {
         BootstrapList {
             version: 1,
             network_gid: NetworkGid::new([0x01, 0x02, 0x03, 0x04, 0x05]),
+            valid_from: 1_700_000_000_000,
+            valid_until: 1_900_000_000_000,
             peers: vec![fixture_peer()],
         }
     }
@@ -318,5 +436,131 @@ mod tests {
         assert_eq!(loaded, original);
         // Clean up.
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn validity_window_check() {
+        let list = fixture_list();
+        assert!(!list.is_valid_at(list.valid_from - 1));
+        assert!(list.is_valid_at(list.valid_from));
+        assert!(list.is_valid_at(list.valid_until - 1));
+        // valid_until is exclusive — equal-to is NOT valid.
+        assert!(!list.is_valid_at(list.valid_until));
+    }
+
+    #[test]
+    fn validate_rejects_degenerate_window() {
+        let mut list = fixture_list();
+        list.valid_from = list.valid_until;
+        let err = list.validate().unwrap_err();
+        assert!(
+            matches!(err, BootstrapError::InvalidValidityWindow { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_degenerate_window() {
+        // Encode a list whose valid_until <= valid_from; decoder must reject.
+        let mut list = fixture_list();
+        list.valid_until = list.valid_from; // degenerate
+        let encoded = list.encode();
+        let err = BootstrapList::decode(&encoded).unwrap_err();
+        assert!(
+            matches!(err, BootstrapError::InvalidValidityWindow { .. }),
+            "got {err:?}"
+        );
+    }
+}
+
+// ------------------------------------------------------------------
+// SignedBootstrapList tests (ADR-0064)
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod signed_tests {
+    use super::*;
+    use crate::bootstrap::types::{bootstrap_list_signing_input, BOOTSTRAP_LIST_DOMAIN_TAG};
+    use prudent_core::codec::cose::HybridEnvelope44;
+    use prudent_core::crypto::hybrid::HybridSignature44;
+
+    /// Fixture envelope — not cryptographically valid, only used to
+    /// exercise the encode/decode round-trip of the outer wrapper.
+    fn fixture_envelope(payload_byte: u8) -> HybridEnvelope44 {
+        HybridEnvelope44 {
+            payload: vec![payload_byte; 16],
+            signature: HybridSignature44 {
+                ed25519: [0u8; 64],
+                mldsa: vec![0u8; 2420],
+            },
+        }
+    }
+
+    #[test]
+    fn signing_input_is_domain_tag_prefixed() {
+        let payload = b"hello";
+        let input = bootstrap_list_signing_input(payload);
+        assert!(input.starts_with(BOOTSTRAP_LIST_DOMAIN_TAG));
+        // After the tag come 8 big-endian length bytes, then the payload.
+        let tag_end = BOOTSTRAP_LIST_DOMAIN_TAG.len();
+        let len_bytes = &input[tag_end..tag_end + 8];
+        let parsed_len = u64::from_be_bytes(len_bytes.try_into().unwrap());
+        assert_eq!(parsed_len, payload.len() as u64);
+        assert_eq!(&input[tag_end + 8..], payload);
+    }
+
+    #[test]
+    fn signing_input_is_unique_per_length() {
+        // Length prefix prevents `aaa | bbb` from colliding with `aabb | b`.
+        let a = bootstrap_list_signing_input(b"abc");
+        let b = bootstrap_list_signing_input(b"ab");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn signed_round_trip_empty_chain() {
+        let signed = SignedBootstrapList {
+            version: 1,
+            envelope: fixture_envelope(0xA1),
+            signer_credential: fixture_envelope(0xB2),
+            chain: vec![],
+        };
+        let encoded = signed.encode().expect("encode");
+        let decoded = SignedBootstrapList::decode(&encoded).expect("decode");
+        assert_eq!(decoded, signed);
+    }
+
+    #[test]
+    fn signed_round_trip_with_chain() {
+        let signed = SignedBootstrapList {
+            version: 1,
+            envelope: fixture_envelope(0xA1),
+            signer_credential: fixture_envelope(0xB2),
+            chain: vec![fixture_envelope(0xC3), fixture_envelope(0xD4)],
+        };
+        let encoded = signed.encode().expect("encode");
+        let decoded = SignedBootstrapList::decode(&encoded).expect("decode");
+        assert_eq!(decoded, signed);
+    }
+
+    #[test]
+    fn signed_decode_rejects_oversize_body() {
+        let huge = vec![0u8; MAX_SIGNED_BOOTSTRAP_LIST_BYTES + 1];
+        let err = SignedBootstrapList::decode(&huge).unwrap_err();
+        assert!(matches!(err, BootstrapError::SignedTooLarge(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn signed_validate_rejects_chain_too_long() {
+        let signed = SignedBootstrapList {
+            version: 1,
+            envelope: fixture_envelope(0xA1),
+            signer_credential: fixture_envelope(0xB2),
+            chain: (0..=MAX_SIGNED_BOOTSTRAP_CHAIN_LEN)
+                .map(|i| fixture_envelope(i as u8))
+                .collect(),
+        };
+        let err = signed.validate().unwrap_err();
+        assert!(matches!(err, BootstrapError::ChainTooLong(_)), "got {err:?}");
     }
 }

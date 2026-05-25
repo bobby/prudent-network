@@ -1,9 +1,17 @@
-;;; BootstrapList wire format per MESH_ROUTING.md §5.2
+;;; BootstrapList wire format per MESH_ROUTING.md §5.2 / §5.3
 ;;; dCBOR deterministic encoding (PROTOCOLS §2)
+;;;
+;;; valid_from / valid_until added in ADR-0064 for the admission-served
+;;; signed-envelope path (signed-bootstrap-list.cddl). The static-list
+;;; path uses the same wire format but skips the validity-window check
+;;; at decode time — operators with fs-level trust can set valid_until
+;;; to u64::MAX.
 
 bootstrap-list = {
     "v"           : uint,             ; format version (currently 1)
     "network_gid" : bytes .size 5,    ; 40-bit RFC 4193 Global ID
+    "valid_from"  : uint,             ; epoch ms, inclusive
+    "valid_until" : uint,             ; epoch ms, exclusive (> valid_from)
     "peers"       : [* bootstrap-peer],
 }
 

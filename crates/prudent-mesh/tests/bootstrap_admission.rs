@@ -16,7 +16,7 @@ use prudent_core::address::NetworkGid;
 use prudent_core::identity::PubkeyThumbprint;
 #[allow(unused_imports)]
 use prudent_mesh::bootstrap::admission::{
-    fetch_bootstrap_list, AdmissionBootstrapError, MESH_ROUTING_BOOTSTRAP_SERVICE_TYPE,
+    fetch_signed_bootstrap_list, AdmissionBootstrapError, MESH_ROUTING_BOOTSTRAP_SERVICE_TYPE,
 };
 use prudent_mesh::bootstrap::{BootstrapList, BootstrapPeer};
 
@@ -61,6 +61,8 @@ async fn fetch_bootstrap_list_from_mock_server() {
     let list = BootstrapList {
         version: 1,
         network_gid,
+        valid_from: 1_700_000_000_000,
+        valid_until: 1_900_000_000_000,
         peers: vec![BootstrapPeer {
             thumbprint: thumb,
             addresses: vec!["192.0.2.1:4242".parse().unwrap()],

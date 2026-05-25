@@ -31,6 +31,8 @@ async fn two_node_static_list_bootstrap_produces_candidates() {
     let list = BootstrapList {
         version: 1,
         network_gid,
+        valid_from: 1_700_000_000_000,
+        valid_until: 1_900_000_000_000,
         peers: vec![
             BootstrapPeer {
                 thumbprint: thumb_a,
@@ -57,6 +59,8 @@ async fn two_node_static_list_bootstrap_produces_candidates() {
                 admission_enabled: false,
             },
             network_gid,
+            valid_from: 1_700_000_000_000,
+            valid_until: 1_900_000_000_000,
             port: 4242,
         },
         aggregator: AggregatorConfig {

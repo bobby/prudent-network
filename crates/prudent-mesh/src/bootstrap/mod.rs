@@ -26,6 +26,7 @@
 
 pub mod manager;
 pub mod mdns;
+pub mod sign;
 pub mod sim_runner;
 pub mod static_list;
 pub mod types;
