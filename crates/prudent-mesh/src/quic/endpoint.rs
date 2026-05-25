@@ -18,8 +18,8 @@ use prudent_core::address::NetworkGid;
 use crate::metrics::MeshMetrics;
 use crate::tls::{
     client_config_with_verifier, server_config_with_cert, HybridCertBundle, HybridCertVerifier,
-    TrustMode,
 };
+use crate::trust::TrustMode;
 
 use super::error::QuicError;
 
@@ -34,6 +34,10 @@ pub struct PeerEndpoint {
     endpoint: Endpoint,
     metrics: Arc<MeshMetrics>,
     network_gid: NetworkGid,
+    /// The trust mode in effect for this endpoint. Stored so that
+    /// `PeerConnection::vc_negotiate` can retrieve the verifier +
+    /// required scope without the runner re-passing them on every call.
+    trust_mode: TrustMode,
 }
 
 impl PeerEndpoint {
@@ -73,7 +77,7 @@ impl PeerEndpoint {
         // The client uses the same hybrid cert verifier the server presents
         // through; this is symmetric (both ends present hybrid certs and
         // both ends run the same verifier).
-        let verifier = Arc::new(HybridCertVerifier::new(network_gid, trust_mode));
+        let verifier = Arc::new(HybridCertVerifier::new(network_gid, trust_mode.clone()));
         let rustls_client = client_config_with_verifier(verifier)?;
         let quic_client = QuicClientConfig::try_from(Arc::new(rustls_client))
             .map_err(|_| QuicError::NoInitialCipherSuite)?;
@@ -83,6 +87,7 @@ impl PeerEndpoint {
             endpoint,
             metrics,
             network_gid,
+            trust_mode,
         })
     }
 
@@ -109,6 +114,11 @@ impl PeerEndpoint {
     /// The network GID this endpoint serves.
     pub fn network_gid(&self) -> NetworkGid {
         self.network_gid
+    }
+
+    /// The trust mode in effect for this endpoint.
+    pub fn trust_mode(&self) -> &TrustMode {
+        &self.trust_mode
     }
 
     /// Gracefully close the endpoint. After `close`, in-flight

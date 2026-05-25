@@ -20,7 +20,7 @@
 //! | `tun` | User-facing IPv6 interface (Linux + macOS) | Phase 2C.5 |
 //! | `aem` | Anti-entropy (PinSketch + Negentropy) | Phase 2D |
 //! | `bootstrap` | mDNS + static + admission-served bootstrap | Phase 2E |
-//! | `trust` | TOFU + admission-integrated trust modes | Phase 2F |
+//! | [`trust`] | TOFU + admission-integrated trust modes | **Landed** (Phase 3A, ADR-0059) |
 //!
 //! # Discipline anchors
 //!
@@ -48,6 +48,7 @@ pub mod peer;
 pub mod quic;
 pub mod routing;
 pub mod tls;
+pub mod trust;
 pub mod tun;
 
 pub use peer::selection::{

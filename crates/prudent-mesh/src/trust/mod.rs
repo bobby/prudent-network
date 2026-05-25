@@ -1,0 +1,177 @@
+//! Admission-integrated trust modes for Prudent Mesh (Phase 3, ADR-0059–ADR-0062).
+//!
+//! This module owns the [`TrustMode`] enum (moved from `tls::verifier` in Phase 3A)
+//! and all the admission-integration logic: post-handshake VC presentation,
+//! revocation propagation, and Disaster Mode acceptance.
+//!
+//! # Module layout
+//!
+//! | Submodule | Role | Phase |
+//! |-----------|------|-------|
+//! | [`vc_present`] | `VcPresentation` wire type + symmetric `negotiate_vc` protocol | 3A |
+//! | [`revocation`] | `RevocationMutation` frame + `RevocationCache` + `verify_and_forward` | 3B |
+//! | [`disaster`] | `DisasterModeConfig`, `CachedSnapshot`, retroactive ingestion | 3D |
+//!
+//! # Feature gate
+//!
+//! `TrustMode::AdmissionGated` and `TrustMode::Disaster` require the
+//! `admission-trust` Cargo feature, which pulls `prudent-admission` as a
+//! dependency. `TrustMode::TofuOpen` and all module declarations are
+//! unconditional.
+//!
+//! # Discipline
+//!
+//! - **L4** — the TLS cert check (`HybridCertVerifier`) precedes this module;
+//!   all peers reaching `negotiate_vc` have already passed the L15 + hybrid
+//!   delegation check.
+//! - **L9** — VC subjects are full `PubkeyThumbprint`s; no truncated IDs are
+//!   used for security decisions.
+//! - **L11** — every rejection path is a discriminated [`TrustError`] variant.
+//! - **L15** — the `PubkeyThumbprint` in the admitted VC must match the peer's
+//!   TLS cert L15 identity; the admission `Verifier` enforces this binding.
+//! - **L18** / **L26** — `now_ms: u64` is caller-supplied throughout; no
+//!   internal `SystemTime` or `getrandom`.
+
+#[cfg(feature = "admission-trust")]
+use std::sync::Arc;
+
+#[cfg(feature = "admission-trust")]
+use prudent_admission::verifier::Verifier;
+#[cfg(feature = "admission-trust")]
+use prudent_core::capability::Scope;
+
+use thiserror::Error;
+
+pub mod disaster;
+pub mod revocation;
+pub mod vc_present;
+
+#[cfg(feature = "admission-trust")]
+use self::disaster::CachedSnapshot;
+
+// Re-export the negotiate_vc surface under the trust namespace so callers
+// don't need to reach into the submodule.
+#[cfg(feature = "admission-trust")]
+pub use vc_present::{negotiate_vc, VcPresentation, VcResult};
+
+/// Trust mode for a [`crate::quic::endpoint::PeerEndpoint`] /
+/// [`crate::quic::transport::PeerConnection`].
+///
+/// Moved from `tls::verifier::TrustMode` in Phase 3A (ADR-0059).
+/// `crate::tls::TrustMode` is now a re-export of this type.
+#[derive(Clone)]
+pub enum TrustMode {
+    /// **Trust-on-first-use (TOFU) open mode.**
+    ///
+    /// Accept any peer whose TLS cert passes the L15 hybrid binding check.
+    /// No post-handshake VC exchange. Used during Phase 2 (routing-only) and
+    /// during rollout before admission-layer state has converged.
+    TofuOpen,
+
+    /// **Admission-gated mode.**
+    ///
+    /// After the TLS 1.3 handshake, both peers run the symmetric
+    /// [`vc_present::negotiate_vc`] protocol on QUIC bidi stream 0. A
+    /// connection is admitted to `PeerTable` only when both sides have
+    /// verified each other's VC grants `required_scope`.
+    ///
+    /// Requires the `admission-trust` Cargo feature.
+    #[cfg(feature = "admission-trust")]
+    AdmissionGated {
+        /// The admission verifier. Runs the 8-step synchronous pipeline
+        /// (envelope → claim → temporal → chain walk → hybrid sig →
+        /// status list → Rekor → capability match) against the peer's
+        /// presented VC.
+        verifier: Arc<Verifier>,
+        /// The capability scope the peer's VC must grant. Typically
+        /// `prudent_core::capability::Scope::mesh_peer()` for normal peer
+        /// connections; a narrower scope for root-election candidates in
+        /// `ElectionMode::V2AdmissionAttested` (Phase 3C).
+        required_scope: Scope,
+    },
+
+    /// **Disaster Mode.**
+    ///
+    /// Like `AdmissionGated`, but the verifier is pre-configured with a
+    /// cached status-list snapshot (≤ 30 days old) and accepts VCs whose
+    /// revocation check falls within the snapshot window
+    /// (`ADMISSION.md §14`).
+    ///
+    /// Requires the `admission-trust` Cargo feature.
+    #[cfg(feature = "admission-trust")]
+    Disaster {
+        /// The admission verifier pre-configured with a cached snapshot.
+        verifier: Arc<Verifier>,
+        /// The cached status-list + Rekor-STH snapshot used in place of
+        /// live queries when the transparency log is unreachable.
+        cached_snapshot: CachedSnapshot,
+    },
+}
+
+impl TrustMode {
+    /// Returns `true` if this mode requires a post-handshake VC
+    /// presentation exchange. `TofuOpen` skips the exchange.
+    pub fn requires_vc_exchange(&self) -> bool {
+        match self {
+            TrustMode::TofuOpen => false,
+            #[cfg(feature = "admission-trust")]
+            TrustMode::AdmissionGated { .. } | TrustMode::Disaster { .. } => true,
+        }
+    }
+}
+
+impl std::fmt::Debug for TrustMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TrustMode::TofuOpen => write!(f, "TrustMode::TofuOpen"),
+            #[cfg(feature = "admission-trust")]
+            TrustMode::AdmissionGated { required_scope, .. } => f
+                .debug_struct("TrustMode::AdmissionGated")
+                .field("required_scope", required_scope)
+                .finish_non_exhaustive(),
+            #[cfg(feature = "admission-trust")]
+            TrustMode::Disaster { cached_snapshot, .. } => f
+                .debug_struct("TrustMode::Disaster")
+                .field("captured_at_ms", &cached_snapshot.captured_at_ms)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Discriminated errors from the post-handshake VC trust protocol (L11).
+///
+/// Every path that rejects a peer connection or fails VC negotiation has
+/// one variant. The runner logs the specific cause and bumps a metric counter.
+#[derive(Debug, Error)]
+pub enum TrustError {
+    /// The remote peer sent `VcResult { accepted: false }` in response to our
+    /// presentation. The peer has rejected our credential.
+    #[error("peer rejected our VC presentation: {reason}")]
+    PeerRejected { reason: String },
+
+    /// Our local verification of the peer's presented VC failed. The peer's VC
+    /// may be expired, revoked, or structurally invalid for the required scope.
+    ///
+    /// Note: the `PeerVcInvalid` variant covers OUR rejection of the peer;
+    /// `PeerRejected` covers the peer's rejection of us.
+    #[error("peer VC failed admission verification")]
+    PeerVcInvalid,
+
+    /// QUIC stream 0 I/O error during VC negotiation (open, write, or read).
+    #[error("VC negotiation stream error: {0}")]
+    Stream(String),
+
+    /// dCBOR encode/decode error for [`vc_present::VcPresentation`] or
+    /// [`vc_present::VcResult`] wire types, including L7-cap violations.
+    #[error("VC presentation codec error: {0}")]
+    Codec(String),
+
+    /// The VC negotiation did not complete within the allotted time window.
+    #[error("VC negotiation timed out")]
+    Timeout,
+
+    /// The QUIC connection was closed before both sides completed VC
+    /// negotiation.
+    #[error("connection closed during VC negotiation")]
+    ConnectionClosed,
+}

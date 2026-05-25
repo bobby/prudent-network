@@ -233,6 +233,33 @@ pub struct MeshMetrics {
     /// Sum of successful reconciliation cycle durations in milliseconds.
     /// Paired with `aem_cycles_completed_total` for average RTT.
     aem_cycle_duration_ms_sum_total: AtomicU64,
+
+    // Admission-integrated trust (Phase 3, ADR-0059–ADR-0062).
+    /// Post-handshake VC presentations that passed admission verification
+    /// and were admitted to `PeerTable`. Bumped once per admitted peer
+    /// connection, regardless of which trust mode is active.
+    vc_presentations_accepted: AtomicU64,
+    /// Post-handshake VC presentations that failed admission verification
+    /// or were rejected by the peer. Per L11, both "we rejected them" and
+    /// "they rejected us" map to this counter; operator logs carry the
+    /// discriminated [`crate::trust::TrustError`] cause.
+    vc_presentations_rejected: AtomicU64,
+    /// `RevocationMutation` frames received from a direct peer and verified
+    /// against the admission verifier (Phase 3B, ADR-0060).
+    revocations_received: AtomicU64,
+    /// `RevocationMutation` frames forwarded to other direct peers after
+    /// local verification and deduplication (Phase 3B, ADR-0060).
+    revocations_forwarded: AtomicU64,
+    /// Gauge: `1` when this node is in Disaster Mode (Phase 3D, ADR-0062),
+    /// `0` otherwise. Updated on every `enter_disaster_mode` /
+    /// `exit_disaster_mode` call. Operators alert if this stays `1` for
+    /// more than 72 hours.
+    disaster_mode_active: AtomicU64,
+    /// Retroactive Rekor batch ingestions completed after exiting Disaster
+    /// Mode (Phase 3D, ADR-0062). Each increment represents one completed
+    /// batch-verify of a Disaster-issued credential against the recovered
+    /// Rekor log.
+    retroactive_ingestions_completed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -625,6 +652,52 @@ impl MeshMetrics {
     }
     pub fn aem_cycle_duration_ms_sum_total(&self) -> u64 {
         self.aem_cycle_duration_ms_sum_total.load(Ordering::Relaxed)
+    }
+
+    // --- Phase 3: admission-integrated trust --------------------------
+
+    pub fn inc_vc_presentation_accepted(&self) {
+        self.vc_presentations_accepted
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_vc_presentation_rejected(&self) {
+        self.vc_presentations_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_revocation_received(&self) {
+        self.revocations_received.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_revocation_forwarded(&self) {
+        self.revocations_forwarded.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Set the Disaster Mode gauge (`1` = active, `0` = not active).
+    pub fn set_disaster_mode_active(&self, active: bool) {
+        self.disaster_mode_active
+            .store(if active { 1 } else { 0 }, Ordering::Relaxed);
+    }
+    pub fn inc_retroactive_ingestion_completed(&self) {
+        self.retroactive_ingestions_completed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn vc_presentations_accepted_total(&self) -> u64 {
+        self.vc_presentations_accepted.load(Ordering::Relaxed)
+    }
+    pub fn vc_presentations_rejected_total(&self) -> u64 {
+        self.vc_presentations_rejected.load(Ordering::Relaxed)
+    }
+    pub fn revocations_received_total(&self) -> u64 {
+        self.revocations_received.load(Ordering::Relaxed)
+    }
+    pub fn revocations_forwarded_total(&self) -> u64 {
+        self.revocations_forwarded.load(Ordering::Relaxed)
+    }
+    pub fn disaster_mode_active_gauge(&self) -> u64 {
+        self.disaster_mode_active.load(Ordering::Relaxed)
+    }
+    pub fn retroactive_ingestions_completed_total(&self) -> u64 {
+        self.retroactive_ingestions_completed
+            .load(Ordering::Relaxed)
     }
 }
 

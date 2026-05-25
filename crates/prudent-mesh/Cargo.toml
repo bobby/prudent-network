@@ -16,6 +16,11 @@ default = []
 # Phase 2E: admission-layer-served bootstrap via DID Document service entry.
 # Pulls in `prudent-admission` + `reqwest` for the HTTP fetch path.
 admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
+# Phase 3: admission-integrated trust modes (VC presentation, revocation propagation,
+# Disaster Mode). Pulls `prudent-admission` for Verifier + VerifiedClaim. When this
+# feature is disabled, only TrustMode::TofuOpen is available and the post-handshake
+# VC negotiation protocol is a no-op.
+admission-trust = ["dep:prudent-admission"]
 
 [dependencies]
 # Wire types + identity + hybrid signing/verify primitives + the
@@ -129,6 +134,10 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# vc_handshake integration test: gzip bitstrings + SHA-256 leaf hashes
+# (same helpers as prudent-admission/tests/verifier_e2e.rs).
+flate2   = { workspace = true }
+sha2     = { workspace = true }
 
 [lints]
 workspace = true

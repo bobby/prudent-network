@@ -1,0 +1,406 @@
+//! VC handshake integration test (Phase 3A.4, ADR-0059).
+//!
+//! Two nodes with valid member VCs complete a QUIC handshake and
+//! post-handshake VC presentation exchange (stream-0 symmetric protocol).
+//!
+//! Scenarios covered:
+//!   1. `accepts_mutual_valid_vcs` — both sides hold valid mesh-scoped VCs;
+//!      both are admitted.
+//!   2. `rejects_revoked_vc` — the initiator holds a revoked VC; the
+//!      acceptor rejects it and the initiator sees `PeerRejected`.
+//!   3. `rejects_wrong_scope_vc` — the initiator holds a VC that does not
+//!      grant `mesh.peer`; rejected with `PeerVcInvalid`.
+//!
+//! Only compiled when the `admission-trust` feature is enabled.
+//! Gated `cfg(not(madsim))` because `aws_lc_rs` / `quinn` use
+//! `getrandom` internally (L26).
+
+#![cfg(all(not(madsim), feature = "admission-trust"))]
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
+use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+use prudent_core::address::NetworkGid;
+use prudent_core::capability::{Scope, ScopeSet};
+use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
+use prudent_core::status_list::StatusListBucket;
+use prudent_mesh::quic::{accept, connect, PeerEndpoint};
+use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
+use prudent_mesh::trust::{TrustMode, VcPresentation};
+use sha2::{Digest, Sha256};
+
+// ---- constants ----------------------------------------------------------------
+
+const TEST_GID: NetworkGid = NetworkGid([0x3A, 0x3A, 0x3A, 0x3A, 0x3A]);
+const NOW_MS: u64 = 1_750_000_000_000;
+const VALID_FROM: u64 = 1_700_000_000_000;
+const VALID_UNTIL: u64 = 1_900_000_000_000;
+const LOG_BYTE: u8 = 0xCC;
+const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
+
+fn log_id() -> LogId {
+    LogId([LOG_BYTE; 32])
+}
+
+// ---- helpers ------------------------------------------------------------------
+
+struct Party {
+    did: DidUri,
+    typed: KeySetTyped,
+    secret: SecretKeyBundle,
+    bytes: KeySetBytes,
+}
+
+impl Party {
+    fn from_seed(seed: u8, host: &str) -> Self {
+        let (typed, secret) = derive_keyset_from_seed([seed; 32]);
+        let bytes = KeySetBytes::from(&typed);
+        let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
+        Self { did, typed, secret, bytes }
+    }
+}
+
+fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0u8]);
+    h.update(data);
+    h.finalize().into()
+}
+
+fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
+    let leaf = rfc6962_leaf(vc_id);
+    let proof = InclusionProof {
+        log_id: [LOG_BYTE; 32],
+        log_index: 0,
+        merkle_path: vec![],
+        sth_ref: SthRef {
+            tree_size: 1,
+            root_hash: leaf,
+            timestamp: NOW_MS,
+            sig: vec![],
+        },
+    };
+    (leaf, proof)
+}
+
+fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
+    let bytes_needed = (size as usize).div_ceil(8);
+    let mut bits = vec![0u8; bytes_needed];
+    for idx in revoked {
+        let byte = (*idx / 8) as usize;
+        let bit = 7 - (*idx % 8) as u8;
+        bits[byte] |= 1 << bit;
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&bits).expect("encode");
+    enc.finish().expect("gzip finalise")
+}
+
+fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
+    StatusListBucket {
+        bucket: 0,
+        issuer_did: issuer.did.clone(),
+        size: 1024,
+        frozen: false,
+        issued_at: VALID_FROM,
+        bitstring: gzip_bitstring(1024, revoked),
+    }
+}
+
+/// Build a signed MemberVC envelope for `subject`, issued by `issuer`.
+fn build_vc(
+    vc_id: &[u8; 16],
+    subject: &Party,
+    issuer: &Party,
+    caps: ScopeSet,
+    bucket_index: u32,
+) -> HybridEnvelope44 {
+    let (_root, proof) = one_leaf_proof(vc_id);
+    let vc = MemberVC {
+        vc_id: *vc_id,
+        issuer: issuer.did.clone(),
+        subject_pubkey_thumbprint: subject.typed.thumbprint(),
+        subject_keys: subject.bytes.clone(),
+        capabilities: caps,
+        valid_from: VALID_FROM,
+        valid_until: VALID_UNTIL,
+        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
+            .expect("URL within cap"),
+        transparency_proof: proof,
+    };
+    let payload = vc.encode_payload();
+    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
+    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+    HybridEnvelope44 { payload, signature: sig }
+}
+
+/// Build a `Verifier` wired to `issuer` as trusted root.
+///
+/// `vc_id` is the single credential ID to warm in the STH cache
+/// (one-leaf tree, root = rfc6962_leaf(vc_id)). Each test keeps its
+/// per-vc_id warmed separately to avoid `SameSizeRootMismatch` when
+/// multiple tests run against the same `tree_size`.
+///
+/// `revoked_indices` marks which bucket positions are revoked.
+fn build_verifier(
+    issuer: &Party,
+    vc_id: &[u8; 16],
+    revoked_indices: &[u32],
+) -> Arc<Verifier> {
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    let (root, _) = one_leaf_proof(vc_id);
+    sth_cache
+        .advance(
+            &log_id(),
+            SignedCheckpoint {
+                origin: "test-log".into(),
+                tree_size: 1,
+                root_hash: root,
+                note_bytes: vec![],
+                observed_at: NOW_MS / 1000,
+            },
+        )
+        .expect("STH advance ok");
+
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(BUCKET_URL.to_string(), make_bucket(issuer, revoked_indices));
+
+    Arc::new(Verifier::new(
+        vec![TrustedRoot {
+            site: issuer.did.clone(),
+            root_pubkeys: issuer.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    ))
+}
+
+/// Build a `PeerEndpoint` in `AdmissionGated` mode.
+fn build_endpoint_admission(
+    long_term_seed: [u8; 32],
+    tls_seed: [u8; 32],
+    verifier: Arc<Verifier>,
+) -> PeerEndpoint {
+    let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
+    let params = HybridCertParams {
+        not_before_unix_secs: 1_900_000_000,
+        not_after_unix_secs: 1_900_000_000 + 365 * 24 * 60 * 60,
+        serial_number: [0x3A; 20],
+        tls_ed25519_seed: tls_seed,
+    };
+    let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
+    let metrics = prudent_mesh::metrics::MeshMetrics::arc();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let required_scope =
+        Scope::admission("mesh.peer").expect("mesh.peer is a valid admission scope");
+    PeerEndpoint::bind(
+        bind,
+        bundle,
+        TEST_GID,
+        TrustMode::AdmissionGated { verifier, required_scope },
+        metrics,
+    )
+    .unwrap()
+}
+
+fn envelope_to_cbor(env: &HybridEnvelope44) -> Vec<u8> {
+    env.encode().expect("envelope encode ok")
+}
+
+// ---- tests --------------------------------------------------------------------
+
+/// Both sides hold valid mesh-scoped VCs issued by the same trusted issuer.
+/// Expect mutual admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepts_mutual_valid_vcs() {
+    let issuer = Party::from_seed(0x10, "issuer.example");
+    let alice = Party::from_seed(0x20, "alice.example");
+    let bob = Party::from_seed(0x30, "bob.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+
+    // Both VCs use vc_id = [0x01; 16] so both verifiers warm the same
+    // single-leaf STH root (avoids SameSizeRootMismatch). Different
+    // subjects and capabilities are enforced by the subject_keys field.
+    let vc_id = [0x01u8; 16];
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    let alice_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&alice_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+    let bob_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&bob_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+
+    // Each verifier has its own STH cache warmed for vc_id.
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let alice_ep = build_endpoint_admission([0x20; 32], [0x21; 32], alice_verifier);
+    let bob_ep = build_endpoint_admission([0x30; 32], [0x31; 32], bob_verifier);
+
+    let bob_addr = bob_ep.local_addr().unwrap();
+    let alice_metrics = alice_ep.metrics().clone();
+    let bob_metrics = bob_ep.metrics().clone();
+
+    let bob_task = tokio::spawn(async move {
+        let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
+        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+    });
+
+    let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
+        .await
+        .expect("connect ok");
+    alice_conn
+        .vc_negotiate(true, &alice_vc, NOW_MS)
+        .await
+        .expect("alice vc_negotiate accepted");
+
+    bob_task.await.expect("bob task ok").expect("bob vc_negotiate accepted");
+
+    assert_eq!(alice_metrics.quic_handshakes_succeeded_total(), 1);
+    assert_eq!(bob_metrics.quic_handshakes_succeeded_total(), 1);
+    assert_eq!(alice_metrics.quic_handshakes_failed_total(), 0);
+    assert_eq!(bob_metrics.quic_handshakes_failed_total(), 0);
+}
+
+/// Initiator (alice) holds a VC whose status-list bit is revoked.
+/// Bob's verifier rejects it; alice sees `PeerRejected`, bob sees `PeerVcInvalid`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_revoked_vc() {
+    let issuer = Party::from_seed(0x11, "issuer.example");
+    let alice = Party::from_seed(0x21, "alice.example");
+    let bob = Party::from_seed(0x31, "bob.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let vc_id = [0x02u8; 16];
+
+    // Alice's VC is at bucket index 5 (will be revoked on bob's verifier).
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 5);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 6);
+
+    let alice_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&alice_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+    let bob_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&bob_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+
+    // Alice's verifier: index 5 is NOT revoked (bob's VC at index 6 is fine).
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    // Bob's verifier: index 5 IS revoked (alice's VC is revoked).
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[5]);
+
+    let alice_ep = build_endpoint_admission([0x21; 32], [0x22; 32], alice_verifier);
+    let bob_ep = build_endpoint_admission([0x31; 32], [0x32; 32], bob_verifier);
+
+    let bob_addr = bob_ep.local_addr().unwrap();
+
+    let bob_task = tokio::spawn(async move {
+        let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
+        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+    });
+
+    let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
+        .await
+        .expect("connect ok");
+    let alice_result = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS).await;
+    let bob_result = bob_task.await.expect("bob task ok");
+
+    assert!(
+        alice_result.is_err(),
+        "alice must be rejected when her VC is revoked: {alice_result:?}",
+    );
+    assert!(
+        bob_result.is_err(),
+        "bob must fail when alice's VC is revoked: {bob_result:?}",
+    );
+
+    use prudent_mesh::trust::TrustError;
+    assert!(
+        matches!(alice_result.unwrap_err(), TrustError::PeerRejected { .. }),
+        "alice should see PeerRejected (bob rejected our VC)",
+    );
+    assert!(
+        matches!(bob_result.unwrap_err(), TrustError::PeerVcInvalid),
+        "bob should see PeerVcInvalid (we rejected alice's revoked VC)",
+    );
+}
+
+/// Initiator holds a VC granting `audit.read` only — not `mesh.peer`.
+/// The acceptor's `required_scope` is `mesh.peer`; expect rejection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_wrong_scope_vc() {
+    let issuer = Party::from_seed(0x12, "issuer.example");
+    let alice = Party::from_seed(0x22, "alice.example");
+    let bob = Party::from_seed(0x32, "bob.example");
+
+    let wrong_scope = ScopeSet::from_strings(["audit.read"]).unwrap();
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let vc_id = [0x03u8; 16];
+
+    // Alice's VC grants only `audit.read`, not `mesh.peer`.
+    let alice_env = build_vc(&vc_id, &alice, &issuer, wrong_scope, 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+
+    let alice_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&alice_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+    let bob_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&bob_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let alice_ep = build_endpoint_admission([0x22; 32], [0x23; 32], alice_verifier);
+    let bob_ep = build_endpoint_admission([0x32; 32], [0x33; 32], bob_verifier);
+
+    let bob_addr = bob_ep.local_addr().unwrap();
+
+    let bob_task = tokio::spawn(async move {
+        let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
+        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+    });
+
+    let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
+        .await
+        .expect("connect ok");
+    let alice_result = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS).await;
+    let bob_result = bob_task.await.expect("bob task ok");
+
+    assert!(alice_result.is_err(), "alice with wrong scope must be rejected");
+    assert!(bob_result.is_err(), "bob sees capability mismatch on alice's VC");
+
+    use prudent_mesh::trust::TrustError;
+    assert!(
+        matches!(alice_result.unwrap_err(), TrustError::PeerRejected { .. }),
+        "alice should see PeerRejected",
+    );
+    assert!(
+        matches!(bob_result.unwrap_err(), TrustError::PeerVcInvalid),
+        "bob should see PeerVcInvalid (capability mismatch)",
+    );
+}

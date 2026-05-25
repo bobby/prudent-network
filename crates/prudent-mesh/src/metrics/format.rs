@@ -347,6 +347,47 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.aem_cycle_duration_ms_sum_total(),
     );
 
+    // --- admission-integrated trust (Phase 3, ADR-0059–ADR-0062) ---
+    emit(
+        &mut s,
+        "vc_presentations_accepted_total",
+        "Post-handshake VC presentations that passed admission verification and were admitted to PeerTable.",
+        metrics.vc_presentations_accepted_total(),
+    );
+    emit(
+        &mut s,
+        "vc_presentations_rejected_total",
+        "Post-handshake VC presentations that failed verification or were rejected by the peer.",
+        metrics.vc_presentations_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "revocations_received_total",
+        "RevocationMutation frames received from a direct peer and verified (Phase 3B).",
+        metrics.revocations_received_total(),
+    );
+    emit(
+        &mut s,
+        "revocations_forwarded_total",
+        "RevocationMutation frames forwarded to other direct peers after local verification (Phase 3B).",
+        metrics.revocations_forwarded_total(),
+    );
+    // disaster_mode_active is a gauge, not a counter; override the TYPE line.
+    {
+        let name = "disaster_mode_active";
+        let help = "1 when this node is in Disaster Mode (Phase 3D), 0 otherwise. Alert if sustained > 72 h.";
+        let value = metrics.disaster_mode_active_gauge();
+        let _ = writeln!(s, "# HELP {metric_prefix}_{name} {help}");
+        let _ = writeln!(s, "# TYPE {metric_prefix}_{name} gauge");
+        let _ = writeln!(s, "{metric_prefix}_{name} {value}");
+    }
+    emit(
+        &mut s,
+        "retroactive_ingestions_completed_total",
+        "Retroactive Rekor batch ingestions completed after exiting Disaster Mode (Phase 3D).",
+        metrics.retroactive_ingestions_completed_total(),
+    );
+
     s
 }
 

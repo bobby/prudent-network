@@ -35,6 +35,10 @@ use prudent_core::routing::framing::{
 };
 
 use crate::metrics::FrameKind;
+#[cfg(feature = "admission-trust")]
+use crate::trust::{negotiate_vc, TrustError, TrustMode, VcPresentation};
+#[cfg(feature = "admission-trust")]
+use prudent_admission::verifier::VerifiedClaim;
 
 use super::endpoint::PeerEndpoint;
 use super::error::QuicError;
@@ -110,6 +114,64 @@ impl PeerConnection {
             .metrics()
             .inc_inter_peer_frame_sent(FrameKind::Data);
         Ok(())
+    }
+
+    /// Run the post-handshake VC negotiation protocol (Phase 3A, ADR-0059).
+    ///
+    /// Called immediately after a TLS handshake completes when the endpoint's
+    /// `TrustMode` requires admission verification. Returns the peer's
+    /// [`VerifiedClaim`] on success; the runner uses the claim's
+    /// `PubkeyThumbprint` to key the peer in `PeerTable`.
+    ///
+    /// In `TofuOpen` mode this is a no-op and the method is not compiled in.
+    /// In `AdmissionGated` / `Disaster` mode the symmetric stream-0 protocol
+    /// runs and both sides must accept each other's VC before the connection
+    /// is admitted.
+    #[cfg(feature = "admission-trust")]
+    pub async fn vc_negotiate(
+        &self,
+        is_initiator: bool,
+        local_vc: &VcPresentation,
+        now_ms: u64,
+    ) -> Result<VerifiedClaim, TrustError> {
+        match self.endpoint.trust_mode() {
+            TrustMode::TofuOpen => {
+                unreachable!(
+                    "vc_negotiate called in TofuOpen mode — caller must check \
+                     trust_mode().requires_vc_exchange() first"
+                )
+            }
+            TrustMode::AdmissionGated { verifier, required_scope } => {
+                negotiate_vc(
+                    &self.connection,
+                    is_initiator,
+                    local_vc,
+                    verifier,
+                    required_scope,
+                    now_ms,
+                )
+                .await
+            }
+            TrustMode::Disaster { verifier, cached_snapshot } => {
+                if !cached_snapshot.is_valid_at(now_ms) {
+                    return Err(TrustError::PeerVcInvalid);
+                }
+                // Phase 3D fills in the full Disaster-mode scope; use
+                // AdmissionGated's required_scope as placeholder.
+                // TODO(3D.1): replace with Disaster-specific scope.
+                let scope = prudent_core::capability::Scope::admission("mesh.peer")
+                    .expect("mesh.peer scope is always valid");
+                negotiate_vc(
+                    &self.connection,
+                    is_initiator,
+                    local_vc,
+                    verifier,
+                    &scope,
+                    now_ms,
+                )
+                .await
+            }
+        }
     }
 
     /// Receive one inter-peer datagram from this peer.

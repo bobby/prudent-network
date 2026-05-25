@@ -754,6 +754,70 @@ impl TreeRunner {
         let _ = &self.snapshot_tx;
         self.snapshot_rx.clone()
     }
+
+    /// Admit a new directly-connected peer — the QUIC-transport-side
+    /// equivalent of the sim's `TransportEvent::PeerUp`. In
+    /// `TofuOpen` mode, callers that have completed the QUIC
+    /// handshake call this directly (no VC exchange). In
+    /// `AdmissionGated` / `Disaster` mode use
+    /// [`TreeRunner::admit_quic_peer_with_vc`] which runs the VC
+    /// protocol first and calls this on success.
+    ///
+    /// Returns `true` if the peer was inserted; `false` if the
+    /// [`MAX_DIRECT_PEERS`] cap was already reached (L7).
+    pub async fn admit_direct_peer(&self, peer_thumb: PubkeyThumbprint) -> bool {
+        let mut s = self.state.lock().await;
+        if s.direct_peers.len() >= MAX_DIRECT_PEERS && !s.direct_peers.contains(&peer_thumb) {
+            tracing::warn!(
+                thumb = %self.self_thumb.short_hex(),
+                new_peer = %peer_thumb.short_hex(),
+                cap = MAX_DIRECT_PEERS,
+                "tree runner: dropping QUIC PeerUp — direct-peer cap reached (L7)",
+            );
+            self.metrics.inc_direct_peer_cap_dropped();
+            return false;
+        }
+        s.direct_peers.insert(peer_thumb);
+        true
+    }
+
+    /// Admit a new directly-connected peer after running the
+    /// post-handshake VC presentation protocol (Phase 3A, ADR-0059).
+    ///
+    /// Runs [`crate::quic::transport::PeerConnection::vc_negotiate`]
+    /// concurrently with the peer. On success the peer is added to
+    /// `direct_peers` and `vc_presentations_accepted_total` is
+    /// incremented. On failure `vc_presentations_rejected_total` is
+    /// incremented and the error is returned; the caller should close
+    /// the connection.
+    ///
+    /// Caller must check
+    /// [`crate::trust::TrustMode::requires_vc_exchange`] before
+    /// dispatching here vs. [`TreeRunner::admit_direct_peer`].
+    ///
+    /// Only compiled when the `admission-trust` Cargo feature is active.
+    #[cfg(feature = "admission-trust")]
+    pub async fn admit_quic_peer_with_vc(
+        &self,
+        peer_conn: &crate::quic::transport::PeerConnection,
+        peer_thumb: PubkeyThumbprint,
+        is_initiator: bool,
+        local_vc: &crate::trust::VcPresentation,
+        now_ms: u64,
+    ) -> Result<(), crate::trust::TrustError> {
+        match peer_conn.vc_negotiate(is_initiator, local_vc, now_ms).await {
+            Ok(_verified_claim) => {
+                self.metrics.inc_vc_presentation_accepted();
+                // Cap hit is already logged + metriced in admit_direct_peer.
+                let _ = self.admit_direct_peer(peer_thumb).await;
+                Ok(())
+            }
+            Err(e) => {
+                self.metrics.inc_vc_presentation_rejected();
+                Err(e)
+            }
+        }
+    }
 }
 
 // --- TreeRunnerLike adapter ----------------------------------------------

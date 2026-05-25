@@ -57,7 +57,10 @@ pub mod oid;
 pub mod verifier;
 
 pub use cert::{build_self_signed_hybrid_cert, CertBuildError, HybridCertBundle, HybridCertParams};
-pub use verifier::{HybridCertVerifier, TrustMode, VerifyRejection};
+pub use verifier::{HybridCertVerifier, VerifyRejection};
+// TrustMode moved to crate::trust in Phase 3A (ADR-0059); re-exported here
+// for backwards compatibility with call sites that import crate::tls::TrustMode.
+pub use crate::trust::TrustMode;
 
 /// IANA TLS named-group code for `X25519MLKEM768` per
 /// draft-ietf-tls-ecdhe-mlkem-04 §2 (and the matching

@@ -54,18 +54,10 @@ use super::oid::{
 /// extensions but tight enough to reject any obvious attack.
 pub const MAX_CERT_DER_LEN: usize = 16 * 1024;
 
-/// Trust mode for [`HybridCertVerifier`].
-#[derive(Clone, Debug)]
-pub enum TrustMode {
-    /// **Trust-on-first-use (TOFU) open mode.** Accept any cert whose
-    /// L15 binding self-validates against the verifier's `NetworkGid`.
-    /// Used by the Phase 2C handshake during the routing-only
-    /// (admission-less) phase, and by the long-tail of peer
-    /// interactions before admission-layer state has converged via
-    /// anti-entropy. Phase 2F replaces this with an admission-gated
-    /// mode that additionally validates an admission VC.
-    TofuOpen,
-}
+/// Re-export so code that was importing `tls::verifier::TrustMode`
+/// continues to compile unchanged after the type moved to `trust::TrustMode`
+/// (Phase 3A, ADR-0059).
+pub use crate::trust::TrustMode;
 
 /// Custom `ServerCertVerifier` that walks the prudent-mesh hybrid
 /// cert's five custom extensions and validates the L15 binding +
@@ -336,11 +328,15 @@ impl HybridCertVerifier {
             &delegation,
         )?;
 
-        // 6. Trust-mode gate. TofuOpen accepts any L15-consistent
-        //    cert. Future modes (admission-gated) add extra checks
-        //    here; do NOT remove the L15 + hybrid checks above.
-        match self.mode {
+        // 6. Trust-mode gate. TofuOpen accepts any L15-consistent cert.
+        //    AdmissionGated and Disaster also accept here — the admission
+        //    VC check is the post-handshake protocol (trust::vc_present),
+        //    NOT in the TLS cert verifier. Do NOT move admission checks
+        //    into this function; see ADR-0059 §Design.
+        match &self.mode {
             TrustMode::TofuOpen => Ok(()),
+            #[cfg(feature = "admission-trust")]
+            TrustMode::AdmissionGated { .. } | TrustMode::Disaster { .. } => Ok(()),
         }
     }
 }
