@@ -33,7 +33,10 @@
 //! - **L25** — domain-separation tag on the signing/hash input.
 //! - **L26** — no internal `SystemTime` or `getrandom`; `now_ms` is caller-supplied.
 
+use std::collections::BTreeMap;
+
 use dcbor::{ByteString, CBORCase, Map, CBOR};
+use prudent_core::identity::PubkeyThumbprint;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -47,13 +50,69 @@ use thiserror::Error;
 /// plus CBOR framing.
 pub const MAX_REVOCATION_MUTATION_BYTES: usize = 8 * 1024;
 
+/// Worst-case dCBOR encoding overhead of the outer `revocation-mutation`
+/// map around its `body-cbor` payload. The outer envelope is:
+///
+/// ```text
+///   map(2)                       1 byte   (CBOR major-5 length-2 marker)
+///   key 0                        1 byte   (uint 0 — body-cbor)
+///   bstr len (≤ u16)             3 bytes  (CBOR major-2 len header: 0x59 + u16)
+///   <body-cbor bytes>            up to MAX_REVOCATION_BODY_BYTES
+///   key 1                        1 byte   (uint 1 — mutation-id)
+///   bstr len 32                  2 bytes  (CBOR major-2 len header: 0x58 0x20)
+///   mutation-id                  32 bytes
+/// ```
+///
+/// Sum: 1 + 1 + 3 + 1 + 2 + 32 = **40 bytes**. The const is bumped to
+/// 64 to leave headroom (8 bytes for canonical-encoding tag drift if
+/// dcbor ever changes a length-encoding, plus 16 bytes for sanity) so
+/// `MAX_REVOCATION_BODY_BYTES` stays a hard ceiling on the payload.
+pub const REVOCATION_FRAMING_OVERHEAD: usize = 64;
+
 /// Maximum size of `body_cbor` (the opaque admission-layer payload)
-/// within a `RevocationMutation`. Must be < [`MAX_REVOCATION_MUTATION_BYTES`].
-pub const MAX_REVOCATION_BODY_BYTES: usize = MAX_REVOCATION_MUTATION_BYTES - 64;
+/// within a `RevocationMutation`. Derived from
+/// [`MAX_REVOCATION_MUTATION_BYTES`] minus [`REVOCATION_FRAMING_OVERHEAD`]
+/// so a maximally-packed body cannot push the encoded frame past the
+/// outer L7 cap.
+pub const MAX_REVOCATION_BODY_BYTES: usize =
+    MAX_REVOCATION_MUTATION_BYTES - REVOCATION_FRAMING_OVERHEAD;
 
 /// LRU capacity of [`RevocationCache`]. Each entry is 32 bytes; 1024
 /// entries = 32 KiB maximum heap usage for the dedup table.
 pub const REVOCATION_CACHE_CAPACITY: usize = 1024;
+
+// --- Per-source rate limit (defence-in-depth before Verifier wiring) --------
+
+/// Maximum accepted-and-flooded `RevocationMutation` frames per
+/// `REVMUT_RATE_WINDOW_MS` per source peer (the immediate forwarder,
+/// not the originating signer). Mirrors the per-root cap on
+/// `RootAnnouncement` floods (`MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`).
+///
+/// Defence-in-depth in front of the admission `Verifier`: until the
+/// QUIC receive path runs Rekor-inclusion verification before the
+/// runner sees the frame, a misbehaving admitted peer could otherwise
+/// churn distinct `mutation_id`s and amplify each by `direct_peers`
+/// fan-out. The cap holds the per-source bandwidth amplifier to
+/// `MAX_REVMUTS_PER_WINDOW × MAX_REVOCATION_MUTATION_BYTES × direct_peers`
+/// per window.
+///
+/// Sized for the steady-state envelope of a healthy 1k-node fleet
+/// (`PROTOCOLS.md` § revocation budget: a few revocations per day) with
+/// ~3 orders of magnitude of headroom for legitimate burst (mass
+/// revocation event under operator control).
+pub const MAX_REVMUTS_PER_WINDOW: u32 = 30;
+
+/// Sliding window for [`MAX_REVMUTS_PER_WINDOW`]. 60 s matches the
+/// `RootAnnouncement` rate-limit window so operators see one
+/// per-minute envelope across both control-plane rate limits.
+pub const REVMUT_RATE_WINDOW_MS: u64 = 60_000;
+
+/// L7 cap on the per-source rate-limiter map. Bounded by the number
+/// of distinct direct peers the runner will track simultaneously; on
+/// overflow the entry with the oldest `window_start_ms` is evicted.
+/// Aligned with the `RootAnnouncement` limiter for operator
+/// consistency.
+pub const MAX_RATE_LIMITED_REVMUT_SOURCES: usize = 256;
 
 // --- Domain separation -------------------------------------------------------
 
@@ -68,6 +127,9 @@ const DOMAIN_TAG: &[u8] = b"prudent-revocation-v1\0";
 /// Compute the L25-domain-separated signing input for a `body_cbor` slice.
 ///
 /// Returned bytes are the preimage fed to SHA-256 to produce `mutation_id`.
+/// Reserved for callers (vector generators, debugging) that need the full
+/// preimage; the runner's hot path uses [`mutation_id_for`] which streams
+/// the same bytes through SHA-256 without materialising them.
 pub fn revocation_mutation_signing_input(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(DOMAIN_TAG.len() + 8 + body.len());
     out.extend_from_slice(DOMAIN_TAG);
@@ -78,10 +140,15 @@ pub fn revocation_mutation_signing_input(body: &[u8]) -> Vec<u8> {
 
 /// Compute the 32-byte `mutation_id` for a given `body_cbor` slice.
 ///
-/// `mutation_id = SHA-256(revocation_mutation_signing_input(body))`
+/// `mutation_id = SHA-256(DOMAIN_TAG ‖ u64_be(len(body)) ‖ body)`. Streams
+/// the three input segments through the hasher directly so an 8 KiB body
+/// does not pay an extra allocation + copy on the receive path.
 pub fn mutation_id_for(body: &[u8]) -> [u8; 32] {
-    let input = revocation_mutation_signing_input(body);
-    Sha256::digest(&input).into()
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_TAG);
+    hasher.update((body.len() as u64).to_be_bytes());
+    hasher.update(body);
+    hasher.finalize().into()
 }
 
 // --- Wire type ---------------------------------------------------------------
@@ -174,10 +241,13 @@ impl RevocationMutation {
 
 // --- dCBOR helper ------------------------------------------------------------
 
+/// Extract a `bstr` value from a dCBOR map, returning the owned bytes
+/// via `Vec::from(ByteString)` (a move of the inner `Vec<u8>`, no
+/// extra allocation). Decoded once at the call site; never copied.
 fn bstr_from_map(map: &dcbor::Map, key: u64, field: &str) -> Result<Vec<u8>, RevocationError> {
     match map.get::<u64, CBOR>(key) {
         Some(cbor) => match cbor.into_case() {
-            CBORCase::ByteString(b) => Ok(b.to_vec()),
+            CBORCase::ByteString(b) => Ok(Vec::from(b)),
             _ => Err(RevocationError::Codec(format!("{field}: expected bstr"))),
         },
         None => Err(RevocationError::Codec(format!("{field}: missing key {key}"))),
@@ -230,6 +300,77 @@ impl Default for RevocationCache {
     }
 }
 
+// --- Per-source rate limiter -------------------------------------------------
+
+/// Per-immediate-source sliding-window rate limiter for inbound
+/// `RevocationMutation` floods. Keyed by the transport-hop sender (the
+/// peer the runner received the frame from), not by the originating
+/// signer — the cap bounds the bandwidth amplifier a misbehaving
+/// neighbour can impose before the admission `Verifier` is wired into
+/// the QUIC receive path.
+///
+/// Map bounded at [`MAX_RATE_LIMITED_REVMUT_SOURCES`]; on overflow the
+/// entry with the oldest `window_start_ms` is evicted (always
+/// re-creatable on the next accept). The runner's own thumbprint is
+/// never evicted so a node's self-injected mutations are never starved
+/// by attacker-controlled source churn.
+#[derive(Debug)]
+pub struct RevMutRateLimiter {
+    self_thumb: PubkeyThumbprint,
+    entries: BTreeMap<PubkeyThumbprint, RevMutRateEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RevMutRateEntry {
+    window_start_ms: u64,
+    count_in_window: u32,
+}
+
+impl RevMutRateLimiter {
+    pub fn new(self_thumb: PubkeyThumbprint) -> Self {
+        Self {
+            self_thumb,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns `true` if a fresh accept-and-flood is permitted from
+    /// `source` at `now_ms`; updates the sliding window accordingly.
+    /// `false` means the cap was hit — the caller MUST drop the frame
+    /// and bump `revocations_rate_limited_total`.
+    pub fn check_and_record(&mut self, source: PubkeyThumbprint, now_ms: u64) -> bool {
+        let entry = self.entries.entry(source).or_insert(RevMutRateEntry {
+            window_start_ms: now_ms,
+            count_in_window: 0,
+        });
+        if now_ms.saturating_sub(entry.window_start_ms) >= REVMUT_RATE_WINDOW_MS {
+            entry.window_start_ms = now_ms;
+            entry.count_in_window = 0;
+        }
+        if entry.count_in_window >= MAX_REVMUTS_PER_WINDOW {
+            return false;
+        }
+        entry.count_in_window = entry.count_in_window.saturating_add(1);
+
+        // L7 eviction. Evict oldest-window entry that isn't us.
+        while self.entries.len() > MAX_RATE_LIMITED_REVMUT_SOURCES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(t, _)| **t != self.self_thumb)
+                .min_by_key(|(_, e)| e.window_start_ms)
+                .map(|(t, _)| *t);
+            match victim {
+                Some(v) => {
+                    self.entries.remove(&v);
+                }
+                None => break, // only self remains; nothing to evict
+            }
+        }
+        true
+    }
+}
+
 // --- Errors ------------------------------------------------------------------
 
 /// Errors from decoding or verifying a [`RevocationMutation`] (L11).
@@ -263,6 +404,18 @@ mod tests {
         let id1 = mutation_id_for(&body);
         let id2 = mutation_id_for(&body);
         assert_eq!(id1, id2);
+    }
+
+    #[test]
+    fn streamed_mutation_id_matches_signing_input_digest() {
+        // The optimised mutation_id_for streams the three preimage
+        // segments through SHA-256 directly; verify it produces the
+        // exact same digest as hashing the materialised signing input.
+        let body = b"streamed-equivalence-check".to_vec();
+        let streamed = mutation_id_for(&body);
+        let materialised: [u8; 32] =
+            Sha256::digest(revocation_mutation_signing_input(&body)).into();
+        assert_eq!(streamed, materialised);
     }
 
     #[test]
@@ -321,6 +474,35 @@ mod tests {
         assert!(!cache.check_and_insert(id_b));
         assert!(cache.check_and_insert(id_a));
         assert!(cache.check_and_insert(id_b));
+    }
+
+    #[test]
+    fn rate_limiter_caps_per_source() {
+        let me = PubkeyThumbprint([0x00u8; 32]);
+        let src = PubkeyThumbprint([0x11u8; 32]);
+        let mut rl = RevMutRateLimiter::new(me);
+        for _ in 0..MAX_REVMUTS_PER_WINDOW {
+            assert!(rl.check_and_record(src, 1_000));
+        }
+        // Next one in the same window must be denied.
+        assert!(!rl.check_and_record(src, 1_000));
+        // After the window slides, accept again.
+        assert!(rl.check_and_record(src, 1_000 + REVMUT_RATE_WINDOW_MS));
+    }
+
+    #[test]
+    fn rate_limiter_isolates_sources() {
+        let me = PubkeyThumbprint([0x00u8; 32]);
+        let a = PubkeyThumbprint([0x11u8; 32]);
+        let b = PubkeyThumbprint([0x22u8; 32]);
+        let mut rl = RevMutRateLimiter::new(me);
+        // Exhaust source A.
+        for _ in 0..MAX_REVMUTS_PER_WINDOW {
+            assert!(rl.check_and_record(a, 500));
+        }
+        assert!(!rl.check_and_record(a, 500));
+        // B is independent and unaffected.
+        assert!(rl.check_and_record(b, 500));
     }
 
     #[test]

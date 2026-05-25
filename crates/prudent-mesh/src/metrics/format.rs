@@ -377,6 +377,24 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "RevocationMutation frames forwarded to other direct peers after local verification (Phase 3B).",
         metrics.revocations_forwarded_total(),
     );
+    emit(
+        &mut s,
+        "revocations_dedup_dropped_total",
+        "RevocationMutation frames dropped because their mutation_id was already in the RevocationCache (Phase 3B follow-up; L11 visibility on the silent dedup path).",
+        metrics.revocations_dedup_dropped_total(),
+    );
+    emit(
+        &mut s,
+        "revocations_forward_dropped_total",
+        "RevocationMutation forwards rejected by try_send (peer mailbox saturated). Distinct from revocations_forwarded_total — failure vs success on each per-peer fan-out attempt (Phase 3B follow-up).",
+        metrics.revocations_forward_dropped_total(),
+    );
+    emit(
+        &mut s,
+        "revocations_rate_limited_total",
+        "RevocationMutation frames refused by the per-source sliding-window rate limiter (defence-in-depth before admission Verifier wiring; Phase 3B follow-up).",
+        metrics.revocations_rate_limited_total(),
+    );
     // disaster_mode_active is a gauge, not a counter; override the TYPE line.
     {
         let name = "disaster_mode_active";

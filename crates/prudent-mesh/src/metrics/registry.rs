@@ -256,6 +256,26 @@ pub struct MeshMetrics {
     /// `RevocationMutation` frames forwarded to other direct peers after
     /// local verification and deduplication (Phase 3B, ADR-0060).
     revocations_forwarded: AtomicU64,
+    /// `RevocationMutation` frames dropped because their `mutation_id` was
+    /// already in [`crate::trust::revocation::RevocationCache`]. Counts
+    /// the silent path that L11 would otherwise hide — a sustained
+    /// climb signals either a flood storm or topology where a single
+    /// mutation traverses many redundant paths (Phase 3B follow-up).
+    revocations_dedup_dropped: AtomicU64,
+    /// `RevocationMutation` forwards attempted but rejected by
+    /// `try_send` (peer mailbox saturated, transport backpressure).
+    /// Distinct from `revocations_forwarded_total` — the success and
+    /// failure paths are mutually exclusive per per-peer fan-out
+    /// attempt. Sustained increment under load suggests mailbox sizing
+    /// or topology paths cannot keep up with the flood.
+    revocations_forward_dropped: AtomicU64,
+    /// `RevocationMutation` frames refused by the per-source sliding-
+    /// window rate limiter (`MAX_REVMUTS_PER_WINDOW` per source per
+    /// `REVMUT_RATE_WINDOW_MS`). Defence-in-depth in front of the
+    /// admission `Verifier` until Phase 3B production integration
+    /// wires Rekor-inclusion verification into the QUIC receive path
+    /// (Phase 3B follow-up).
+    revocations_rate_limited: AtomicU64,
     /// Gauge: `1` when this node is in Disaster Mode (Phase 3D, ADR-0062),
     /// `0` otherwise. Updated on every `enter_disaster_mode` /
     /// `exit_disaster_mode` call. Operators alert if this stays `1` for
@@ -684,6 +704,18 @@ impl MeshMetrics {
     pub fn inc_revocation_forwarded(&self) {
         self.revocations_forwarded.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_revocation_dedup_dropped(&self) {
+        self.revocations_dedup_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_revocation_forward_dropped(&self) {
+        self.revocations_forward_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_revocation_rate_limited(&self) {
+        self.revocations_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+    }
     /// Set the Disaster Mode gauge (`1` = active, `0` = not active).
     pub fn set_disaster_mode_active(&self, active: bool) {
         self.disaster_mode_active
@@ -705,6 +737,15 @@ impl MeshMetrics {
     }
     pub fn revocations_forwarded_total(&self) -> u64 {
         self.revocations_forwarded.load(Ordering::Relaxed)
+    }
+    pub fn revocations_dedup_dropped_total(&self) -> u64 {
+        self.revocations_dedup_dropped.load(Ordering::Relaxed)
+    }
+    pub fn revocations_forward_dropped_total(&self) -> u64 {
+        self.revocations_forward_dropped.load(Ordering::Relaxed)
+    }
+    pub fn revocations_rate_limited_total(&self) -> u64 {
+        self.revocations_rate_limited.load(Ordering::Relaxed)
     }
     pub fn disaster_mode_active_gauge(&self) -> u64 {
         self.disaster_mode_active.load(Ordering::Relaxed)

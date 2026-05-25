@@ -20,6 +20,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 use prudent_mesh::routing::runner::{AdapterConfig, RoutingFrame, RunnerConfig, TreeRunner};
@@ -152,7 +153,7 @@ async fn revocation_propagates_to_all_200_nodes() {
     let body = b"phase-3b-revocation-propagation-test-body".to_vec();
     let mid = mutation_id_for(&body);
     let mutation = RevocationMutation::new(body);
-    let frame_bytes = mutation.encode_dcbor();
+    let frame_bytes = Bytes::from(mutation.encode_dcbor());
 
     // Use a fictional "origin" thumbprint not present in the ring so that
     // node 0 floods to ALL its direct peers (direct_peers - {origin} = all).
@@ -180,6 +181,59 @@ async fn revocation_propagates_to_all_200_nodes() {
             node.thumb.short_hex(),
         );
     }
+
+    // Phase 3B follow-up — assert the fan-out shape so regressions in
+    // flood targeting are caught even when propagation still succeeds.
+    //
+    // Ring-flood accounting under fictional-origin injection at node 0:
+    //
+    //   * Receive: node 0 receives 1 (from the fictional origin);
+    //     every other node receives 1 (the first arrival of the wave).
+    //     Total `revocations_received_total` across the ring = N.
+    //
+    //   * Forward: node 0 forwards to both neighbours → 2 forwards.
+    //     Every other node has degree 2 and forwards once (to its
+    //     non-sender neighbour). The two waves meet at the antipodal
+    //     node; whichever wave arrives second there is dedup-dropped
+    //     before forwarding. Expected total forwards ≈ N - 1 (the
+    //     deduped-second-wave node consumes one forward "credit"),
+    //     with ±2 slack for actor-scheduler interleaving on the
+    //     meeting hop.
+    //
+    //   * Dedup drop: the two arcs converge at the antipodal node;
+    //     that node receives once and dedup-drops once. Expected total
+    //     dedup drops = 1, with +2 slack for any near-antipodal node
+    //     where scheduler interleaving briefly inverts arrival order.
+    let mut total_received: u64 = 0;
+    let mut total_forwarded: u64 = 0;
+    let mut total_dedup_dropped: u64 = 0;
+    let mut total_rate_limited: u64 = 0;
+    for node in nodes.iter() {
+        let m = node.actor.runner().metrics();
+        total_received += m.revocations_received_total();
+        total_forwarded += m.revocations_forwarded_total();
+        total_dedup_dropped += m.revocations_dedup_dropped_total();
+        total_rate_limited += m.revocations_rate_limited_total();
+    }
+    assert_eq!(
+        total_received, N as u64,
+        "expected exactly N={N} fresh receptions across the ring, got {total_received}",
+    );
+    let lo = (N as u64).saturating_sub(3);
+    let hi = N as u64 + 1;
+    assert!(
+        (lo..=hi).contains(&total_forwarded),
+        "expected total forwards in [{lo}, {hi}], got {total_forwarded}",
+    );
+    assert!(
+        total_dedup_dropped <= 3,
+        "expected ≤3 dedup drops across the ring (only the antipodal meeting point), got {total_dedup_dropped}",
+    );
+    // No rate-limit triggers in a single-flood test.
+    assert_eq!(
+        total_rate_limited, 0,
+        "single legitimate flood must not trip the per-source rate limiter",
+    );
 }
 
 /// A `RevocationMutation` is deduplicated correctly: the same mutation
@@ -215,7 +269,7 @@ async fn revocation_dedup_at_source() {
     let body = b"dedup-test-body".to_vec();
     let mid = mutation_id_for(&body);
     let mutation = RevocationMutation::new(body);
-    let frame_bytes = mutation.encode_dcbor();
+    let frame_bytes = Bytes::from(mutation.encode_dcbor());
     let origin = PubkeyThumbprint([0xFFu8; 32]);
 
     // Inject twice.
@@ -247,5 +301,76 @@ async fn revocation_dedup_at_source() {
         metrics.revocations_received_total(),
         1,
         "node 0 must have received the mutation exactly once (dedup)",
+    );
+    // And exactly one dedup-drop for the second injection.
+    assert_eq!(
+        metrics.revocations_dedup_dropped_total(),
+        1,
+        "node 0 must record the second injection as a dedup drop (L11 visibility)",
+    );
+}
+
+/// Phase 3B follow-up: a single misbehaving source spraying distinct
+/// `RevocationMutation`s past `MAX_REVMUTS_PER_WINDOW` is rate-limited
+/// after the cap is reached. Each rejection bumps
+/// `revocations_rate_limited_total`; no rejected mutation enters the
+/// cache nor reaches any peer.
+#[tokio::test]
+async fn revocation_rate_limit_caps_per_source() {
+    use prudent_mesh::trust::revocation::MAX_REVMUTS_PER_WINDOW;
+
+    let top_seed = [0x3B; 32];
+    let clock = FixedClock::new(1_700_000_000_000);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xCAFE_F00D)));
+
+    let (aggregator_tx, _aggregator_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(16);
+
+    // 2-node ring is enough: only node 0 receives the flood. We do not
+    // care about propagation here, only about the rate-limit behaviour
+    // at the receive boundary.
+    let nodes: Vec<Node> = (0..2u32)
+        .map(|i| {
+            spawn_node(
+                i,
+                top_seed,
+                &clock,
+                Arc::clone(&nonce_rng),
+                aggregator_tx.clone(),
+            )
+        })
+        .collect();
+    wire_ring(&nodes).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let origin = PubkeyThumbprint([0xFFu8; 32]);
+    let n_send: u32 = MAX_REVMUTS_PER_WINDOW + 5;
+    for i in 0..n_send {
+        let body = format!("rate-limit-body-{i}").into_bytes();
+        let mutation = RevocationMutation::new(body);
+        let frame_bytes = Bytes::from(mutation.encode_dcbor());
+        nodes[0]
+            .actor
+            .mailbox_tx()
+            .send(TransportEvent::Frame {
+                from: origin,
+                frame: RoutingFrame::RevMut(frame_bytes),
+            })
+            .await
+            .expect("mailbox must not be closed");
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let m = nodes[0].actor.runner().metrics();
+    assert_eq!(
+        m.revocations_received_total() as u32,
+        MAX_REVMUTS_PER_WINDOW,
+        "node 0 must accept exactly the cap, no more",
+    );
+    assert_eq!(
+        m.revocations_rate_limited_total() as u32,
+        n_send - MAX_REVMUTS_PER_WINDOW,
+        "node 0 must rate-limit the overage",
     );
 }

@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use prudent_core::clock::Clock;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44_bytes};
@@ -82,8 +83,9 @@ pub enum RoutingFrame {
     PeerAd(HybridEnvelope44),
     /// Phase 3B (ADR-0060): dCBOR-encoded `RevocationMutation` body.
     /// The raw encoded bytes are carried so the runner can forward
-    /// them verbatim without re-encoding.
-    RevMut(Vec<u8>),
+    /// them verbatim without re-encoding. Backed by `bytes::Bytes`
+    /// so per-peer fan-out clones a refcount, not the ≤ 8 KiB body.
+    RevMut(Bytes),
 }
 
 impl FrameSize for RoutingFrame {
@@ -298,6 +300,12 @@ struct RunnerState {
     /// `mutation_id` (32-byte SHA-256). Prevents a mutation from
     /// being flooded more than once through this node.
     revocation_cache: crate::trust::revocation::RevocationCache,
+    /// Phase 3B follow-up: per-immediate-source sliding-window rate
+    /// limiter for inbound `RevocationMutation` floods. Defence-in-
+    /// depth before the admission `Verifier` is wired into the QUIC
+    /// receive path — caps the bandwidth amplifier a misbehaving
+    /// neighbour can impose by churning distinct mutation ids.
+    revmut_rate_limiter: crate::trust::revocation::RevMutRateLimiter,
 }
 
 /// Production root-election runner. Implements
@@ -396,6 +404,7 @@ impl TreeRunner {
             root_ann_rate_limiter: RootAnnouncementRateLimiter::new(self_thumb),
             grinding_detector: crate::metrics::RootGrindingDetector::new(self_thumb),
             revocation_cache: crate::trust::revocation::RevocationCache::new(),
+            revmut_rate_limiter: crate::trust::revocation::RevMutRateLimiter::new(self_thumb),
             secrets,
         }));
 
@@ -456,6 +465,11 @@ impl TreeRunner {
                             None => return,
                         };
                         let now = event_clock.now_ms();
+                        // Phase 3B follow-up: `handle_frame` parks any
+                        // pending RevMut flood in `deferred` so we can
+                        // execute the per-peer try_send AFTER dropping
+                        // the runner mutex.
+                        let mut deferred: Option<RevMutFlood> = None;
                         let mut s = event_state.lock().await;
                         match event {
                             TransportEvent::PeerUp(p) => {
@@ -489,10 +503,15 @@ impl TreeRunner {
                                     &event_snapshot_tx,
                                     &event_registry,
                                     &event_metrics,
+                                    &mut deferred,
                                 ).await;
                             }
                         }
                         publish_snapshot(&s, &event_snapshot_tx);
+                        drop(s);
+                        if let Some(flood) = deferred {
+                            flood.execute(&event_registry, &event_metrics);
+                        }
                     }
                 }
             }
@@ -812,10 +831,6 @@ impl TreeRunner {
     /// `vc_presentations_accepted_total` matches the `PeerTable`
     /// population, not just the VC-verify population.
     ///
-    /// Caller must check
-    /// [`crate::trust::TrustMode::requires_vc_exchange`] before
-    /// dispatching here vs. [`TreeRunner::admit_direct_peer`].
-    ///
     /// Query whether this node has already processed a
     /// `RevocationMutation` with the given `mutation_id` (Phase 3B,
     /// ADR-0060). Used by integration tests to assert flood propagation.
@@ -824,6 +839,10 @@ impl TreeRunner {
         s.revocation_cache.contains(&mutation_id)
     }
 
+    /// Caller must check
+    /// [`crate::trust::TrustMode::requires_vc_exchange`] before
+    /// dispatching here vs. [`TreeRunner::admit_direct_peer`].
+    ///
     /// Only compiled when the `admission-trust` Cargo feature is active.
     #[cfg(feature = "admission-trust")]
     pub async fn admit_quic_peer_with_vc(
@@ -944,6 +963,52 @@ impl TreeRunnerLike for TreeRunner {
 
 // --- internal helpers ----------------------------------------------------
 
+/// Deferred fan-out plan produced by the `RevMut` arm of
+/// [`handle_frame`]. The event loop executes it after dropping the
+/// runner mutex so per-peer `try_send` does not block other state
+/// transitions on the runner. Phase 3B follow-up: addresses the
+/// review finding that the original implementation held the state
+/// mutex across the entire flood loop.
+struct RevMutFlood {
+    self_thumb: PubkeyThumbprint,
+    dests: Vec<PubkeyThumbprint>,
+    /// The encoded `RevocationMutation` frame, refcounted via
+    /// `bytes::Bytes` so per-peer cloning is O(1).
+    bytes: Bytes,
+}
+
+impl RevMutFlood {
+    /// Execute the per-peer `try_send` outside the runner mutex.
+    /// Bumps `revocations_forwarded_total` per successful enqueue and
+    /// `revocations_forward_dropped_total` per backpressure drop.
+    fn execute(
+        self,
+        registry: &TransportRegistry<RoutingFrame>,
+        metrics: &crate::metrics::MeshMetrics,
+    ) {
+        for p in self.dests {
+            let Some(tx) = registry.get(p) else {
+                continue;
+            };
+            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
+                from: self.self_thumb,
+                frame: RoutingFrame::RevMut(self.bytes.clone()),
+            }) {
+                tracing::warn!(
+                    thumb = %self.self_thumb.short_hex(),
+                    peer = %p.short_hex(),
+                    error = ?send_err,
+                    "tree runner: dropped RevocationMutation flood frame",
+                );
+                metrics.inc_revocation_forward_dropped();
+            } else {
+                metrics.inc_revocation_forwarded();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_frame(
     s: &mut RunnerState,
     from: PubkeyThumbprint,
@@ -952,6 +1017,7 @@ async fn handle_frame(
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     registry: &TransportRegistry<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
+    deferred: &mut Option<RevMutFlood>,
 ) -> Result<(), ()> {
     match frame {
         RoutingFrame::RootAnn(env) => {
@@ -1123,10 +1189,32 @@ async fn handle_frame(
             Ok(())
         }
         RoutingFrame::RevMut(bytes) => {
-            // Phase 3B (ADR-0060): flood `RevocationMutation` to all direct
-            // peers except the sender. No admission-Verifier call here —
-            // verification happens in the QUIC receive path before the
-            // mutation is enqueued. The runner handles routing only.
+            // Phase 3B (ADR-0060) + Phase 3B follow-up:
+            //
+            //   1. Per-source rate limit (defence-in-depth before Verifier
+            //      wiring) bounds the bandwidth amplifier a misbehaving
+            //      neighbour can impose by churning distinct mutation ids.
+            //   2. The fan-out is *not* performed under the runner mutex.
+            //      We do dedup + rate-limit + target-snapshot inline (cheap)
+            //      and stage the per-peer try_send via [`RevMutFlood`]
+            //      so the event loop can drop the lock before flooding.
+            //   3. `bytes::Bytes` refcounts the body so per-peer clone is
+            //      O(1) instead of O(body_len).
+            //
+            // No admission-Verifier call here — verification happens in
+            // the QUIC receive path before the mutation is enqueued. The
+            // runner handles routing only.
+            if !s.revmut_rate_limiter.check_and_record(from, now_ms) {
+                tracing::warn!(
+                    thumb = %s.self_thumb.short_hex(),
+                    from = %from.short_hex(),
+                    cap = crate::trust::revocation::MAX_REVMUTS_PER_WINDOW,
+                    window_ms = crate::trust::revocation::REVMUT_RATE_WINDOW_MS,
+                    "tree runner: per-source RevocationMutation rate cap reached, dropping",
+                );
+                metrics.inc_revocation_rate_limited();
+                return Ok(());
+            }
             let mutation =
                 match crate::trust::revocation::RevocationMutation::decode_dcbor(&bytes) {
                     Ok(m) => m,
@@ -1140,36 +1228,28 @@ async fn handle_frame(
                         return Err(());
                     }
                 };
-            // Dedup: if already seen, drop silently (not an error).
+            // Dedup: if already seen, drop silently (not an error) and
+            // bump the dedup-dropped counter so the silent path is
+            // observable (L11).
             if s.revocation_cache.check_and_insert(mutation.mutation_id) {
+                metrics.inc_revocation_dedup_dropped();
                 return Ok(());
             }
             metrics.inc_revocation_received();
-            // Flood to all direct peers except the sender.
-            let forwarded = RoutingFrame::RevMut(bytes);
+            // Stage the fan-out under the lock; the event loop will
+            // execute it after dropping the runner mutex.
+            let self_thumb = s.self_thumb;
             let dests: Vec<PubkeyThumbprint> = s
                 .direct_peers
                 .iter()
                 .copied()
                 .filter(|p| *p != from)
                 .collect();
-            for p in dests {
-                if let Some(tx) = registry.get(p) {
-                    if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                        from: s.self_thumb,
-                        frame: forwarded.clone(),
-                    }) {
-                        tracing::warn!(
-                            thumb = %s.self_thumb.short_hex(),
-                            peer = %p.short_hex(),
-                            error = ?send_err,
-                            "tree runner: dropped RevocationMutation flood frame",
-                        );
-                    } else {
-                        metrics.inc_revocation_forwarded();
-                    }
-                }
-            }
+            *deferred = Some(RevMutFlood {
+                self_thumb,
+                dests,
+                bytes,
+            });
             Ok(())
         }
         RoutingFrame::PeerAd(env) => {
