@@ -75,6 +75,13 @@ pub struct MeshMetrics {
     /// Phase 3C (ADR-0061): rejections from `authorized_roots`
     /// check in `V2AdmissionAttested` mode (L11 visibility).
     root_announcements_rejected_not_authorized: AtomicU64,
+    /// Phase 3C review follow-up (ADR-0061): `add_authorized_root`
+    /// calls dropped because the L7 cap `MAX_AUTHORIZED_ROOTS`
+    /// was reached. A sustained climb signals either operator
+    /// misconfiguration (too-large authorized set) or a hostile
+    /// flood of spurious VC handshakes; either way must not be a
+    /// silent drop (L11).
+    authorized_roots_cap_dropped: AtomicU64,
     /// Counts how many times the per-root accept-and-flood
     /// rate-limit (`MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`, ADR-0042
     /// §Implementation notes) suppressed a fanout flood.
@@ -351,6 +358,13 @@ impl MeshMetrics {
         self.root_grinding_alerts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Bumped when [`crate::routing::election::ElectionState::add_authorized_root`]
+    /// returns `CapReached` (Phase 3C review follow-up, ADR-0061).
+    pub fn inc_authorized_roots_cap_dropped(&self) {
+        self.authorized_roots_cap_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- PeerAdvertisement + peer-table -------------------------------
 
     pub fn inc_peer_advertisement_emitted(&self) {
@@ -534,6 +548,9 @@ impl MeshMetrics {
 
     // --- getters (alphabetised for the format renderer) ---------------
 
+    pub fn authorized_roots_cap_dropped_total(&self) -> u64 {
+        self.authorized_roots_cap_dropped.load(Ordering::Relaxed)
+    }
     pub fn direct_peer_cap_dropped_total(&self) -> u64 {
         self.direct_peer_cap_dropped.load(Ordering::Relaxed)
     }

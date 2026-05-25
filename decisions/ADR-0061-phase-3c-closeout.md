@@ -46,9 +46,25 @@ The regression guard lives in `election.rs`: `v2_tick_does_not_elect_unauthorize
 
 ## Lessons Applied
 
-- **L7**: `authorized_roots` capped at `MAX_AUTHORIZED_ROOTS = 256`; `add_authorized_root` returns `bool` and silently drops at cap (L11 counter to be added if operator monitoring requires it).
-- **L11**: `NotAuthorizedRoot` is a named rejection kind with a dedicated counter; no silent drops.
+- **L7**: `authorized_roots` capped at `MAX_AUTHORIZED_ROOTS = 256`; `add_authorized_root` returns an `AddAuthorizedRootOutcome` enum (`Inserted` / `AlreadyPresent` / `CapReached`) so the L7 cap-hit is visible to operators.
+- **L11**: Two named counters — `NotAuthorizedRoot` for inbound-frame rejections under V2, and `authorized_roots_cap_dropped_total` for L7-cap drops on the insert side. No silent paths.
 - **L27**: Negative invariant tested directly — the integration test asserts that lex-min (Sybil's best candidate) is NOT root on any node after V2 convergence.
+
+## Review Follow-up (post-initial commit)
+
+The Phase 3C close-out review surfaced five issues that this follow-up commit addresses:
+
+1. **Bootstrap race for V2-from-start.** `RunnerConfig` now carries `election_mode: ElectionMode` and `initial_authorized_roots: Vec<PubkeyThumbprint>`. The runner applies both BEFORE the self-bootstrap task spawns, so a V2-configured node either knows itself to be authorized (and broadcasts at boot) or suppresses the bootstrap announcement entirely. Previously a V2 node could only be reached by calling `set_election_mode(V2)` after `start()` returned — racing the bootstrap task.
+
+2. **Stale `current_root` on V1→V2 cutover.** `set_mode(V2)` now clears `current_root` + `last_root_announcement_at_ms` when the elected root is not in `authorized_roots`. Without this, a V1-installed Sybil root remained elected for up to `ROOT_TIMEOUT_MS` after cutover. To make the post-cutover state recoverable via tick (rather than requiring a fresh inbound announcement), `handle_tick` learned a new path: `(current_root=None, V2 mode, self authorized)` → `InitiateReElection`. Three new unit tests pin this — `set_mode_v2_clears_stale_current_root`, `v2_tick_initiates_re_election_after_cutover_when_self_authorized`, `v2_tick_does_not_initiate_after_cutover_when_self_unauthorized` — plus a V1-discipline guard `v1_tick_does_not_initiate_with_no_current_root` confirming V1 retains bootstrap-only initiation.
+
+3. **L7 cap-drop visibility.** New `authorized_roots_cap_dropped_total` counter exposed in `/metrics`. `TreeRunner::add_authorized_root` and the bootstrap seed both bump it on `CapReached`.
+
+4. **`ElectionMode` ergonomics.** `ElectionMode` is now `Copy`, and `ElectionMode::is_v2()` replaces the four reference-equality comparison sites in `runner.rs` + `election.rs`.
+
+5. **PeerDown coupling assumption.** Code comment on the `PeerDown` handler in `runner.rs` documents the 1:1 mapping between authorized-root entries and direct VC-verified peers, and the conditions under which that mapping would need to be revisited (transitive admission trust).
+
+6. **Integration-test fragility.** `await_convergence` in `admission_attested_root.rs` carries a comment calling out that the 20ms loop is coupled to the runner's `tick_interval`.
 
 ## What Phase 3C Does Not Do
 

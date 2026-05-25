@@ -77,6 +77,8 @@ fn spawn_node(
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,
         metrics: None,
+        election_mode: Default::default(),
+        initial_authorized_roots: Vec::new(),
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
     let mut actor_cfg = NodeActorConfig::<TreeRunner>::for_test(thumb, cfg);
@@ -111,6 +113,14 @@ async fn wire_ring(nodes: &[Node]) {
 
 /// Poll until all nodes agree on `target` root, advancing the fixed
 /// clock 20ms per iteration to keep freshness timers in sync.
+///
+/// The 20ms per-iteration delay (both the `clock.advance(20)` and the
+/// real `tokio::time::sleep(20ms)`) is coupled to the runners'
+/// `tick_interval = Duration::from_millis(20)` set in `spawn_node`.
+/// If you change the tick interval in the runner config, change this
+/// loop too — they have to stay in lockstep, otherwise the FixedClock
+/// can race ahead of the real-time tick task and either fire stale
+/// timeouts or starve them.
 async fn await_convergence(
     nodes: &[Node],
     target: PubkeyThumbprint,

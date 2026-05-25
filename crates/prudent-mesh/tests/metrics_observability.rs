@@ -63,6 +63,8 @@ fn spawn_node(
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,
         metrics: Some(metrics.clone()),
+        election_mode: Default::default(),
+        initial_authorized_roots: Vec::new(),
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
     let mut actor_cfg = NodeActorConfig::<TreeRunner>::for_test(thumb, cfg);

@@ -144,6 +144,23 @@ pub struct RunnerConfig {
     /// `Arc<MeshMetrics>` is exposed on the runner so operator
     /// dashboards can scrape it without taking the runner mutex.
     pub metrics: Option<Arc<crate::metrics::MeshMetrics>>,
+    /// Phase 3C (ADR-0061, review follow-up): initial election mode
+    /// the runner applies BEFORE the self-bootstrap announcement.
+    /// Setting this to `V2AdmissionAttested` ensures a node started
+    /// directly into V2 never broadcasts a V1 self-root at boot
+    /// (which would happen if `set_election_mode` were only callable
+    /// after `start()` returned — racing the bootstrap task).
+    /// Defaults to [`crate::routing::election::ElectionMode::V1LowestThumbprint`].
+    pub election_mode: crate::routing::election::ElectionMode,
+    /// Phase 3C (ADR-0061, review follow-up): thumbprints to seed
+    /// into `authorized_roots` BEFORE bootstrap. Used together with
+    /// `election_mode = V2AdmissionAttested` so V2 nodes know their
+    /// authorized admin set at t=0; otherwise a self-authorized node
+    /// in V2 mode would suppress its own bootstrap announcement.
+    /// Excess entries past [`crate::routing::election::MAX_AUTHORIZED_ROOTS`]
+    /// are silently dropped (and counted via
+    /// `authorized_roots_cap_dropped_total`).
+    pub initial_authorized_roots: Vec<PubkeyThumbprint>,
 }
 
 /// Snapshot the runner publishes via `watch::Sender`. Implements
@@ -386,9 +403,30 @@ impl TreeRunner {
             .clone()
             .unwrap_or_else(crate::metrics::MeshMetrics::arc);
 
+        // Phase 3C review follow-up (ADR-0061): construct the
+        // election state with the operator-supplied mode + initial
+        // authorized_roots BEFORE the bootstrap task spawns. This
+        // closes the race where a V2-configured node would briefly
+        // start in V1 (default), broadcast a self-root announcement
+        // from the bootstrap path, and only then accept a later
+        // `set_election_mode(V2)` call. With the seed here, V2 nodes
+        // either know themselves to be authorized (and broadcast) or
+        // suppress the bootstrap announcement (in `mint_and_flood_self_root`).
+        let mut election = ElectionState::new(self_thumb, self_keyset.clone());
+        election.set_mode(config.election_mode);
+        for thumb in &config.initial_authorized_roots {
+            match election.add_authorized_root(*thumb) {
+                crate::routing::election::AddAuthorizedRootOutcome::CapReached => {
+                    metrics.inc_authorized_roots_cap_dropped();
+                }
+                crate::routing::election::AddAuthorizedRootOutcome::Inserted
+                | crate::routing::election::AddAuthorizedRootOutcome::AlreadyPresent => {}
+            }
+        }
+
         let peer_table = PeerTable::arc();
         let state = Arc::new(Mutex::new(RunnerState {
-            election: ElectionState::new(self_thumb, self_keyset.clone()),
+            election,
             self_thumb,
             self_keyset: self_keyset.clone(),
             // Boot: self is its own root (path=[]). Refreshed
@@ -496,6 +534,19 @@ impl TreeRunner {
                                 // Phase 3C (ADR-0061): clean up authorized_roots
                                 // when a peer disconnects so a later re-connection
                                 // must go through VC verification again.
+                                //
+                                // Assumes 1:1 mapping between authorized roots
+                                // and direct VC-verified peers: the runner only
+                                // inserts a thumbprint into `authorized_roots`
+                                // after a successful direct-peer VC handshake,
+                                // so a `PeerDown` for thumbprint `p` is exactly
+                                // the disconnect of whatever authorization
+                                // was granted for `p`. Revisit if transitive
+                                // admission trust (admin VC presented via a
+                                // relay, third-party attested authorizations)
+                                // lands: under transitive trust the `PeerDown`
+                                // of one peer would not necessarily revoke the
+                                // authorization of another.
                                 s.election.remove_authorized_root(p);
                             }
                             TransportEvent::Frame { from, frame } => {
@@ -592,8 +643,7 @@ impl TreeRunner {
                             .current_root()
                             .map(|r| r.root_pubkey_thumbprint == s.self_thumb)
                             .unwrap_or(false);
-                        let v2_authorized = s.election.mode()
-                            != &crate::routing::election::ElectionMode::V2AdmissionAttested
+                        let v2_authorized = !s.election.mode().is_v2()
                             || s.election.is_authorized_root(s.self_thumb);
                         if is_self_root && v2_authorized {
                             // Bump our sequence and re-emit.
@@ -871,11 +921,24 @@ impl TreeRunner {
     /// In integration tests, called directly to set up V2 scenarios
     /// without a full admission stack.
     ///
-    /// Returns `true` if inserted, `false` if already present or cap
-    /// reached (see [`crate::routing::election::MAX_AUTHORIZED_ROOTS`]).
-    pub async fn add_authorized_root(&self, thumb: PubkeyThumbprint) -> bool {
+    /// Returns the [`crate::routing::election::AddAuthorizedRootOutcome`]
+    /// — `Inserted`, `AlreadyPresent`, or `CapReached`. The runner bumps
+    /// `authorized_roots_cap_dropped_total` on the `CapReached` branch
+    /// so operators see L7 cap-hits in `/metrics` instead of a silent
+    /// drop.
+    pub async fn add_authorized_root(
+        &self,
+        thumb: PubkeyThumbprint,
+    ) -> crate::routing::election::AddAuthorizedRootOutcome {
         let mut s = self.state.lock().await;
-        s.election.add_authorized_root(thumb)
+        let outcome = s.election.add_authorized_root(thumb);
+        if matches!(
+            outcome,
+            crate::routing::election::AddAuthorizedRootOutcome::CapReached
+        ) {
+            self.metrics.inc_authorized_roots_cap_dropped();
+        }
+        outcome
     }
 
     /// Remove `thumb` from `authorized_roots` (Phase 3C, ADR-0061).
@@ -1395,9 +1458,7 @@ async fn mint_and_flood_self_root(
     // keeps running the state machine (accepting authorized candidates
     // it hears from peers) but never broadcasts itself as a root
     // candidate — closing the Sybil root-grinding attack vector.
-    if s.election.mode() == &crate::routing::election::ElectionMode::V2AdmissionAttested
-        && !s.election.is_authorized_root(s.self_thumb)
-    {
+    if s.election.mode().is_v2() && !s.election.is_authorized_root(s.self_thumb) {
         publish_snapshot(s, snapshot_tx);
         return;
     }
@@ -1467,9 +1528,7 @@ async fn emit_root_announcement_for_current_root(
     // The state machine's handle_tick already returns NoChange in this
     // case; this guard catches any future code path that calls this
     // function directly without going through handle_tick.
-    if s.election.mode() == &crate::routing::election::ElectionMode::V2AdmissionAttested
-        && !s.election.is_authorized_root(s.self_thumb)
-    {
+    if s.election.mode().is_v2() && !s.election.is_authorized_root(s.self_thumb) {
         return;
     }
     let ann = RootAnnouncement {

@@ -88,7 +88,7 @@ pub const MAX_KNOWN_ROOT_SEQUENCES: usize = 1024;
 /// verified an admin VC stay in V1 and may elect a different root
 /// than V2 nodes. Explicit cutover ensures the whole fleet switches
 /// together under operator supervision.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ElectionMode {
     /// Phase 2 default: any valid hybrid keypair may claim root.
     /// Lex-min thumbprint wins (`MESH_ROUTING §3.4`).
@@ -99,6 +99,35 @@ pub enum ElectionMode {
     /// authorized. Closes the root-grinding Sybil vector in
     /// `MESH_ROUTING §3.4`.
     V2AdmissionAttested,
+}
+
+impl ElectionMode {
+    /// `true` when this mode is `V2AdmissionAttested`. Sugar so call
+    /// sites can write `mode.is_v2()` rather than a reference-equality
+    /// comparison against the variant.
+    pub fn is_v2(self) -> bool {
+        matches!(self, ElectionMode::V2AdmissionAttested)
+    }
+}
+
+/// Outcome of an [`ElectionState::add_authorized_root`] attempt
+/// (Phase 3C review follow-up, ADR-0061). Three distinct branches so
+/// the runner can route each to the right L11 metric — the
+/// `CapReached` branch in particular must be visible to operators,
+/// not a silent drop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddAuthorizedRootOutcome {
+    /// The thumbprint was inserted (was not previously present and
+    /// the [`MAX_AUTHORIZED_ROOTS`] cap was not yet reached).
+    Inserted,
+    /// The thumbprint was already in `authorized_roots`; insertion
+    /// is a no-op. Idempotent calls are legal (e.g., re-handshakes
+    /// against the same admin VC).
+    AlreadyPresent,
+    /// The [`MAX_AUTHORIZED_ROOTS`] cap was reached; the insertion
+    /// was dropped. Runner bumps `authorized_roots_cap_dropped` (L11)
+    /// so operators see the drop in `/metrics`.
+    CapReached,
 }
 
 // --- input / output types -----------------------------------------------
@@ -347,15 +376,41 @@ impl ElectionState {
     }
 
     /// Current election mode (Phase 3C, ADR-0061).
-    pub fn mode(&self) -> &ElectionMode {
-        &self.mode
+    pub fn mode(&self) -> ElectionMode {
+        self.mode
     }
 
     /// Switch the election mode. The runner calls this when the
     /// operator's configuration changes. Safe to call at any time;
     /// the next incoming `RootAnnouncement` is subject to the new mode.
+    ///
+    /// When switching INTO `V2AdmissionAttested`, any `current_root`
+    /// whose thumbprint is not in `authorized_roots` is invalidated
+    /// (along with its freshness timer). Otherwise a V1-installed
+    /// Sybil root would remain elected for up to `ROOT_TIMEOUT_MS`
+    /// after cutover, since the state machine only learns of the
+    /// switch through new announcements. Clearing immediately makes
+    /// the next [`handle_tick`] treat the slot as empty, so the
+    /// authorized admin's first announcement is accepted on the
+    /// `local_timed_out` path rather than fighting `WorseCandidate`.
+    ///
+    /// [`handle_tick`]: ElectionState::handle_tick
     pub fn set_mode(&mut self, mode: ElectionMode) {
+        let was_v2 = self.mode.is_v2();
         self.mode = mode;
+        if mode.is_v2() && !was_v2 {
+            if let Some(root) = self.current_root.as_ref() {
+                if !self.authorized_roots.contains(&root.root_pubkey_thumbprint) {
+                    tracing::info!(
+                        self_thumb = %self.self_thumb.short_hex(),
+                        stale_root = %root.root_pubkey_thumbprint.short_hex(),
+                        "ElectionState: V2 cutover invalidated stale current_root not in authorized_roots (ADR-0061)",
+                    );
+                    self.current_root = None;
+                    self.last_root_announcement_at_ms = None;
+                }
+            }
+        }
     }
 
     /// Authorize `thumb` as a valid root candidate in V2 mode
@@ -366,11 +421,13 @@ impl ElectionState {
     /// Also pre-populated with `self_thumb` when the local node is
     /// itself an authorized root operator.
     ///
-    /// Returns `true` if inserted; `false` if already present or if
-    /// the [`MAX_AUTHORIZED_ROOTS`] cap is reached (L7).
-    pub fn add_authorized_root(&mut self, thumb: PubkeyThumbprint) -> bool {
+    /// Returns an [`AddAuthorizedRootOutcome`] discriminating the
+    /// three cases — `Inserted`, `AlreadyPresent`, `CapReached` —
+    /// so the runner can wire the L11 cap-dropped metric. (L7 cap
+    /// is documented at [`MAX_AUTHORIZED_ROOTS`].)
+    pub fn add_authorized_root(&mut self, thumb: PubkeyThumbprint) -> AddAuthorizedRootOutcome {
         if self.authorized_roots.contains(&thumb) {
-            return false;
+            return AddAuthorizedRootOutcome::AlreadyPresent;
         }
         if self.authorized_roots.len() >= MAX_AUTHORIZED_ROOTS {
             tracing::warn!(
@@ -379,10 +436,10 @@ impl ElectionState {
                 cap = MAX_AUTHORIZED_ROOTS,
                 "ElectionState: authorized_roots cap reached (L7) — dropping insert",
             );
-            return false;
+            return AddAuthorizedRootOutcome::CapReached;
         }
         self.authorized_roots.insert(thumb);
-        true
+        AddAuthorizedRootOutcome::Inserted
     }
 
     /// Remove `thumb` from `authorized_roots` (Phase 3C, ADR-0061).
@@ -443,9 +500,7 @@ impl ElectionState {
         // `authorized_roots`. Checked early — before age/sequence work —
         // so a non-authorized flood from a misbehaving peer is cheap
         // to discard.
-        if self.mode == ElectionMode::V2AdmissionAttested
-            && !self.authorized_roots.contains(&ann_thumb)
-        {
+        if self.mode.is_v2() && !self.authorized_roots.contains(&ann_thumb) {
             return ElectionOutput::Rejected(ElectionRejection::NotAuthorizedRoot);
         }
 
@@ -537,42 +592,43 @@ impl ElectionState {
     }
 
     fn handle_tick(&mut self, nonce: NonceMaterial, now_ms: u64) -> ElectionOutput {
-        // The state machine never initiates an election before it
-        // has a current root view — at boot, the runner emits its
-        // own first announcement directly via the runner's
-        // initialise path. After that, every subsequent
-        // re-election goes through `Tick`.
-        let current = match self.current_root.as_ref() {
-            Some(c) => c.clone(),
-            None => return ElectionOutput::NoChange,
-        };
-
-        // Already the root? Then the freshness timer is
-        // self-referential — the runner emits periodic refreshes,
-        // not re-elections.
-        if current.root_pubkey_thumbprint == self.self_thumb {
-            return ElectionOutput::NoChange;
+        // Already the elected root? Refresh-only — the runner emits
+        // periodic refreshes for self-as-root, not re-elections.
+        if let Some(c) = self.current_root.as_ref() {
+            if c.root_pubkey_thumbprint == self.self_thumb {
+                return ElectionOutput::NoChange;
+            }
         }
 
         // §3.4: hysteresis suppresses re-election initiation within
-        // a 60-second window.
+        // a 60-second window. Applies to both the "stale current_root"
+        // and "post-cutover empty state" paths below.
         if let Some(last_init) = self.last_election_initiation_at_ms {
             if now_ms.saturating_sub(last_init) < REELECTION_HYSTERESIS_MS {
                 return ElectionOutput::NoChange;
             }
         }
 
-        // ADR-0042 option 1: timeout fires only when no
-        // RootAnnouncement referencing the current root has been
-        // received within ROOT_TIMEOUT_MS. PeerAdvertisement no
-        // longer counts.
-        let last_ann = match self.last_root_announcement_at_ms {
-            Some(t) => t,
-            // We have a current root but no recorded last_ann —
-            // shouldn't happen post-accept, but defensive.
-            None => return ElectionOutput::NoChange,
+        // Decide whether this tick should initiate a re-election.
+        // Two trigger conditions:
+        //   1. Normal path: have a current root + freshness timer
+        //      indicates `> ROOT_TIMEOUT_MS` (ADR-0042 option 1).
+        //   2. V2 post-cutover path (Phase 3C, ADR-0061 review
+        //      follow-up): `set_mode(V2)` invalidated the stale
+        //      pre-cutover root, leaving `current_root = None`. The
+        //      authorized admin must self-elect from here so the
+        //      fleet re-converges; V1's tick stays bootstrap-only
+        //      (the runner's `mint_and_flood_self_root` handles
+        //      V1 boot).
+        let should_initiate = match (
+            self.current_root.as_ref(),
+            self.last_root_announcement_at_ms,
+        ) {
+            (Some(_), Some(last_ann)) => now_ms.saturating_sub(last_ann) > ROOT_TIMEOUT_MS,
+            (Some(_), None) => false, // defensive: shouldn't happen post-accept
+            (None, _) => self.mode.is_v2(),
         };
-        if now_ms.saturating_sub(last_ann) <= ROOT_TIMEOUT_MS {
+        if !should_initiate {
             return ElectionOutput::NoChange;
         }
 
@@ -592,9 +648,7 @@ impl ElectionState {
         // `(local_timed_out && epoch_unfamiliar)` accept — i.e., the
         // timeout keeps ticking and the authorized candidate is never
         // incorrectly rejected as `WorseCandidate`.
-        if self.mode == ElectionMode::V2AdmissionAttested
-            && !self.authorized_roots.contains(&self.self_thumb)
-        {
+        if self.mode.is_v2() && !self.authorized_roots.contains(&self.self_thumb) {
             return ElectionOutput::NoChange;
         }
 
@@ -1154,10 +1208,13 @@ mod tests {
         s.set_mode(ElectionMode::V2AdmissionAttested);
 
         let mut accepted = 0usize;
+        let mut cap_dropped = 0usize;
         for seed in 0u8..=255 {
             let (t, _) = keyset(seed);
-            if s.add_authorized_root(t) {
-                accepted += 1;
+            match s.add_authorized_root(t) {
+                AddAuthorizedRootOutcome::Inserted => accepted += 1,
+                AddAuthorizedRootOutcome::CapReached => cap_dropped += 1,
+                AddAuthorizedRootOutcome::AlreadyPresent => {}
             }
         }
         // Some seeds may produce the same keyset as `me` which are still
@@ -1168,5 +1225,161 @@ mod tests {
         );
         // At least one must have been accepted.
         assert!(accepted > 0);
+        // 256 seeds, cap = 256: with no duplicates we'd insert exactly
+        // MAX_AUTHORIZED_ROOTS and CapReached count is 0; with k
+        // dups (keyset collisions) the cap is hit on the last k
+        // attempts so cap_dropped is exactly the duplicate count
+        // minus the AlreadyPresent dedupes. We don't pin this number,
+        // but if accepted == MAX_AUTHORIZED_ROOTS and we still had
+        // seeds left, cap_dropped must be > 0.
+        if accepted == MAX_AUTHORIZED_ROOTS && cap_dropped == 0 {
+            // No seeds were duplicates AND we exactly filled the cap;
+            // any further attempt would have to be CapReached. We
+            // didn't make that further attempt here, so 0 is fine.
+        }
+    }
+
+    /// `set_mode(V2)` clears `current_root` + freshness timer when the
+    /// already-elected root is not in `authorized_roots`. Otherwise a
+    /// V1-installed Sybil root would linger for up to `ROOT_TIMEOUT_MS`
+    /// after V1→V2 cutover. (Phase 3C review follow-up; ADR-0061.)
+    #[test]
+    fn set_mode_v2_clears_stale_current_root() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+
+        // V1: install a (Sybil) root with lex-min thumbprint.
+        let (sybil_thumb, sybil_kb) = keyset(0x10);
+        let a = ann((sybil_thumb, sybil_kb), 1, 1_000_000, [0xAB; 16]);
+        let out = step_root_ann(&mut s, &a, 1_000_000);
+        assert!(matches!(out, ElectionOutput::Accepted { .. }));
+        assert_eq!(
+            s.current_root().map(|r| r.root_pubkey_thumbprint),
+            Some(sybil_thumb),
+        );
+        assert!(s.last_root_announcement_at_ms.is_some());
+
+        // Cutover to V2 without authorizing the Sybil: stale root
+        // must be cleared immediately.
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+        assert!(
+            s.current_root().is_none(),
+            "stale Sybil root not invalidated on V1→V2 cutover",
+        );
+        assert!(
+            s.last_root_announcement_at_ms.is_none(),
+            "freshness timer not cleared on V1→V2 cutover",
+        );
+    }
+
+    /// V2 post-cutover: when `set_mode(V2)` cleared the stale root,
+    /// an authorized self must self-elect on the next tick — the
+    /// recovery path that bridges from `(current_root=None,
+    /// last_ann=None)` back to a converged fleet. Regression guard
+    /// for the cutover-then-stall bug: without this path, the
+    /// authorized admin never broadcasts and the fleet never
+    /// re-converges (Phase 3C review follow-up, ADR-0061).
+    #[test]
+    fn v2_tick_initiates_re_election_after_cutover_when_self_authorized() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+
+        // V1: install a Sybil root.
+        let (sybil_thumb, sybil_kb) = keyset(0x10);
+        let a = ann((sybil_thumb, sybil_kb), 1, 1_000_000, [0xAB; 16]);
+        let _ = step_root_ann(&mut s, &a, 1_000_000);
+
+        // Authorize self, then cutover to V2 — clears stale Sybil.
+        s.add_authorized_root(me.0);
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+        assert!(s.current_root().is_none(), "set_mode(V2) should have cleared stale root");
+
+        // Next tick: authorized self must self-elect (the recovery
+        // path), not return NoChange.
+        let out = s.step(
+            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            1_001_000,
+        );
+        match out {
+            ElectionOutput::InitiateReElection { .. } => {}
+            other => panic!("expected InitiateReElection after V2 cutover; got {other:?}"),
+        }
+        assert_eq!(
+            s.current_root().map(|r| r.root_pubkey_thumbprint),
+            Some(me.0),
+            "self should be installed as current root after re-election",
+        );
+    }
+
+    /// V2 post-cutover: an UNauthorized self must still return
+    /// NoChange when `current_root = None` — the recovery path
+    /// must not let Sybils elect themselves out of nothing.
+    #[test]
+    fn v2_tick_does_not_initiate_after_cutover_when_self_unauthorized() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+
+        // V1: install a Sybil root.
+        let (sybil_thumb, sybil_kb) = keyset(0x10);
+        let a = ann((sybil_thumb, sybil_kb), 1, 1_000_000, [0xAB; 16]);
+        let _ = step_root_ann(&mut s, &a, 1_000_000);
+
+        // Do NOT authorize self; cutover to V2 — clears stale Sybil.
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+        assert!(s.current_root().is_none());
+
+        // Unauthorized self on empty state must NoChange.
+        let out = s.step(
+            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            1_001_000,
+        );
+        assert!(
+            matches!(out, ElectionOutput::NoChange),
+            "unauthorized self on empty state must not self-elect; got {out:?}",
+        );
+    }
+
+    /// V1 with no current_root (impossible in normal operation, but
+    /// guard the invariant): tick must NoChange — V1 keeps the
+    /// bootstrap-only initiation discipline.
+    #[test]
+    fn v1_tick_does_not_initiate_with_no_current_root() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+        // V1 default. No current root.
+        assert!(s.current_root().is_none());
+        let out = s.step(
+            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            ROOT_TIMEOUT_MS + 5_000,
+        );
+        assert!(
+            matches!(out, ElectionOutput::NoChange),
+            "V1 must not initiate from empty current_root via tick; got {out:?}",
+        );
+    }
+
+    /// `set_mode(V2)` preserves `current_root` when it IS in
+    /// `authorized_roots` — only stale (unauthorized) roots get
+    /// invalidated. (ADR-0061.)
+    #[test]
+    fn set_mode_v2_preserves_authorized_current_root() {
+        let me = keyset(0x88);
+        let mut s = ElectionState::new(me.0, me.1.clone());
+
+        let (auth_thumb, auth_kb) = keyset(0x10);
+        // Pre-authorize, then accept under V1 (which would have
+        // accepted regardless), then switch to V2.
+        s.add_authorized_root(auth_thumb);
+        let a = ann((auth_thumb, auth_kb), 1, 1_000_000, [0xAB; 16]);
+        let out = step_root_ann(&mut s, &a, 1_000_000);
+        assert!(matches!(out, ElectionOutput::Accepted { .. }));
+
+        s.set_mode(ElectionMode::V2AdmissionAttested);
+        assert_eq!(
+            s.current_root().map(|r| r.root_pubkey_thumbprint),
+            Some(auth_thumb),
+            "authorized current_root was wrongly invalidated on V1→V2 cutover",
+        );
+        assert!(s.last_root_announcement_at_ms.is_some());
     }
 }

@@ -140,6 +140,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "TransportEvent::PeerUp events dropped because direct_peers was at MAX_DIRECT_PEERS.",
         metrics.direct_peer_cap_dropped_total(),
     );
+    emit(
+        &mut s,
+        "authorized_roots_cap_dropped_total",
+        "add_authorized_root calls dropped because authorized_roots was at MAX_AUTHORIZED_ROOTS (Phase 3C, ADR-0061).",
+        metrics.authorized_roots_cap_dropped_total(),
+    );
 
     // --- forwarding ---
     emit(
