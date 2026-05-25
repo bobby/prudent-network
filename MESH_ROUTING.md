@@ -251,7 +251,7 @@ A node connects to each bootstrap peer at startup until at least one handshake s
 
 ### 5.3 Admission-layer-discoverable bootstrap
 
-When the admission layer is deployed, the member's home Site's DID Document MAY include a `BootstrapPeers` service entry:
+When the admission layer is deployed, the member's home Site's DID Document MAY include a `MeshRoutingBootstrap2025` service entry:
 
 ```
 {
@@ -261,7 +261,34 @@ When the admission layer is deployed, the member's home Site's DID Document MAY 
 }
 ```
 
-The endpoint returns a signed `BootstrapList` (same format as §5.2) listing well-known peers operated by or recognised by the Site. Members fetch this on first start (and on periodic refresh) before attempting any data-plane connection.
+The endpoint returns a `SignedBootstrapList` (CDDL at `spec/cddl/bootstrap/signed-bootstrap-list.cddl`, decision: ADR-0064) wrapping an inner `BootstrapList`:
+
+```
+SignedBootstrapList {
+    v: 1,
+    envelope: HybridEnvelope44 over canonical(BootstrapList),
+    signer_credential: HybridEnvelope44 (signer's MemberVC),
+    chain: [* HybridEnvelope44]    ; X-Site TC chain, empty for within-Site signing
+}
+```
+
+**Signer model.** The signer holds a `MemberVC` carrying the `mesh.bootstrap` admission scope (`ADMISSION.md §11`), delegated by the Site root to one or more operational keys. This avoids requiring an officer-quorum signature event every time peer addresses change. The signer's credential rotates via normal `ADMISSION.md §6` credential rotation.
+
+**Validity window.** The inner `BootstrapList` carries `valid_from` / `valid_until` (epoch ms, exclusive upper). Recommended window is 24h–7d; the consumer rejects out-of-window lists against a caller-supplied `now_ms` (the consumer never reads the wall clock internally — L26).
+
+**L25 signing input.** The hybrid signature in `envelope` is computed over `b"prudent-bootstrap-list-v1\0" ‖ len_be(payload) ‖ payload` where `payload` is the canonical-dCBOR encoding of the inner `BootstrapList`. The signer and verifier share the helper; the `"v"` discriminator inside the canonical encoding is defence-in-depth, never primary defence.
+
+**Verifier procedure.** On fetch:
+
+1. Decode the `SignedBootstrapList`.
+2. Verify `signer_credential` via the admission `Verifier::verify` 8-step pipeline with `required_capability = mesh.bootstrap`. Catches signer revocation, expired credential, missing capability, X-Site TC chain mismatch.
+3. Verify `envelope.signature` against the verified signer's pubkeys using the L25 signing input.
+4. Decode the inner `BootstrapList`.
+5. Check `valid_from <= now_ms < valid_until`.
+6. Check `BootstrapList.network_gid` matches the consumer's expected GID (cross-network confusion defence).
+7. Validate L7 caps on `peers`.
+
+Members fetch this on first start (and on periodic refresh, recommended hourly) before attempting any data-plane connection. The operator-configured static list (§5.1) and mDNS (§5.2) paths remain available and unchanged; the signed envelope applies only to the admission-served path.
 
 ### 5.4 What we do not specify in v1
 

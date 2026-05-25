@@ -645,6 +645,7 @@ Capabilities are strings; the v1 starter set is registered in `spec/registry/cap
 | `mesh.peer` | Peer in the data-plane routing protocol |
 | `mesh.gateway` | Operate as an IP gateway / route exit for the overlay |
 | `mesh.relay` | Operate as a transit relay node |
+| `mesh.bootstrap` | Sign `BootstrapList`s served via the Site's `MeshRoutingBootstrap2025` DID-Document entry. Delegated by the Site root to one or more operational keys; rotation is normal credential rotation. ADR-0064. |
 | `lora.member` | Member of a LoRa group |
 | `lora.gateway` | Operate a LoRa↔IP gateway |
 | `service.host` | Host a Tor v3 onion / Nym anonymous service |
