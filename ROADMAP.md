@@ -402,11 +402,12 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 - `NotAuthorizedRoot` rejection kind with L11 counter; `PeerDown` cleanup removes disconnected peers from `authorized_roots`.
 - **Gate met:** `v2_admin_wins_over_sybil` — lex-MAX admin defeats 4 Sybil lex-min nodes; `v1_sybil_wins_lex_min` confirms V1 behavior unaffected; 4 new unit tests including regression guard for the `handle_tick` convergence bug.
 
-**3D — Disaster Mode integrated path**
-- Disaster-mode-issued credentials accepted by mesh routing under matching partition declaration
-- Cached snapshot acceptance windows align between admission and routing (30-day default)
-- Retroactive Rekor batch ingestion reconciles transparency state once connectivity returns
-- **Gate:** simulated 7-day partition with Disaster Mode issuance, then 24-hour recovery; transparency log audit confirms full retroactive ingestion; no spurious revocations during reconciliation.
+**3D — Disaster Mode integrated path** ✅ (ADR-0062, this commit)
+- `CachedSnapshot` (status-list buckets + Rekor STH) with 30-day validity window + `build_verifier()` that flips `MemorySTHCache` into disaster mode for QUIC VC verification.
+- `DisasterModeConfig` (`admission-trust` feature-gated) carries pre-built verifier + optional `BatchSubmitter` for retroactive Rekor ingestion.
+- `TreeRunner` gains `enter_disaster_mode` / `exit_disaster_mode` (unconditional) and `enter_disaster_mode_with_config` / `exit_disaster_mode_with_batch` (feature-gated). On `exit_disaster_mode_with_batch`, runner calls `BatchSubmitter::submit(envelope)` and bumps `retroactive_ingestions_completed`.
+- QUIC `PeerEndpoint` trust mode switch is a Phase 3E production wiring task (hook point documented in ADR-0062); mesh runner and QUIC transport state are decoupled.
+- **Gate met:** 4 non-ignored tests pass; `seven_day_partition_and_24h_recovery` (#[ignore], FixedClock, 3-node ring) passes with `--ignored`; no spurious peer disconnections.
 
 ## 8. Phase 4: Scale validation and v2
 

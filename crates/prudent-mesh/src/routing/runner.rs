@@ -323,6 +323,17 @@ struct RunnerState {
     /// receive path — caps the bandwidth amplifier a misbehaving
     /// neighbour can impose by churning distinct mutation ids.
     revmut_rate_limiter: crate::trust::revocation::RevMutRateLimiter,
+    /// Phase 3D (ADR-0062): Unix ms when disaster mode was entered.
+    /// `None` = not in disaster mode. Feature-unconditional so
+    /// `is_disaster_mode_active()` is callable without the
+    /// `admission-trust` feature gate.
+    disaster_entered_at_ms: Option<u64>,
+    /// Phase 3D: optional batch submitter stored on `enter_disaster_mode_with_config`.
+    /// Fired by `exit_disaster_mode_with_batch` and then cleared.
+    /// Only present when the `admission-trust` feature is enabled.
+    #[cfg(feature = "admission-trust")]
+    disaster_batch_submitter:
+        Option<Arc<dyn prudent_admission::disaster::BatchSubmitter>>,
 }
 
 /// Production root-election runner. Implements
@@ -444,6 +455,9 @@ impl TreeRunner {
             revocation_cache: crate::trust::revocation::RevocationCache::new(),
             revmut_rate_limiter: crate::trust::revocation::RevMutRateLimiter::new(self_thumb),
             secrets,
+            disaster_entered_at_ms: None,
+            #[cfg(feature = "admission-trust")]
+            disaster_batch_submitter: None,
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -948,6 +962,122 @@ impl TreeRunner {
     pub async fn remove_authorized_root(&self, thumb: PubkeyThumbprint) {
         let mut s = self.state.lock().await;
         s.election.remove_authorized_root(thumb);
+    }
+
+    // ------------------------------------------------------------------ //
+    // Phase 3D — Disaster Mode entry / exit (ADR-0062)
+    // ------------------------------------------------------------------ //
+
+    /// Return `true` when this node is currently in Disaster Mode.
+    ///
+    /// Unconditional — does not require the `admission-trust` feature.
+    pub async fn is_disaster_mode_active(&self) -> bool {
+        self.state.lock().await.disaster_entered_at_ms.is_some()
+    }
+
+    /// Unix ms when disaster mode was entered, or `None`.
+    ///
+    /// Unconditional — does not require the `admission-trust` feature.
+    pub async fn disaster_entered_at_ms(&self) -> Option<u64> {
+        self.state.lock().await.disaster_entered_at_ms
+    }
+
+    /// Enter Disaster Mode (unconditional variant).
+    ///
+    /// Sets the internal `disaster_entered_at_ms` flag and flips the
+    /// `disaster_mode_active` metric to `1`. Does NOT configure a batch
+    /// submitter; use [`enter_disaster_mode_with_config`] for that.
+    ///
+    /// Safe to call repeatedly — idempotent if already in disaster mode
+    /// (updates `entered_at_ms` to `now_ms`).
+    ///
+    /// [`enter_disaster_mode_with_config`]: TreeRunner::enter_disaster_mode_with_config
+    pub async fn enter_disaster_mode(&self, now_ms: u64) {
+        let mut s = self.state.lock().await;
+        s.disaster_entered_at_ms = Some(now_ms);
+        drop(s);
+        self.metrics.set_disaster_mode_active(true);
+    }
+
+    /// Exit Disaster Mode (unconditional variant).
+    ///
+    /// Clears `disaster_entered_at_ms` and resets `disaster_mode_active`
+    /// to `0`. Does NOT trigger retroactive batch submission; use
+    /// [`exit_disaster_mode_with_batch`] for that.
+    ///
+    /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
+    pub async fn exit_disaster_mode(&self) {
+        let mut s = self.state.lock().await;
+        s.disaster_entered_at_ms = None;
+        drop(s);
+        self.metrics.set_disaster_mode_active(false);
+    }
+
+    /// Enter Disaster Mode with a full [`crate::trust::disaster::DisasterModeConfig`].
+    ///
+    /// Stores the batch submitter from `config` for use by
+    /// [`exit_disaster_mode_with_batch`]. The contained
+    /// `DisasterModeConfig::verifier` should be switched into the QUIC
+    /// `PeerEndpoint`'s `TrustMode::Disaster` variant by the caller
+    /// (the runner holds routing state, not QUIC endpoint state — the
+    /// hook point is documented here but the wiring is the caller's
+    /// responsibility, per Phase 3D.1 ADR-0062).
+    ///
+    /// Requires the `admission-trust` Cargo feature.
+    ///
+    /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
+    #[cfg(feature = "admission-trust")]
+    pub async fn enter_disaster_mode_with_config(
+        &self,
+        config: crate::trust::disaster::DisasterModeConfig,
+        now_ms: u64,
+    ) {
+        let mut s = self.state.lock().await;
+        s.disaster_entered_at_ms = Some(now_ms);
+        s.disaster_batch_submitter = config.batch_submitter;
+        drop(s);
+        self.metrics.set_disaster_mode_active(true);
+    }
+
+    /// Exit Disaster Mode, submitting `batch_envelope` retroactively to Rekor.
+    ///
+    /// Steps:
+    /// 1. Takes the stored `BatchSubmitter` (set by
+    ///    [`enter_disaster_mode_with_config`]).
+    /// 2. If both `batch_envelope` and a submitter are present, calls
+    ///    `submitter.submit(batch_envelope)` and bumps
+    ///    `retroactive_ingestions_completed`.
+    /// 3. Clears `disaster_entered_at_ms` and resets `disaster_mode_active`.
+    ///
+    /// `batch_envelope` is the [`prudent_core::codec::cose::HybridEnvelope44`]
+    /// returned by [`prudent_admission::disaster::build_batch`]. Pass `None`
+    /// to skip retroactive submission (useful when the caller handles
+    /// submission externally or no credentials were issued during the
+    /// partition).
+    ///
+    /// Requires the `admission-trust` Cargo feature.
+    ///
+    /// [`enter_disaster_mode_with_config`]: TreeRunner::enter_disaster_mode_with_config
+    #[cfg(feature = "admission-trust")]
+    pub async fn exit_disaster_mode_with_batch(
+        &self,
+        batch_envelope: Option<&prudent_core::codec::cose::HybridEnvelope44>,
+    ) {
+        let mut s = self.state.lock().await;
+        s.disaster_entered_at_ms = None;
+        let submitter = s.disaster_batch_submitter.take();
+        drop(s); // release the lock before any potentially-blocking I/O
+
+        if let (Some(submitter), Some(envelope)) = (submitter, batch_envelope) {
+            // Errors from the submitter are surfaced via the metric only
+            // (L11: no silent drops — the counter going from 0 is the
+            // signal; a production operator would also log the error, but
+            // the runner must not crash on a Rekor submission failure).
+            if submitter.submit(envelope).is_ok() {
+                self.metrics.inc_retroactive_ingestion_completed();
+            }
+        }
+        self.metrics.set_disaster_mode_active(false);
     }
 
     /// Caller must check
