@@ -1007,7 +1007,9 @@ impl TreeRunner {
     /// ```ignore
     /// let endpoint = PeerEndpoint::bind(..)?;
     /// let runner = TreeRunner::spawn_with(..);
-    /// runner.attach_endpoint_trust_mode(endpoint.trust_mode_handle()).await;
+    /// runner
+    ///     .attach_endpoint_trust_mode(Some(endpoint.trust_mode_handle()))
+    ///     .await?;
     /// // ... later ...
     /// runner.enter_disaster_mode_with_config(config, now_ms).await?;
     /// // -> endpoint.trust_mode() now returns TrustMode::Disaster { .. }
@@ -1044,6 +1046,18 @@ impl TreeRunner {
         handle: Option<crate::quic::endpoint::TrustModeHandle>,
     ) -> Result<(), crate::trust::disaster::DisasterModeError> {
         let mut s = self.state.lock().await;
+        // Short-circuit no-op transitions (same-handle re-attach, or
+        // double-detach). Skipping the write keeps the operation a true
+        // no-op rather than a self-overwrite, and means the refusal check
+        // below only fires on genuine handle changes.
+        let unchanged = match (&s.endpoint_trust_mode, &handle) {
+            (None, None) => true,
+            (Some(cur), Some(new)) => Arc::ptr_eq(cur, new),
+            _ => false,
+        };
+        if unchanged {
+            return Ok(());
+        }
         // Refuse changes that would corrupt mid-disaster state. A captured
         // `pre_disaster_trust_mode` means the runner swapped the currently-
         // attached handle into `Disaster` and is committed to restoring
@@ -1055,17 +1069,10 @@ impl TreeRunner {
         // (the enter ran without a handle), so late-attach is safe — the
         // exit path's "handle present, prior absent" branch declines the
         // restore and bumps the dedicated declined counter.
-        if s.pre_disaster_trust_mode.is_some() {
-            let changing = match (&s.endpoint_trust_mode, &handle) {
-                (Some(cur), Some(new)) => !Arc::ptr_eq(cur, new),
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            if changing {
-                return Err(
-                    crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden,
-                );
-            }
+        if s.pre_disaster_trust_mode.is_some() && s.endpoint_trust_mode.is_some() {
+            return Err(
+                crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden,
+            );
         }
         s.endpoint_trust_mode = handle;
         Ok(())
