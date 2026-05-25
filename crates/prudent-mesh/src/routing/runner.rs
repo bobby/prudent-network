@@ -791,6 +791,15 @@ impl TreeRunner {
     /// incremented and the error is returned; the caller should close
     /// the connection.
     ///
+    /// Returns [`crate::trust::TrustError::DirectPeerCapReached`] if VC
+    /// negotiation succeeded but the `MAX_DIRECT_PEERS` cap is full —
+    /// in that case the connection is NOT in `PeerTable` and the caller
+    /// MUST close it. The `direct_peer_cap_dropped_total` metric is
+    /// also incremented by `admit_direct_peer`. The accepted counter
+    /// only bumps on full success (VC verified AND peer inserted) so
+    /// `vc_presentations_accepted_total` matches the `PeerTable`
+    /// population, not just the VC-verify population.
+    ///
     /// Caller must check
     /// [`crate::trust::TrustMode::requires_vc_exchange`] before
     /// dispatching here vs. [`TreeRunner::admit_direct_peer`].
@@ -805,17 +814,20 @@ impl TreeRunner {
         local_vc: &crate::trust::VcPresentation,
         now_ms: u64,
     ) -> Result<(), crate::trust::TrustError> {
-        match peer_conn.vc_negotiate(is_initiator, local_vc, now_ms).await {
-            Ok(_verified_claim) => {
-                self.metrics.inc_vc_presentation_accepted();
-                // Cap hit is already logged + metriced in admit_direct_peer.
-                let _ = self.admit_direct_peer(peer_thumb).await;
-                Ok(())
-            }
-            Err(e) => {
-                self.metrics.inc_vc_presentation_rejected();
-                Err(e)
-            }
+        let _verified_claim = peer_conn
+            .vc_negotiate(is_initiator, local_vc, now_ms)
+            .await
+            .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?;
+        if self.admit_direct_peer(peer_thumb).await {
+            self.metrics.inc_vc_presentation_accepted();
+            Ok(())
+        } else {
+            // VC was valid but PeerTable is full — caller MUST close the
+            // QUIC connection. We do NOT bump accepted (the peer never
+            // entered PeerTable) and we do NOT bump rejected (the VC
+            // itself was valid); admit_direct_peer already bumped
+            // direct_peer_cap_dropped_total.
+            Err(crate::trust::TrustError::DirectPeerCapReached)
         }
     }
 }

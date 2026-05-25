@@ -25,6 +25,8 @@
 //! keepalive layered on top.
 
 use std::net::SocketAddr;
+#[cfg(feature = "admission-trust")]
+use std::sync::LazyLock;
 
 use bytes::Bytes;
 use quinn::{Connecting, Connection, Incoming};
@@ -39,6 +41,16 @@ use crate::metrics::FrameKind;
 use crate::trust::{negotiate_vc, TrustError, TrustMode, VcPresentation};
 #[cfg(feature = "admission-trust")]
 use prudent_admission::verifier::VerifiedClaim;
+
+/// Placeholder `mesh.peer` scope used when [`TrustMode::Disaster`] runs
+/// `negotiate_vc` (TODO(3D.1): replace with a Disaster-specific scope
+/// derived from the cached snapshot). Lazily constructed once per
+/// process instead of per call.
+#[cfg(feature = "admission-trust")]
+static DISASTER_DEFAULT_SCOPE: LazyLock<prudent_core::capability::Scope> = LazyLock::new(|| {
+    prudent_core::capability::Scope::admission("mesh.peer")
+        .expect("mesh.peer is a valid admission scope")
+});
 
 use super::endpoint::PeerEndpoint;
 use super::error::QuicError;
@@ -135,11 +147,17 @@ impl PeerConnection {
         now_ms: u64,
     ) -> Result<VerifiedClaim, TrustError> {
         match self.endpoint.trust_mode() {
+            // Returning an error (rather than panicking) lets a runner
+            // dispatch bug surface as a counted rejected-connection rather
+            // than crashing the QUIC engine thread. Callers should still
+            // check `trust_mode().requires_vc_exchange()` first.
             TrustMode::TofuOpen => {
-                unreachable!(
+                debug_assert!(
+                    false,
                     "vc_negotiate called in TofuOpen mode — caller must check \
-                     trust_mode().requires_vc_exchange() first"
-                )
+                     trust_mode().requires_vc_exchange() first",
+                );
+                Err(TrustError::NotApplicable)
             }
             TrustMode::AdmissionGated { verifier, required_scope } => {
                 negotiate_vc(
@@ -156,17 +174,15 @@ impl PeerConnection {
                 if !cached_snapshot.is_valid_at(now_ms) {
                     return Err(TrustError::PeerVcInvalid);
                 }
-                // Phase 3D fills in the full Disaster-mode scope; use
-                // AdmissionGated's required_scope as placeholder.
-                // TODO(3D.1): replace with Disaster-specific scope.
-                let scope = prudent_core::capability::Scope::admission("mesh.peer")
-                    .expect("mesh.peer scope is always valid");
+                // TODO(3D.1): replace with a Disaster-specific scope
+                // derived from the cached snapshot. mesh.peer is the
+                // safe broad default until 3D.1 lands.
                 negotiate_vc(
                     &self.connection,
                     is_initiator,
                     local_vc,
                     verifier,
-                    &scope,
+                    &DISASTER_DEFAULT_SCOPE,
                     now_ms,
                 )
                 .await

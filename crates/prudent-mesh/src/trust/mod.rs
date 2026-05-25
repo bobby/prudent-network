@@ -166,7 +166,8 @@ pub enum TrustError {
     #[error("VC presentation codec error: {0}")]
     Codec(String),
 
-    /// The VC negotiation did not complete within the allotted time window.
+    /// The VC negotiation did not complete within the allotted time window
+    /// ([`vc_present::VC_NEGOTIATION_TIMEOUT_MS`]).
     #[error("VC negotiation timed out")]
     Timeout,
 
@@ -174,4 +175,21 @@ pub enum TrustError {
     /// negotiation.
     #[error("connection closed during VC negotiation")]
     ConnectionClosed,
+
+    /// `vc_negotiate` was called on a [`TrustMode::TofuOpen`] connection.
+    /// Callers must check [`TrustMode::requires_vc_exchange`] first and
+    /// route TofuOpen peers through `admit_direct_peer` instead.
+    ///
+    /// Returned (rather than panicked) so a runner logic bug surfaces as
+    /// a normal rejected-connection metric rather than crashing the QUIC
+    /// engine thread.
+    #[error("vc_negotiate called in TofuOpen mode (no VC exchange applicable)")]
+    NotApplicable,
+
+    /// VC negotiation succeeded but the runner's `direct_peers` table was
+    /// already at [`crate::routing::runner::MAX_DIRECT_PEERS`] (L7). The
+    /// caller MUST close the QUIC connection — the peer is not in
+    /// `PeerTable` and will never receive frames.
+    #[error("direct-peer cap (L7) reached; peer not added despite valid VC")]
+    DirectPeerCapReached,
 }

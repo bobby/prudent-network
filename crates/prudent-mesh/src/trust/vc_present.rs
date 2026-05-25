@@ -32,6 +32,8 @@
 
 #[cfg(feature = "admission-trust")]
 use std::sync::Arc;
+#[cfg(feature = "admission-trust")]
+use std::time::Duration;
 
 #[cfg(feature = "admission-trust")]
 use dcbor::{ByteString, CBORCase, Map, Simple, CBOR};
@@ -64,8 +66,17 @@ pub const MAX_VC_PRESENTATION_BYTES: usize = 128 * 1024;
 /// `VcResult` carries a boolean and an optional error string. 1 KiB is ample.
 pub const MAX_VC_RESULT_BYTES: usize = 1024;
 
-/// Maximum length of the `error` field in a `VcResult` (L7).
+/// Maximum length of the `error` field in a `VcResult` (L7), in **bytes**
+/// (not chars). Enforced on both encode (truncate at char boundary) and
+/// decode (reject over-cap).
 pub const MAX_VC_RESULT_ERROR_LEN: usize = 512;
+
+/// Maximum wall-clock time the symmetric VC negotiation may take, in
+/// milliseconds. Bounds the four QUIC stream operations (open/accept +
+/// two reads + two writes) plus local verifier CPU. Generous for hybrid
+/// signature verification + chain walks; fail-fast for stalled or
+/// uncooperative peers (L11).
+pub const VC_NEGOTIATION_TIMEOUT_MS: u64 = 30_000;
 
 // --- Wire types -------------------------------------------------------------
 
@@ -154,9 +165,18 @@ impl VcResult {
     pub(super) fn encode(&self) -> Vec<u8> {
         let mut map = Map::new();
         map.insert(0u64, self.accepted);
-        match &self.error {
-            Some(e) => map.insert(1u64, e.as_str()),
-            None => map.insert(1u64, false),
+        // Empty string is normalised to `false` so the wire has exactly one
+        // representation for "no error". Otherwise truncate at the last char
+        // boundary <= MAX_VC_RESULT_ERROR_LEN bytes so the encoded value can
+        // never violate the peer's decode cap (L7, self-DoS guard).
+        match self.error.as_deref() {
+            Some(e) if !e.is_empty() => {
+                let truncated = truncate_at_char_boundary(e, MAX_VC_RESULT_ERROR_LEN);
+                map.insert(1u64, truncated);
+            }
+            _ => {
+                map.insert(1u64, false);
+            }
         }
         let cbor: CBOR = map.into();
         cbor.to_cbor_data()
@@ -249,16 +269,47 @@ async fn read_lp(recv: &mut RecvStream, max_body_bytes: usize) -> Result<Vec<u8>
 /// The caller (runner) uses the claim's `PubkeyThumbprint` to key the peer
 /// in `PeerTable`.
 ///
+/// The entire negotiation is bounded by
+/// [`VC_NEGOTIATION_TIMEOUT_MS`]; on expiry returns
+/// [`TrustError::Timeout`] so a stalled or uncooperative peer cannot
+/// hold the connection open indefinitely (L11).
+///
 /// # Errors
 ///
 /// Returns a [`TrustError`] if:
 /// - The QUIC stream open/accept fails (transport error).
 /// - Either side's `VcPresentation` exceeds the L7 cap or is malformed.
+///   On peer-side malformed/oversized input we still send a
+///   `VcResult { accepted: false, .. }` before returning so the peer
+///   never hangs awaiting our result.
 /// - The peer's VC fails admission verification.
 /// - The peer sends `VcResult { accepted: false }`.
 /// - Stream I/O times out or the connection closes mid-negotiation.
 #[cfg(feature = "admission-trust")]
 pub async fn negotiate_vc(
+    connection: &quinn::Connection,
+    is_initiator: bool,
+    local_vc: &VcPresentation,
+    verifier: &Arc<Verifier>,
+    required_scope: &Scope,
+    now_ms: u64,
+) -> Result<VerifiedClaim, TrustError> {
+    let inner = negotiate_vc_inner(
+        connection,
+        is_initiator,
+        local_vc,
+        verifier,
+        required_scope,
+        now_ms,
+    );
+    match tokio::time::timeout(Duration::from_millis(VC_NEGOTIATION_TIMEOUT_MS), inner).await {
+        Ok(res) => res,
+        Err(_elapsed) => Err(TrustError::Timeout),
+    }
+}
+
+#[cfg(feature = "admission-trust")]
+async fn negotiate_vc_inner(
     connection: &quinn::Connection,
     is_initiator: bool,
     local_vc: &VcPresentation,
@@ -289,12 +340,27 @@ pub async fn negotiate_vc(
         read_lp(&mut recv, MAX_VC_PRESENTATION_BYTES),
     );
     write_result?;
-    let peer_presentation = VcPresentation::decode(&peer_presentation_bytes?)?;
 
-    // Step 3b: verify peer's VC against the admission verifier.
-    let verify_outcome = verify_peer_vc(&peer_presentation, verifier, required_scope, now_ms);
+    // Collapse "peer's bytes didn't arrive / over cap" and "peer's bytes
+    // didn't decode" into a single Result so we can ALWAYS send the peer a
+    // VcResult — even when their input was malformed. Without this the peer
+    // hangs on its second read until its own timeout fires.
+    let presentation_result: Result<VcPresentation, TrustError> =
+        peer_presentation_bytes.and_then(|b| VcPresentation::decode(&b));
 
-    // Steps 4+5: exchange VcResults concurrently.
+    // Step 3b: verify peer's VC against the admission verifier. If the
+    // presentation itself didn't decode, propagate that codec error (it's
+    // more informative than a generic PeerVcInvalid).
+    let verify_outcome: Result<VerifiedClaim, TrustError> = match &presentation_result {
+        Ok(p) => verify_peer_vc(p, verifier, required_scope, now_ms),
+        Err(e) => Err(TrustError::Codec(format!(
+            "peer VcPresentation could not be decoded: {e}"
+        ))),
+    };
+
+    // Steps 4+5: exchange VcResults concurrently. We always send a result —
+    // including when our decode of the peer's presentation failed — so the
+    // peer never hangs on its second read.
     let local_result = match &verify_outcome {
         Ok(_) => VcResult { accepted: true, error: None },
         Err(e) => VcResult { accepted: false, error: Some(format!("{e}")) },
@@ -316,7 +382,7 @@ pub async fn negotiate_vc(
         });
     }
 
-    // Propagate our own verify failure (step 3b) after delivering our VcResult.
+    // Propagate our own verify (or codec) failure after delivering our VcResult.
     verify_outcome
 }
 
@@ -352,6 +418,24 @@ fn verify_peer_vc(
     };
 
     verifier.verify(input).map_err(|_| TrustError::PeerVcInvalid)
+}
+
+// --- String truncation -----------------------------------------------------
+
+/// Truncate `s` to at most `max_bytes` bytes, snapping to the previous
+/// `char` boundary so the result is still valid UTF-8. Used by
+/// `VcResult::encode` to guarantee the encoded `error` field is always
+/// within the L7 cap regardless of the input string's char width.
+#[cfg(feature = "admission-trust")]
+fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 // --- dCBOR decode helpers ---------------------------------------------------
@@ -393,5 +477,77 @@ fn optional_bstr_from_map(map: &Map, key: u64, field: &str) -> Result<Option<Vec
             _ => Err(TrustError::Codec(format!("{field}: expected bstr or false"))),
         },
         None => Ok(None),
+    }
+}
+
+#[cfg(all(test, feature = "admission-trust"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_at_char_boundary_ascii() {
+        assert_eq!(truncate_at_char_boundary("abcdef", 3), "abc");
+        assert_eq!(truncate_at_char_boundary("abc", 10), "abc");
+        assert_eq!(truncate_at_char_boundary("", 5), "");
+    }
+
+    #[test]
+    fn truncate_at_char_boundary_preserves_utf8() {
+        // "é" is 2 bytes (0xC3 0xA9). At max_bytes=1, the cap falls
+        // mid-char; the truncator must back up to byte 0.
+        assert_eq!(truncate_at_char_boundary("é", 1), "");
+        assert_eq!(truncate_at_char_boundary("aé", 2), "a");
+        // 4-byte char (e.g. 🦀 = 0xF0 0x9F 0xA6 0x80). max_bytes=3 backs
+        // up to the previous boundary at byte 0.
+        assert_eq!(truncate_at_char_boundary("🦀", 3), "");
+        assert_eq!(truncate_at_char_boundary("ab🦀cd", 5), "ab");
+    }
+
+    #[test]
+    fn vc_result_encode_normalises_empty_error_to_false() {
+        // Some("") and None must produce identical encoded bytes so the
+        // wire has exactly one representation for "no error".
+        let r_none = VcResult { accepted: false, error: None };
+        let r_empty = VcResult { accepted: false, error: Some(String::new()) };
+        assert_eq!(r_none.encode(), r_empty.encode());
+        // Round-trip both back to None.
+        assert!(VcResult::decode(&r_none.encode()).unwrap().error.is_none());
+        assert!(VcResult::decode(&r_empty.encode()).unwrap().error.is_none());
+    }
+
+    #[test]
+    fn vc_result_encode_truncates_oversize_error_within_decode_cap() {
+        // A 4 KiB error string would exceed MAX_VC_RESULT_ERROR_LEN (512)
+        // on decode and self-DoS — both sides would fail with a cap-
+        // violation Codec error instead of seeing the actual reason. The
+        // encode-side truncation guarantees we always stay under the cap.
+        let huge = "x".repeat(4 * 1024);
+        let r = VcResult { accepted: false, error: Some(huge) };
+        let bytes = r.encode();
+        let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
+        let err = decoded.error.expect("error must be preserved");
+        assert!(
+            err.len() <= MAX_VC_RESULT_ERROR_LEN,
+            "encoded error len {} > L7 cap {}",
+            err.len(),
+            MAX_VC_RESULT_ERROR_LEN,
+        );
+        assert_eq!(err.len(), MAX_VC_RESULT_ERROR_LEN);
+    }
+
+    #[test]
+    fn vc_result_encode_truncates_multibyte_error_safely() {
+        // 4-byte chars: ensure truncation never lands mid-char (which
+        // would break UTF-8) and never exceeds the byte cap.
+        let s: String = "🦀".repeat(200); // 800 bytes
+        let r = VcResult { accepted: false, error: Some(s) };
+        let bytes = r.encode();
+        let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
+        let err = decoded.error.expect("error must be preserved");
+        assert!(err.len() <= MAX_VC_RESULT_ERROR_LEN);
+        // The truncated string must still be valid UTF-8 — implicit in
+        // round-tripping through dCBOR text, but assert explicitly that
+        // every char is the crab.
+        assert!(err.chars().all(|c| c == '🦀'));
     }
 }

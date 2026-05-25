@@ -404,3 +404,86 @@ async fn rejects_wrong_scope_vc() {
         "bob should see PeerVcInvalid (capability mismatch)",
     );
 }
+
+/// Initiator's `vc_cbor` is intentional garbage that fails `HybridEnvelope44`
+/// decode inside the acceptor's verifier. The fix from the Phase 3A review
+/// guarantees that:
+///   1. Both sides still receive a `VcResult` (no hang on the second read).
+///   2. The negotiation completes well under [`VC_NEGOTIATION_TIMEOUT_MS`].
+///   3. The initiator sees `PeerRejected`; the acceptor sees `PeerVcInvalid`.
+///
+/// Pre-fix this test would have hung the acceptor's second read until its
+/// own stream timeout fired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_malformed_vc_envelope_without_hang() {
+    let issuer = Party::from_seed(0x13, "issuer.example");
+    // Alice has no real VC — her `vc_cbor` is hand-crafted garbage below.
+    let bob = Party::from_seed(0x33, "bob.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let vc_id = [0x04u8; 16];
+
+    // Alice's `vc_cbor` is garbage — neither a valid HybridEnvelope44 nor
+    // anything the verifier can extract a claim from. `VcPresentation`
+    // itself still decodes (it's a 3-field map of bytes); the failure
+    // surfaces inside `verify_peer_vc` and exercises the
+    // "send-rejection-then-propagate" path on bob's side.
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+    let alice_vc = VcPresentation {
+        vc_cbor: vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE],
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+    let bob_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&bob_env),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let alice_ep = build_endpoint_admission([0x23; 32], [0x24; 32], alice_verifier);
+    let bob_ep = build_endpoint_admission([0x33; 32], [0x34; 32], bob_verifier);
+
+    let bob_addr = bob_ep.local_addr().unwrap();
+
+    let bob_task = tokio::spawn(async move {
+        let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
+        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+    });
+
+    // Wrap both sides in an external timeout well under
+    // VC_NEGOTIATION_TIMEOUT_MS (30 s) so a regression of the
+    // send-rejection-before-fail behaviour fails the test fast instead of
+    // burning the negotiation timeout.
+    let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
+        .await
+        .expect("connect ok");
+    let alice_fut = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS);
+    let alice_result = tokio::time::timeout(std::time::Duration::from_secs(5), alice_fut)
+        .await
+        .expect("alice negotiation must complete within 5 s (no hang)");
+
+    let bob_result = tokio::time::timeout(std::time::Duration::from_secs(5), bob_task)
+        .await
+        .expect("bob negotiation must complete within 5 s (no hang)")
+        .expect("bob task panicked");
+
+    use prudent_mesh::trust::TrustError;
+    let alice_err = alice_result.unwrap_err();
+    let bob_err = bob_result.unwrap_err();
+    assert!(
+        matches!(alice_err, TrustError::PeerRejected { .. }),
+        "alice (sender of garbage) should see PeerRejected from bob, got: {alice_err:?}",
+    );
+    // Bob's discriminated rejection is `Codec` for a malformed
+    // HybridEnvelope (decode fails before verify); a future change that
+    // routes this through the verifier instead would surface
+    // PeerVcInvalid. Either is a valid L11 discriminated rejection;
+    // both prove bob did NOT hang on its second read.
+    assert!(
+        matches!(bob_err, TrustError::Codec(_) | TrustError::PeerVcInvalid),
+        "bob (receiver) should see Codec or PeerVcInvalid for unparseable envelope, got: {bob_err:?}",
+    );
+}
