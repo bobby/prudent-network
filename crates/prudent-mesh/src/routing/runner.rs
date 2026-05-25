@@ -988,34 +988,70 @@ impl TreeRunner {
     /// `disaster_mode_active` metric to `1`. Does NOT configure a batch
     /// submitter; use [`enter_disaster_mode_with_config`] for that.
     ///
-    /// Safe to call repeatedly — idempotent if already in disaster mode
-    /// (updates `entered_at_ms` to `now_ms`).
+    /// Returns [`DisasterModeError::AlreadyInDisasterMode`] if the runner
+    /// is already in disaster mode — re-entry is not silently re-stamped
+    /// (would lose the original entry timestamp + telemetry). The caller
+    /// must `exit_disaster_mode*` first.
     ///
     /// [`enter_disaster_mode_with_config`]: TreeRunner::enter_disaster_mode_with_config
-    pub async fn enter_disaster_mode(&self, now_ms: u64) {
+    /// [`DisasterModeError::AlreadyInDisasterMode`]: crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode
+    pub async fn enter_disaster_mode(
+        &self,
+        now_ms: u64,
+    ) -> Result<(), crate::trust::disaster::DisasterModeError> {
         let mut s = self.state.lock().await;
+        if let Some(entered_at_ms) = s.disaster_entered_at_ms {
+            return Err(
+                crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode { entered_at_ms },
+            );
+        }
         s.disaster_entered_at_ms = Some(now_ms);
         drop(s);
         self.metrics.set_disaster_mode_active(true);
+        Ok(())
     }
 
     /// Exit Disaster Mode (unconditional variant).
     ///
-    /// Clears `disaster_entered_at_ms` and resets `disaster_mode_active`
-    /// to `0`. Does NOT trigger retroactive batch submission; use
+    /// Clears `disaster_entered_at_ms` and (under the `admission-trust`
+    /// feature) drops any stored `BatchSubmitter` so a subsequent
+    /// `enter_disaster_mode_with_config` starts from a clean slate. Does
+    /// NOT trigger retroactive batch submission; use
     /// [`exit_disaster_mode_with_batch`] for that.
+    ///
+    /// Idempotent: calling on a non-disaster-mode runner is a no-op.
     ///
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
     pub async fn exit_disaster_mode(&self) {
         let mut s = self.state.lock().await;
         s.disaster_entered_at_ms = None;
+        // Drop any stored submitter so unconditional exit cannot leave
+        // stale state behind a subsequent enter_with_config would silently
+        // overwrite.
+        #[cfg(feature = "admission-trust")]
+        {
+            s.disaster_batch_submitter = None;
+        }
         drop(s);
         self.metrics.set_disaster_mode_active(false);
     }
 
     /// Enter Disaster Mode with a full [`crate::trust::disaster::DisasterModeConfig`].
     ///
-    /// Stores the batch submitter from `config` for use by
+    /// Validates the supplied snapshot at the public boundary:
+    /// - Snapshot age: rejects with
+    ///   [`DisasterModeError::SnapshotExpired`] if
+    ///   `!config.cached_snapshot.is_valid_at(now_ms)` (30-day window per
+    ///   `ADMISSION.md §14`).
+    /// - Bucket count: rejects with
+    ///   [`DisasterModeError::TooManyCachedBuckets`] if the snapshot
+    ///   carries more than
+    ///   [`crate::trust::disaster::MAX_CACHED_STATUS_BUCKETS`] (L7).
+    /// - Re-entry: rejects with
+    ///   [`DisasterModeError::AlreadyInDisasterMode`] if the runner is
+    ///   already in disaster mode.
+    ///
+    /// On success, stores the batch submitter from `config` for use by
     /// [`exit_disaster_mode_with_batch`]. The contained
     /// `DisasterModeConfig::verifier` should be switched into the QUIC
     /// `PeerEndpoint`'s `TrustMode::Disaster` variant by the caller
@@ -1026,17 +1062,40 @@ impl TreeRunner {
     /// Requires the `admission-trust` Cargo feature.
     ///
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
+    /// [`DisasterModeError::SnapshotExpired`]: crate::trust::disaster::DisasterModeError::SnapshotExpired
+    /// [`DisasterModeError::TooManyCachedBuckets`]: crate::trust::disaster::DisasterModeError::TooManyCachedBuckets
+    /// [`DisasterModeError::AlreadyInDisasterMode`]: crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode
     #[cfg(feature = "admission-trust")]
     pub async fn enter_disaster_mode_with_config(
         &self,
         config: crate::trust::disaster::DisasterModeConfig,
         now_ms: u64,
-    ) {
+    ) -> Result<(), crate::trust::disaster::DisasterModeError> {
+        use crate::trust::disaster::{DisasterModeError, MAX_CACHED_STATUS_BUCKETS};
+
+        if !config.cached_snapshot.is_valid_at(now_ms) {
+            return Err(DisasterModeError::SnapshotExpired {
+                age_ms: config.cached_snapshot.age_ms(now_ms),
+                max_age_ms: crate::trust::disaster::CachedSnapshot::MAX_AGE_MS,
+            });
+        }
+        let bucket_count = config.cached_snapshot.status_buckets.len();
+        if bucket_count > MAX_CACHED_STATUS_BUCKETS {
+            return Err(DisasterModeError::TooManyCachedBuckets {
+                count: bucket_count,
+                max: MAX_CACHED_STATUS_BUCKETS,
+            });
+        }
+
         let mut s = self.state.lock().await;
+        if let Some(entered_at_ms) = s.disaster_entered_at_ms {
+            return Err(DisasterModeError::AlreadyInDisasterMode { entered_at_ms });
+        }
         s.disaster_entered_at_ms = Some(now_ms);
         s.disaster_batch_submitter = config.batch_submitter;
         drop(s);
         self.metrics.set_disaster_mode_active(true);
+        Ok(())
     }
 
     /// Exit Disaster Mode, submitting `batch_envelope` retroactively to Rekor.
@@ -1045,9 +1104,15 @@ impl TreeRunner {
     /// 1. Takes the stored `BatchSubmitter` (set by
     ///    [`enter_disaster_mode_with_config`]).
     /// 2. If both `batch_envelope` and a submitter are present, calls
-    ///    `submitter.submit(batch_envelope)` and bumps
-    ///    `retroactive_ingestions_completed`.
-    /// 3. Clears `disaster_entered_at_ms` and resets `disaster_mode_active`.
+    ///    `submitter.submit(batch_envelope)`. On `Ok` bumps
+    ///    `retroactive_ingestions_completed`; on `Err` bumps
+    ///    `retroactive_ingestion_failures` and emits `tracing::error!`
+    ///    so the failure is visible (L11) without making the runner
+    ///    panic on a Rekor submission failure.
+    /// 3. Clears `disaster_entered_at_ms` and resets `disaster_mode_active`
+    ///    regardless of submitter outcome — the operator can retry the
+    ///    batch externally; the routing plane must not stay pinned in
+    ///    disaster mode because submission failed.
     ///
     /// `batch_envelope` is the [`prudent_core::codec::cose::HybridEnvelope44`]
     /// returned by [`prudent_admission::disaster::build_batch`]. Pass `None`
@@ -1069,12 +1134,22 @@ impl TreeRunner {
         drop(s); // release the lock before any potentially-blocking I/O
 
         if let (Some(submitter), Some(envelope)) = (submitter, batch_envelope) {
-            // Errors from the submitter are surfaced via the metric only
-            // (L11: no silent drops — the counter going from 0 is the
-            // signal; a production operator would also log the error, but
-            // the runner must not crash on a Rekor submission failure).
-            if submitter.submit(envelope).is_ok() {
-                self.metrics.inc_retroactive_ingestion_completed();
+            match submitter.submit(envelope) {
+                Ok(_) => self.metrics.inc_retroactive_ingestion_completed(),
+                Err(err) => {
+                    // L11: the failure is bumped on a dedicated counter
+                    // AND logged. The differential between
+                    // `retroactive_ingestions_completed` and a "this exit
+                    // intended to submit" is not the operator's signal;
+                    // `retroactive_ingestion_failures` is.
+                    self.metrics.inc_retroactive_ingestion_failure();
+                    tracing::error!(
+                        target: "prudent_mesh::disaster",
+                        error = %err,
+                        "retroactive Rekor batch submission failed on exit_disaster_mode_with_batch; \
+                         operator must retry externally",
+                    );
+                }
             }
         }
         self.metrics.set_disaster_mode_active(false);

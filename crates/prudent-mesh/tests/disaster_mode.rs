@@ -42,7 +42,8 @@ use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBund
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::routing::runner::{AdapterConfig, RunnerConfig, TreeRunner};
 use prudent_mesh::trust::disaster::{
-    CachedRekorSth, CachedSnapshot, CachedStatusBucket, DisasterModeConfig,
+    CachedRekorSth, CachedSnapshot, CachedStatusBucket, DisasterModeConfig, DisasterModeError,
+    MAX_CACHED_STATUS_BUCKETS,
 };
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
@@ -168,7 +169,7 @@ fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) 
 fn build_verifier_from_snapshot(issuer: &Party, snap: &CachedSnapshot) -> Arc<Verifier> {
     let trusted_roots =
         vec![TrustedRoot { site: issuer.did.clone(), root_pubkeys: issuer.keyset_bytes.clone() }];
-    snap.build_verifier(trusted_roots, log_id())
+    snap.build_verifier(trusted_roots, log_id()).expect("snapshot within caps")
 }
 
 // ── CachedSnapshot validity ────────────────────────────────────────────────
@@ -278,8 +279,9 @@ async fn enter_exit_disaster_mode_metrics() {
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 0);
+    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
 
-    node.runner().enter_disaster_mode(NOW_MS).await;
+    node.runner().enter_disaster_mode(NOW_MS).await.expect("enter ok");
     assert!(node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 1);
     assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS));
@@ -289,6 +291,7 @@ async fn enter_exit_disaster_mode_metrics() {
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     // Unconditional exit: no submitter → counter stays 0.
     assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 0);
+    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
 
     node.shutdown().await;
     drop(agg_tx);
@@ -321,7 +324,10 @@ async fn exit_with_batch_submits_retroactively() {
         cached_snapshot: snap,
         batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn BatchSubmitter>),
     };
-    node.runner().enter_disaster_mode_with_config(config, NOW_MS).await;
+    node.runner()
+        .enter_disaster_mode_with_config(config, NOW_MS)
+        .await
+        .expect("enter ok");
     assert!(node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 1);
 
@@ -332,7 +338,14 @@ async fn exit_with_batch_submits_retroactively() {
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 1);
+    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
     assert_eq!(submitter.len(), 1, "submitter must have received exactly one batch");
+    // Content check: the submitter received the exact envelope payload we built.
+    let receipts = submitter.receipts();
+    assert_eq!(
+        receipts[0].batch_bytes, envelope.payload,
+        "submitter must have received the same envelope payload",
+    );
 
     node.shutdown().await;
     drop(agg_tx);
@@ -469,7 +482,8 @@ async fn seven_day_partition_and_24h_recovery() {
         };
         node.runner()
             .enter_disaster_mode_with_config(config, NOW_MS + SEVEN_DAYS_MS)
-            .await;
+            .await
+            .expect("enter ok");
     }
     for node in &nodes {
         assert!(node.runner().is_disaster_mode_active().await);
@@ -503,6 +517,11 @@ async fn seven_day_partition_and_24h_recovery() {
             1,
             "node {i}: retroactive_ingestions_completed must be 1 after recovery",
         );
+        assert_eq!(
+            node.runner().metrics().retroactive_ingestion_failures_total(),
+            0,
+            "node {i}: retroactive_ingestion_failures must remain 0 on the success path",
+        );
         assert_eq!(submitters[i].len(), 1, "node {i}: submitter must have received one batch");
     }
 
@@ -520,6 +539,330 @@ async fn seven_day_partition_and_24h_recovery() {
     for node in nodes {
         node.shutdown().await;
     }
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+// ── Negative paths (review follow-up) ─────────────────────────────────────
+
+/// A `BatchSubmitter` that always returns `Err(EmptyLog)`. Used to verify
+/// that the runner bumps the failure counter and clears disaster mode
+/// regardless of the submission outcome.
+struct FailingBatchSubmitter;
+
+impl BatchSubmitter for FailingBatchSubmitter {
+    fn submit(
+        &self,
+        _envelope: &HybridEnvelope44,
+    ) -> Result<
+        prudent_admission::disaster::BatchSubmissionReceipt,
+        prudent_admission::disaster::error::DisasterIssuerError,
+    > {
+        Err(prudent_admission::disaster::error::DisasterIssuerError::EmptyLog)
+    }
+}
+
+/// `build_verifier` rejects a snapshot with more than
+/// [`MAX_CACHED_STATUS_BUCKETS`] entries.
+#[test]
+fn build_verifier_rejects_oversized_snapshot() {
+    let issuer = Party::from_seed(0xE0, "oversize-issuer.example");
+    let bucket = CachedStatusBucket { url: BUCKET_URL.to_string(), bucket: make_bucket(&issuer.did) };
+    let snap = CachedSnapshot {
+        captured_at_ms: NOW_MS,
+        status_buckets: (0..MAX_CACHED_STATUS_BUCKETS + 1)
+            .map(|_| bucket.clone())
+            .collect(),
+        rekor_sth: None,
+    };
+
+    let trusted_roots =
+        vec![TrustedRoot { site: issuer.did.clone(), root_pubkeys: issuer.keyset_bytes.clone() }];
+    let result = snap.build_verifier(trusted_roots, log_id()).map(|_| ());
+    let err = result.expect_err("must reject");
+    match err {
+        DisasterModeError::TooManyCachedBuckets { count, max } => {
+            assert_eq!(count, MAX_CACHED_STATUS_BUCKETS + 1);
+            assert_eq!(max, MAX_CACHED_STATUS_BUCKETS);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+/// `enter_disaster_mode_with_config` rejects a snapshot already past the
+/// 30-day window at `now_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_rejects_expired_snapshot() {
+    let clock = FixedClock::new(NOW_MS);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE1_E1)));
+    let (agg_tx, mut agg_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+
+    let node = spawn_test_node(0xE1, &clock, nonce_rng, agg_tx.clone());
+
+    let issuer = Party::from_seed(0xE1, "expired-issuer.example");
+    let vc_id = [0xE1u8; 16];
+    let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
+    // now_ms is 1 ms past the snapshot's 30-day window.
+    let now_after_window = NOW_MS + CachedSnapshot::MAX_AGE_MS + 1;
+    let verifier = build_verifier_from_snapshot(&issuer, &snap);
+
+    let config = DisasterModeConfig {
+        verifier,
+        cached_snapshot: snap,
+        batch_submitter: None,
+    };
+    let err = node
+        .runner()
+        .enter_disaster_mode_with_config(config, now_after_window)
+        .await
+        .expect_err("must reject expired snapshot");
+    match err {
+        DisasterModeError::SnapshotExpired { age_ms, max_age_ms } => {
+            assert_eq!(age_ms, CachedSnapshot::MAX_AGE_MS + 1);
+            assert_eq!(max_age_ms, CachedSnapshot::MAX_AGE_MS);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    // Runner must NOT have flipped the gauge or stored any state.
+    assert!(!node.runner().is_disaster_mode_active().await);
+    assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
+
+    node.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+/// `enter_disaster_mode_with_config` rejects an oversized snapshot at the
+/// runner boundary (L7 cap), without flipping the gauge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn enter_rejects_oversized_snapshot() {
+    let clock = FixedClock::new(NOW_MS);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE2_E2)));
+    let (agg_tx, mut agg_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+
+    let node = spawn_test_node(0xE2, &clock, nonce_rng, agg_tx.clone());
+
+    let issuer = Party::from_seed(0xE2, "oversize-issuer.example");
+    let bucket = CachedStatusBucket {
+        url: BUCKET_URL.to_string(),
+        bucket: make_bucket(&issuer.did),
+    };
+    let snap = CachedSnapshot {
+        captured_at_ms: NOW_MS,
+        status_buckets: (0..MAX_CACHED_STATUS_BUCKETS + 1)
+            .map(|_| bucket.clone())
+            .collect(),
+        rekor_sth: None,
+    };
+    // Build a small verifier so we can construct the config; oversize is
+    // a runner-boundary check, not a verifier-construction one (the
+    // verifier never sees the bloated snapshot).
+    let small_snap = build_cached_snapshot(&issuer, &[0xE2u8; 16], NOW_MS);
+    let verifier = build_verifier_from_snapshot(&issuer, &small_snap);
+
+    let config = DisasterModeConfig {
+        verifier,
+        cached_snapshot: snap,
+        batch_submitter: None,
+    };
+    let err = node
+        .runner()
+        .enter_disaster_mode_with_config(config, NOW_MS)
+        .await
+        .expect_err("must reject oversized snapshot");
+    match err {
+        DisasterModeError::TooManyCachedBuckets { count, max } => {
+            assert_eq!(count, MAX_CACHED_STATUS_BUCKETS + 1);
+            assert_eq!(max, MAX_CACHED_STATUS_BUCKETS);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(!node.runner().is_disaster_mode_active().await);
+    assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
+
+    node.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+/// Re-entry into disaster mode is rejected without clobbering
+/// `entered_at_ms` or the stored submitter, for both the unconditional
+/// `enter_disaster_mode` and the feature-gated `enter_disaster_mode_with_config`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_entry_is_rejected() {
+    let clock = FixedClock::new(NOW_MS);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE3_E3)));
+    let (agg_tx, mut agg_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+
+    let node = spawn_test_node(0xE3, &clock, nonce_rng, agg_tx.clone());
+
+    // First enter: succeeds.
+    node.runner().enter_disaster_mode(NOW_MS).await.expect("first enter");
+    assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS));
+
+    // Second unconditional enter: rejected. entered_at_ms preserved.
+    let err = node
+        .runner()
+        .enter_disaster_mode(NOW_MS + 5_000)
+        .await
+        .expect_err("must reject re-entry");
+    match err {
+        DisasterModeError::AlreadyInDisasterMode { entered_at_ms } => {
+            assert_eq!(entered_at_ms, NOW_MS);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(
+        node.runner().disaster_entered_at_ms().await,
+        Some(NOW_MS),
+        "entered_at_ms must not be clobbered by a rejected re-entry",
+    );
+
+    // Re-entry with config also rejected, and rejected before we touch state.
+    let issuer = Party::from_seed(0xE3, "reentry-issuer.example");
+    let snap = build_cached_snapshot(&issuer, &[0xE3u8; 16], NOW_MS);
+    let verifier = build_verifier_from_snapshot(&issuer, &snap);
+    let submitter = Arc::new(InMemoryBatchSubmitter::new());
+    let config = DisasterModeConfig {
+        verifier,
+        cached_snapshot: snap,
+        batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn BatchSubmitter>),
+    };
+    let err = node
+        .runner()
+        .enter_disaster_mode_with_config(config, NOW_MS + 10_000)
+        .await
+        .expect_err("must reject re-entry via _with_config too");
+    match err {
+        DisasterModeError::AlreadyInDisasterMode { entered_at_ms } => {
+            assert_eq!(entered_at_ms, NOW_MS);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS));
+
+    // Exit and re-enter must now succeed.
+    node.runner().exit_disaster_mode().await;
+    node.runner().enter_disaster_mode(NOW_MS + 20_000).await.expect("re-enter after exit");
+    assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS + 20_000));
+    node.runner().exit_disaster_mode().await;
+
+    node.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+/// When `BatchSubmitter::submit` returns `Err`, the runner must:
+///   1. Bump `retroactive_ingestion_failures_total`.
+///   2. NOT bump `retroactive_ingestions_completed_total`.
+///   3. Clear `disaster_mode_active` (the routing plane cannot stay
+///      pinned just because Rekor rejected the batch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_with_failing_submitter_bumps_failure_counter() {
+    let clock = FixedClock::new(NOW_MS);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE4_E4)));
+    let (agg_tx, mut agg_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+
+    let node = spawn_test_node(0xE4, &clock, nonce_rng, agg_tx.clone());
+
+    let issuer = Party::from_seed(0xE4, "failing-issuer.example");
+    let snap = build_cached_snapshot(&issuer, &[0xE4u8; 16], NOW_MS);
+    let verifier = build_verifier_from_snapshot(&issuer, &snap);
+    let failing: Arc<dyn BatchSubmitter> = Arc::new(FailingBatchSubmitter);
+    let config = DisasterModeConfig {
+        verifier,
+        cached_snapshot: snap,
+        batch_submitter: Some(Arc::clone(&failing)),
+    };
+    node.runner()
+        .enter_disaster_mode_with_config(config, NOW_MS)
+        .await
+        .expect("enter ok");
+
+    let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
+    node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+
+    assert!(!node.runner().is_disaster_mode_active().await);
+    assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
+    assert_eq!(
+        node.runner().metrics().retroactive_ingestions_completed_total(),
+        0,
+        "success counter must NOT advance on submitter Err",
+    );
+    assert_eq!(
+        node.runner().metrics().retroactive_ingestion_failures_total(),
+        1,
+        "failure counter must bump on submitter Err (L11)",
+    );
+
+    node.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+/// `exit_disaster_mode` (unconditional variant) must drop any stored
+/// submitter so a subsequent `enter_disaster_mode_with_config` starts
+/// from a clean slate. Otherwise the original submitter would leak past
+/// the operator's "I exited unconditionally" intent and re-fire on the
+/// next exit_with_batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unconditional_exit_drops_stored_submitter() {
+    let clock = FixedClock::new(NOW_MS);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE5_E5)));
+    let (agg_tx, mut agg_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+
+    let node = spawn_test_node(0xE5, &clock, nonce_rng, agg_tx.clone());
+
+    let issuer = Party::from_seed(0xE5, "leak-issuer.example");
+    let snap = build_cached_snapshot(&issuer, &[0xE5u8; 16], NOW_MS);
+    let verifier = build_verifier_from_snapshot(&issuer, &snap);
+    let leaked = Arc::new(InMemoryBatchSubmitter::new());
+    let config = DisasterModeConfig {
+        verifier,
+        cached_snapshot: snap,
+        batch_submitter: Some(Arc::clone(&leaked) as Arc<dyn BatchSubmitter>),
+    };
+    node.runner()
+        .enter_disaster_mode_with_config(config, NOW_MS)
+        .await
+        .expect("enter ok");
+
+    // Unconditional exit must drop the stored submitter.
+    node.runner().exit_disaster_mode().await;
+    assert!(!node.runner().is_disaster_mode_active().await);
+
+    // Re-enter unconditionally (no submitter).
+    node.runner().enter_disaster_mode(NOW_MS + 1_000).await.expect("re-enter");
+
+    // exit_with_batch with an envelope must NOT fire the previously-leaked submitter.
+    let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
+    node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+
+    assert_eq!(
+        leaked.len(),
+        0,
+        "submitter stored in the prior enter_with_config must have been dropped by unconditional exit",
+    );
+    assert_eq!(
+        node.runner().metrics().retroactive_ingestions_completed_total(),
+        0,
+    );
+    assert_eq!(
+        node.runner().metrics().retroactive_ingestion_failures_total(),
+        0,
+    );
+
+    node.shutdown().await;
     drop(agg_tx);
     let _ = drain.await;
 }

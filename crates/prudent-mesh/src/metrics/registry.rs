@@ -299,6 +299,14 @@ pub struct MeshMetrics {
     /// batch-verify of a Disaster-issued credential against the recovered
     /// Rekor log.
     retroactive_ingestions_completed: AtomicU64,
+    /// Retroactive Rekor batch submissions that returned an error from
+    /// `BatchSubmitter::submit` on `exit_disaster_mode_with_batch`
+    /// (Phase 3D, ADR-0062). Distinct from the absence of a
+    /// `retroactive_ingestions_completed` increment — the failure path
+    /// must be visible (L11), not inferred by diffing two counters.
+    /// Sustained increment means Rekor recovery is incomplete and the
+    /// operator should retry the batch externally.
+    retroactive_ingestion_failures: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -754,6 +762,10 @@ impl MeshMetrics {
         self.retroactive_ingestions_completed
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_retroactive_ingestion_failure(&self) {
+        self.retroactive_ingestion_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn vc_presentations_accepted_total(&self) -> u64 {
         self.vc_presentations_accepted.load(Ordering::Relaxed)
@@ -782,6 +794,9 @@ impl MeshMetrics {
     pub fn retroactive_ingestions_completed_total(&self) -> u64 {
         self.retroactive_ingestions_completed
             .load(Ordering::Relaxed)
+    }
+    pub fn retroactive_ingestion_failures_total(&self) -> u64 {
+        self.retroactive_ingestion_failures.load(Ordering::Relaxed)
     }
 }
 

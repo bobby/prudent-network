@@ -421,6 +421,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Retroactive Rekor batch ingestions completed after exiting Disaster Mode (Phase 3D).",
         metrics.retroactive_ingestions_completed_total(),
     );
+    emit(
+        &mut s,
+        "retroactive_ingestion_failures_total",
+        "Retroactive Rekor batch submissions that returned an error on exit_disaster_mode_with_batch (Phase 3D, L11). Sustained increment → Rekor recovery incomplete; operator must retry externally.",
+        metrics.retroactive_ingestion_failures_total(),
+    );
 
     s
 }

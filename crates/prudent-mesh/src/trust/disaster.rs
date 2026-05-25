@@ -26,16 +26,24 @@
 //! # Lessons applied
 //!
 //! - **L7**: `CachedSnapshot::status_buckets` capped at
-//!   [`MAX_CACHED_STATUS_BUCKETS`] (decode-time check for
-//!   operator-supplied snapshots).
+//!   [`MAX_CACHED_STATUS_BUCKETS`]. The cap is enforced at the runner's
+//!   public boundary
+//!   ([`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`])
+//!   and inside [`CachedSnapshot::build_verifier`] — a snapshot with more
+//!   buckets is rejected with [`DisasterModeError::TooManyCachedBuckets`]
+//!   rather than iterated to exhaustion.
 //! - **L11**: `enter_disaster_mode` / `exit_disaster_mode` each bump a
-//!   discriminated metric; no silent state changes.
+//!   discriminated metric; re-entry is rejected (not silently re-stamped);
+//!   `BatchSubmitter::submit` errors bump
+//!   `retroactive_ingestion_failures_total` (not just the absence of a
+//!   success increment).
 //! - **L26**: `now_ms` is always caller-supplied; no `SystemTime::now()`.
 
 /// L7 cap on the number of status-list buckets in a [`CachedSnapshot`].
 pub const MAX_CACHED_STATUS_BUCKETS: usize = 256;
 
 use prudent_core::status_list::StatusListBucket;
+use thiserror::Error;
 
 #[cfg(feature = "admission-trust")]
 use std::sync::Arc;
@@ -45,6 +53,56 @@ use prudent_admission::disaster::BatchSubmitter;
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 #[cfg(feature = "admission-trust")]
 use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+
+/// Discriminated errors raised by the Disaster Mode entry path.
+///
+/// Each variant maps to a specific operator-visible failure: an oversized
+/// snapshot, an expired snapshot, or an attempt to re-enter disaster mode
+/// while already active. Surfacing the variant lets the operator alert on
+/// the specific cause rather than diffing two metrics (L11).
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum DisasterModeError {
+    /// The supplied [`CachedSnapshot`] carries more than
+    /// [`MAX_CACHED_STATUS_BUCKETS`] status-list buckets. L7 cap on
+    /// operator-supplied data: refuse to seed an unbounded
+    /// `InMemoryStatusProvider`.
+    #[error(
+        "cached snapshot has {count} status buckets (max {max}); refusing to seed verifier"
+    )]
+    TooManyCachedBuckets {
+        /// Buckets present in the supplied snapshot.
+        count: usize,
+        /// Configured cap ([`MAX_CACHED_STATUS_BUCKETS`]).
+        max: usize,
+    },
+
+    /// The supplied [`CachedSnapshot`] is older than
+    /// [`CachedSnapshot::MAX_AGE_MS`] at `now_ms`. The verifier must not
+    /// admit VCs against a snapshot already past its 30-day window
+    /// (`ADMISSION.md §14`).
+    #[error(
+        "cached snapshot is {age_ms} ms old at now_ms (max {max_age_ms} ms); refusing to enter disaster mode"
+    )]
+    SnapshotExpired {
+        /// Age of the snapshot at the supplied `now_ms`.
+        age_ms: u64,
+        /// Configured maximum age ([`CachedSnapshot::MAX_AGE_MS`]).
+        max_age_ms: u64,
+    },
+
+    /// `enter_disaster_mode*` was called while the runner is already in
+    /// disaster mode. The caller must `exit_disaster_mode*` first; the
+    /// runner refuses to silently overwrite `entered_at_ms` or the stored
+    /// `BatchSubmitter`.
+    #[error(
+        "already in disaster mode (entered at {entered_at_ms} ms); exit first before re-entering"
+    )]
+    AlreadyInDisasterMode {
+        /// `disaster_entered_at_ms` value on the runner at the time of the
+        /// rejected re-entry.
+        entered_at_ms: u64,
+    },
+}
 
 /// A single status-list bucket captured in a [`CachedSnapshot`].
 #[derive(Clone, Debug)]
@@ -115,12 +173,26 @@ impl CachedSnapshot {
     ///   days per `ADMISSION.md §14`).
     /// - The supplied `trusted_roots` and `log_id`.
     ///
-    /// Callers must validate `self.is_valid_at(now_ms)` before calling this
-    /// method; this function does not enforce the age window (the verifier's
-    /// internal STH-staleness check does, but only for individual VC proofs,
-    /// not for the snapshot itself).
+    /// Returns [`DisasterModeError::TooManyCachedBuckets`] when the
+    /// snapshot carries more than [`MAX_CACHED_STATUS_BUCKETS`] entries
+    /// (L7). The snapshot age window is NOT checked here — callers that
+    /// also want age enforcement should validate `is_valid_at(now_ms)`
+    /// first, or enter through
+    /// [`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`]
+    /// which performs both checks at the public boundary.
     #[cfg(feature = "admission-trust")]
-    pub fn build_verifier(&self, trusted_roots: Vec<TrustedRoot>, log_id: LogId) -> Arc<Verifier> {
+    pub fn build_verifier(
+        &self,
+        trusted_roots: Vec<TrustedRoot>,
+        log_id: LogId,
+    ) -> Result<Arc<Verifier>, DisasterModeError> {
+        if self.status_buckets.len() > MAX_CACHED_STATUS_BUCKETS {
+            return Err(DisasterModeError::TooManyCachedBuckets {
+                count: self.status_buckets.len(),
+                max: MAX_CACHED_STATUS_BUCKETS,
+            });
+        }
+
         let status = Arc::new(InMemoryStatusProvider::new());
         for b in &self.status_buckets {
             status.insert(b.url.clone(), b.bucket.clone());
@@ -128,26 +200,32 @@ impl CachedSnapshot {
 
         let sth_cache = Arc::new(MemorySTHCache::new());
         if let Some(sth) = &self.rekor_sth {
-            let _ = sth_cache.advance(
-                &LogId(sth.log_id),
-                SignedCheckpoint {
-                    origin: "disaster-snapshot".into(),
-                    tree_size: sth.tree_size,
-                    root_hash: sth.root_hash,
-                    note_bytes: vec![],
-                    observed_at: sth.timestamp_ms / 1_000,
-                },
-            );
+            // `advance` can only fail on a non-monotonic / same-size-root
+            // conflict against a pre-existing entry. The cache was just
+            // constructed empty, so the first advance cannot collide; the
+            // `.expect` is a regression guard, not a runtime branch.
+            sth_cache
+                .advance(
+                    &LogId(sth.log_id),
+                    SignedCheckpoint {
+                        origin: "disaster-snapshot".into(),
+                        tree_size: sth.tree_size,
+                        root_hash: sth.root_hash,
+                        note_bytes: vec![],
+                        observed_at: sth.timestamp_ms / 1_000,
+                    },
+                )
+                .expect("freshly-constructed MemorySTHCache cannot reject first advance");
         }
         // Flip into disaster mode so the 30-day staleness window applies.
         sth_cache.set_disaster_mode(true);
 
-        Arc::new(Verifier::new(
+        Ok(Arc::new(Verifier::new(
             trusted_roots,
             status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
             sth_cache as Arc<dyn STHCache>,
             log_id,
-        ))
+        )))
     }
 }
 
