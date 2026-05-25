@@ -46,13 +46,13 @@ use prudent_core::status_list::StatusListBucket;
 use thiserror::Error;
 
 #[cfg(feature = "admission-trust")]
-use std::sync::Arc;
-#[cfg(feature = "admission-trust")]
 use prudent_admission::disaster::BatchSubmitter;
 #[cfg(feature = "admission-trust")]
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 #[cfg(feature = "admission-trust")]
 use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+#[cfg(feature = "admission-trust")]
+use std::sync::Arc;
 
 /// Discriminated errors raised by the Disaster Mode entry path.
 ///
@@ -66,9 +66,7 @@ pub enum DisasterModeError {
     /// [`MAX_CACHED_STATUS_BUCKETS`] status-list buckets. L7 cap on
     /// operator-supplied data: refuse to seed an unbounded
     /// `InMemoryStatusProvider`.
-    #[error(
-        "cached snapshot has {count} status buckets (max {max}); refusing to seed verifier"
-    )]
+    #[error("cached snapshot has {count} status buckets (max {max}); refusing to seed verifier")]
     TooManyCachedBuckets {
         /// Buckets present in the supplied snapshot.
         count: usize,

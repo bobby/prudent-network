@@ -144,9 +144,13 @@ fn locked_signed_bootstrap_list_001_matches_generator_output() {
             mldsa: vec![0u8; 2420],
         },
     };
-    let regenerated =
-        sign_bootstrap_list(&fixture_inner_list(), &signer_secrets, signer_credential, vec![])
-            .expect("regenerate sign");
+    let regenerated = sign_bootstrap_list(
+        &fixture_inner_list(),
+        &signer_secrets,
+        signer_credential,
+        vec![],
+    )
+    .expect("regenerate sign");
     let regenerated_bytes = regenerated.encode().expect("re-encode");
 
     assert_eq!(

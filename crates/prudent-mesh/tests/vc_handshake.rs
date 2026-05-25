@@ -64,7 +64,12 @@ impl Party {
         let (typed, secret) = derive_keyset_from_seed([seed; 32]);
         let bytes = KeySetBytes::from(&typed);
         let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        Self { did, typed, secret, bytes }
+        Self {
+            did,
+            typed,
+            secret,
+            bytes,
+        }
     }
 }
 
@@ -139,7 +144,10 @@ fn build_vc(
     let payload = vc.encode_payload();
     let digest = prudent_core::credentials::member_vc_signing_input(&payload);
     let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
-    HybridEnvelope44 { payload, signature: sig }
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
 }
 
 /// Build a `Verifier` wired to `issuer` as trusted root.
@@ -150,11 +158,7 @@ fn build_vc(
 /// multiple tests run against the same `tree_size`.
 ///
 /// `revoked_indices` marks which bucket positions are revoked.
-fn build_verifier(
-    issuer: &Party,
-    vc_id: &[u8; 16],
-    revoked_indices: &[u32],
-) -> Arc<Verifier> {
+fn build_verifier(issuer: &Party, vc_id: &[u8; 16], revoked_indices: &[u32]) -> Arc<Verifier> {
     let sth_cache = Arc::new(MemorySTHCache::new());
     let (root, _) = one_leaf_proof(vc_id);
     sth_cache
@@ -206,7 +210,10 @@ fn build_endpoint_admission(
         bind,
         bundle,
         TEST_GID,
-        TrustMode::AdmissionGated { verifier, required_scope },
+        TrustMode::AdmissionGated {
+            verifier,
+            required_scope,
+        },
         metrics,
     )
     .unwrap()
@@ -270,7 +277,10 @@ async fn accepts_mutual_valid_vcs() {
         .await
         .expect("alice vc_negotiate accepted");
 
-    bob_task.await.expect("bob task ok").expect("bob vc_negotiate accepted");
+    bob_task
+        .await
+        .expect("bob task ok")
+        .expect("bob vc_negotiate accepted");
 
     assert_eq!(alice_metrics.quic_handshakes_succeeded_total(), 1);
     assert_eq!(bob_metrics.quic_handshakes_succeeded_total(), 1);
@@ -391,8 +401,14 @@ async fn rejects_wrong_scope_vc() {
     let alice_result = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS).await;
     let bob_result = bob_task.await.expect("bob task ok");
 
-    assert!(alice_result.is_err(), "alice with wrong scope must be rejected");
-    assert!(bob_result.is_err(), "bob sees capability mismatch on alice's VC");
+    assert!(
+        alice_result.is_err(),
+        "alice with wrong scope must be rejected"
+    );
+    assert!(
+        bob_result.is_err(),
+        "bob sees capability mismatch on alice's VC"
+    );
 
     use prudent_mesh::trust::TrustError;
     assert!(

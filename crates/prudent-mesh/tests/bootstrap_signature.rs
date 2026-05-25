@@ -23,11 +23,11 @@ use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
 use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
-use prudent_core::status_list::StatusListBucket;
-use prudent_mesh::bootstrap::admission::{
-    verify_signed_bootstrap_list, AdmissionBootstrapError,
+use prudent_core::identity::{
+    derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle,
 };
+use prudent_core::status_list::StatusListBucket;
+use prudent_mesh::bootstrap::admission::{verify_signed_bootstrap_list, AdmissionBootstrapError};
 use prudent_mesh::bootstrap::sign::sign_bootstrap_list;
 use prudent_mesh::bootstrap::{BootstrapList, BootstrapPeer};
 use sha2::{Digest, Sha256};
@@ -60,7 +60,11 @@ impl Party {
         let (typed, secrets) = derive_keyset_from_seed([seed; 32]);
         let keyset_bytes = KeySetBytes::from(&typed);
         let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        Self { did, keyset_bytes, secrets: Arc::new(secrets) }
+        Self {
+            did,
+            keyset_bytes,
+            secrets: Arc::new(secrets),
+        }
     }
 }
 
@@ -77,7 +81,12 @@ fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
         log_id: [LOG_BYTE; 32],
         log_index: 0,
         merkle_path: vec![],
-        sth_ref: SthRef { tree_size: 1, root_hash: leaf, timestamp: NOW_MS, sig: vec![] },
+        sth_ref: SthRef {
+            tree_size: 1,
+            root_hash: leaf,
+            timestamp: NOW_MS,
+            sig: vec![],
+        },
     };
     (leaf, proof)
 }
@@ -135,17 +144,16 @@ fn mint_member_vc(
     let payload = vc.encode_payload();
     let digest = prudent_core::credentials::member_vc_signing_input(&payload);
     let sig = sign_hybrid_44(&issuer.secrets.ed25519, &issuer.secrets.mldsa, &digest);
-    HybridEnvelope44 { payload, signature: sig }
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
 }
 
 /// Build a Verifier with `issuer` as the sole trusted root. `vc_id` is
 /// the credential whose proof we warm into the STH cache; `revoked_indices`
 /// flips bits in the status-list bucket.
-fn build_verifier(
-    issuer: &Party,
-    vc_id: &[u8; 16],
-    revoked_indices: &[u32],
-) -> Arc<Verifier> {
+fn build_verifier(issuer: &Party, vc_id: &[u8; 16], revoked_indices: &[u32]) -> Arc<Verifier> {
     let sth_cache = Arc::new(MemorySTHCache::new());
     let (root, _) = one_leaf_proof(vc_id);
     sth_cache
@@ -162,7 +170,10 @@ fn build_verifier(
         .expect("STH advance ok");
 
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(BUCKET_URL.to_string(), make_bucket(&issuer.did, revoked_indices));
+    status.insert(
+        BUCKET_URL.to_string(),
+        make_bucket(&issuer.did, revoked_indices),
+    );
 
     Arc::new(Verifier::new(
         vec![TrustedRoot {
@@ -204,12 +215,12 @@ async fn happy_path_verifies_signed_bootstrap_list() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     let verifier = build_verifier(&issuer, &vc_id, &[]);
-    let verified = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect("verify ok");
+    let verified =
+        verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS).expect("verify ok");
 
     assert_eq!(verified, payload);
 }
@@ -224,12 +235,17 @@ async fn rejects_revoked_signer() {
     let signer_bucket_index = 10;
 
     let mesh_bootstrap = ScopeSet::from_strings(["mesh.bootstrap"]).unwrap();
-    let signer_credential =
-        mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, signer_bucket_index);
+    let signer_credential = mint_member_vc(
+        &vc_id,
+        &signer,
+        &issuer,
+        mesh_bootstrap,
+        signer_bucket_index,
+    );
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     // Verifier's status bucket has bit `signer_bucket_index` flipped.
     let verifier = build_verifier(&issuer, &vc_id, &[signer_bucket_index]);
@@ -254,8 +270,8 @@ async fn rejects_missing_capability() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, wrong_capability, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     let verifier = build_verifier(&issuer, &vc_id, &[]);
     let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
@@ -277,8 +293,8 @@ async fn rejects_expired_list() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     let verifier = build_verifier(&issuer, &vc_id, &[]);
     // now_ms = list.valid_until exactly → expired (exclusive upper).
@@ -301,18 +317,13 @@ async fn rejects_not_yet_valid_list() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     let verifier = build_verifier(&issuer, &vc_id, &[]);
     // now_ms one ms before valid_from → not yet valid.
-    let err = verify_signed_bootstrap_list(
-        signed,
-        &verifier,
-        NETWORK_GID,
-        LIST_VALID_FROM - 1,
-    )
-    .expect_err("not-yet-valid list must be rejected");
+    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, LIST_VALID_FROM - 1)
+        .expect_err("not-yet-valid list must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::NotYetValid { .. }),
         "expected NotYetValid, got {err:?}"
@@ -332,8 +343,8 @@ async fn rejects_wrong_network_gid() {
 
     let foreign_gid = NetworkGid([0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     let payload = fixture_bootstrap_list(foreign_gid);
-    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     let verifier = build_verifier(&issuer, &vc_id, &[]);
     let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
@@ -361,8 +372,8 @@ async fn rejects_stripped_signature() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let mut signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let mut signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     // Corrupt the Ed25519 half of the hybrid signature.
     signed.envelope.signature.ed25519[0] ^= 0xFF;
@@ -389,8 +400,8 @@ async fn rejects_mldsa_only_corruption() {
     let signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let mut signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![])
-        .expect("sign ok");
+    let mut signed =
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
 
     // Corrupt the ML-DSA half only.
     signed.envelope.signature.mldsa[100] ^= 0xFF;

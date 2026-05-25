@@ -149,14 +149,22 @@ impl VcPresentation {
             .map_err(|e| TrustError::Codec(e.to_string()))?;
         let map = match cbor.into_case() {
             CBORCase::Map(m) => m,
-            _ => return Err(TrustError::Codec("VcPresentation: expected CBOR map".into())),
+            _ => {
+                return Err(TrustError::Codec(
+                    "VcPresentation: expected CBOR map".into(),
+                ))
+            }
         };
 
         let vc_cbor = bstr_from_map(&map, 0u64, "vc-cbor")?;
         let chain_cbor = bstr_array_from_map(&map, 1u64, "chain-cbor")?;
         let rac_cbor = optional_bstr_from_map(&map, 2u64, "rac-cbor")?;
 
-        Ok(VcPresentation { vc_cbor, chain_cbor, rac_cbor })
+        Ok(VcPresentation {
+            vc_cbor,
+            chain_cbor,
+            rac_cbor,
+        })
     }
 }
 
@@ -196,7 +204,11 @@ impl VcResult {
                 CBORCase::Simple(Simple::False) => false,
                 _ => return Err(TrustError::Codec("VcResult.accepted: expected bool".into())),
             },
-            None => return Err(TrustError::Codec("VcResult: missing key 0 (accepted)".into())),
+            None => {
+                return Err(TrustError::Codec(
+                    "VcResult: missing key 0 (accepted)".into(),
+                ))
+            }
         };
 
         let error = match map.get::<u64, CBOR>(1u64) {
@@ -210,7 +222,11 @@ impl VcResult {
                     Some(s.to_string())
                 }
                 CBORCase::Simple(Simple::False) => None,
-                _ => return Err(TrustError::Codec("VcResult.error: expected text or false".into())),
+                _ => {
+                    return Err(TrustError::Codec(
+                        "VcResult.error: expected text or false".into(),
+                    ))
+                }
             },
             None => None,
         };
@@ -362,8 +378,14 @@ async fn negotiate_vc_inner(
     // including when our decode of the peer's presentation failed — so the
     // peer never hangs on its second read.
     let local_result = match &verify_outcome {
-        Ok(_) => VcResult { accepted: true, error: None },
-        Err(e) => VcResult { accepted: false, error: Some(format!("{e}")) },
+        Ok(_) => VcResult {
+            accepted: true,
+            error: None,
+        },
+        Err(e) => VcResult {
+            accepted: false,
+            error: Some(format!("{e}")),
+        },
     };
     let local_result_bytes = local_result.encode();
     let (write_result2, peer_result_bytes) = tokio::join!(
@@ -395,8 +417,8 @@ fn verify_peer_vc(
     required_scope: &Scope,
     now_ms: u64,
 ) -> Result<VerifiedClaim, TrustError> {
-    let envelope = HybridEnvelope44::decode(&peer_vc.vc_cbor)
-        .map_err(|e| TrustError::Codec(e.to_string()))?;
+    let envelope =
+        HybridEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
 
     let chain: Vec<ChainLink> = peer_vc
         .chain_cbor
@@ -417,7 +439,9 @@ fn verify_peer_vc(
         federation_groups: vec![],
     };
 
-    verifier.verify(input).map_err(|_| TrustError::PeerVcInvalid)
+    verifier
+        .verify(input)
+        .map_err(|_| TrustError::PeerVcInvalid)
 }
 
 // --- String truncation -----------------------------------------------------
@@ -459,7 +483,9 @@ fn bstr_array_from_map(map: &Map, key: u64, field: &str) -> Result<Vec<Vec<u8>>,
                 .into_iter()
                 .map(|item| match item.into_case() {
                     CBORCase::ByteString(b) => Ok(b.to_vec()),
-                    _ => Err(TrustError::Codec(format!("{field}[]: expected bstr element"))),
+                    _ => Err(TrustError::Codec(format!(
+                        "{field}[]: expected bstr element"
+                    ))),
                 })
                 .collect(),
             _ => Err(TrustError::Codec(format!("{field}: expected array"))),
@@ -474,7 +500,9 @@ fn optional_bstr_from_map(map: &Map, key: u64, field: &str) -> Result<Option<Vec
         Some(cbor) => match cbor.into_case() {
             CBORCase::ByteString(b) => Ok(Some(b.to_vec())),
             CBORCase::Simple(Simple::False) => Ok(None),
-            _ => Err(TrustError::Codec(format!("{field}: expected bstr or false"))),
+            _ => Err(TrustError::Codec(format!(
+                "{field}: expected bstr or false"
+            ))),
         },
         None => Ok(None),
     }
@@ -507,8 +535,14 @@ mod tests {
     fn vc_result_encode_normalises_empty_error_to_false() {
         // Some("") and None must produce identical encoded bytes so the
         // wire has exactly one representation for "no error".
-        let r_none = VcResult { accepted: false, error: None };
-        let r_empty = VcResult { accepted: false, error: Some(String::new()) };
+        let r_none = VcResult {
+            accepted: false,
+            error: None,
+        };
+        let r_empty = VcResult {
+            accepted: false,
+            error: Some(String::new()),
+        };
         assert_eq!(r_none.encode(), r_empty.encode());
         // Round-trip both back to None.
         assert!(VcResult::decode(&r_none.encode()).unwrap().error.is_none());
@@ -522,7 +556,10 @@ mod tests {
         // violation Codec error instead of seeing the actual reason. The
         // encode-side truncation guarantees we always stay under the cap.
         let huge = "x".repeat(4 * 1024);
-        let r = VcResult { accepted: false, error: Some(huge) };
+        let r = VcResult {
+            accepted: false,
+            error: Some(huge),
+        };
         let bytes = r.encode();
         let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
         let err = decoded.error.expect("error must be preserved");
@@ -540,7 +577,10 @@ mod tests {
         // 4-byte chars: ensure truncation never lands mid-char (which
         // would break UTF-8) and never exceeds the byte cap.
         let s: String = "🦀".repeat(200); // 800 bytes
-        let r = VcResult { accepted: false, error: Some(s) };
+        let r = VcResult {
+            accepted: false,
+            error: Some(s),
+        };
         let bytes = r.encode();
         let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
         let err = decoded.error.expect("error must be preserved");

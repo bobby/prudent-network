@@ -64,7 +64,11 @@ pub fn sign_bootstrap_list(
 
     let payload_bytes = payload.encode();
     let signing_input = bootstrap_list_signing_input(&payload_bytes);
-    let signature = sign_hybrid_44(&signer_secrets.ed25519, &signer_secrets.mldsa, &signing_input);
+    let signature = sign_hybrid_44(
+        &signer_secrets.ed25519,
+        &signer_secrets.mldsa,
+        &signing_input,
+    );
 
     let envelope = HybridEnvelope44 {
         payload: payload_bytes,
@@ -123,8 +127,8 @@ mod tests {
         let signer_cred = fixture_envelope(0xC1);
 
         let payload = fixture_payload();
-        let signed = sign_bootstrap_list(&payload, &secrets, signer_cred.clone(), vec![])
-            .expect("sign ok");
+        let signed =
+            sign_bootstrap_list(&payload, &secrets, signer_cred.clone(), vec![]).expect("sign ok");
 
         // Verify the signature against the signer's pubkeys + the L25
         // signing input.
@@ -192,7 +196,10 @@ mod tests {
             .collect();
         let err =
             sign_bootstrap_list(&payload, &secrets, fixture_envelope(0xC1), chain).unwrap_err();
-        assert!(matches!(err, BootstrapError::ChainTooLong(_)), "got {err:?}");
+        assert!(
+            matches!(err, BootstrapError::ChainTooLong(_)),
+            "got {err:?}"
+        );
     }
 
     #[test]

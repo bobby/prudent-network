@@ -23,8 +23,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
-use prudent_mesh::routing::runner::{AdapterConfig, RoutingFrame, RunnerConfig, TreeRunner};
 use prudent_mesh::routing::election::NonceMaterial;
+use prudent_mesh::routing::runner::{AdapterConfig, RoutingFrame, RunnerConfig, TreeRunner};
 use prudent_mesh::trust::revocation::{mutation_id_for, RevocationMutation};
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
@@ -143,9 +143,8 @@ async fn run_ring_propagation(
         nonce_rng_seed,
     )));
 
-    let (aggregator_tx, mut _aggregator_rx) = mpsc::channel::<
-        TickReport<prudent_mesh::routing::runner::RunnerSnapshot>,
-    >(n * 4);
+    let (aggregator_tx, mut _aggregator_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(n * 4);
 
     let nodes: Vec<Node> = (0..n as u32)
         .map(|i| {
@@ -392,11 +391,12 @@ async fn revocation_propagates_to_all_10000_nodes() {
 async fn revocation_dedup_at_source() {
     let top_seed = [0x3B; 32];
     let clock = FixedClock::new(1_700_000_000_000);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xDEAD_BEEF)));
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        0xDEAD_BEEF,
+    )));
 
-    let (aggregator_tx, _aggregator_rx) = mpsc::channel::<
-        TickReport<prudent_mesh::routing::runner::RunnerSnapshot>,
-    >(16);
+    let (aggregator_tx, _aggregator_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(16);
 
     // 3-node ring: A <-> B <-> C <-> A. Inject at A twice; B and C should
     // each see it exactly once (verified by the cache state on A, B, C).
@@ -470,7 +470,9 @@ async fn revocation_rate_limit_caps_per_source() {
 
     let top_seed = [0x3B; 32];
     let clock = FixedClock::new(1_700_000_000_000);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xCAFE_F00D)));
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        0xCAFE_F00D,
+    )));
 
     let (aggregator_tx, _aggregator_rx) =
         mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(16);

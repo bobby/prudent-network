@@ -16,8 +16,8 @@ use prudent_core::identity::PubkeyThumbprint;
 
 use super::types::{
     BootstrapError, BootstrapList, BootstrapPeer, SignedBootstrapList, MAX_ADDRESSES_PER_PEER,
-    MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN,
-    MAX_SIGNED_BOOTSTRAP_CHAIN_LEN, MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
+    MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN, MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
+    MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
 use prudent_core::codec::cose::HybridEnvelope44;
 
@@ -132,9 +132,9 @@ impl SignedBootstrapList {
         };
 
         let version: u64 = extract_u64(&map, "v")?;
-        let version: u8 = version.try_into().map_err(|_| {
-            BootstrapError::Decode(format!("signed v {version} out of u8 range"))
-        })?;
+        let version: u8 = version
+            .try_into()
+            .map_err(|_| BootstrapError::Decode(format!("signed v {version} out of u8 range")))?;
 
         let envelope_bs: ByteString = map
             .extract::<&str, ByteString>("envelope")
@@ -547,7 +547,10 @@ mod signed_tests {
     fn signed_decode_rejects_oversize_body() {
         let huge = vec![0u8; MAX_SIGNED_BOOTSTRAP_LIST_BYTES + 1];
         let err = SignedBootstrapList::decode(&huge).unwrap_err();
-        assert!(matches!(err, BootstrapError::SignedTooLarge(_)), "got {err:?}");
+        assert!(
+            matches!(err, BootstrapError::SignedTooLarge(_)),
+            "got {err:?}"
+        );
     }
 
     #[test]
@@ -561,6 +564,9 @@ mod signed_tests {
                 .collect(),
         };
         let err = signed.validate().unwrap_err();
-        assert!(matches!(err, BootstrapError::ChainTooLong(_)), "got {err:?}");
+        assert!(
+            matches!(err, BootstrapError::ChainTooLong(_)),
+            "got {err:?}"
+        );
     }
 }

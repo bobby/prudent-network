@@ -176,7 +176,10 @@ impl RevocationMutation {
     /// `mutation_id` automatically via [`mutation_id_for`].
     pub fn new(body_cbor: Vec<u8>) -> Self {
         let mutation_id = mutation_id_for(&body_cbor);
-        Self { body_cbor, mutation_id }
+        Self {
+            body_cbor,
+            mutation_id,
+        }
     }
 
     /// dCBOR-encode this mutation into bytes suitable for framing as tag `0x04`.
@@ -200,8 +203,7 @@ impl RevocationMutation {
                 max: MAX_REVOCATION_MUTATION_BYTES,
             });
         }
-        let cbor = CBOR::try_from_data(bytes)
-            .map_err(|e| RevocationError::Codec(e.to_string()))?;
+        let cbor = CBOR::try_from_data(bytes).map_err(|e| RevocationError::Codec(e.to_string()))?;
         let map = match cbor.into_case() {
             CBORCase::Map(m) => m,
             _ => {
@@ -235,7 +237,10 @@ impl RevocationMutation {
             return Err(RevocationError::MutationIdMismatch);
         }
 
-        Ok(Self { body_cbor, mutation_id })
+        Ok(Self {
+            body_cbor,
+            mutation_id,
+        })
     }
 }
 
@@ -250,7 +255,9 @@ fn bstr_from_map(map: &dcbor::Map, key: u64, field: &str) -> Result<Vec<u8>, Rev
             CBORCase::ByteString(b) => Ok(Vec::from(b)),
             _ => Err(RevocationError::Codec(format!("{field}: expected bstr"))),
         },
-        None => Err(RevocationError::Codec(format!("{field}: missing key {key}"))),
+        None => Err(RevocationError::Codec(format!(
+            "{field}: missing key {key}"
+        ))),
     }
 }
 
@@ -386,9 +393,7 @@ pub enum RevocationError {
     MutationIdMismatch,
 
     /// The frame body exceeded [`MAX_REVOCATION_MUTATION_BYTES`] (L7).
-    #[error(
-        "RevocationMutation body size {size} exceeds L7 cap {max}"
-    )]
+    #[error("RevocationMutation body size {size} exceeds L7 cap {max}")]
     BodyTooLarge { size: usize, max: usize },
 }
 

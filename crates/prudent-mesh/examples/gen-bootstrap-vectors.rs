@@ -32,7 +32,7 @@
 //! - **What this vector locks (L5):** the dCBOR encoding of the
 //!   `SignedBootstrapList` wrapper + the inner `BootstrapList` payload
 //!   + the L25 signing-input contract that signer and verifier share
-//!   (`bootstrap_list_signing_input`).
+//!     (`bootstrap_list_signing_input`).
 //! - **What it does NOT lock:** the admission-Verifier 8-step pipeline
 //!   on the signer credential — that's covered by
 //!   `crates/prudent-mesh/tests/bootstrap_signature.rs` which already

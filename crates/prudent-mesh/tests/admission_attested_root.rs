@@ -155,10 +155,11 @@ async fn await_convergence(
 async fn v1_sybil_wins_lex_min() {
     let top_seed = [0xAD; 32];
     let clock = FixedClock::new(1_700_000_000_000);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xAD_AD_AD_AD)));
-    let (aggregator_tx, mut aggregator_rx) = mpsc::channel::<
-        TickReport<prudent_mesh::routing::runner::RunnerSnapshot>,
-    >(N * 16);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        0xAD_AD_AD_AD,
+    )));
+    let (aggregator_tx, mut aggregator_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(N * 16);
     let drain = tokio::spawn(async move { while aggregator_rx.recv().await.is_some() {} });
 
     let nodes: Vec<Node> = (0..N as u32)
@@ -212,10 +213,11 @@ async fn v1_sybil_wins_lex_min() {
 async fn v2_admin_wins_over_sybil() {
     let top_seed = [0xAD; 32];
     let clock = FixedClock::new(1_700_000_000_000);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xC3_C3_C3_C3)));
-    let (aggregator_tx, mut aggregator_rx) = mpsc::channel::<
-        TickReport<prudent_mesh::routing::runner::RunnerSnapshot>,
-    >(N * 16);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        0xC3_C3_C3_C3,
+    )));
+    let (aggregator_tx, mut aggregator_rx) =
+        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(N * 16);
     let drain = tokio::spawn(async move { while aggregator_rx.recv().await.is_some() {} });
 
     let nodes: Vec<Node> = (0..N as u32)
@@ -237,8 +239,7 @@ async fn v2_admin_wins_over_sybil() {
     let thumbs: Vec<PubkeyThumbprint> = nodes.iter().map(|n| n.thumb).collect();
     let lex_min = *thumbs.iter().min().expect("non-empty");
 
-    let v1_converged =
-        await_convergence(&nodes, lex_min, &clock, Duration::from_secs(15)).await;
+    let v1_converged = await_convergence(&nodes, lex_min, &clock, Duration::from_secs(15)).await;
     assert!(v1_converged, "V2 test: V1 baseline convergence failed");
 
     // Designate the LEX-MAX node as admin — guaranteed to lose in V1.
@@ -276,7 +277,11 @@ async fn v2_admin_wins_over_sybil() {
          (lex_min was {lex_min:?}); snapshots: {:?}",
         nodes
             .iter()
-            .map(|n| n.actor.snapshot().elected_root.map(|r| r.root_pubkey_thumbprint))
+            .map(|n| n
+                .actor
+                .snapshot()
+                .elected_root
+                .map(|r| r.root_pubkey_thumbprint))
             .collect::<Vec<_>>()
     );
 

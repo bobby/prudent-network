@@ -479,7 +479,10 @@ async fn handle_engine_output(
         }
         AemOutput::DisconnectPeer { peer } => {
             // See ROADMAP §4.3 OPEN row above — same v1 follow-up.
-            tracing::warn!(?peer, "aem runner: peer disconnect requested (v1 follow-up)");
+            tracing::warn!(
+                ?peer,
+                "aem runner: peer disconnect requested (v1 follow-up)"
+            );
         }
         AemOutput::Rejected(ref rej) => {
             tracing::trace!(?rej, "aem runner: engine rejected input");

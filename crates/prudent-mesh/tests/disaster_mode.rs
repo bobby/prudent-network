@@ -78,7 +78,11 @@ impl Party {
         let (typed, secrets) = derive_keyset_from_seed([seed; 32]);
         let keyset_bytes = KeySetBytes::from(&typed);
         let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        Self { did, keyset_bytes, secrets: Arc::new(secrets) }
+        Self {
+            did,
+            keyset_bytes,
+            secrets: Arc::new(secrets),
+        }
     }
 }
 
@@ -95,7 +99,12 @@ fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
         log_id: [LOG_BYTE; 32],
         log_index: 0,
         merkle_path: vec![],
-        sth_ref: SthRef { tree_size: 1, root_hash: leaf, timestamp: NOW_MS, sig: vec![] },
+        sth_ref: SthRef {
+            tree_size: 1,
+            root_hash: leaf,
+            timestamp: NOW_MS,
+            sig: vec![],
+        },
     };
     (leaf, proof)
 }
@@ -127,8 +136,10 @@ fn build_vc_envelope(
     caps: ScopeSet,
     bucket_index: u32,
 ) -> HybridEnvelope44 {
-    let subject_thumb =
-        subject.keyset_bytes.thumbprint().expect("keyset_bytes has canonical lengths");
+    let subject_thumb = subject
+        .keyset_bytes
+        .thumbprint()
+        .expect("keyset_bytes has canonical lengths");
     let (_root, proof) = one_leaf_proof(vc_id);
     let vc = MemberVC {
         vc_id: *vc_id,
@@ -146,7 +157,10 @@ fn build_vc_envelope(
     let digest = prudent_core::credentials::member_vc_signing_input(&payload);
     let sig = sign_hybrid_44(&issuer.secrets.ed25519, &issuer.secrets.mldsa, &digest);
     // (secrets is Arc<SecretKeyBundle>; deref is automatic for field access)
-    HybridEnvelope44 { payload, signature: sig }
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
 }
 
 fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) -> CachedSnapshot {
@@ -167,9 +181,12 @@ fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) 
 }
 
 fn build_verifier_from_snapshot(issuer: &Party, snap: &CachedSnapshot) -> Arc<Verifier> {
-    let trusted_roots =
-        vec![TrustedRoot { site: issuer.did.clone(), root_pubkeys: issuer.keyset_bytes.clone() }];
-    snap.build_verifier(trusted_roots, log_id()).expect("snapshot within caps")
+    let trusted_roots = vec![TrustedRoot {
+        site: issuer.did.clone(),
+        root_pubkeys: issuer.keyset_bytes.clone(),
+    }];
+    snap.build_verifier(trusted_roots, log_id())
+        .expect("snapshot within caps")
 }
 
 // ── CachedSnapshot validity ────────────────────────────────────────────────
@@ -178,8 +195,11 @@ fn build_verifier_from_snapshot(issuer: &Party, snap: &CachedSnapshot) -> Arc<Ve
 /// expired 1 ms later. (30-day window per `ADMISSION.md §14`.)
 #[test]
 fn cached_snapshot_validity_window() {
-    let snap =
-        CachedSnapshot { captured_at_ms: NOW_MS, status_buckets: vec![], rekor_sth: None };
+    let snap = CachedSnapshot {
+        captured_at_ms: NOW_MS,
+        status_buckets: vec![],
+        rekor_sth: None,
+    };
 
     assert!(snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS));
     assert!(!snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS + 1));
@@ -278,10 +298,23 @@ async fn enter_exit_disaster_mode_metrics() {
 
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
-    assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 0);
-    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestions_completed_total(),
+        0
+    );
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestion_failures_total(),
+        0
+    );
 
-    node.runner().enter_disaster_mode(NOW_MS).await.expect("enter ok");
+    node.runner()
+        .enter_disaster_mode(NOW_MS)
+        .await
+        .expect("enter ok");
     assert!(node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 1);
     assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS));
@@ -290,8 +323,18 @@ async fn enter_exit_disaster_mode_metrics() {
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     // Unconditional exit: no submitter → counter stays 0.
-    assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 0);
-    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestions_completed_total(),
+        0
+    );
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestion_failures_total(),
+        0
+    );
 
     node.shutdown().await;
     drop(agg_tx);
@@ -334,12 +377,28 @@ async fn exit_with_batch_submits_retroactively() {
     // Build a disaster batch via DisasterIssuer (1-of-1 quorum).
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
 
-    node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+    node.runner()
+        .exit_disaster_mode_with_batch(Some(&envelope))
+        .await;
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
-    assert_eq!(node.runner().metrics().retroactive_ingestions_completed_total(), 1);
-    assert_eq!(node.runner().metrics().retroactive_ingestion_failures_total(), 0);
-    assert_eq!(submitter.len(), 1, "submitter must have received exactly one batch");
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestions_completed_total(),
+        1
+    );
+    assert_eq!(
+        node.runner()
+            .metrics()
+            .retroactive_ingestion_failures_total(),
+        0
+    );
+    assert_eq!(
+        submitter.len(),
+        1,
+        "submitter must have received exactly one batch"
+    );
     // Content check: the submitter received the exact envelope payload we built.
     let receipts = submitter.receipts();
     assert_eq!(
@@ -377,7 +436,9 @@ fn build_minimal_disaster_batch(issuer: &Party, now_ms: u64) -> HybridEnvelope44
         Arc::clone(&log),
     );
     let round_id = [0xD4u8; 8];
-    disaster_issuer.open_round(round_id, now_ms, vec![]).expect("open round");
+    disaster_issuer
+        .open_round(round_id, now_ms, vec![])
+        .expect("open round");
 
     // Issue one credential to a subject.
     let (subject_typed, _) = derive_keyset_from_seed([0xD5u8; 32]);
@@ -402,13 +463,24 @@ fn build_minimal_disaster_batch(issuer: &Party, now_ms: u64) -> HybridEnvelope44
     let signing_input = officer_signing_input(&auth_for_signing);
     let officer_sig_bytes =
         prudent_core::crypto::primitives::sign_ed25519(&officer_secrets.ed25519, &signing_input);
-    let officer_sig =
-        OfficerSig { officer_id: "test-officer".to_string(), ed25519_sig: officer_sig_bytes };
+    let officer_sig = OfficerSig {
+        officer_id: "test-officer".to_string(),
+        ed25519_sig: officer_sig_bytes,
+    };
 
     disaster_issuer
-        .record_issuance(issuance_id, target, vec![officer_sig], now_ms, vec![], now_ms)
+        .record_issuance(
+            issuance_id,
+            target,
+            vec![officer_sig],
+            now_ms,
+            vec![],
+            now_ms,
+        )
         .expect("record issuance");
-    disaster_issuer.close_round(now_ms + 1_000, vec![]).expect("close round");
+    disaster_issuer
+        .close_round(now_ms + 1_000, vec![])
+        .expect("close round");
 
     let (_batch, envelope) =
         build_batch(&*log, issuer.did.clone(), &issuer.secrets).expect("build batch");
@@ -434,7 +506,9 @@ async fn seven_day_partition_and_24h_recovery() {
     const ONE_DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
     let clock = FixedClock::new(NOW_MS);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0x7D_7D_7D)));
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(
+        0x7D_7D_7D,
+    )));
     let (agg_tx, mut agg_rx) =
         mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(N * 16);
     let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
@@ -451,11 +525,21 @@ async fn seven_day_partition_and_24h_recovery() {
         let self_thumb = nodes[i].self_thumb();
         nodes[i]
             .transport()
-            .wire_link(next_thumb, nodes[next].mailbox_tx(), LinkKind::Loopback, params.clone())
+            .wire_link(
+                next_thumb,
+                nodes[next].mailbox_tx(),
+                LinkKind::Loopback,
+                params.clone(),
+            )
             .await;
         nodes[next]
             .transport()
-            .wire_link(self_thumb, nodes[i].mailbox_tx(), LinkKind::Loopback, params.clone())
+            .wire_link(
+                self_thumb,
+                nodes[i].mailbox_tx(),
+                LinkKind::Loopback,
+                params.clone(),
+            )
             .await;
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -470,8 +554,9 @@ async fn seven_day_partition_and_24h_recovery() {
     let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
 
     // ── Phase 2: all nodes enter disaster mode ─────────────────────────
-    let submitters: Vec<Arc<InMemoryBatchSubmitter>> =
-        (0..N).map(|_| Arc::new(InMemoryBatchSubmitter::new())).collect();
+    let submitters: Vec<Arc<InMemoryBatchSubmitter>> = (0..N)
+        .map(|_| Arc::new(InMemoryBatchSubmitter::new()))
+        .collect();
 
     for (i, node) in nodes.iter().enumerate() {
         let verifier = build_verifier_from_snapshot(&issuer, &snap);
@@ -490,15 +575,16 @@ async fn seven_day_partition_and_24h_recovery() {
     }
 
     // ── Phase 3: issue one disaster credential ─────────────────────────
-    let envelope =
-        build_minimal_disaster_batch(&issuer, NOW_MS + SEVEN_DAYS_MS);
+    let envelope = build_minimal_disaster_batch(&issuer, NOW_MS + SEVEN_DAYS_MS);
 
     // ── Phase 4: 24-hour recovery ──────────────────────────────────────
     clock.advance(ONE_DAY_MS);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     for node in &nodes {
-        node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+        node.runner()
+            .exit_disaster_mode_with_batch(Some(&envelope))
+            .await;
     }
 
     // ── Assertions ────────────────────────────────────────────────────
@@ -513,16 +599,24 @@ async fn seven_day_partition_and_24h_recovery() {
             "node {i}: disaster_mode_active gauge must be 0 after recovery",
         );
         assert_eq!(
-            node.runner().metrics().retroactive_ingestions_completed_total(),
+            node.runner()
+                .metrics()
+                .retroactive_ingestions_completed_total(),
             1,
             "node {i}: retroactive_ingestions_completed must be 1 after recovery",
         );
         assert_eq!(
-            node.runner().metrics().retroactive_ingestion_failures_total(),
+            node.runner()
+                .metrics()
+                .retroactive_ingestion_failures_total(),
             0,
             "node {i}: retroactive_ingestion_failures must remain 0 on the success path",
         );
-        assert_eq!(submitters[i].len(), 1, "node {i}: submitter must have received one batch");
+        assert_eq!(
+            submitters[i].len(),
+            1,
+            "node {i}: submitter must have received one batch"
+        );
     }
 
     // Routing must be intact — the routing plane is independent of the
@@ -567,7 +661,10 @@ impl BatchSubmitter for FailingBatchSubmitter {
 #[test]
 fn build_verifier_rejects_oversized_snapshot() {
     let issuer = Party::from_seed(0xE0, "oversize-issuer.example");
-    let bucket = CachedStatusBucket { url: BUCKET_URL.to_string(), bucket: make_bucket(&issuer.did) };
+    let bucket = CachedStatusBucket {
+        url: BUCKET_URL.to_string(),
+        bucket: make_bucket(&issuer.did),
+    };
     let snap = CachedSnapshot {
         captured_at_ms: NOW_MS,
         status_buckets: (0..MAX_CACHED_STATUS_BUCKETS + 1)
@@ -576,8 +673,10 @@ fn build_verifier_rejects_oversized_snapshot() {
         rekor_sth: None,
     };
 
-    let trusted_roots =
-        vec![TrustedRoot { site: issuer.did.clone(), root_pubkeys: issuer.keyset_bytes.clone() }];
+    let trusted_roots = vec![TrustedRoot {
+        site: issuer.did.clone(),
+        root_pubkeys: issuer.keyset_bytes.clone(),
+    }];
     let result = snap.build_verifier(trusted_roots, log_id()).map(|_| ());
     let err = result.expect_err("must reject");
     match err {
@@ -703,7 +802,10 @@ async fn re_entry_is_rejected() {
     let node = spawn_test_node(0xE3, &clock, nonce_rng, agg_tx.clone());
 
     // First enter: succeeds.
-    node.runner().enter_disaster_mode(NOW_MS).await.expect("first enter");
+    node.runner()
+        .enter_disaster_mode(NOW_MS)
+        .await
+        .expect("first enter");
     assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS));
 
     // Second unconditional enter: rejected. entered_at_ms preserved.
@@ -749,8 +851,14 @@ async fn re_entry_is_rejected() {
 
     // Exit and re-enter must now succeed.
     node.runner().exit_disaster_mode().await;
-    node.runner().enter_disaster_mode(NOW_MS + 20_000).await.expect("re-enter after exit");
-    assert_eq!(node.runner().disaster_entered_at_ms().await, Some(NOW_MS + 20_000));
+    node.runner()
+        .enter_disaster_mode(NOW_MS + 20_000)
+        .await
+        .expect("re-enter after exit");
+    assert_eq!(
+        node.runner().disaster_entered_at_ms().await,
+        Some(NOW_MS + 20_000)
+    );
     node.runner().exit_disaster_mode().await;
 
     node.shutdown().await;
@@ -788,17 +896,23 @@ async fn exit_with_failing_submitter_bumps_failure_counter() {
         .expect("enter ok");
 
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
-    node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+    node.runner()
+        .exit_disaster_mode_with_batch(Some(&envelope))
+        .await;
 
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     assert_eq!(
-        node.runner().metrics().retroactive_ingestions_completed_total(),
+        node.runner()
+            .metrics()
+            .retroactive_ingestions_completed_total(),
         0,
         "success counter must NOT advance on submitter Err",
     );
     assert_eq!(
-        node.runner().metrics().retroactive_ingestion_failures_total(),
+        node.runner()
+            .metrics()
+            .retroactive_ingestion_failures_total(),
         1,
         "failure counter must bump on submitter Err (L11)",
     );
@@ -842,11 +956,16 @@ async fn unconditional_exit_drops_stored_submitter() {
     assert!(!node.runner().is_disaster_mode_active().await);
 
     // Re-enter unconditionally (no submitter).
-    node.runner().enter_disaster_mode(NOW_MS + 1_000).await.expect("re-enter");
+    node.runner()
+        .enter_disaster_mode(NOW_MS + 1_000)
+        .await
+        .expect("re-enter");
 
     // exit_with_batch with an envelope must NOT fire the previously-leaked submitter.
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
-    node.runner().exit_disaster_mode_with_batch(Some(&envelope)).await;
+    node.runner()
+        .exit_disaster_mode_with_batch(Some(&envelope))
+        .await;
 
     assert_eq!(
         leaked.len(),
@@ -854,11 +973,15 @@ async fn unconditional_exit_drops_stored_submitter() {
         "submitter stored in the prior enter_with_config must have been dropped by unconditional exit",
     );
     assert_eq!(
-        node.runner().metrics().retroactive_ingestions_completed_total(),
+        node.runner()
+            .metrics()
+            .retroactive_ingestions_completed_total(),
         0,
     );
     assert_eq!(
-        node.runner().metrics().retroactive_ingestion_failures_total(),
+        node.runner()
+            .metrics()
+            .retroactive_ingestion_failures_total(),
         0,
     );
 

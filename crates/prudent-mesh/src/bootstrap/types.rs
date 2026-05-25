@@ -121,16 +121,12 @@ pub enum BootstrapError {
 
     /// Encoded [`SignedBootstrapList`] exceeded
     /// [`MAX_SIGNED_BOOTSTRAP_LIST_BYTES`] (ADR-0064, L7).
-    #[error(
-        "signed bootstrap list exceeds {MAX_SIGNED_BOOTSTRAP_LIST_BYTES} bytes: {0}"
-    )]
+    #[error("signed bootstrap list exceeds {MAX_SIGNED_BOOTSTRAP_LIST_BYTES} bytes: {0}")]
     SignedTooLarge(usize),
 
     /// [`SignedBootstrapList::chain`] exceeded
     /// [`MAX_SIGNED_BOOTSTRAP_CHAIN_LEN`] (ADR-0064, L7).
-    #[error(
-        "signed bootstrap chain too long: {0} > {MAX_SIGNED_BOOTSTRAP_CHAIN_LEN}"
-    )]
+    #[error("signed bootstrap chain too long: {0} > {MAX_SIGNED_BOOTSTRAP_CHAIN_LEN}")]
     ChainTooLong(usize),
 }
 
@@ -244,9 +240,7 @@ pub const BOOTSTRAP_LIST_DOMAIN_TAG: &[u8] = b"prudent-bootstrap-list-v1\0";
 /// than computing their own framing — drift between the two would break
 /// every signed list silently.
 pub fn bootstrap_list_signing_input(payload_bytes: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(
-        BOOTSTRAP_LIST_DOMAIN_TAG.len() + 8 + payload_bytes.len(),
-    );
+    let mut buf = Vec::with_capacity(BOOTSTRAP_LIST_DOMAIN_TAG.len() + 8 + payload_bytes.len());
     buf.extend_from_slice(BOOTSTRAP_LIST_DOMAIN_TAG);
     buf.extend_from_slice(&(payload_bytes.len() as u64).to_be_bytes());
     buf.extend_from_slice(payload_bytes);

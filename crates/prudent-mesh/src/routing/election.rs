@@ -1136,13 +1136,24 @@ mod tests {
         s.set_mode(ElectionMode::V2AdmissionAttested);
 
         let (unauthorized_thumb, unauthorized_kb) = keyset(0x10);
-        let a = ann((unauthorized_thumb, unauthorized_kb), 1, 1_000_000, [0xAB; 16]);
+        let a = ann(
+            (unauthorized_thumb, unauthorized_kb),
+            1,
+            1_000_000,
+            [0xAB; 16],
+        );
         let out = step_root_ann(&mut s, &a, 1_000_000);
         assert!(
-            matches!(out, ElectionOutput::Rejected(ElectionRejection::NotAuthorizedRoot)),
+            matches!(
+                out,
+                ElectionOutput::Rejected(ElectionRejection::NotAuthorizedRoot)
+            ),
             "V2 should reject unauthorized candidate; got {out:?}",
         );
-        assert!(s.current_root().is_none(), "unauthorized root must not be installed");
+        assert!(
+            s.current_root().is_none(),
+            "unauthorized root must not be installed"
+        );
     }
 
     /// V2 mode: an announcement from a thumbprint in `authorized_roots` is
@@ -1184,7 +1195,11 @@ mod tests {
         // Tick past ROOT_TIMEOUT_MS from t=0 (no prior root installed).
         let now = ROOT_TIMEOUT_MS + 5_000;
         let out = s.step(
-            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCC; 16] } },
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xCC; 16],
+                },
+            },
             now,
         );
         assert!(
@@ -1292,12 +1307,19 @@ mod tests {
         // Authorize self, then cutover to V2 — clears stale Sybil.
         s.add_authorized_root(me.0);
         s.set_mode(ElectionMode::V2AdmissionAttested);
-        assert!(s.current_root().is_none(), "set_mode(V2) should have cleared stale root");
+        assert!(
+            s.current_root().is_none(),
+            "set_mode(V2) should have cleared stale root"
+        );
 
         // Next tick: authorized self must self-elect (the recovery
         // path), not return NoChange.
         let out = s.step(
-            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xCD; 16],
+                },
+            },
             1_001_000,
         );
         match out {
@@ -1330,7 +1352,11 @@ mod tests {
 
         // Unauthorized self on empty state must NoChange.
         let out = s.step(
-            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xCD; 16],
+                },
+            },
             1_001_000,
         );
         assert!(
@@ -1349,7 +1375,11 @@ mod tests {
         // V1 default. No current root.
         assert!(s.current_root().is_none());
         let out = s.step(
-            ElectionInput::Tick { nonce: NonceMaterial { epoch_id: [0xCD; 16] } },
+            ElectionInput::Tick {
+                nonce: NonceMaterial {
+                    epoch_id: [0xCD; 16],
+                },
+            },
             ROOT_TIMEOUT_MS + 5_000,
         );
         assert!(

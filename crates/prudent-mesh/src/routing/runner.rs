@@ -1070,9 +1070,7 @@ impl TreeRunner {
         // exit path's "handle present, prior absent" branch declines the
         // restore and bumps the dedicated declined counter.
         if s.pre_disaster_trust_mode.is_some() && s.endpoint_trust_mode.is_some() {
-            return Err(
-                crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden,
-            );
+            return Err(crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden);
         }
         s.endpoint_trust_mode = handle;
         Ok(())

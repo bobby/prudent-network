@@ -234,9 +234,7 @@ async fn admission_fetch_loop(
                 }
             }
             Err(e) => {
-                tracing::warn!(
-                    "admission-served bootstrap fetch failed for {site_did_uri}: {e}"
-                );
+                tracing::warn!("admission-served bootstrap fetch failed for {site_did_uri}: {e}");
             }
         }
         tokio::time::sleep(fetch_interval).await;

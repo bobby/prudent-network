@@ -130,7 +130,9 @@ impl std::fmt::Debug for TrustMode {
                 .field("required_scope", required_scope)
                 .finish_non_exhaustive(),
             #[cfg(feature = "admission-trust")]
-            TrustMode::Disaster { cached_snapshot, .. } => f
+            TrustMode::Disaster {
+                cached_snapshot, ..
+            } => f
                 .debug_struct("TrustMode::Disaster")
                 .field("captured_at_ms", &cached_snapshot.captured_at_ms)
                 .finish_non_exhaustive(),
