@@ -9,6 +9,7 @@
 //! | `0x01` | canonical-encoded `HybridEnvelope44(RootAnnouncement)` | Control |
 //! | `0x02` | canonical-encoded `HybridEnvelope44(PeerAdvertisement)` | Control |
 //! | `0x03` | raw IPv6 datagram bytes | Data |
+//! | `0x04` | dCBOR-encoded `RevocationMutation` body | Control (Phase 3B) |
 //!
 //! Other leading-byte values are RESERVED and MUST be dropped on
 //! receipt with an L11-visible counter (`mesh_inter_peer_frame_unknown_tag_total`).
@@ -37,6 +38,9 @@ pub const TAG_PEER_ADVERTISEMENT: u8 = 0x02;
 /// Tag for an inter-peer encapsulated IPv6 data frame.
 pub const TAG_DATA: u8 = 0x03;
 
+/// Tag for an inter-peer `RevocationMutation` control frame (Phase 3B, ADR-0060).
+pub const TAG_REVOCATION_MUTATION: u8 = 0x04;
+
 /// IPv6 header minimum size (RFC 8200 §3) — any data frame whose
 /// body is shorter than this is malformed.
 pub const IPV6_HEADER_MIN_LEN: usize = 40;
@@ -62,6 +66,8 @@ pub enum InterPeerDatagram<'a> {
     PeerAdvertisement(&'a [u8]),
     /// Data: an encapsulated IPv6 datagram.
     Data(&'a [u8]),
+    /// Control: a dCBOR-encoded `RevocationMutation` body (Phase 3B, ADR-0060).
+    RevocationMutation(&'a [u8]),
 }
 
 /// Errors returned by [`decode_frame`] (L11).
@@ -74,7 +80,7 @@ pub enum FramingError {
     Empty,
 
     /// The leading tag byte is in the RESERVED range
-    /// (`0x00`, `0x04..=0xFF`). Receivers MUST drop and bump the
+    /// (`0x00`, `0x05..=0xFF`). Receivers MUST drop and bump the
     /// `unknown_tag` counter per `MESH_ROUTING §4.1`.
     #[error(
         "unknown inter-peer datagram tag 0x{tag:02x} — RESERVED for future protocol additions"
@@ -105,6 +111,16 @@ pub fn encode_root_announcement_frame(envelope_bytes: &[u8]) -> Result<Vec<u8>, 
 /// `HybridEnvelope44(PeerAdvertisement)` body.
 pub fn encode_peer_advertisement_frame(envelope_bytes: &[u8]) -> Result<Vec<u8>, FramingError> {
     encode_tagged_frame(TAG_PEER_ADVERTISEMENT, envelope_bytes)
+}
+
+/// Encode a control frame containing a dCBOR-encoded
+/// `RevocationMutation` body (Phase 3B, ADR-0060).
+///
+/// The body is the canonical dCBOR encoding produced by
+/// `prudent_mesh::trust::revocation::RevocationMutation::encode_dcbor`.
+/// The framing layer treats it as opaque bytes.
+pub fn encode_revocation_mutation_frame(body: &[u8]) -> Result<Vec<u8>, FramingError> {
+    encode_tagged_frame(TAG_REVOCATION_MUTATION, body)
 }
 
 /// Encode a data frame containing an encapsulated IPv6 datagram.
@@ -159,6 +175,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InterPeerDatagram<'_>, FramingError>
             }
             Ok(InterPeerDatagram::Data(body))
         }
+        TAG_REVOCATION_MUTATION => Ok(InterPeerDatagram::RevocationMutation(body)),
         unknown => Err(FramingError::UnknownTag { tag: unknown }),
     }
 }
@@ -221,8 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tag_above_data_rejected() {
-        for tag in [0x04u8, 0x10, 0x42, 0xFE, 0xFF] {
+    fn unknown_tag_above_revocation_mutation_rejected() {
+        for tag in [0x05u8, 0x10, 0x42, 0xFE, 0xFF] {
             let bytes = [tag];
             assert_eq!(
                 decode_frame(&bytes),
@@ -230,6 +247,16 @@ mod tests {
                 "tag 0x{tag:02x} must be RESERVED",
             );
         }
+    }
+
+    #[test]
+    fn revocation_mutation_frame_round_trips() {
+        let body = vec![0xCC; 64];
+        let bytes = encode_revocation_mutation_frame(&body).unwrap();
+        assert_eq!(bytes[0], TAG_REVOCATION_MUTATION);
+        assert_eq!(&bytes[1..], &body[..]);
+        let decoded = decode_frame(&bytes).unwrap();
+        assert_eq!(decoded, InterPeerDatagram::RevocationMutation(&body));
     }
 
     #[test]

@@ -222,6 +222,13 @@ impl PeerConnection {
                     let body_bytes = bytes.slice_ref(body);
                     Ok(Some(ReceivedFrame::Data(body_bytes)))
                 }
+                Ok(InterPeerDatagram::RevocationMutation(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::RevocationMutation);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::RevocationMutation(body_bytes)))
+                }
                 Err(prudent_core::routing::framing::FramingError::UnknownTag { tag }) => {
                     self.endpoint.metrics().inc_inter_peer_frame_unknown_tag();
                     Err(QuicError::Framing(
@@ -249,6 +256,11 @@ pub enum ReceivedFrame {
     RootAnnouncement(Bytes),
     PeerAdvertisement(Bytes),
     Data(Bytes),
+    /// Phase 3B (ADR-0060): dCBOR-encoded `RevocationMutation` body.
+    /// The QUIC receive path passes this to the runner's mailbox after
+    /// optionally calling the admission `Verifier` (not yet wired in
+    /// Phase 3B; wired in Phase 3B production integration).
+    RevocationMutation(Bytes),
 }
 
 impl ReceivedFrame {
@@ -258,21 +270,27 @@ impl ReceivedFrame {
             Self::RootAnnouncement(_) => FrameKind::RootAnnouncement,
             Self::PeerAdvertisement(_) => FrameKind::PeerAdvertisement,
             Self::Data(_) => FrameKind::Data,
+            Self::RevocationMutation(_) => FrameKind::RevocationMutation,
         }
     }
 
-    /// Borrow the inner body bytes (already-stripped of the leading
-    /// tag).
+    /// Borrow the inner body bytes (already-stripped of the leading tag).
     pub fn body(&self) -> &[u8] {
         match self {
-            Self::RootAnnouncement(b) | Self::PeerAdvertisement(b) | Self::Data(b) => b,
+            Self::RootAnnouncement(b)
+            | Self::PeerAdvertisement(b)
+            | Self::Data(b)
+            | Self::RevocationMutation(b) => b,
         }
     }
 
     /// Consume into the owned body bytes.
     pub fn into_body(self) -> Bytes {
         match self {
-            Self::RootAnnouncement(b) | Self::PeerAdvertisement(b) | Self::Data(b) => b,
+            Self::RootAnnouncement(b)
+            | Self::PeerAdvertisement(b)
+            | Self::Data(b)
+            | Self::RevocationMutation(b) => b,
         }
     }
 }

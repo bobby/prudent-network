@@ -41,12 +41,14 @@ pub enum RootAnnouncementRejectionKind {
 /// QUIC datagram counters (Phase 2C.4, ADR-0051). Mirrors the
 /// leading-byte tags in [`prudent_core::routing::framing`]
 /// (ADR-0048): `0x01` RootAnnouncement / `0x02` PeerAdvertisement /
-/// `0x03` Data.
+/// `0x03` Data / `0x04` RevocationMutation (Phase 3B, ADR-0060).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     RootAnnouncement,
     PeerAdvertisement,
     Data,
+    /// Phase 3B (ADR-0060): admission-layer revocation mutation floods.
+    RevocationMutation,
 }
 
 /// Operator-metrics registry for `prudent-mesh`.
@@ -141,6 +143,10 @@ pub struct MeshMetrics {
     inter_peer_frame_peer_advertisement_sent: AtomicU64,
     /// Outbound `Data` frames.
     inter_peer_frame_data_sent: AtomicU64,
+    /// Inbound `RevocationMutation` frames that decoded successfully (Phase 3B).
+    inter_peer_frame_revocation_mutation_received: AtomicU64,
+    /// Outbound `RevocationMutation` frames (Phase 3B).
+    inter_peer_frame_revocation_mutation_sent: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -405,6 +411,9 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
+            FrameKind::RevocationMutation => {
+                &self.inter_peer_frame_revocation_mutation_received
+            }
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -414,6 +423,7 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_sent,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
             FrameKind::Data => &self.inter_peer_frame_data_sent,
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -590,6 +600,9 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
+            FrameKind::RevocationMutation => {
+                &self.inter_peer_frame_revocation_mutation_received
+            }
         };
         counter.load(Ordering::Relaxed)
     }
@@ -598,6 +611,7 @@ impl MeshMetrics {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_sent,
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
             FrameKind::Data => &self.inter_peer_frame_data_sent,
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
         };
         counter.load(Ordering::Relaxed)
     }

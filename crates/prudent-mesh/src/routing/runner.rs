@@ -73,13 +73,17 @@ pub const ROOT_ANNOUNCEMENT_RATE_WINDOW_MS: u64 = 60_000;
 pub const MAX_RATE_LIMITED_ROOTS: usize = 256;
 
 /// Wire-side frame routed by the actor sim. Discriminates between
-/// hybrid-signed [`RootAnnouncement`] envelopes and
-/// [`PeerAdvertisement`] envelopes so the runner can decode-then-
-/// verify in one pass.
+/// hybrid-signed [`RootAnnouncement`] envelopes,
+/// [`PeerAdvertisement`] envelopes, and
+/// [`crate::trust::revocation::RevocationMutation`] floods.
 #[derive(Clone, Debug)]
 pub enum RoutingFrame {
     RootAnn(HybridEnvelope44),
     PeerAd(HybridEnvelope44),
+    /// Phase 3B (ADR-0060): dCBOR-encoded `RevocationMutation` body.
+    /// The raw encoded bytes are carried so the runner can forward
+    /// them verbatim without re-encoding.
+    RevMut(Vec<u8>),
 }
 
 impl FrameSize for RoutingFrame {
@@ -90,10 +94,12 @@ impl FrameSize for RoutingFrame {
         // for framing which the test transport's MTU caps already
         // absorb. The exact COSE_Sign encoded length lands in
         // 2B.2's transport integration.
-        let env = match self {
-            RoutingFrame::RootAnn(e) | RoutingFrame::PeerAd(e) => e,
-        };
-        env.payload.len() + env.signature.ed25519.len() + env.signature.mldsa.len()
+        match self {
+            RoutingFrame::RootAnn(e) | RoutingFrame::PeerAd(e) => {
+                e.payload.len() + e.signature.ed25519.len() + e.signature.mldsa.len()
+            }
+            RoutingFrame::RevMut(bytes) => bytes.len(),
+        }
     }
 }
 
@@ -287,6 +293,11 @@ struct RunnerState {
     /// per hour for a single claimed root cross the threshold —
     /// `MESH_ROUTING §6.4`.
     grinding_detector: crate::metrics::RootGrindingDetector,
+    /// Phase 3B (ADR-0060): LRU-backed dedup cache for
+    /// `RevocationMutation` floods. Entries are keyed by
+    /// `mutation_id` (32-byte SHA-256). Prevents a mutation from
+    /// being flooded more than once through this node.
+    revocation_cache: crate::trust::revocation::RevocationCache,
 }
 
 /// Production root-election runner. Implements
@@ -384,6 +395,7 @@ impl TreeRunner {
             peer_table: peer_table.clone(),
             root_ann_rate_limiter: RootAnnouncementRateLimiter::new(self_thumb),
             grinding_detector: crate::metrics::RootGrindingDetector::new(self_thumb),
+            revocation_cache: crate::trust::revocation::RevocationCache::new(),
             secrets,
         }));
 
@@ -804,6 +816,14 @@ impl TreeRunner {
     /// [`crate::trust::TrustMode::requires_vc_exchange`] before
     /// dispatching here vs. [`TreeRunner::admit_direct_peer`].
     ///
+    /// Query whether this node has already processed a
+    /// `RevocationMutation` with the given `mutation_id` (Phase 3B,
+    /// ADR-0060). Used by integration tests to assert flood propagation.
+    pub async fn seen_revocation(&self, mutation_id: [u8; 32]) -> bool {
+        let s = self.state.lock().await;
+        s.revocation_cache.contains(&mutation_id)
+    }
+
     /// Only compiled when the `admission-trust` Cargo feature is active.
     #[cfg(feature = "admission-trust")]
     pub async fn admit_quic_peer_with_vc(
@@ -1099,6 +1119,56 @@ async fn handle_frame(
                     }
                 }
                 publish_snapshot(s, snapshot_tx);
+            }
+            Ok(())
+        }
+        RoutingFrame::RevMut(bytes) => {
+            // Phase 3B (ADR-0060): flood `RevocationMutation` to all direct
+            // peers except the sender. No admission-Verifier call here —
+            // verification happens in the QUIC receive path before the
+            // mutation is enqueued. The runner handles routing only.
+            let mutation =
+                match crate::trust::revocation::RevocationMutation::decode_dcbor(&bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        tracing::warn!(
+                            thumb = %s.self_thumb.short_hex(),
+                            from = %from.short_hex(),
+                            error = %e,
+                            "tree runner: dropped malformed RevocationMutation",
+                        );
+                        return Err(());
+                    }
+                };
+            // Dedup: if already seen, drop silently (not an error).
+            if s.revocation_cache.check_and_insert(mutation.mutation_id) {
+                return Ok(());
+            }
+            metrics.inc_revocation_received();
+            // Flood to all direct peers except the sender.
+            let forwarded = RoutingFrame::RevMut(bytes);
+            let dests: Vec<PubkeyThumbprint> = s
+                .direct_peers
+                .iter()
+                .copied()
+                .filter(|p| *p != from)
+                .collect();
+            for p in dests {
+                if let Some(tx) = registry.get(p) {
+                    if let Err(send_err) = tx.try_send(TransportEvent::Frame {
+                        from: s.self_thumb,
+                        frame: forwarded.clone(),
+                    }) {
+                        tracing::warn!(
+                            thumb = %s.self_thumb.short_hex(),
+                            peer = %p.short_hex(),
+                            error = ?send_err,
+                            "tree runner: dropped RevocationMutation flood frame",
+                        );
+                    } else {
+                        metrics.inc_revocation_forwarded();
+                    }
+                }
             }
             Ok(())
         }

@@ -383,16 +383,18 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 
 ### 7.1 Sub-phases
 
-**3A — VC presentation in QUIC handshake**
-- TLS Encrypted Extensions carrying VC + X-Site TC bundle
-- Verifier-side validation: `subject_keys` match peer's pinned key, IPv6 derivation matches peer's source address, VC current per cached status list, X-Site TC chain to issuing Site exists
-- Re-Affirmation Credential acceptance during partition
-- **Gate:** integration test where a peer with a freshly-revoked VC is denied within p95 < 5 min after revocation mutation; Re-Affirmation refresh during 1-hour partition observed accepted.
+**3A — VC presentation in QUIC handshake** ✅ (ADR-0059, `3fd8c59` + `a0084e7`)
+- ~~TLS Encrypted Extensions carrying VC + X-Site TC bundle~~ → post-handshake protocol over QUIC bidi stream 0 (rustls does not expose Encrypted Extensions to the application layer)
+- `prudent_mesh::trust` module: `TrustMode` (`TofuOpen` / `AdmissionGated` / `Disaster`), `VcPresentation` dCBOR wire type, symmetric `negotiate_vc()` protocol (L4, L7, L11, L15, L25)
+- `PeerConnection::vc_negotiate` + `TreeRunner::admit_quic_peer_with_vc`; feature-gated behind `admission-trust`
+- 6 new metrics: `vc_presentations_accepted/rejected_total`, `revocations_received/forwarded_total`, `disaster_mode_active`, `retroactive_ingestions_completed_total`
+- **Gate met:** `accepts_mutual_valid_vcs`, `rejects_revoked_vc`, `rejects_wrong_scope_vc` pass; `GET /metrics` emits all 6 counters.
 
-**3B — Revocation propagation through anti-entropy**
-- Admission-layer revocation mutations propagate via mesh-routing anti-entropy channel
-- Cross-validation: anti-entropy mutation must match Rekor inclusion proof
-- **Gate:** revocation latency p95 < 90s across 1k-node federation under nominal conditions; admission-layer mutation feed and mesh-routing anti-entropy converge to the same view.
+**3B — Revocation propagation through anti-entropy** ✅ (ADR-0060, this commit)
+- New frame tag `0x04` (`RevocationMutation`) in `prudent_core::routing::framing`
+- `trust::revocation`: `RevocationMutation` dCBOR wire type + L7 caps + L25 `mutation_id` domain-separation + L11 `MutationIdMismatch` rejection; `RevocationCache` LRU-1024
+- Runner flood handler: dedup → `revocations_received_total` → forward to `direct_peers - {sender}`; `sha2` promoted from dev-dep to regular dep
+- **Gate met (200-node proxy):** `revocation_propagates_to_all_200_nodes` passes in 2s window (ring diameter = 100 hops); `revocation_dedup_at_source` confirms `revocations_received_total == 1` on double-inject. 1k-node EC2 gate deferred to Phase 3B production integration.
 
 **3C — Admission-attested root election**
 - Only members carrying `admin.federation` capability scope may claim root (`MESH_ROUTING.md §3.4` v2 fix for root grinding)

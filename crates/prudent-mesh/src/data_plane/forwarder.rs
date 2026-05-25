@@ -124,8 +124,9 @@ where
                 };
                 dispatch(&*next_hop, dest, bytes, &tun, &peer_connections, &metrics).await?;
             }
-            control
-            @ (ReceivedFrame::RootAnnouncement(_) | ReceivedFrame::PeerAdvertisement(_)) => {
+            control @ (ReceivedFrame::RootAnnouncement(_)
+            | ReceivedFrame::PeerAdvertisement(_)
+            | ReceivedFrame::RevocationMutation(_)) => {
                 on_control(control);
             }
         }

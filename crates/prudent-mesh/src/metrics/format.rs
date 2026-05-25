@@ -219,6 +219,11 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             "PeerAdvertisement-tagged frames (0x02)",
         ),
         (FrameKind::Data, "data", "Data-tagged frames (0x03)"),
+        (
+            FrameKind::RevocationMutation,
+            "revocation_mutation",
+            "RevocationMutation-tagged frames (0x04, Phase 3B)",
+        ),
     ] {
         emit(
             &mut s,
