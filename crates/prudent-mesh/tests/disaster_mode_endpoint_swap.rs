@@ -342,7 +342,8 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
 
     node.runner()
         .attach_endpoint_trust_mode(Some(endpoint.trust_mode_handle()))
-        .await;
+        .await
+        .expect("attach ok");
 
     let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
     let disaster_verifier = build_live_verifier(&issuer, &vc_id);
@@ -474,7 +475,8 @@ async fn unconditional_exit_after_enter_with_config_restores_endpoint() {
     let node = spawn_idle_node(0x22, Arc::clone(&metrics), agg_tx.clone());
     node.runner()
         .attach_endpoint_trust_mode(Some(endpoint.trust_mode_handle()))
-        .await;
+        .await
+        .expect("attach ok");
 
     let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
     let config = DisasterModeConfig {
@@ -561,7 +563,8 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
     alice_node
         .runner()
         .attach_endpoint_trust_mode(Some(alice_ep.trust_mode_handle()))
-        .await;
+        .await
+        .expect("attach ok");
 
     // Flip alice into disaster mode BEFORE the handshake. The disaster
     // verifier is a distinct Arc from the live one; we assert the swap
@@ -679,7 +682,8 @@ async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
     // Late attach.
     node.runner()
         .attach_endpoint_trust_mode(Some(endpoint.trust_mode_handle()))
-        .await;
+        .await
+        .expect("attach ok");
     node.runner().exit_disaster_mode_with_batch(None).await;
 
     // The endpoint must STILL be in AdmissionGated — the runner declined
@@ -689,12 +693,133 @@ async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
         TrustMode::AdmissionGated { .. }
     ));
     assert_eq!(metrics.endpoint_trust_mode_restored_total(), 0);
-    // Enter ran without a handle → +1 skipped on the enter side; exit
-    // ran with a handle but no captured prior → no metric (deliberate;
-    // operator detects via the set/restored imbalance which is 0/0 here
-    // because enter never bumped set_to_disaster either).
+    // Enter ran without a handle → +1 skipped on the enter side. Exit ran
+    // with a handle attached but no captured prior → +1 on the dedicated
+    // restore-declined counter (review follow-up: the (set/restored)
+    // imbalance reads 0/0 here, which would otherwise mask the wiring
+    // fault — the explicit counter is the operator's signal).
     assert_eq!(metrics.endpoint_trust_mode_set_to_disaster_total(), 0);
     assert_eq!(metrics.endpoint_trust_mode_switch_skipped_total(), 1);
+    assert_eq!(metrics.endpoint_trust_mode_restore_declined_total(), 1);
+
+    node.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
+
+/// Phase 3E review follow-up: changing or detaching the attached handle
+/// while a `pre_disaster_trust_mode` is captured must be refused with
+/// `EndpointHandleChangeForbidden`. Allowing the swap would either write
+/// the captured prior to a different endpoint on exit (corrupting it) or
+/// strand the original endpoint in `Disaster` (detach). The runner state
+/// — including the captured prior and the originally-attached handle —
+/// stays intact across the refused attempts so a subsequent exit still
+/// restores the original endpoint correctly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
+    use prudent_mesh::trust::disaster::DisasterModeError;
+
+    let issuer = Party::from_seed(0x10, "issuer.example");
+    let vc_id = [0x06u8; 16];
+    let live = build_live_verifier(&issuer, &vc_id);
+
+    let metrics = MeshMetrics::arc();
+    let endpoint_a = live_verifier_endpoint(
+        [0x2A; 32],
+        [0x2B; 32],
+        Arc::clone(&live),
+        Arc::clone(&metrics),
+    );
+    // A foreign endpoint we must NOT clobber.
+    let endpoint_b = live_verifier_endpoint(
+        [0x2C; 32],
+        [0x2D; 32],
+        Arc::clone(&live),
+        Arc::clone(&metrics),
+    );
+
+    let (agg_tx, mut agg_rx) = mpsc::channel(8);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+    let node = spawn_idle_node(0x2A, Arc::clone(&metrics), agg_tx.clone());
+
+    // Attach A and enter — captures A's pre-disaster mode.
+    node.runner()
+        .attach_endpoint_trust_mode(Some(endpoint_a.trust_mode_handle()))
+        .await
+        .expect("initial attach ok");
+
+    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
+    let config = DisasterModeConfig {
+        verifier: build_live_verifier(&issuer, &vc_id),
+        cached_snapshot: snapshot,
+        batch_submitter: None,
+    };
+    node.runner()
+        .enter_disaster_mode_with_config(config, NOW_MS)
+        .await
+        .expect("enter ok");
+
+    // Snapshot endpoint_b's mode pre-attempt so we can prove it's intact after.
+    let b_pre = endpoint_b.trust_mode();
+
+    // Attempt 1: swap to B → refused.
+    let err = node
+        .runner()
+        .attach_endpoint_trust_mode(Some(endpoint_b.trust_mode_handle()))
+        .await
+        .expect_err("swap mid-disaster must be refused");
+    assert!(
+        matches!(err, DisasterModeError::EndpointHandleChangeForbidden),
+        "expected EndpointHandleChangeForbidden, got {err:?}",
+    );
+
+    // Attempt 2: detach → also refused.
+    let err = node
+        .runner()
+        .attach_endpoint_trust_mode(None)
+        .await
+        .expect_err("detach mid-disaster must be refused");
+    assert!(matches!(
+        err,
+        DisasterModeError::EndpointHandleChangeForbidden
+    ));
+
+    // Both A and B are exactly as before the refused attempts.
+    assert!(matches!(
+        &*endpoint_a.trust_mode(),
+        TrustMode::Disaster { .. }
+    ));
+    assert!(
+        Arc::ptr_eq(&endpoint_b.trust_mode(), &b_pre),
+        "endpoint_b's mode must be untouched after the refused attempts",
+    );
+    // Idempotent attach of the same handle is allowed.
+    node.runner()
+        .attach_endpoint_trust_mode(Some(endpoint_a.trust_mode_handle()))
+        .await
+        .expect("same-handle re-attach is allowed");
+
+    // Exit restores A exactly — proves the runner's captured prior was
+    // preserved across the refused swap attempts.
+    node.runner().exit_disaster_mode_with_batch(None).await;
+    match &*endpoint_a.trust_mode() {
+        TrustMode::AdmissionGated { verifier, .. } => {
+            assert!(
+                Arc::ptr_eq(verifier, &live),
+                "post-exit verifier must be the pre-disaster live one",
+            );
+        }
+        other => panic!("expected AdmissionGated after exit, got {other:?}"),
+    }
+    assert_eq!(metrics.endpoint_trust_mode_set_to_disaster_total(), 1);
+    assert_eq!(metrics.endpoint_trust_mode_restored_total(), 1);
+    assert_eq!(metrics.endpoint_trust_mode_restore_declined_total(), 0);
+
+    // Now that disaster is over, swapping to B is allowed.
+    node.runner()
+        .attach_endpoint_trust_mode(Some(endpoint_b.trust_mode_handle()))
+        .await
+        .expect("swap post-exit is allowed");
 
     node.shutdown().await;
     drop(agg_tx);

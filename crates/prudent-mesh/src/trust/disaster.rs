@@ -102,6 +102,25 @@ pub enum DisasterModeError {
         /// rejected re-entry.
         entered_at_ms: u64,
     },
+
+    /// `attach_endpoint_trust_mode` was called with a different handle (or
+    /// `None`) while the runner is mid-disaster *and* has already captured
+    /// a `pre_disaster_trust_mode` for the currently-attached handle.
+    ///
+    /// Allowing the swap would either:
+    /// - on a subsequent `exit_disaster_mode_with_batch`, write the captured
+    ///   prior mode to a **different** endpoint (corrupting that endpoint's
+    ///   trust state), or
+    /// - on detach, strand the original endpoint in `Disaster` forever
+    ///   because the runner can no longer reach it to restore.
+    ///
+    /// The caller must `exit_disaster_mode*` first, then re-attach.
+    ///
+    /// Phase 3E (ADR-0063) review follow-up.
+    #[error(
+        "cannot change/detach endpoint trust-mode handle while disaster mode is active with a captured prior; exit disaster mode first"
+    )]
+    EndpointHandleChangeForbidden,
 }
 
 /// A single status-list bucket captured in a [`CachedSnapshot`].

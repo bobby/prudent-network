@@ -445,6 +445,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Disaster Mode enter/exit invocations on a runner with no attached QUIC endpoint trust-mode handle (Phase 3E, ADR-0063, L11). Non-zero on a production deployment indicates a runner running disaster bookkeeping without a real endpoint behind it.",
         metrics.endpoint_trust_mode_switch_skipped_total(),
     );
+    emit(
+        &mut s,
+        "endpoint_trust_mode_restore_declined_total",
+        "exit_disaster_mode* found a handle attached but no captured prior — the late-attach path (Phase 3E, ADR-0063 review follow-up). Restore declined to avoid demoting a live AdmissionGated to a default; non-zero indicates the handle was wired up after enter_disaster_mode_with_config and the operator should correct the bring-up order.",
+        metrics.endpoint_trust_mode_restore_declined_total(),
+    );
 
     s
 }

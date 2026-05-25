@@ -317,8 +317,8 @@ pub struct MeshMetrics {
     endpoint_trust_mode_set_to_disaster: AtomicU64,
     /// Phase 3E (ADR-0063): runner-initiated swaps that restored the
     /// pre-disaster `TrustMode` on `exit_disaster_mode_with_batch`.
-    /// `restored - set_to_disaster < 0` over time indicates a stuck-in-
-    /// disaster endpoint.
+    /// `(set_to_disaster - restored) > 0` over time indicates a
+    /// stuck-in-disaster endpoint.
     endpoint_trust_mode_restored: AtomicU64,
     /// Phase 3E (ADR-0063): `enter_disaster_mode_with_config` /
     /// `exit_disaster_mode_with_batch` invocations that ran the
@@ -329,6 +329,15 @@ pub struct MeshMetrics {
     /// `0`; non-zero means a runner is running disaster bookkeeping
     /// without a real endpoint behind it.
     endpoint_trust_mode_switch_skipped: AtomicU64,
+    /// Phase 3E (ADR-0063) review follow-up: `exit_disaster_mode*`
+    /// found a handle attached but no captured prior — the "late
+    /// attach" path. The runner deliberately declines the restore
+    /// (clobbering would risk demoting a live `AdmissionGated` to a
+    /// default). Bumped here so the operator can detect the
+    /// misconfiguration directly, rather than diffing
+    /// `(set_to_disaster - restored)` (which the late-attach case
+    /// leaves at 0/0).
+    endpoint_trust_mode_restore_declined: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -805,6 +814,14 @@ impl MeshMetrics {
         self.endpoint_trust_mode_switch_skipped
             .fetch_add(1, Ordering::Relaxed);
     }
+    /// Phase 3E (ADR-0063) review follow-up: bumped when
+    /// `exit_disaster_mode*` finds a handle attached but no captured prior
+    /// (the late-attach path) and declines the restore. Operators alert on
+    /// any non-zero increment.
+    pub fn inc_endpoint_trust_mode_restore_declined(&self) {
+        self.endpoint_trust_mode_restore_declined
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn vc_presentations_accepted_total(&self) -> u64 {
         self.vc_presentations_accepted.load(Ordering::Relaxed)
@@ -846,6 +863,10 @@ impl MeshMetrics {
     }
     pub fn endpoint_trust_mode_switch_skipped_total(&self) -> u64 {
         self.endpoint_trust_mode_switch_skipped
+            .load(Ordering::Relaxed)
+    }
+    pub fn endpoint_trust_mode_restore_declined_total(&self) -> u64 {
+        self.endpoint_trust_mode_restore_declined
             .load(Ordering::Relaxed)
     }
 }

@@ -1020,17 +1020,55 @@ impl TreeRunner {
     /// integration tests (which exercise the runner without a QUIC stack)
     /// behaviour-compatible.
     ///
-    /// Calling this with `Some` replaces any previously-attached handle.
-    /// Calling with `None` detaches.
+    /// Allowed transitions:
+    /// - `None` → `Some(h)`: attach. Always allowed, including mid-disaster
+    ///   (the "late attach" path — `exit_disaster_mode_with_batch` will
+    ///   decline to restore because no prior was captured for this handle,
+    ///   bumping `endpoint_trust_mode_restore_declined_total`).
+    /// - `Some(h)` → `Some(h')` / `Some(h)` → `None` **while not in
+    ///   disaster mode OR while no prior is captured**: allowed.
+    /// - `Some(h)` → `Some(h')` / `Some(h)` → `None` **while a prior is
+    ///   captured for `h`**: REFUSED with
+    ///   [`DisasterModeError::EndpointHandleChangeForbidden`]. Allowing
+    ///   the swap would either write the captured prior to a different
+    ///   endpoint on exit (corrupting it) or strand the original endpoint
+    ///   in `Disaster` (detach). The caller must `exit_disaster_mode*`
+    ///   first.
     ///
     /// Requires the `admission-trust` Cargo feature.
+    ///
+    /// [`DisasterModeError::EndpointHandleChangeForbidden`]: crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden
     #[cfg(feature = "admission-trust")]
     pub async fn attach_endpoint_trust_mode(
         &self,
         handle: Option<crate::quic::endpoint::TrustModeHandle>,
-    ) {
+    ) -> Result<(), crate::trust::disaster::DisasterModeError> {
         let mut s = self.state.lock().await;
+        // Refuse changes that would corrupt mid-disaster state. A captured
+        // `pre_disaster_trust_mode` means the runner swapped the currently-
+        // attached handle into `Disaster` and is committed to restoring
+        // that exact handle on exit. Switching handles (or detaching) now
+        // would either write the captured prior to a foreign endpoint or
+        // strand the original in `Disaster`.
+        //
+        // The `None → Some` path remains allowed: no prior was captured
+        // (the enter ran without a handle), so late-attach is safe — the
+        // exit path's "handle present, prior absent" branch declines the
+        // restore and bumps the dedicated declined counter.
+        if s.pre_disaster_trust_mode.is_some() {
+            let changing = match (&s.endpoint_trust_mode, &handle) {
+                (Some(cur), Some(new)) => !Arc::ptr_eq(cur, new),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if changing {
+                return Err(
+                    crate::trust::disaster::DisasterModeError::EndpointHandleChangeForbidden,
+                );
+            }
+        }
         s.endpoint_trust_mode = handle;
+        Ok(())
     }
 
     /// Snapshot of the currently-attached endpoint trust mode, if any.
@@ -1121,6 +1159,12 @@ impl TreeRunner {
                 self.metrics.inc_endpoint_trust_mode_restored();
             } else if endpoint_swap.is_none() {
                 self.metrics.inc_endpoint_trust_mode_switch_skipped();
+            } else {
+                // Handle attached but no captured prior — the late-attach
+                // path. Decline the restore (clobbering could demote a
+                // live AdmissionGated to a default) but surface the
+                // misconfiguration so the operator can correct the wiring.
+                self.metrics.inc_endpoint_trust_mode_restore_declined();
             }
         }
     }
@@ -1298,13 +1342,15 @@ impl TreeRunner {
             // No handle attached at exit time — disaster bookkeeping ran
             // without a real endpoint behind it. L11: surface visibly.
             self.metrics.inc_endpoint_trust_mode_switch_skipped();
+        } else {
+            // Handle present but no prior-mode captured (the late-attach
+            // path). Clobbering the current mode could demote a live
+            // AdmissionGated to a default that hides the misconfiguration,
+            // so decline the restore but bump a dedicated counter — the
+            // (set_to_disaster - restored) imbalance reads 0/0 in this
+            // case and would otherwise mask the wiring fault.
+            self.metrics.inc_endpoint_trust_mode_restore_declined();
         }
-        // Handle present but no prior-mode captured: deliberately no
-        // metric — this happens when an operator attached the handle
-        // after enter_disaster_mode_with_config, and clobbering the
-        // current mode could demote a live AdmissionGated to a default
-        // that hides the misconfiguration. Operators see the imbalance
-        // via (set_to_disaster - restored) > 0 instead.
     }
 
     /// Caller must check
