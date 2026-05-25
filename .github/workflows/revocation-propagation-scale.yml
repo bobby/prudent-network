@@ -1,0 +1,106 @@
+name: Revocation propagation scale
+
+# Periodic CI lane for the `#[ignore]`-gated 1k/5k/10k ring-propagation
+# tests (`crates/prudent-mesh/tests/revocation_propagation.rs`). These
+# tests pass locally per ce08b12 + 74e9add (1k in 0.67s, 5k in 150s,
+# 10k in 360s wall-clock — propagation-budget ceiling, real flood
+# completes far inside that per the poll-until-done loop) but have no
+# scheduled CI coverage by default. Without this lane the larger-scale
+# assertions silently rot when an algorithm or fixture change breaks
+# them in a way the 200-node PR-CI test doesn't catch.
+#
+# Triggers: manual + weekly. Same Monday-6-AM-UTC schedule as
+# `security.yml` so the operator sees both runs land together.
+#
+# Out of scope for PR-CI per ROADMAP §4.3 — 5k takes 150s and 10k
+# takes 360s, dominated by allocation, not amenable to per-PR runners.
+#
+# Artifact: each scale's `eprintln!` flood-time summary + GNU `time -v`
+# Maximum-RSS readout (the Linux equivalent of the L20 vmmap Physical
+# footprint measurement). Trend monitoring lives in the artifact
+# archive across runs.
+
+on:
+  schedule:
+    # Monday 6 AM UTC, matching `security.yml`.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# Do NOT cancel in-progress runs — every scheduled run should complete
+# so the artifact archive has a complete history for trend tracking.
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  revocation-propagation-scale:
+    name: revocation_propagates_to_all_{1000,5000,10000}_nodes
+    runs-on: ubuntu-24.04
+    # Free-tier runners have a 6-hour timeout; total job is ≤ 15 min on
+    # local M1 (1k=30s budget + 5k=150s budget + 10k=360s budget +
+    # build overhead). Explicit timeout-minutes guards against a runaway.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: revocation-propagation-scale
+
+      # Pre-build the test binary once. The three test-run steps below
+      # use `--no-run` semantics indirectly by going through the same
+      # cargo invocation; the binary is cached after this step.
+      - name: cargo build (test binary)
+        run: |
+          cargo build --release --test revocation_propagation -p prudent-mesh
+
+      # GNU `time -v` reports "Maximum resident set size (kbytes)" as
+      # the peak RSS over the process's lifetime. ubuntu-24.04 has
+      # `/usr/bin/time` available; the shell builtin `time` does NOT
+      # support `-v`, so the full path is required.
+      - name: 1k-node propagation
+        run: |
+          set -o pipefail
+          /usr/bin/time -v \
+            cargo test --release -p prudent-mesh \
+              --test revocation_propagation \
+              revocation_propagates_to_all_1000_nodes \
+              -- --ignored --nocapture \
+            2>&1 | tee /tmp/scale-1k.log
+
+      - name: 5k-node propagation
+        run: |
+          set -o pipefail
+          /usr/bin/time -v \
+            cargo test --release -p prudent-mesh \
+              --test revocation_propagation \
+              revocation_propagates_to_all_5000_nodes \
+              -- --ignored --nocapture \
+            2>&1 | tee /tmp/scale-5k.log
+
+      - name: 10k-node propagation
+        run: |
+          set -o pipefail
+          /usr/bin/time -v \
+            cargo test --release -p prudent-mesh \
+              --test revocation_propagation \
+              revocation_propagates_to_all_10000_nodes \
+              -- --ignored --nocapture \
+            2>&1 | tee /tmp/scale-10k.log
+
+      # Pattern mirrors the `rust.yml` lane-2 sim-regressions upload
+      # (lines 110–119). `if: always()` so the artifact captures even
+      # the failing case — a regression that crashes the 5k test should
+      # still surface the 1k log + whatever the 5k step produced before
+      # the crash.
+      - name: upload scale logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: revocation-propagation-scale-${{ github.run_id }}
+          path: |
+            /tmp/scale-1k.log
+            /tmp/scale-5k.log
+            /tmp/scale-10k.log
+          if-no-files-found: warn
