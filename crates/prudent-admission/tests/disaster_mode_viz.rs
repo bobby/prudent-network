@@ -96,7 +96,10 @@ fn disaster_mode_end_to_end_viz() {
 
     let (a_ks, a_sks) = derive_keyset_from_seed([0x01; 32]);
     let (b_ks, b_sks) = derive_keyset_from_seed([0x02; 32]);
-    let (c_ks, _c_sks) = derive_keyset_from_seed([0x03; 32]);
+    // Carol's secret keys aren't used (2-of-3 quorum, alice + bob sign);
+    // dropping the binding lets the L10 zeroize fire at end-of-statement
+    // rather than end-of-scope.
+    let (c_ks, _) = derive_keyset_from_seed([0x03; 32]);
     let officer_set = DisasterOfficerSet {
         site_did: site_did.clone(),
         officers: vec![
@@ -317,10 +320,13 @@ fn disaster_mode_end_to_end_viz() {
         }),
     );
 
-    // Drop the now-unused officer key handles so the L10 zeroize drops
-    // run while we're still in the test scope. (Not load-bearing for
-    // correctness; documents intent.)
-    let _ = (a_sks, b_sks, c_ks);
+    // Drop the now-unused officer secret-key handles so the L10
+    // ZeroizeOnDrop fires here rather than at end-of-scope. (Not
+    // load-bearing for correctness; documents intent. `c_ks` is the
+    // public keyset only, kept so the officer set above stays
+    // consistent with the seeds.)
+    let _ = (a_sks, b_sks);
+    let _ = c_ks;
 
     // ----- Phase 7 — close the round -----------------------------------
     issuer

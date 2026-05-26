@@ -63,8 +63,10 @@ display but uses the full string for node IDs.
   machine view; no graph library required.
 - `style.css` — shared styling.
 
-Cytoscape.js (used by Demo 1 only) is loaded from CDN (`unpkg.com`);
-no build step, no npm.
+Cytoscape.js (used by Demo 1 only) is vendored locally at
+`viz/vendor/cytoscape.min.js` (v3.30.2, MIT) — no CDN, no build step,
+no npm. To bump the version, replace the file and update the version
+comment in `index.html`.
 
 ## Adding a new demo
 

@@ -112,7 +112,7 @@ function applyEvent(ev) {
       state.roundId = (body.round_id || '').slice(0, 16);
       break;
     case 'officer.signature':
-      state.quorumGot = body.signature_count || state.quorumGot + 1;
+      state.quorumGot = body.signature_count ?? state.quorumGot + 1;
       break;
     case 'credential.issued':
       state.credsIssued += 1;
@@ -167,22 +167,25 @@ function refreshUi() {
 
 function logEvent(ev) {
   const ts = `[${String(ev.wall_ms ?? 0).padStart(6, ' ')} ms]`;
+  const bodyText = ev.body ? JSON.stringify(ev.body) : '';
   const line = document.createElement('div');
   line.className = 'event-line';
-  const bodyText = ev.body ? JSON.stringify(ev.body) : '';
-  line.innerHTML =
-    `<span class="ts">${ts}</span> ` +
-    `<span class="kind">${ev.kind_label || ev.kind}</span> ` +
-    `<span class="body">${escapeHtml(bodyText)}</span>`;
+  // Build with textContent so neither kind_label nor body can inject
+  // HTML into the log. Defense-in-depth: the JSONL source is a Rust
+  // test driver today, but a future ingestion path could pass through
+  // less-trusted data.
+  const tsSpan = document.createElement('span');
+  tsSpan.className = 'ts';
+  tsSpan.textContent = ts;
+  const kindSpan = document.createElement('span');
+  kindSpan.className = 'kind';
+  kindSpan.textContent = ev.kind_label || ev.kind || '';
+  const bodySpan = document.createElement('span');
+  bodySpan.className = 'body';
+  bodySpan.textContent = bodyText;
+  line.append(tsSpan, ' ', kindSpan, ' ', bodySpan);
   LOG.appendChild(line);
   LOG.scrollTop = LOG.scrollHeight;
-}
-
-function escapeHtml(s) {
-  return String(s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
 }
 
 // ---- Playback controls ---------------------------------------------------
@@ -193,7 +196,7 @@ function resetTimeline() {
   cursor = 0;
   virtualMs = 0;
   state = freshState();
-  LOG.innerHTML = '';
+  LOG.replaceChildren();
   TIMELINE.value = '0';
   CLOCK.textContent = '0 ms';
   refreshUi();
