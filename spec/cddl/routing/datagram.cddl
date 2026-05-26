@@ -24,7 +24,13 @@ hybrid-envelope-44 = bstr  ; canonical-encoded COSE_Sign44 bytes
 inter-peer-datagram = root-announcement-frame
                     / peer-advertisement-frame
                     / data-frame
+                    / revocation-mutation-frame
+                    / aem-pinsketch-frame
+                    / aem-negentropy-frame
 
-root-announcement-frame  = [0x01, hybrid-envelope-44]
-peer-advertisement-frame = [0x02, hybrid-envelope-44]
-data-frame               = [0x03, bstr]  ; IPv6 datagram, ≥ 40 bytes (IPv6 header floor)
+root-announcement-frame   = [0x01, hybrid-envelope-44]
+peer-advertisement-frame  = [0x02, hybrid-envelope-44]
+data-frame                = [0x03, bstr]  ; IPv6 datagram, ≥ 40 bytes (IPv6 header floor)
+revocation-mutation-frame = [0x04, bstr]  ; dCBOR-encoded RevocationMutation body (Phase 3B, ADR-0060)
+aem-pinsketch-frame       = [0x05, bstr]  ; raw minisketch_rs sketch bytes (Phase 3F, ADR-0066)
+aem-negentropy-frame      = [0x06, bstr]  ; raw Negentropy v1 message bytes (Phase 3F, ADR-0066)

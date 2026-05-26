@@ -44,7 +44,8 @@ pub enum RootAnnouncementRejectionKind {
 /// QUIC datagram counters (Phase 2C.4, ADR-0051). Mirrors the
 /// leading-byte tags in [`prudent_core::routing::framing`]
 /// (ADR-0048): `0x01` RootAnnouncement / `0x02` PeerAdvertisement /
-/// `0x03` Data / `0x04` RevocationMutation (Phase 3B, ADR-0060).
+/// `0x03` Data / `0x04` RevocationMutation (Phase 3B, ADR-0060) /
+/// `0x05` AemPinSketch / `0x06` AemNegentropy (Phase 3F, ADR-0066).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     RootAnnouncement,
@@ -52,6 +53,10 @@ pub enum FrameKind {
     Data,
     /// Phase 3B (ADR-0060): admission-layer revocation mutation floods.
     RevocationMutation,
+    /// Phase 3F (ADR-0066): AEM PinSketch reconciliation frame.
+    AemPinSketch,
+    /// Phase 3F (ADR-0066): AEM Negentropy v1 reconciliation frame.
+    AemNegentropy,
 }
 
 /// Operator-metrics registry for `prudent-mesh`.
@@ -160,6 +165,17 @@ pub struct MeshMetrics {
     inter_peer_frame_revocation_mutation_received: AtomicU64,
     /// Outbound `RevocationMutation` frames (Phase 3B).
     inter_peer_frame_revocation_mutation_sent: AtomicU64,
+    /// Inbound AEM PinSketch frames (Phase 3F, ADR-0066). Counts the
+    /// framing-layer decode only; the inner sketch-decode outcome is
+    /// counted separately via the existing `aem_pinsketch_decode_failed`
+    /// counter.
+    inter_peer_frame_aem_pinsketch_received: AtomicU64,
+    /// Outbound AEM PinSketch frames (Phase 3F, ADR-0066).
+    inter_peer_frame_aem_pinsketch_sent: AtomicU64,
+    /// Inbound AEM Negentropy v1 frames (Phase 3F, ADR-0066).
+    inter_peer_frame_aem_negentropy_received: AtomicU64,
+    /// Outbound AEM Negentropy v1 frames (Phase 3F, ADR-0066).
+    inter_peer_frame_aem_negentropy_sent: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -494,6 +510,8 @@ impl MeshMetrics {
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -504,6 +522,8 @@ impl MeshMetrics {
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
             FrameKind::Data => &self.inter_peer_frame_data_sent,
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -687,6 +707,8 @@ impl MeshMetrics {
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_received,
             FrameKind::Data => &self.inter_peer_frame_data_received,
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -696,6 +718,8 @@ impl MeshMetrics {
             FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_sent,
             FrameKind::Data => &self.inter_peer_frame_data_sent,
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
         };
         counter.load(Ordering::Relaxed)
     }

@@ -126,7 +126,9 @@ where
             }
             control @ (ReceivedFrame::RootAnnouncement(_)
             | ReceivedFrame::PeerAdvertisement(_)
-            | ReceivedFrame::RevocationMutation(_)) => {
+            | ReceivedFrame::RevocationMutation(_)
+            | ReceivedFrame::AemPinSketch(_)
+            | ReceivedFrame::AemNegentropy(_)) => {
                 on_control(control);
             }
         }

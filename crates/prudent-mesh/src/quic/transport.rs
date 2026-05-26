@@ -246,6 +246,20 @@ impl PeerConnection {
                     let body_bytes = bytes.slice_ref(body);
                     Ok(Some(ReceivedFrame::RevocationMutation(body_bytes)))
                 }
+                Ok(InterPeerDatagram::AemPinSketch(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::AemPinSketch);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::AemPinSketch(body_bytes)))
+                }
+                Ok(InterPeerDatagram::AemNegentropy(body)) => {
+                    self.endpoint
+                        .metrics()
+                        .inc_inter_peer_frame_received(FrameKind::AemNegentropy);
+                    let body_bytes = bytes.slice_ref(body);
+                    Ok(Some(ReceivedFrame::AemNegentropy(body_bytes)))
+                }
                 Err(prudent_core::routing::framing::FramingError::UnknownTag { tag }) => {
                     self.endpoint.metrics().inc_inter_peer_frame_unknown_tag();
                     Err(QuicError::Framing(
@@ -278,6 +292,12 @@ pub enum ReceivedFrame {
     /// optionally calling the admission `Verifier` (not yet wired in
     /// Phase 3B; wired in Phase 3B production integration).
     RevocationMutation(Bytes),
+    /// Phase 3F (ADR-0066): raw PinSketch sketch bytes. The QUIC receive
+    /// path passes this to the AEM dispatch (wired in sub-batch 3F.2).
+    AemPinSketch(Bytes),
+    /// Phase 3F (ADR-0066): raw Negentropy v1 message bytes. Same
+    /// dispatch as `AemPinSketch`.
+    AemNegentropy(Bytes),
 }
 
 impl ReceivedFrame {
@@ -288,6 +308,8 @@ impl ReceivedFrame {
             Self::PeerAdvertisement(_) => FrameKind::PeerAdvertisement,
             Self::Data(_) => FrameKind::Data,
             Self::RevocationMutation(_) => FrameKind::RevocationMutation,
+            Self::AemPinSketch(_) => FrameKind::AemPinSketch,
+            Self::AemNegentropy(_) => FrameKind::AemNegentropy,
         }
     }
 
@@ -297,7 +319,9 @@ impl ReceivedFrame {
             Self::RootAnnouncement(b)
             | Self::PeerAdvertisement(b)
             | Self::Data(b)
-            | Self::RevocationMutation(b) => b,
+            | Self::RevocationMutation(b)
+            | Self::AemPinSketch(b)
+            | Self::AemNegentropy(b) => b,
         }
     }
 
@@ -307,7 +331,9 @@ impl ReceivedFrame {
             Self::RootAnnouncement(b)
             | Self::PeerAdvertisement(b)
             | Self::Data(b)
-            | Self::RevocationMutation(b) => b,
+            | Self::RevocationMutation(b)
+            | Self::AemPinSketch(b)
+            | Self::AemNegentropy(b) => b,
         }
     }
 }

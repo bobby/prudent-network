@@ -235,6 +235,16 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             "revocation_mutation",
             "RevocationMutation-tagged frames (0x04, Phase 3B)",
         ),
+        (
+            FrameKind::AemPinSketch,
+            "aem_pinsketch",
+            "AEM PinSketch reconciliation frames (0x05, Phase 3F)",
+        ),
+        (
+            FrameKind::AemNegentropy,
+            "aem_negentropy",
+            "AEM Negentropy v1 reconciliation frames (0x06, Phase 3F)",
+        ),
     ] {
         emit(
             &mut s,

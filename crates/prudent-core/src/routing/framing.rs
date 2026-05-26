@@ -10,6 +10,8 @@
 //! | `0x02` | canonical-encoded `HybridEnvelope44(PeerAdvertisement)` | Control |
 //! | `0x03` | raw IPv6 datagram bytes | Data |
 //! | `0x04` | dCBOR-encoded `RevocationMutation` body | Control (Phase 3B) |
+//! | `0x05` | raw PinSketch sketch bytes (anti-entropy) | Control (Phase 3F) |
+//! | `0x06` | raw Negentropy v1 message bytes (anti-entropy) | Control (Phase 3F) |
 //!
 //! Other leading-byte values are RESERVED and MUST be dropped on
 //! receipt with an L11-visible counter (`mesh_inter_peer_frame_unknown_tag_total`).
@@ -41,6 +43,20 @@ pub const TAG_DATA: u8 = 0x03;
 /// Tag for an inter-peer `RevocationMutation` control frame (Phase 3B, ADR-0060).
 pub const TAG_REVOCATION_MUTATION: u8 = 0x04;
 
+/// Tag for an inter-peer AEM PinSketch reconciliation frame (Phase 3F, ADR-0066).
+///
+/// Body is the raw `minisketch_rs` sketch bytes; framing layer treats
+/// them as opaque. The decoder for the inner sketch lives in
+/// `prudent_mesh::aem::pinsketch_reconciler`.
+pub const TAG_AEM_PINSKETCH: u8 = 0x05;
+
+/// Tag for an inter-peer AEM Negentropy reconciliation frame (Phase 3F, ADR-0066).
+///
+/// Body is the raw Negentropy v1 message bytes; framing layer treats
+/// them as opaque. The decoder for the inner message lives in
+/// `prudent_mesh::aem::negentropy_reconciler`.
+pub const TAG_AEM_NEGENTROPY: u8 = 0x06;
+
 /// IPv6 header minimum size (RFC 8200 §3) — any data frame whose
 /// body is shorter than this is malformed.
 pub const IPV6_HEADER_MIN_LEN: usize = 40;
@@ -68,6 +84,10 @@ pub enum InterPeerDatagram<'a> {
     Data(&'a [u8]),
     /// Control: a dCBOR-encoded `RevocationMutation` body (Phase 3B, ADR-0060).
     RevocationMutation(&'a [u8]),
+    /// Control: raw PinSketch sketch bytes (Phase 3F, ADR-0066).
+    AemPinSketch(&'a [u8]),
+    /// Control: raw Negentropy v1 message bytes (Phase 3F, ADR-0066).
+    AemNegentropy(&'a [u8]),
 }
 
 /// Errors returned by [`decode_frame`] (L11).
@@ -80,7 +100,7 @@ pub enum FramingError {
     Empty,
 
     /// The leading tag byte is in the RESERVED range
-    /// (`0x00`, `0x05..=0xFF`). Receivers MUST drop and bump the
+    /// (`0x00`, `0x07..=0xFF`). Receivers MUST drop and bump the
     /// `unknown_tag` counter per `MESH_ROUTING §4.1`.
     #[error(
         "unknown inter-peer datagram tag 0x{tag:02x} — RESERVED for future protocol additions"
@@ -121,6 +141,28 @@ pub fn encode_peer_advertisement_frame(envelope_bytes: &[u8]) -> Result<Vec<u8>,
 /// The framing layer treats it as opaque bytes.
 pub fn encode_revocation_mutation_frame(body: &[u8]) -> Result<Vec<u8>, FramingError> {
     encode_tagged_frame(TAG_REVOCATION_MUTATION, body)
+}
+
+/// Encode a control frame containing raw PinSketch sketch bytes
+/// (Phase 3F, ADR-0066).
+///
+/// The body is the binary sketch produced by
+/// `prudent_mesh::aem::pinsketch_reconciler`'s `initiate` /
+/// `step` outputs (ultimately from `minisketch_rs`). The framing layer
+/// treats it as opaque bytes.
+pub fn encode_aem_pinsketch_frame(body: &[u8]) -> Result<Vec<u8>, FramingError> {
+    encode_tagged_frame(TAG_AEM_PINSKETCH, body)
+}
+
+/// Encode a control frame containing raw Negentropy v1 message bytes
+/// (Phase 3F, ADR-0066).
+///
+/// The body is the binary message produced by
+/// `prudent_mesh::aem::negentropy_reconciler`'s `initiate` / `step`
+/// outputs (ultimately from `rbsr`). The framing layer treats it as
+/// opaque bytes.
+pub fn encode_aem_negentropy_frame(body: &[u8]) -> Result<Vec<u8>, FramingError> {
+    encode_tagged_frame(TAG_AEM_NEGENTROPY, body)
 }
 
 /// Encode a data frame containing an encapsulated IPv6 datagram.
@@ -176,6 +218,8 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InterPeerDatagram<'_>, FramingError>
             Ok(InterPeerDatagram::Data(body))
         }
         TAG_REVOCATION_MUTATION => Ok(InterPeerDatagram::RevocationMutation(body)),
+        TAG_AEM_PINSKETCH => Ok(InterPeerDatagram::AemPinSketch(body)),
+        TAG_AEM_NEGENTROPY => Ok(InterPeerDatagram::AemNegentropy(body)),
         unknown => Err(FramingError::UnknownTag { tag: unknown }),
     }
 }
@@ -238,8 +282,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tag_above_revocation_mutation_rejected() {
-        for tag in [0x05u8, 0x10, 0x42, 0xFE, 0xFF] {
+    fn unknown_tag_above_aem_negentropy_rejected() {
+        // 3F.0 / ADR-0066 added 0x05 + 0x06; the RESERVED range is now
+        // 0x00 + 0x07..=0xFF.
+        for tag in [0x00u8, 0x07, 0x10, 0x42, 0xFE, 0xFF] {
             let bytes = [tag];
             assert_eq!(
                 decode_frame(&bytes),
@@ -257,6 +303,56 @@ mod tests {
         assert_eq!(&bytes[1..], &body[..]);
         let decoded = decode_frame(&bytes).unwrap();
         assert_eq!(decoded, InterPeerDatagram::RevocationMutation(&body));
+    }
+
+    #[test]
+    fn aem_pinsketch_frame_round_trips() {
+        let body = vec![0x55; 128];
+        let bytes = encode_aem_pinsketch_frame(&body).unwrap();
+        assert_eq!(bytes[0], TAG_AEM_PINSKETCH);
+        assert_eq!(&bytes[1..], &body[..]);
+        let decoded = decode_frame(&bytes).unwrap();
+        assert_eq!(decoded, InterPeerDatagram::AemPinSketch(&body));
+    }
+
+    #[test]
+    fn aem_negentropy_frame_round_trips() {
+        let body = vec![0x66; 256];
+        let bytes = encode_aem_negentropy_frame(&body).unwrap();
+        assert_eq!(bytes[0], TAG_AEM_NEGENTROPY);
+        assert_eq!(&bytes[1..], &body[..]);
+        let decoded = decode_frame(&bytes).unwrap();
+        assert_eq!(decoded, InterPeerDatagram::AemNegentropy(&body));
+    }
+
+    #[test]
+    fn aem_pinsketch_empty_body_round_trips() {
+        // PinSketch sketches can in principle be empty (no elements
+        // inserted yet); framing must accept that.
+        let body: Vec<u8> = vec![];
+        let bytes = encode_aem_pinsketch_frame(&body).unwrap();
+        assert_eq!(bytes, vec![TAG_AEM_PINSKETCH]);
+        let decoded = decode_frame(&bytes).unwrap();
+        assert_eq!(decoded, InterPeerDatagram::AemPinSketch(&body));
+    }
+
+    #[test]
+    fn aem_body_too_large_rejected_on_encode() {
+        let too_big = vec![0u8; MAX_FRAME_BODY_LEN + 1];
+        assert_eq!(
+            encode_aem_pinsketch_frame(&too_big),
+            Err(FramingError::BodyTooLarge {
+                size: MAX_FRAME_BODY_LEN + 1,
+                max: MAX_FRAME_BODY_LEN,
+            }),
+        );
+        assert_eq!(
+            encode_aem_negentropy_frame(&too_big),
+            Err(FramingError::BodyTooLarge {
+                size: MAX_FRAME_BODY_LEN + 1,
+                max: MAX_FRAME_BODY_LEN,
+            }),
+        );
     }
 
     #[test]
