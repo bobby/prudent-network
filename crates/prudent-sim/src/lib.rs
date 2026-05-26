@@ -60,6 +60,12 @@ pub mod runner;
 pub mod topology;
 pub mod transport;
 
+/// JSONL event sink for browser-playable demo timelines. Gated behind
+/// the `viz` feature so the default no-default-features lane stays
+/// free of serde / serde_json.
+#[cfg(feature = "viz")]
+pub mod jsonl_sink;
+
 // Re-export the identity surface so existing call sites (and the test
 // suite) can refer to `prudent_sim::PubkeyThumbprint` etc.
 // without depending directly on `prudent-core`. The four-pubkey
