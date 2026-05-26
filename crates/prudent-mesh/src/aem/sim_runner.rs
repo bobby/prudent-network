@@ -468,20 +468,25 @@ async fn handle_engine_output(
             let _ = snapshot_tx.send(s.snapshot());
         }
         AemOutput::DemeritPeer { peer } => {
-            // ROADMAP §4.3 OPEN: "AEM-driven peer disconnect" — the
-            // transport-layer kick path for AEM-flagged peers is a v1
-            // follow-up. Phase 3A's VC-time rejection
-            // (`admit_quic_peer_with_vc`) covers credential validity,
-            // not steady-state AEM behaviour, so this is a separate
-            // signal that still needs wiring. The sim_runner logs
-            // for observability until the production path lands.
-            tracing::warn!(?peer, "aem runner: peer demerited (v1 follow-up)");
+            // Phase 3F (ADR-0066) sub-batch 3F.3: the production
+            // `TreeRunner` wires this via `observe_peer_demerit` +
+            // `aem_peer_demerited_total`. This sim-only stub runner
+            // mirrors the trace shape — the metric counter lives on
+            // the production `MeshMetrics` registry, which
+            // `AemStubRunner` does not embed. Tests that need to
+            // observe AEM demerit signals use the production runner
+            // (see `tests/aem_peer_disconnect.rs`).
+            tracing::debug!(
+                ?peer,
+                "aem stub runner: peer demerited (production path: TreeRunner::observe_peer_demerit)",
+            );
         }
         AemOutput::DisconnectPeer { peer } => {
-            // See ROADMAP §4.3 OPEN row above — same v1 follow-up.
-            tracing::warn!(
+            // Same as above — production path is
+            // `TreeRunner::disconnect_peer` (Phase 3F sub-batch 3F.3).
+            tracing::debug!(
                 ?peer,
-                "aem runner: peer disconnect requested (v1 follow-up)"
+                "aem stub runner: peer disconnect requested (production path: TreeRunner::disconnect_peer)",
             );
         }
         AemOutput::Rejected(ref rej) => {

@@ -192,6 +192,24 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "AEM (anti-entropy) tick task iterations (Phase 3F, ADR-0066). Should grow at ~`RunnerConfig::aem_tick_interval` per second.",
         metrics.aem_ticks_elapsed_total(),
     );
+    emit(
+        &mut s,
+        "aem_peer_demerited_total",
+        "AEM `DemeritPeer` observations (Phase 3F, ADR-0066). Sustained increment for a single peer indicates AEM-flagged misbehaviour; alert independently of disconnects.",
+        metrics.aem_peer_demerited_total(),
+    );
+    emit(
+        &mut s,
+        "aem_peer_disconnected_total",
+        "AEM `disconnect_peer` calls (Phase 3F, ADR-0066). Every call bumps this regardless of whether a QUIC connection was actually closed; pair with `aem_disconnect_close_failed_total` to distinguish.",
+        metrics.aem_peer_disconnected_total(),
+    );
+    emit(
+        &mut s,
+        "aem_disconnect_close_failed_total",
+        "AEM `disconnect_peer` calls with no QUIC connection registered to close (Phase 3F, ADR-0066). Expected in actor-sim tests; non-zero in production indicates `admit_quic_peer_with_vc` is being skipped or AEM is firing on already-departed peers.",
+        metrics.aem_disconnect_close_failed_total(),
+    );
 
     // --- QUIC + inter-peer framing (Phase 2C.4, ADR-0051) ---
     emit(

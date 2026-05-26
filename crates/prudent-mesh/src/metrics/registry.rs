@@ -135,6 +135,31 @@ pub struct MeshMetrics {
     /// confirm the AEM cadence is firing at the configured rate; tests
     /// poll this counter to observe the AEM tick driver from outside.
     aem_ticks_elapsed: AtomicU64,
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: per-peer demerit
+    /// observations dispatched by `TreeRunner::observe_peer_demerit`
+    /// (driven by `AemOutput::DemeritPeer`). Sustained increment for
+    /// a single peer indicates AEM-flagged misbehaviour; operators
+    /// alert on this counter independently of the disconnect counter
+    /// because forwarding-priority integration (deprioritise routes
+    /// through demerited peers) is a separate follow-up.
+    aem_peer_demerited: AtomicU64,
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: peer disconnects
+    /// initiated by `TreeRunner::disconnect_peer` (driven by
+    /// `AemOutput::DisconnectPeer` or operator tooling). Every call
+    /// bumps this; pair with `aem_disconnect_close_failed_total` to
+    /// distinguish "intent" from "no QUIC connection to actually
+    /// close" (a wiring bug in production; expected in sim tests).
+    aem_peer_disconnected: AtomicU64,
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: `disconnect_peer` calls
+    /// that found no registered `quinn::Connection` for the peer in
+    /// `RunnerState::peer_connections`. Two normal causes: (1) the
+    /// actor-sim path where QUIC is never wired, and (2) a peer that
+    /// was already disconnected by a prior call. In production
+    /// neither (1) nor (2) should fire often; a steady rise means
+    /// either `admit_quic_peer_with_vc` is being skipped at the
+    /// production boundary or AEM is firing `DisconnectPeer` on
+    /// already-departed peers. L11 (visible-not-silent).
+    aem_disconnect_close_failed: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
@@ -490,6 +515,30 @@ impl MeshMetrics {
         self.aem_ticks_elapsed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
+    /// `TreeRunner::observe_peer_demerit` /
+    /// `AemOutput::DemeritPeer` dispatch.
+    pub fn inc_aem_peer_demerited(&self) {
+        self.aem_peer_demerited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
+    /// `TreeRunner::disconnect_peer` /
+    /// `AemOutput::DisconnectPeer` dispatch (every call, regardless
+    /// of whether a `quinn::Connection` was actually closed).
+    pub fn inc_aem_peer_disconnected(&self) {
+        self.aem_peer_disconnected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
+    /// `disconnect_peer` calls where no registered
+    /// `quinn::Connection` was found for the peer. Sim path bumps
+    /// this; production-with-bug also bumps this.
+    pub fn inc_aem_disconnect_close_failed(&self) {
+        self.aem_disconnect_close_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- QUIC + inter-peer framing (Phase 2C.4) -----------------------
 
     pub fn inc_quic_handshake_succeeded(&self) {
@@ -698,6 +747,20 @@ impl MeshMetrics {
     /// Phase 3F (ADR-0066): cumulative AEM tick count.
     pub fn aem_ticks_elapsed_total(&self) -> u64 {
         self.aem_ticks_elapsed.load(Ordering::Relaxed)
+    }
+    /// Phase 3F (ADR-0066) 3F.3: cumulative `AemOutput::DemeritPeer`
+    /// observations.
+    pub fn aem_peer_demerited_total(&self) -> u64 {
+        self.aem_peer_demerited.load(Ordering::Relaxed)
+    }
+    /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls.
+    pub fn aem_peer_disconnected_total(&self) -> u64 {
+        self.aem_peer_disconnected.load(Ordering::Relaxed)
+    }
+    /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls
+    /// that found no QUIC connection registered to close.
+    pub fn aem_disconnect_close_failed_total(&self) -> u64 {
+        self.aem_disconnect_close_failed.load(Ordering::Relaxed)
     }
     pub fn ticks_rejected_total(&self) -> u64 {
         self.ticks_rejected.load(Ordering::Relaxed)

@@ -390,6 +390,17 @@ struct RunnerState {
     /// decode fails. Used by [`initiate_negentropy`] and the
     /// `RoutingFrame::AemNegentropy` arm of [`handle_frame`].
     aem_negentropy: crate::aem::NegentropyReconciler,
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: live QUIC connections to
+    /// directly-connected, VC-verified peers. Populated by
+    /// [`TreeRunner::admit_quic_peer_with_vc`] (the admission-trust
+    /// success path), consumed by [`TreeRunner::disconnect_peer`] when
+    /// AEM signals a `DisconnectPeer`. Strong handles, not `Weak`:
+    /// `quinn::Connection` is `Arc`-shaped internally so the runner
+    /// becoming the keeper-of-record after admission is cheap and
+    /// correct. The actor-sim path never populates this map (the sim
+    /// has no QUIC), so `disconnect_peer` on a sim node finds no
+    /// entry and bumps `aem_disconnect_close_failed_total`.
+    peer_connections: std::collections::BTreeMap<PubkeyThumbprint, quinn::Connection>,
 }
 
 /// Production root-election runner. Implements
@@ -533,6 +544,7 @@ impl TreeRunner {
             aem_engine: crate::aem::ReconciliationEngine::new(self_thumb),
             aem_pinsketch: crate::aem::PinSketchReconciler::new(),
             aem_negentropy: crate::aem::NegentropyReconciler::new(),
+            peer_connections: std::collections::BTreeMap::new(),
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -625,24 +637,7 @@ impl TreeRunner {
                                 }
                             }
                             TransportEvent::PeerDown(p) => {
-                                s.direct_peers.remove(&p);
-                                // Phase 3C (ADR-0061): clean up authorized_roots
-                                // when a peer disconnects so a later re-connection
-                                // must go through VC verification again.
-                                //
-                                // Assumes 1:1 mapping between authorized roots
-                                // and direct VC-verified peers: the runner only
-                                // inserts a thumbprint into `authorized_roots`
-                                // after a successful direct-peer VC handshake,
-                                // so a `PeerDown` for thumbprint `p` is exactly
-                                // the disconnect of whatever authorization
-                                // was granted for `p`. Revisit if transitive
-                                // admission trust (admin VC presented via a
-                                // relay, third-party attested authorizations)
-                                // lands: under transitive trust the `PeerDown`
-                                // of one peer would not necessarily revoke the
-                                // authorization of another.
-                                s.election.remove_authorized_root(p);
+                                cleanup_after_peer_down(&mut s, p);
                             }
                             TransportEvent::Frame { from, frame } => {
                                 let nonce = (event_mint)(now);
@@ -1105,6 +1100,34 @@ impl TreeRunner {
         s.election.remove_authorized_root(thumb);
     }
 
+    /// Snapshot of whether `thumb` is currently in `authorized_roots`
+    /// (Phase 3C, ADR-0061). Operator tooling + tests use this to
+    /// verify the AEM disconnect path cleared the per-peer
+    /// authorization per ADR-0066 §3 (the load-bearing L27 invariant
+    /// for `TreeRunner::disconnect_peer`).
+    pub async fn is_authorized_root(&self, thumb: PubkeyThumbprint) -> bool {
+        let s = self.state.lock().await;
+        s.election.is_authorized_root(thumb)
+    }
+
+    /// Snapshot of whether `thumb` is currently in `direct_peers`.
+    /// Mirrors [`Self::is_authorized_root`] — pair them in tests to
+    /// confirm `disconnect_peer` cleared both, not just one.
+    pub async fn has_direct_peer(&self, thumb: PubkeyThumbprint) -> bool {
+        let s = self.state.lock().await;
+        s.direct_peers.contains(&thumb)
+    }
+
+    /// Snapshot of whether a `quinn::Connection` is currently
+    /// registered for `thumb` in `peer_connections` (Phase 3F,
+    /// ADR-0066 sub-batch 3F.3). Test-only assertion that
+    /// `disconnect_peer` cleared the QUIC handle too — independently
+    /// of whether the connection was actually closed.
+    pub async fn has_peer_connection_registered(&self, thumb: PubkeyThumbprint) -> bool {
+        let s = self.state.lock().await;
+        s.peer_connections.contains_key(&thumb)
+    }
+
     // ------------------------------------------------------------------ //
     // Phase 3D — Disaster Mode entry / exit (ADR-0062)
     // ------------------------------------------------------------------ //
@@ -1536,6 +1559,14 @@ impl TreeRunner {
             .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?;
         if self.admit_direct_peer(peer_thumb).await {
             self.metrics.inc_vc_presentation_accepted();
+            // Phase 3F (ADR-0066) sub-batch 3F.3: register the QUIC
+            // connection so a later AEM-driven disconnect can close
+            // it. `peer_conn.quinn()` is `Arc`-shaped internally; the
+            // clone is cheap. Replaces any existing entry — a peer
+            // reconnecting overwrites the stale handle.
+            let mut s = self.state.lock().await;
+            s.peer_connections
+                .insert(peer_thumb, peer_conn.quinn().clone());
             Ok(())
         } else {
             // VC was valid but PeerTable is full — caller MUST close the
@@ -1544,6 +1575,90 @@ impl TreeRunner {
             // itself was valid); admit_direct_peer already bumped
             // direct_peer_cap_dropped_total.
             Err(crate::trust::TrustError::DirectPeerCapReached)
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 3F (ADR-0066) sub-batch 3F.3 — AEM demerit / disconnect
+    // -----------------------------------------------------------------
+
+    /// Observe that the AEM engine flagged `peer` as accumulating
+    /// demerits (`AemOutput::DemeritPeer`).
+    ///
+    /// 3F.3 bumps the dedicated counter and returns; forwarding-priority
+    /// integration (deprioritise routes through demerited peers) is a
+    /// separate follow-up per ADR-0066 §"Open follow-ups". The metric
+    /// is the operator's visibility into per-peer misbehaviour
+    /// independent of whether the demerit count reaches the disconnect
+    /// threshold.
+    pub fn observe_peer_demerit(&self, peer: PubkeyThumbprint) {
+        self.metrics.inc_aem_peer_demerited();
+        tracing::debug!(
+            thumb = %self.self_thumb.short_hex(),
+            peer = %peer.short_hex(),
+            "AEM: peer demerited (forwarding-priority integration is a follow-up)",
+        );
+    }
+
+    /// Disconnect `peer` from this node — the AEM-driven peer-kick path
+    /// for `AemOutput::DisconnectPeer`. Also callable directly by
+    /// operator tooling that wants to evict a peer for any reason.
+    ///
+    /// **Critical security ordering (ADR-0066 §3 + ADR-0061).** This
+    /// method clears routing state (`direct_peers` + `authorized_roots`)
+    /// BEFORE closing the QUIC connection. The reverse order is unsafe:
+    /// if QUIC closed first and a future revision wired natural
+    /// connection-down events back into the cleanup path, the in-between
+    /// window would leave `authorized_roots` stale. An attacker
+    /// re-connecting with the same `pubkey_thumbprint` during that
+    /// window would skip the VC re-verification that ADR-0061's
+    /// `PeerDown` cleanup at `runner.rs` enforces. The current
+    /// implementation runs both steps under-the-lock so the window is
+    /// zero today; the ordering is preserved as future-proofing for
+    /// when natural close events get wired.
+    ///
+    /// Idempotent: a second call for the same peer is a no-op on
+    /// routing state (already removed) and bumps
+    /// `aem_disconnect_close_failed_total` (no connection to close).
+    pub async fn disconnect_peer(&self, peer: PubkeyThumbprint) {
+        // Take the connection out under the lock; run the routing-state
+        // cleanup BEFORE releasing. The synthetic cleanup is the
+        // load-bearing security action; the QUIC close is operational
+        // cleanup that follows.
+        let conn_to_close = {
+            let mut s = self.state.lock().await;
+            let conn = s.peer_connections.remove(&peer);
+            cleanup_after_peer_down(&mut s, peer);
+            conn
+        };
+
+        self.metrics.inc_aem_peer_disconnected();
+
+        match conn_to_close {
+            Some(conn) => {
+                // Initiate quinn's close handshake. The
+                // `quinn::Connection::close` call doesn't block on the
+                // peer ack — it returns once the close-frame is
+                // queued. Per `MESH_ROUTING.md §4.1` close code 0 +
+                // "aem-disconnect" reason is the convention.
+                conn.close(quinn::VarInt::from_u32(0), b"aem-disconnect");
+            }
+            None => {
+                // No registered connection. In the actor-sim this is
+                // the normal path (no QUIC ever wired). In production
+                // it indicates a wiring bug (the operator skipped
+                // `admit_quic_peer_with_vc` or the peer was already
+                // dropped by a prior disconnect). L11 visibility:
+                // bump the dedicated counter so the gap is observable
+                // on `/metrics` rather than silently absorbed.
+                self.metrics.inc_aem_disconnect_close_failed();
+                tracing::debug!(
+                    thumb = %self.self_thumb.short_hex(),
+                    peer = %peer.short_hex(),
+                    "AEM disconnect: no QUIC connection registered (sim path \
+                     or already-disconnected)",
+                );
+            }
         }
     }
 }
@@ -2438,20 +2553,69 @@ fn execute_aem_output(
             publish_snapshot(s, snapshot_tx);
         }
         AemOutput::DemeritPeer { peer } => {
-            tracing::warn!(
+            // Phase 3F (ADR-0066) sub-batch 3F.3: bump the counter
+            // inline — `TreeRunner::observe_peer_demerit` lives on
+            // the runner handle, not on `RunnerState`, so we replicate
+            // the metric bump here. The `tracing` line mirrors the
+            // public method's output.
+            metrics.inc_aem_peer_demerited();
+            tracing::debug!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
-                "AEM DemeritPeer emitted — deferred to 3F.3 (peer-kick path)",
+                "AEM: peer demerited (forwarding-priority integration is a follow-up)",
             );
         }
         AemOutput::DisconnectPeer { peer } => {
-            tracing::warn!(
-                thumb = %self_thumb.short_hex(),
-                peer = %peer.short_hex(),
-                "AEM DisconnectPeer emitted — deferred to 3F.3 (peer-kick path)",
-            );
+            // Phase 3F (ADR-0066) sub-batch 3F.3: clean up routing
+            // state BEFORE closing the QUIC connection (the security
+            // ordering invariant — see `TreeRunner::disconnect_peer`
+            // doc-comment for the rationale). The runner's public
+            // `disconnect_peer` is the same primitive but takes the
+            // outer lock; here we already hold `s` so we inline the
+            // routing-state side and rely on the registry's
+            // `peer_connections` removal happening under the same
+            // critical section.
+            let conn_to_close = s.peer_connections.remove(&peer);
+            cleanup_after_peer_down(s, peer);
+            metrics.inc_aem_peer_disconnected();
+            if let Some(conn) = conn_to_close {
+                conn.close(quinn::VarInt::from_u32(0), b"aem-disconnect");
+            } else {
+                metrics.inc_aem_disconnect_close_failed();
+                tracing::debug!(
+                    thumb = %self_thumb.short_hex(),
+                    peer = %peer.short_hex(),
+                    "AEM disconnect: no QUIC connection registered (sim path \
+                     or already-disconnected)",
+                );
+            }
         }
     }
+}
+
+/// Phase 3C (ADR-0061) + Phase 3F (ADR-0066): clean up routing state
+/// after a peer disconnects.
+///
+/// Removes the peer from `direct_peers` so it stops receiving
+/// `RootAnnouncement` / `PeerAdvertisement` floods, and removes from
+/// `authorized_roots` so a later re-connection MUST re-prove its
+/// VC-attested authorization. The 1:1 mapping assumption (one
+/// `authorized_roots` entry per directly-connected VC-verified peer)
+/// is preserved by always running the two removals together.
+///
+/// Called from:
+/// - The event-task's `TransportEvent::PeerDown` arm (natural peer
+///   drops surfaced by the transport).
+/// - [`TreeRunner::disconnect_peer`] (operator / AEM-driven kicks).
+/// - The `AemOutput::DisconnectPeer` branch of `execute_aem_output`
+///   (when AEM emits a disconnect from its own event-loop step).
+///
+/// Note: does NOT touch `peer_connections` — callers that hold the
+/// QUIC handle remove it themselves so the `Connection::close` call
+/// happens outside the lock-held critical section here.
+fn cleanup_after_peer_down(s: &mut RunnerState, peer: PubkeyThumbprint) {
+    s.direct_peers.remove(&peer);
+    s.election.remove_authorized_root(peer);
 }
 
 /// Outbound PinSketch initiator path. Reads the engine's per-peer
