@@ -105,6 +105,7 @@ fn one_credential_four_data_planes() {
     let alpha = member_view(0xA1, &all_caps);
     let bravo = member_view(0xB2, &all_caps);
     let bravo_thumb = bravo.subject_pubkey_thumbprint;
+    let bravo_thumb_hex: String = bravo_thumb.0.iter().map(|b| format!("{:02x}", b)).collect();
 
     let state_tick1 = AgentState {
         members: Arc::new(vec![alpha.clone(), bravo.clone()]),
@@ -164,7 +165,7 @@ fn one_credential_four_data_planes() {
         ("meshcore", &live_meshcore),
         ("tor", &live_tor),
     ] {
-        copy_dir_recursive(src, &t1.join(name));
+        copy_dir_recursive(src, &t1.join(name)).expect("snapshot tick1");
     }
 
     eprintln!(
@@ -191,9 +192,10 @@ fn one_credential_four_data_planes() {
     //   per `lora.member`.
     // * Tor emits one `.auth` line per `service.client` member into
     //   `authorized_clients/` (both).
-    assert!(
-        nebula_t1.manifests.len() >= 2,
-        "nebula must admit alpha + bravo, got {}",
+    assert_eq!(
+        nebula_t1.manifests.len(),
+        2,
+        "nebula must emit exactly alpha + bravo manifests, got {}",
         nebula_t1.manifests.len()
     );
     assert!(
@@ -201,33 +203,47 @@ fn one_credential_four_data_planes() {
         "no removals expected on tick 1, got {}",
         nebula_t1.removals.len()
     );
-    assert!(
-        yggdrasil_t1.allowed_public_keys.len() >= 2,
-        "yggdrasil allowlist should carry alpha + bravo, got {}",
+    assert_eq!(
+        yggdrasil_t1.allowed_public_keys.len(),
+        2,
+        "yggdrasil allowlist should carry exactly alpha + bravo, got {}",
         yggdrasil_t1.allowed_public_keys.len()
     );
     assert!(
         meshcore_t1.did_rotate,
         "meshcore must rotate the PSK on tick 1 (membership change empty → {{alpha, bravo}})"
     );
-    assert!(
-        meshcore_t1.emitted_recipients.len() >= 2,
-        "meshcore should emit one envelope per lora.member, got {}",
+    assert_eq!(
+        meshcore_t1.emitted_recipients.len(),
+        2,
+        "meshcore should emit exactly one envelope per lora.member, got {}",
         meshcore_t1.emitted_recipients.len()
     );
     assert!(
-        tor_t1.emitted_clients.len() >= 2,
-        "tor should emit a .auth line per service.client member, got {}",
+        meshcore_t1.removed_recipients.is_empty(),
+        "no envelope removals expected on tick 1, got {}",
+        meshcore_t1.removed_recipients.len()
+    );
+    assert_eq!(
+        tor_t1.emitted_clients.len(),
+        2,
+        "tor should emit exactly one .auth line per service.client member, got {}",
         tor_t1.emitted_clients.len()
+    );
+    assert!(
+        tor_t1.removed_clients.is_empty(),
+        "no auth removals expected on tick 1, got {}",
+        tor_t1.removed_clients.len()
     );
 
     // ===== Tick 2 — revocation =========================================
-    // Bravo is moved into `revoked_thumbprints`. Re-using the SAME
-    // agent instances for Nebula/Yggdrasil/Tor (apply_state on an
-    // existing dir mutates in place). MeshCore needs the prior tick's
-    // member set to detect the rotation trigger, so we keep the same
-    // instance + supply a fresh seeded RNG so the new PSK is
-    // deterministic across re-runs.
+    // Bravo is moved into `revoked_thumbprints`. We re-use the SAME
+    // four agent instances: each one carries its own per-tick state
+    // (Nebula/Tor diff against on-disk artifacts; MeshCore tracks the
+    // previous member set behind a Mutex; Yggdrasil is stateless on
+    // membership). The MeshCore agent's seeded RNG was supplied at
+    // construction and carries forward across ticks, which keeps the
+    // tick-2 PSK deterministic across re-runs.
     let nebula_t2 = nebula.apply_state(&state_tick2).expect("nebula tick2");
     let yggdrasil_t2 = yggdrasil
         .apply_state(&state_tick2)
@@ -243,7 +259,7 @@ fn one_credential_four_data_planes() {
         ("meshcore", &live_meshcore),
         ("tor", &live_tor),
     ] {
-        copy_dir_recursive(src, &t2.join(name));
+        copy_dir_recursive(src, &t2.join(name)).expect("snapshot tick2");
     }
 
     eprintln!(
@@ -259,20 +275,29 @@ fn one_credential_four_data_planes() {
 
     // Per-agent expectations on tick 2:
     //
-    // * Nebula emits a `*.revoked.yaml` removal marker for bravo.
-    // * Yggdrasil's allowlist shrinks by one entry.
+    // * Nebula emits exactly one `*.revoked.yaml` removal marker, and
+    //   it must name bravo's thumbprint specifically.
+    // * Yggdrasil's allowlist shrinks to exactly alpha.
     // * MeshCore triggers a PSK rotation (the lora.member set churned)
-    //   and re-emits envelopes to the surviving member only.
-    // * Tor removes bravo's auth line.
+    //   and re-emits envelopes to the surviving member only; bravo's
+    //   on-disk envelope file is unlinked.
+    // * Tor removes exactly bravo's auth line, identified by hex
+    //   thumbprint.
     assert_eq!(
         nebula_t2.removals.len(),
         1,
-        "nebula must emit a revocation marker for bravo, got {}",
+        "nebula must emit exactly one revocation marker, got {}",
         nebula_t2.removals.len()
     );
-    assert!(
-        yggdrasil_t2.allowed_public_keys.len() < yggdrasil_t1.allowed_public_keys.len(),
-        "yggdrasil allowlist must shrink after revocation (tick1={} tick2={})",
+    assert_eq!(
+        nebula_t2.removals[0].name, bravo_thumb_hex,
+        "nebula removal marker must name bravo's thumbprint, got {:?}",
+        nebula_t2.removals[0].name
+    );
+    assert_eq!(
+        yggdrasil_t2.allowed_public_keys.len(),
+        1,
+        "yggdrasil allowlist must shrink to exactly alpha (tick1={} tick2={})",
         yggdrasil_t1.allowed_public_keys.len(),
         yggdrasil_t2.allowed_public_keys.len()
     );
@@ -280,10 +305,30 @@ fn one_credential_four_data_planes() {
         meshcore_t2.did_rotate,
         "meshcore must rotate the group PSK when the lora.member set churns"
     );
+    assert_eq!(
+        meshcore_t2.emitted_recipients.len(),
+        1,
+        "meshcore must emit a fresh envelope for the surviving member only, got {}",
+        meshcore_t2.emitted_recipients.len()
+    );
     assert!(
-        !tor_t2.removed_clients.is_empty(),
-        "tor must remove bravo's auth line, got {} removals",
-        tor_t2.removed_clients.len()
+        meshcore_t2.removed_recipients.contains(&bravo_thumb_hex),
+        "meshcore must unlink bravo's stale envelope, removed_recipients = {:?}",
+        meshcore_t2.removed_recipients
+    );
+    let bravo_envelope_path = live_meshcore
+        .join("psk")
+        .join(format!("{}.envelope.cbor", bravo_thumb_hex));
+    assert!(
+        !bravo_envelope_path.exists(),
+        "meshcore must unlink bravo's envelope file from disk: {}",
+        bravo_envelope_path.display()
+    );
+    assert_eq!(
+        tor_t2.removed_clients,
+        vec![bravo_thumb_hex.clone()],
+        "tor must remove exactly bravo's auth line, got {:?}",
+        tor_t2.removed_clients
     );
 
     // Final summary line so the demo script can grep one canonical
@@ -291,17 +336,17 @@ fn one_credential_four_data_planes() {
     eprintln!("[demo] DONE four-planes; output at {}", out_root.display());
 }
 
-fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).ok();
-    if let Ok(rd) = std::fs::read_dir(src) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let q = dst.join(entry.file_name());
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                copy_dir_recursive(&p, &q);
-            } else {
-                let _ = std::fs::copy(&p, &q);
-            }
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let p = entry.path();
+        let q = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&p, &q)?;
+        } else {
+            std::fs::copy(&p, &q)?;
         }
     }
+    Ok(())
 }
