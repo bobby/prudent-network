@@ -29,6 +29,7 @@ pub mod mdns;
 pub mod sign;
 pub mod sim_runner;
 pub mod static_list;
+pub mod test_fixtures;
 pub mod types;
 
 #[cfg(feature = "admission-bootstrap")]

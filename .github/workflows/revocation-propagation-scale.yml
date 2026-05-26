@@ -17,8 +17,27 @@ name: Revocation propagation scale
 #
 # Artifact: each scale's `eprintln!` flood-time summary + GNU `time -v`
 # Maximum-RSS readout (the Linux equivalent of the L20 vmmap Physical
-# footprint measurement). Trend monitoring lives in the artifact
-# archive across runs.
+# footprint measurement) + a runner-environment snapshot (`uname`,
+# `nproc`, `/proc/meminfo`, toolchain versions) so the trend archive
+# is self-describing months later when GH may have changed the runner
+# image. Trend monitoring lives in the artifact archive across runs.
+#
+# # Calibration caveat — jitter slack was tuned on M1
+#
+# The `±√n` jitter slack in `crates/prudent-mesh/tests/revocation_propagation.rs`
+# (`run_ring_propagation`) was measured under the Apple Silicon
+# scheduler + macOS Grand Central Dispatch worker pool. Linux's CFS +
+# the x86_64 ubuntu-24.04 runner interleave the antipodal-meeting
+# point differently. The first 1-2 scheduled runs are calibration:
+#   * If a run fails on jitter (`expected total forwards in [lo, hi]`
+#     or `expected ≤jitter dedup drops`) **rather than on the flood
+#     not reaching every node**, the slack is mistuned for this
+#     environment — fix the formula or branch on
+#     `cfg!(target_os = "linux")`, do NOT silently bump the constant
+#     (that loses regression sensitivity).
+#   * If a run fails on every-node propagation, that's a real
+#     algorithmic regression and the budget / fixture needs the
+#     attention, not the jitter.
 
 on:
   schedule:
@@ -47,6 +66,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: revocation-propagation-scale
+
+      # Capture the runner environment so the trend archive is
+      # self-describing: kernel, CPU count, available memory, toolchain
+      # versions. Six months from now when comparing artifacts to
+      # detect memory drift, this tells you whether GH changed the
+      # runner image's memory ceiling between runs.
+      - name: capture runner environment
+        run: |
+          {
+            echo "== uname =="
+            uname -a
+            echo "== nproc =="
+            nproc
+            echo "== free -h =="
+            free -h
+            echo "== /proc/meminfo (head) =="
+            head -5 /proc/meminfo
+            echo "== rustc / cargo =="
+            rustc --version
+            cargo --version
+          } | tee /tmp/scale-env.log
 
       # Pre-build the test binary once. The three test-run steps below
       # use `--no-run` semantics indirectly by going through the same
@@ -100,7 +140,14 @@ jobs:
         with:
           name: revocation-propagation-scale-${{ github.run_id }}
           path: |
+            /tmp/scale-env.log
             /tmp/scale-1k.log
             /tmp/scale-5k.log
             /tmp/scale-10k.log
-          if-no-files-found: warn
+          # `error` (not `warn`): trend-archive intent requires
+          # completeness — a missing log means the archive is
+          # incomplete and the operator should know loudly. The
+          # env-capture step runs before any test, so /tmp/scale-env.log
+          # is always present; per-test logs use `tee` which writes
+          # incrementally, so even a crashed step leaves a partial log.
+          if-no-files-found: error
