@@ -132,19 +132,31 @@ pub enum AddAuthorizedRootOutcome {
 
 // --- input / output types -----------------------------------------------
 
-/// Caller-supplied randomness needed when the state machine decides
-/// to initiate a re-election (L26: non-deterministic inputs are
-/// caller-supplied).
+/// Caller-supplied randomness needed by the runner's tick paths (L26:
+/// non-deterministic inputs are caller-supplied).
 ///
 /// The caller mints `epoch_id` as a UUIDv7 in production (from
 /// `OsRng`); tests + the madsim lane use a seeded `ChaCha20Rng` so
 /// runs reproduce byte-identically (lesson L18, ADR-0009).
+///
+/// Phase 3F (ADR-0066) added `aem_jitter_ms` as the single L26 entry
+/// point for the AEM tick's baseline jitter, rather than introducing
+/// a separate jitter factory on `RunnerConfig`. Keeping all
+/// non-deterministic inputs in one struct preserves the
+/// `mint_nonce(now_ms)` contract on the runner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NonceMaterial {
     /// 16-byte UUIDv7 for the new election epoch. The state machine
     /// stores this in `recent_epoch_ids` after accepting the
     /// initiated re-election.
     pub epoch_id: [u8; 16],
+    /// Per-tick AEM baseline jitter, clamped to
+    /// `0..=BASELINE_JITTER_MAX_MS = 5_000` by
+    /// [`crate::aem::ReconciliationEngine::step`] on receipt. Phase 3F
+    /// (ADR-0066) added this field; tests set it to 0 (no jitter is
+    /// fine deterministically), production callers source it from
+    /// `OsRng::gen_range(0..=BASELINE_JITTER_MAX_MS)`.
+    pub aem_jitter_ms: u32,
 }
 
 /// Witness that a [`RootAnnouncement`]'s hybrid envelope verified
@@ -941,6 +953,7 @@ mod tests {
         let tick = ElectionInput::Tick {
             nonce: NonceMaterial {
                 epoch_id: [0xCC; 16],
+                aem_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_030_000);
@@ -950,6 +963,7 @@ mod tests {
         let tick = ElectionInput::Tick {
             nonce: NonceMaterial {
                 epoch_id: [0xDD; 16],
+                aem_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_031_000);
@@ -969,6 +983,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xDD; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             init1_at,
@@ -1001,6 +1016,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xFF; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             within_hysteresis_at,
@@ -1015,6 +1031,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xAA; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             after_hysteresis_at,
@@ -1065,6 +1082,7 @@ mod tests {
         let tick = ElectionInput::Tick {
             nonce: NonceMaterial {
                 epoch_id: [0xCD; 16],
+                aem_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_000_000 + ROOT_TIMEOUT_MS + 100);
@@ -1198,6 +1216,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xCC; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             now,
@@ -1318,6 +1337,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             1_001_000,
@@ -1355,6 +1375,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             1_001_000,
@@ -1378,6 +1399,7 @@ mod tests {
             ElectionInput::Tick {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
+                    aem_jitter_ms: 0,
                 },
             },
             ROOT_TIMEOUT_MS + 5_000,

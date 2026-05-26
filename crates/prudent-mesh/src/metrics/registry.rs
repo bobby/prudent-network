@@ -130,6 +130,11 @@ pub struct MeshMetrics {
     /// so operators can correlate election rate against tick rate.
     ticks_elapsed: AtomicU64,
     ticks_rejected: AtomicU64,
+    /// Phase 3F (ADR-0066): AEM tick task elapsed-tick counter.
+    /// Mirrors `ticks_elapsed` for the third tick task. Operators can
+    /// confirm the AEM cadence is firing at the configured rate; tests
+    /// poll this counter to observe the AEM tick driver from outside.
+    aem_ticks_elapsed: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
@@ -478,6 +483,13 @@ impl MeshMetrics {
         self.ticks_rejected.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Phase 3F (ADR-0066): increment the AEM-tick counter. Called by
+    /// the third tick task in `routing::runner` every
+    /// `RunnerConfig::aem_tick_interval`.
+    pub fn inc_aem_tick_elapsed(&self) {
+        self.aem_ticks_elapsed.fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- QUIC + inter-peer framing (Phase 2C.4) -----------------------
 
     pub fn inc_quic_handshake_succeeded(&self) {
@@ -682,6 +694,10 @@ impl MeshMetrics {
     }
     pub fn ticks_elapsed_total(&self) -> u64 {
         self.ticks_elapsed.load(Ordering::Relaxed)
+    }
+    /// Phase 3F (ADR-0066): cumulative AEM tick count.
+    pub fn aem_ticks_elapsed_total(&self) -> u64 {
+        self.aem_ticks_elapsed.load(Ordering::Relaxed)
     }
     pub fn ticks_rejected_total(&self) -> u64 {
         self.ticks_rejected.load(Ordering::Relaxed)

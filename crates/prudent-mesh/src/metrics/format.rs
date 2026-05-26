@@ -186,6 +186,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Tick inputs that the election state machine rejected (e.g. caller-nonce replay).",
         metrics.ticks_rejected_total(),
     );
+    emit(
+        &mut s,
+        "aem_ticks_elapsed_total",
+        "AEM (anti-entropy) tick task iterations (Phase 3F, ADR-0066). Should grow at ~`RunnerConfig::aem_tick_interval` per second.",
+        metrics.aem_ticks_elapsed_total(),
+    );
 
     // --- QUIC + inter-peer framing (Phase 2C.4, ADR-0051) ---
     emit(

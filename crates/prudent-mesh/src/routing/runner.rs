@@ -161,6 +161,16 @@ pub struct RunnerConfig {
     /// are silently dropped (and counted via
     /// `authorized_roots_cap_dropped_total`).
     pub initial_authorized_roots: Vec<PubkeyThumbprint>,
+    /// Phase 3F (ADR-0066): AEM tick cadence. Drives the third tick
+    /// task that ticks the production `ReconciliationEngine` per
+    /// `MESH_ROUTING §6` ("30s ± 5s jitter per peer"). The base
+    /// interval here is 30s; per-tick baseline jitter is sourced from
+    /// `NonceMaterial::aem_jitter_ms` (L26 entry point).
+    ///
+    /// Tests using the actor-sim typically set this to a much smaller
+    /// value (~50 ms) so multi-tick convergence completes inside the
+    /// test budget. Production uses the 30s default.
+    pub aem_tick_interval: Duration,
 }
 
 /// Snapshot the runner publishes via `watch::Sender`. Implements
@@ -349,6 +359,20 @@ struct RunnerState {
     /// resetting to `TofuOpen`.
     #[cfg(feature = "admission-trust")]
     pre_disaster_trust_mode: Option<crate::trust::TrustMode>,
+    /// Phase 3F (ADR-0066): production AEM reconciliation engine.
+    /// Ticked by `aem_tick_task` every `aem_tick_interval` ± per-tick
+    /// `aem_jitter_ms`. The engine is pure data; it produces `AemOutput`
+    /// values the runner dispatches in 3F.2 (inbound/outbound frames)
+    /// and 3F.3 (`DemeritPeer` / `DisconnectPeer`).
+    aem_engine: crate::aem::ReconciliationEngine,
+    /// Phase 3F: PinSketch reconciler — primary anti-entropy algorithm
+    /// per `MESH_ROUTING §6.2`. Wired into the AEM dispatch in 3F.2.
+    #[allow(dead_code, reason = "wired by sub-batch 3F.2 (frame dispatch)")]
+    aem_pinsketch: crate::aem::PinSketchReconciler,
+    /// Phase 3F: Negentropy reconciler — fallback when PinSketch
+    /// decode fails. Wired into the AEM dispatch in 3F.2.
+    #[allow(dead_code, reason = "wired by sub-batch 3F.2 (frame dispatch)")]
+    aem_negentropy: crate::aem::NegentropyReconciler,
 }
 
 /// Production root-election runner. Implements
@@ -360,6 +384,11 @@ pub struct TreeRunner {
     snapshot_tx: watch::Sender<RunnerSnapshot>,
     event_task: JoinHandle<()>,
     tick_task: JoinHandle<()>,
+    /// Phase 3F (ADR-0066): third tick task. Drives
+    /// `RunnerState::aem_engine` at `RunnerConfig::aem_tick_interval`
+    /// with the L26 baseline jitter sourced from
+    /// `NonceMaterial::aem_jitter_ms`.
+    aem_tick_task: JoinHandle<()>,
     /// Shared peer table — Phase 2B.2 ADR-0043. Exposed via
     /// [`TreeRunner::pick_next_hop`] and
     /// [`TreeRunner::peer_table`] so the future packet-forwarding
@@ -389,6 +418,7 @@ impl Drop for TreeRunner {
     fn drop(&mut self) {
         self.event_task.abort();
         self.tick_task.abort();
+        self.aem_tick_task.abort();
     }
 }
 
@@ -418,6 +448,7 @@ impl TreeRunner {
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Self {
         let mut tick_shutdown_rx = shutdown_rx.resubscribe();
+        let mut aem_tick_shutdown_rx = shutdown_rx.resubscribe();
         let TreeRunnerExtra {
             self_keyset,
             secrets,
@@ -477,6 +508,14 @@ impl TreeRunner {
             endpoint_trust_mode: None,
             #[cfg(feature = "admission-trust")]
             pre_disaster_trust_mode: None,
+            // Phase 3F (ADR-0066): production AEM engine + reconcilers.
+            // `with_nonce_seed` would let an operator mix in additional
+            // randomness for cycle-ID unpredictability; for 3F.1 the
+            // existing `new()` is sufficient since 3F.2 wires the
+            // outbound frames that consume cycle IDs.
+            aem_engine: crate::aem::ReconciliationEngine::new(self_thumb),
+            aem_pinsketch: crate::aem::PinSketchReconciler::new(),
+            aem_negentropy: crate::aem::NegentropyReconciler::new(),
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -742,11 +781,63 @@ impl TreeRunner {
             }
         });
 
+        // Phase 3F (ADR-0066): third tick task — drives the AEM
+        // ReconciliationEngine at `aem_tick_interval`. Election + AEM
+        // run on independent cadences (election ~200ms snake-freshness;
+        // AEM 30s ± jitter per MESH_ROUTING §6). Multiplexing one
+        // would either over-tick AEM or under-tick election.
+        //
+        // 3F.1 dispatches the engine's outputs but only acts on the
+        // bookkeeping ones (`NoChange`, `Rejected`). The actionable
+        // variants — `InitiateBaseline`/`InitiateExpedited` /
+        // `BeginNegentropyFallback` / `CycleCompleted` — are routed to
+        // a `tracing::warn!` with a "deferred to 3F.2" note so an
+        // unexpectedly-firing variant (which shouldn't happen yet,
+        // since no peer state is populated via
+        // `PeerAdvertisementNewThumb` until 3F.2) surfaces visibly per
+        // L11. `DemeritPeer` / `DisconnectPeer` are deferred to 3F.3.
+        let aem_tick_state = state.clone();
+        let aem_tick_clock = config.clock.clone();
+        let aem_tick_mint = config.mint_nonce.clone();
+        let aem_tick_interval = config.aem_tick_interval;
+        let aem_tick_self_thumb = self_thumb;
+        let aem_tick_metrics = metrics.clone();
+        let aem_tick_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(aem_tick_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = aem_tick_shutdown_rx.recv() => {
+                        tracing::trace!(
+                            thumb = %aem_tick_self_thumb.short_hex(),
+                            "tree runner: aem-tick-loop shutdown",
+                        );
+                        return;
+                    }
+                    _ = ticker.tick() => {}
+                }
+                let now = aem_tick_clock.now_ms();
+                let nonce = (aem_tick_mint)(now);
+                let mut s = aem_tick_state.lock().await;
+                aem_tick_metrics.inc_aem_tick_elapsed();
+                let out = s.aem_engine.step(
+                    crate::aem::AemInput::Tick {
+                        baseline_jitter_ms: nonce.aem_jitter_ms,
+                    },
+                    now,
+                );
+                handle_aem_output(out, aem_tick_self_thumb);
+            }
+        });
+
         Self {
             snapshot_rx,
             snapshot_tx,
             event_task,
             tick_task,
+            aem_tick_task,
             peer_table,
             self_thumb,
             state,
@@ -2082,6 +2173,86 @@ fn publish_snapshot(s: &RunnerState, tx: &watch::Sender<RunnerSnapshot>) {
         elected_root: s.election.current_root().cloned(),
         registered_peer_count: s.direct_peers.len(),
     });
+}
+
+/// Phase 3F (ADR-0066): dispatch an `AemOutput` from the AEM tick.
+///
+/// 3F.1 handles only the bookkeeping variants (`NoChange`, `Rejected`).
+/// The actionable variants — `InitiateBaseline`, `InitiateExpedited`,
+/// `BeginNegentropyFallback`, `CycleCompleted` — should NOT fire in
+/// 3F.1 because no peer state is populated via
+/// `PeerAdvertisementNewThumb` until 3F.2 wires that in; if one does
+/// fire we log it visibly (L11) rather than dropping silently. The
+/// `DemeritPeer` / `DisconnectPeer` variants are similarly logged
+/// until 3F.3 wires the real transport-layer kick path.
+fn handle_aem_output(out: crate::aem::AemOutput, self_thumb: PubkeyThumbprint) {
+    use crate::aem::AemOutput;
+    match out {
+        AemOutput::NoChange => {}
+        AemOutput::Rejected(rej) => {
+            tracing::trace!(
+                thumb = %self_thumb.short_hex(),
+                ?rej,
+                "tree runner: AEM tick rejected (no peer state yet — expected in 3F.1)",
+            );
+        }
+        AemOutput::InitiateBaseline { peer, cycle_id } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                cycle_id = ?cycle_id,
+                "AEM InitiateBaseline emitted before frame dispatch lands — deferred to 3F.2",
+            );
+        }
+        AemOutput::InitiateExpedited {
+            peer,
+            fire_at_ms,
+            cycle_id,
+        } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                fire_at_ms,
+                cycle_id = ?cycle_id,
+                "AEM InitiateExpedited emitted before frame dispatch lands — deferred to 3F.2",
+            );
+        }
+        AemOutput::BeginNegentropyFallback {
+            peer,
+            cycle_id,
+            reason,
+        } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                cycle_id = ?cycle_id,
+                ?reason,
+                "AEM BeginNegentropyFallback emitted before frame dispatch lands — deferred to 3F.2",
+            );
+        }
+        AemOutput::CycleCompleted { peer, cycle_id } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                cycle_id = ?cycle_id,
+                "AEM CycleCompleted emitted before frame dispatch lands — deferred to 3F.2",
+            );
+        }
+        AemOutput::DemeritPeer { peer } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                "AEM DemeritPeer emitted before disconnect dispatch lands — deferred to 3F.3",
+            );
+        }
+        AemOutput::DisconnectPeer { peer } => {
+            tracing::warn!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                "AEM DisconnectPeer emitted before disconnect dispatch lands — deferred to 3F.3",
+            );
+        }
+    }
 }
 
 #[cfg(test)]

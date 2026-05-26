@@ -48,7 +48,10 @@ fn nonce_factory(
             .expect("nonce rng mutex poisoned")
             .try_fill_bytes(&mut epoch_id)
             .expect("ChaCha20Rng never fails");
-        NonceMaterial { epoch_id }
+        NonceMaterial {
+            epoch_id,
+            aem_jitter_ms: 0,
+        }
     })
 }
 
@@ -74,6 +77,7 @@ fn spawn_node(
         metrics: None,
         election_mode: Default::default(),
         initial_authorized_roots: Vec::new(),
+        aem_tick_interval: Duration::from_millis(50),
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
     let mut actor_cfg = NodeActorConfig::<TreeRunner>::for_test(thumb, cfg);

@@ -265,7 +265,10 @@ fn nonce_factory(
             .expect("nonce rng poisoned")
             .try_fill_bytes(&mut epoch_id)
             .expect("ChaCha20Rng never fails");
-        prudent_mesh::routing::election::NonceMaterial { epoch_id }
+        prudent_mesh::routing::election::NonceMaterial {
+            epoch_id,
+            aem_jitter_ms: 0,
+        }
     })
 }
 
@@ -298,6 +301,7 @@ fn spawn_idle_node(
         metrics: Some(metrics),
         election_mode: Default::default(),
         initial_authorized_roots: vec![],
+        aem_tick_interval: Duration::from_millis(50),
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
     let mut actor_cfg = NodeActorConfig::<TreeRunner>::for_test(thumb, cfg);
