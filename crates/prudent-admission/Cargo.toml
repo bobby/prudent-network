@@ -22,6 +22,14 @@ tempfile = { workspace = true }
 # Seeded ChaCha20 RNG for the MeshCore agent tests (caller-supplied
 # randomness per L26).
 rand_chacha = { workspace = true }
+# `prudent-sim` for the Demo 2 disaster-mode visualization driver; the
+# `viz` feature pulls in `JsonlSink` / `DemoEvent` (see
+# `crates/prudent-sim/src/jsonl_sink.rs`).
+prudent-sim = { path = "../prudent-sim", default-features = false, features = ["viz"] }
+# `serde_json` is in the prudent-sim viz dep graph but is not a public
+# re-export; the disaster-mode demo driver needs it directly to build
+# `DemoEvent::Custom { body: serde_json::Value }` payloads.
+serde_json  = "1"
 # `test-util` enables `#[tokio::test(start_paused = true)]` for the
 # `run_loop_reads_supplied_clock_not_wall_clock` test under the
 # non-madsim lane. Under madsim, the `#[madsim::test]` macro takes

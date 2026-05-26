@@ -3535,6 +3535,7 @@ dependencies = [
  "madsim-tokio",
  "ml-kem",
  "prudent-core",
+ "prudent-sim",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",
  "reqwest 0.13.3",

@@ -42,18 +42,34 @@ Thumbprints are rendered as lowercase hex over the full 32 bytes
 (`prudent_sim::jsonl_sink::thumb_hex`). The viewer truncates for
 display but uses the full string for node IDs.
 
+## Demos
+
+- **Demo 1 — revocation propagation:** `index.html` + `player.js`.
+  Source artifact: `target/viz-output/revocation-200.jsonl`
+  (regenerate with the cargo command at the top of this README).
+- **Demo 2 — disaster mode:** `disaster.html` + `disaster.js`.
+  Source artifact: `target/viz-output/disaster-mode.jsonl`.
+  Regenerate with:
+  ```bash
+  cargo test --release -p prudent-admission --test disaster_mode_viz \
+    -- --ignored --nocapture
+  ```
+
 ## Files
 
-- `index.html` — entry page (Demo 1 revocation playback).
-- `player.js` — JSONL parser + cytoscape.js driver.
-- `style.css` — minimal styling.
+- `index.html` / `player.js` — Demo 1 (revocation propagation). Uses
+  cytoscape.js for the node-graph view.
+- `disaster.html` / `disaster.js` — Demo 2 (disaster mode). State-
+  machine view; no graph library required.
+- `style.css` — shared styling.
 
-Cytoscape.js is loaded from CDN (`unpkg.com`); no build step, no npm.
+Cytoscape.js (used by Demo 1 only) is loaded from CDN (`unpkg.com`);
+no build step, no npm.
 
 ## Adding a new demo
 
-Demo 2 (Disaster Mode) will land a `disaster.html` variant that
-reuses `player.js` and adds a side-panel for the disaster state
-machine. Drive new visualizations off the `custom` event variant
-with a `kind_label` discriminator — the player already logs
-unknown custom events to the bottom log.
+Drive new visualizations off the `custom` event variant with a
+`kind_label` discriminator. The disaster viewer routes on
+`kind_label` (`partition.normal`, `round.open`, `officer.signature`,
+…); new demos can do the same. Each demo gets its own HTML + JS
+file; share `style.css`.

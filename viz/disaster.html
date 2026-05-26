@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Prudent — Disaster Mode Viz</title>
+  <link rel="stylesheet" href="style.css">
+  <style>
+    /* Disaster-specific layout: state panel on the left, event log on the
+       right, timeline at bottom. No cytoscape graph — Disaster Mode is
+       a control-plane state machine, not a topology. */
+    #main {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+    }
+    #state-panel {
+      width: 50%;
+      padding: 20px;
+      background: #fff;
+      border-right: 1px solid #ddd;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow: auto;
+    }
+    #state-banner {
+      padding: 16px 20px;
+      border-radius: 6px;
+      font-size: 20px;
+      font-weight: 600;
+      text-align: center;
+      transition: background-color 0.3s, color 0.3s;
+      background: #4caf50;
+      color: #fff;
+    }
+    #state-banner.partition  { background: #ff9800; }
+    #state-banner.round-open { background: #fb8c00; }
+    #state-banner.disaster   { background: #f44336; }
+    #state-banner.recovering { background: #ffb300; color: #222; }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+    }
+    .stat-card {
+      padding: 10px 12px;
+      background: #f5f5f5;
+      border: 1px solid #e0e0e0;
+      border-radius: 4px;
+      font-size: 13px;
+    }
+    .stat-card .label {
+      font-size: 10px;
+      color: #777;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 4px;
+    }
+    .stat-card .value {
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 16px;
+      color: #222;
+    }
+    .stat-card.flag-on .value { color: #b71c1c; }
+    .stat-card.flag-off .value { color: #2e7d32; }
+    #event-stream {
+      flex: 1;
+      background: #1e1e1e;
+      color: #ddd;
+      padding: 10px 16px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 12px;
+      overflow: auto;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+    .event-line {
+      padding: 2px 0;
+      border-bottom: 1px solid #2a2a2a;
+    }
+    .event-line .ts     { color: #888; }
+    .event-line .kind   { color: #4fc3f7; }
+    .event-line .body   { color: #c8e6c9; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; color: #777; margin: 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Prudent — Disaster Mode End-to-End</h1>
+    <div class="controls-top">
+      <label for="file">Load JSONL:</label>
+      <input type="file" id="file" accept=".jsonl,application/x-ndjson">
+      <span id="stats" class="stats">No file loaded.</span>
+    </div>
+  </header>
+
+  <div id="main">
+    <div id="state-panel">
+      <div id="state-banner">NORMAL OPERATIONS</div>
+
+      <h2>State machine</h2>
+      <div class="stat-grid">
+        <div class="stat-card" id="card-partition">
+          <div class="label">Partition</div>
+          <div class="value">none</div>
+        </div>
+        <div class="stat-card" id="card-round">
+          <div class="label">Disaster round</div>
+          <div class="value">not open</div>
+        </div>
+        <div class="stat-card" id="card-quorum">
+          <div class="label">Officer quorum</div>
+          <div class="value">0 / 2</div>
+        </div>
+        <div class="stat-card" id="card-creds">
+          <div class="label">Disaster credentials</div>
+          <div class="value">0</div>
+        </div>
+        <div class="stat-card flag-off" id="card-disaster-mode">
+          <div class="label">STH cache disaster_mode</div>
+          <div class="value">false</div>
+        </div>
+        <div class="stat-card flag-off" id="card-audit">
+          <div class="label">Audit trail to Rekor</div>
+          <div class="value">live</div>
+        </div>
+      </div>
+
+      <h2>Site</h2>
+      <div id="site-info" class="stat-card">
+        <div class="label">DID</div>
+        <div class="value" id="site-did">—</div>
+      </div>
+    </div>
+
+    <pre id="event-stream" aria-label="event log"></pre>
+  </div>
+
+  <footer>
+    <button id="play" title="Play / pause" disabled>▶</button>
+    <button id="reset" title="Reset to start" disabled>⏮</button>
+    <input type="range" id="timeline" min="0" max="100" value="0" disabled>
+    <span id="clock" class="clock">0 ms</span>
+    <label for="speed">Speed:</label>
+    <select id="speed">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+      <option value="5">5×</option>
+      <option value="10">10×</option>
+    </select>
+  </footer>
+
+  <script src="disaster.js"></script>
+</body>
+</html>
