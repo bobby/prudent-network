@@ -42,6 +42,11 @@ use prudent_sim::transport::FrameSize;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
+// Phase 3F (ADR-0066): `Reconciler` trait must be in scope so
+// `initiate` / `step_inbound` are callable on the concrete
+// `PinSketchReconciler` / `NegentropyReconciler` values.
+use crate::aem::Reconciler as _;
+
 use super::election::{
     new_verified_peer_advertisement, new_verified_root_announcement, ElectedRoot, ElectionInput,
     ElectionOutput, ElectionState, NonceMaterial,
@@ -75,8 +80,9 @@ pub const MAX_RATE_LIMITED_ROOTS: usize = 256;
 
 /// Wire-side frame routed by the actor sim. Discriminates between
 /// hybrid-signed [`RootAnnouncement`] envelopes,
-/// [`PeerAdvertisement`] envelopes, and
-/// [`crate::trust::revocation::RevocationMutation`] floods.
+/// [`PeerAdvertisement`] envelopes,
+/// [`crate::trust::revocation::RevocationMutation`] floods, and the
+/// AEM PinSketch / Negentropy reconciliation frames (Phase 3F).
 #[derive(Clone, Debug)]
 pub enum RoutingFrame {
     RootAnn(HybridEnvelope44),
@@ -86,6 +92,14 @@ pub enum RoutingFrame {
     /// them verbatim without re-encoding. Backed by `bytes::Bytes`
     /// so per-peer fan-out clones a refcount, not the ≤ 8 KiB body.
     RevMut(Bytes),
+    /// Phase 3F (ADR-0066): raw PinSketch sketch bytes. Treated as
+    /// opaque by the runner; `crate::aem::PinSketchReconciler`
+    /// decodes the inner sketch.
+    AemPinSketch(Bytes),
+    /// Phase 3F (ADR-0066): raw Negentropy v1 message bytes. Treated
+    /// as opaque by the runner; `crate::aem::NegentropyReconciler`
+    /// decodes the inner message.
+    AemNegentropy(Bytes),
 }
 
 impl FrameSize for RoutingFrame {
@@ -100,7 +114,9 @@ impl FrameSize for RoutingFrame {
             RoutingFrame::RootAnn(e) | RoutingFrame::PeerAd(e) => {
                 e.payload.len() + e.signature.ed25519.len() + e.signature.mldsa.len()
             }
-            RoutingFrame::RevMut(bytes) => bytes.len(),
+            RoutingFrame::RevMut(bytes)
+            | RoutingFrame::AemPinSketch(bytes)
+            | RoutingFrame::AemNegentropy(bytes) => bytes.len(),
         }
     }
 }
@@ -366,12 +382,13 @@ struct RunnerState {
     /// and 3F.3 (`DemeritPeer` / `DisconnectPeer`).
     aem_engine: crate::aem::ReconciliationEngine,
     /// Phase 3F: PinSketch reconciler — primary anti-entropy algorithm
-    /// per `MESH_ROUTING §6.2`. Wired into the AEM dispatch in 3F.2.
-    #[allow(dead_code, reason = "wired by sub-batch 3F.2 (frame dispatch)")]
+    /// per `MESH_ROUTING §6.2`. Used by the AEM dispatch in
+    /// [`initiate_pinsketch`] and the `RoutingFrame::AemPinSketch` arm
+    /// of [`handle_frame`].
     aem_pinsketch: crate::aem::PinSketchReconciler,
     /// Phase 3F: Negentropy reconciler — fallback when PinSketch
-    /// decode fails. Wired into the AEM dispatch in 3F.2.
-    #[allow(dead_code, reason = "wired by sub-batch 3F.2 (frame dispatch)")]
+    /// decode fails. Used by [`initiate_negentropy`] and the
+    /// `RoutingFrame::AemNegentropy` arm of [`handle_frame`].
     aem_negentropy: crate::aem::NegentropyReconciler,
 }
 
@@ -558,6 +575,12 @@ impl TreeRunner {
         let event_clock = config.clock.clone();
         let event_registry = registry.clone();
         let event_metrics = metrics.clone();
+        // Phase 3F (ADR-0066): event_task mints a NonceMaterial per
+        // event so the AEM dispatch (PeerAdvertisementNewThumb /
+        // PinSketchReceived / NegentropyFrame paths in `handle_frame`)
+        // can source the L26 expedited-jitter from the same nonce
+        // factory as the election tick.
+        let event_mint = config.mint_nonce.clone();
         let event_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -622,6 +645,7 @@ impl TreeRunner {
                                 s.election.remove_authorized_root(p);
                             }
                             TransportEvent::Frame { from, frame } => {
+                                let nonce = (event_mint)(now);
                                 let _ = handle_frame(
                                     &mut s,
                                     from,
@@ -631,6 +655,7 @@ impl TreeRunner {
                                     &event_registry,
                                     &event_metrics,
                                     &mut deferred,
+                                    nonce.aem_jitter_ms,
                                 ).await;
                             }
                         }
@@ -802,6 +827,8 @@ impl TreeRunner {
         let aem_tick_interval = config.aem_tick_interval;
         let aem_tick_self_thumb = self_thumb;
         let aem_tick_metrics = metrics.clone();
+        let aem_tick_registry = registry.clone();
+        let aem_tick_snapshot_tx = snapshot_tx.clone();
         let aem_tick_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(aem_tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -828,7 +855,14 @@ impl TreeRunner {
                     },
                     now,
                 );
-                handle_aem_output(out, aem_tick_self_thumb);
+                execute_aem_output(
+                    out,
+                    &mut s,
+                    now,
+                    &aem_tick_registry,
+                    &aem_tick_snapshot_tx,
+                    &aem_tick_metrics,
+                );
             }
         });
 
@@ -1652,6 +1686,11 @@ impl RevMutFlood {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Phase 3F (ADR-0066): `aem_jitter_ms` is the per-event L26 jitter
+/// for AEM expedited scheduling. Minted by the event task once per
+/// `TransportEvent` via `mint_nonce(now_ms)`; passed in rather than
+/// re-minted here so a single event's AEM dispatches share one jitter
+/// value.
 async fn handle_frame(
     s: &mut RunnerState,
     from: PubkeyThumbprint,
@@ -1661,6 +1700,7 @@ async fn handle_frame(
     registry: &TransportRegistry<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
     deferred: &mut Option<RevMutFlood>,
+    aem_jitter_ms: u32,
 ) -> Result<(), ()> {
     match frame {
         RoutingFrame::RootAnn(env) => {
@@ -1940,6 +1980,20 @@ async fn handle_frame(
             match outcome {
                 crate::peer::table::UpdateOutcome::Inserted => {
                     metrics.inc_peer_table_inserted();
+                    // Phase 3F (ADR-0066): newly-observed thumbprint →
+                    // feed `PeerAdvertisementNewThumb` to the AEM engine
+                    // so it schedules an expedited cycle. The engine
+                    // coalesces if a cycle is already in flight per
+                    // ADR-0055 §6.3.
+                    let new_thumb = PubkeyThumbprint(adv.node_pubkey_thumbprint);
+                    let aem_out = s.aem_engine.step(
+                        crate::aem::AemInput::PeerAdvertisementNewThumb {
+                            peer: new_thumb,
+                            jitter_ms: aem_jitter_ms,
+                        },
+                        now_ms,
+                    );
+                    execute_aem_output(aem_out, s, now_ms, registry, snapshot_tx, metrics);
                 }
                 crate::peer::table::UpdateOutcome::Refreshed => {
                     metrics.inc_peer_table_refreshed();
@@ -1952,6 +2006,115 @@ async fn handle_frame(
                     );
                     metrics.inc_peer_table_full_refused();
                 }
+            }
+            Ok(())
+        }
+        RoutingFrame::AemPinSketch(bytes) => {
+            // Phase 3F (ADR-0066): mirrors `aem/sim_runner.rs:341–387`
+            // except (1) no `MembershipList` reply (production drops
+            // the convergence shortcut), (2) outbound NoChange-path
+            // reconciler-step is what surfaces the engine transition,
+            // not the ack.
+            metrics.inc_inter_peer_frame_received(crate::metrics::FrameKind::AemPinSketch);
+            let out = s.aem_engine.step(
+                crate::aem::AemInput::PinSketchReceived {
+                    from,
+                    sketch_bytes: &bytes,
+                },
+                now_ms,
+            );
+            // If the engine is fine with the receipt (`NoChange`),
+            // walk the reconciler's inbound step to detect decode
+            // failure → drive PinSketch failure into the engine so a
+            // Negentropy fallback fires on next dispatch.
+            if matches!(out, crate::aem::AemOutput::NoChange) {
+                let peer_state = match s.aem_engine.peer_state(from) {
+                    Some(ps) => ps.clone(),
+                    None => {
+                        // No peer state yet → unexpected (engine input
+                        // should have created it). Skip rather than panic.
+                        return Ok(());
+                    }
+                };
+                use crate::aem::ReconcilerStep;
+                // `step_inbound` takes `&Self::Frame` which is `&Vec<u8>`
+                // for both reconcilers; `&bytes` is `&Bytes`. Materialise
+                // once for the call (cheap — the inbound body is already
+                // bounded by `MAX_FRAME_BODY_LEN`).
+                let bytes_vec = bytes.to_vec();
+                let step = s.aem_pinsketch.step_inbound(&peer_state, &bytes_vec);
+                match step {
+                    ReconcilerStep::Done => {
+                        let _ = s.aem_engine.force_complete_cycle(from, now_ms);
+                        metrics.inc_aem_cycle_completed();
+                    }
+                    ReconcilerStep::Failed { reason } => {
+                        let follow = s.aem_engine.step(
+                            crate::aem::AemInput::PinSketchFailure { from, reason },
+                            now_ms,
+                        );
+                        execute_aem_output(follow, s, now_ms, registry, snapshot_tx, metrics);
+                    }
+                    ReconcilerStep::Continue { .. } => {
+                        // PinSketch's `step_inbound` never returns
+                        // Continue today (single-roundtrip protocol).
+                        // L11: log visibly if a future revision starts.
+                        tracing::warn!(
+                            thumb = %s.self_thumb.short_hex(),
+                            from = %from.short_hex(),
+                            "AEM PinSketch step_inbound returned Continue — unexpected single-roundtrip violation",
+                        );
+                    }
+                }
+            } else {
+                execute_aem_output(out, s, now_ms, registry, snapshot_tx, metrics);
+            }
+            Ok(())
+        }
+        RoutingFrame::AemNegentropy(bytes) => {
+            // Phase 3F (ADR-0066): mirrors `aem/sim_runner.rs:388–414`.
+            // Negentropy is multi-roundtrip; `Continue { reply }`
+            // sends a fresh `AemNegentropy` frame back.
+            metrics.inc_inter_peer_frame_received(crate::metrics::FrameKind::AemNegentropy);
+            let out = s.aem_engine.step(
+                crate::aem::AemInput::NegentropyFrame {
+                    from,
+                    frame: &bytes,
+                },
+                now_ms,
+            );
+            if matches!(out, crate::aem::AemOutput::NoChange) {
+                let peer_state = match s.aem_engine.peer_state(from) {
+                    Some(ps) => ps.clone(),
+                    None => return Ok(()),
+                };
+                use crate::aem::ReconcilerStep;
+                let bytes_vec = bytes.to_vec();
+                let step = s.aem_negentropy.step_inbound(&peer_state, &bytes_vec);
+                match step {
+                    ReconcilerStep::Continue { reply } => {
+                        send_aem_frame(
+                            registry,
+                            from,
+                            s.self_thumb,
+                            RoutingFrame::AemNegentropy(Bytes::from(reply)),
+                            metrics,
+                            crate::metrics::FrameKind::AemNegentropy,
+                        );
+                    }
+                    ReconcilerStep::Done => {
+                        let _ = s.aem_engine.force_complete_cycle(from, now_ms);
+                        metrics.inc_aem_cycle_completed();
+                    }
+                    ReconcilerStep::Failed { .. } => {
+                        let follow = s
+                            .aem_engine
+                            .step(crate::aem::AemInput::CycleFailed { peer: from }, now_ms);
+                        execute_aem_output(follow, s, now_ms, registry, snapshot_tx, metrics);
+                    }
+                }
+            } else {
+                execute_aem_output(out, s, now_ms, registry, snapshot_tx, metrics);
             }
             Ok(())
         }
@@ -2175,82 +2338,186 @@ fn publish_snapshot(s: &RunnerState, tx: &watch::Sender<RunnerSnapshot>) {
     });
 }
 
-/// Phase 3F (ADR-0066): dispatch an `AemOutput` from the AEM tick.
+/// Phase 3F (ADR-0066): dispatch an `AemOutput`.
 ///
-/// 3F.1 handles only the bookkeeping variants (`NoChange`, `Rejected`).
-/// The actionable variants — `InitiateBaseline`, `InitiateExpedited`,
-/// `BeginNegentropyFallback`, `CycleCompleted` — should NOT fire in
-/// 3F.1 because no peer state is populated via
-/// `PeerAdvertisementNewThumb` until 3F.2 wires that in; if one does
-/// fire we log it visibly (L11) rather than dropping silently. The
-/// `DemeritPeer` / `DisconnectPeer` variants are similarly logged
-/// until 3F.3 wires the real transport-layer kick path.
-fn handle_aem_output(out: crate::aem::AemOutput, self_thumb: PubkeyThumbprint) {
+/// Called from:
+/// - The AEM tick task after `engine.step(Tick { .. })`.
+/// - The event task after `engine.step(PeerAdvertisementNewThumb { .. })`,
+///   `PinSketchReceived { .. }`, `NegentropyFrame { .. }`, etc.
+///
+/// 3F.2 wires the actionable variants — `InitiateBaseline`,
+/// `InitiateExpedited`, `BeginNegentropyFallback`, `CycleCompleted` —
+/// through to actual outbound frame emission via the runner's
+/// registry. `DemeritPeer` / `DisconnectPeer` remain deferred to 3F.3
+/// (production peer-kick path is not yet wired).
+///
+/// **Production convergence note (3F.2 scope gap, ROADMAP §4.3
+/// follow-up).** The reconcilers' `ReconcilerStep::Done` does not
+/// surface decoded diffs today (the sim works around this via the
+/// `MembershipList` fallback, which ADR-0066 deliberately did not
+/// port). Until diff extraction lands, the production runner's AEM
+/// exchange completes the engine cycle but does not merge memberships
+/// through PinSketch / Negentropy — wire frames flow, engine state
+/// machines advance, counters bump, but `peer_table` is still grown
+/// only by direct `PeerAdvertisement` reception. Frame plumbing is
+/// the 3F.2 contribution.
+fn execute_aem_output(
+    out: crate::aem::AemOutput,
+    s: &mut RunnerState,
+    _now_ms: u64,
+    registry: &TransportRegistry<RoutingFrame>,
+    snapshot_tx: &watch::Sender<RunnerSnapshot>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
     use crate::aem::AemOutput;
+    let self_thumb = s.self_thumb;
     match out {
         AemOutput::NoChange => {}
         AemOutput::Rejected(rej) => {
             tracing::trace!(
                 thumb = %self_thumb.short_hex(),
                 ?rej,
-                "tree runner: AEM tick rejected (no peer state yet — expected in 3F.1)",
+                "tree runner: AEM engine rejected input",
             );
         }
         AemOutput::InitiateBaseline { peer, cycle_id } => {
-            tracing::warn!(
+            tracing::trace!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
                 cycle_id = ?cycle_id,
-                "AEM InitiateBaseline emitted before frame dispatch lands — deferred to 3F.2",
+                "AEM: initiating baseline PinSketch cycle",
             );
+            metrics.inc_aem_baseline_cycle_initiated();
+            initiate_pinsketch(s, peer, registry, metrics);
         }
         AemOutput::InitiateExpedited {
             peer,
             fire_at_ms,
             cycle_id,
         } => {
-            tracing::warn!(
+            // 3F.2: fire immediately. Honouring `fire_at_ms` jittered
+            // scheduling is a 3F.4 polish concern — the tick task
+            // already adds baseline jitter via
+            // `NonceMaterial::aem_jitter_ms`; the additional
+            // PeerAdvertisementNewThumb expedited-jitter is currently
+            // collapsed to fire-now. The fire-now path is correct,
+            // just less coalesced than the spec's 100–500 ms target.
+            tracing::trace!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
                 fire_at_ms,
                 cycle_id = ?cycle_id,
-                "AEM InitiateExpedited emitted before frame dispatch lands — deferred to 3F.2",
+                "AEM: initiating expedited PinSketch cycle (fire_at honored as fire-now in 3F.2)",
             );
+            metrics.inc_aem_expedited_cycle_initiated();
+            initiate_pinsketch(s, peer, registry, metrics);
         }
         AemOutput::BeginNegentropyFallback {
             peer,
             cycle_id,
             reason,
         } => {
-            tracing::warn!(
+            tracing::trace!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
                 cycle_id = ?cycle_id,
                 ?reason,
-                "AEM BeginNegentropyFallback emitted before frame dispatch lands — deferred to 3F.2",
+                "AEM: PinSketch → Negentropy fallback",
             );
+            metrics.inc_aem_negentropy_fallback();
+            initiate_negentropy(s, peer, registry, metrics);
         }
         AemOutput::CycleCompleted { peer, cycle_id } => {
-            tracing::warn!(
+            tracing::trace!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
                 cycle_id = ?cycle_id,
-                "AEM CycleCompleted emitted before frame dispatch lands — deferred to 3F.2",
+                "AEM: cycle completed (membership-merge deferred until reconciler diff extraction lands)",
             );
+            metrics.inc_aem_cycle_completed();
+            publish_snapshot(s, snapshot_tx);
         }
         AemOutput::DemeritPeer { peer } => {
             tracing::warn!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
-                "AEM DemeritPeer emitted before disconnect dispatch lands — deferred to 3F.3",
+                "AEM DemeritPeer emitted — deferred to 3F.3 (peer-kick path)",
             );
         }
         AemOutput::DisconnectPeer { peer } => {
             tracing::warn!(
                 thumb = %self_thumb.short_hex(),
                 peer = %peer.short_hex(),
-                "AEM DisconnectPeer emitted before disconnect dispatch lands — deferred to 3F.3",
+                "AEM DisconnectPeer emitted — deferred to 3F.3 (peer-kick path)",
             );
+        }
+    }
+}
+
+/// Outbound PinSketch initiator path. Reads the engine's per-peer
+/// state, asks the reconciler for the initiator's first message, and
+/// sends it via the registry (or drops if the peer isn't currently
+/// wired — the registry returns `None` and the engine will retry on
+/// next tick).
+fn initiate_pinsketch(
+    s: &mut RunnerState,
+    peer: PubkeyThumbprint,
+    registry: &TransportRegistry<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    let peer_state = match s.aem_engine.peer_state(peer) {
+        Some(ps) => ps.clone(),
+        None => return,
+    };
+    let sketch = s.aem_pinsketch.initiate(&peer_state);
+    send_aem_frame(
+        registry,
+        peer,
+        s.self_thumb,
+        RoutingFrame::AemPinSketch(Bytes::from(sketch)),
+        metrics,
+        crate::metrics::FrameKind::AemPinSketch,
+    );
+}
+
+/// Outbound Negentropy fallback path. Same shape as
+/// [`initiate_pinsketch`] but uses the Negentropy reconciler.
+fn initiate_negentropy(
+    s: &mut RunnerState,
+    peer: PubkeyThumbprint,
+    registry: &TransportRegistry<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    let peer_state = match s.aem_engine.peer_state(peer) {
+        Some(ps) => ps.clone(),
+        None => return,
+    };
+    let frame = s.aem_negentropy.initiate(&peer_state);
+    send_aem_frame(
+        registry,
+        peer,
+        s.self_thumb,
+        RoutingFrame::AemNegentropy(Bytes::from(frame)),
+        metrics,
+        crate::metrics::FrameKind::AemNegentropy,
+    );
+}
+
+/// Per-peer fire-and-forget send of an AEM frame. Bumps the matching
+/// `inter_peer_frame_*_sent` counter. If the peer isn't currently
+/// wired (registry `get` returns `None`), the send is silently
+/// dropped — the engine will retry on the next baseline tick.
+fn send_aem_frame(
+    registry: &TransportRegistry<RoutingFrame>,
+    to: PubkeyThumbprint,
+    from: PubkeyThumbprint,
+    frame: RoutingFrame,
+    metrics: &crate::metrics::MeshMetrics,
+    kind: crate::metrics::FrameKind,
+) {
+    if let Some(tx) = registry.get(to) {
+        if tx.try_send(TransportEvent::Frame { from, frame }).is_ok() {
+            metrics.inc_inter_peer_frame_sent(kind);
         }
     }
 }

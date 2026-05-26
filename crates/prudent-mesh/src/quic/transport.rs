@@ -134,6 +134,38 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send a raw PinSketch sketch frame (Phase 3F, ADR-0066).
+    ///
+    /// `body` is the binary sketch produced by
+    /// `prudent_mesh::aem::PinSketchReconciler::initiate` or
+    /// `step_inbound`. The framing layer treats it as opaque.
+    pub fn send_aem_pinsketch(&self, body: &[u8]) -> Result<(), QuicError> {
+        let framed = prudent_core::routing::framing::encode_aem_pinsketch_frame(body)?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::AemPinSketch);
+        Ok(())
+    }
+
+    /// Send a raw Negentropy v1 message frame (Phase 3F, ADR-0066).
+    ///
+    /// `body` is the binary message produced by
+    /// `prudent_mesh::aem::NegentropyReconciler::initiate` or
+    /// `step_inbound`. The framing layer treats it as opaque.
+    pub fn send_aem_negentropy(&self, body: &[u8]) -> Result<(), QuicError> {
+        let framed = prudent_core::routing::framing::encode_aem_negentropy_frame(body)?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::AemNegentropy);
+        Ok(())
+    }
+
     /// Run the post-handshake VC negotiation protocol (Phase 3A, ADR-0059).
     ///
     /// Called immediately after a TLS handshake completes when the endpoint's
