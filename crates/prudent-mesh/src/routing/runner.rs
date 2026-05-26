@@ -400,6 +400,19 @@ struct RunnerState {
     /// correct. The actor-sim path never populates this map (the sim
     /// has no QUIC), so `disconnect_peer` on a sim node finds no
     /// entry and bumps `aem_disconnect_close_failed_total`.
+    ///
+    /// **Lifetime note.** Dropping the [`TreeRunner`] runs the default
+    /// `Drop` for this `BTreeMap`, which drops each
+    /// `quinn::Connection`. Each `Connection` is an `Arc` over the
+    /// internal `quinn::ConnectionInner`; dropping the runner-held
+    /// handle only decrements the Arc. If the QUIC endpoint task
+    /// (`PeerEndpoint`) still holds a clone, the connection stays
+    /// alive — operationally correct, since the endpoint is the
+    /// transport-level owner and the runner is only the
+    /// keeper-of-record for admission. To fully tear down peer
+    /// traffic, the caller must drop the `PeerEndpoint` after the
+    /// `TreeRunner` (in that order, so admission-state cleanup
+    /// completes before transport teardown).
     peer_connections: std::collections::BTreeMap<PubkeyThumbprint, quinn::Connection>,
 }
 
@@ -842,6 +855,21 @@ impl TreeRunner {
                 }
                 let now = aem_tick_clock.now_ms();
                 let nonce = (aem_tick_mint)(now);
+                // ADR-0066 belt-and-braces: the engine clamps
+                // `baseline_jitter_ms` to
+                // `0..=aem::BASELINE_JITTER_MAX_MS` internally, but
+                // callers that overshoot still silently lose precision.
+                // Catch misconfiguration early in tests / madsim so the
+                // L26 contract (caller picks within the spec range) is
+                // enforced at the entry point.
+                debug_assert!(
+                    nonce.aem_jitter_ms <= crate::aem::BASELINE_JITTER_MAX_MS,
+                    "NonceMaterial::aem_jitter_ms = {} exceeds MESH_ROUTING §6 \
+                     BASELINE_JITTER_MAX_MS = {}; engine will clamp but caller \
+                     is supplying out-of-spec values",
+                    nonce.aem_jitter_ms,
+                    crate::aem::BASELINE_JITTER_MAX_MS,
+                );
                 let mut s = aem_tick_state.lock().await;
                 aem_tick_metrics.inc_aem_tick_elapsed();
                 let out = s.aem_engine.step(
@@ -1012,17 +1040,34 @@ impl TreeRunner {
     /// [`MAX_DIRECT_PEERS`] cap was already reached (L7).
     pub async fn admit_direct_peer(&self, peer_thumb: PubkeyThumbprint) -> bool {
         let mut s = self.state.lock().await;
-        if s.direct_peers.len() >= MAX_DIRECT_PEERS && !s.direct_peers.contains(&peer_thumb) {
-            tracing::warn!(
-                thumb = %self.self_thumb.short_hex(),
-                new_peer = %peer_thumb.short_hex(),
-                cap = MAX_DIRECT_PEERS,
-                "tree runner: dropping QUIC PeerUp — direct-peer cap reached (L7)",
-            );
-            self.metrics.inc_direct_peer_cap_dropped();
+        admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics)
+    }
+
+    /// Phase 3F (ADR-0066) sub-batch 3F.3: atomic admit + QUIC-connection
+    /// registration under a single lock acquisition. Closes the two-lock
+    /// race that existed when `admit_quic_peer_with_vc` called
+    /// `admit_direct_peer` (lock #1, insert into `direct_peers`) and
+    /// then re-took the lock to insert into `peer_connections`: a
+    /// concurrent `disconnect_peer` between the two locks would observe
+    /// the peer in `direct_peers` and clean it up, then the second
+    /// insert would leave a stale entry in `peer_connections` for a peer
+    /// no longer in routing state.
+    ///
+    /// Returns `true` if both inserts succeeded, `false` if the
+    /// `MAX_DIRECT_PEERS` cap was reached (in which case neither map is
+    /// modified). Only compiled when the `admission-trust` Cargo feature
+    /// is active — the only caller is `admit_quic_peer_with_vc`.
+    #[cfg(feature = "admission-trust")]
+    async fn admit_direct_peer_with_quic(
+        &self,
+        peer_thumb: PubkeyThumbprint,
+        conn: quinn::Connection,
+    ) -> bool {
+        let mut s = self.state.lock().await;
+        if !admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics) {
             return false;
         }
-        s.direct_peers.insert(peer_thumb);
+        s.peer_connections.insert(peer_thumb, conn);
         true
     }
 
@@ -1557,23 +1602,25 @@ impl TreeRunner {
             .vc_negotiate(is_initiator, local_vc, now_ms)
             .await
             .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?;
-        if self.admit_direct_peer(peer_thumb).await {
+        // Phase 3F (ADR-0066) sub-batch 3F.3: atomic admit + QUIC
+        // registration via `admit_direct_peer_with_quic` — both inserts
+        // happen under a single lock acquisition, closing the two-lock
+        // window where a concurrent `disconnect_peer` could observe
+        // mismatched state. `peer_conn.quinn()` is `Arc`-shaped
+        // internally; the clone is cheap. Re-admission overwrites any
+        // existing entry — a peer reconnecting overwrites the stale handle.
+        if self
+            .admit_direct_peer_with_quic(peer_thumb, peer_conn.quinn().clone())
+            .await
+        {
             self.metrics.inc_vc_presentation_accepted();
-            // Phase 3F (ADR-0066) sub-batch 3F.3: register the QUIC
-            // connection so a later AEM-driven disconnect can close
-            // it. `peer_conn.quinn()` is `Arc`-shaped internally; the
-            // clone is cheap. Replaces any existing entry — a peer
-            // reconnecting overwrites the stale handle.
-            let mut s = self.state.lock().await;
-            s.peer_connections
-                .insert(peer_thumb, peer_conn.quinn().clone());
             Ok(())
         } else {
             // VC was valid but PeerTable is full — caller MUST close the
             // QUIC connection. We do NOT bump accepted (the peer never
             // entered PeerTable) and we do NOT bump rejected (the VC
-            // itself was valid); admit_direct_peer already bumped
-            // direct_peer_cap_dropped_total.
+            // itself was valid); the helper already bumped
+            // direct_peer_cap_dropped_total under the lock.
             Err(crate::trust::TrustError::DirectPeerCapReached)
         }
     }
@@ -1625,41 +1672,19 @@ impl TreeRunner {
         // cleanup BEFORE releasing. The synthetic cleanup is the
         // load-bearing security action; the QUIC close is operational
         // cleanup that follows.
+        //
+        // LOAD-BEARING-AEM-DISCONNECT-ORDERING: this path and
+        // `execute_aem_output`'s `DisconnectPeer` arm both call
+        // `aem_extract_conn_and_cleanup_under_lock` + `aem_close_extracted_conn`
+        // in the same order. If you change the ordering here, change it
+        // there too (or refactor to share even more — currently the only
+        // difference is whether the caller holds the lock).
         let conn_to_close = {
             let mut s = self.state.lock().await;
-            let conn = s.peer_connections.remove(&peer);
-            cleanup_after_peer_down(&mut s, peer);
-            conn
+            aem_extract_conn_and_cleanup_under_lock(&mut s, peer)
         };
 
-        self.metrics.inc_aem_peer_disconnected();
-
-        match conn_to_close {
-            Some(conn) => {
-                // Initiate quinn's close handshake. The
-                // `quinn::Connection::close` call doesn't block on the
-                // peer ack — it returns once the close-frame is
-                // queued. Per `MESH_ROUTING.md §4.1` close code 0 +
-                // "aem-disconnect" reason is the convention.
-                conn.close(quinn::VarInt::from_u32(0), b"aem-disconnect");
-            }
-            None => {
-                // No registered connection. In the actor-sim this is
-                // the normal path (no QUIC ever wired). In production
-                // it indicates a wiring bug (the operator skipped
-                // `admit_quic_peer_with_vc` or the peer was already
-                // dropped by a prior disconnect). L11 visibility:
-                // bump the dedicated counter so the gap is observable
-                // on `/metrics` rather than silently absorbed.
-                self.metrics.inc_aem_disconnect_close_failed();
-                tracing::debug!(
-                    thumb = %self.self_thumb.short_hex(),
-                    peer = %peer.short_hex(),
-                    "AEM disconnect: no QUIC connection registered (sim path \
-                     or already-disconnected)",
-                );
-            }
-        }
+        aem_close_extracted_conn(conn_to_close, self.self_thumb, peer, &self.metrics);
     }
 }
 
@@ -2566,29 +2591,92 @@ fn execute_aem_output(
             );
         }
         AemOutput::DisconnectPeer { peer } => {
-            // Phase 3F (ADR-0066) sub-batch 3F.3: clean up routing
-            // state BEFORE closing the QUIC connection (the security
-            // ordering invariant — see `TreeRunner::disconnect_peer`
-            // doc-comment for the rationale). The runner's public
-            // `disconnect_peer` is the same primitive but takes the
-            // outer lock; here we already hold `s` so we inline the
-            // routing-state side and rely on the registry's
-            // `peer_connections` removal happening under the same
-            // critical section.
-            let conn_to_close = s.peer_connections.remove(&peer);
-            cleanup_after_peer_down(s, peer);
-            metrics.inc_aem_peer_disconnected();
-            if let Some(conn) = conn_to_close {
-                conn.close(quinn::VarInt::from_u32(0), b"aem-disconnect");
-            } else {
-                metrics.inc_aem_disconnect_close_failed();
-                tracing::debug!(
-                    thumb = %self_thumb.short_hex(),
-                    peer = %peer.short_hex(),
-                    "AEM disconnect: no QUIC connection registered (sim path \
-                     or already-disconnected)",
-                );
-            }
+            // LOAD-BEARING-AEM-DISCONNECT-ORDERING: mirror of
+            // `TreeRunner::disconnect_peer`. Both paths funnel through
+            // the same `aem_extract_conn_and_cleanup_under_lock` +
+            // `aem_close_extracted_conn` helpers so the security ordering
+            // (routing-state cleanup BEFORE QUIC close) cannot drift
+            // between the operator-driven (`disconnect_peer`) path and
+            // the engine-driven (this arm) path. ADR-0066 §3 invariant.
+            //
+            // The only structural difference is lock ownership: the
+            // public `disconnect_peer` acquires `state.lock()` itself;
+            // here `s` is already borrowed mutably by `execute_aem_output`'s
+            // caller, so the cleanup happens within the existing
+            // critical section and the close fires after `s` releases
+            // (when this match arm + the outer scope return).
+            let conn_to_close = aem_extract_conn_and_cleanup_under_lock(s, peer);
+            aem_close_extracted_conn(conn_to_close, self_thumb, peer, metrics);
+        }
+    }
+}
+
+/// Phase 3F (ADR-0066) sub-batch 3F.3 — load-bearing security ordering.
+///
+/// Removes the peer's registered QUIC connection (if any), clears
+/// routing state via [`cleanup_after_peer_down`], and returns the
+/// extracted connection for the caller to close OUTSIDE the lock.
+///
+/// **LOAD-BEARING-AEM-DISCONNECT-ORDERING.** Both [`TreeRunner::disconnect_peer`]
+/// (operator/AEM-output dispatch) and the [`execute_aem_output`]
+/// `DisconnectPeer` arm (engine-internal dispatch) call this helper to
+/// keep the security ordering identical between paths. ADR-0066 §3
+/// names the invariant: routing-state cleanup MUST precede the QUIC
+/// close, so an attacker re-connecting with the same `pubkey_thumbprint`
+/// during the close window can never bypass ADR-0061's
+/// re-verify-VC-on-reconnect cleanup.
+///
+/// Returns the extracted `quinn::Connection` so the caller can drop the
+/// lock before invoking [`aem_close_extracted_conn`].
+fn aem_extract_conn_and_cleanup_under_lock(
+    s: &mut RunnerState,
+    peer: PubkeyThumbprint,
+) -> Option<quinn::Connection> {
+    let conn = s.peer_connections.remove(&peer);
+    cleanup_after_peer_down(s, peer);
+    conn
+}
+
+/// Phase 3F (ADR-0066) sub-batch 3F.3 — closes a connection extracted
+/// by [`aem_extract_conn_and_cleanup_under_lock`] and bumps the matching
+/// metrics. Counters bumped:
+///
+/// - `aem_peer_disconnected_total` — every call (records intent
+///   regardless of whether a connection was actually closed).
+/// - `aem_disconnect_close_failed_total` — only when `conn_to_close`
+///   is `None`. Sim path always bumps this; production bumps mean a
+///   wiring gap.
+fn aem_close_extracted_conn(
+    conn_to_close: Option<quinn::Connection>,
+    self_thumb: PubkeyThumbprint,
+    peer: PubkeyThumbprint,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    metrics.inc_aem_peer_disconnected();
+    match conn_to_close {
+        Some(conn) => {
+            // Initiate quinn's close handshake. The
+            // `quinn::Connection::close` call doesn't block on the
+            // peer ack — it returns once the close-frame is queued.
+            // Per `MESH_ROUTING.md §4.1` close code 0 + "aem-disconnect"
+            // reason is the convention.
+            conn.close(quinn::VarInt::from_u32(0), b"aem-disconnect");
+        }
+        None => {
+            // No registered connection. In the actor-sim this is the
+            // normal path (no QUIC ever wired). In production it
+            // indicates a wiring bug (the operator skipped
+            // `admit_quic_peer_with_vc` or the peer was already dropped
+            // by a prior disconnect). L11 visibility: bump the
+            // dedicated counter so the gap is observable on `/metrics`
+            // rather than silently absorbed.
+            metrics.inc_aem_disconnect_close_failed();
+            tracing::debug!(
+                thumb = %self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                "AEM disconnect: no QUIC connection registered (sim path \
+                 or already-disconnected)",
+            );
         }
     }
 }
@@ -2618,6 +2706,33 @@ fn cleanup_after_peer_down(s: &mut RunnerState, peer: PubkeyThumbprint) {
     s.election.remove_authorized_root(peer);
 }
 
+/// Phase 3F (ADR-0066) sub-batch 3F.3: insert `peer_thumb` into
+/// `direct_peers` under the caller's existing lock guard. Returns
+/// `true` if the insert succeeded; `false` if the `MAX_DIRECT_PEERS`
+/// cap was reached. Used by [`TreeRunner::admit_direct_peer`] (lock-
+/// acquiring entry) and [`TreeRunner::admit_direct_peer_with_quic`]
+/// (atomic admit + QUIC registration to close the two-lock race in
+/// `admit_quic_peer_with_vc`).
+fn admit_direct_peer_under_lock(
+    s: &mut RunnerState,
+    peer_thumb: PubkeyThumbprint,
+    self_thumb: PubkeyThumbprint,
+    metrics: &crate::metrics::MeshMetrics,
+) -> bool {
+    if s.direct_peers.len() >= MAX_DIRECT_PEERS && !s.direct_peers.contains(&peer_thumb) {
+        tracing::warn!(
+            thumb = %self_thumb.short_hex(),
+            new_peer = %peer_thumb.short_hex(),
+            cap = MAX_DIRECT_PEERS,
+            "tree runner: dropping QUIC PeerUp — direct-peer cap reached (L7)",
+        );
+        metrics.inc_direct_peer_cap_dropped();
+        return false;
+    }
+    s.direct_peers.insert(peer_thumb);
+    true
+}
+
 /// Outbound PinSketch initiator path. Reads the engine's per-peer
 /// state, asks the reconciler for the initiator's first message, and
 /// sends it via the registry (or drops if the peer isn't currently
@@ -2634,6 +2749,18 @@ fn initiate_pinsketch(
         None => return,
     };
     let sketch = s.aem_pinsketch.initiate(&peer_state);
+    // ADR-0066 belt-and-braces: PinSketch sketches at the
+    // `MAX_PINSKETCH_BITS=10` reconciler cap are bounded at ~1.25 KiB,
+    // far under the framing layer's 64 KiB body cap. If a future PR
+    // bumps `MAX_PINSKETCH_BITS` past the framing cap, this debug-assert
+    // surfaces the drift in CI before the silent "reconciler succeeds /
+    // QUIC encode rejects" path lands in production.
+    debug_assert!(
+        sketch.len() <= prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
+        "PinSketch sketch size {} exceeds framing cap {} — reconciler cap drift",
+        sketch.len(),
+        prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
+    );
     send_aem_frame(
         registry,
         peer,
@@ -2657,6 +2784,17 @@ fn initiate_negentropy(
         None => return,
     };
     let frame = s.aem_negentropy.initiate(&peer_state);
+    // ADR-0066 belt-and-braces: Negentropy v1 messages grow with the
+    // number of in-flight IDs; `MAX_INSERT_BATCH=4096` × ~32 bytes/ID is
+    // close to the 64 KiB framing cap. This debug-assert surfaces the
+    // "reconciler produced more than framing accepts" gap in CI rather
+    // than letting it manifest as a silent QUIC encode rejection.
+    debug_assert!(
+        frame.len() <= prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
+        "Negentropy message size {} exceeds framing cap {} — reconciler cap drift",
+        frame.len(),
+        prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
+    );
     send_aem_frame(
         registry,
         peer,

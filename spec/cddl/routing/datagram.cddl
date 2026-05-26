@@ -1,14 +1,35 @@
 ; Inter-peer datagram framing per MESH_ROUTING.md §4.1.
 ;
-; This file describes the bytes that ride one QUIC datagram (RFC 9221)
-; between two adjacent mesh peers. The framing is NOT CBOR-encoded as a
-; whole — it is a one-byte tag followed by tag-specific body bytes.
-; CDDL is used here for the *control* tags whose bodies happen to be
-; canonical-CBOR HybridEnvelope44 structures (per ADR-0041); the
-; data-frame body (tag 0x03) is opaque IPv6 datagram bytes and not
-; expressible in CDDL.
+; ===========================================================================
+;  IMPORTANT — THIS FILE IS A STRUCTURAL ENUMERATION, NOT A WIRE-FORMAT
+;  CONTRACT THAT CAN BE EXECUTED AGAINST ON-WIRE BYTES.
+; ===========================================================================
 ;
-; Phase 2C.0 / ADR-0048.
+; The bytes that ride one QUIC datagram (RFC 9221) between adjacent mesh
+; peers are a one-byte TAG followed directly by TAG-SPECIFIC BODY BYTES
+; (raw concatenation). Per `crates/prudent-core/src/routing/framing.rs`
+; `encode_tagged_frame`:
+;
+;     out = tag_byte || body_bytes
+;
+; This is NOT a 2-element CBOR array. Running `cddl validate` against a
+; real on-wire datagram with the `[0xNN, ...]` rules below will FAIL —
+; the bytes are not CBOR. The `cddl compile-cddl` CI lane only
+; parse-checks this file's syntax; it does NOT validate vectors against
+; these rules, and we deliberately do not ship per-tag vectors here.
+;
+; The rules are kept in CBOR-array form because:
+;   1. CDDL has no native syntax for "raw concatenation of a one-byte
+;      tag and an opaque body" outside of arrays/maps;
+;   2. The array form mechanically enumerates the tag space + the body
+;      shape (control-frame body = canonical COSE_Sign44 bytes;
+;      data-frame body = opaque IPv6 datagram bytes) so the L1 "what's
+;      on the wire" intent stays auditable;
+;   3. Wire-format round-trip correctness is owned by the framing unit
+;      tests in `framing.rs` (which DO run on every PR via the cargo
+;      test lanes).
+;
+; Phase 2C.0 / ADR-0048. Sub-batch 3F.0 / ADR-0066 added tags 0x05 + 0x06.
 
 ; The leading-byte tag.
 inter-peer-datagram-tag = uint .size 1
@@ -19,8 +40,8 @@ inter-peer-datagram-tag = uint .size 1
 ; specified by ADR-0041).
 hybrid-envelope-44 = bstr  ; canonical-encoded COSE_Sign44 bytes
 
-; The full datagram shape (informative; the byte layout is NOT
-; CBOR-encoded — it is literal one-byte tag + body).
+; Structural enumeration of the framed datagram variants. The
+; `[tag, body]` shape is NOT the wire layout — see header comment.
 inter-peer-datagram = root-announcement-frame
                     / peer-advertisement-frame
                     / data-frame

@@ -85,10 +85,12 @@ async fn aem_tick_task_increments_metric() {
     let (agg_tx, mut agg_rx) = mpsc::channel(8);
     let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
 
-    // 50ms AEM tick → at least ~3 ticks in 200ms wall-clock under
-    // either runtime. We allow a generous lower bound so a loaded CI
-    // runner doesn't flake; the load-bearing assertion is "any AEM
-    // ticks fired at all", which proves the third tick task is wired.
+    // 50ms AEM tick → ~5 ticks expected in 250ms wall-clock. Lower bound
+    // is `>= 3` — generous enough to absorb a loaded-CI scheduler stutter
+    // (≥40% of expected count) while detecting a 2× cadence regression
+    // (which would produce ~2-3 ticks instead of ~5 and pass the old
+    // `>= 2` bound). Load-bearing assertion remains "the third tick task
+    // is wired and ticking at roughly the configured cadence".
     let node = spawn_test_node(
         1,
         Duration::from_millis(50),
@@ -102,8 +104,8 @@ async fn aem_tick_task_increments_metric() {
 
     let aem_ticks = node.runner().metrics().aem_ticks_elapsed_total();
     assert!(
-        aem_ticks >= 2,
-        "AEM tick task should have fired at least twice in 250ms with a 50ms cadence; got {aem_ticks}",
+        aem_ticks >= 3,
+        "AEM tick task should have fired at least 3 times in 250ms with a 50ms cadence; got {aem_ticks}",
     );
 
     // L27 negative invariant: the engine should not have emitted any

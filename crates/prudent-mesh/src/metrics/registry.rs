@@ -149,6 +149,13 @@ pub struct MeshMetrics {
     /// bumps this; pair with `aem_disconnect_close_failed_total` to
     /// distinguish "intent" from "no QUIC connection to actually
     /// close" (a wiring bug in production; expected in sim tests).
+    ///
+    /// **Counts disconnect *calls*, not unique peers.** A second
+    /// `disconnect_peer(same_peer)` after the first is idempotent on
+    /// routing state but still bumps this counter — operator intent is
+    /// recorded each time. For "unique peers kicked this hour"
+    /// dashboards, dedupe at the alert-rule layer (e.g. group by peer
+    /// thumbprint, rate-limit identical adjacent observations).
     aem_peer_disconnected: AtomicU64,
     /// Phase 3F (ADR-0066) sub-batch 3F.3: `disconnect_peer` calls
     /// that found no registered `quinn::Connection` for the peer in
@@ -159,6 +166,16 @@ pub struct MeshMetrics {
     /// either `admit_quic_peer_with_vc` is being skipped at the
     /// production boundary or AEM is firing `DisconnectPeer` on
     /// already-departed peers. L11 (visible-not-silent).
+    ///
+    /// **Sim semantics differ from production.** In the actor-sim,
+    /// `peer_connections` is *always* empty (no QUIC) — so every
+    /// `disconnect_peer` call bumps this counter alongside
+    /// `aem_peer_disconnected`. Dashboards seeded from sim data will
+    /// therefore see this metric track 1:1 with disconnects and must
+    /// NOT be used to alert on "production wiring bug" without an
+    /// environment filter. Set the alert source to a production
+    /// scrape (e.g., `env="prod"` label) or use a non-zero rate
+    /// threshold when reading from a sim source.
     aem_disconnect_close_failed: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
