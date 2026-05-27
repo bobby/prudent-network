@@ -23,6 +23,9 @@ pub mod config;
 pub mod keyfile;
 
 #[cfg(all(unix, not(madsim)))]
+pub mod runtime;
+
+#[cfg(all(unix, not(madsim)))]
 pub mod signals;
 
 #[cfg(all(unix, not(madsim)))]

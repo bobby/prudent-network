@@ -496,6 +496,44 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.endpoint_trust_mode_restore_declined_total(),
     );
 
+    // Daemon production runtime (3-D.3a, ADR-0069 §9).
+    emit(
+        &mut s,
+        "production_accept_loop_iterations_total",
+        "Iterations of daemon::runtime's QUIC accept loop (ADR-0069 §4). Bumped per endpoint.accept() return, success or transient error. Liveness signal — a stalled accept loop shows up as a flat counter while traffic counters keep moving.",
+        metrics.production_accept_loop_iterations_total(),
+    );
+    emit(
+        &mut s,
+        "production_peer_connected_total",
+        "Peer connections that completed setup (TLS hybrid handshake + runner registration), both directions (ADR-0069 §4 + §8). Pair with production_peer_disconnected_total for the running peer-count gauge.",
+        metrics.production_peer_connected_total(),
+    );
+    emit(
+        &mut s,
+        "production_peer_disconnected_total",
+        "Peer connections that ended (graceful close, transport error, peer-side abort). Bumped once per inbound-task return in daemon::runtime.",
+        metrics.production_peer_disconnected_total(),
+    );
+    emit(
+        &mut s,
+        "production_bootstrap_connect_attempts_total",
+        "Bootstrap connect attempts made by daemon::runtime's bootstrap_loop (ADR-0069 §4). Bumped per connect() call, success or failure.",
+        metrics.production_bootstrap_connect_attempts_total(),
+    );
+    emit(
+        &mut s,
+        "production_bootstrap_connect_failures_total",
+        "Bootstrap connect attempts that returned an error (timeout, peer unreachable, TLS rejection). L11: operator must alert on this directly, not infer from (attempts - peer_connected).",
+        metrics.production_bootstrap_connect_failures_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_failed_total",
+        "Post-handshake VC negotiations that failed admission verification or peer-side rejection (ADR-0069 §6, admission-trust gated). Pre-3-D.3c this counter stays at zero — defined now so the operator-visible counter set is stable across the feature flip.",
+        metrics.production_vc_negotiation_failed_total(),
+    );
+
     s
 }
 

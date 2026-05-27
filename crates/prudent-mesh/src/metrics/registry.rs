@@ -414,6 +414,57 @@ pub struct MeshMetrics {
     /// `(set_to_disaster - restored)` (which the late-attach case
     /// leaves at 0/0).
     endpoint_trust_mode_restore_declined: AtomicU64,
+
+    // Daemon production runtime (3-D.3a, ADR-0069 §9).
+    //
+    // ADR-0069 §9 originally listed seven counters; the per-peer
+    // outbound-loop error counter (`production_per_peer_outbound_
+    // loop_errors_total`) is dropped because ADR-0070 replaces the
+    // per-peer outbound task with sync dispatch from the runner's
+    // event loop. Send failures are already counted per FrameKind in
+    // `inter_peer_frame_*_send_failed_total`; a separate "loop error"
+    // counter has no implementation to attach to.
+    /// Iterations of the production accept loop in `daemon::runtime`
+    /// (ADR-0069 §4). Bumped once per `endpoint.accept().await`
+    /// return (success or transient error). Operators read this as
+    /// a liveness signal — a stalled accept loop shows up as a flat
+    /// counter, distinct from "no inbound connections happening to
+    /// arrive" which leaves both this and `production_peer_connected
+    /// _total` flat together.
+    production_accept_loop_iterations: AtomicU64,
+    /// Peer connections that completed setup (TLS hybrid handshake +
+    /// runner registration), counting both directions: accept-side
+    /// inbound and bootstrap-side outbound. Bumped exactly once per
+    /// successful connection establishment by `daemon::runtime`
+    /// (ADR-0069 §4 + §8). Pairs with `production_peer_disconnected
+    /// _total`: the running gauge is the difference between the two.
+    production_peer_connected: AtomicU64,
+    /// Peer connections that ended (graceful close, transport error,
+    /// or peer-side abort). Bumped exactly once per inbound-task
+    /// return in `daemon::runtime`. Paired with the connect counter
+    /// above for the running peer-count gauge (ADR-0069 §8).
+    production_peer_disconnected: AtomicU64,
+    /// Bootstrap connect attempts made by `daemon::runtime`'s
+    /// `bootstrap_loop` (ADR-0069 §4). Bumped on every `connect()`
+    /// call, success or failure, so the failure-rate is computable
+    /// against attempts.
+    production_bootstrap_connect_attempts: AtomicU64,
+    /// Bootstrap connect attempts that returned an error (timeout,
+    /// peer unreachable, TLS rejection, …). L11: operators must
+    /// be able to alert on bootstrap failures directly, not infer
+    /// them from `(attempts - peer_connected)`. Sustained increment
+    /// with `production_peer_connected_total` flat signals either
+    /// a stale bootstrap list or a network-side reachability
+    /// problem.
+    production_bootstrap_connect_failures: AtomicU64,
+    /// Post-handshake VC negotiations that failed admission
+    /// verification or peer-side rejection (ADR-0069 §6, gated on
+    /// the `admission-trust` feature). Pre-3-D.3c this counter
+    /// stays at zero — the path that bumps it lands when VC
+    /// negotiation is wired into the inbound task. Defined now so
+    /// the operator-visible counter set is stable across the
+    /// admission-trust feature flip.
+    production_vc_negotiation_failed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -1028,6 +1079,60 @@ impl MeshMetrics {
     }
     pub fn endpoint_trust_mode_restore_declined_total(&self) -> u64 {
         self.endpoint_trust_mode_restore_declined
+            .load(Ordering::Relaxed)
+    }
+
+    // --- daemon production runtime (3-D.3a, ADR-0069 §9) --------------
+
+    pub fn inc_production_accept_loop_iterations(&self) {
+        self.production_accept_loop_iterations
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_accept_loop_iterations_total(&self) -> u64 {
+        self.production_accept_loop_iterations
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_peer_connected(&self) {
+        self.production_peer_connected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_peer_connected_total(&self) -> u64 {
+        self.production_peer_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_peer_disconnected(&self) {
+        self.production_peer_disconnected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_peer_disconnected_total(&self) -> u64 {
+        self.production_peer_disconnected.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_bootstrap_connect_attempts(&self) {
+        self.production_bootstrap_connect_attempts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_bootstrap_connect_attempts_total(&self) -> u64 {
+        self.production_bootstrap_connect_attempts
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_bootstrap_connect_failures(&self) {
+        self.production_bootstrap_connect_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_bootstrap_connect_failures_total(&self) -> u64 {
+        self.production_bootstrap_connect_failures
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_failed(&self) {
+        self.production_vc_negotiation_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_failed_total(&self) -> u64 {
+        self.production_vc_negotiation_failed
             .load(Ordering::Relaxed)
     }
 }
