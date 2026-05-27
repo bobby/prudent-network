@@ -113,6 +113,46 @@ impl PeerConnection {
     ///   unreachable in practice (the verifier checked these at
     ///   handshake time) but surfaced for the same reason.
     pub fn peer_thumbprint(&self) -> Result<prudent_core::identity::PubkeyThumbprint, QuicError> {
+        self.with_peer_cert(crate::tls::verifier::extract_long_term_thumbprint_from_cert)
+    }
+
+    /// Extract the peer's L15 thumbprint AND L15-derived
+    /// [`prudent_core::address::Ipv6Address`] under `network_gid` in
+    /// a single cert parse.
+    ///
+    /// Used by `daemon::runtime::handle_accepted_connection` to
+    /// register the connection in both the control-plane
+    /// (thumbprint-keyed) and data-plane (IPv6-keyed) registry
+    /// indexes from one extraction.
+    pub fn peer_thumbprint_and_address(
+        &self,
+        network_gid: prudent_core::address::NetworkGid,
+    ) -> Result<
+        (
+            prudent_core::identity::PubkeyThumbprint,
+            prudent_core::address::Ipv6Address,
+        ),
+        QuicError,
+    > {
+        self.with_peer_cert(|cert| {
+            crate::tls::verifier::extract_long_term_address_and_thumbprint_from_cert(
+                cert,
+                network_gid,
+            )
+        })
+    }
+
+    /// Shared helper: pull the peer's verified end-entity cert from
+    /// `quinn::Connection::peer_identity()`, hand it to `f`, and
+    /// re-shape the `VerifyRejection` into a `QuicError`. Centralizes
+    /// the downcast + `PeerIdentityMissing` cases used by both
+    /// `peer_thumbprint` and `peer_thumbprint_and_address`.
+    fn with_peer_cert<T>(
+        &self,
+        f: impl FnOnce(
+            &rustls::pki_types::CertificateDer<'_>,
+        ) -> Result<T, crate::tls::VerifyRejection>,
+    ) -> Result<T, QuicError> {
         use rustls::pki_types::CertificateDer;
 
         let identity = self
@@ -123,8 +163,7 @@ impl PeerConnection {
             .downcast::<Vec<CertificateDer<'static>>>()
             .map_err(|_| QuicError::PeerIdentityMissing)?;
         let end_entity = chain.first().ok_or(QuicError::PeerIdentityMissing)?;
-        crate::tls::verifier::extract_long_term_thumbprint_from_cert(end_entity)
-            .map_err(QuicError::PeerCertParse)
+        f(end_entity).map_err(QuicError::PeerCertParse)
     }
 
     /// Send a hybrid-signed `RootAnnouncement` envelope to this peer.

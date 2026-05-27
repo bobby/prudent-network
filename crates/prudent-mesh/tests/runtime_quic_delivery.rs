@@ -100,8 +100,17 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
         .await
         .expect("hybrid handshake succeeds");
 
-    let links = Arc::new(QuicPeerLinks::new());
-    links.register(server.thumb, client_conn);
+    let links = Arc::new(QuicPeerLinks::new(TEST_GID));
+    // 3-D.3b.0: register against both indexes. The IPv6 is the L15
+    // address for `server.thumb` — re-derive it from the server's
+    // seed under TEST_GID so it matches what the cert would
+    // produce in production.
+    use prudent_core::address::derive_address_rfc4193;
+    use prudent_core::identity::KeySetBytes;
+    let (server_keyset_typed, _) = derive_keyset_from_seed([0x42; 32]);
+    let server_ipv6 =
+        derive_address_rfc4193(TEST_GID, &KeySetBytes::from(&server_keyset_typed)).unwrap();
+    links.register(server.thumb, server_ipv6, client_conn);
     assert_eq!(links.len(), 1);
 
     let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&client.metrics));
@@ -200,8 +209,13 @@ async fn quic_delivery_unregister_removes_connection() {
         .await
         .expect("hybrid handshake succeeds");
 
-    let links = Arc::new(QuicPeerLinks::new());
-    links.register(server.thumb, client_conn);
+    let links = Arc::new(QuicPeerLinks::new(TEST_GID));
+    use prudent_core::address::derive_address_rfc4193;
+    use prudent_core::identity::KeySetBytes;
+    let (server_keyset_typed, _) = derive_keyset_from_seed([0x52; 32]);
+    let server_ipv6 =
+        derive_address_rfc4193(TEST_GID, &KeySetBytes::from(&server_keyset_typed)).unwrap();
+    links.register(server.thumb, server_ipv6, client_conn);
     assert_eq!(links.len(), 1);
 
     let removed = links.unregister(server.thumb);

@@ -532,6 +532,47 @@ impl ClientCertVerifier for HybridCertVerifier {
 pub(crate) fn extract_long_term_thumbprint_from_cert(
     cert: &CertificateDer<'_>,
 ) -> Result<PubkeyThumbprint, VerifyRejection> {
+    extract_long_term_keyset_from_cert(cert).and_then(|k| {
+        k.thumbprint().map_err(VerifyRejection::ThumbprintCompute)
+    })
+}
+
+/// Extract both the [`PubkeyThumbprint`] and the L15-derived
+/// [`prudent_core::address::Ipv6Address`] from a peer's verified
+/// X.509 cert under the supplied `network_gid`.
+///
+/// Same trust precondition as
+/// [`extract_long_term_thumbprint_from_cert`]: caller MUST be the
+/// post-handshake path with a cert that already passed
+/// [`HybridCertVerifier`]. The IPv6 address is derived from the
+/// four-pubkey [`KeySetBytes`] + `network_gid` via
+/// [`prudent_core::address::derive_address_rfc4193`] — i.e., the
+/// same L15 derivation the verifier itself runs at handshake
+/// time to validate the cert's SubjectCN. The address returned
+/// here is therefore guaranteed to match what
+/// [`HybridCertVerifier`] saw at handshake time.
+///
+/// Used by [`crate::quic::PeerConnection::peer_thumbprint_and_address`]
+/// to drive both the control-plane (thumbprint-keyed
+/// `QuicPeerLinks`) and data-plane (IPv6-keyed
+/// `data_plane::forwarder::PeerConnections`) registry indexes from
+/// a single cert parse.
+pub(crate) fn extract_long_term_address_and_thumbprint_from_cert(
+    cert: &CertificateDer<'_>,
+    network_gid: prudent_core::address::NetworkGid,
+) -> Result<(PubkeyThumbprint, prudent_core::address::Ipv6Address), VerifyRejection> {
+    let keyset = extract_long_term_keyset_from_cert(cert)?;
+    let address = prudent_core::address::derive_address_rfc4193(network_gid, &keyset)?;
+    let thumb = keyset.thumbprint().map_err(VerifyRejection::ThumbprintCompute)?;
+    Ok((thumb, address))
+}
+
+/// Inner helper: parse the cert + extract the four long-term pubkey
+/// bytes + assemble a [`KeySetBytes`]. Shared by both extractors so
+/// the DER parse + extension-pull is done once per cert read.
+fn extract_long_term_keyset_from_cert(
+    cert: &CertificateDer<'_>,
+) -> Result<KeySetBytes, VerifyRejection> {
     use der::Decode as _;
 
     if cert.as_ref().len() > MAX_CERT_DER_LEN {
@@ -573,13 +614,12 @@ pub(crate) fn extract_long_term_thumbprint_from_cert(
     ed_arr.copy_from_slice(&ed_bytes);
     let mut x_arr = [0u8; X25519_PUBKEY_LEN];
     x_arr.copy_from_slice(&x_bytes);
-    let keyset = KeySetBytes {
+    Ok(KeySetBytes {
         ed25519: ed_arr,
         mldsa: mldsa_bytes,
         x25519: x_arr,
         mlkem: mlkem_bytes,
-    };
-    keyset.thumbprint().map_err(VerifyRejection::ThumbprintCompute)
+    })
 }
 
 /// Walk the cert's extensions and return the inner OCTET STRING bytes

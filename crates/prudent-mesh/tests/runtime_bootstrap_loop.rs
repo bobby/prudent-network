@@ -80,8 +80,8 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
     let b_thumb = daemon_b.thumb;
 
     // Per-daemon state.
-    let a_peers = Arc::new(QuicPeerLinks::new());
-    let b_peers = Arc::new(QuicPeerLinks::new());
+    let a_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let b_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (a_mailbox_tx, mut a_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (b_mailbox_tx, mut b_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
@@ -167,7 +167,7 @@ async fn bootstrap_loop_bumps_failure_counter_on_unreachable_peer() {
         comment: None,
     }];
 
-    let peers = Arc::new(QuicPeerLinks::new());
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
 
@@ -240,7 +240,7 @@ async fn bootstrap_loop_rejects_oversized_peer_list() {
         })
         .collect();
 
-    let peer_links = Arc::new(QuicPeerLinks::new());
+    let peer_links = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(8);
     let (_shutdown_tx, shutdown_rx) = broadcast::channel(1);
 
@@ -281,8 +281,8 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
     let real_addr = daemon_a.endpoint.local_addr().unwrap();
     let unreachable: SocketAddr = "127.0.0.1:1".parse().unwrap();
 
-    let a_peers = Arc::new(QuicPeerLinks::new());
-    let b_peers = Arc::new(QuicPeerLinks::new());
+    let a_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let b_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (a_mailbox_tx, mut a_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (b_mailbox_tx, mut b_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
@@ -369,8 +369,8 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
     let daemon_b = build_endpoint([0xE3; 32], [0xE4; 32]);
 
     let a_addr = daemon_a.endpoint.local_addr().unwrap();
-    let a_peers = Arc::new(QuicPeerLinks::new());
-    let b_peers = Arc::new(QuicPeerLinks::new());
+    let a_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let b_peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (a_mailbox_tx, mut a_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (b_mailbox_tx, mut b_mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
@@ -457,7 +457,7 @@ async fn bootstrap_loop_skips_self_thumbprint_in_eligible_set() {
         comment: Some("self".into()),
     }];
 
-    let peers = Arc::new(QuicPeerLinks::new());
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
 

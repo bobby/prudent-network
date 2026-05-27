@@ -97,76 +97,160 @@ pub const BOOTSTRAP_RETRY_JITTER: Duration = Duration::from_secs(10);
 /// all bootstrap + on-demand connect call sites use the same value.
 pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 
-/// Shared registry of established peer QUIC connections, keyed by
-/// the peer's L15 [`PubkeyThumbprint`].
+/// Shared registry of established peer QUIC connections, dual-indexed
+/// by the peer's L15 [`PubkeyThumbprint`] (control-plane lookup,
+/// used by [`QuicDelivery`]) AND
+/// [`prudent_core::address::Ipv6Address`] (data-plane lookup, used
+/// by [`crate::data_plane::forwarder::outbound_loop`] +
+/// [`crate::data_plane::forwarder::inbound_loop_for_connection`]).
 ///
-/// The accept loop and bootstrap connect loop both [`register`] new
-/// connections; the per-peer inbound task [`unregister`]s on
-/// connection close. [`QuicDelivery`] reads the table on every
-/// outbound `send_frame` to find the connection to dispatch through.
+/// The L15 binding (`MESH_ROUTING §2.1`) makes the two keys
+/// deterministically interconvertible — both derive from the same
+/// four-pubkey set — so a single underlying `PeerConnection` is
+/// registered once and recoverable from either index. Both indexes
+/// stay in sync because every mutation goes through
+/// [`Self::register`] / [`Self::unregister`].
 ///
-/// Distinct from
-/// [`crate::data_plane::forwarder::PeerConnections`], which is keyed
-/// by `Ipv6Address` for next-hop dispatch. Both views refer to the
-/// same set of underlying [`PeerConnection`]s — the L15 binding
-/// makes the two keys deterministically interconvertible — but each
-/// index serves a different runtime concern (control-plane outbound
-/// dispatch here; data-plane forward decisions there). 3-D.3b will
-/// decide whether to unify; for 3-D.3a.1 they stay separate.
+/// The accept loop and bootstrap connect loop both call
+/// [`Self::register`]; the per-peer inbound task
+/// [`Self::unregister`]s on connection close.
 ///
-/// Locking discipline: `std::sync::RwLock` over a `HashMap`. Same
-/// pattern as
+/// Locking discipline: `std::sync::RwLock` over the dual-index
+/// inner state. Same pattern as
 /// [`crate::transport::TransportRegistry`] — critical sections are
 /// O(1) HashMap operations; the synchronous lock cannot block the
 /// runner's async event loop in any practically observable way.
 ///
-/// [`register`]: Self::register
-/// [`unregister`]: Self::unregister
+/// **`network_gid` is constructor-required.** The L15 IPv6
+/// derivation needs it, and a `QuicPeerLinks` instance is always
+/// tied to one network — sharing it across networks would conflate
+/// addressing.
+struct DualIndex {
+    by_thumb: HashMap<PubkeyThumbprint, PeerConnection>,
+    by_ipv6: HashMap<prudent_core::address::Ipv6Address, PeerConnection>,
+}
+
+impl DualIndex {
+    fn new() -> Self {
+        Self {
+            by_thumb: HashMap::new(),
+            by_ipv6: HashMap::new(),
+        }
+    }
+}
+
 pub struct QuicPeerLinks {
-    inner: RwLock<HashMap<PubkeyThumbprint, PeerConnection>>,
+    network_gid: prudent_core::address::NetworkGid,
+    inner: RwLock<DualIndex>,
 }
 
 impl QuicPeerLinks {
-    /// Empty registry. Allocates the [`HashMap`] lazily on first
-    /// insert.
-    pub fn new() -> Self {
+    /// Empty registry tied to a specific [`NetworkGid`]. The GID is
+    /// captured so [`Self::register`] can derive each peer's L15
+    /// IPv6 address from its thumbprint at insert time.
+    pub fn new(network_gid: prudent_core::address::NetworkGid) -> Self {
         Self {
-            inner: RwLock::new(HashMap::new()),
+            network_gid,
+            inner: RwLock::new(DualIndex::new()),
         }
     }
 
-    /// Insert or replace the [`PeerConnection`] for `peer`. Replacing
-    /// is rare in production (the inbound task removes on close
-    /// before the bootstrap loop reconnects) but supported so a
-    /// duplicate accept/connect race doesn't wedge.
-    pub fn register(&self, peer: PubkeyThumbprint, conn: PeerConnection) {
-        self.inner
-            .write()
-            .expect("quic peer links poisoned")
-            .insert(peer, conn);
+    /// The `NetworkGid` this registry is tied to. Used by
+    /// `handle_accepted_connection` (and tests) so the IPv6
+    /// derivation passed to [`crate::quic::PeerConnection::
+    /// peer_thumbprint_and_address`] matches the registry's view.
+    pub fn network_gid(&self) -> prudent_core::address::NetworkGid {
+        self.network_gid
     }
 
-    /// Remove `peer` from the registry and return the dropped
-    /// connection (if any). Called by the inbound task on
-    /// connection close so the caller can run any per-connection
+    /// Insert or replace the [`PeerConnection`] for `peer` under
+    /// both indexes (thumbprint + IPv6). Replacing is rare in
+    /// production (the inbound task removes on close before the
+    /// bootstrap loop reconnects) but supported so a duplicate
+    /// accept/connect race doesn't wedge.
+    ///
+    /// `ipv6` MUST be the L15-derived address for `peer` under
+    /// `self.network_gid` — the caller (always
+    /// `handle_accepted_connection` in production) gets both from
+    /// the single [`crate::quic::PeerConnection::peer_thumbprint_
+    /// and_address`] cert extraction so they cannot disagree.
+    pub fn register(
+        &self,
+        peer: PubkeyThumbprint,
+        ipv6: prudent_core::address::Ipv6Address,
+        conn: PeerConnection,
+    ) {
+        let mut guard = self.inner.write().expect("quic peer links poisoned");
+        guard.by_thumb.insert(peer, conn.clone());
+        guard.by_ipv6.insert(ipv6, conn);
+    }
+
+    /// Remove `peer` from the registry under both indexes. Returns
+    /// the dropped connection (if any). Called by the inbound task
+    /// on connection close so the caller can run any per-connection
     /// teardown (logging, metrics) before the `PeerConnection`'s
     /// `Drop` releases the quinn handle.
+    ///
+    /// Looks up the matching IPv6 from `by_thumb` to avoid forcing
+    /// the caller to remember both keys at unregister time.
     pub fn unregister(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
-        self.inner
-            .write()
-            .expect("quic peer links poisoned")
-            .remove(&peer)
+        let mut guard = self.inner.write().expect("quic peer links poisoned");
+        let removed = guard.by_thumb.remove(&peer)?;
+        // Find + remove the matching IPv6 entry. Linear scan over
+        // peer count (≤ MAX_DIRECT_PEERS, bounded small) — cheaper
+        // than caching the inverse map.
+        let ipv6_to_remove = guard
+            .by_ipv6
+            .iter()
+            .find_map(|(ipv6, c)| (c.remote_address() == removed.remote_address()).then_some(*ipv6));
+        if let Some(ipv6) = ipv6_to_remove {
+            guard.by_ipv6.remove(&ipv6);
+        }
+        Some(removed)
     }
 
-    /// Look up the connection for `peer`. Returns a clone — [`PeerConnection`]
-    /// wraps a `quinn::Connection` which is `Arc`-shaped internally
-    /// so the clone is just a refcount bump.
+    /// Look up the connection for `peer` via the thumbprint index.
+    /// Returns a clone — [`PeerConnection`] wraps a
+    /// `quinn::Connection` which is `Arc`-shaped internally so the
+    /// clone is just a refcount bump.
     pub fn get(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
         self.inner
             .read()
             .expect("quic peer links poisoned")
+            .by_thumb
             .get(&peer)
             .cloned()
+    }
+
+    /// Look up the connection for `ipv6` via the data-plane index.
+    /// Used by the data-plane forwarder's dispatch.
+    pub fn get_by_ipv6(
+        &self,
+        ipv6: prudent_core::address::Ipv6Address,
+    ) -> Option<PeerConnection> {
+        self.inner
+            .read()
+            .expect("quic peer links poisoned")
+            .by_ipv6
+            .get(&ipv6)
+            .cloned()
+    }
+
+    /// Snapshot the IPv6 → [`PeerConnection`] view as the
+    /// data-plane forwarder's expected
+    /// [`crate::data_plane::forwarder::PeerConnections`]
+    /// `Arc<tokio::sync::RwLock<HashMap<Ipv6Address, PeerConnection>>>`
+    /// shape. Cloned each call (`outbound_loop` and
+    /// `inbound_loop_for_connection` hold this for their entire
+    /// lifetimes so subsequent mutations land on a different inner
+    /// map). The data-plane forwarder is being refactored in
+    /// 3-D.3b.1 onward to read directly from `QuicPeerLinks`; this
+    /// helper exists as a compatibility shim during the migration.
+    pub fn data_plane_snapshot(&self) -> crate::data_plane::forwarder::PeerConnections {
+        use std::collections::HashMap as StdHashMap;
+        let guard = self.inner.read().expect("quic peer links poisoned");
+        let snapshot: StdHashMap<_, _> = guard.by_ipv6.clone();
+        std::sync::Arc::new(tokio::sync::RwLock::new(snapshot))
     }
 
     /// Current number of registered peers. Cheap (read lock + len).
@@ -176,6 +260,7 @@ impl QuicPeerLinks {
         self.inner
             .read()
             .expect("quic peer links poisoned")
+            .by_thumb
             .len()
     }
 
@@ -186,11 +271,9 @@ impl QuicPeerLinks {
     }
 }
 
-impl Default for QuicPeerLinks {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+// No `Default` impl — `QuicPeerLinks` requires a `NetworkGid` at
+// construction time (callers must pick one explicitly so the
+// dual-index never silently uses an all-zero GID).
 
 // `PeerConnection` doesn't derive Debug-of-`quinn::Connection` in a
 // useful way, so render the registry as just the set of registered
@@ -200,7 +283,8 @@ impl std::fmt::Debug for QuicPeerLinks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let guard = self.inner.read().expect("quic peer links poisoned");
         f.debug_struct("QuicPeerLinks")
-            .field("peer_count", &guard.len())
+            .field("network_gid", &self.network_gid)
+            .field("peer_count", &guard.by_thumb.len())
             .finish_non_exhaustive()
     }
 }
@@ -460,8 +544,10 @@ async fn handle_accepted_connection(
     metrics: Arc<MeshMetrics>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
-    let peer_thumb = conn
-        .peer_thumbprint()
+    // Single cert parse → both indexes (control-plane thumbprint +
+    // data-plane IPv6) so they cannot drift apart.
+    let (peer_thumb, peer_ipv6) = conn
+        .peer_thumbprint_and_address(peers.network_gid())
         .map_err(DaemonError::AcceptPeerIdentity)?;
 
     let remote_addr = conn.remote_address();
@@ -469,7 +555,7 @@ async fn handle_accepted_connection(
     // Register first so a frame arriving immediately after PeerUp
     // (a fast peer sending Hello-equivalents) finds the connection
     // ready in the registry.
-    peers.register(peer_thumb, conn.clone());
+    peers.register(peer_thumb, peer_ipv6, conn.clone());
     metrics.inc_production_peer_connected();
 
     tracing::info!(
@@ -1074,7 +1160,7 @@ pub async fn run_runtime(
     let (runtime_shutdown_tx, _) = broadcast::channel::<()>(8);
 
     // Build production PeerDelivery against the shared peer registry.
-    let peer_links = Arc::new(QuicPeerLinks::new());
+    let peer_links = Arc::new(QuicPeerLinks::new(endpoint.network_gid()));
     let delivery: Arc<dyn PeerDelivery<RoutingFrame>> = Arc::new(QuicDelivery::new(
         Arc::clone(&peer_links),
         Arc::clone(&metrics),
@@ -1185,18 +1271,20 @@ mod tests {
     /// fixture so the test is independent of `quinn` plumbing.
     #[test]
     fn quic_peer_links_register_get_unregister_round_trip() {
-        let links = QuicPeerLinks::new();
+        let links = QuicPeerLinks::new(prudent_core::address::NetworkGid::new([0;5]));
         assert!(links.is_empty());
         assert_eq!(links.len(), 0);
 
         let peer = PubkeyThumbprint([0x11; 32]);
+        let ipv6 = prudent_core::address::Ipv6Address([0u8; 16]);
         assert!(links.get(peer).is_none());
+        assert!(links.get_by_ipv6(ipv6).is_none());
 
-        // `register`/`get`/`unregister` need a real PeerConnection;
-        // exercised in the `tests/runtime_quic_delivery.rs`
-        // integration test where two endpoints complete a real
-        // handshake. The empty-side assertions above guard the
-        // registry's lock + bookkeeping in isolation.
+        // `register`/`get`/`unregister` with real PeerConnection
+        // values are exercised in `tests/runtime_quic_delivery.rs`
+        // where two endpoints complete a real handshake. The
+        // empty-side assertions above guard the registry's lock +
+        // bookkeeping in isolation.
     }
 
     /// `QuicDelivery::send_frame` returns `UnknownPeer` when the
@@ -1204,7 +1292,7 @@ mod tests {
     /// failure path without needing a real connection.
     #[test]
     fn quic_delivery_returns_unknown_peer_when_empty() {
-        let links = Arc::new(QuicPeerLinks::new());
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new([0;5])));
         let metrics = Arc::new(MeshMetrics::new());
         let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&metrics));
 

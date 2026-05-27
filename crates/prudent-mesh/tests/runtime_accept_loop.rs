@@ -102,7 +102,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     let client_thumb = client.thumb;
 
     // Server-side runtime state.
-    let peers = Arc::new(QuicPeerLinks::new());
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, mut mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
 
@@ -134,9 +134,32 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
         other => panic!("expected PeerUp, got {other:?}"),
     }
 
-    // Peer is in the registry.
+    // Peer is in both indexes of the dual-indexed registry
+    // (3-D.3b.0): thumbprint lookup AND IPv6 lookup both find the
+    // same connection. The client's L15 IPv6 is derived from its
+    // keyset + TEST_GID and recovered from the cert at register
+    // time inside `handle_accepted_connection`.
+    use prudent_core::address::derive_address_rfc4193;
+    use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
+    let (client_keyset_typed, _) = derive_keyset_from_seed([0x73; 32]);
+    let client_keyset = KeySetBytes::from(&client_keyset_typed);
+    let expected_client_ipv6 = derive_address_rfc4193(TEST_GID, &client_keyset).unwrap();
+
     assert_eq!(peers.len(), 1, "registry holds the connected peer");
     assert!(peers.get(client_thumb).is_some());
+    assert!(
+        peers.get_by_ipv6(expected_client_ipv6).is_some(),
+        "data-plane IPv6 index also populated"
+    );
+    assert_eq!(peers.network_gid(), TEST_GID);
+
+    // data_plane_snapshot view round-trips the IPv6 → connection
+    // pairing — the data-plane forwarder reads this exact shape.
+    let snapshot = peers.data_plane_snapshot();
+    let snap_guard = snapshot.read().await;
+    assert_eq!(snap_guard.len(), 1);
+    assert!(snap_guard.contains_key(&expected_client_ipv6));
+    drop(snap_guard);
 
     // Production counters reflect the connection.
     assert_eq!(server.metrics.production_peer_connected_total(), 1);
@@ -204,8 +227,12 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     }
     assert!(saw_peer_down, "PeerDown arrived within 5s of client close");
 
-    // Registry empty after disconnect.
+    // Registry empty after disconnect — both indexes (3-D.3b.0).
     assert!(peers.is_empty(), "registry empties on PeerDown");
+    assert!(
+        peers.get_by_ipv6(expected_client_ipv6).is_none(),
+        "IPv6 index also unregisters on PeerDown"
+    );
     assert_eq!(server.metrics.production_peer_disconnected_total(), 1);
 
     // 4. Shutdown.
@@ -250,7 +277,7 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
     let client = build_endpoint([0x93; 32], [0x94; 32]);
     let server_addr = server.endpoint.local_addr().unwrap();
 
-    let peers = Arc::new(QuicPeerLinks::new());
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     // Tiny channel + immediate drop of the receiver: any send
     // attempt from handle_accepted_connection will Err.
     let (mailbox_tx, mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(1);
@@ -288,7 +315,7 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
 async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
     let server = build_endpoint([0x81; 32], [0x82; 32]);
 
-    let peers = Arc::new(QuicPeerLinks::new());
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
     let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
 
