@@ -51,8 +51,11 @@ pub mod negentropy_reconciler;
 pub mod pinsketch_reconciler;
 pub mod reconciler;
 pub mod schedule;
-pub mod sim_runner;
 pub mod transition;
+// `sim_runner` (the AemStubRunner test fixture) relocated to
+// `prudent-mesh/tests/common/aem_stub_runner.rs` per ADR-0070
+// Wave B.0 — removed from src/ to break the production-depends-on-sim
+// layering inversion.
 
 pub use cuckoo_filter::{CuckooFilter, CuckooInsertError, ENTRIES_PER_BUCKET, FINGERPRINT_BITS};
 pub use engine::{

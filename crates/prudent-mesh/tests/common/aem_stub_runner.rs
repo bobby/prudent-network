@@ -40,7 +40,11 @@ use prudent_sim::transport::FrameSize;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-use super::{
+// ADR-0070 Wave B.0: relocated from `prudent-mesh/src/aem/sim_runner.rs`
+// into the integration-test fixture tree. The `super::` import that
+// reached into the `aem` module's siblings becomes a `prudent_mesh::aem`
+// absolute import now.
+use prudent_mesh::aem::{
     AemInput, AemOutput, NegentropyReconciler, PinSketchReconciler, Reconciler, ReconcilerStep,
     ReconciliationEngine,
 };
@@ -357,12 +361,12 @@ async fn handle_event(
                                 let _ = s.engine.force_complete_cycle(from, now);
                             }
                             ReconcilerStep::Failed {
-                                reason: super::transition::PinSketchFailureReason::CapacityExceeded,
+                                reason: prudent_mesh::aem::transition::PinSketchFailureReason::CapacityExceeded,
                             } => {
                                 let _ = s.engine.step(
                                     AemInput::PinSketchFailure {
                                         from,
-                                        reason: super::transition::PinSketchFailureReason::CapacityExceeded,
+                                        reason: prudent_mesh::aem::transition::PinSketchFailureReason::CapacityExceeded,
                                     },
                                     now,
                                 );
@@ -372,7 +376,7 @@ async fn handle_event(
                                     AemInput::PinSketchFailure {
                                         from,
                                         reason:
-                                            super::transition::PinSketchFailureReason::DecodeError,
+                                            prudent_mesh::aem::transition::PinSketchFailureReason::DecodeError,
                                     },
                                     now,
                                 );

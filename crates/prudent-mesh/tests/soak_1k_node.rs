@@ -22,7 +22,9 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_mesh::aem::sim_runner::{AemStubRunner, AemStubRunnerConfig};
+
+mod common;
+use common::aem_stub_runner::{AemStubRunner, AemStubRunnerConfig};
 use prudent_sim::aggregator::AggregatorConfig;
 use prudent_sim::fleet::{Fleet, FleetConfig};
 use prudent_sim::link::{LinkKind, LinkParams};

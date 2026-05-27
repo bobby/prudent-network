@@ -15,8 +15,12 @@ use prudent_sim::runner::{TreeRunnerLike, TreeSnapshotLike};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-use super::manager::BootstrapManager;
-use super::types::{BootstrapCandidate, BootstrapConfig};
+// ADR-0070 Wave B.0: relocated from `prudent-mesh/src/bootstrap/sim_runner.rs`
+// into the integration-test fixture tree. The `super::` imports that
+// reached into the `bootstrap` module's siblings become absolute
+// `prudent_mesh::bootstrap::*` paths now.
+use prudent_mesh::bootstrap::manager::BootstrapManager;
+use prudent_mesh::bootstrap::types::{BootstrapCandidate, BootstrapConfig};
 
 // ------------------------------------------------------------------
 // Snapshot

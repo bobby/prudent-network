@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use prudent_core::address::NetworkGid;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_mesh::bootstrap::sim_runner::{BootstrapStubRunner, BootstrapStubRunnerConfig};
 use prudent_mesh::bootstrap::{BootstrapConfig, BootstrapList, BootstrapPeer};
+
+mod common;
+use common::bootstrap_stub_runner::{BootstrapStubRunner, BootstrapStubRunnerConfig};
 use prudent_sim::aggregator::AggregatorConfig;
 use prudent_sim::fleet::{Fleet, FleetConfig};
 use prudent_sim::link::LinkKind;

@@ -27,7 +27,10 @@
 pub mod manager;
 pub mod mdns;
 pub mod sign;
-pub mod sim_runner;
+// `sim_runner` (the BootstrapStubRunner test fixture) relocated to
+// `prudent-mesh/tests/common/bootstrap_stub_runner.rs` per ADR-0070
+// Wave B.0 — removed from src/ to break the production-depends-on-sim
+// layering inversion.
 pub mod static_list;
 pub mod test_fixtures;
 pub mod types;
