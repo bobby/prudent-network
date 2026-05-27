@@ -34,7 +34,8 @@ use prudent_core::crypto::hybrid::{
     verify_hybrid_44_bytes, HybridSigError, HybridSignature44, HybridVerifyBytesError,
 };
 use prudent_core::identity::{
-    KeySetBytes, ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN, X25519_PUBKEY_LEN,
+    KeySetBytes, PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN,
+    MLKEM768_PUBKEY_LEN, X25519_PUBKEY_LEN,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls13_signature, CryptoProvider};
@@ -200,6 +201,15 @@ pub enum VerifyRejection {
     /// signature is still valid.
     #[error("cert expired: not_after {not_after} < now {now} (UNIX seconds)")]
     CertExpired { not_after: u64, now: u64 },
+
+    /// `KeySetBytes::thumbprint()` rejected the four extracted pubkey
+    /// byte arrays. In principle unreachable from
+    /// [`extract_long_term_thumbprint_from_cert`] because
+    /// `pull_extension` already pins the byte lengths to the canonical
+    /// values; surfaced as a discriminated variant rather than
+    /// `expect`-panicked per L11.
+    #[error("thumbprint compute failed: {0}")]
+    ThumbprintCompute(#[from] ThumbprintError),
 }
 
 impl From<VerifyRejection> for rustls::Error {
@@ -414,6 +424,78 @@ impl ServerCertVerifier for HybridCertVerifier {
         // CertificateVerify with `ed25519` only.
         vec![SignatureScheme::ED25519]
     }
+}
+
+/// Extract the long-term [`PubkeyThumbprint`] from a peer's already-
+/// verified X.509 cert.
+///
+/// Used post-handshake by
+/// [`crate::quic::PeerConnection::peer_thumbprint`] to recover the L15
+/// identity from a connection that
+/// [`HybridCertVerifier::verify_server_cert`] already validated. The
+/// cert's L15 address-vs-thumbprint cross-check has already run at
+/// handshake time; this helper does **not** re-run it. It only
+/// re-decodes the four long-term-pubkey extensions and computes the
+/// `SHA-256` over their canonical concatenation.
+///
+/// # Errors
+///
+/// Returns [`VerifyRejection`] for any of: cert DER over the L7 cap,
+/// X.509 parse failure, missing or wrong-length pubkey extension,
+/// or thumbprint compute failure. The latter is in-principle
+/// unreachable because [`pull_extension`] pins each extension's
+/// length to the canonical pubkey size before this code runs.
+pub fn extract_long_term_thumbprint_from_cert(
+    cert: &CertificateDer<'_>,
+) -> Result<PubkeyThumbprint, VerifyRejection> {
+    use der::Decode as _;
+
+    if cert.as_ref().len() > MAX_CERT_DER_LEN {
+        return Err(VerifyRejection::CertTooLarge {
+            size: cert.as_ref().len(),
+            max: MAX_CERT_DER_LEN,
+        });
+    }
+
+    let parsed = Certificate::from_der(cert.as_ref())?;
+    let extensions = parsed.tbs_certificate.extensions.as_ref().ok_or_else(|| {
+        VerifyRejection::MissingExtension {
+            oid: "<no extensions>".into(),
+        }
+    })?;
+
+    let ed_bytes = pull_extension(
+        extensions,
+        &OID_PRUDENT_TLS_EXT_LONG_TERM_ED25519_PUB,
+        ED25519_PUBKEY_LEN,
+    )?;
+    let mldsa_bytes = pull_extension(
+        extensions,
+        &OID_PRUDENT_TLS_EXT_LONG_TERM_MLDSA44_PUB,
+        MLDSA44_PUBKEY_LEN,
+    )?;
+    let x_bytes = pull_extension(
+        extensions,
+        &OID_PRUDENT_TLS_EXT_LONG_TERM_X25519_PUB,
+        X25519_PUBKEY_LEN,
+    )?;
+    let mlkem_bytes = pull_extension(
+        extensions,
+        &OID_PRUDENT_TLS_EXT_LONG_TERM_MLKEM768_PUB,
+        MLKEM768_PUBKEY_LEN,
+    )?;
+
+    let mut ed_arr = [0u8; ED25519_PUBKEY_LEN];
+    ed_arr.copy_from_slice(&ed_bytes);
+    let mut x_arr = [0u8; X25519_PUBKEY_LEN];
+    x_arr.copy_from_slice(&x_bytes);
+    let keyset = KeySetBytes {
+        ed25519: ed_arr,
+        mldsa: mldsa_bytes,
+        x25519: x_arr,
+        mlkem: mlkem_bytes,
+    };
+    keyset.thumbprint().map_err(VerifyRejection::ThumbprintCompute)
 }
 
 /// Walk the cert's extensions and return the inner OCTET STRING bytes

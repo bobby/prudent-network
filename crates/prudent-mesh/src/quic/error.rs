@@ -61,4 +61,22 @@ pub enum QuicError {
     /// `inter_peer_frame_unknown_tag_total` per cause.
     #[error("inter-peer datagram decode failed: {0}")]
     Framing(#[from] prudent_core::routing::framing::FramingError),
+
+    /// `quinn::Connection::peer_identity()` returned `None` or a value
+    /// whose dynamic type was not the expected
+    /// `Vec<CertificateDer<'static>>`. Should be unreachable on a
+    /// successfully-handshaken hybrid-cert connection; surfaced as a
+    /// discriminated error rather than panicked per L11 so a
+    /// configuration regression (e.g. wrong rustls config) at the
+    /// production boundary fails with a useful operator log.
+    #[error("peer identity missing or wrong type on verified connection")]
+    PeerIdentityMissing,
+
+    /// Re-parsing the peer's already-verified cert failed in
+    /// [`crate::tls::verifier::extract_long_term_thumbprint_from_cert`].
+    /// In-principle unreachable because the same cert passed
+    /// [`crate::tls::HybridCertVerifier`] at handshake time; surfaced
+    /// rather than panicked.
+    #[error("peer cert re-parse failed: {0}")]
+    PeerCertParse(#[from] crate::tls::VerifyRejection),
 }

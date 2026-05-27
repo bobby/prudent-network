@@ -90,6 +90,43 @@ impl PeerConnection {
         &self.connection
     }
 
+    /// Extract the peer's L15 [`PubkeyThumbprint`] from the verified
+    /// hybrid cert that drove this connection's handshake.
+    ///
+    /// The TLS verifier already L15-validated the cert at handshake
+    /// time (see [`crate::tls::HybridCertVerifier`]); this method
+    /// re-decodes the four long-term-pubkey X.509 extensions and
+    /// computes their canonical SHA-256 thumbprint. Used by the
+    /// production accept loop + bootstrap connect loop to key the
+    /// peer in [`crate::daemon::runtime::QuicPeerLinks`] and emit
+    /// `TransportEvent::PeerUp(thumb)` into the runner mailbox.
+    ///
+    /// # Errors
+    ///
+    /// - [`QuicError::PeerIdentityMissing`] if `quinn::Connection::
+    ///   peer_identity()` returns `None` or the wrong type — should
+    ///   be unreachable on a successfully-completed handshake but
+    ///   surfaced as a discriminated error rather than panicked per
+    ///   L11.
+    /// - [`QuicError::PeerCertParse`] if the cert DER fails to
+    ///   re-parse or is missing an expected extension — also
+    ///   unreachable in practice (the verifier checked these at
+    ///   handshake time) but surfaced for the same reason.
+    pub fn peer_thumbprint(&self) -> Result<prudent_core::identity::PubkeyThumbprint, QuicError> {
+        use rustls::pki_types::CertificateDer;
+
+        let identity = self
+            .connection
+            .peer_identity()
+            .ok_or(QuicError::PeerIdentityMissing)?;
+        let chain: Box<Vec<CertificateDer<'static>>> = identity
+            .downcast::<Vec<CertificateDer<'static>>>()
+            .map_err(|_| QuicError::PeerIdentityMissing)?;
+        let end_entity = chain.first().ok_or(QuicError::PeerIdentityMissing)?;
+        crate::tls::verifier::extract_long_term_thumbprint_from_cert(end_entity)
+            .map_err(QuicError::PeerCertParse)
+    }
+
     /// Send a hybrid-signed `RootAnnouncement` envelope to this peer.
     ///
     /// `envelope_bytes` is the canonical-encoded

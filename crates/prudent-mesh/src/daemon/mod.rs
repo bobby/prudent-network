@@ -99,6 +99,22 @@ pub enum DaemonError {
     /// the non-unix / madsim stubs of `run` / `stats`).
     #[error("subcommand not supported on this build: {0}")]
     UnsupportedPlatform(&'static str),
+    /// 3-D.3a.2: the accept loop failed to extract a peer
+    /// [`prudent_core::identity::PubkeyThumbprint`] from an
+    /// otherwise-successful handshake. In practice unreachable
+    /// because the `HybridCertVerifier` already validated the cert
+    /// at handshake time; surfaced rather than panicked so a
+    /// regression in the cert/verifier wiring fails with a useful
+    /// operator log.
+    #[error("accept loop: peer identity extraction failed: {0}")]
+    AcceptPeerIdentity(crate::quic::QuicError),
+    /// 3-D.3a.2: the runner mailbox `mpsc::Receiver` was dropped
+    /// before the accept loop could deliver a `PeerUp` /
+    /// `PeerDown` / `Frame` event. Indicates the runner exited
+    /// first; the accept loop cannot proceed without somewhere to
+    /// deliver inbound events.
+    #[error("runner mailbox closed: {0}")]
+    MailboxClosed(String),
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed

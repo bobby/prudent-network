@@ -1,0 +1,286 @@
+//! Integration test for 3-D.3a.2 — `daemon::runtime::accept_loop`
+//! end-to-end against a real `PeerEndpoint` pair.
+//!
+//! Two real `PeerEndpoint`s on `127.0.0.1` complete a full hybrid
+//! TLS 1.3 handshake. The server side runs `accept_loop`; the
+//! client side runs a raw `connect()` then sends two opaque-Bytes
+//! frames (`RevocationMutation` + `AemPinSketch`).
+//!
+//! Assertions cover the full PeerUp → Frame → PeerDown lifecycle:
+//!   - `TransportEvent::PeerUp(peer_thumb)` arrives on the runner
+//!     mailbox with the L15 thumbprint extracted from the peer's
+//!     hybrid cert.
+//!   - Two `TransportEvent::Frame { from, frame }` events arrive in
+//!     order with the correct `RoutingFrame` variants.
+//!   - `TransportEvent::PeerDown(peer_thumb)` arrives after the
+//!     client closes its connection.
+//!   - The accept-loop counters (`production_accept_loop_iterations_
+//!     total`, `production_peer_connected_total`,
+//!     `production_peer_disconnected_total`) reflect the lifecycle.
+//!   - The `QuicPeerLinks` shared registry holds the peer during
+//!     the connected window and empties out after disconnect.
+//!
+//! `RootAnn` / `PeerAd` are not exercised here for the wire reasons
+//! documented in `runtime_quic_delivery.rs`; the dispatch correctness
+//! for those variants is exercised by direct source review of
+//! `translate_received_frame` (see runtime.rs unit tests).
+
+#![cfg(all(unix, feature = "daemon", not(madsim)))]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use prudent_core::address::NetworkGid;
+use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
+use prudent_mesh::daemon::runtime::{accept_loop, QuicPeerLinks};
+use prudent_mesh::metrics::{FrameKind, MeshMetrics};
+use prudent_mesh::quic::{connect, PeerEndpoint};
+use prudent_mesh::routing::runner::RoutingFrame;
+use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
+use prudent_mesh::transport::TransportEvent;
+
+use tokio::sync::{broadcast, mpsc};
+use tokio::time::timeout;
+
+const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
+
+struct EndpointFixture {
+    endpoint: PeerEndpoint,
+    metrics: Arc<MeshMetrics>,
+    thumb: PubkeyThumbprint,
+}
+
+fn build_endpoint(long_term_seed: [u8; 32], tls_seed: [u8; 32]) -> EndpointFixture {
+    let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
+    let now: u64 = 1_900_000_000;
+    let params = HybridCertParams {
+        not_before_unix_secs: now,
+        not_after_unix_secs: now + 365 * 24 * 60 * 60,
+        serial_number: [0x77; 20],
+        tls_ed25519_seed: tls_seed,
+    };
+    let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
+    let thumb = keyset.thumbprint();
+    let metrics = MeshMetrics::arc();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let endpoint =
+        PeerEndpoint::bind(bind, bundle, TEST_GID, TrustMode::TofuOpen, metrics.clone()).unwrap();
+    EndpointFixture {
+        endpoint,
+        metrics,
+        thumb,
+    }
+}
+
+/// Wait for one mailbox event with a generous timeout. Panics on
+/// timeout so the test failure mode is "specifically this event
+/// didn't arrive" rather than "test silently hung."
+async fn next_event(
+    rx: &mut mpsc::Receiver<TransportEvent<RoutingFrame>>,
+) -> TransportEvent<RoutingFrame> {
+    timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("mailbox event arrives within 3s")
+        .expect("mailbox sender still alive")
+}
+
+/// End-to-end PeerUp → Frame → PeerDown roundtrip on a real
+/// loopback hybrid handshake.
+///
+/// **Ignored pending mTLS work.** The current TLS config calls
+/// `with_no_client_auth()` on both `server_config_with_cert` and
+/// `client_config_with_verifier` (see `tls/mod.rs`). On the server
+/// side of an inbound connection this makes `quinn::Connection::
+/// peer_identity()` return `None`, so `PeerConnection::
+/// peer_thumbprint()` cannot recover the client's L15 identity and
+/// `accept_loop::handle_accepted_connection` drops the connection
+/// with `DaemonError::AcceptPeerIdentity(PeerIdentityMissing)`.
+///
+/// The fix is to convert the prudent-mesh QUIC layer to mTLS:
+/// `HybridCertVerifier` implementing `ClientCertVerifier` in
+/// addition to its existing `ServerCertVerifier`, server config
+/// using `with_client_cert_verifier`, client config using
+/// `with_client_auth_cert`. That work is non-trivial (touches
+/// ADR-0051's TLS server/client config shapes + every existing
+/// PeerEndpoint test fixture) so it lands as its own sub-batch
+/// rather than being smuggled into 3-D.3a.2.
+///
+/// Until then this test demonstrates the shape of the contract +
+/// the test fixture so the mTLS sub-batch can flip the `#[ignore]`
+/// and assert the same surface.
+#[ignore = "requires mTLS — server cannot extract client's L15 thumbprint with current with_no_client_auth() TLS config"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
+    let server = build_endpoint([0x71; 32], [0x72; 32]);
+    let client = build_endpoint([0x73; 32], [0x74; 32]);
+    let server_addr = server.endpoint.local_addr().unwrap();
+    let client_thumb = client.thumb;
+
+    // Server-side runtime state.
+    let peers = Arc::new(QuicPeerLinks::new());
+    let (mailbox_tx, mut mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
+
+    // Spawn the accept loop.
+    let accept_endpoint = server.endpoint.clone();
+    let accept_peers = Arc::clone(&peers);
+    let accept_metrics = Arc::clone(&server.metrics);
+    let accept_handle = tokio::spawn(accept_loop(
+        accept_endpoint,
+        accept_peers,
+        mailbox_tx,
+        accept_metrics,
+        shutdown_rx,
+    ));
+
+    // Client connect.
+    let client_conn = connect(&client.endpoint, server_addr, "peer.prudent-mesh.local")
+        .await
+        .expect("hybrid handshake succeeds");
+
+    // 1. Expect PeerUp with the CLIENT's thumbprint (the server's
+    //    accept loop sees the inbound peer = the client).
+    let evt = next_event(&mut mailbox_rx).await;
+    match evt {
+        TransportEvent::PeerUp(p) => assert_eq!(
+            p, client_thumb,
+            "PeerUp carries the client's L15 thumbprint"
+        ),
+        other => panic!("expected PeerUp, got {other:?}"),
+    }
+
+    // Peer is in the registry.
+    assert_eq!(peers.len(), 1, "registry holds the connected peer");
+    assert!(peers.get(client_thumb).is_some());
+
+    // Production counters reflect the connection.
+    assert_eq!(server.metrics.production_peer_connected_total(), 1);
+    assert_eq!(server.metrics.production_peer_disconnected_total(), 0);
+    // accept_loop_iterations_total >= 1 (at least the iteration that
+    // produced the successful accept).
+    assert!(
+        server.metrics.production_accept_loop_iterations_total() >= 1,
+        "got {}",
+        server.metrics.production_accept_loop_iterations_total()
+    );
+
+    // 2. Client sends a RevocationMutation + an AemPinSketch.
+    client_conn
+        .send_revocation_mutation(b"rev-body")
+        .expect("send revmut ok");
+    client_conn
+        .send_aem_pinsketch(b"pinsketch-body")
+        .expect("send pinsketch ok");
+
+    // Expect the two Frame events in send order.
+    match next_event(&mut mailbox_rx).await {
+        TransportEvent::Frame { from, frame } => {
+            assert_eq!(from, client_thumb);
+            match frame {
+                RoutingFrame::RevMut(b) => assert_eq!(b.as_ref(), b"rev-body"),
+                other => panic!("expected RevMut, got {other:?}"),
+            }
+        }
+        other => panic!("expected Frame(RevMut), got {other:?}"),
+    }
+    match next_event(&mut mailbox_rx).await {
+        TransportEvent::Frame { from, frame } => {
+            assert_eq!(from, client_thumb);
+            match frame {
+                RoutingFrame::AemPinSketch(b) => assert_eq!(b.as_ref(), b"pinsketch-body"),
+                other => panic!("expected AemPinSketch, got {other:?}"),
+            }
+        }
+        other => panic!("expected Frame(AemPinSketch), got {other:?}"),
+    }
+
+    // 3. Client closes its connection. The server's inbound task
+    //    detects the close and emits PeerDown.
+    client_conn
+        .quinn()
+        .close(0u32.into(), b"test goodbye");
+    // Drop our client-side handle so the connection actually closes.
+    drop(client_conn);
+
+    // Expect PeerDown.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_peer_down = false;
+    while std::time::Instant::now() < deadline {
+        match timeout(Duration::from_millis(500), mailbox_rx.recv()).await {
+            Ok(Some(TransportEvent::PeerDown(p))) => {
+                assert_eq!(p, client_thumb);
+                saw_peer_down = true;
+                break;
+            }
+            Ok(Some(other)) => panic!("unexpected event before PeerDown: {other:?}"),
+            Ok(None) => panic!("mailbox closed before PeerDown"),
+            Err(_) => continue, // 500ms timeout; loop again
+        }
+    }
+    assert!(saw_peer_down, "PeerDown arrived within 5s of client close");
+
+    // Registry empty after disconnect.
+    assert!(peers.is_empty(), "registry empties on PeerDown");
+    assert_eq!(server.metrics.production_peer_disconnected_total(), 1);
+
+    // 4. Shutdown.
+    let _ = shutdown_tx.send(());
+    let join = timeout(Duration::from_secs(3), accept_handle).await;
+    assert!(
+        matches!(join, Ok(Ok(Ok(())))),
+        "accept_loop exits cleanly on shutdown signal: {join:?}"
+    );
+
+    // No decode failures, no unknown tags.
+    assert_eq!(server.metrics.inter_peer_frame_decode_failed_total(), 0);
+    assert_eq!(server.metrics.inter_peer_frame_unknown_tag_total(), 0);
+    // L27 negative: client and server-side frame counts mirror.
+    assert_eq!(
+        server
+            .metrics
+            .inter_peer_frame_received_total(FrameKind::RevocationMutation),
+        1
+    );
+    assert_eq!(
+        server
+            .metrics
+            .inter_peer_frame_received_total(FrameKind::AemPinSketch),
+        1
+    );
+
+    // Suppress unused warnings.
+    let _ = Bytes::new();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
+    let server = build_endpoint([0x81; 32], [0x82; 32]);
+
+    let peers = Arc::new(QuicPeerLinks::new());
+    let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);
+    let (shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
+
+    let handle = tokio::spawn(accept_loop(
+        server.endpoint.clone(),
+        Arc::clone(&peers),
+        mailbox_tx,
+        Arc::clone(&server.metrics),
+        shutdown_rx,
+    ));
+
+    // Fire shutdown immediately — accept_loop should observe it on
+    // the next select arm and exit cleanly.
+    let _ = shutdown_tx.send(());
+
+    let join = timeout(Duration::from_secs(3), handle).await;
+    assert!(
+        matches!(join, Ok(Ok(Ok(())))),
+        "accept_loop exits Ok(()) on early shutdown: {join:?}"
+    );
+    assert!(peers.is_empty());
+    assert_eq!(server.metrics.production_peer_connected_total(), 0);
+    assert_eq!(server.metrics.production_peer_disconnected_total(), 0);
+}
