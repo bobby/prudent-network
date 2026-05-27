@@ -44,6 +44,7 @@ daemon = [
     "dep:getrandom",
     "dep:clap",
     "dep:tracing-subscriber",
+    "dep:rustix",
 ]
 
 [dependencies]
@@ -166,6 +167,11 @@ zeroize      = { workspace = true, optional = true }
 getrandom    = { version = "0.3", optional = true }
 clap         = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
+# Daemon-only: `rustix::process::umask` to atomically constrain the
+# mode bits of the stats UDS socket file at `bind()` time (closes the
+# TOCTOU window between bind + chmod). Safe wrapper over the libc syscall;
+# the workspace's `unsafe_code = "forbid"` lint rules out raw libc.
+rustix       = { version = "1.1", default-features = false, features = ["process", "fs"], optional = true }
 
 # Phase 2C.5 (ADR-0052): `prudent_mesh::tun::kernel` wraps `tappers`'
 # `AsyncTun` for the production TUN device on Linux + macOS. Picked

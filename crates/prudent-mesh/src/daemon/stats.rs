@@ -69,15 +69,32 @@ pub fn spawn_stats_listener(
     // Best-effort unlink — ignore "not found" so first-boot still
     // works. Any other error surfaces via the subsequent bind() call.
     let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path).map_err(|e| StatsError::Bind {
+
+    // Close the TOCTOU window: the kernel creates the socket inode at
+    // bind() time with permissions `~umask & 0o666`. Force umask 0o177
+    // briefly so the inode is created mode 0600 atomically. Without
+    // this, the socket exists with default-umask perms (typically
+    // mode 0755) between bind() and the explicit chmod, giving local
+    // users a window to connect.
+    //
+    // process-global umask: only safe because no other thread in this
+    // daemon is creating filesystem objects at this moment (the QUIC
+    // endpoint was bound before this call; tokio workers are servicing
+    // network IO, not file creation). Restored before the early-return
+    // path of the `?` on `bind_result`.
+    let restrictive = rustix::fs::Mode::from_bits_truncate(0o177);
+    let prev_umask = rustix::process::umask(restrictive);
+    let bind_result = UnixListener::bind(path);
+    rustix::process::umask(prev_umask);
+    let listener = bind_result.map_err(|e| StatsError::Bind {
         path: path.to_path_buf(),
         source: e,
     })?;
 
-    // Tighten the socket file's mode. Without this, the default
-    // honors the process umask which on most systems is 0o022 (mode
-    // 0755). We want owner-only so other-user processes on the box
-    // can't connect.
+    // Belt-and-suspenders: defensively re-apply 0o600 in case some
+    // exotic kernel / fs combination didn't honor the umask (e.g., a
+    // network filesystem mounted with mode-overriding mount opts). This
+    // is a no-op on the umask path that already produced 0o600.
     use std::os::unix::fs::PermissionsExt as _;
     let perms = std::fs::Permissions::from_mode(0o600);
     std::fs::set_permissions(path, perms).map_err(|e| StatsError::Chmod {
@@ -311,5 +328,60 @@ mod tests {
                 "COUNTER_NAMES entry {name:?} not handled by lookup()"
             );
         }
+    }
+
+    /// End-to-end: spawn the real listener over a tempdir socket, send
+    /// `list` / `get <known>` / `get <unknown>` over an actual
+    /// `UnixStream`, and check responses + the socket file's mode bits.
+    /// Exercises `spawn_stats_listener` + `handle_connection` +
+    /// the umask path, which the dispatch-only tests skip.
+    #[tokio::test(flavor = "current_thread")]
+    async fn listener_round_trips_list_get_and_enforces_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket_path = dir.path().join("stats.sock");
+        let metrics = Arc::new(MeshMetrics::new());
+
+        let handle =
+            spawn_stats_listener(&socket_path, Arc::clone(&metrics)).expect("spawn listener");
+
+        // Socket file mode must be 0o600 — closes the bind/chmod TOCTOU
+        // window the umask manipulation was added to fix.
+        let mode = std::fs::metadata(&socket_path)
+            .expect("socket metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "stats socket mode {mode:o} != 0600");
+
+        async fn query(path: &std::path::Path, req: &str) -> String {
+            let mut stream = UnixStream::connect(path).await.expect("connect");
+            stream.write_all(req.as_bytes()).await.expect("write req");
+            stream.write_all(b"\n").await.expect("write nl");
+            stream
+                .shutdown()
+                .await
+                .expect("half-close write so server's read_line returns");
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.expect("read");
+            buf
+        }
+
+        let list = query(&socket_path, "list").await;
+        let lines: Vec<&str> = list.lines().collect();
+        assert_eq!(lines.len(), COUNTER_NAMES.len());
+        assert!(lines.contains(&"aem_ticks_elapsed_total"));
+
+        let val = query(&socket_path, "get aem_ticks_elapsed_total").await;
+        assert_eq!(val.trim_end_matches('\n'), "0");
+
+        let err = query(&socket_path, "get definitely_not_a_counter").await;
+        assert!(err.starts_with("err: unknown counter"), "got {err:?}");
+
+        handle.abort();
+        let _ = std::fs::remove_file(&socket_path);
     }
 }

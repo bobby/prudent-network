@@ -24,7 +24,9 @@ The ADR is `Accepted` ahead of any code so the implementation cannot drift from 
 - Splitting into four files lets each key rotate / zeroize independently. Single-multi-block PEM was the runner-up; rejected because rotation flexibility matters more than copy-atomicity, and grep-ability is genuinely useful when debugging key-loading failures.
 - TOML for config (not JSON, not YAML, not CBOR) because it's the Rust-ecosystem standard, has comments + multi-line strings, and is human-editable. The signed CBOR artifacts stay CBOR — they're wire-format artifacts with hybrid signatures already, and re-encoding into TOML would break L5 byte-equality.
 
-**Open implementation question** (deferred to 3-D.1 sub-batch): `ml-dsa 0.1.0` already has the `pkcs8` feature enabled in the workspace `Cargo.toml`. `ed25519-dalek 2.2.0` + `x25519-dalek 2.0.1` both support PKCS#8 PEM through the `pkcs8` crate ecosystem; the feature flag flip is part of 3-D.1. `ml-kem 0.3.2` PKCS#8 support is unconfirmed at the time of this ADR — if absent, the daemon uses an RFC 7468 §5 project-namespaced PEM label `BEGIN PRUDENT ML-KEM-768 PRIVATE KEY` carrying the raw secret-key bytes base64-encoded. This is a known-good fallback per RFC 7468's explicit allowance for ad-hoc labels; it does not require a published OID.
+**Implementation resolution** (3-D.1, commit `4befbb3`): all four algorithms ship with standard PKCS#8 PEM (label `PRIVATE KEY`, algorithm distinguished by the OID inside the PKCS#8 structure per RFC 5958). Ed25519, ML-DSA-44, and ML-KEM-768 use their crates' native `EncodePrivateKey` / `DecodePrivateKey` impls (ed25519 via `pkcs8 0.10`, ml-dsa + ml-kem via `pkcs8 0.11`). X25519 is hand-encoded against RFC 8410 OID `1.3.101.110` because `x25519-dalek 2.0.1` does not expose a `pkcs8` feature. `ml-kem 0.3.2` does support PKCS#8 via its `pkcs8.rs` module (gated on both `pkcs8` AND `alloc` features — the workspace pin sets both). The "fallback PEM label `BEGIN PRUDENT ML-KEM-768 PRIVATE KEY`" path described in earlier drafts of this paragraph is unused and not part of the wire-format contract.
+
+**`network_gid` encoding** (3-D.1 implementation note): the field is the 40-bit RFC 4193 ULA prefix from `prudent_core::address::NetworkGid` (5 raw bytes ⇒ 10 hex chars). ASCII whitespace within the hex string is stripped before decoding so operators can format the GID for readability (`"00 11 22 33 44"` and `"0011223344"` parse identically). Non-hex characters, partial bytes, and oversize strings (> 64 bytes pre-strip) are hard parse errors.
 
 ### 2. CLI surface: clap subcommands on one binary — `run` / `genkey` / `check-config`
 
@@ -103,8 +105,8 @@ Two distinct surfaces:
 ## Consequences
 
 - One new binary (`prudent-meshd`) + a new module tree (`prudent_mesh::daemon`) under the existing `prudent-mesh` crate. No new crate.
-- Workspace `Cargo.toml` gains `pkcs8` feature flips on `ed25519-dalek` + `x25519-dalek`. `ml-dsa` already has it. `ml-kem` PKCS#8 verified at implementation time; fallback path documented above.
-- New direct deps for `prudent-mesh`: `clap`, `toml`, `humantime` (or workspace-pin if shared).
+- Workspace `Cargo.toml` gains `pkcs8` feature flips on `ed25519-dalek`; `ml-dsa` already has it; `ml-kem` runs with `["zeroize", "pkcs8", "pem", "alloc"]`. `x25519-dalek 2.0.1` has no `pkcs8` feature, so X25519 is hand-encoded against RFC 8410 OID `1.3.101.110` using the `pkcs8 0.10` types re-exported from `ed25519-dalek`.
+- New direct deps for `prudent-mesh` (all `daemon`-feature-gated): `clap`, `toml`, `serde`, `tracing-subscriber`, `getrandom 0.3`, `libc` (`umask` for the stats UDS).
 - The TOML config schema and PEM keyfile layout become **wire-format-grade contracts** — changing them requires a superseding ADR + a migration path. Operators script around them.
 
 ## Related

@@ -43,6 +43,10 @@ pub use config::{load_config, parse_config_str, ConfigError, DaemonConfig};
 pub use keyfile::{load_keyset, write_keyset, KeyfileError};
 
 /// Errors surfaced by the top-level daemon entry points.
+///
+/// Each variant carries a discriminated cause so operators reading
+/// `journalctl` / `logread` see the actual failure mode, not a generic
+/// "io error" wrapper (L11).
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
     #[error("config: {0}")]
@@ -58,9 +62,34 @@ pub enum DaemonError {
     #[cfg(all(unix, not(madsim)))]
     #[error("stats UDS: {0}")]
     Stats(#[from] stats::StatsError),
+    /// Signal-handler installation failed at daemon start (e.g., a
+    /// sandbox without permission to install SIGTERM/SIGINT handlers).
+    /// Reserved for the actual `tokio::signal` install call site —
+    /// don't reuse for unrelated IO failures.
     #[cfg(all(unix, not(madsim)))]
     #[error("signal handler install: {0}")]
     Signal(std::io::Error),
+    /// Tokio runtime build failed inside `cmd_run`.
+    #[error("tokio runtime build: {0}")]
+    Runtime(std::io::Error),
+    /// Client-side `prudent-meshd stats` failure — discriminated by
+    /// `op` ("connect" | "write" | "shutdown" | "read") so the operator
+    /// sees which step of the UDS exchange broke.
+    #[error("stats client {op}: {source}")]
+    StatsClient {
+        op: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    /// Operator gesture refused: a keyset is already present in the
+    /// target directory and `--force` was not given. Distinct from a
+    /// keyfile I/O failure so the exit message reads correctly.
+    #[error("keyset already present in {dir} (use --force to overwrite)")]
+    KeysetPresent { dir: std::path::PathBuf },
+    /// Subcommand not supported on the current build target (used by
+    /// the non-unix / madsim stubs of `run` / `stats`).
+    #[error("subcommand not supported on this build: {0}")]
+    UnsupportedPlatform(&'static str),
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed
@@ -118,10 +147,14 @@ pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
 /// `Ok(())`.
 #[cfg(all(unix, not(madsim)))]
 pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
+    let worker_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
     tracing::info!(
         listen = %cfg.listen,
         keys_dir = %cfg.keys_dir.display(),
         stats_socket = %cfg.stats_socket.display(),
+        tokio_worker_threads = worker_threads,
         "prudent-meshd starting"
     );
 

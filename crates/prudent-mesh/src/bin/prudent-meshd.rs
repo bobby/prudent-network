@@ -119,15 +119,15 @@ fn cmd_run(config_path: &std::path::Path) -> Result<(), DaemonError> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(DaemonError::Signal)?;
+        .map_err(DaemonError::Runtime)?;
     rt.block_on(run_daemon(cfg))
 }
 
 #[cfg(not(all(unix, not(madsim))))]
 fn cmd_run(_config_path: &std::path::Path) -> Result<(), DaemonError> {
-    Err(DaemonError::Signal(std::io::Error::other(
-        "prudent-meshd run requires unix + non-madsim build",
-    )))
+    Err(DaemonError::UnsupportedPlatform(
+        "prudent-meshd run requires a unix target without --cfg madsim",
+    ))
 }
 
 fn cmd_genkey(out_dir: &std::path::Path, force: bool) -> Result<(), DaemonError> {
@@ -136,19 +136,9 @@ fn cmd_genkey(out_dir: &std::path::Path, force: bool) -> Result<(), DaemonError>
             .iter()
             .any(|f| out_dir.join(f).exists());
         if keys_present {
-            eprintln!(
-                "prudent-meshd genkey: keyset present in {} — refusing without --force",
-                out_dir.display()
-            );
-            return Err(DaemonError::Keyfile(
-                prudent_mesh::daemon::KeyfileError::Io {
-                    path: out_dir.to_path_buf(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        "keyset already present (use --force to overwrite)",
-                    ),
-                },
-            ));
+            return Err(DaemonError::KeysetPresent {
+                dir: out_dir.to_path_buf(),
+            });
         }
     }
     generate_keys(out_dir)?;
@@ -177,26 +167,30 @@ fn cmd_stats(socket: &std::path::Path, query: &str) -> Result<(), DaemonError> {
     use std::os::unix::net::UnixStream;
     use std::time::Duration;
 
-    let mut stream = UnixStream::connect(socket).map_err(|e| {
-        DaemonError::Signal(std::io::Error::other(format!(
-            "connect {}: {e}",
-            socket.display()
-        )))
+    let mut stream = UnixStream::connect(socket).map_err(|source| DaemonError::StatsClient {
+        op: "connect",
+        source,
     })?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
     stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
     stream
         .write_all(query.as_bytes())
         .and_then(|_| stream.write_all(b"\n"))
-        .map_err(DaemonError::Signal)?;
+        .map_err(|source| DaemonError::StatsClient {
+            op: "write",
+            source,
+        })?;
     // Half-close write side so the server's read_line completes.
     stream
         .shutdown(std::net::Shutdown::Write)
-        .map_err(DaemonError::Signal)?;
+        .map_err(|source| DaemonError::StatsClient {
+            op: "shutdown",
+            source,
+        })?;
     let mut response = String::new();
     stream
         .read_to_string(&mut response)
-        .map_err(DaemonError::Signal)?;
+        .map_err(|source| DaemonError::StatsClient { op: "read", source })?;
     // Print to stdout — `stats` is a data-emitting subcommand, the
     // only one in the binary, hence the only legitimate stdout user
     // (ADR-0068 decision 6 rationale point 3).
@@ -206,7 +200,7 @@ fn cmd_stats(socket: &std::path::Path, query: &str) -> Result<(), DaemonError> {
 
 #[cfg(not(all(unix, not(madsim))))]
 fn cmd_stats(_socket: &std::path::Path, _query: &str) -> Result<(), DaemonError> {
-    Err(DaemonError::Signal(std::io::Error::other(
-        "prudent-meshd stats requires unix + non-madsim build",
-    )))
+    Err(DaemonError::UnsupportedPlatform(
+        "prudent-meshd stats requires a unix target without --cfg madsim",
+    ))
 }
