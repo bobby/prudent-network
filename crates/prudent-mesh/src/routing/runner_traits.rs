@@ -19,7 +19,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use prudent_core::PubkeyThumbprint;
 
-use crate::transport::{TransportEvent, TransportRegistry};
+use crate::transport::{PeerDelivery, TransportEvent};
 
 /// One simulated node's runtime. Sim-actor's `NodeActor` owns one of
 /// these and pushes events into its mailbox; the runner pushes
@@ -36,15 +36,24 @@ pub trait TreeRunnerLike: Send + Sync + 'static {
     /// [`TreeSnapshotLike`].
     type Snapshot: Clone + Send + Sync + 'static + TreeSnapshotLike;
 
-    /// Frame type carried over the outbound [`TransportRegistry`].
+    /// Frame type carried over the outbound [`PeerDelivery`].
     type Frame: Clone + Send + Sync + 'static;
 
     /// Spawn the runner against its inputs. The runner takes
-    /// ownership of the receiver halves and spawns its own tokio
-    /// task; the returned `Self` is a handle.
+    /// ownership of the receiver halves + the delivery handle and
+    /// spawns its own tokio task; the returned `Self` is a handle.
+    ///
+    /// - `delivery` — the outbound send-side abstraction
+    ///   ([`PeerDelivery`]). In sim this is a
+    ///   [`crate::transport::RegistryDelivery`] wrapping the actor
+    ///   framework's in-process registry; in production it's a
+    ///   daemon-owned `PeerConnection`-backed dispatcher.
+    /// - `mailbox_rx` — inbound `TransportEvent` stream
+    ///   (`PeerUp` / `PeerDown` / `Frame`).
+    /// - `shutdown_rx` — fires when the actor is told to stop.
     fn spawn(
         self_thumb: PubkeyThumbprint,
-        registry: Arc<TransportRegistry<Self::Frame>>,
+        delivery: Arc<dyn PeerDelivery<Self::Frame>>,
         mailbox_rx: mpsc::Receiver<TransportEvent<Self::Frame>>,
         shutdown_rx: broadcast::Receiver<()>,
         config: Self::Config,

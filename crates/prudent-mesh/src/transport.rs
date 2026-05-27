@@ -19,7 +19,7 @@
 //! and migrates `TreeRunner` to use them.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use thiserror::Error;
@@ -169,6 +169,127 @@ where
 {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ===== Synchronous send-side trait (ADR-0070 D1) =========================
+
+/// Errors returned by [`PeerDelivery::send_frame`]. Per L11, each
+/// variant maps to a discriminated counter on the implementing
+/// side — callers can drop on `Err` safely because the visibility
+/// lives at the impl boundary.
+#[derive(Debug, Error)]
+pub enum DeliveryError {
+    /// `peer` is not in the delivery's connected-peer table. In sim
+    /// that means no `register` call; in production that means no
+    /// matching `PeerConnection`.
+    #[error("peer {peer:?} not connected")]
+    UnknownPeer { peer: PubkeyThumbprint },
+    /// The underlying transport refused the send due to capacity
+    /// (mailbox full in sim, datagram buffer full in production).
+    /// Callers treat as a drop; routing frames are best-effort.
+    #[error("peer {peer:?} transport backpressure")]
+    Backpressure { peer: PubkeyThumbprint },
+    /// Transport-specific error (e.g., quinn's `SendDatagramError`).
+    /// Boxed to keep `DeliveryError` non-generic.
+    #[error("peer {peer:?} send: {source}")]
+    TransportSpecific {
+        peer: PubkeyThumbprint,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+}
+
+/// Best-effort synchronous send-side abstraction for routing
+/// frames. The runner's event loop calls [`Self::send_frame`]
+/// directly; the impl handles wrapping into a `TransportEvent`,
+/// `try_send` to an mpsc, or `quinn::Connection::send_datagram` —
+/// whatever the underlying transport's natural send path is.
+///
+/// **This is the abstraction the runner sees.** Peer-lifecycle
+/// (register / unregister) is impl-specific and lives outside the
+/// trait — sim manages mpsc::Sender entries; production manages
+/// `PeerConnection` handles.
+///
+/// Generic over the runner's chosen frame type. Concrete bounds
+/// — `Clone + Send + Sync + 'static` — match what the existing
+/// `TransportRegistry<F>` already requires; this constrains the
+/// trait without losing any current impl flexibility.
+pub trait PeerDelivery<F>: Send + Sync + 'static
+where
+    F: Clone + Send + Sync + 'static,
+{
+    /// Synchronous send. Returns immediately. Success implies the
+    /// transport accepted the frame for delivery (not that the
+    /// peer has received it — routing frames are best-effort).
+    fn send_frame(&self, peer: PubkeyThumbprint, frame: F) -> Result<(), DeliveryError>;
+}
+
+/// Blanket impl so any `Arc<T>` where `T: PeerDelivery<F> + ?Sized`
+/// itself implements the trait. Lets call sites that hold
+/// `Arc<dyn PeerDelivery<F>>` pass `&handle` where `&dyn
+/// PeerDelivery<F>` is expected, instead of having to write
+/// `handle.as_ref()` everywhere.
+impl<F, T> PeerDelivery<F> for Arc<T>
+where
+    F: Clone + Send + Sync + 'static,
+    T: PeerDelivery<F> + ?Sized,
+{
+    fn send_frame(&self, peer: PubkeyThumbprint, frame: F) -> Result<(), DeliveryError> {
+        (**self).send_frame(peer, frame)
+    }
+}
+
+/// Adapter that exposes an `Arc<TransportRegistry<F>>` + the local
+/// node's `self_thumb` as a [`PeerDelivery<F>`]. Used by the sim
+/// actor framework + any test fixture that wants in-process
+/// mpsc-backed delivery via the new trait surface.
+///
+/// `send_frame(peer, frame)` is mechanically equivalent to the
+/// pre-ADR-0070 code path:
+/// `registry.get(peer)?.try_send(TransportEvent::Frame { from:
+/// self_thumb, frame })`. Behaviour identical; the wrapper only
+/// changes the public abstraction.
+pub struct RegistryDelivery<F>
+where
+    F: Clone + Send + Sync + 'static,
+{
+    self_thumb: PubkeyThumbprint,
+    registry: Arc<TransportRegistry<F>>,
+}
+
+impl<F> RegistryDelivery<F>
+where
+    F: Clone + Send + Sync + 'static,
+{
+    pub fn new(self_thumb: PubkeyThumbprint, registry: Arc<TransportRegistry<F>>) -> Self {
+        Self {
+            self_thumb,
+            registry,
+        }
+    }
+
+    /// Borrow the wrapped registry — useful for sim test fixtures
+    /// that need to drive register/unregister directly.
+    pub fn registry(&self) -> &Arc<TransportRegistry<F>> {
+        &self.registry
+    }
+}
+
+impl<F> PeerDelivery<F> for RegistryDelivery<F>
+where
+    F: Clone + Send + Sync + 'static,
+{
+    fn send_frame(&self, peer: PubkeyThumbprint, frame: F) -> Result<(), DeliveryError> {
+        match self.registry.get(peer) {
+            Some(tx) => match tx.try_send(TransportEvent::Frame {
+                from: self.self_thumb,
+                frame,
+            }) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(DeliveryError::Backpressure { peer }),
+            },
+            None => Err(DeliveryError::UnknownPeer { peer }),
+        }
     }
 }
 

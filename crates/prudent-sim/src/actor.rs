@@ -28,6 +28,7 @@ use crate::peer::{TransportEvent, TransportRegistry};
 use crate::runner::{TreeRunnerLike, TreeSnapshotLike};
 use crate::transport::{FrameSize, VirtualTransport};
 use prudent_core::PubkeyThumbprint;
+use prudent_mesh::transport::{PeerDelivery, RegistryDelivery};
 
 /// Construction-time parameters for one simulated node.
 pub struct NodeActorConfig<R: TreeRunnerLike> {
@@ -123,9 +124,16 @@ where
         let (shutdown_tx, shutdown_rx_runner) = broadcast::channel::<()>(4);
         let shutdown_rx_tick = shutdown_tx.subscribe();
 
+        // ADR-0070 Wave B.2: bridge the in-process registry to the
+        // new `PeerDelivery` trait via `RegistryDelivery`. Semantics
+        // are identical to the pre-B.2 code path that handed the
+        // registry directly to `R::spawn`; the wrapper just hides
+        // the mpsc indirection behind the trait.
+        let delivery: Arc<dyn PeerDelivery<R::Frame>> =
+            Arc::new(RegistryDelivery::new(self_thumb, Arc::clone(&registry)));
         let runner = R::spawn(
             self_thumb,
-            registry,
+            delivery,
             mailbox_rx,
             shutdown_rx_runner,
             cfg.runner_cfg,

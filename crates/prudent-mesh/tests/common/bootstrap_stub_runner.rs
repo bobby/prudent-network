@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use prudent_core::address::NetworkGid;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_sim::peer::{TransportEvent, TransportRegistry};
+use prudent_mesh::transport::{PeerDelivery, TransportEvent};
 use prudent_sim::runner::StubFrame;
 use prudent_sim::runner::{TreeRunnerLike, TreeSnapshotLike};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -105,7 +105,7 @@ impl TreeRunnerLike for BootstrapStubRunner {
 
     fn spawn(
         self_thumb: PubkeyThumbprint,
-        _registry: Arc<TransportRegistry<Self::Frame>>,
+        _delivery: Arc<dyn PeerDelivery<Self::Frame>>,
         mut mailbox_rx: mpsc::Receiver<TransportEvent<Self::Frame>>,
         mut shutdown_rx: broadcast::Receiver<()>,
         config: Self::Config,

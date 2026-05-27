@@ -59,7 +59,7 @@ use tokio::task::JoinHandle;
 // (`prudent_sim::runner::TreeRunnerLike`, etc.) so call sites compile
 // unchanged.
 use prudent_core::PubkeyThumbprint;
-use prudent_mesh::transport::{TransportEvent, TransportRegistry};
+use prudent_mesh::transport::{PeerDelivery, TransportEvent};
 
 pub use prudent_mesh::routing::runner_traits::{TreeRunnerLike, TreeSnapshotLike};
 
@@ -374,7 +374,7 @@ impl TreeRunnerLike for StubTreeRunner {
 
     fn spawn(
         self_thumb: PubkeyThumbprint,
-        registry: Arc<TransportRegistry<Self::Frame>>,
+        delivery: Arc<dyn PeerDelivery<Self::Frame>>,
         mut mailbox_rx: mpsc::Receiver<TransportEvent<Self::Frame>>,
         mut shutdown_rx: broadcast::Receiver<()>,
         config: Self::Config,
@@ -483,7 +483,7 @@ impl TreeRunnerLike for StubTreeRunner {
         // observations propagate, and a node would never learn about a
         // smaller thumb on the far side of a multi-hop mesh.
         let advert_state = state.clone();
-        let advert_registry = registry.clone();
+        let advert_delivery = Arc::clone(&delivery);
         let advert_snapshot_tx = snapshot_tx.clone();
         let advert_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(config.advert_interval);
@@ -525,27 +525,17 @@ impl TreeRunnerLike for StubTreeRunner {
                     continue;
                 }
                 let advert_frame = StubFrame::root_advert(root);
-                let advert_event = TransportEvent::Frame {
-                    from: self_thumb,
-                    frame: advert_frame,
-                };
-                // Push directly into each peer's mailbox via the
-                // shared registry. We bypass the local
-                // VirtualTransport's drop/MTU pipeline here because
-                // adverts are the runner's *protocol* heartbeats —
-                // drops would prevent convergence. (Real tree routing
-                // in Phase 1 will run adverts through the production
-                // transport pipeline, which makes convergence
-                // contingent on link quality.)
+                // Push directly via the PeerDelivery handle. We bypass
+                // the local VirtualTransport's drop/MTU pipeline here
+                // because adverts are the runner's *protocol* heartbeats
+                // — drops would prevent convergence.
+                //
+                // `send_frame` returns Err on UnknownPeer or
+                // Backpressure; both are L11-acceptable drops for an
+                // advert because lex-min convergence is monotone — a
+                // missed advert is recovered on the next tick.
                 for peer in &peers {
-                    if let Some(tx) = advert_registry.get(*peer) {
-                        // `try_send` is the non-blocking variant: drop
-                        // the advert on overloaded peer mailboxes
-                        // rather than backpressure the broadcaster.
-                        // Lex-min convergence is monotone — a missed
-                        // advert is recovered on the next tick.
-                        let _ = tx.try_send(advert_event.clone());
-                    }
+                    let _ = advert_delivery.send_frame(*peer, advert_frame.clone());
                 }
                 // Flood pending Goodbyes to every peer. Receivers
                 // dedupe via `mark_dead` returning false on subsequent
@@ -553,14 +543,8 @@ impl TreeRunnerLike for StubTreeRunner {
                 // ticks even on a wide-diameter mesh.
                 for dead in &goodbyes {
                     let frame = StubFrame::goodbye(*dead);
-                    let event = TransportEvent::Frame {
-                        from: self_thumb,
-                        frame,
-                    };
                     for peer in &peers {
-                        if let Some(tx) = advert_registry.get(*peer) {
-                            let _ = tx.try_send(event.clone());
-                        }
+                        let _ = advert_delivery.send_frame(*peer, frame.clone());
                     }
                 }
             }

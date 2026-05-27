@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_sim::peer::{TransportEvent, TransportRegistry};
+use prudent_mesh::transport::{PeerDelivery, TransportEvent};
 use prudent_sim::runner::{TreeRunnerLike, TreeSnapshotLike};
 use prudent_sim::transport::FrameSize;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
@@ -215,7 +215,7 @@ impl TreeRunnerLike for AemStubRunner {
 
     fn spawn(
         self_thumb: PubkeyThumbprint,
-        registry: Arc<TransportRegistry<Self::Frame>>,
+        delivery: Arc<dyn PeerDelivery<Self::Frame>>,
         mailbox_rx: mpsc::Receiver<TransportEvent<Self::Frame>>,
         shutdown_rx: broadcast::Receiver<()>,
         config: Self::Config,
@@ -235,7 +235,7 @@ impl TreeRunnerLike for AemStubRunner {
         let event_state = state.clone();
         let event_snapshot_tx = snapshot_tx.clone();
         let mut event_shutdown_rx = shutdown_rx;
-        let event_registry = registry.clone();
+        let event_delivery = Arc::clone(&delivery);
         let event_anchor = tokio::time::Instant::now();
         let event_task = tokio::spawn(async move {
             let mut mailbox = mailbox_rx;
@@ -253,7 +253,7 @@ impl TreeRunnerLike for AemStubRunner {
                             event,
                             &event_state,
                             &event_snapshot_tx,
-                            &event_registry,
+                            &event_delivery,
                             self_thumb,
                             now,
                         ).await;
@@ -266,7 +266,7 @@ impl TreeRunnerLike for AemStubRunner {
         let tick_state = state.clone();
         let tick_snapshot_tx = snapshot_tx.clone();
         let tick_interval = config.tick_interval;
-        let tick_registry = registry;
+        let tick_delivery = delivery;
         let tick_anchor = tokio::time::Instant::now();
         let tick_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tick_interval);
@@ -286,7 +286,7 @@ impl TreeRunnerLike for AemStubRunner {
                     },
                     now,
                 );
-                handle_engine_output(out, &mut s, now, &tick_snapshot_tx, &tick_registry).await;
+                handle_engine_output(out, &mut s, now, &tick_snapshot_tx, &tick_delivery).await;
             }
         });
 
@@ -316,7 +316,7 @@ async fn handle_event(
     event: TransportEvent<AemFrame>,
     state: &Arc<Mutex<AemRunnerState>>,
     snapshot_tx: &watch::Sender<AemSnapshot>,
-    registry: &Arc<TransportRegistry<AemFrame>>,
+    delivery: &Arc<dyn PeerDelivery<AemFrame>>,
     self_thumb: PubkeyThumbprint,
     now: u64,
 ) {
@@ -333,7 +333,7 @@ async fn handle_event(
                 },
                 now,
             );
-            handle_engine_output(out, &mut s, now, snapshot_tx, registry).await;
+            handle_engine_output(out, &mut s, now, snapshot_tx, delivery).await;
         }
         TransportEvent::PeerDown(peer) => {
             s.direct_peers.remove(&peer);
@@ -387,7 +387,7 @@ async fn handle_event(
                     // about us and our other peers.
                     let members: Vec<PubkeyThumbprint> = s.membership.iter().copied().collect();
                     let reply = AemFrame::MembershipList(members);
-                    send_frame(from, reply, registry, self_thumb);
+                    send_frame(from, reply, delivery, self_thumb);
                 }
                 AemFrame::Negentropy(bytes) => {
                     let out = s.engine.step(
@@ -405,7 +405,7 @@ async fn handle_event(
                         let result = s.negentropy.step_inbound(&peer_state, &bytes);
                         match result {
                             ReconcilerStep::Continue { reply } => {
-                                send_frame(from, AemFrame::Negentropy(reply), registry, self_thumb);
+                                send_frame(from, AemFrame::Negentropy(reply), delivery, self_thumb);
                             }
                             ReconcilerStep::Done => {
                                 let _ = s.engine.force_complete_cycle(from, now);
@@ -436,7 +436,7 @@ async fn handle_engine_output(
     s: &mut AemRunnerState,
     now: u64,
     snapshot_tx: &watch::Sender<AemSnapshot>,
-    registry: &Arc<TransportRegistry<AemFrame>>,
+    delivery: &Arc<dyn PeerDelivery<AemFrame>>,
 ) {
     match out {
         AemOutput::InitiateBaseline { peer, .. } | AemOutput::InitiateExpedited { peer, .. } => {
@@ -446,14 +446,14 @@ async fn handle_engine_output(
             };
             // Send PinSketch primary frame.
             let sketch = s.pin_sketch.initiate(&peer_state);
-            send_frame(peer, AemFrame::PinSketch(sketch), registry, s.self_thumb);
+            send_frame(peer, AemFrame::PinSketch(sketch), delivery, s.self_thumb);
             // Fallback: also send full membership list so convergence
             // is guaranteed even when diff extraction is not yet wired.
             let members: Vec<PubkeyThumbprint> = s.membership.iter().copied().collect();
             send_frame(
                 peer,
                 AemFrame::MembershipList(members),
-                registry,
+                delivery,
                 s.self_thumb,
             );
             // Complete the cycle so the engine transitions back to Idle.
@@ -466,7 +466,7 @@ async fn handle_engine_output(
                 None => return,
             };
             let frame = s.negentropy.initiate(&peer_state);
-            send_frame(peer, AemFrame::Negentropy(frame), registry, s.self_thumb);
+            send_frame(peer, AemFrame::Negentropy(frame), delivery, s.self_thumb);
         }
         AemOutput::CycleCompleted { .. } => {
             let _ = snapshot_tx.send(s.snapshot());
@@ -476,7 +476,7 @@ async fn handle_engine_output(
             // `TreeRunner` wires this via `observe_peer_demerit` +
             // `aem_peer_demerited_total`. This sim-only stub runner
             // mirrors the trace shape — the metric counter lives on
-            // the production `MeshMetrics` registry, which
+            // the production `MeshMetrics` delivery, which
             // `AemStubRunner` does not embed. Tests that need to
             // observe AEM demerit signals use the production runner
             // (see `tests/aem_peer_disconnect.rs`).
@@ -507,14 +507,10 @@ async fn handle_engine_output(
 fn send_frame(
     peer: PubkeyThumbprint,
     frame: AemFrame,
-    registry: &Arc<TransportRegistry<AemFrame>>,
-    self_thumb: PubkeyThumbprint,
+    delivery: &Arc<dyn PeerDelivery<AemFrame>>,
+    _self_thumb: PubkeyThumbprint,
 ) {
-    if let Some(tx) = registry.get(peer) {
-        let event = TransportEvent::Frame {
-            from: self_thumb,
-            frame,
-        };
-        let _ = tx.try_send(event);
-    }
+    // ADR-0070: `from` is no longer set at the call site — the
+    // PeerDelivery impl knows the local identity via construction.
+    let _ = delivery.send_frame(peer, frame);
 }

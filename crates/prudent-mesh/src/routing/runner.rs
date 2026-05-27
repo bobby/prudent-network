@@ -39,7 +39,7 @@ use prudent_core::routing::{
 // ADR-0070 Wave B.1: these types relocated INTO prudent-mesh from
 // prudent-sim. Production code no longer touches `prudent-sim`.
 use crate::routing::runner_traits::{TreeRunnerLike, TreeSnapshotLike};
-use crate::transport::{FrameSize, TransportEvent, TransportRegistry};
+use crate::transport::{FrameSize, PeerDelivery, TransportEvent};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -156,7 +156,7 @@ pub struct RunnerConfig {
     /// When `Some`, the runner increments typed counters at every
     /// load-bearing decision point (election, forwarding, peer
     /// table, rate-limit, grinding). When `None`, the runner
-    /// constructs a default registry and operators can read it
+    /// constructs a default delivery and operators can read it
     /// via [`TreeRunner::metrics`]. Either way, the metrics
     /// `Arc<MeshMetrics>` is exposed on the runner so operator
     /// dashboards can scrape it without taking the runner mutex.
@@ -485,7 +485,7 @@ impl TreeRunner {
     pub fn spawn_with(
         self_thumb: PubkeyThumbprint,
         extra: TreeRunnerExtra,
-        registry: Arc<TransportRegistry<RoutingFrame>>,
+        delivery: Arc<dyn PeerDelivery<RoutingFrame>>,
         mut mailbox_rx: mpsc::Receiver<TransportEvent<RoutingFrame>>,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Self {
@@ -577,7 +577,7 @@ impl TreeRunner {
         {
             let state2 = state.clone();
             let snapshot_tx2 = snapshot_tx.clone();
-            let registry2 = registry.clone();
+            let delivery2 = Arc::clone(&delivery);
             // Spawn the bootstrap step as a one-shot so the event
             // + tick loops don't race against it.
             tokio::spawn(async move {
@@ -588,7 +588,7 @@ impl TreeRunner {
                     bootstrap_nonce.epoch_id,
                     now,
                     &snapshot_tx2,
-                    &registry2,
+                    &delivery2,
                 )
                 .await;
             });
@@ -599,7 +599,7 @@ impl TreeRunner {
         let event_state = state.clone();
         let event_snapshot_tx = snapshot_tx.clone();
         let event_clock = config.clock.clone();
-        let event_registry = registry.clone();
+        let event_delivery = Arc::clone(&delivery);
         let event_metrics = metrics.clone();
         // Phase 3F (ADR-0066): event_task mints a NonceMaterial per
         // event so the AEM dispatch (PeerAdvertisementNewThumb /
@@ -661,7 +661,7 @@ impl TreeRunner {
                                     frame,
                                     now,
                                     &event_snapshot_tx,
-                                    &event_registry,
+                                    &event_delivery,
                                     &event_metrics,
                                     &mut deferred,
                                     nonce.aem_jitter_ms,
@@ -671,7 +671,7 @@ impl TreeRunner {
                         publish_snapshot(&s, &event_snapshot_tx);
                         drop(s);
                         if let Some(flood) = deferred {
-                            flood.execute(&event_registry, &event_metrics);
+                            flood.execute(&event_delivery, &event_metrics);
                         }
                     }
                 }
@@ -685,7 +685,7 @@ impl TreeRunner {
         let tick_clock = config.clock.clone();
         let tick_mint = config.mint_nonce.clone();
         let tick_snapshot_tx = snapshot_tx.clone();
-        let tick_registry = registry.clone();
+        let tick_delivery = Arc::clone(&delivery);
         let tick_metrics = metrics.clone();
         let tick_interval = config.tick_interval;
         let tick_task = tokio::spawn(async move {
@@ -733,7 +733,7 @@ impl TreeRunner {
                             &mut s,
                             epoch_id,
                             now,
-                            &tick_registry,
+                            &tick_delivery,
                         )
                         .await;
                     }
@@ -763,7 +763,7 @@ impl TreeRunner {
                                 epoch_id,
                                 now,
                                 &tick_snapshot_tx,
-                                &tick_registry,
+                                &tick_delivery,
                             )
                             .await;
                         }
@@ -795,7 +795,7 @@ impl TreeRunner {
                 // gossip) stay populated. The advertisement
                 // carries our current `self_tree_coord` snapshot
                 // + signed via the L25 domain-tagged digest.
-                emit_peer_advertisement(&mut s, now, &tick_registry, &tick_metrics).await;
+                emit_peer_advertisement(&mut s, now, &tick_delivery, &tick_metrics).await;
 
                 // Phase 2B.2 follow-up: actually invoke
                 // `prune_stale`. Without this, the peer table grows
@@ -836,7 +836,7 @@ impl TreeRunner {
         let aem_tick_interval = config.aem_tick_interval;
         let aem_tick_self_thumb = self_thumb;
         let aem_tick_metrics = metrics.clone();
-        let aem_tick_registry = registry.clone();
+        let aem_tick_delivery = Arc::clone(&delivery);
         let aem_tick_snapshot_tx = snapshot_tx.clone();
         let aem_tick_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(aem_tick_interval);
@@ -883,7 +883,7 @@ impl TreeRunner {
                     out,
                     &mut s,
                     now,
-                    &aem_tick_registry,
+                    &aem_tick_delivery,
                     &aem_tick_snapshot_tx,
                     &aem_tick_metrics,
                 );
@@ -1010,7 +1010,7 @@ impl TreeRunner {
         self.peer_table.clone()
     }
 
-    /// Borrow the operator-metrics registry (Phase 2B.4 / ADR-0045).
+    /// Borrow the operator-metrics delivery (Phase 2B.4 / ADR-0045).
     /// Returns the `Arc<MeshMetrics>` the runner is incrementing;
     /// operator scrape endpoints clone this `Arc` to read the
     /// counters without taking the runner mutex.
@@ -1739,7 +1739,7 @@ impl TreeRunnerLike for TreeRunner {
 
     fn spawn(
         self_thumb: PubkeyThumbprint,
-        registry: Arc<TransportRegistry<RoutingFrame>>,
+        delivery: Arc<dyn PeerDelivery<RoutingFrame>>,
         mailbox_rx: mpsc::Receiver<TransportEvent<RoutingFrame>>,
         shutdown_rx: broadcast::Receiver<()>,
         cfg: Self::Config,
@@ -1764,7 +1764,7 @@ impl TreeRunnerLike for TreeRunner {
                 secrets,
                 config: runner,
             },
-            registry,
+            delivery,
             mailbox_rx,
             shutdown_rx,
         )
@@ -1801,26 +1801,21 @@ impl RevMutFlood {
     /// `revocations_forward_dropped_total` per backpressure drop.
     fn execute(
         self,
-        registry: &TransportRegistry<RoutingFrame>,
+        delivery: &dyn PeerDelivery<RoutingFrame>,
         metrics: &crate::metrics::MeshMetrics,
     ) {
         for p in self.dests {
-            let Some(tx) = registry.get(p) else {
-                continue;
-            };
-            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                from: self.self_thumb,
-                frame: RoutingFrame::RevMut(self.bytes.clone()),
-            }) {
-                tracing::warn!(
-                    thumb = %self.self_thumb.short_hex(),
-                    peer = %p.short_hex(),
-                    error = ?send_err,
-                    "tree runner: dropped RevocationMutation flood frame",
-                );
-                metrics.inc_revocation_forward_dropped();
-            } else {
-                metrics.inc_revocation_forwarded();
+            match delivery.send_frame(p, RoutingFrame::RevMut(self.bytes.clone())) {
+                Ok(()) => metrics.inc_revocation_forwarded(),
+                Err(send_err) => {
+                    tracing::warn!(
+                        thumb = %self.self_thumb.short_hex(),
+                        peer = %p.short_hex(),
+                        error = ?send_err,
+                        "tree runner: dropped RevocationMutation flood frame",
+                    );
+                    metrics.inc_revocation_forward_dropped();
+                }
             }
         }
     }
@@ -1838,7 +1833,7 @@ async fn handle_frame(
     frame: RoutingFrame,
     now_ms: u64,
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
     deferred: &mut Option<RevMutFlood>,
     aem_jitter_ms: u32,
@@ -1996,18 +1991,13 @@ async fn handle_frame(
                         .filter(|p| *p != from)
                         .collect();
                     for p in dests {
-                        if let Some(tx) = registry.get(p) {
-                            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                                from: s.self_thumb,
-                                frame: forwarded.clone(),
-                            }) {
-                                tracing::warn!(
-                                    thumb = %s.self_thumb.short_hex(),
-                                    peer = %p.short_hex(),
-                                    error = ?send_err,
-                                    "tree runner: dropped RootAnnouncement flood frame",
-                                );
-                            }
+                        if let Err(send_err) = delivery.send_frame(p, forwarded.clone()) {
+                            tracing::warn!(
+                                thumb = %s.self_thumb.short_hex(),
+                                peer = %p.short_hex(),
+                                error = ?send_err,
+                                "tree runner: dropped RootAnnouncement flood frame",
+                            );
                         }
                     }
                 }
@@ -2134,7 +2124,7 @@ async fn handle_frame(
                         },
                         now_ms,
                     );
-                    execute_aem_output(aem_out, s, now_ms, registry, snapshot_tx, metrics);
+                    execute_aem_output(aem_out, s, now_ms, delivery, snapshot_tx, metrics);
                 }
                 crate::peer::table::UpdateOutcome::Refreshed => {
                     metrics.inc_peer_table_refreshed();
@@ -2194,7 +2184,7 @@ async fn handle_frame(
                             crate::aem::AemInput::PinSketchFailure { from, reason },
                             now_ms,
                         );
-                        execute_aem_output(follow, s, now_ms, registry, snapshot_tx, metrics);
+                        execute_aem_output(follow, s, now_ms, delivery, snapshot_tx, metrics);
                     }
                     ReconcilerStep::Continue { .. } => {
                         // PinSketch's `step_inbound` never returns
@@ -2208,7 +2198,7 @@ async fn handle_frame(
                     }
                 }
             } else {
-                execute_aem_output(out, s, now_ms, registry, snapshot_tx, metrics);
+                execute_aem_output(out, s, now_ms, delivery, snapshot_tx, metrics);
             }
             Ok(())
         }
@@ -2235,7 +2225,7 @@ async fn handle_frame(
                 match step {
                     ReconcilerStep::Continue { reply } => {
                         send_aem_frame(
-                            registry,
+                            delivery,
                             from,
                             s.self_thumb,
                             RoutingFrame::AemNegentropy(Bytes::from(reply)),
@@ -2251,11 +2241,11 @@ async fn handle_frame(
                         let follow = s
                             .aem_engine
                             .step(crate::aem::AemInput::CycleFailed { peer: from }, now_ms);
-                        execute_aem_output(follow, s, now_ms, registry, snapshot_tx, metrics);
+                        execute_aem_output(follow, s, now_ms, delivery, snapshot_tx, metrics);
                     }
                 }
             } else {
-                execute_aem_output(out, s, now_ms, registry, snapshot_tx, metrics);
+                execute_aem_output(out, s, now_ms, delivery, snapshot_tx, metrics);
             }
             Ok(())
         }
@@ -2267,7 +2257,7 @@ async fn mint_and_flood_self_root(
     epoch_id: [u8; 16],
     now_ms: u64,
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
 ) {
     // Bootstrap suboptimality fix: if a *worse* peer's
     // RootAnnouncement arrived before the bootstrap task ran, we
@@ -2329,18 +2319,13 @@ async fn mint_and_flood_self_root(
     let frame = RoutingFrame::RootAnn(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
-        if let Some(tx) = registry.get(p) {
-            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                from: s.self_thumb,
-                frame: frame.clone(),
-            }) {
-                tracing::warn!(
-                    thumb = %s.self_thumb.short_hex(),
-                    peer = %p.short_hex(),
-                    error = ?send_err,
-                    "tree runner: dropped self-root announcement frame",
-                );
-            }
+        if let Err(send_err) = delivery.send_frame(p, frame.clone()) {
+            tracing::warn!(
+                thumb = %s.self_thumb.short_hex(),
+                peer = %p.short_hex(),
+                error = ?send_err,
+                "tree runner: dropped self-root announcement frame",
+            );
         }
     }
     publish_snapshot(s, snapshot_tx);
@@ -2350,7 +2335,7 @@ async fn emit_root_announcement_for_current_root(
     s: &mut RunnerState,
     epoch_id: [u8; 16],
     now_ms: u64,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
 ) {
     let (thumb, seq) = match s.election.current_root() {
         Some(r) => (r.root_pubkey_thumbprint, r.root_sequence),
@@ -2384,18 +2369,13 @@ async fn emit_root_announcement_for_current_root(
     let frame = RoutingFrame::RootAnn(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
-        if let Some(tx) = registry.get(p) {
-            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                from: s.self_thumb,
-                frame: frame.clone(),
-            }) {
-                tracing::warn!(
-                    thumb = %s.self_thumb.short_hex(),
-                    peer = %p.short_hex(),
-                    error = ?send_err,
-                    "tree runner: dropped current-root refresh frame",
-                );
-            }
+        if let Err(send_err) = delivery.send_frame(p, frame.clone()) {
+            tracing::warn!(
+                thumb = %s.self_thumb.short_hex(),
+                peer = %p.short_hex(),
+                error = ?send_err,
+                "tree runner: dropped current-root refresh frame",
+            );
         }
     }
 }
@@ -2407,7 +2387,7 @@ async fn emit_root_announcement_for_current_root(
 async fn emit_peer_advertisement(
     s: &mut RunnerState,
     now_ms: u64,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
     // Derive this node's mesh IPv6 address from its keyset (L15
@@ -2455,18 +2435,13 @@ async fn emit_peer_advertisement(
     let frame = RoutingFrame::PeerAd(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
-        if let Some(tx) = registry.get(p) {
-            if let Err(send_err) = tx.try_send(TransportEvent::Frame {
-                from: s.self_thumb,
-                frame: frame.clone(),
-            }) {
-                tracing::warn!(
-                    thumb = %s.self_thumb.short_hex(),
-                    peer = %p.short_hex(),
-                    error = ?send_err,
-                    "tree runner: dropped PeerAdvertisement emit frame",
-                );
-            }
+        if let Err(send_err) = delivery.send_frame(p, frame.clone()) {
+            tracing::warn!(
+                thumb = %s.self_thumb.short_hex(),
+                peer = %p.short_hex(),
+                error = ?send_err,
+                "tree runner: dropped PeerAdvertisement emit frame",
+            );
         }
     }
 }
@@ -2506,7 +2481,7 @@ fn execute_aem_output(
     out: crate::aem::AemOutput,
     s: &mut RunnerState,
     _now_ms: u64,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
@@ -2529,7 +2504,7 @@ fn execute_aem_output(
                 "AEM: initiating baseline PinSketch cycle",
             );
             metrics.inc_aem_baseline_cycle_initiated();
-            initiate_pinsketch(s, peer, registry, metrics);
+            initiate_pinsketch(s, peer, delivery, metrics);
         }
         AemOutput::InitiateExpedited {
             peer,
@@ -2551,7 +2526,7 @@ fn execute_aem_output(
                 "AEM: initiating expedited PinSketch cycle (fire_at honored as fire-now in 3F.2)",
             );
             metrics.inc_aem_expedited_cycle_initiated();
-            initiate_pinsketch(s, peer, registry, metrics);
+            initiate_pinsketch(s, peer, delivery, metrics);
         }
         AemOutput::BeginNegentropyFallback {
             peer,
@@ -2566,7 +2541,7 @@ fn execute_aem_output(
                 "AEM: PinSketch → Negentropy fallback",
             );
             metrics.inc_aem_negentropy_fallback();
-            initiate_negentropy(s, peer, registry, metrics);
+            initiate_negentropy(s, peer, delivery, metrics);
         }
         AemOutput::CycleCompleted { peer, cycle_id } => {
             tracing::trace!(
@@ -2736,13 +2711,13 @@ fn admit_direct_peer_under_lock(
 
 /// Outbound PinSketch initiator path. Reads the engine's per-peer
 /// state, asks the reconciler for the initiator's first message, and
-/// sends it via the registry (or drops if the peer isn't currently
-/// wired — the registry returns `None` and the engine will retry on
+/// sends it via the delivery (or drops if the peer isn't currently
+/// wired — the delivery returns `None` and the engine will retry on
 /// next tick).
 fn initiate_pinsketch(
     s: &mut RunnerState,
     peer: PubkeyThumbprint,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
     let peer_state = match s.aem_engine.peer_state(peer) {
@@ -2763,7 +2738,7 @@ fn initiate_pinsketch(
         prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
     );
     send_aem_frame(
-        registry,
+        delivery,
         peer,
         s.self_thumb,
         RoutingFrame::AemPinSketch(Bytes::from(sketch)),
@@ -2777,7 +2752,7 @@ fn initiate_pinsketch(
 fn initiate_negentropy(
     s: &mut RunnerState,
     peer: PubkeyThumbprint,
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
     let peer_state = match s.aem_engine.peer_state(peer) {
@@ -2797,7 +2772,7 @@ fn initiate_negentropy(
         prudent_core::routing::framing::MAX_FRAME_BODY_LEN,
     );
     send_aem_frame(
-        registry,
+        delivery,
         peer,
         s.self_thumb,
         RoutingFrame::AemNegentropy(Bytes::from(frame)),
@@ -2808,20 +2783,24 @@ fn initiate_negentropy(
 
 /// Per-peer fire-and-forget send of an AEM frame. Bumps the matching
 /// `inter_peer_frame_*_sent` counter. If the peer isn't currently
-/// wired (registry `get` returns `None`), the send is silently
+/// wired (delivery `get` returns `None`), the send is silently
 /// dropped — the engine will retry on the next baseline tick.
 fn send_aem_frame(
-    registry: &TransportRegistry<RoutingFrame>,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
     to: PubkeyThumbprint,
-    from: PubkeyThumbprint,
+    _from: PubkeyThumbprint,
     frame: RoutingFrame,
     metrics: &crate::metrics::MeshMetrics,
     kind: crate::metrics::FrameKind,
 ) {
-    if let Some(tx) = registry.get(to) {
-        if tx.try_send(TransportEvent::Frame { from, frame }).is_ok() {
-            metrics.inc_inter_peer_frame_sent(kind);
-        }
+    // Post-ADR-0070: `from` is no longer needed at the call site —
+    // the `PeerDelivery` impl (sim's `RegistryDelivery` in tests,
+    // the production daemon's `PeerConnection`-backed dispatcher in
+    // 3-D.3) knows the local node's identity via construction.
+    // Keeping the parameter for now to avoid touching every caller;
+    // it'll go in a follow-up cleanup.
+    if delivery.send_frame(to, frame).is_ok() {
+        metrics.inc_inter_peer_frame_sent(kind);
     }
 }
 
