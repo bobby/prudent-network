@@ -21,6 +21,11 @@ admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
 # feature is disabled, only TrustMode::TofuOpen is available and the post-handshake
 # VC negotiation protocol is a no-op.
 admission-trust = ["dep:prudent-admission"]
+# Demo-3 / ADR-0068: `prudent_mesh::daemon` — config schema + PEM keyfile I/O
+# + (in later sub-batches) signals + UDS stats + the `prudent-meshd` binary.
+# Gated so consumers that only want the routing library don't pull in
+# the daemon-specific deps (toml, pkcs8, serde-derive).
+daemon = ["dep:toml", "dep:serde", "dep:ml-dsa", "dep:ml-kem", "dep:x25519-dalek", "dep:zeroize"]
 
 [dependencies]
 # Wire types + identity + hybrid signing/verify primitives + the
@@ -117,6 +122,23 @@ arc-swap     = { version = "1.7", default-features = false }
 # feature is enabled.
 prudent-admission = { path = "../prudent-admission", optional = true }
 reqwest      = { workspace = true, optional = true }
+
+# Demo-3 daemon (gated behind the `daemon` feature; ADR-0068).
+# PKCS#8 traits are pulled from each algorithm crate's own re-export
+# (no direct `pkcs8` dep — the three algorithms span two pkcs8 minor
+# versions and version-skew would surface as confusing trait-mismatch
+# errors).
+toml         = { workspace = true, optional = true }
+serde        = { workspace = true, optional = true }
+# The three PQ + classical KEM crates are pulled in transitively via
+# prudent-core, but the daemon keyfile path names their types directly
+# (SecretKeyBundle.{ed25519,mldsa,x25519,mlkem} hands us concrete
+# crate types). Adding them as direct optional deps keeps cargo's
+# dedup intact while putting the names in prudent-mesh's namespace.
+ml-dsa       = { workspace = true, optional = true }
+ml-kem       = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+zeroize      = { workspace = true, optional = true }
 
 # Phase 2C.5 (ADR-0052): `prudent_mesh::tun::kernel` wraps `tappers`'
 # `AsyncTun` for the production TUN device on Linux + macOS. Picked

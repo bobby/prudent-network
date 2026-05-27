@@ -51,6 +51,12 @@ pub mod tls;
 pub mod trust;
 pub mod tun;
 
+/// `prudent-meshd` daemon support (ADR-0068). Gated behind the
+/// `daemon` feature so library consumers that only need the routing
+/// stack don't pull in `toml` / `pkcs8` / `serde`.
+#[cfg(feature = "daemon")]
+pub mod daemon;
+
 pub use peer::selection::{
     PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,
     SignalStrengthTopK, DEFAULT_REACHABLE_WINDOW_MS, DEFAULT_SIGNAL_STRENGTH_K,
