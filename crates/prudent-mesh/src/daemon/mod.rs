@@ -31,9 +31,9 @@ pub mod stats;
 use std::path::Path;
 use std::sync::Arc;
 
-use prudent_core::address::NetworkGid;
 use prudent_core::identity::{KeySetTyped, SecretKeyBundle};
 
+use crate::bootstrap::{BootstrapError, BootstrapList};
 use crate::metrics::MeshMetrics;
 use crate::quic::PeerEndpoint;
 use crate::tls::{build_self_signed_hybrid_cert, HybridCertParams};
@@ -53,6 +53,12 @@ pub enum DaemonError {
     Config(#[from] ConfigError),
     #[error("keyfile: {0}")]
     Keyfile(#[from] KeyfileError),
+    /// Bootstrap-list file failed to load, decode, or validate. The
+    /// daemon reads this file at startup to extract its `network_gid`
+    /// (Wave C — operator does not configure the GID separately;
+    /// MESH_ROUTING §5.2), so a failure here is a fatal startup error.
+    #[error("bootstrap list: {0}")]
+    Bootstrap(#[from] BootstrapError),
     #[error("hybrid cert build: {0}")]
     Cert(#[from] crate::tls::CertBuildError),
     #[error("QUIC endpoint bind: {0}")]
@@ -160,7 +166,21 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 
     let secrets = load_keyset(&cfg.keys_dir)?;
     let keyset = keyset_from_secrets(&secrets);
-    let gid = NetworkGid::new(cfg.network_gid);
+
+    // Wave C: derive `network_gid` from the operator's bootstrap list
+    // rather than reading it from the TOML config. The bootstrap file
+    // is currently a static unsigned `BootstrapList` (operator has
+    // fs-level trust over the bytes); 3-D.3c will swap to a
+    // `SignedBootstrapList` verified against trust anchors, preserving
+    // this extraction shape.
+    let bootstrap = BootstrapList::load_from_file(&cfg.bootstrap_list_path)?;
+    let gid = bootstrap.network_gid;
+    tracing::info!(
+        network_gid = %hex::encode(gid.as_bytes()),
+        peers = bootstrap.peers.len(),
+        bootstrap_path = %cfg.bootstrap_list_path.display(),
+        "bootstrap list loaded; network_gid derived from list"
+    );
 
     let cert_params = build_cert_params()?;
     let cert_bundle = build_self_signed_hybrid_cert(&keyset, &secrets, gid, cert_params)?;
@@ -263,11 +283,15 @@ mod tests {
                 site_root_pubkey_path = "/etc/prudent-mesh/site-root.cbor"
                 bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
                 member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
-                network_gid           = "0011223344"
             "#,
         )
         .expect("write config");
         let cfg = validate_config(&cfg_path).expect("validate");
-        assert_eq!(cfg.network_gid, [0x00, 0x11, 0x22, 0x33, 0x44]);
+        // Wave C: network_gid is no longer in the config — derived
+        // from the bootstrap list at run_daemon() time.
+        assert_eq!(
+            cfg.bootstrap_list_path.to_str(),
+            Some("/etc/prudent-mesh/bootstrap.cbor")
+        );
     }
 }

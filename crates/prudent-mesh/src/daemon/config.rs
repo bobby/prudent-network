@@ -38,14 +38,6 @@ pub const MAX_LISTEN_BYTES: usize = 128;
 /// deployment we want to support without an explicit ADR.
 pub const MAX_MEMBER_VC_PATHS: usize = 64;
 
-/// L7 cap on the hex-encoded `network_gid` field. `NetworkGid` is a
-/// 40-bit RFC 4193 ULA prefix (5 raw bytes ⇒ 10 hex chars); cap
-/// generously to absorb formatting whitespace.
-pub const MAX_NETWORK_GID_BYTES: usize = 64;
-
-/// Raw byte length of a `NetworkGid` (`prudent_core::address::NetworkGid`).
-const NETWORK_GID_BYTES: usize = 5;
-
 /// Errors surfaced by [`load_config`] / [`validate_config`].
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -60,13 +52,6 @@ pub enum ConfigError {
     Toml(#[from] toml::de::Error),
     #[error("listen address parse failed: {0}")]
     ListenAddr(#[from] std::net::AddrParseError),
-    #[error(
-        "network_gid must be {} hex chars ({NETWORK_GID_BYTES} bytes); got {chars} chars",
-        NETWORK_GID_BYTES * 2
-    )]
-    NetworkGidLen { chars: usize },
-    #[error("network_gid hex decode failed at byte {pos}: {ch:?}")]
-    NetworkGidHex { pos: usize, ch: char },
     #[error("member_vc_paths exceeds cap: {len} > {}", MAX_MEMBER_VC_PATHS)]
     TooManyVcPaths { len: usize },
 }
@@ -89,7 +74,12 @@ struct DaemonConfigRaw {
     #[serde(deserialize_with = "de_capped_path_req")]
     site_root_pubkey_path: PathBuf,
 
-    /// CBOR file: signed bootstrap list (ADR-0064).
+    /// CBOR file: bootstrap list. Currently a static unsigned
+    /// `BootstrapList` (operator already has fs-level trust over the
+    /// bytes); 3-D.3c will swap this to a `SignedBootstrapList`
+    /// (ADR-0064) verified against trust anchors. Either way the
+    /// daemon extracts the inner `network_gid` from here (Wave C —
+    /// ADR-0068 decision 1) so operators do not configure it twice.
     #[serde(deserialize_with = "de_capped_path_req")]
     bootstrap_list_path: PathBuf,
 
@@ -102,16 +92,15 @@ struct DaemonConfigRaw {
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
     stats_socket: Option<PathBuf>,
-
-    /// 16-byte network GID, hex-encoded. Identifies the federation
-    /// the daemon is participating in.
-    #[serde(deserialize_with = "de_capped_string_gid")]
-    network_gid: String,
 }
 
 /// Validated daemon config — every field has a concrete value (defaults
-/// applied), every string is within its cap, and the network_gid is
-/// decoded into raw bytes.
+/// applied) and every string is within its cap.
+///
+/// `network_gid` is intentionally absent: the daemon derives it from the
+/// `network_gid` field inside the operator's bootstrap list file
+/// (per `MESH_ROUTING.md §5.2`), so the operator does not type it
+/// twice (ADR-0068 decision 1).
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub listen: SocketAddr,
@@ -120,7 +109,6 @@ pub struct DaemonConfig {
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
     pub stats_socket: PathBuf,
-    pub network_gid: [u8; NETWORK_GID_BYTES],
 }
 
 impl DaemonConfigRaw {
@@ -141,8 +129,6 @@ impl DaemonConfigRaw {
             .stats_socket
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STATS_SOCKET));
 
-        let network_gid = decode_network_gid(&self.network_gid)?;
-
         Ok(DaemonConfig {
             listen,
             keys_dir,
@@ -150,37 +136,7 @@ impl DaemonConfigRaw {
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
             stats_socket,
-            network_gid,
         })
-    }
-}
-
-fn decode_network_gid(s: &str) -> Result<[u8; NETWORK_GID_BYTES], ConfigError> {
-    let cleaned: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    if cleaned.len() != NETWORK_GID_BYTES * 2 {
-        return Err(ConfigError::NetworkGidLen {
-            chars: cleaned.len(),
-        });
-    }
-    let mut out = [0u8; NETWORK_GID_BYTES];
-    let bytes = cleaned.as_bytes();
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[i * 2], i * 2)?;
-        let lo = hex_nibble(bytes[i * 2 + 1], i * 2 + 1)?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(byte: u8, pos: usize) -> Result<u8, ConfigError> {
-    match byte {
-        b'0'..=b'9' => Ok(byte - b'0'),
-        b'a'..=b'f' => Ok(byte - b'a' + 10),
-        b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => Err(ConfigError::NetworkGidHex {
-            pos,
-            ch: byte as char,
-        }),
     }
 }
 
@@ -200,20 +156,6 @@ where
         }
     }
     Ok(opt)
-}
-
-fn de_capped_string_gid<'de, D>(de: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let s: String = String::deserialize(de)?;
-    if s.len() > MAX_NETWORK_GID_BYTES {
-        return Err(serde::de::Error::custom(format!(
-            "network_gid string exceeds cap: {} > {MAX_NETWORK_GID_BYTES}",
-            s.len()
-        )));
-    }
-    Ok(s)
 }
 
 fn de_capped_path<'de, D>(de: D) -> Result<Option<PathBuf>, D::Error>
@@ -298,7 +240,6 @@ mod tests {
         site_root_pubkey_path = "/etc/prudent-mesh/site-root.cbor"
         bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
         member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
-        network_gid           = "0011223344"
     "#;
 
     #[test]
@@ -309,7 +250,6 @@ mod tests {
         assert_eq!(cfg.keys_dir, PathBuf::from("./keys"));
         assert_eq!(cfg.stats_socket, PathBuf::from(DEFAULT_STATS_SOCKET));
         assert_eq!(cfg.member_vc_paths.len(), 1);
-        assert_eq!(cfg.network_gid, [0x00, 0x11, 0x22, 0x33, 0x44]);
     }
 
     #[test]
@@ -321,25 +261,25 @@ mod tests {
             bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v1.cbor", "/x/v2.cbor"]
             stats_socket          = "/run/prudent-meshd.sock"
-            network_gid           = "ffeeddccbb"
         "#;
         let cfg = parse_config_str(s).expect("parse");
         assert_eq!(cfg.listen.port(), 9999);
         assert_eq!(cfg.keys_dir, PathBuf::from("/var/lib/prudent-mesh/keys"));
         assert_eq!(cfg.stats_socket, PathBuf::from("/run/prudent-meshd.sock"));
         assert_eq!(cfg.member_vc_paths.len(), 2);
-        assert_eq!(cfg.network_gid[0], 0xff);
-        assert_eq!(cfg.network_gid[4], 0xbb);
     }
 
     #[test]
     fn unknown_field_is_rejected() {
+        // Wave C: `network_gid` is no longer a config field; setting it
+        // explicitly must be rejected so operators migrating from the
+        // pre-Wave-C schema get a clear failure rather than silent
+        // acceptance.
         let s = r#"
             site_root_pubkey_path = "/x/site.cbor"
             bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v.cbor"]
             network_gid           = "0011223344"
-            future_knob           = true
         "#;
         let err = parse_config_str(s).unwrap_err();
         assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
@@ -347,10 +287,9 @@ mod tests {
 
     #[test]
     fn missing_required_field_is_rejected() {
-        // network_gid removed.
+        // bootstrap_list_path removed — one of the still-required fields.
         let s = r#"
             site_root_pubkey_path = "/x/site.cbor"
-            bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v.cbor"]
         "#;
         let err = parse_config_str(s).unwrap_err();
@@ -372,7 +311,6 @@ mod tests {
                 site_root_pubkey_path = "{huge_path}"
                 bootstrap_list_path   = "/x/bootstrap.cbor"
                 member_vc_paths       = ["/x/v.cbor"]
-                network_gid           = "0011223344"
             "#
         );
         let err = parse_config_str(&s).unwrap_err();
@@ -390,7 +328,6 @@ mod tests {
                 site_root_pubkey_path = "/x/site.cbor"
                 bootstrap_list_path   = "/x/bootstrap.cbor"
                 member_vc_paths       = [{}]
-                network_gid           = "0011223344"
             "#,
             paths.join(",")
         );
@@ -408,50 +345,6 @@ mod tests {
     }
 
     #[test]
-    fn network_gid_wrong_length_is_rejected() {
-        // 6 hex chars = 3 bytes ≠ NETWORK_GID_BYTES (5).
-        let s = r#"
-            site_root_pubkey_path = "/x/site.cbor"
-            bootstrap_list_path   = "/x/bootstrap.cbor"
-            member_vc_paths       = ["/x/v.cbor"]
-            network_gid           = "001122"
-        "#;
-        let err = parse_config_str(s).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::NetworkGidLen { chars: 6 }),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn network_gid_non_hex_is_rejected() {
-        let s = r#"
-            site_root_pubkey_path = "/x/site.cbor"
-            bootstrap_list_path   = "/x/bootstrap.cbor"
-            member_vc_paths       = ["/x/v.cbor"]
-            network_gid           = "001122334X"
-        "#;
-        let err = parse_config_str(s).unwrap_err();
-        assert!(
-            matches!(err, ConfigError::NetworkGidHex { ch: 'X', .. }),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn network_gid_accepts_whitespace_formatting() {
-        let s = r#"
-            site_root_pubkey_path = "/x/site.cbor"
-            bootstrap_list_path   = "/x/bootstrap.cbor"
-            member_vc_paths       = ["/x/v.cbor"]
-            network_gid           = "00 11 22 33 44"
-        "#;
-        let cfg = parse_config_str(s).expect("whitespace-separated hex");
-        assert_eq!(cfg.network_gid[0], 0x00);
-        assert_eq!(cfg.network_gid[4], 0x44);
-    }
-
-    #[test]
     fn ipv4_listen_is_accepted_but_warns_in_review() {
         // ADR-0068 decision 5: IPv6-only is the *default*; operator
         // override to v4 is permitted (the spec says "configurable").
@@ -462,7 +355,6 @@ mod tests {
             site_root_pubkey_path = "/x/site.cbor"
             bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v.cbor"]
-            network_gid           = "0011223344"
         "#;
         let cfg = parse_config_str(s).expect("v4 listen parses");
         assert!(cfg.listen.is_ipv4());
