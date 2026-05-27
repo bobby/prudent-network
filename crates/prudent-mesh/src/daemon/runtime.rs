@@ -52,19 +52,50 @@
 
 #![cfg(all(unix, not(madsim)))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
+use crate::bootstrap::BootstrapPeer;
 use crate::metrics::MeshMetrics;
-use crate::quic::{accept, PeerConnection, PeerEndpoint, ReceivedFrame};
+use crate::quic::{accept, connect, PeerConnection, PeerEndpoint, ReceivedFrame};
 use crate::routing::runner::RoutingFrame;
 use crate::transport::{DeliveryError, PeerDelivery, TransportEvent};
 
 use super::{DaemonConfig, DaemonError};
+
+/// Maximum concurrent in-flight bootstrap `connect` attempts.
+/// ADR-0069 §4: 32-cap bounds socket usage on a freshly-starting
+/// node while letting reasonable-sized bootstrap lists make
+/// progress in parallel.
+pub const BOOTSTRAP_CONCURRENCY_CAP: usize = 32;
+
+/// Per-attempt timeout on a bootstrap `connect`. ADR-0069 §4. Five
+/// seconds is generous on LAN + WAN but short enough that an
+/// unreachable peer doesn't tie up a connect slot for the whole
+/// 60-second retry interval.
+pub const BOOTSTRAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Base interval between bootstrap retry sweeps for peers still
+/// unconnected. ADR-0069 §4 specifies 60 s ± 10 s jitter.
+pub const BOOTSTRAP_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Symmetric jitter half-width applied to [`BOOTSTRAP_RETRY_INTERVAL`].
+/// Sleep duration is uniformly distributed in
+/// `[BOOTSTRAP_RETRY_INTERVAL - JITTER, BOOTSTRAP_RETRY_INTERVAL +
+/// JITTER]`.
+pub const BOOTSTRAP_RETRY_JITTER: Duration = Duration::from_secs(10);
+
+/// Server name passed to `quinn::Endpoint::connect`. The TLS layer's
+/// SubjectCN check is driven by the L15-derived IPv6 (per
+/// `HybridCertVerifier`) so the literal SNI value here is not
+/// load-bearing — the verifier ignores it. Kept as a constant so
+/// all bootstrap + on-demand connect call sites use the same value.
+pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 
 /// Shared registry of established peer QUIC connections, keyed by
 /// the peer's L15 [`PubkeyThumbprint`].
@@ -586,6 +617,287 @@ fn translate_received_frame(
     }
 }
 
+// ===== Bootstrap connect loop (3-D.3a.3) ================================
+
+/// Run the bootstrap connect loop on `bootstrap_peers` forever (until
+/// `shutdown_rx` fires).
+///
+/// Per ADR-0069 §4:
+///   - Initial pass: attempt to `connect` to every bootstrap peer in
+///     parallel, capped at [`BOOTSTRAP_CONCURRENCY_CAP`] in-flight
+///     attempts, each with a [`BOOTSTRAP_CONNECT_TIMEOUT`] deadline.
+///   - Successful connections register the [`PeerConnection`] in
+///     `peer_links`, emit [`TransportEvent::PeerUp`] into
+///     `mailbox_tx`, spawn the per-peer inbound task, and mark the
+///     peer as "connected once" so subsequent sweeps don't retry it
+///     — churn after that point flows through the runner's
+///     disconnect/reconnect path.
+///   - Failed attempts (timeout, `connect` error, thumbprint
+///     mismatch) bump `production_bootstrap_connect_failures_total`
+///     and log; the daemon continues.
+///   - After the pass, sleep [`BOOTSTRAP_RETRY_INTERVAL`] ± random
+///     [`BOOTSTRAP_RETRY_JITTER`] and re-sweep the still-unconnected
+///     subset.
+///
+/// `self_thumb` is the local node's thumbprint; any bootstrap entry
+/// matching it is skipped (a node listed in its own bootstrap file
+/// shouldn't connect to itself).
+///
+/// **Jitter randomness.** Sourced from `getrandom::fill` per call —
+/// the L18 system boundary where non-determinism legitimately enters
+/// the production runtime (daemon code is `cfg(not(madsim))`
+/// throughout; the determinism lane never exercises this path).
+///
+/// Returns `Ok(())` only on shutdown signal. Connect failures do not
+/// terminate the loop.
+pub async fn bootstrap_loop(
+    endpoint: PeerEndpoint,
+    bootstrap_peers: Vec<BootstrapPeer>,
+    self_thumb: PubkeyThumbprint,
+    peer_links: Arc<QuicPeerLinks>,
+    mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
+    metrics: Arc<MeshMetrics>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) -> Result<(), DaemonError> {
+    // Skip self in the eligible set so a node listed in its own
+    // bootstrap list (e.g. a single-file shared across the mesh)
+    // doesn't attempt to connect to its own listening port.
+    let eligible: Vec<BootstrapPeer> = bootstrap_peers
+        .into_iter()
+        .filter(|p| p.thumbprint != self_thumb)
+        .collect();
+
+    if eligible.is_empty() {
+        tracing::info!("bootstrap_loop: no eligible bootstrap peers; sleeping until shutdown");
+        // Just wait for shutdown — no work to do.
+        let _ = shutdown_rx.recv().await;
+        return Ok(());
+    }
+
+    let mut connected: HashSet<PubkeyThumbprint> = HashSet::new();
+
+    loop {
+        let unconnected: Vec<&BootstrapPeer> = eligible
+            .iter()
+            .filter(|p| !connected.contains(&p.thumbprint))
+            .collect();
+
+        if unconnected.is_empty() {
+            tracing::info!(
+                "bootstrap_loop: all bootstrap peers connected; sleeping until shutdown"
+            );
+            let _ = shutdown_rx.recv().await;
+            return Ok(());
+        }
+
+        tracing::info!(
+            unconnected = unconnected.len(),
+            connected = connected.len(),
+            "bootstrap_loop: starting connect sweep"
+        );
+
+        let newly_connected = run_bootstrap_sweep(
+            &endpoint,
+            &unconnected,
+            Arc::clone(&peer_links),
+            mailbox_tx.clone(),
+            Arc::clone(&metrics),
+            shutdown_rx.resubscribe(),
+        )
+        .await;
+
+        connected.extend(newly_connected);
+
+        // Sleep with jitter OR exit on shutdown — whichever fires
+        // first.
+        let sleep = jittered_retry_interval();
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => {
+                tracing::info!("bootstrap_loop: shutdown signal received; exiting");
+                return Ok(());
+            }
+            _ = tokio::time::sleep(sleep) => {}
+        }
+    }
+}
+
+/// One sweep over the unconnected bootstrap-peer set: spawn up to
+/// [`BOOTSTRAP_CONCURRENCY_CAP`] connect attempts in parallel via a
+/// [`Semaphore`], await all of them, and return the set of
+/// `PubkeyThumbprint`s that completed handshakes this sweep.
+///
+/// Each attempt:
+///   1. acquires a semaphore permit (bounds concurrent socket use),
+///   2. bumps `production_bootstrap_connect_attempts_total`,
+///   3. picks the peer's first listed `SocketAddr` and calls
+///      `tokio::time::timeout(BOOTSTRAP_CONNECT_TIMEOUT,
+///      crate::quic::connect(...))`,
+///   4. on success: extracts the peer thumbprint, verifies it
+///      matches the bootstrap-list entry's expected thumbprint
+///      (defends against an address-hijack where a different peer
+///      answers on the listed `SocketAddr`), registers in
+///      `peer_links`, emits `PeerUp`, spawns the per-peer inbound
+///      task, bumps `production_peer_connected_total`,
+///   5. on any failure: bumps
+///      `production_bootstrap_connect_failures_total` + log.
+async fn run_bootstrap_sweep(
+    endpoint: &PeerEndpoint,
+    unconnected: &[&BootstrapPeer],
+    peer_links: Arc<QuicPeerLinks>,
+    mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
+    metrics: Arc<MeshMetrics>,
+    shutdown_rx: broadcast::Receiver<()>,
+) -> HashSet<PubkeyThumbprint> {
+    let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_CONCURRENCY_CAP));
+    let mut handles = Vec::with_capacity(unconnected.len());
+
+    for peer in unconnected {
+        // Clone the per-peer parameters before moving into the task.
+        let endpoint = endpoint.clone();
+        let expected_thumb = peer.thumbprint;
+        let Some(&first_addr) = peer.addresses.first() else {
+            tracing::warn!(
+                peer = %hex::encode(expected_thumb.0),
+                "bootstrap_loop: peer has no addresses; skipping (caught by BootstrapPeer::validate at file-load time)"
+            );
+            continue;
+        };
+
+        let semaphore = Arc::clone(&semaphore);
+        let peer_links = Arc::clone(&peer_links);
+        let mailbox_tx = mailbox_tx.clone();
+        let metrics = Arc::clone(&metrics);
+        let shutdown_rx = shutdown_rx.resubscribe();
+
+        let handle = tokio::spawn(async move {
+            // Acquire-or-die: the semaphore is only dropped when the
+            // outer sweep returns, so acquire cannot fail under
+            // normal operation. Convert any rare failure (semaphore
+            // closed) into a no-op skip.
+            let _permit = match semaphore.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return None,
+            };
+
+            metrics.inc_production_bootstrap_connect_attempts();
+
+            let connect_result = tokio::time::timeout(
+                BOOTSTRAP_CONNECT_TIMEOUT,
+                connect(&endpoint, first_addr, BOOTSTRAP_SERVER_NAME),
+            )
+            .await;
+
+            match connect_result {
+                Ok(Ok(conn)) => {
+                    match conn.peer_thumbprint() {
+                        Ok(actual_thumb) => {
+                            if actual_thumb != expected_thumb {
+                                metrics.inc_production_bootstrap_connect_failures();
+                                tracing::warn!(
+                                    expected = %hex::encode(expected_thumb.0),
+                                    actual = %hex::encode(actual_thumb.0),
+                                    addr = %first_addr,
+                                    "bootstrap_loop: thumbprint mismatch — bootstrap entry's address may have been re-assigned"
+                                );
+                                return None;
+                            }
+
+                            // Hand off to the same wire-up path the
+                            // accept loop uses so register +
+                            // PeerUp + inbound-task spawn are
+                            // identical for both directions.
+                            if let Err(e) = handle_accepted_connection(
+                                conn,
+                                peer_links,
+                                mailbox_tx,
+                                metrics.clone(),
+                                shutdown_rx,
+                            )
+                            .await
+                            {
+                                metrics.inc_production_bootstrap_connect_failures();
+                                tracing::warn!(
+                                    peer = %hex::encode(expected_thumb.0),
+                                    error = %e,
+                                    "bootstrap_loop: post-connect setup failed"
+                                );
+                                return None;
+                            }
+                            Some(actual_thumb)
+                        }
+                        Err(e) => {
+                            metrics.inc_production_bootstrap_connect_failures();
+                            tracing::warn!(
+                                peer = %hex::encode(expected_thumb.0),
+                                error = %e,
+                                "bootstrap_loop: peer_thumbprint extraction failed"
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    metrics.inc_production_bootstrap_connect_failures();
+                    tracing::warn!(
+                        peer = %hex::encode(expected_thumb.0),
+                        addr = %first_addr,
+                        error = %e,
+                        "bootstrap_loop: connect failed"
+                    );
+                    None
+                }
+                Err(_elapsed) => {
+                    metrics.inc_production_bootstrap_connect_failures();
+                    tracing::warn!(
+                        peer = %hex::encode(expected_thumb.0),
+                        addr = %first_addr,
+                        timeout_secs = BOOTSTRAP_CONNECT_TIMEOUT.as_secs(),
+                        "bootstrap_loop: connect timeout"
+                    );
+                    None
+                }
+            }
+        });
+        handles.push(handle);
+    }
+
+    let mut newly_connected = HashSet::new();
+    for h in handles {
+        if let Ok(Some(thumb)) = h.await {
+            newly_connected.insert(thumb);
+        }
+    }
+    newly_connected
+}
+
+/// Compute the next retry sleep: [`BOOTSTRAP_RETRY_INTERVAL`] ±
+/// uniformly-distributed jitter in
+/// [-`BOOTSTRAP_RETRY_JITTER`, +`BOOTSTRAP_RETRY_JITTER`].
+///
+/// Pulled from `getrandom::fill` — L18 system boundary; the
+/// production runtime is `cfg(not(madsim))` so the determinism lane
+/// never exercises this.
+fn jittered_retry_interval() -> Duration {
+    let mut raw = [0u8; 8];
+    if getrandom::fill(&mut raw).is_err() {
+        // Kernel RNG unavailable — fall back to the unjittered
+        // base interval. A persistently-broken RNG would be a
+        // serious system problem unrelated to bootstrap, but
+        // we don't want to panic the daemon over it.
+        return BOOTSTRAP_RETRY_INTERVAL;
+    }
+    let r = u64::from_le_bytes(raw);
+    // Map r to a signed jitter offset in
+    // [-JITTER_MS, +JITTER_MS].
+    let jitter_ms = BOOTSTRAP_RETRY_JITTER.as_millis() as i64;
+    let span = (2 * jitter_ms + 1) as u64;
+    let offset_ms = (r % span) as i64 - jitter_ms;
+    let base_ms = BOOTSTRAP_RETRY_INTERVAL.as_millis() as i64;
+    let total_ms = (base_ms + offset_ms).max(0) as u64;
+    Duration::from_millis(total_ms)
+}
+
 /// Entry point for the production mesh runtime.
 ///
 /// Consumes the prepared `secrets` + `endpoint` from
@@ -693,6 +1005,23 @@ mod tests {
             translate_received_frame(ReceivedFrame::Data(body), &metrics).is_none(),
             "Data dropped pending 3-D.3b data-plane wiring"
         );
+    }
+
+    /// Jittered retry interval is always within [base - jitter, base
+    /// + jitter] and never negative. The internal bit-arithmetic
+    /// would buggily over-shift if either constant changes; pinning
+    /// the contract here catches that at PR-time.
+    #[test]
+    fn jittered_retry_interval_stays_within_bounds() {
+        let lo = BOOTSTRAP_RETRY_INTERVAL.saturating_sub(BOOTSTRAP_RETRY_JITTER);
+        let hi = BOOTSTRAP_RETRY_INTERVAL + BOOTSTRAP_RETRY_JITTER;
+        // Sample many times — `getrandom` is cheap; this isn't a
+        // determinism-lane test.
+        for _ in 0..1024 {
+            let d = jittered_retry_interval();
+            assert!(d >= lo, "jittered interval {d:?} < lo {lo:?}");
+            assert!(d <= hi, "jittered interval {d:?} > hi {hi:?}");
+        }
     }
 
     /// A `RootAnnouncement` body that isn't a valid COSE_Sign decodes
