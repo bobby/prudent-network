@@ -52,82 +52,16 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::peer::{TransportEvent, TransportRegistry};
+// ADR-0070 Wave B.1: `TransportEvent` + `TransportRegistry` relocated
+// to `prudent_mesh::transport`; `TreeRunnerLike` + `TreeSnapshotLike`
+// relocated to `prudent_mesh::routing::runner_traits`. The `pub use`
+// below preserves the original import paths
+// (`prudent_sim::runner::TreeRunnerLike`, etc.) so call sites compile
+// unchanged.
 use prudent_core::PubkeyThumbprint;
+use prudent_mesh::transport::{TransportEvent, TransportRegistry};
 
-/// One simulated node's runtime. Sim-actor's [`super::actor::NodeActor`]
-/// owns one of these and pushes events into its mailbox; the runner
-/// pushes snapshots into its `watch` channel for the tick emitter.
-///
-/// The runner is responsible for its own internal spawn() — it owns a
-/// tokio task that drives the protocol state machine.
-pub trait TreeRunnerLike: Send + Sync + 'static {
-    /// Construction-time parameters specific to the runner
-    /// implementation. The stub runner uses
-    /// [`StubTreeRunnerConfig`]; Phase 1's production runner will
-    /// carry timer cadences, peer-selection policy, etc. — but **not**
-    /// the sylvan tier knobs (ADR-0002 §8 tripwire — single-tier in
-    /// Prudent).
-    type Config: Clone + Send + Sync + 'static;
-
-    /// Snapshot type the actor's tick emitter reads. Must satisfy
-    /// [`TreeSnapshotLike`] so the aggregator can project counters /
-    /// elected_root / parent through one common interface.
-    type Snapshot: Clone + Send + Sync + 'static + TreeSnapshotLike;
-
-    /// Frame type carried over [`crate::peer::PeerTransport`]. The stub
-    /// uses [`StubFrame`]; the production runner will use whatever
-    /// CBOR-encoded record the tree protocol produces.
-    type Frame: Clone + Send + Sync + 'static;
-
-    /// Spawn the runner against its inputs. The runner takes ownership
-    /// of the receiver halves and spawns its own tokio task; the
-    /// returned `Self` is a handle.
-    ///
-    /// The `mailbox_rx` receives [`TransportEvent::PeerUp`] /
-    /// `PeerDown` / `Frame` events from the local
-    /// [`super::transport::VirtualTransport`].
-    /// The `shutdown_rx` fires when the actor is told to stop.
-    fn spawn(
-        self_thumb: PubkeyThumbprint,
-        registry: Arc<TransportRegistry<Self::Frame>>,
-        mailbox_rx: mpsc::Receiver<TransportEvent<Self::Frame>>,
-        shutdown_rx: broadcast::Receiver<()>,
-        config: Self::Config,
-    ) -> Self;
-
-    /// Latest snapshot — used by the actor's tick emitter and by tests
-    /// that want a direct read without subscribing.
-    fn snapshot(&self) -> Self::Snapshot;
-
-    /// Subscribe to the runner's snapshot watch channel. Each
-    /// subscription returns the runner's most recent snapshot on the
-    /// next `borrow()` even if no further updates have been published.
-    fn subscribe(&self) -> watch::Receiver<Self::Snapshot>;
-}
-
-/// Projection through which the aggregator + tick emitter read runner
-/// state without coupling to the concrete `Snapshot` type.
-pub trait TreeSnapshotLike {
-    /// The thumbprint this node currently believes is the elected root.
-    /// `None` if no root has been elected yet.
-    fn elected_root(&self) -> Option<PubkeyThumbprint>;
-
-    /// The thumbprint of this node's current parent in the spanning
-    /// tree. For the root itself, this should equal the node's own
-    /// thumbprint.
-    fn current_parent(&self) -> PubkeyThumbprint;
-
-    /// Number of peers currently registered with the runner.
-    fn registered_peer_count(&self) -> usize;
-
-    /// Counters projection: enough for the aggregator + sample-node
-    /// diagnostics. The stub runner returns zero for all three;
-    /// Phase 1's production runner will populate them.
-    fn merge_accepted(&self) -> u64;
-    fn unknown_issuer(&self) -> u64;
-    fn crdt_record_count(&self) -> usize;
-}
+pub use prudent_mesh::routing::runner_traits::{TreeRunnerLike, TreeSnapshotLike};
 
 /// Frame type for [`StubTreeRunner`]. Two variants encoded on the wire:
 ///

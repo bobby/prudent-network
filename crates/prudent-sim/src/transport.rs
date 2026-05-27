@@ -25,6 +25,9 @@ use rand_core::SeedableRng;
 use tokio::sync::mpsc;
 
 use crate::link::{LinkKind, LinkParams};
+// ADR-0070 Wave B.1: these types relocated to `prudent_mesh::transport`.
+// Sim's `peer.rs` re-exports them for backward compatibility; this
+// import goes through there to keep the surface area minimal.
 use crate::peer::{PeerTransport, TransportError, TransportEvent, TransportRegistry};
 use prudent_core::PubkeyThumbprint;
 
@@ -41,21 +44,12 @@ where
     pub tx: mpsc::Sender<TransportEvent<F>>,
 }
 
-/// Provider that knows how to compute the encoded length of a frame,
-/// for MTU gating. Sim-actor doesn't bake any specific wire format in;
-/// the framework's frame type is the runner's choice. To keep the MTU
-/// gate functional the framework asks the runner-side caller to supply
-/// an `encoded_len` for each `send`/`try_send`.
-///
-/// Phase 0.A's stub runner uses [`crate::runner::StubFrame`] whose
-/// `Vec<u8>` length is the natural encoded length, but the trait stays
-/// frame-agnostic.
-pub trait FrameSize {
-    /// Encoded byte length used by the MTU gate. Implementors of
-    /// real wire-encoding paths should return the canonical
-    /// CBOR / COSE-encoded length.
-    fn encoded_len(&self) -> usize;
-}
+// ADR-0070 Wave B.1: `FrameSize` relocated to
+// `prudent_mesh::transport::FrameSize`. Re-exported for the existing
+// `prudent_sim::transport::FrameSize` import path. `impl FrameSize for
+// StubFrame` stays here (sim owns StubFrame; the orphan rule lets us
+// impl the foreign trait on a local type).
+pub use prudent_mesh::transport::FrameSize;
 
 impl FrameSize for crate::runner::StubFrame {
     fn encoded_len(&self) -> usize {

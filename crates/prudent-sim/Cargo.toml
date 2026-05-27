@@ -27,6 +27,14 @@ cli = ["viz", "dep:clap", "dep:humantime", "dep:tracing-subscriber", "dep:anyhow
 viz = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
+# ADR-0070 Wave B.1: sim now depends on mesh for the canonical
+# transport types (`TransportEvent`, `TransportRegistry`,
+# `PeerTransport`, `FrameSize`) + runner traits (`TreeRunnerLike`,
+# `TreeSnapshotLike`). Sim's `peer.rs`/`runner.rs`/`transport.rs`
+# re-export them so existing `prudent_sim::peer::TransportRegistry`
+# call sites keep compiling. The dep arrow is now correctly
+# oriented (sim wraps mesh, not the other way around).
+prudent-mesh = { path = "../prudent-mesh", default-features = false }
 # Identity + algorithm primitives. The four-keygen pipeline +
 # PubkeyThumbprint live in `prudent-core::identity` (consolidated from
 # `prudent-identity` per ADR-0003); sim pulls in the `crypto` feature

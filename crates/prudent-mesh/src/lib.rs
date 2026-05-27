@@ -48,6 +48,7 @@ pub mod peer;
 pub mod quic;
 pub mod routing;
 pub mod tls;
+pub mod transport;
 pub mod trust;
 pub mod tun;
 

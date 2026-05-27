@@ -54,11 +54,17 @@ daemon = [
 # so the data-plane mesh runtime can consume it without inverting the
 # admission/mesh dep layering.
 prudent-core = { path = "../prudent-core", features = ["crypto", "std"] }
-# Actor-sim integration (L18). The `TreeRunner` in this crate
-# implements `prudent_sim::runner::TreeRunnerLike` so the existing
-# multi-runtime actor framework drives the production state machine
-# under both tokio + madsim.
-prudent-sim  = { path = "../prudent-sim" }
+# ADR-0070 Wave B.1: `prudent-sim` is a DEV-DEP only now (declared
+# under `[dev-dependencies]` below). The runtime types it used to
+# host (TransportEvent, TransportRegistry, TreeRunnerLike, etc.)
+# moved to `prudent-mesh::transport` + `prudent-mesh::routing::
+# runner_traits`. Production code in this crate no longer reaches
+# into the dev/test actor framework.
+
+# `async-trait` is needed by `prudent_mesh::transport::PeerTransport`
+# (relocated from sim per ADR-0070 Wave B.1). Pinned at the
+# same minor as sim's existing usage.
+async-trait  = "0.1"
 
 thiserror = { workspace = true }
 # L7-cap LRU on recently-observed `epoch_id` values in the root
@@ -204,6 +210,10 @@ tempfile = { workspace = true }
 # (same helpers as prudent-admission/tests/verifier_e2e.rs).
 flate2   = { workspace = true }
 sha2     = { workspace = true }
+# ADR-0070 Wave B.1: actor-sim test framework. Production source has
+# zero `use prudent_sim` after the relocation; sim only feeds the
+# integration tests under `tests/`.
+prudent-sim = { path = "../prudent-sim" }
 
 [lints]
 workspace = true

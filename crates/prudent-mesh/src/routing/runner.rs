@@ -36,9 +36,10 @@ use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
     RootAnnouncement, TreeCoordinate,
 };
-use prudent_sim::peer::{TransportEvent, TransportRegistry};
-use prudent_sim::runner::{TreeRunnerLike, TreeSnapshotLike};
-use prudent_sim::transport::FrameSize;
+// ADR-0070 Wave B.1: these types relocated INTO prudent-mesh from
+// prudent-sim. Production code no longer touches `prudent-sim`.
+use crate::routing::runner_traits::{TreeRunnerLike, TreeSnapshotLike};
+use crate::transport::{FrameSize, TransportEvent, TransportRegistry};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
