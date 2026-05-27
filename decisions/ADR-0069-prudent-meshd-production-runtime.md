@@ -1,9 +1,22 @@
 # ADR-0069 — `prudent-meshd` production runtime: TreeRunner ↔ QUIC ↔ data plane wiring
 
-**Status:** Accepted
+**Status:** Accepted; D1 and D3 superseded by ADR-0070 (2026-05-27).
 **Date:** 2026-05-26
 **Author:** Bobby Calderwood
 **Supplements:** ADR-0068 (config + key + signals + stats); does not supersede.
+
+> **Partial supersession (2026-05-27).** D1 and D3 below are superseded by
+> [ADR-0070](ADR-0070-peer-delivery-trait-and-sync-outbound.md). The
+> superseded decisions were premised on the assumption that
+> `PeerConnection`'s send-path is async; it isn't (all five
+> `send_*` methods are sync, calling `quinn::Connection::send_datagram`
+> which is non-blocking). ADR-0070 replaces D1 + D3 with a
+> `PeerDelivery` trait + sync-outbound dispatch from the runner's
+> event loop, dropping per-peer task count from 2N to N and flipping
+> the `prudent-mesh`/`prudent-sim` dep arrow into the correct
+> direction. The remaining decisions (D2, D4–D9) stand. Read this
+> ADR for context + the non-superseded decisions; read ADR-0070 for
+> the corrected outbound-delivery + layering picture.
 
 ## Context
 
