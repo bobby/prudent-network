@@ -1,18 +1,240 @@
 //! `prudent-meshd` daemon support — ADR-0068.
 //!
-//! The daemon binary itself lands at `src/bin/prudent-meshd.rs` in
-//! sub-batch 3-D.2. This module is the library half: config parsing,
-//! PEM keyfile I/O, signal handling (3-D.2), and the local-UDS stats
-//! surface (3-D.2). Carving them out as library code (vs. inlining in
-//! the binary) means each piece is testable through normal `cargo
-//! test`, not just by spawning a subprocess.
+//! Library code shared with `bin/prudent-meshd.rs`: TOML config
+//! parsing, PEM keyfile I/O, shutdown-signal handling, the local
+//! UDS stats query surface, and the top-level [`run_daemon`] entry
+//! that ties them together.
 //!
-//! All four PKCS#8 PEM paths land here so the binary stays a thin
-//! clap-dispatch shell.
+//! **Scope of the 3-D.2 sub-batch.** [`run_daemon`] loads the
+//! config + key bundle, builds a hybrid self-signed cert from the
+//! four long-term keys, binds the QUIC [`crate::quic::PeerEndpoint`],
+//! spawns the stats UDS listener, and blocks on
+//! [`signals::shutdown_signal`]. It does **NOT** yet spawn a
+//! production `TreeRunner` or run accept/connect loops — those are
+//! 3-D.3's work. The 3-D.2 daemon is "the outer ring": it proves
+//! the keyfile + cert + endpoint + signal + stats chain end-to-end,
+//! but does not yet participate in the mesh.
 //!
-//! Gated behind the `daemon` feature; library consumers that only
-//! want the routing surface don't pay the toml / pkcs8 / serde cost
+//! Gated behind the `daemon` feature so library consumers that only
+//! want the routing surface don't pay the toml / serde / pkcs8 cost
 //! (L22 lane stays clean).
 
 pub mod config;
 pub mod keyfile;
+
+#[cfg(all(unix, not(madsim)))]
+pub mod signals;
+
+#[cfg(all(unix, not(madsim)))]
+pub mod stats;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use prudent_core::address::NetworkGid;
+use prudent_core::identity::{KeySetTyped, SecretKeyBundle};
+
+use crate::metrics::MeshMetrics;
+use crate::quic::PeerEndpoint;
+use crate::tls::{build_self_signed_hybrid_cert, HybridCertParams};
+use crate::trust::TrustMode;
+
+pub use config::{load_config, parse_config_str, ConfigError, DaemonConfig};
+pub use keyfile::{load_keyset, write_keyset, KeyfileError};
+
+/// Errors surfaced by the top-level daemon entry points.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("config: {0}")]
+    Config(#[from] ConfigError),
+    #[error("keyfile: {0}")]
+    Keyfile(#[from] KeyfileError),
+    #[error("hybrid cert build: {0}")]
+    Cert(#[from] crate::tls::CertBuildError),
+    #[error("QUIC endpoint bind: {0}")]
+    Quic(#[from] crate::quic::QuicError),
+    #[error("system time before unix epoch (clock skew): {0}")]
+    Clock(#[from] std::time::SystemTimeError),
+    #[cfg(all(unix, not(madsim)))]
+    #[error("stats UDS: {0}")]
+    Stats(#[from] stats::StatsError),
+    #[cfg(all(unix, not(madsim)))]
+    #[error("signal handler install: {0}")]
+    Signal(std::io::Error),
+}
+
+/// Generate a fresh four-algorithm keyset from a random 32-byte seed
+/// (`OsRng`) and write it to `out_dir` as four mode-0600 PEM files.
+/// Used by `prudent-meshd genkey`. Caller is responsible for
+/// `--force` semantics: this function does not refuse to overwrite.
+///
+/// The `OsRng` consumption here is the L18 system-boundary where
+/// non-determinism legitimately enters — `genkey` is an admin one-
+/// shot, not exercised by the madsim determinism lane.
+pub fn generate_keys(out_dir: &Path) -> Result<(), DaemonError> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).expect("kernel RNG must not fail");
+    let (_keyset, secrets) = prudent_core::identity::derive_keyset_from_seed(seed);
+    write_keyset(out_dir, &secrets)?;
+    // Zero the seed before returning — the keys are now on disk; the
+    // raw seed shouldn't linger in memory.
+    use zeroize::Zeroize as _;
+    seed.zeroize();
+    Ok(())
+}
+
+/// Parse + validate a config from disk. Trivial wrapper around
+/// [`load_config`] kept here as the canonical entry point for
+/// `prudent-meshd check-config`.
+pub fn validate_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
+    Ok(load_config(path)?)
+}
+
+/// Rebuild the four-pubkey [`KeySetTyped`] from a [`SecretKeyBundle`].
+/// The L15 pairing invariant: each public key here is the public
+/// projection of the corresponding secret. The
+/// `secret_bundle_pairs_with_keyset` test in
+/// `prudent-core::identity::derive` is the regression guard.
+pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
+    KeySetTyped {
+        ed25519: secrets.ed25519.verifying_key(),
+        mldsa: {
+            use ml_dsa::Keypair as _;
+            secrets.mldsa.verifying_key()
+        },
+        x25519: x25519_dalek::PublicKey::from(&secrets.x25519),
+        mlkem: secrets.mlkem.encapsulation_key().clone(),
+    }
+}
+
+/// Daemon entry point for `prudent-meshd run`. **3-D.2 scope:**
+/// loads the config + keys, builds the hybrid cert, binds the QUIC
+/// endpoint, spawns the stats UDS, then blocks on
+/// `shutdown_signal`. The `TreeRunner` spawn / accept loop /
+/// connect-on-demand integration lands in 3-D.3.
+///
+/// On `SIGTERM` / `SIGINT`: closes the QUIC endpoint with a clean
+/// goodbye, aborts the stats listener, runs zeroize drops, returns
+/// `Ok(())`.
+#[cfg(all(unix, not(madsim)))]
+pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
+    tracing::info!(
+        listen = %cfg.listen,
+        keys_dir = %cfg.keys_dir.display(),
+        stats_socket = %cfg.stats_socket.display(),
+        "prudent-meshd starting"
+    );
+
+    let secrets = load_keyset(&cfg.keys_dir)?;
+    let keyset = keyset_from_secrets(&secrets);
+    let gid = NetworkGid::new(cfg.network_gid);
+
+    let cert_params = build_cert_params()?;
+    let cert_bundle = build_self_signed_hybrid_cert(&keyset, &secrets, gid, cert_params)?;
+    tracing::info!("hybrid self-signed cert built");
+
+    let metrics = Arc::new(MeshMetrics::new());
+
+    let endpoint = PeerEndpoint::bind(
+        cfg.listen,
+        cert_bundle,
+        gid,
+        TrustMode::TofuOpen,
+        Arc::clone(&metrics),
+    )?;
+    tracing::info!(
+        local = ?endpoint.local_addr().ok(),
+        "QUIC endpoint bound (trust = TofuOpen; TreeRunner not yet wired — 3-D.3)"
+    );
+
+    let stats_handle = stats::spawn_stats_listener(&cfg.stats_socket, Arc::clone(&metrics))?;
+
+    // Block on shutdown signal. The daemon doesn't do mesh work yet
+    // (3-D.3), so this is just "wait + clean up" — but the wait
+    // shape is the same as the production path will use.
+    let reason = signals::shutdown_signal()
+        .await
+        .map_err(DaemonError::Signal)?;
+    tracing::info!(?reason, "shutdown signal received; closing endpoint");
+
+    endpoint.close(0, b"prudent-meshd graceful shutdown");
+    stats_handle.abort();
+
+    // Best-effort socket-file cleanup so the next start doesn't see
+    // a stale EADDRINUSE (the listener also unlinks at bind time).
+    let _ = std::fs::remove_file(&cfg.stats_socket);
+
+    tracing::info!("prudent-meshd exited cleanly");
+    Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn build_cert_params() -> Result<HybridCertParams, DaemonError> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now_secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let one_year_secs = 365 * 24 * 60 * 60;
+
+    let mut serial = [0u8; 20];
+    getrandom::fill(&mut serial).expect("kernel RNG must not fail");
+    let mut tls_seed = [0u8; 32];
+    getrandom::fill(&mut tls_seed).expect("kernel RNG must not fail");
+
+    Ok(HybridCertParams {
+        not_before_unix_secs: now_secs,
+        not_after_unix_secs: now_secs + one_year_secs,
+        serial_number: serial,
+        tls_ed25519_seed: tls_seed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn keyset_from_secrets_matches_derive_from_seed() {
+        // The L15 pairing check: secrets derived from a seed must
+        // project to the public keyset that derive_keyset_from_seed
+        // returns alongside them.
+        let (typed, secrets) = prudent_core::identity::derive_keyset_from_seed([0x12; 32]);
+        let projected = keyset_from_secrets(&secrets);
+        assert_eq!(projected.ed25519, typed.ed25519);
+        use ml_dsa::Keypair as _;
+        // ML-DSA verifying keys compare via Debug equality through
+        // their byte projection; `encode()` is the canonical bytes.
+        assert_eq!(
+            projected.mldsa.encode(),
+            secrets.mldsa.verifying_key().encode()
+        );
+        assert_eq!(projected.x25519.as_bytes(), typed.x25519.as_bytes());
+        assert_eq!(projected.mlkem, typed.mlkem);
+    }
+
+    #[test]
+    fn generate_keys_writes_loadable_keyset() {
+        let dir = tempdir().expect("tempdir");
+        generate_keys(dir.path()).expect("genkey");
+        // load_keyset must succeed against what we just wrote.
+        let _bundle = load_keyset(dir.path()).expect("load");
+    }
+
+    #[test]
+    fn validate_config_round_trips_a_minimal_config() {
+        let dir = tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("prudent-meshd.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+                site_root_pubkey_path = "/etc/prudent-mesh/site-root.cbor"
+                bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
+                member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
+                network_gid           = "0011223344"
+            "#,
+        )
+        .expect("write config");
+        let cfg = validate_config(&cfg_path).expect("validate");
+        assert_eq!(cfg.network_gid, [0x00, 0x11, 0x22, 0x33, 0x44]);
+    }
+}

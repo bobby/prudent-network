@@ -189,6 +189,15 @@ serde             = { version = "1", features = ["derive"] }
 # free of indirect `parse_datetime` deps; parsed types are plain
 # strings + integers + paths.
 toml              = { version = "0.8", default-features = false, features = ["parse"] }
+# `clap` powers the prudent-meshd binary CLI (ADR-0068 decision 2:
+# subcommands on one binary). Workspace-pinned so any future CLI
+# binary in another crate (prudent-fleet, prudent-keygen if it ever
+# lands separately) shares the same version.
+clap              = { version = "4", features = ["derive"] }
+# `tracing-subscriber` for the prudent-meshd binary's stderr log
+# emission (ADR-0068 decision 6). Already a dev/transient dep
+# elsewhere; pin at workspace.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde_bytes       = { version = "0.11" }
 # Phase 2E: mDNS service discovery (pure Rust, no C deps, MIT/Apache-2.0).
 mdns-sd           = { version = "0.19", default-features = false }
