@@ -44,7 +44,7 @@ A fourth subcommand `stats --socket <path> <query>` queries the running daemon's
 
 **Rationale.** One binary, one opkg, one init.d script. The keygen + config-check are admin-touched tasks the operator runs locally on the same Radxa as the running daemon; spawning a parallel `prudent-keygen` binary adds packaging surface for no operational gain. clap-derive subcommands are the idiomatic Rust pattern and what `prudent-sim`'s `prudent-fleet` already uses.
 
-### 3. Signals: SIGTERM + SIGINT graceful shutdown only
+### 3. Signals: SIGTERM + SIGINT graceful shutdown; SIGHUP sanity-check reload
 
 `SIGTERM` and `SIGINT` both trigger graceful shutdown:
 
@@ -53,7 +53,11 @@ A fourth subcommand `stats --socket <path> <query>` queries the running daemon's
 3. Run `Zeroize` drops on key material.
 4. Exit 0.
 
-**Explicitly NOT in v1:** `SIGHUP` config reload, `SIGUSR1` partial reload, `SIGUSR2` stats dump. All deferrable to v1.1+ once operational experience says they're worth the engineering cost.
+`SIGHUP` triggers a **sanity-check reload** (Wave D — Demo-3 post-3-D.2 cleanup): the daemon re-reads its config + key set + bootstrap list and probes the existence of the trust-anchor files, logging `info!` on success and `warn!` on each failure. **The running endpoint is unaffected** — no certs are rebuilt, no sockets are rebound, no in-flight QUIC connections are disturbed. The point is to surface operator-introduced errors (typo'd path, corrupted CBOR, missing keyfile) loudly *before* the operator restarts the daemon and discovers the breakage the hard way. Reload failures are never fatal: the daemon stays up with its existing (working) state.
+
+The full live-swap of re-verified trust anchors into the running `TreeRunner` is still out of scope until 3-D.3c, when the runner accept-loop + trust-anchor consumption surface lands. Earlier ADR drafts said "no SIGHUP at all in v1"; that posture was overcautious — a read-only sanity-check reload composes onto the eventual live-swap without locking us into any state-machine decisions, and the operator value at the v1.1 freeze (catching config typos without a restart-to-find-out) is real.
+
+**Still explicitly NOT in v1:** `SIGUSR1` partial reload, `SIGUSR2` stats dump. Both deferrable to v1.1+ once operational experience says they're worth the engineering cost.
 
 **Rationale.** Reload-without-restart is operationally nice but requires teaching `TreeRunner` to accept live config swaps without dropping in-flight QUIC connections or invalidating the AEM engine's per-peer state — a meaningful engineering surface. v1's deployment model is "edit config, restart daemon"; OpenWrt's procd + systemd both make restarts cheap. We can earn SIGHUP later if operators ask for it; we can't take it back if we ship it and have to maintain its invariants.
 

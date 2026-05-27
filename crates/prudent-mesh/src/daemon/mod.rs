@@ -202,13 +202,25 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 
     let stats_handle = stats::spawn_stats_listener(&cfg.stats_socket, Arc::clone(&metrics))?;
 
-    // Block on shutdown signal. The daemon doesn't do mesh work yet
-    // (3-D.3), so this is just "wait + clean up" — but the wait
-    // shape is the same as the production path will use.
-    let reason = signals::shutdown_signal()
-        .await
-        .map_err(DaemonError::Signal)?;
-    tracing::info!(?reason, "shutdown signal received; closing endpoint");
+    // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP triggers
+    // a sanity-check reload (Wave D) and continues. The daemon doesn't
+    // do mesh work yet (3-D.3), so the body of the loop is just
+    // "wait + log" — but the loop shape is what the production path
+    // will use once `TreeRunner` is wired.
+    let shutdown_reason = loop {
+        match signals::wait_for_signal()
+            .await
+            .map_err(DaemonError::Signal)?
+        {
+            signals::SignalEvent::Shutdown(reason) => break reason,
+            signals::SignalEvent::Reload => {
+                tracing::info!("SIGHUP received; sanity-check reload (Wave D)");
+                handle_sighup_reload(&cfg);
+                // continue loop — daemon stays up
+            }
+        }
+    };
+    tracing::info!(?shutdown_reason, "shutdown signal received; closing endpoint");
 
     endpoint.close(0, b"prudent-meshd graceful shutdown");
     stats_handle.abort();
@@ -219,6 +231,78 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 
     tracing::info!("prudent-meshd exited cleanly");
     Ok(())
+}
+
+/// Sanity-check reload triggered by `SIGHUP` (Wave D).
+///
+/// Re-reads the same on-disk artifacts that [`run_daemon`] consumes at
+/// startup — config file, key set, bootstrap list — and logs each
+/// outcome. **The running endpoint is unaffected**: no certs are
+/// rebuilt, no sockets are rebound, no in-flight QUIC connections are
+/// disturbed. The point is to surface operator-introduced errors
+/// (typo'd path, corrupted CBOR, missing keyfile) loudly *before* the
+/// operator restarts the daemon and discovers the breakage the hard
+/// way.
+///
+/// 3-D.3c will extend this to actually swap re-verified trust anchors
+/// into the running `TreeRunner` once that surface exists. Until then
+/// the reload is intentionally read-only.
+///
+/// All outcomes go to `tracing` — successes at `info!`, failures at
+/// `warn!`. Reload failure is never fatal: the daemon stays up with
+/// its existing (working) state.
+#[cfg(all(unix, not(madsim)))]
+fn handle_sighup_reload(cfg: &DaemonConfig) {
+    // 1. Re-load the key set. Catches: operator rotated keys to a
+    //    bad PEM, removed a file, dropped mode 0600.
+    match load_keyset(&cfg.keys_dir) {
+        Ok(_) => tracing::info!(keys_dir = %cfg.keys_dir.display(), "reload: keyset OK"),
+        Err(e) => tracing::warn!(
+            keys_dir = %cfg.keys_dir.display(),
+            error = %e,
+            "reload: keyset FAILED — next restart would refuse to start"
+        ),
+    }
+
+    // 2. Re-load the bootstrap list. Catches: operator swapped in a
+    //    list for the wrong network, corrupted CBOR, missing file.
+    match BootstrapList::load_from_file(&cfg.bootstrap_list_path) {
+        Ok(list) => tracing::info!(
+            network_gid = %hex::encode(list.network_gid.as_bytes()),
+            peers = list.peers.len(),
+            bootstrap_path = %cfg.bootstrap_list_path.display(),
+            "reload: bootstrap list OK"
+        ),
+        Err(e) => tracing::warn!(
+            bootstrap_path = %cfg.bootstrap_list_path.display(),
+            error = %e,
+            "reload: bootstrap list FAILED — next restart would refuse to start"
+        ),
+    }
+
+    // 3. Existence probe on the trust-anchor files that 3-D.3c will
+    //    actually consume. No CBOR decode here — that decoder lives in
+    //    `prudent-admission` and is not yet wired into the daemon
+    //    (3-D.3c work). A missing file at reload time is still a
+    //    useful early warning.
+    probe_trust_anchor("site_root_pubkey", 0, &cfg.site_root_pubkey_path);
+    for (i, path) in cfg.member_vc_paths.iter().enumerate() {
+        probe_trust_anchor("member_vc", i, path);
+    }
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn probe_trust_anchor(kind: &'static str, index: usize, path: &Path) {
+    match std::fs::metadata(path) {
+        Ok(_) => tracing::info!(
+            kind, index, path = %path.display(),
+            "reload: trust-anchor file present"
+        ),
+        Err(e) => tracing::warn!(
+            kind, index, path = %path.display(), error = %e,
+            "reload: trust-anchor file MISSING — next restart would refuse to start"
+        ),
+    }
 }
 
 #[cfg(all(unix, not(madsim)))]
