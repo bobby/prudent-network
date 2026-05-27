@@ -237,6 +237,53 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     let _ = Bytes::new();
 }
 
+/// Review followup: closed runner mailbox terminates `accept_loop`
+/// with `Err(DaemonError::MailboxClosed)` instead of spinning warns
+/// forever. If the runner exits unexpectedly without firing
+/// shutdown, the accept loop must propagate the failure so the
+/// supervisor tears the runtime down rather than absorb it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
+    use prudent_mesh::daemon::DaemonError;
+
+    let server = build_endpoint([0x91; 32], [0x92; 32]);
+    let client = build_endpoint([0x93; 32], [0x94; 32]);
+    let server_addr = server.endpoint.local_addr().unwrap();
+
+    let peers = Arc::new(QuicPeerLinks::new());
+    // Tiny channel + immediate drop of the receiver: any send
+    // attempt from handle_accepted_connection will Err.
+    let (mailbox_tx, mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(1);
+    drop(mailbox_rx);
+    let (_shutdown_tx, shutdown_rx) = broadcast::channel::<()>(4);
+
+    let handle = tokio::spawn(accept_loop(
+        server.endpoint.clone(),
+        Arc::clone(&peers),
+        mailbox_tx,
+        Arc::clone(&server.metrics),
+        shutdown_rx,
+    ));
+
+    // Drive a connect so accept() returns a handshaken connection;
+    // PeerUp send into the dropped mailbox will trip the terminal
+    // path.
+    let _client_conn = connect(&client.endpoint, server_addr, "peer.prudent-mesh.local")
+        .await
+        .expect("hybrid handshake succeeds");
+
+    let join = timeout(Duration::from_secs(5), handle).await;
+    match join {
+        Ok(Ok(Err(DaemonError::MailboxClosed(_)))) => {}
+        other => panic!(
+            "expected accept_loop to return MailboxClosed, got {other:?}"
+        ),
+    }
+    // Registry stays empty — handle_accepted_connection unregistered
+    // on the PeerUp send failure.
+    assert!(peers.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
     let server = build_endpoint([0x81; 32], [0x82; 32]);

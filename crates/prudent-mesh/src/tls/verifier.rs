@@ -504,14 +504,23 @@ impl ClientCertVerifier for HybridCertVerifier {
 /// Extract the long-term [`PubkeyThumbprint`] from a peer's already-
 /// verified X.509 cert.
 ///
-/// Used post-handshake by
-/// [`crate::quic::PeerConnection::peer_thumbprint`] to recover the L15
-/// identity from a connection that
-/// [`HybridCertVerifier::verify_server_cert`] already validated. The
-/// cert's L15 address-vs-thumbprint cross-check has already run at
-/// handshake time; this helper does **not** re-run it. It only
-/// re-decodes the four long-term-pubkey extensions and computes the
-/// `SHA-256` over their canonical concatenation.
+/// # Trust precondition (load-bearing)
+///
+/// **This helper does NOT re-run the L15 address-vs-thumbprint
+/// cross-check, the delegation-signature check, or any other
+/// HybridCertVerifier validation.** It is intended ONLY for the
+/// post-handshake path that recovers the L15 identity of a peer
+/// whose cert has already passed [`HybridCertVerifier`] at the
+/// rustls handshake-time boundary (i.e., on `quinn::Connection::
+/// peer_identity()` of an established connection). Calling it on an
+/// unverified cert returns a thumbprint that binds to nothing
+/// admission-relevant.
+///
+/// `pub(crate)` to enforce that precondition by visibility: the
+/// only legitimate caller is
+/// [`crate::quic::PeerConnection::peer_thumbprint`], which gates
+/// access on `peer_identity()` (only populated for handshaken
+/// connections). Crate-external callers MUST NOT skip the verifier.
 ///
 /// # Errors
 ///
@@ -520,7 +529,7 @@ impl ClientCertVerifier for HybridCertVerifier {
 /// or thumbprint compute failure. The latter is in-principle
 /// unreachable because [`pull_extension`] pins each extension's
 /// length to the canonical pubkey size before this code runs.
-pub fn extract_long_term_thumbprint_from_cert(
+pub(crate) fn extract_long_term_thumbprint_from_cert(
     cert: &CertificateDer<'_>,
 ) -> Result<PubkeyThumbprint, VerifyRejection> {
     use der::Decode as _;

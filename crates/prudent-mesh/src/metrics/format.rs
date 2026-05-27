@@ -533,6 +533,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Post-handshake VC negotiations that failed admission verification or peer-side rejection (ADR-0069 §6, admission-trust gated). Pre-3-D.3c this counter stays at zero — defined now so the operator-visible counter set is stable across the feature flip.",
         metrics.production_vc_negotiation_failed_total(),
     );
+    emit(
+        &mut s,
+        "production_envelope_encode_failed_total",
+        "Outbound HybridEnvelope44 canonical-encode failures in QuicDelivery::send_frame. Distinct from transport-side per-FrameKind *_send_failed_total counters: a non-zero value here signals a runner regression (a structurally invalid envelope handed to delivery), not a transport problem.",
+        metrics.production_envelope_encode_failed_total(),
+    );
 
     s
 }

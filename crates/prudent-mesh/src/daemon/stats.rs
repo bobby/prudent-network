@@ -237,6 +237,9 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "production_vc_negotiation_failed_total" => {
             m.production_vc_negotiation_failed_total()
         }
+        "production_envelope_encode_failed_total" => {
+            m.production_envelope_encode_failed_total()
+        }
         _ => return None,
     })
 }
@@ -285,6 +288,7 @@ const COUNTER_NAMES: &[&str] = &[
     "production_bootstrap_connect_attempts_total",
     "production_bootstrap_connect_failures_total",
     "production_vc_negotiation_failed_total",
+    "production_envelope_encode_failed_total",
 ];
 
 #[cfg(test)]

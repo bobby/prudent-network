@@ -52,7 +52,7 @@
 
 #![cfg(all(unix, not(madsim)))]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -216,11 +216,15 @@ impl std::fmt::Debug for QuicPeerLinks {
 /// # Error mapping
 ///
 /// - Missing peer → [`DeliveryError::UnknownPeer`]
-/// - Envelope encode failure (`RootAnn` / `PeerAd`) → [`DeliveryError::TransportSpecific`]
-///   — wraps the [`prudent_core::codec::cose::EnvelopeError`]. This
-///   path indicates the runner produced an envelope that fails its
-///   own canonical encode, which is internal bug territory; surfacing
-///   via `TransportSpecific` keeps the dispatch from panicking.
+/// - Envelope encode failure (`RootAnn` / `PeerAd`) →
+///   [`DeliveryError::EncodeFailure`] wrapping the
+///   [`prudent_core::codec::cose::EnvelopeError`]. Distinct from
+///   [`DeliveryError::TransportSpecific`] so operators can
+///   distinguish "the wire rejected the bytes" from "we built bytes
+///   the wire layer was never given a chance to send"
+///   (`feedback_dedicated_failure_counters.md`). The dedicated
+///   `production_envelope_encode_failed_total` counter is bumped
+///   here at the failure site.
 /// - QUIC send error (datagram-too-large, transport closed, …) →
 ///   [`DeliveryError::TransportSpecific`] wrapping the
 ///   [`crate::quic::QuicError`].
@@ -233,6 +237,7 @@ impl std::fmt::Debug for QuicPeerLinks {
 /// error and the runner increments at the call site.
 pub struct QuicDelivery {
     peers: Arc<QuicPeerLinks>,
+    metrics: Arc<MeshMetrics>,
 }
 
 impl QuicDelivery {
@@ -240,8 +245,12 @@ impl QuicDelivery {
     /// `Arc<QuicPeerLinks>` is shared with the accept loop +
     /// bootstrap loop + per-peer inbound tasks so register/
     /// unregister and `send_frame` see the same connection set.
-    pub fn new(peers: Arc<QuicPeerLinks>) -> Self {
-        Self { peers }
+    /// The shared `metrics` handle lets `send_frame` bump
+    /// `production_envelope_encode_failed_total` at the failure
+    /// site without routing it through the runner's per-FrameKind
+    /// aggregate.
+    pub fn new(peers: Arc<QuicPeerLinks>, metrics: Arc<MeshMetrics>) -> Self {
+        Self { peers, metrics }
     }
 
     /// Borrow the shared peer registry — used by the accept loop +
@@ -265,10 +274,11 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
         // Encode envelopes (RootAnn / PeerAd) just-in-time. The
         // runner carries the parsed `HybridEnvelope44` so sim
         // delivery can skip encode/decode entirely; production
-        // re-encodes here at the wire boundary. An encode failure
-        // here would be internal-bug territory (the runner just
-        // constructed a structurally invalid envelope); surfaced as
-        // TransportSpecific rather than panicked per L11.
+        // re-encodes here at the wire boundary. Encode failures are
+        // surfaced as the dedicated EncodeFailure variant (NOT
+        // collapsed into TransportSpecific) so the runner's
+        // generic per-FrameKind send-failed counter doesn't hide
+        // a runner regression behind a transport-failure signal.
         let send_result = match frame {
             RoutingFrame::RootAnn(env) => match env.encode() {
                 Ok(bytes) => conn.send_root_announcement(&bytes).map_err(DeliveryErrorSource::Quic),
@@ -289,28 +299,34 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
                 .map_err(DeliveryErrorSource::Quic),
         };
 
-        send_result.map_err(|src| DeliveryError::TransportSpecific {
-            peer,
-            source: src.into_boxed(),
+        send_result.map_err(|src| match src {
+            DeliveryErrorSource::Quic(e) => DeliveryError::TransportSpecific {
+                peer,
+                source: Box::new(e),
+            },
+            DeliveryErrorSource::Envelope(e) => {
+                self.metrics.inc_production_envelope_encode_failed();
+                tracing::warn!(
+                    peer = %hex::encode(peer.0),
+                    error = %e,
+                    "QuicDelivery: envelope encode failed (runner regression)"
+                );
+                DeliveryError::EncodeFailure {
+                    peer,
+                    source: Box::new(e),
+                }
+            }
         })
     }
 }
 
 /// Local error-source enum used inside [`QuicDelivery::send_frame`]
-/// to keep the `match` arms readable; collapsed into
-/// [`DeliveryError::TransportSpecific`] at the function boundary.
+/// to keep the `match` arms readable. Quic errors collapse into
+/// [`DeliveryError::TransportSpecific`]; envelope errors collapse
+/// into [`DeliveryError::EncodeFailure`] at the function boundary.
 enum DeliveryErrorSource {
     Quic(crate::quic::QuicError),
     Envelope(prudent_core::codec::cose::EnvelopeError),
-}
-
-impl DeliveryErrorSource {
-    fn into_boxed(self) -> Box<dyn std::error::Error + Send + Sync> {
-        match self {
-            DeliveryErrorSource::Quic(e) => Box::new(e),
-            DeliveryErrorSource::Envelope(e) => Box::new(e),
-        }
-    }
 }
 
 // ===== Accept loop + per-peer inbound task (3-D.3a.2) ===================
@@ -357,9 +373,12 @@ impl DeliveryErrorSource {
 ///
 /// Returns `Ok(())` on graceful shutdown (`shutdown_rx` fired or
 /// `endpoint` returned `Ok(None)` because it was closed externally).
-/// Returns `Err(DaemonError)` only if a fatal mailbox failure occurs
-/// (the runner's mailbox receiver was dropped — the runner has
-/// exited, so the accept loop has nothing to feed).
+/// Returns `Err(DaemonError::MailboxClosed)` if the runner's mailbox
+/// receiver has been dropped — the runner has exited, so the accept
+/// loop has nothing to feed and absorbing the error would just
+/// spin-log warns forever. Per-peer thumbprint extraction failures
+/// (`AcceptPeerIdentity`) are non-fatal — they're logged and the
+/// loop continues since they only affect the one connection.
 ///
 /// Transient accept errors (`QuicError::Connection`, `QuicError::Io`)
 /// are logged and the loop continues. Per ADR-0069 §8: "Repeated
@@ -384,7 +403,7 @@ pub async fn accept_loop(
                 metrics.inc_production_accept_loop_iterations();
                 match result {
                     Ok(Some(conn)) => {
-                        if let Err(e) = handle_accepted_connection(
+                        match handle_accepted_connection(
                             conn,
                             Arc::clone(&peers),
                             mailbox_tx.clone(),
@@ -393,7 +412,28 @@ pub async fn accept_loop(
                         )
                         .await
                         {
-                            tracing::warn!(error = %e, "accept_loop: per-peer setup failed");
+                            Ok(()) => {}
+                            // Fatal: runner has exited, mailbox is
+                            // gone. Continuing would just spin-log
+                            // warns on every new inbound connection
+                            // for as long as the OS keeps delivering
+                            // SYNs. Propagate so the supervisor sees
+                            // it and tears the whole runtime down.
+                            Err(e @ DaemonError::MailboxClosed(_)) => {
+                                tracing::error!(
+                                    error = %e,
+                                    "accept_loop: mailbox closed; runner has exited; aborting"
+                                );
+                                return Err(e);
+                            }
+                            // Non-fatal: per-peer failure (typically
+                            // `AcceptPeerIdentity` from a botched
+                            // cert in the rare case where mTLS
+                            // wiring drifts). Affects only this
+                            // connection — keep accepting.
+                            Err(e) => {
+                                tracing::warn!(error = %e, "accept_loop: per-peer setup failed");
+                            }
                         }
                     }
                     Ok(None) => {
@@ -417,9 +457,15 @@ pub async fn accept_loop(
     }
 }
 
-/// Wire up an accepted [`PeerConnection`]: extract the peer
-/// thumbprint, register in `peers`, emit `PeerUp`, spawn the
-/// per-peer inbound task.
+/// Wire up an established [`PeerConnection`] coming from either
+/// direction — inbound (server-side `accept_loop`) or outbound
+/// (client-side `bootstrap_loop`). Extracts the peer thumbprint,
+/// registers in `peers`, emits `PeerUp`, spawns the per-peer
+/// inbound task.
+///
+/// The 3-D.3a.2 implementation was inbound-only; widened by
+/// 3-D.3a.3 to serve both directions so register / PeerUp /
+/// inbound-task spawn are identical regardless of who initiated.
 ///
 /// Returns an error only if the thumbprint extraction or `PeerUp`
 /// mailbox send fails. In either case the connection is dropped (no
@@ -628,20 +674,38 @@ fn translate_received_frame(
 ///     attempts, each with a [`BOOTSTRAP_CONNECT_TIMEOUT`] deadline.
 ///   - Successful connections register the [`PeerConnection`] in
 ///     `peer_links`, emit [`TransportEvent::PeerUp`] into
-///     `mailbox_tx`, spawn the per-peer inbound task, and mark the
-///     peer as "connected once" so subsequent sweeps don't retry it
-///     — churn after that point flows through the runner's
-///     disconnect/reconnect path.
+///     `mailbox_tx`, and spawn the per-peer inbound task.
 ///   - Failed attempts (timeout, `connect` error, thumbprint
 ///     mismatch) bump `production_bootstrap_connect_failures_total`
 ///     and log; the daemon continues.
 ///   - After the pass, sleep [`BOOTSTRAP_RETRY_INTERVAL`] ± random
-///     [`BOOTSTRAP_RETRY_JITTER`] and re-sweep the still-unconnected
-///     subset.
+///     [`BOOTSTRAP_RETRY_JITTER`] and re-sweep.
+///
+/// **Re-eligibility on disconnect.** Per-sweep eligibility is derived
+/// directly from `peer_links` membership: a bootstrap peer is in the
+/// next sweep's connect set iff it is not currently registered in
+/// `peer_links`. When a peer's `peer_inbound_task` exits (clean
+/// close, transport error, shutdown) it unregisters from
+/// `peer_links` before the cleanup PeerDown — so the next bootstrap
+/// sweep naturally re-attempts the connect without needing any
+/// runner-side signalling. The earlier "connected-once → never
+/// retry" design (review followup `426712e`-pre) coupled this loop
+/// to a hypothetical runner-owned reconnect path that did not exist
+/// and would have silently stranded permanently-dropped bootstrap
+/// peers.
 ///
 /// `self_thumb` is the local node's thumbprint; any bootstrap entry
 /// matching it is skipped (a node listed in its own bootstrap file
 /// shouldn't connect to itself).
+///
+/// # Caller-supplied Vec cap
+///
+/// Per `feedback_cap_caller_iteration.md`, `bootstrap_peers.len()`
+/// must not exceed [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`].
+/// Loader-built lists (`BootstrapList::validate`) already enforce
+/// this; the cap is re-checked here so a directly-constructed Vec
+/// cannot ride past the file-load layer's L7 cap. Returns
+/// [`DaemonError::TooManyBootstrapPeers`] on overrun.
 ///
 /// **Jitter randomness.** Sourced from `getrandom::fill` per call —
 /// the L18 system boundary where non-determinism legitimately enters
@@ -659,6 +723,13 @@ pub async fn bootstrap_loop(
     metrics: Arc<MeshMetrics>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
+    if bootstrap_peers.len() > crate::bootstrap::MAX_BOOTSTRAP_PEERS {
+        return Err(DaemonError::TooManyBootstrapPeers(
+            bootstrap_peers.len(),
+            crate::bootstrap::MAX_BOOTSTRAP_PEERS,
+        ));
+    }
+
     // Skip self in the eligible set so a node listed in its own
     // bootstrap list (e.g. a single-file shared across the mesh)
     // doesn't attempt to connect to its own listening port.
@@ -674,42 +745,44 @@ pub async fn bootstrap_loop(
         return Ok(());
     }
 
-    let mut connected: HashSet<PubkeyThumbprint> = HashSet::new();
-
     loop {
+        // Eligibility per sweep: not currently in peer_links. This
+        // means a peer that disconnected since the last sweep
+        // automatically becomes a retry target without any
+        // PeerDown / runner signalling — peer_links is the single
+        // source of truth for "currently connected".
         let unconnected: Vec<&BootstrapPeer> = eligible
             .iter()
-            .filter(|p| !connected.contains(&p.thumbprint))
+            .filter(|p| peer_links.get(p.thumbprint).is_none())
             .collect();
 
         if unconnected.is_empty() {
             tracing::info!(
-                "bootstrap_loop: all bootstrap peers connected; sleeping until shutdown"
+                connected = peer_links.len(),
+                "bootstrap_loop: all bootstrap peers connected; sleeping until next sweep"
             );
-            let _ = shutdown_rx.recv().await;
-            return Ok(());
+        } else {
+            tracing::info!(
+                unconnected = unconnected.len(),
+                connected = peer_links.len(),
+                "bootstrap_loop: starting connect sweep"
+            );
+            run_bootstrap_sweep(
+                &endpoint,
+                &unconnected,
+                Arc::clone(&peer_links),
+                mailbox_tx.clone(),
+                Arc::clone(&metrics),
+                shutdown_rx.resubscribe(),
+            )
+            .await;
         }
 
-        tracing::info!(
-            unconnected = unconnected.len(),
-            connected = connected.len(),
-            "bootstrap_loop: starting connect sweep"
-        );
-
-        let newly_connected = run_bootstrap_sweep(
-            &endpoint,
-            &unconnected,
-            Arc::clone(&peer_links),
-            mailbox_tx.clone(),
-            Arc::clone(&metrics),
-            shutdown_rx.resubscribe(),
-        )
-        .await;
-
-        connected.extend(newly_connected);
-
         // Sleep with jitter OR exit on shutdown — whichever fires
-        // first.
+        // first. Even when all peers are connected we keep waking
+        // on the retry interval so that a subsequent disconnect
+        // gets noticed within one BOOTSTRAP_RETRY_INTERVAL of the
+        // next iteration.
         let sleep = jittered_retry_interval();
         tokio::select! {
             biased;
@@ -724,23 +797,33 @@ pub async fn bootstrap_loop(
 
 /// One sweep over the unconnected bootstrap-peer set: spawn up to
 /// [`BOOTSTRAP_CONCURRENCY_CAP`] connect attempts in parallel via a
-/// [`Semaphore`], await all of them, and return the set of
-/// `PubkeyThumbprint`s that completed handshakes this sweep.
+/// [`Semaphore`], await all of them. Side effects (register / PeerUp
+/// / counters) are written directly from each spawned task; the
+/// outer loop only needs to wait for all attempts to settle before
+/// sleeping.
 ///
 /// Each attempt:
-///   1. acquires a semaphore permit (bounds concurrent socket use),
-///   2. bumps `production_bootstrap_connect_attempts_total`,
-///   3. picks the peer's first listed `SocketAddr` and calls
-///      `tokio::time::timeout(BOOTSTRAP_CONNECT_TIMEOUT,
-///      crate::quic::connect(...))`,
+///   1. acquires a semaphore permit (bounds concurrent socket use);
+///      semaphore-closed (in-principle unreachable) bumps the
+///      bootstrap-failure counter so the silent-drop path is
+///      operator-visible per L11,
+///   2. iterates the peer's `addresses` in order; each address
+///      bumps `production_bootstrap_connect_attempts_total`,
+///   3. for each address: `tokio::time::timeout(
+///      BOOTSTRAP_CONNECT_TIMEOUT, crate::quic::connect(...))`,
 ///   4. on success: extracts the peer thumbprint, verifies it
 ///      matches the bootstrap-list entry's expected thumbprint
 ///      (defends against an address-hijack where a different peer
 ///      answers on the listed `SocketAddr`), registers in
 ///      `peer_links`, emits `PeerUp`, spawns the per-peer inbound
-///      task, bumps `production_peer_connected_total`,
-///   5. on any failure: bumps
-///      `production_bootstrap_connect_failures_total` + log.
+///      task, bumps `production_peer_connected_total`. The peer is
+///      considered "connected" for this sweep and remaining
+///      addresses are not attempted,
+///   5. on failure for an address: bumps
+///      `production_bootstrap_connect_failures_total` + log, then
+///      tries the next address. Empty-addresses (defense in depth;
+///      `BootstrapPeer::validate` rejects this at load time)
+///      bumps the same counter.
 async fn run_bootstrap_sweep(
     endpoint: &PeerEndpoint,
     unconnected: &[&BootstrapPeer],
@@ -748,7 +831,7 @@ async fn run_bootstrap_sweep(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     shutdown_rx: broadcast::Receiver<()>,
-) -> HashSet<PubkeyThumbprint> {
+) {
     let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_CONCURRENCY_CAP));
     let mut handles = Vec::with_capacity(unconnected.len());
 
@@ -756,13 +839,21 @@ async fn run_bootstrap_sweep(
         // Clone the per-peer parameters before moving into the task.
         let endpoint = endpoint.clone();
         let expected_thumb = peer.thumbprint;
-        let Some(&first_addr) = peer.addresses.first() else {
+        let addresses = peer.addresses.clone();
+
+        if addresses.is_empty() {
+            // Defense in depth: `BootstrapPeer::validate` rejects
+            // empty addresses at file-load time, but a directly-
+            // constructed `BootstrapPeer` could still reach here.
+            // Surface as a counter bump (L11) rather than only a
+            // warn log, so the silent-drop is operator-visible.
+            metrics.inc_production_bootstrap_connect_failures();
             tracing::warn!(
                 peer = %hex::encode(expected_thumb.0),
                 "bootstrap_loop: peer has no addresses; skipping (caught by BootstrapPeer::validate at file-load time)"
             );
             continue;
-        };
+        }
 
         let semaphore = Arc::clone(&semaphore);
         let peer_links = Arc::clone(&peer_links);
@@ -771,104 +862,132 @@ async fn run_bootstrap_sweep(
         let shutdown_rx = shutdown_rx.resubscribe();
 
         let handle = tokio::spawn(async move {
-            // Acquire-or-die: the semaphore is only dropped when the
-            // outer sweep returns, so acquire cannot fail under
-            // normal operation. Convert any rare failure (semaphore
-            // closed) into a no-op skip.
+            // The semaphore is only dropped when the outer sweep
+            // returns, so acquire cannot fail under normal
+            // operation. Surface the rare semaphore-closed case as
+            // a counter bump per L11 / `feedback_dedicated_failure_counters.md`
+            // so the operator-visible silent-drop path doesn't go
+            // unobserved.
             let _permit = match semaphore.acquire_owned().await {
                 Ok(p) => p,
-                Err(_) => return None,
+                Err(_) => {
+                    metrics.inc_production_bootstrap_connect_failures();
+                    tracing::warn!(
+                        peer = %hex::encode(expected_thumb.0),
+                        "bootstrap_loop: semaphore closed; skipping (unreachable in normal operation)"
+                    );
+                    return;
+                }
             };
 
-            metrics.inc_production_bootstrap_connect_attempts();
+            // Try each address in order until one succeeds; first
+            // successful handshake wins. Per-address failures
+            // increment the attempts + failures counters so a
+            // multi-homed peer with one bad address shows up
+            // correctly in the metrics.
+            for addr in &addresses {
+                metrics.inc_production_bootstrap_connect_attempts();
 
-            let connect_result = tokio::time::timeout(
-                BOOTSTRAP_CONNECT_TIMEOUT,
-                connect(&endpoint, first_addr, BOOTSTRAP_SERVER_NAME),
-            )
-            .await;
+                let connect_result = tokio::time::timeout(
+                    BOOTSTRAP_CONNECT_TIMEOUT,
+                    connect(&endpoint, *addr, BOOTSTRAP_SERVER_NAME),
+                )
+                .await;
 
-            match connect_result {
-                Ok(Ok(conn)) => {
-                    match conn.peer_thumbprint() {
-                        Ok(actual_thumb) => {
-                            if actual_thumb != expected_thumb {
-                                metrics.inc_production_bootstrap_connect_failures();
-                                tracing::warn!(
-                                    expected = %hex::encode(expected_thumb.0),
-                                    actual = %hex::encode(actual_thumb.0),
-                                    addr = %first_addr,
-                                    "bootstrap_loop: thumbprint mismatch — bootstrap entry's address may have been re-assigned"
-                                );
-                                return None;
+                match connect_result {
+                    Ok(Ok(conn)) => {
+                        match conn.peer_thumbprint() {
+                            Ok(actual_thumb) => {
+                                if actual_thumb != expected_thumb {
+                                    metrics.inc_production_bootstrap_connect_failures();
+                                    tracing::warn!(
+                                        expected = %hex::encode(expected_thumb.0),
+                                        actual = %hex::encode(actual_thumb.0),
+                                        addr = %addr,
+                                        "bootstrap_loop: thumbprint mismatch — bootstrap entry's address may have been re-assigned"
+                                    );
+                                    continue;
+                                }
+
+                                // Hand off to the same wire-up path
+                                // the accept loop uses so register +
+                                // PeerUp + inbound-task spawn are
+                                // identical for both directions.
+                                if let Err(e) = handle_accepted_connection(
+                                    conn,
+                                    peer_links,
+                                    mailbox_tx,
+                                    metrics.clone(),
+                                    shutdown_rx,
+                                )
+                                .await
+                                {
+                                    metrics.inc_production_bootstrap_connect_failures();
+                                    tracing::warn!(
+                                        peer = %hex::encode(expected_thumb.0),
+                                        error = %e,
+                                        "bootstrap_loop: post-connect setup failed"
+                                    );
+                                    // post-connect failure: the
+                                    // permit + connection are gone;
+                                    // we cannot keep trying more
+                                    // addresses with consumed
+                                    // captures, just bail.
+                                }
+                                // Either success or post-connect
+                                // failure: this address-iteration
+                                // sweep is done.
+                                return;
                             }
-
-                            // Hand off to the same wire-up path the
-                            // accept loop uses so register +
-                            // PeerUp + inbound-task spawn are
-                            // identical for both directions.
-                            if let Err(e) = handle_accepted_connection(
-                                conn,
-                                peer_links,
-                                mailbox_tx,
-                                metrics.clone(),
-                                shutdown_rx,
-                            )
-                            .await
-                            {
+                            Err(e) => {
                                 metrics.inc_production_bootstrap_connect_failures();
                                 tracing::warn!(
                                     peer = %hex::encode(expected_thumb.0),
+                                    addr = %addr,
                                     error = %e,
-                                    "bootstrap_loop: post-connect setup failed"
+                                    "bootstrap_loop: peer_thumbprint extraction failed"
                                 );
-                                return None;
+                                continue;
                             }
-                            Some(actual_thumb)
-                        }
-                        Err(e) => {
-                            metrics.inc_production_bootstrap_connect_failures();
-                            tracing::warn!(
-                                peer = %hex::encode(expected_thumb.0),
-                                error = %e,
-                                "bootstrap_loop: peer_thumbprint extraction failed"
-                            );
-                            None
                         }
                     }
-                }
-                Ok(Err(e)) => {
-                    metrics.inc_production_bootstrap_connect_failures();
-                    tracing::warn!(
-                        peer = %hex::encode(expected_thumb.0),
-                        addr = %first_addr,
-                        error = %e,
-                        "bootstrap_loop: connect failed"
-                    );
-                    None
-                }
-                Err(_elapsed) => {
-                    metrics.inc_production_bootstrap_connect_failures();
-                    tracing::warn!(
-                        peer = %hex::encode(expected_thumb.0),
-                        addr = %first_addr,
-                        timeout_secs = BOOTSTRAP_CONNECT_TIMEOUT.as_secs(),
-                        "bootstrap_loop: connect timeout"
-                    );
-                    None
+                    Ok(Err(e)) => {
+                        metrics.inc_production_bootstrap_connect_failures();
+                        tracing::warn!(
+                            peer = %hex::encode(expected_thumb.0),
+                            addr = %addr,
+                            error = %e,
+                            "bootstrap_loop: connect failed"
+                        );
+                        continue;
+                    }
+                    Err(_elapsed) => {
+                        metrics.inc_production_bootstrap_connect_failures();
+                        tracing::warn!(
+                            peer = %hex::encode(expected_thumb.0),
+                            addr = %addr,
+                            timeout_secs = BOOTSTRAP_CONNECT_TIMEOUT.as_secs(),
+                            "bootstrap_loop: connect timeout"
+                        );
+                        continue;
+                    }
                 }
             }
+            // Exhausted all addresses without a successful
+            // handshake. Each per-address failure already bumped
+            // the failures counter; nothing further to log here.
         });
         handles.push(handle);
     }
 
-    let mut newly_connected = HashSet::new();
     for h in handles {
-        if let Ok(Some(thumb)) = h.await {
-            newly_connected.insert(thumb);
+        // Errors are JoinError (task panic or cancellation) — log
+        // but don't propagate; the outer loop just goes back to
+        // sleep and tries again next sweep.
+        if let Err(e) = h.await {
+            tracing::warn!(error = %e, "bootstrap_loop: per-peer task join failed");
         }
     }
-    newly_connected
 }
 
 /// Compute the next retry sleep: [`BOOTSTRAP_RETRY_INTERVAL`] ±
@@ -964,7 +1083,8 @@ mod tests {
     #[test]
     fn quic_delivery_returns_unknown_peer_when_empty() {
         let links = Arc::new(QuicPeerLinks::new());
-        let delivery = QuicDelivery::new(Arc::clone(&links));
+        let metrics = Arc::new(MeshMetrics::new());
+        let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&metrics));
 
         let peer = PubkeyThumbprint([0x42; 32]);
         let frame = RoutingFrame::AemPinSketch(bytes::Bytes::from_static(b"x"));
@@ -1045,7 +1165,7 @@ mod tests {
         assert_eq!(metrics.inter_peer_frame_decode_failed_total(), 2);
     }
 
-    /// All six production_* counters are accessible via the
+    /// All production_* counters are accessible via the
     /// `MeshMetrics` public surface; each starts at zero and is
     /// independently incrementable. Pins the registry wiring so a
     /// future refactor that drops one of the counter fields is
@@ -1077,5 +1197,13 @@ mod tests {
         assert_eq!(m.production_vc_negotiation_failed_total(), 0);
         m.inc_production_vc_negotiation_failed();
         assert_eq!(m.production_vc_negotiation_failed_total(), 1);
+
+        // Review followup: dedicated encode-failure counter (kept
+        // distinct from per-FrameKind send-failed aggregates per
+        // `feedback_dedicated_failure_counters.md`).
+        assert_eq!(m.production_envelope_encode_failed_total(), 0);
+        m.inc_production_envelope_encode_failed();
+        assert_eq!(m.production_envelope_encode_failed_total(), 1);
     }
+
 }

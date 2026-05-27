@@ -115,6 +115,18 @@ pub enum DaemonError {
     /// deliver inbound events.
     #[error("runner mailbox closed: {0}")]
     MailboxClosed(String),
+    /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
+    /// bootstrap-peer list larger than
+    /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
+    /// `feedback_cap_caller_iteration.md`, every public `pub fn`
+    /// that iterates a caller-supplied `Vec<T>` needs an explicit
+    /// cap + discriminated error variant so callers can't ride past
+    /// the file-load layer's L7 cap by constructing the Vec
+    /// directly. Loader-built lists already pass through
+    /// `BootstrapList::validate`, so this variant should not fire in
+    /// production.
+    #[error("too many bootstrap peers handed to bootstrap_loop: {0} > {1}")]
+    TooManyBootstrapPeers(usize, usize),
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed

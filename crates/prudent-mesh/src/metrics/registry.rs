@@ -465,6 +465,17 @@ pub struct MeshMetrics {
     /// the operator-visible counter set is stable across the
     /// admission-trust feature flip.
     production_vc_negotiation_failed: AtomicU64,
+    /// `QuicDelivery::send_frame` rejected an outbound envelope
+    /// because its canonical-encode failed (`HybridEnvelope44::encode`
+    /// returned `Err`). This is internal-bug territory — the runner
+    /// just constructed a structurally invalid envelope — and must
+    /// NOT be aggregated under the generic per-FrameKind
+    /// `inter_peer_frame_*_send_failed_total` counters, which track
+    /// transport-side failures. A separate counter keeps the two
+    /// failure classes operator-distinguishable per
+    /// `feedback_dedicated_failure_counters.md`. In practice should
+    /// stay at zero; non-zero implies a runner regression.
+    production_envelope_encode_failed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -1133,6 +1144,15 @@ impl MeshMetrics {
     }
     pub fn production_vc_negotiation_failed_total(&self) -> u64 {
         self.production_vc_negotiation_failed
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_envelope_encode_failed(&self) {
+        self.production_envelope_encode_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_envelope_encode_failed_total(&self) -> u64 {
+        self.production_envelope_encode_failed
             .load(Ordering::Relaxed)
     }
 }

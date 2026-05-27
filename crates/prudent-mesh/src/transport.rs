@@ -198,6 +198,25 @@ pub enum DeliveryError {
         peer: PubkeyThumbprint,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// Outbound frame failed canonical-encode before reaching the
+    /// wire. This is runner-internal: the runner just handed the
+    /// delivery a structurally invalid `HybridEnvelope44` (or
+    /// equivalent) that `encode()` rejected. Surfaced as a separate
+    /// variant from [`Self::TransportSpecific`] so operator-side
+    /// counters can distinguish "the wire layer rejected us" from
+    /// "we asked the wire layer to send a malformed thing"
+    /// (`feedback_dedicated_failure_counters.md`).
+    ///
+    /// The impl side (e.g. `QuicDelivery`) bumps
+    /// `production_envelope_encode_failed_total` at the failure
+    /// site; the runner's `inter_peer_frame_*_send_failed_total`
+    /// per-FrameKind counter still bumps at the caller as the
+    /// generic send-failed aggregate.
+    #[error("peer {peer:?} encode: {source}")]
+    EncodeFailure {
+        peer: PubkeyThumbprint,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 /// Best-effort synchronous send-side abstraction for routing

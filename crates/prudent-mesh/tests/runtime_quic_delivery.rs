@@ -104,7 +104,7 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
     links.register(server.thumb, client_conn);
     assert_eq!(links.len(), 1);
 
-    let delivery = QuicDelivery::new(Arc::clone(&links));
+    let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&client.metrics));
 
     // RevMut — opaque body, distinguishable tag on the wire.
     delivery
@@ -209,7 +209,7 @@ async fn quic_delivery_unregister_removes_connection() {
     assert!(links.is_empty());
 
     // Subsequent send_frame is UnknownPeer.
-    let delivery = QuicDelivery::new(Arc::clone(&links));
+    let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&client.metrics));
     let result = delivery.send_frame(
         server.thumb,
         RoutingFrame::AemPinSketch(Bytes::from_static(b"x")),
