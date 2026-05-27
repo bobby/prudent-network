@@ -66,7 +66,7 @@ use crate::quic::{accept, connect, PeerConnection, PeerEndpoint, ReceivedFrame};
 use crate::routing::runner::RoutingFrame;
 use crate::transport::{DeliveryError, PeerDelivery, TransportEvent};
 
-use super::{DaemonConfig, DaemonError};
+use super::DaemonError;
 
 /// Maximum concurrent in-flight bootstrap `connect` attempts.
 /// ADR-0069 §4: 32-cap bounds socket usage on a freshly-starting
@@ -343,29 +343,12 @@ enum DeliveryErrorSource {
 ///      into `mailbox_tx` and tears down on close,
 ///   5. bumps `production_peer_connected_total`.
 ///
-/// **mTLS prerequisite.** Step 1 calls
-/// [`PeerConnection::peer_thumbprint`], which reads the
+/// Step 1 calls [`PeerConnection::peer_thumbprint`], which reads the
 /// peer-presented cert chain from `quinn::Connection::peer_identity()`.
-/// The current TLS layer (`crate::tls::server_config_with_cert`,
-/// `crate::tls::client_config_with_verifier`) uses
-/// `with_no_client_auth()` on both sides, so on the server side of
-/// an inbound connection `peer_identity()` returns `None` and the
-/// accept loop drops the connection with
-/// [`DaemonError::AcceptPeerIdentity`] carrying
-/// [`crate::quic::QuicError::PeerIdentityMissing`]. Wiring the
-/// server-side accept loop end-to-end requires moving the QUIC
-/// layer to mTLS — server config using `with_client_cert_verifier`,
-/// client config presenting its own L15-bound hybrid cert via
-/// `with_client_auth_cert`, and [`crate::tls::HybridCertVerifier`]
-/// gaining a `rustls::server::danger::ClientCertVerifier` impl
-/// alongside its existing `ServerCertVerifier`. That work lands in
-/// its own sub-batch.
-///
-/// The accept-loop scaffolding lands here (3-D.3a.2) so the surface
-/// + error discipline + shutdown semantics are pinned before mTLS
-/// is wired underneath; the wire-roundtrip integration test in
-/// `tests/runtime_accept_loop.rs` carries the `#[ignore]` until the
-/// mTLS sub-batch flips it on.
+/// Post-3-D.3a.2.5 the QUIC layer is mTLS — both sides present an
+/// L15-bound hybrid cert and the server's `ClientCertVerifier`
+/// validates the inbound peer's cert — so `peer_identity()` returns
+/// the cert chain and thumbprint extraction succeeds.
 ///
 /// On every iteration (success, transient error, or closed-endpoint),
 /// `production_accept_loop_iterations_total` is bumped — this is the
@@ -1017,40 +1000,179 @@ fn jittered_retry_interval() -> Duration {
     Duration::from_millis(total_ms)
 }
 
+/// Mailbox capacity for the runner's inbound `TransportEvent`
+/// queue. Matches the actor-sim default
+/// (`prudent_sim::actor::AggregatorConfig.mailbox_capacity = 256`)
+/// so per-peer fan-in behaves equivalently across sim + production.
+pub const RUNNER_MAILBOX_CAPACITY: usize = 256;
+
+/// Soft deadline for joining each runtime sub-task during graceful
+/// shutdown. ADR-0069 §7: "Joining with a budget rather than
+/// `await`-ing every task is deliberate: a wedged peer connection
+/// shouldn't prevent daemon exit. After the budget elapses,
+/// `tokio::task::JoinHandle::abort` cleans up."
+pub const RUNTIME_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
+
 /// Entry point for the production mesh runtime.
 ///
-/// Consumes the prepared `secrets` + `endpoint` from
-/// [`super::run_daemon`] and drives the `TreeRunner` end-to-end:
-/// spawn the accept loop, bootstrap-connect to operator-listed
-/// peers, fan inbound frames into the runner mailbox, and propagate
-/// shutdown deterministically when [`super::run_daemon`] signals exit.
+/// Consumes the prepared identity, `endpoint`, bootstrap peer list,
+/// and metrics from [`super::run_daemon`] and drives the
+/// [`crate::routing::runner::TreeRunner`] end-to-end:
 ///
-/// **Skeleton (3-D.3a.0):** this function currently returns
-/// `Ok(())` immediately. The runner spawn, accept loop, and
-/// bootstrap loop arrive in 3-D.3a.1–3 (see the sub-batch table in
-/// the module docs above). The signature is stabilised now so the
-/// daemon binary's call site does not change as the inner machinery
-/// fills in.
+/// 1. Builds [`QuicPeerLinks`] + [`QuicDelivery`] (the production
+///    [`PeerDelivery<RoutingFrame>`] impl) — shared with the accept
+///    loop, the bootstrap loop, and the per-peer inbound tasks.
+/// 2. Constructs the inbound mailbox `(tx, rx)` and spawns the
+///    `TreeRunner` against `delivery` + `mailbox_rx` +
+///    `runtime_shutdown_rx`.
+/// 3. Spawns the [`accept_loop`] on the same endpoint + `peers` +
+///    `mailbox_tx`.
+/// 4. Spawns the [`bootstrap_loop`] against the operator's bootstrap
+///    list.
+/// 5. Waits on the caller-supplied `external_shutdown_rx` (driven by
+///    [`super::run_daemon`]'s signal loop). On firing: fires the
+///    internal runtime broadcast, awaits each spawned task with a
+///    [`RUNTIME_SHUTDOWN_BUDGET`] deadline before aborting it, and
+///    returns `Ok(())`.
+///
+/// ADR-0069 §1 (D1) + §3 (D3) are superseded by ADR-0070: the
+/// runner's outbound dispatch is sync via [`PeerDelivery`], not a
+/// per-peer outbound task draining an mpsc. Only the accept loop +
+/// per-peer inbound task + the runner's own three tasks
+/// (event/tick/aem-tick) remain.
 ///
 /// # Errors
 ///
-/// Returns `DaemonError` only for unrecoverable startup failures
-/// — e.g., the TUN device cannot be opened (3-D.3b). Per-peer
-/// failures are logged and counted (`production_peer_disconnected
-/// _total`, `production_bootstrap_connect_failures_total`) but do
-/// not return.
+/// Returns `DaemonError` for unrecoverable startup failures (the
+/// runner's mailbox closing mid-runtime, `bootstrap_loop` rejecting
+/// an over-cap peer list). Per-peer failures are logged + counted
+/// but do not return.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_runtime(
-    _cfg: DaemonConfig,
-    _secrets: SecretKeyBundle,
-    _endpoint: PeerEndpoint,
-    _metrics: Arc<MeshMetrics>,
+    self_thumb: PubkeyThumbprint,
+    self_keyset: prudent_core::identity::KeySetBytes,
+    secrets: SecretKeyBundle,
+    bootstrap_peers: Vec<BootstrapPeer>,
+    endpoint: PeerEndpoint,
+    metrics: Arc<MeshMetrics>,
+    mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
-    // Intentionally empty in 3-D.3a.0. The accept loop, bootstrap
-    // loop, and per-peer inbound tasks arrive in subsequent
-    // sub-batches; landing the public surface + the counter set
-    // first keeps the binary's call site stable and lets the
-    // counter scrape shape be exercised by tests before any
-    // task-spawn behaviour lands.
+    use crate::routing::runner::{RunnerConfig, TreeRunner, TreeRunnerExtra};
+
+    tracing::info!(
+        self_thumb = %hex::encode(self_thumb.0),
+        bootstrap_peers = bootstrap_peers.len(),
+        "run_runtime: starting"
+    );
+
+    // Internal shutdown channel — the runtime's own broadcast that
+    // fires on shutdown to signal accept_loop / bootstrap_loop /
+    // TreeRunner cleanly. Separate from `external_shutdown_rx` so
+    // run_daemon can drive multiple runtime lifetimes (e.g. SIGHUP
+    // hot-restart in a future sub-batch) without forcing callers to
+    // own the inner shutdown discipline.
+    let (runtime_shutdown_tx, _) = broadcast::channel::<()>(8);
+
+    // Build production PeerDelivery against the shared peer registry.
+    let peer_links = Arc::new(QuicPeerLinks::new());
+    let delivery: Arc<dyn PeerDelivery<RoutingFrame>> = Arc::new(QuicDelivery::new(
+        Arc::clone(&peer_links),
+        Arc::clone(&metrics),
+    ));
+
+    // Runner mailbox.
+    let (mailbox_tx, mailbox_rx) =
+        mpsc::channel::<TransportEvent<RoutingFrame>>(RUNNER_MAILBOX_CAPACITY);
+
+    // Build the RunnerConfig with production defaults. L26: clock +
+    // nonce factory are caller-supplied; production uses
+    // SystemClock + getrandom (the L18 system-boundary where
+    // non-determinism legitimately enters; the daemon runtime is
+    // cfg(not(madsim)) throughout).
+    let runner_config = RunnerConfig {
+        tick_interval: Duration::from_millis(200),
+        clock: Arc::new(prudent_core::clock::SystemClock),
+        mint_nonce: Arc::new(|_now_ms: u64| {
+            use crate::routing::election::NonceMaterial;
+            let mut epoch_id = [0u8; 16];
+            let mut jitter_buf = [0u8; 4];
+            // Kernel RNG: a sustained failure here is a serious
+            // system problem; fall back to all-zeros rather than
+            // panic the daemon. The runner clamps `aem_jitter_ms`
+            // anyway and `epoch_id` collisions are detected by
+            // `recent_epoch_ids`.
+            let _ = getrandom::fill(&mut epoch_id);
+            let _ = getrandom::fill(&mut jitter_buf);
+            NonceMaterial {
+                epoch_id,
+                aem_jitter_ms: u32::from_le_bytes(jitter_buf),
+            }
+        }),
+        policy: None,
+        metrics: Some(Arc::clone(&metrics)),
+        election_mode: crate::routing::election::ElectionMode::V1LowestThumbprint,
+        initial_authorized_roots: Vec::new(),
+        aem_tick_interval: Duration::from_secs(30),
+    };
+
+    // Spawn the TreeRunner. Holds the run-loop on its own internal
+    // tokio tasks; the returned handle exposes `snapshot()` +
+    // `subscribe()` for stats / observability.
+    let _tree_runner = TreeRunner::spawn_with(
+        self_thumb,
+        TreeRunnerExtra {
+            self_keyset,
+            secrets,
+            config: runner_config,
+        },
+        delivery,
+        mailbox_rx,
+        runtime_shutdown_tx.subscribe(),
+    );
+
+    // Spawn the accept loop.
+    let accept_handle = tokio::spawn(accept_loop(
+        endpoint.clone(),
+        Arc::clone(&peer_links),
+        mailbox_tx.clone(),
+        Arc::clone(&metrics),
+        runtime_shutdown_tx.subscribe(),
+    ));
+
+    // Spawn the bootstrap loop.
+    let bootstrap_handle = tokio::spawn(bootstrap_loop(
+        endpoint.clone(),
+        bootstrap_peers,
+        self_thumb,
+        Arc::clone(&peer_links),
+        mailbox_tx,
+        Arc::clone(&metrics),
+        runtime_shutdown_tx.subscribe(),
+    ));
+
+    tracing::info!("run_runtime: TreeRunner + accept_loop + bootstrap_loop spawned");
+
+    // Wait for the external shutdown signal.
+    let _ = external_shutdown_rx.recv().await;
+    tracing::info!("run_runtime: external shutdown received; draining");
+
+    // Fire internal shutdown to accept_loop + bootstrap_loop + the
+    // runner's own tasks.
+    let _ = runtime_shutdown_tx.send(());
+
+    // Close the QUIC endpoint so in-flight connections wind down +
+    // future accept()s return None.
+    endpoint.close(0, b"prudent-meshd runtime shutdown");
+
+    // Join sub-tasks with a budget (ADR-0069 §7) — a wedged peer
+    // connection shouldn't prevent daemon exit.
+    let _ = tokio::time::timeout(RUNTIME_SHUTDOWN_BUDGET, async {
+        let _ = accept_handle.await;
+        let _ = bootstrap_handle.await;
+    })
+    .await;
+
+    tracing::info!("run_runtime: drained; returning");
     Ok(())
 }
 

@@ -34,7 +34,8 @@ pub mod stats;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use prudent_core::identity::{KeySetTyped, SecretKeyBundle};
+use prudent_core::identity::{KeySetBytes, KeySetTyped, SecretKeyBundle};
+use tokio::sync::broadcast;
 
 use crate::bootstrap::{BootstrapError, BootstrapList};
 use crate::metrics::MeshMetrics;
@@ -173,19 +174,25 @@ pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
     }
 }
 
-/// Daemon entry point for `prudent-meshd run`. **3-D.2 scope:**
-/// loads the config + keys, builds the hybrid cert, binds the QUIC
-/// endpoint, spawns the stats UDS, then blocks on the
-/// shutdown/reload signal loop. The `TreeRunner` spawn / accept loop /
-/// connect-on-demand integration lands in 3-D.3.
+/// Daemon entry point for `prudent-meshd run`.
 ///
-/// `config_path` is the on-disk source for `cfg`; it is held so that
-/// SIGHUP can re-validate the config file itself (not just the files
-/// it references) — see [`handle_sighup_reload`].
+/// Loads the config + keys + bootstrap list, builds the hybrid
+/// cert, binds the QUIC endpoint, spawns the stats UDS, then
+/// delegates to [`runtime::run_runtime`] for the production
+/// `TreeRunner` + accept-loop + bootstrap-loop orchestration. Runs
+/// the signal loop alongside the runtime: SIGTERM/SIGINT fires the
+/// runtime's shutdown channel and waits for it to drain; SIGHUP
+/// triggers the Wave D sanity-check reload without affecting the
+/// running runtime.
+///
+/// `config_path` is the on-disk source for `cfg`; it is held so
+/// that SIGHUP can re-validate the config file itself (not just
+/// the files it references) — see [`handle_sighup_reload`].
 ///
 /// On `SIGTERM` / `SIGINT`: closes the QUIC endpoint with a clean
-/// goodbye, aborts the stats listener, runs zeroize drops, returns
-/// `Ok(())`.
+/// goodbye, aborts the stats listener, awaits the runtime drain
+/// with [`runtime::RUNTIME_SHUTDOWN_BUDGET`], runs zeroize drops,
+/// returns `Ok(())`.
 #[cfg(all(unix, not(madsim)))]
 pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), DaemonError> {
     let worker_threads = std::thread::available_parallelism()
@@ -232,22 +239,41 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     )?;
     tracing::info!(
         local = ?endpoint.local_addr().ok(),
-        "QUIC endpoint bound (trust = TofuOpen; TreeRunner not yet wired — 3-D.3)"
+        "QUIC endpoint bound (trust = TofuOpen)"
     );
 
     let stats_handle = stats::spawn_stats_listener(&cfg.stats_socket, Arc::clone(&metrics))?;
 
-    // Install the SIGTERM/SIGINT/SIGHUP streams once and reuse them
-    // across loop iterations — re-creating them per iteration is
-    // wasteful and risks dropping a signal that arrives between
-    // iterations.
+    // Install signal handlers.
     let mut signal_handles = signals::install_signal_handlers().map_err(DaemonError::Signal)?;
 
-    // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP triggers
-    // a sanity-check reload (Wave D) and continues. The daemon doesn't
-    // do mesh work yet (3-D.3), so the body of the loop is just
-    // "wait + log" — but the loop shape is what the production path
-    // will use once `TreeRunner` is wired.
+    // Build the self_keyset projection for the runner (KeySetBytes
+    // is the canonical wire-side form; KeySetTyped is the typed
+    // derivation we hold here).
+    let self_keyset_bytes = KeySetBytes::from(&keyset);
+    let self_thumb = keyset.thumbprint();
+
+    // Spawn `run_runtime` in a background task driven by its own
+    // shutdown channel. SIGTERM/SIGINT fire this channel; the
+    // runtime drains in-flight QUIC connections, awaits sub-tasks
+    // with `RUNTIME_SHUTDOWN_BUDGET`, then returns.
+    let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(4);
+    let runtime_endpoint = endpoint.clone();
+    let runtime_metrics = Arc::clone(&metrics);
+    let bootstrap_peers = bootstrap.peers.clone();
+    let runtime_handle = tokio::spawn(runtime::run_runtime(
+        self_thumb,
+        self_keyset_bytes,
+        secrets,
+        bootstrap_peers,
+        runtime_endpoint,
+        runtime_metrics,
+        runtime_shutdown_rx,
+    ));
+
+    // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP
+    // triggers a sanity-check reload (Wave D) without affecting
+    // the running runtime.
     let shutdown_reason = loop {
         match signal_handles.next().await {
             signals::SignalEvent::Shutdown(reason) => break reason,
@@ -271,9 +297,23 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             }
         }
     };
-    tracing::info!(?shutdown_reason, "shutdown signal received; closing endpoint");
+    tracing::info!(?shutdown_reason, "shutdown signal received; draining runtime");
 
-    endpoint.close(0, b"prudent-meshd graceful shutdown");
+    // Fire runtime shutdown + await drain. `run_runtime` itself
+    // closes the endpoint + joins its sub-tasks with the
+    // RUNTIME_SHUTDOWN_BUDGET; we just need to await the task
+    // completion here.
+    let _ = runtime_shutdown_tx.send(());
+    match runtime_handle.await {
+        Ok(Ok(())) => tracing::info!("runtime drained cleanly"),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "runtime returned error during shutdown");
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "runtime task panicked or was cancelled");
+        }
+    }
+
     stats_handle.abort();
 
     // Best-effort socket-file cleanup so the next start doesn't see
