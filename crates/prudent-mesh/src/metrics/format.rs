@@ -282,6 +282,16 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             &format!("Inbound {help} that decoded successfully."),
             metrics.inter_peer_frame_received_total(kind),
         );
+        emit(
+            &mut s,
+            &format!("inter_peer_frame_{suffix}_send_failed_total"),
+            &format!(
+                "Outbound {help} that PeerDelivery rejected \
+                 (UnknownPeer/Backpressure/TransportSpecific). \
+                 L11/L28 visibility on send-path silent drops."
+            ),
+            metrics.inter_peer_frame_send_failed_total(kind),
+        );
     }
 
     emit(

@@ -156,7 +156,7 @@ pub struct RunnerConfig {
     /// When `Some`, the runner increments typed counters at every
     /// load-bearing decision point (election, forwarding, peer
     /// table, rate-limit, grinding). When `None`, the runner
-    /// constructs a default delivery and operators can read it
+    /// constructs a default registry and operators can read it
     /// via [`TreeRunner::metrics`]. Either way, the metrics
     /// `Arc<MeshMetrics>` is exposed on the runner so operator
     /// dashboards can scrape it without taking the runner mutex.
@@ -578,6 +578,7 @@ impl TreeRunner {
             let state2 = state.clone();
             let snapshot_tx2 = snapshot_tx.clone();
             let delivery2 = Arc::clone(&delivery);
+            let bootstrap_metrics = metrics.clone();
             // Spawn the bootstrap step as a one-shot so the event
             // + tick loops don't race against it.
             tokio::spawn(async move {
@@ -589,6 +590,7 @@ impl TreeRunner {
                     now,
                     &snapshot_tx2,
                     &delivery2,
+                    &bootstrap_metrics,
                 )
                 .await;
             });
@@ -734,6 +736,7 @@ impl TreeRunner {
                             epoch_id,
                             now,
                             &tick_delivery,
+                            &tick_metrics,
                         )
                         .await;
                     }
@@ -764,6 +767,7 @@ impl TreeRunner {
                                 now,
                                 &tick_snapshot_tx,
                                 &tick_delivery,
+                                &tick_metrics,
                             )
                             .await;
                         }
@@ -1010,7 +1014,7 @@ impl TreeRunner {
         self.peer_table.clone()
     }
 
-    /// Borrow the operator-metrics delivery (Phase 2B.4 / ADR-0045).
+    /// Borrow the operator-metrics registry (Phase 2B.4 / ADR-0045).
     /// Returns the `Arc<MeshMetrics>` the runner is incrementing;
     /// operator scrape endpoints clone this `Arc` to read the
     /// counters without taking the runner mutex.
@@ -1998,6 +2002,9 @@ async fn handle_frame(
                                 error = ?send_err,
                                 "tree runner: dropped RootAnnouncement flood frame",
                             );
+                            metrics.inc_inter_peer_frame_send_failed(
+                                crate::metrics::FrameKind::RootAnnouncement,
+                            );
                         }
                     }
                 }
@@ -2227,7 +2234,6 @@ async fn handle_frame(
                         send_aem_frame(
                             delivery,
                             from,
-                            s.self_thumb,
                             RoutingFrame::AemNegentropy(Bytes::from(reply)),
                             metrics,
                             crate::metrics::FrameKind::AemNegentropy,
@@ -2258,6 +2264,7 @@ async fn mint_and_flood_self_root(
     now_ms: u64,
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     delivery: &dyn PeerDelivery<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
 ) {
     // Bootstrap suboptimality fix: if a *worse* peer's
     // RootAnnouncement arrived before the bootstrap task ran, we
@@ -2326,6 +2333,7 @@ async fn mint_and_flood_self_root(
                 error = ?send_err,
                 "tree runner: dropped self-root announcement frame",
             );
+            metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::RootAnnouncement);
         }
     }
     publish_snapshot(s, snapshot_tx);
@@ -2336,6 +2344,7 @@ async fn emit_root_announcement_for_current_root(
     epoch_id: [u8; 16],
     now_ms: u64,
     delivery: &dyn PeerDelivery<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
 ) {
     let (thumb, seq) = match s.election.current_root() {
         Some(r) => (r.root_pubkey_thumbprint, r.root_sequence),
@@ -2376,6 +2385,7 @@ async fn emit_root_announcement_for_current_root(
                 error = ?send_err,
                 "tree runner: dropped current-root refresh frame",
             );
+            metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::RootAnnouncement);
         }
     }
 }
@@ -2442,6 +2452,7 @@ async fn emit_peer_advertisement(
                 error = ?send_err,
                 "tree runner: dropped PeerAdvertisement emit frame",
             );
+            metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::PeerAdvertisement);
         }
     }
 }
@@ -2740,7 +2751,6 @@ fn initiate_pinsketch(
     send_aem_frame(
         delivery,
         peer,
-        s.self_thumb,
         RoutingFrame::AemPinSketch(Bytes::from(sketch)),
         metrics,
         crate::metrics::FrameKind::AemPinSketch,
@@ -2774,7 +2784,6 @@ fn initiate_negentropy(
     send_aem_frame(
         delivery,
         peer,
-        s.self_thumb,
         RoutingFrame::AemNegentropy(Bytes::from(frame)),
         metrics,
         crate::metrics::FrameKind::AemNegentropy,
@@ -2782,25 +2791,29 @@ fn initiate_negentropy(
 }
 
 /// Per-peer fire-and-forget send of an AEM frame. Bumps the matching
-/// `inter_peer_frame_*_sent` counter. If the peer isn't currently
-/// wired (delivery `get` returns `None`), the send is silently
-/// dropped — the engine will retry on the next baseline tick.
+/// `inter_peer_frame_*_sent` counter on success, or
+/// `inter_peer_frame_*_send_failed` on `Err` (L11/L28: the
+/// PeerDelivery `Err` was previously a silent drop — engine retries
+/// on the next baseline tick, but the operator had no way to spot
+/// chronic failures except via the `sent - received` differential).
 fn send_aem_frame(
     delivery: &dyn PeerDelivery<RoutingFrame>,
     to: PubkeyThumbprint,
-    _from: PubkeyThumbprint,
     frame: RoutingFrame,
     metrics: &crate::metrics::MeshMetrics,
     kind: crate::metrics::FrameKind,
 ) {
-    // Post-ADR-0070: `from` is no longer needed at the call site —
-    // the `PeerDelivery` impl (sim's `RegistryDelivery` in tests,
-    // the production daemon's `PeerConnection`-backed dispatcher in
-    // 3-D.3) knows the local node's identity via construction.
-    // Keeping the parameter for now to avoid touching every caller;
-    // it'll go in a follow-up cleanup.
-    if delivery.send_frame(to, frame).is_ok() {
-        metrics.inc_inter_peer_frame_sent(kind);
+    match delivery.send_frame(to, frame) {
+        Ok(()) => metrics.inc_inter_peer_frame_sent(kind),
+        Err(send_err) => {
+            tracing::warn!(
+                peer = %to.short_hex(),
+                ?kind,
+                error = ?send_err,
+                "tree runner: dropped AEM frame on send",
+            );
+            metrics.inc_inter_peer_frame_send_failed(kind);
+        }
     }
 }
 

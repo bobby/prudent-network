@@ -223,6 +223,19 @@ pub struct MeshMetrics {
     inter_peer_frame_aem_negentropy_received: AtomicU64,
     /// Outbound AEM Negentropy v1 frames (Phase 3F, ADR-0066).
     inter_peer_frame_aem_negentropy_sent: AtomicU64,
+    /// L11 / L28 (ADR-0070 review followup): per-kind send-failure
+    /// counters. Increment exactly once per `PeerDelivery::send_frame`
+    /// error return (UnknownPeer / Backpressure / TransportSpecific).
+    /// Reason discrimination is recoverable from the `tracing::warn!`
+    /// log payload at the call site; this counter exists so operators
+    /// don't have to detect failures via the `sent - received`
+    /// differential (the L28 anti-pattern).
+    inter_peer_frame_root_announcement_send_failed: AtomicU64,
+    inter_peer_frame_peer_advertisement_send_failed: AtomicU64,
+    inter_peer_frame_data_send_failed: AtomicU64,
+    inter_peer_frame_revocation_mutation_send_failed: AtomicU64,
+    inter_peer_frame_aem_pinsketch_send_failed: AtomicU64,
+    inter_peer_frame_aem_negentropy_send_failed: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -606,6 +619,23 @@ impl MeshMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// L11 / L28: bump the per-kind send-failure counter. Called by
+    /// the runner on every `PeerDelivery::send_frame` `Err` return —
+    /// closes the silent-drop gap the ADR-0070 review surfaced
+    /// (operators previously had to derive failures from a `sent`
+    /// vs `received` differential, which is the L28 anti-pattern).
+    pub fn inc_inter_peer_frame_send_failed(&self, kind: FrameKind) {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_send_failed,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_send_failed,
+            FrameKind::Data => &self.inter_peer_frame_data_send_failed,
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_quic_endpoint_rebind(&self) {
         self.quic_endpoint_rebinds.fetch_add(1, Ordering::Relaxed);
     }
@@ -816,6 +846,17 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
+        };
+        counter.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_send_failed_total(&self, kind: FrameKind) -> u64 {
+        let counter = match kind {
+            FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_send_failed,
+            FrameKind::PeerAdvertisement => &self.inter_peer_frame_peer_advertisement_send_failed,
+            FrameKind::Data => &self.inter_peer_frame_data_send_failed,
+            FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
+            FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
+            FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
         };
         counter.load(Ordering::Relaxed)
     }

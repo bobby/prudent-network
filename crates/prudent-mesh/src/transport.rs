@@ -24,6 +24,7 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use thiserror::Error;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use prudent_core::PubkeyThumbprint;
 
@@ -225,10 +226,11 @@ where
 }
 
 /// Blanket impl so any `Arc<T>` where `T: PeerDelivery<F> + ?Sized`
-/// itself implements the trait. Lets call sites that hold
-/// `Arc<dyn PeerDelivery<F>>` pass `&handle` where `&dyn
-/// PeerDelivery<F>` is expected, instead of having to write
-/// `handle.as_ref()` everywhere.
+/// itself implements the trait. Required (not merely convenient):
+/// Rust's auto-deref `&Arc<T>` → `&T` only fires for `T: Sized`, so
+/// `&Arc<dyn PeerDelivery<F>>` does NOT coerce to
+/// `&dyn PeerDelivery<F>` on its own — this impl is what lets call
+/// sites pass `&handle` where `&dyn PeerDelivery<F>` is expected.
 impl<F, T> PeerDelivery<F> for Arc<T>
 where
     F: Clone + Send + Sync + 'static,
@@ -286,7 +288,13 @@ where
                 frame,
             }) {
                 Ok(()) => Ok(()),
-                Err(_) => Err(DeliveryError::Backpressure { peer }),
+                // `Closed` means the receiver dropped — semantically
+                // the peer is no longer connected, so surface it as
+                // `UnknownPeer` rather than collapsing it into the
+                // capacity-shaped `Backpressure` bucket. Keeps the
+                // discriminated counter on the call site honest.
+                Err(TrySendError::Closed(_)) => Err(DeliveryError::UnknownPeer { peer }),
+                Err(TrySendError::Full(_)) => Err(DeliveryError::Backpressure { peer }),
             },
             None => Err(DeliveryError::UnknownPeer { peer }),
         }

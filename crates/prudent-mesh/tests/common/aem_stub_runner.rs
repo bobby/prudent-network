@@ -387,7 +387,7 @@ async fn handle_event(
                     // about us and our other peers.
                     let members: Vec<PubkeyThumbprint> = s.membership.iter().copied().collect();
                     let reply = AemFrame::MembershipList(members);
-                    send_frame(from, reply, delivery, self_thumb);
+                    send_frame(from, reply, delivery);
                 }
                 AemFrame::Negentropy(bytes) => {
                     let out = s.engine.step(
@@ -405,7 +405,7 @@ async fn handle_event(
                         let result = s.negentropy.step_inbound(&peer_state, &bytes);
                         match result {
                             ReconcilerStep::Continue { reply } => {
-                                send_frame(from, AemFrame::Negentropy(reply), delivery, self_thumb);
+                                send_frame(from, AemFrame::Negentropy(reply), delivery);
                             }
                             ReconcilerStep::Done => {
                                 let _ = s.engine.force_complete_cycle(from, now);
@@ -446,16 +446,11 @@ async fn handle_engine_output(
             };
             // Send PinSketch primary frame.
             let sketch = s.pin_sketch.initiate(&peer_state);
-            send_frame(peer, AemFrame::PinSketch(sketch), delivery, s.self_thumb);
+            send_frame(peer, AemFrame::PinSketch(sketch), delivery);
             // Fallback: also send full membership list so convergence
             // is guaranteed even when diff extraction is not yet wired.
             let members: Vec<PubkeyThumbprint> = s.membership.iter().copied().collect();
-            send_frame(
-                peer,
-                AemFrame::MembershipList(members),
-                delivery,
-                s.self_thumb,
-            );
+            send_frame(peer, AemFrame::MembershipList(members), delivery);
             // Complete the cycle so the engine transitions back to Idle.
             let _ = s.engine.force_complete_cycle(peer, now);
             let _ = snapshot_tx.send(s.snapshot());
@@ -466,7 +461,7 @@ async fn handle_engine_output(
                 None => return,
             };
             let frame = s.negentropy.initiate(&peer_state);
-            send_frame(peer, AemFrame::Negentropy(frame), delivery, s.self_thumb);
+            send_frame(peer, AemFrame::Negentropy(frame), delivery);
         }
         AemOutput::CycleCompleted { .. } => {
             let _ = snapshot_tx.send(s.snapshot());
@@ -476,7 +471,7 @@ async fn handle_engine_output(
             // `TreeRunner` wires this via `observe_peer_demerit` +
             // `aem_peer_demerited_total`. This sim-only stub runner
             // mirrors the trace shape — the metric counter lives on
-            // the production `MeshMetrics` delivery, which
+            // the production `MeshMetrics` registry, which
             // `AemStubRunner` does not embed. Tests that need to
             // observe AEM demerit signals use the production runner
             // (see `tests/aem_peer_disconnect.rs`).
@@ -504,12 +499,7 @@ async fn handle_engine_output(
 // Helpers
 // ------------------------------------------------------------------
 
-fn send_frame(
-    peer: PubkeyThumbprint,
-    frame: AemFrame,
-    delivery: &Arc<dyn PeerDelivery<AemFrame>>,
-    _self_thumb: PubkeyThumbprint,
-) {
+fn send_frame(peer: PubkeyThumbprint, frame: AemFrame, delivery: &Arc<dyn PeerDelivery<AemFrame>>) {
     // ADR-0070: `from` is no longer set at the call site — the
     // PeerDelivery impl knows the local identity via construction.
     let _ = delivery.send_frame(peer, frame);
