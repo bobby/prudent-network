@@ -40,6 +40,8 @@ use prudent_core::identity::{
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls13_signature, CryptoProvider};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::DistinguishedName;
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use thiserror::Error;
 use x509_cert::Certificate;
@@ -426,6 +428,79 @@ impl ServerCertVerifier for HybridCertVerifier {
     }
 }
 
+/// Symmetric mTLS — the server side of an inbound connection runs the
+/// same L15 + delegation-sig validation against the client's
+/// hybrid cert that the client side ran against the server's.
+///
+/// Required for `crate::daemon::runtime::accept_loop` to recover the
+/// connecting peer's `PubkeyThumbprint` via
+/// `quinn::Connection::peer_identity()`. Without `with_client_cert_
+/// verifier(...)` on the server config, peer_identity() returns None
+/// on the server-side connection and the accept loop has no L15
+/// identity to key the peer with.
+///
+/// Both `offer_client_auth()` and `client_auth_mandatory()` return
+/// `true`: prudent-mesh peers MUST present an L15-bound hybrid cert
+/// (no anonymous clients). `root_hint_subjects()` returns the empty
+/// slice because every cert is self-signed against the L15-bound
+/// identity — there is no CA root list to advertise.
+impl ClientCertVerifier for HybridCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        // Self-signed certs — no CA root subjects to hint.
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        // Identical validation to `verify_server_cert`: same hybrid
+        // cert structure, same L15 binding, same delegation-sig
+        // verify, same trust-mode gate.
+        self.verify_server_cert_inner(end_entity, now.as_secs())?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::PeerIncompatible(
+            rustls::PeerIncompatible::Tls12NotOfferedOrEnabled,
+        ))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ED25519]
+    }
+}
+
 /// Extract the long-term [`PubkeyThumbprint`] from a peer's already-
 /// verified X.509 cert.
 ///
@@ -781,12 +856,18 @@ mod tests {
             .expect("cert at exact not_after boundary must still be valid");
     }
 
-    /// Sanity: `supported_verify_schemes` includes ED25519.
+    /// Sanity: `supported_verify_schemes` includes ED25519 on both
+    /// the `ServerCertVerifier` and `ClientCertVerifier` impls
+    /// (3-D.3a.2.5: mTLS — both directions implemented).
     #[test]
     fn supported_verify_schemes_includes_ed25519() {
         let gid = NetworkGid::new([0u8; 5]);
         let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
-        let schemes = verifier.supported_verify_schemes();
-        assert!(schemes.contains(&SignatureScheme::ED25519));
+        let server_schemes =
+            <HybridCertVerifier as ServerCertVerifier>::supported_verify_schemes(&verifier);
+        assert!(server_schemes.contains(&SignatureScheme::ED25519));
+        let client_schemes =
+            <HybridCertVerifier as ClientCertVerifier>::supported_verify_schemes(&verifier);
+        assert!(client_schemes.contains(&SignatureScheme::ED25519));
     }
 }

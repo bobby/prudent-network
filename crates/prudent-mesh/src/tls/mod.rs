@@ -88,32 +88,51 @@ pub fn provider_hybrid_only() -> Arc<CryptoProvider> {
 }
 
 /// Build a TLS 1.3-only `ClientConfig` using the hybrid-KEX-only
-/// provider plus a caller-supplied `ServerCertVerifier`.
+/// provider plus a caller-supplied `ServerCertVerifier` AND the
+/// client's own L15-bound hybrid cert chain + key.
 ///
-/// Application-layer admission-credential presentation (via TLS
-/// Encrypted Extensions or an early QUIC stream, per
-/// `MESH_ROUTING §7`) is the authentication boundary, not mTLS — so
-/// the config disables client auth.
+/// **mTLS as of 3-D.3a.2.5.** The client presents its hybrid cert so
+/// the server can recover the connecting peer's L15
+/// [`prudent_core::identity::PubkeyThumbprint`] via
+/// `quinn::Connection::peer_identity()` (consumed by
+/// `crate::daemon::runtime::accept_loop`). Earlier drafts of this
+/// module disabled client auth on the rationale that admission-
+/// credential exchange happens post-handshake; that left the
+/// server-side accept path with no peer identity to key on.
+/// Application-layer VC negotiation still runs (Phase 3A, ADR-0059)
+/// — mTLS establishes the L15 *connection* identity; VC negotiation
+/// adds the *admission* claim on top.
 pub fn client_config_with_verifier(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<ClientConfig, TlsConfigError> {
     let cfg = ClientConfig::builder_with_provider(provider_hybrid_only())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+        .with_client_auth_cert(cert_chain, key)?;
     Ok(cfg)
 }
 
 /// Build a TLS 1.3-only `ServerConfig` using the hybrid-KEX-only
-/// provider plus a single end-entity cert chain + private key.
+/// provider plus a caller-supplied `ClientCertVerifier` AND a single
+/// end-entity cert chain + private key.
+///
+/// **mTLS as of 3-D.3a.2.5.** Server requires + verifies client
+/// certs against the same prudent-mesh hybrid cert verifier the
+/// client side uses, recovering the connecting peer's L15 identity
+/// for `quinn::Connection::peer_identity()` consumption by the
+/// accept loop. Both `offer_client_auth()` and
+/// `client_auth_mandatory()` on the verifier are `true`.
 pub fn server_config_with_cert(
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, TlsConfigError> {
     let cfg = ServerConfig::builder_with_provider(provider_hybrid_only())
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_no_client_auth()
+        .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, key)?;
     Ok(cfg)
 }
@@ -198,19 +217,31 @@ mod tests {
     #[test]
     fn hybrid_handshake_with_real_cert_succeeds() {
         let gid = NetworkGid::new([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
-        let (bundle, _) = build_bundle([0x42; 32], [0x33; 32], gid);
-
-        let server_config = server_config_with_cert(
-            vec![bundle.cert.clone()],
-            bundle.tls_private_key.clone_key(),
-        )
-        .unwrap();
+        let (server_bundle, _) = build_bundle([0x42; 32], [0x33; 32], gid);
+        // mTLS (3-D.3a.2.5): client also presents an L15-bound cert.
+        let (client_bundle, _) = build_bundle([0x43; 32], [0x34; 32], gid);
 
         let verifier = Arc::new(HybridCertVerifier::with_owned_mode(
             gid,
             TrustMode::TofuOpen,
         ));
-        let client_config = client_config_with_verifier(verifier).unwrap();
+
+        let server_config = server_config_with_cert(
+            Arc::clone(&verifier) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
+            vec![server_bundle.cert.clone()],
+            server_bundle.tls_private_key.clone_key(),
+        )
+        .unwrap();
+
+        let client_config = client_config_with_verifier(
+            verifier as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+            vec![client_bundle.cert.clone()],
+            client_bundle.tls_private_key.clone_key(),
+        )
+        .unwrap();
+        // Re-bind bundle so the existing post-handshake assertions
+        // still reference the server's bundle (server name etc.).
+        let bundle = server_bundle;
 
         let server_name: ServerName<'static> = bundle.ipv6_address_as_server_name();
         let mut client = ClientConnection::new(Arc::new(client_config), server_name).unwrap();
@@ -233,25 +264,32 @@ mod tests {
         let gid = NetworkGid::new([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
         let (bundle, _) = build_bundle([0x42; 32], [0x33; 32], gid);
 
+        let verifier = Arc::new(HybridCertVerifier::with_owned_mode(
+            gid,
+            TrustMode::TofuOpen,
+        ));
+
         let server_config = server_config_with_cert(
+            Arc::clone(&verifier) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
             vec![bundle.cert.clone()],
             bundle.tls_private_key.clone_key(),
         )
         .unwrap();
 
         // Client: build a non-prudent-mesh client config that offers
-        // only classical X25519.
+        // only classical X25519. The handshake never reaches the
+        // server-side ClientCertVerifier — the KEX-group mismatch
+        // aborts the handshake before any cert exchange — so no
+        // client cert is needed here.
         let mut provider: CryptoProvider = aws_lc_rs::default_provider();
         provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
-        let verifier = Arc::new(HybridCertVerifier::with_owned_mode(
-            gid,
-            TrustMode::TofuOpen,
-        ));
         let client_config = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
+            .with_custom_certificate_verifier(
+                verifier as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+            )
             .with_no_client_auth();
 
         let server_name: ServerName<'static> = bundle.ipv6_address_as_server_name();

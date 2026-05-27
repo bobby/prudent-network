@@ -88,30 +88,12 @@ async fn next_event(
 }
 
 /// End-to-end PeerUp → Frame → PeerDown roundtrip on a real
-/// loopback hybrid handshake.
-///
-/// **Ignored pending mTLS work.** The current TLS config calls
-/// `with_no_client_auth()` on both `server_config_with_cert` and
-/// `client_config_with_verifier` (see `tls/mod.rs`). On the server
-/// side of an inbound connection this makes `quinn::Connection::
-/// peer_identity()` return `None`, so `PeerConnection::
-/// peer_thumbprint()` cannot recover the client's L15 identity and
-/// `accept_loop::handle_accepted_connection` drops the connection
-/// with `DaemonError::AcceptPeerIdentity(PeerIdentityMissing)`.
-///
-/// The fix is to convert the prudent-mesh QUIC layer to mTLS:
-/// `HybridCertVerifier` implementing `ClientCertVerifier` in
-/// addition to its existing `ServerCertVerifier`, server config
-/// using `with_client_cert_verifier`, client config using
-/// `with_client_auth_cert`. That work is non-trivial (touches
-/// ADR-0051's TLS server/client config shapes + every existing
-/// PeerEndpoint test fixture) so it lands as its own sub-batch
-/// rather than being smuggled into 3-D.3a.2.
-///
-/// Until then this test demonstrates the shape of the contract +
-/// the test fixture so the mTLS sub-batch can flip the `#[ignore]`
-/// and assert the same surface.
-#[ignore = "requires mTLS — server cannot extract client's L15 thumbprint with current with_no_client_auth() TLS config"]
+/// loopback hybrid handshake. mTLS in place (3-D.3a.2.5): the
+/// client presents its L15-bound cert and the server's
+/// `ClientCertVerifier` (the same `HybridCertVerifier`) validates
+/// it, so `quinn::Connection::peer_identity()` returns the
+/// client's chain on the server side and
+/// `PeerConnection::peer_thumbprint()` recovers the L15 thumbprint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     let server = build_endpoint([0x71; 32], [0x72; 32]);

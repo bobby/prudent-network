@@ -81,32 +81,43 @@ impl PeerEndpoint {
         trust_mode: TrustMode,
         metrics: Arc<MeshMetrics>,
     ) -> Result<Self, QuicError> {
-        let cert_chain = vec![cert_bundle.cert.clone()];
-        let tls_private_key = cert_bundle.tls_private_key.clone_key();
-
-        // Server-side rustls config → QuicServerConfig → quinn ServerConfig.
-        let rustls_server = server_config_with_cert(cert_chain, tls_private_key)?;
-        let quic_server = QuicServerConfig::try_from(rustls_server)
-            .map_err(|_| QuicError::NoInitialCipherSuite)?;
-        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-
-        let mut endpoint = Endpoint::server(server_cfg, bind_addr)?;
-
         // Phase 3E (ADR-0063): the trust-mode cell is owned by the
         // endpoint and shared with the HybridCertVerifier so a runner-
         // initiated swap reaches both the TLS verifier path and the
         // post-handshake `vc_negotiate` path through a single store.
         let trust_mode: TrustModeHandle = Arc::new(ArcSwap::from_pointee(trust_mode));
 
-        // Client-side rustls config → QuicClientConfig → quinn ClientConfig.
-        // The client uses the same hybrid cert verifier the server presents
-        // through; this is symmetric (both ends present hybrid certs and
-        // both ends run the same verifier).
+        // One verifier serves both directions (3-D.3a.2.5 mTLS).
+        // ClientCertVerifier (server-side: verify inbound peer's cert)
+        // and ServerCertVerifier (client-side: verify outbound peer's
+        // cert) are both implemented on HybridCertVerifier and run
+        // the same `verify_server_cert_inner` against the four-pubkey
+        // L15 binding + delegation signature.
         let verifier = Arc::new(HybridCertVerifier::new(
             network_gid,
             Arc::clone(&trust_mode),
         ));
-        let rustls_client = client_config_with_verifier(verifier)?;
+
+        // Server-side rustls config: present this node's cert AND
+        // require + verify the peer's cert (mTLS).
+        let rustls_server = server_config_with_cert(
+            Arc::clone(&verifier) as Arc<dyn rustls::server::danger::ClientCertVerifier>,
+            vec![cert_bundle.cert.clone()],
+            cert_bundle.tls_private_key.clone_key(),
+        )?;
+        let quic_server = QuicServerConfig::try_from(rustls_server)
+            .map_err(|_| QuicError::NoInitialCipherSuite)?;
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+
+        let mut endpoint = Endpoint::server(server_cfg, bind_addr)?;
+
+        // Client-side rustls config: verify the server's cert AND
+        // present this node's own cert (mTLS).
+        let rustls_client = client_config_with_verifier(
+            verifier as Arc<dyn rustls::client::danger::ServerCertVerifier>,
+            vec![cert_bundle.cert.clone()],
+            cert_bundle.tls_private_key.clone_key(),
+        )?;
         let quic_client = QuicClientConfig::try_from(Arc::new(rustls_client))
             .map_err(|_| QuicError::NoInitialCipherSuite)?;
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
