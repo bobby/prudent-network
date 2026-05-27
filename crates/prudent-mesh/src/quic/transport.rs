@@ -166,6 +166,29 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send a `RevocationMutation` frame (Phase 3B, ADR-0060).
+    ///
+    /// `body` is the dCBOR-encoded mutation body — the runner forwards
+    /// the raw bytes verbatim so per-peer fan-out doesn't re-encode.
+    /// The framing layer treats `body` as opaque; receivers re-decode
+    /// before verifying the mutation against the admission verifier.
+    ///
+    /// Added in 3-D.3a.1: the receive path
+    /// ([`ReceivedFrame::RevocationMutation`]) shipped in Phase 3B but
+    /// the matching send method was never added, leaving the runner's
+    /// `delivery.send_frame(p, RoutingFrame::RevMut(_))` call site
+    /// without a production transport. This method closes that gap.
+    pub fn send_revocation_mutation(&self, body: &[u8]) -> Result<(), QuicError> {
+        let framed = prudent_core::routing::framing::encode_revocation_mutation_frame(body)?;
+        self.connection
+            .send_datagram(Bytes::from(framed))
+            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
+        self.endpoint
+            .metrics()
+            .inc_inter_peer_frame_sent(FrameKind::RevocationMutation);
+        Ok(())
+    }
+
     /// Run the post-handshake VC negotiation protocol (Phase 3A, ADR-0059).
     ///
     /// Called immediately after a TLS handshake completes when the endpoint's

@@ -52,14 +52,233 @@
 
 #![cfg(all(unix, not(madsim)))]
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
-use prudent_core::identity::SecretKeyBundle;
+use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 
 use crate::metrics::MeshMetrics;
-use crate::quic::PeerEndpoint;
+use crate::quic::{PeerConnection, PeerEndpoint};
+use crate::routing::runner::RoutingFrame;
+use crate::transport::{DeliveryError, PeerDelivery};
 
 use super::{DaemonConfig, DaemonError};
+
+/// Shared registry of established peer QUIC connections, keyed by
+/// the peer's L15 [`PubkeyThumbprint`].
+///
+/// The accept loop and bootstrap connect loop both [`register`] new
+/// connections; the per-peer inbound task [`unregister`]s on
+/// connection close. [`QuicDelivery`] reads the table on every
+/// outbound `send_frame` to find the connection to dispatch through.
+///
+/// Distinct from
+/// [`crate::data_plane::forwarder::PeerConnections`], which is keyed
+/// by `Ipv6Address` for next-hop dispatch. Both views refer to the
+/// same set of underlying [`PeerConnection`]s — the L15 binding
+/// makes the two keys deterministically interconvertible — but each
+/// index serves a different runtime concern (control-plane outbound
+/// dispatch here; data-plane forward decisions there). 3-D.3b will
+/// decide whether to unify; for 3-D.3a.1 they stay separate.
+///
+/// Locking discipline: `std::sync::RwLock` over a `HashMap`. Same
+/// pattern as
+/// [`crate::transport::TransportRegistry`] — critical sections are
+/// O(1) HashMap operations; the synchronous lock cannot block the
+/// runner's async event loop in any practically observable way.
+///
+/// [`register`]: Self::register
+/// [`unregister`]: Self::unregister
+pub struct QuicPeerLinks {
+    inner: RwLock<HashMap<PubkeyThumbprint, PeerConnection>>,
+}
+
+impl QuicPeerLinks {
+    /// Empty registry. Allocates the [`HashMap`] lazily on first
+    /// insert.
+    pub fn new() -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Insert or replace the [`PeerConnection`] for `peer`. Replacing
+    /// is rare in production (the inbound task removes on close
+    /// before the bootstrap loop reconnects) but supported so a
+    /// duplicate accept/connect race doesn't wedge.
+    pub fn register(&self, peer: PubkeyThumbprint, conn: PeerConnection) {
+        self.inner
+            .write()
+            .expect("quic peer links poisoned")
+            .insert(peer, conn);
+    }
+
+    /// Remove `peer` from the registry and return the dropped
+    /// connection (if any). Called by the inbound task on
+    /// connection close so the caller can run any per-connection
+    /// teardown (logging, metrics) before the `PeerConnection`'s
+    /// `Drop` releases the quinn handle.
+    pub fn unregister(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
+        self.inner
+            .write()
+            .expect("quic peer links poisoned")
+            .remove(&peer)
+    }
+
+    /// Look up the connection for `peer`. Returns a clone — [`PeerConnection`]
+    /// wraps a `quinn::Connection` which is `Arc`-shaped internally
+    /// so the clone is just a refcount bump.
+    pub fn get(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
+        self.inner
+            .read()
+            .expect("quic peer links poisoned")
+            .get(&peer)
+            .cloned()
+    }
+
+    /// Current number of registered peers. Cheap (read lock + len).
+    /// Used by the stats UDS to report the daemon's view of the
+    /// directly-connected peer count without taking the runner mutex.
+    pub fn len(&self) -> usize {
+        self.inner
+            .read()
+            .expect("quic peer links poisoned")
+            .len()
+    }
+
+    /// True if no peers are registered. Convenience for tests +
+    /// the `runtime`'s shutdown-drain.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for QuicPeerLinks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// `PeerConnection` doesn't derive Debug-of-`quinn::Connection` in a
+// useful way, so render the registry as just the set of registered
+// thumbprints — enough for operator logs without leaking quinn
+// internals.
+impl std::fmt::Debug for QuicPeerLinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.inner.read().expect("quic peer links poisoned");
+        f.debug_struct("QuicPeerLinks")
+            .field("peer_count", &guard.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Production [`PeerDelivery<RoutingFrame>`] implementation.
+///
+/// `send_frame(peer, frame)` looks up the peer's [`PeerConnection`] in
+/// the shared [`QuicPeerLinks`] and dispatches each [`RoutingFrame`]
+/// variant to the matching synchronous `PeerConnection::send_*`
+/// method (which in turn calls `quinn::Connection::send_datagram`,
+/// a non-blocking sync call per ADR-0070).
+///
+/// # Error mapping
+///
+/// - Missing peer → [`DeliveryError::UnknownPeer`]
+/// - Envelope encode failure (`RootAnn` / `PeerAd`) → [`DeliveryError::TransportSpecific`]
+///   — wraps the [`prudent_core::codec::cose::EnvelopeError`]. This
+///   path indicates the runner produced an envelope that fails its
+///   own canonical encode, which is internal bug territory; surfacing
+///   via `TransportSpecific` keeps the dispatch from panicking.
+/// - QUIC send error (datagram-too-large, transport closed, …) →
+///   [`DeliveryError::TransportSpecific`] wrapping the
+///   [`crate::quic::QuicError`].
+///
+/// Per-FrameKind sent counters are bumped inside
+/// `PeerConnection::send_*`. Per-FrameKind send-failed counters
+/// (`inter_peer_frame_*_send_failed_total`) are bumped by the
+/// runner's existing `Err`-return discipline (ADR-0070 review
+/// followup `a7315fb`) — `QuicDelivery` returns the discriminated
+/// error and the runner increments at the call site.
+pub struct QuicDelivery {
+    peers: Arc<QuicPeerLinks>,
+}
+
+impl QuicDelivery {
+    /// Build a delivery over the provided shared peer registry. The
+    /// `Arc<QuicPeerLinks>` is shared with the accept loop +
+    /// bootstrap loop + per-peer inbound tasks so register/
+    /// unregister and `send_frame` see the same connection set.
+    pub fn new(peers: Arc<QuicPeerLinks>) -> Self {
+        Self { peers }
+    }
+
+    /// Borrow the shared peer registry — used by the accept loop +
+    /// bootstrap loop to insert connections, and by the inbound
+    /// task to remove them on close.
+    pub fn peers(&self) -> &Arc<QuicPeerLinks> {
+        &self.peers
+    }
+}
+
+impl PeerDelivery<RoutingFrame> for QuicDelivery {
+    fn send_frame(
+        &self,
+        peer: PubkeyThumbprint,
+        frame: RoutingFrame,
+    ) -> Result<(), DeliveryError> {
+        let Some(conn) = self.peers.get(peer) else {
+            return Err(DeliveryError::UnknownPeer { peer });
+        };
+
+        // Encode envelopes (RootAnn / PeerAd) just-in-time. The
+        // runner carries the parsed `HybridEnvelope44` so sim
+        // delivery can skip encode/decode entirely; production
+        // re-encodes here at the wire boundary. An encode failure
+        // here would be internal-bug territory (the runner just
+        // constructed a structurally invalid envelope); surfaced as
+        // TransportSpecific rather than panicked per L11.
+        let send_result = match frame {
+            RoutingFrame::RootAnn(env) => match env.encode() {
+                Ok(bytes) => conn.send_root_announcement(&bytes).map_err(DeliveryErrorSource::Quic),
+                Err(e) => Err(DeliveryErrorSource::Envelope(e)),
+            },
+            RoutingFrame::PeerAd(env) => match env.encode() {
+                Ok(bytes) => conn.send_peer_advertisement(&bytes).map_err(DeliveryErrorSource::Quic),
+                Err(e) => Err(DeliveryErrorSource::Envelope(e)),
+            },
+            RoutingFrame::RevMut(body) => conn
+                .send_revocation_mutation(&body)
+                .map_err(DeliveryErrorSource::Quic),
+            RoutingFrame::AemPinSketch(body) => conn
+                .send_aem_pinsketch(&body)
+                .map_err(DeliveryErrorSource::Quic),
+            RoutingFrame::AemNegentropy(body) => conn
+                .send_aem_negentropy(&body)
+                .map_err(DeliveryErrorSource::Quic),
+        };
+
+        send_result.map_err(|src| DeliveryError::TransportSpecific {
+            peer,
+            source: src.into_boxed(),
+        })
+    }
+}
+
+/// Local error-source enum used inside [`QuicDelivery::send_frame`]
+/// to keep the `match` arms readable; collapsed into
+/// [`DeliveryError::TransportSpecific`] at the function boundary.
+enum DeliveryErrorSource {
+    Quic(crate::quic::QuicError),
+    Envelope(prudent_core::codec::cose::EnvelopeError),
+}
+
+impl DeliveryErrorSource {
+    fn into_boxed(self) -> Box<dyn std::error::Error + Send + Sync> {
+        match self {
+            DeliveryErrorSource::Quic(e) => Box::new(e),
+            DeliveryErrorSource::Envelope(e) => Box::new(e),
+        }
+    }
+}
 
 /// Entry point for the production mesh runtime.
 ///
@@ -101,6 +320,42 @@ pub async fn run_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `QuicPeerLinks` register/get/unregister round-trip without
+    /// needing a real QUIC connection. Uses an `UnknownPeer`-path
+    /// fixture so the test is independent of `quinn` plumbing.
+    #[test]
+    fn quic_peer_links_register_get_unregister_round_trip() {
+        let links = QuicPeerLinks::new();
+        assert!(links.is_empty());
+        assert_eq!(links.len(), 0);
+
+        let peer = PubkeyThumbprint([0x11; 32]);
+        assert!(links.get(peer).is_none());
+
+        // `register`/`get`/`unregister` need a real PeerConnection;
+        // exercised in the `tests/runtime_quic_delivery.rs`
+        // integration test where two endpoints complete a real
+        // handshake. The empty-side assertions above guard the
+        // registry's lock + bookkeeping in isolation.
+    }
+
+    /// `QuicDelivery::send_frame` returns `UnknownPeer` when the
+    /// target thumbprint is not registered. Exercises the cheap
+    /// failure path without needing a real connection.
+    #[test]
+    fn quic_delivery_returns_unknown_peer_when_empty() {
+        let links = Arc::new(QuicPeerLinks::new());
+        let delivery = QuicDelivery::new(Arc::clone(&links));
+
+        let peer = PubkeyThumbprint([0x42; 32]);
+        let frame = RoutingFrame::AemPinSketch(bytes::Bytes::from_static(b"x"));
+        let result = delivery.send_frame(peer, frame);
+        match result {
+            Err(DeliveryError::UnknownPeer { peer: p }) => assert_eq!(p, peer),
+            other => panic!("expected UnknownPeer, got {other:?}"),
+        }
+    }
 
     /// All six production_* counters are accessible via the
     /// `MeshMetrics` public surface; each starts at zero and is

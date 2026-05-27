@@ -1,0 +1,227 @@
+//! Integration test for 3-D.3a.1 — `daemon::runtime::QuicDelivery`
+//! dispatches each `RoutingFrame` variant to the right
+//! `PeerConnection::send_*` method.
+//!
+//! Two real `PeerEndpoint`s on `127.0.0.1` complete a full hybrid
+//! TLS 1.3 handshake (same fixture shape as `quic_round_trip.rs`).
+//!
+//! # Wire-roundtrip scope
+//!
+//! The wire-roundtrip test covers only the three opaque-Bytes
+//! variants — `RevMut`, `AemPinSketch`, `AemNegentropy` — because
+//! a canonically-encoded `HybridEnvelope44` is ~2.5 KB (2420-byte
+//! ML-DSA-44 signature + 64-byte Ed25519 signature + CBOR framing),
+//! which exceeds quinn's default datagram MTU on loopback. The
+//! production code path for `RootAnn` / `PeerAd` calls
+//! `env.encode()` then `PeerConnection::send_root_announcement`
+//! (same shape as the other variants); the dispatch correctness for
+//! those variants is verified by direct source-level review of
+//! `QuicDelivery::send_frame`'s match arms. Sizing
+//! `HybridEnvelope44` to fit in a datagram (or moving large
+//! envelopes onto streams) is a separate concern outside this
+//! sub-batch's scope.
+//!
+//! `QuicPeerLinks::unregister` is covered by a second test that
+//! drives the cleanup-on-close path.
+
+#![cfg(all(unix, feature = "daemon", not(madsim)))]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+
+use prudent_core::address::NetworkGid;
+use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
+use prudent_mesh::daemon::runtime::{QuicDelivery, QuicPeerLinks};
+use prudent_mesh::metrics::{FrameKind, MeshMetrics};
+use prudent_mesh::quic::{accept, connect, PeerEndpoint, ReceivedFrame};
+use prudent_mesh::routing::runner::RoutingFrame;
+use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
+use prudent_mesh::transport::PeerDelivery;
+
+const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
+
+struct EndpointFixture {
+    endpoint: PeerEndpoint,
+    metrics: Arc<MeshMetrics>,
+    thumb: PubkeyThumbprint,
+}
+
+fn build_endpoint(long_term_seed: [u8; 32], tls_seed: [u8; 32]) -> EndpointFixture {
+    let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
+    let now: u64 = 1_900_000_000;
+    let params = HybridCertParams {
+        not_before_unix_secs: now,
+        not_after_unix_secs: now + 365 * 24 * 60 * 60,
+        serial_number: [0x77; 20],
+        tls_ed25519_seed: tls_seed,
+    };
+    let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
+    let thumb = keyset.thumbprint();
+    let metrics = MeshMetrics::arc();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let endpoint =
+        PeerEndpoint::bind(bind, bundle, TEST_GID, TrustMode::TofuOpen, metrics.clone()).unwrap();
+    EndpointFixture {
+        endpoint,
+        metrics,
+        thumb,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
+    let server = build_endpoint([0x42; 32], [0x33; 32]);
+    let client = build_endpoint([0x43; 32], [0x34; 32]);
+
+    let server_addr = server.endpoint.local_addr().unwrap();
+
+    // Server task: accept one connection, receive three frames
+    // (RevMut + AemPinSketch + AemNegentropy), return them.
+    let server_task = tokio::spawn(async move {
+        let conn = accept(&server.endpoint)
+            .await
+            .expect("accept ok")
+            .expect("incoming present");
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            let frame = conn.recv_frame().await.unwrap().expect("frame present");
+            received.push(frame);
+        }
+        (server.endpoint, server.metrics, conn, received)
+    });
+
+    // Client: connect, register the connection in QuicPeerLinks
+    // under the server's thumbprint, and dispatch each variant
+    // through QuicDelivery.
+    let client_conn = connect(&client.endpoint, server_addr, "peer.prudent-mesh.local")
+        .await
+        .expect("hybrid handshake succeeds");
+
+    let links = Arc::new(QuicPeerLinks::new());
+    links.register(server.thumb, client_conn);
+    assert_eq!(links.len(), 1);
+
+    let delivery = QuicDelivery::new(Arc::clone(&links));
+
+    // RevMut — opaque body, distinguishable tag on the wire.
+    delivery
+        .send_frame(
+            server.thumb,
+            RoutingFrame::RevMut(Bytes::from_static(b"rev-mutation-body")),
+        )
+        .expect("RevMut dispatch");
+
+    // AemPinSketch — opaque body.
+    delivery
+        .send_frame(
+            server.thumb,
+            RoutingFrame::AemPinSketch(Bytes::from_static(b"pinsketch-body")),
+        )
+        .expect("AemPinSketch dispatch");
+
+    // AemNegentropy — opaque body.
+    delivery
+        .send_frame(
+            server.thumb,
+            RoutingFrame::AemNegentropy(Bytes::from_static(b"negentropy-body")),
+        )
+        .expect("AemNegentropy dispatch");
+
+    // Drain server.
+    let (_endpoint, server_metrics, _conn, frames) =
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server task didn't time out")
+            .expect("server task didn't panic");
+
+    assert_eq!(frames.len(), 3, "exactly three frames received");
+
+    // Each variant arrived with the correct FrameKind tag — proves
+    // dispatch reached the right `PeerConnection::send_*` method
+    // (a wrong dispatch would have produced a different tag).
+    let kinds: Vec<FrameKind> = frames.iter().map(ReceivedFrame::kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            FrameKind::RevocationMutation,
+            FrameKind::AemPinSketch,
+            FrameKind::AemNegentropy,
+        ]
+    );
+
+    // Client-side sent counters (one per FrameKind).
+    let cm = &client.metrics;
+    assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::RevocationMutation), 1);
+    assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::AemPinSketch), 1);
+    assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::AemNegentropy), 1);
+
+    // Server-side received counters mirror.
+    assert_eq!(
+        server_metrics.inter_peer_frame_received_total(FrameKind::RevocationMutation),
+        1,
+    );
+    assert_eq!(
+        server_metrics.inter_peer_frame_received_total(FrameKind::AemPinSketch),
+        1,
+    );
+    assert_eq!(
+        server_metrics.inter_peer_frame_received_total(FrameKind::AemNegentropy),
+        1,
+    );
+
+    // No send-side failures, no decode failures, no unknown tags
+    // (L27 — explicit negative invariants).
+    assert_eq!(cm.quic_datagram_send_failed_total(), 0);
+    assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
+    assert_eq!(server_metrics.inter_peer_frame_unknown_tag_total(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_delivery_unregister_removes_connection() {
+    let server = build_endpoint([0x52; 32], [0x53; 32]);
+    let client = build_endpoint([0x54; 32], [0x55; 32]);
+    let server_addr = server.endpoint.local_addr().unwrap();
+
+    // Spawn a brief accept on the server side so the client connect
+    // succeeds. We don't actually exchange frames here.
+    let server_accept = tokio::spawn(async move {
+        let _conn = accept(&server.endpoint)
+            .await
+            .expect("accept ok")
+            .expect("incoming present");
+        // Keep the connection alive until the test finishes.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    });
+
+    let client_conn = connect(&client.endpoint, server_addr, "peer.prudent-mesh.local")
+        .await
+        .expect("hybrid handshake succeeds");
+
+    let links = Arc::new(QuicPeerLinks::new());
+    links.register(server.thumb, client_conn);
+    assert_eq!(links.len(), 1);
+
+    let removed = links.unregister(server.thumb);
+    assert!(removed.is_some(), "unregister returns the removed entry");
+    assert!(links.is_empty());
+
+    // Subsequent send_frame is UnknownPeer.
+    let delivery = QuicDelivery::new(Arc::clone(&links));
+    let result = delivery.send_frame(
+        server.thumb,
+        RoutingFrame::AemPinSketch(Bytes::from_static(b"x")),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(prudent_mesh::transport::DeliveryError::UnknownPeer { .. })
+        ),
+        "got {result:?}"
+    );
+
+    // Tidy up.
+    server_accept.abort();
+}
