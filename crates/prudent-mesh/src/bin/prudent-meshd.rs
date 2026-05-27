@@ -120,7 +120,7 @@ fn cmd_run(config_path: &std::path::Path) -> Result<(), DaemonError> {
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
-    rt.block_on(run_daemon(cfg))
+    rt.block_on(run_daemon(config_path.to_path_buf(), cfg))
 }
 
 #[cfg(not(all(unix, not(madsim))))]

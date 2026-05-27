@@ -286,6 +286,22 @@ mod tests {
     }
 
     #[test]
+    fn any_unknown_field_is_rejected() {
+        // Schema-level guarantee, independent of the Wave-C migration
+        // target above: an arbitrary unknown field must also be
+        // rejected so a future loosening of `#[serde(deny_unknown_fields)]`
+        // on `DaemonConfigRaw` is caught here.
+        let s = r#"
+            site_root_pubkey_path = "/x/site.cbor"
+            bootstrap_list_path   = "/x/bootstrap.cbor"
+            member_vc_paths       = ["/x/v.cbor"]
+            future_knob           = true
+        "#;
+        let err = parse_config_str(s).unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
+    }
+
+    #[test]
     fn missing_required_field_is_rejected() {
         // bootstrap_list_path removed — one of the still-required fields.
         let s = r#"

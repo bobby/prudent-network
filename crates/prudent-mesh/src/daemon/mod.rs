@@ -28,7 +28,7 @@ pub mod signals;
 #[cfg(all(unix, not(madsim)))]
 pub mod stats;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use prudent_core::identity::{KeySetTyped, SecretKeyBundle};
@@ -144,15 +144,19 @@ pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
 
 /// Daemon entry point for `prudent-meshd run`. **3-D.2 scope:**
 /// loads the config + keys, builds the hybrid cert, binds the QUIC
-/// endpoint, spawns the stats UDS, then blocks on
-/// `shutdown_signal`. The `TreeRunner` spawn / accept loop /
+/// endpoint, spawns the stats UDS, then blocks on the
+/// shutdown/reload signal loop. The `TreeRunner` spawn / accept loop /
 /// connect-on-demand integration lands in 3-D.3.
+///
+/// `config_path` is the on-disk source for `cfg`; it is held so that
+/// SIGHUP can re-validate the config file itself (not just the files
+/// it references) — see [`handle_sighup_reload`].
 ///
 /// On `SIGTERM` / `SIGINT`: closes the QUIC endpoint with a clean
 /// goodbye, aborts the stats listener, runs zeroize drops, returns
 /// `Ok(())`.
 #[cfg(all(unix, not(madsim)))]
-pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
+pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), DaemonError> {
     let worker_threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -202,20 +206,36 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 
     let stats_handle = stats::spawn_stats_listener(&cfg.stats_socket, Arc::clone(&metrics))?;
 
+    // Install the SIGTERM/SIGINT/SIGHUP streams once and reuse them
+    // across loop iterations — re-creating them per iteration is
+    // wasteful and risks dropping a signal that arrives between
+    // iterations.
+    let mut signal_handles = signals::install_signal_handlers().map_err(DaemonError::Signal)?;
+
     // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP triggers
     // a sanity-check reload (Wave D) and continues. The daemon doesn't
     // do mesh work yet (3-D.3), so the body of the loop is just
     // "wait + log" — but the loop shape is what the production path
     // will use once `TreeRunner` is wired.
     let shutdown_reason = loop {
-        match signals::wait_for_signal()
-            .await
-            .map_err(DaemonError::Signal)?
-        {
+        match signal_handles.next().await {
             signals::SignalEvent::Shutdown(reason) => break reason,
             signals::SignalEvent::Reload => {
                 tracing::info!("SIGHUP received; sanity-check reload (Wave D)");
-                handle_sighup_reload(&cfg);
+                // Move the synchronous reload off the async worker.
+                // `BootstrapList::load_from_file` and the keyset/PEM
+                // reads are bounded (≤ 64 KiB list, four small PEMs)
+                // so the blocking window is tiny — but the daemon's
+                // policy is "no inline blocking I/O in async paths."
+                let path_for_reload = config_path.clone();
+                let cfg_for_reload = cfg.clone();
+                if let Err(e) = tokio::task::spawn_blocking(move || {
+                    handle_sighup_reload(&path_for_reload, &cfg_for_reload);
+                })
+                .await
+                {
+                    tracing::warn!(error = %e, "reload: spawn_blocking join failed");
+                }
                 // continue loop — daemon stays up
             }
         }
@@ -236,13 +256,21 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 /// Sanity-check reload triggered by `SIGHUP` (Wave D).
 ///
 /// Re-reads the same on-disk artifacts that [`run_daemon`] consumes at
-/// startup — config file, key set, bootstrap list — and logs each
-/// outcome. **The running endpoint is unaffected**: no certs are
-/// rebuilt, no sockets are rebound, no in-flight QUIC connections are
-/// disturbed. The point is to surface operator-introduced errors
-/// (typo'd path, corrupted CBOR, missing keyfile) loudly *before* the
-/// operator restarts the daemon and discovers the breakage the hard
-/// way.
+/// startup — the TOML config itself, the key set, and the bootstrap
+/// list — and probes the existence of the trust-anchor files. **The
+/// running endpoint is unaffected**: no certs are rebuilt, no sockets
+/// are rebound, no in-flight QUIC connections are disturbed. The
+/// point is to surface operator-introduced errors (typo'd path,
+/// over-cap field, corrupted CBOR, missing keyfile) loudly *before*
+/// the operator restarts the daemon and discovers the breakage the
+/// hard way.
+///
+/// If the config re-parse succeeds, subsequent probes use **the newly
+/// parsed config's paths** so an operator edit that points at a new
+/// bootstrap or VC file is exercised end-to-end. If the config
+/// re-parse fails, probes fall back to the in-memory config so the
+/// operator still sees the state of the files the running daemon is
+/// actually consuming.
 ///
 /// 3-D.3c will extend this to actually swap re-verified trust anchors
 /// into the running `TreeRunner` once that surface exists. Until then
@@ -252,41 +280,62 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), DaemonError> {
 /// `warn!`. Reload failure is never fatal: the daemon stays up with
 /// its existing (working) state.
 #[cfg(all(unix, not(madsim)))]
-fn handle_sighup_reload(cfg: &DaemonConfig) {
-    // 1. Re-load the key set. Catches: operator rotated keys to a
+fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
+    // 1. Re-parse + re-validate the TOML config from disk. Catches:
+    //    operator edited config.toml with a typo, added an over-cap
+    //    field, added an unknown key, removed a required field, or
+    //    changed `bootstrap_list_path` to a path that would fail
+    //    cap validation.
+    let reloaded_cfg = match validate_config(config_path) {
+        Ok(c) => {
+            tracing::info!(config = %config_path.display(), "reload: config OK");
+            Some(c)
+        }
+        Err(e) => {
+            tracing::warn!(
+                config = %config_path.display(),
+                error = %e,
+                "reload: config FAILED — next restart would refuse to start"
+            );
+            None
+        }
+    };
+    let probe_cfg: &DaemonConfig = reloaded_cfg.as_ref().unwrap_or(in_memory_cfg);
+
+    // 2. Re-load the key set. Catches: operator rotated keys to a
     //    bad PEM, removed a file, dropped mode 0600.
-    match load_keyset(&cfg.keys_dir) {
-        Ok(_) => tracing::info!(keys_dir = %cfg.keys_dir.display(), "reload: keyset OK"),
+    match load_keyset(&probe_cfg.keys_dir) {
+        Ok(_) => tracing::info!(keys_dir = %probe_cfg.keys_dir.display(), "reload: keyset OK"),
         Err(e) => tracing::warn!(
-            keys_dir = %cfg.keys_dir.display(),
+            keys_dir = %probe_cfg.keys_dir.display(),
             error = %e,
             "reload: keyset FAILED — next restart would refuse to start"
         ),
     }
 
-    // 2. Re-load the bootstrap list. Catches: operator swapped in a
+    // 3. Re-load the bootstrap list. Catches: operator swapped in a
     //    list for the wrong network, corrupted CBOR, missing file.
-    match BootstrapList::load_from_file(&cfg.bootstrap_list_path) {
+    match BootstrapList::load_from_file(&probe_cfg.bootstrap_list_path) {
         Ok(list) => tracing::info!(
             network_gid = %hex::encode(list.network_gid.as_bytes()),
             peers = list.peers.len(),
-            bootstrap_path = %cfg.bootstrap_list_path.display(),
+            bootstrap_path = %probe_cfg.bootstrap_list_path.display(),
             "reload: bootstrap list OK"
         ),
         Err(e) => tracing::warn!(
-            bootstrap_path = %cfg.bootstrap_list_path.display(),
+            bootstrap_path = %probe_cfg.bootstrap_list_path.display(),
             error = %e,
             "reload: bootstrap list FAILED — next restart would refuse to start"
         ),
     }
 
-    // 3. Existence probe on the trust-anchor files that 3-D.3c will
+    // 4. Existence probe on the trust-anchor files that 3-D.3c will
     //    actually consume. No CBOR decode here — that decoder lives in
     //    `prudent-admission` and is not yet wired into the daemon
     //    (3-D.3c work). A missing file at reload time is still a
     //    useful early warning.
-    probe_trust_anchor("site_root_pubkey", 0, &cfg.site_root_pubkey_path);
-    for (i, path) in cfg.member_vc_paths.iter().enumerate() {
+    probe_trust_anchor("site_root_pubkey", 0, &probe_cfg.site_root_pubkey_path);
+    for (i, path) in probe_cfg.member_vc_paths.iter().enumerate() {
         probe_trust_anchor("member_vc", i, path);
     }
 }

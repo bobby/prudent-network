@@ -6,6 +6,11 @@
 //! without restarting. The deeper "swap trust anchors into a running
 //! `TreeRunner`" semantics arrive with 3-D.3c.
 //!
+//! The three signal streams are installed once at daemon start
+//! ([`install_signal_handlers`]) and reused across loop iterations via
+//! [`SignalHandles::next`], so a SIGHUP that fires between iterations
+//! is not lost.
+//!
 //! The full reload semantics described in ADR-0068's "What this ruled
 //! out (v1)" section (SIGUSR1 partial reload, SIGUSR2 stats dump) are
 //! still out of scope — the only change Wave D makes to that v1
@@ -17,7 +22,7 @@
 
 #![cfg(not(madsim))]
 
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 
 /// Which OS signal triggered shutdown. Logged by `run_daemon` so the
 /// operator can correlate "why did the daemon exit" against systemd /
@@ -28,7 +33,7 @@ pub enum ShutdownReason {
     Sigint,
 }
 
-/// Outcome of [`wait_for_signal`]. `run_daemon` loops on this future:
+/// Outcome of [`SignalHandles::next`]. `run_daemon` loops on this:
 /// `Reload` keeps the daemon up + triggers a dry-run reload;
 /// `Shutdown` exits the loop and runs the graceful-shutdown path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,23 +45,44 @@ pub enum SignalEvent {
     Reload,
 }
 
-/// Wait for one of: `SIGTERM`, `SIGINT`, `SIGHUP`. Resolves to the
-/// first variant that fires.
+/// Installed `SIGTERM` / `SIGINT` / `SIGHUP` streams.
+///
+/// Constructed once at daemon start ([`install_signal_handlers`]) and
+/// reused across loop iterations. Re-creating `Signal` streams per
+/// iteration is wasteful and can in principle drop a signal that
+/// arrives between iterations; holding the streams open across the
+/// daemon's lifetime closes that window.
+pub struct SignalHandles {
+    sigterm: Signal,
+    sigint: Signal,
+    sighup: Signal,
+}
+
+impl SignalHandles {
+    /// Wait for one of: `SIGTERM`, `SIGINT`, `SIGHUP`. Resolves to the
+    /// first variant that fires.
+    pub async fn next(&mut self) -> SignalEvent {
+        tokio::select! {
+            _ = self.sigterm.recv() => SignalEvent::Shutdown(ShutdownReason::Sigterm),
+            _ = self.sigint.recv()  => SignalEvent::Shutdown(ShutdownReason::Sigint),
+            _ = self.sighup.recv()  => SignalEvent::Reload,
+        }
+    }
+}
+
+/// Install the three signal handlers used by `prudent-meshd`.
 ///
 /// # Errors
 ///
 /// Returns `io::Error` if the OS refuses to install the handlers
 /// (e.g., a sandbox without signal-handler permissions). Callers
 /// should treat this as fatal at daemon start.
-pub async fn wait_for_signal() -> std::io::Result<SignalEvent> {
-    let mut sigterm = signal(SignalKind::terminate())?;
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sighup = signal(SignalKind::hangup())?;
-    tokio::select! {
-        _ = sigterm.recv() => Ok(SignalEvent::Shutdown(ShutdownReason::Sigterm)),
-        _ = sigint.recv()  => Ok(SignalEvent::Shutdown(ShutdownReason::Sigint)),
-        _ = sighup.recv()  => Ok(SignalEvent::Reload),
-    }
+pub fn install_signal_handlers() -> std::io::Result<SignalHandles> {
+    Ok(SignalHandles {
+        sigterm: signal(SignalKind::terminate())?,
+        sigint: signal(SignalKind::interrupt())?,
+        sighup: signal(SignalKind::hangup())?,
+    })
 }
 
 #[cfg(test)]
@@ -70,12 +96,13 @@ mod tests {
     /// `daemon_sighup_reload` and (planned) `daemon_signal_shutdown`
     /// integration tests where a subprocess receives the real signal.
     #[tokio::test(flavor = "current_thread")]
-    async fn wait_for_signal_does_not_resolve_without_signal() {
-        let timeout = tokio::time::timeout(Duration::from_millis(100), wait_for_signal());
+    async fn handles_do_not_resolve_without_signal() {
+        let mut handles = install_signal_handlers().expect("install");
+        let timeout = tokio::time::timeout(Duration::from_millis(100), handles.next());
         let result = timeout.await;
         assert!(
             result.is_err(),
-            "wait_for_signal must NOT resolve in 100ms without a signal arriving (got {result:?})"
+            "SignalHandles::next must NOT resolve in 100ms without a signal arriving (got {result:?})"
         );
     }
 }

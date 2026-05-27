@@ -187,6 +187,16 @@ fn sighup_triggers_reload_without_shutdown() {
         stderr.contains("sanity-check reload"),
         "daemon stderr missing reload log line; got:\n{stderr}"
     );
+    // Config-reload step (added in the Wave-D review follow-up): a
+    // silently-swallowed config re-parse would fail this. The "OK"
+    // path log shape is `reload: config OK`; the failure path is
+    // `reload: config FAILED`. Either is acceptable proof the step
+    // ran, but for this fixture (validly-written config.toml) we
+    // expect the OK path.
+    assert!(
+        stderr.contains("reload: config OK"),
+        "daemon stderr missing config-reload log line; got:\n{stderr}"
+    );
 }
 
 /// Best-effort SIGKILL used only on the panic-cleanup path of the
