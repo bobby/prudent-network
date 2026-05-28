@@ -128,6 +128,15 @@ pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 struct DualIndex {
     by_thumb: HashMap<PubkeyThumbprint, PeerConnection>,
     by_ipv6: HashMap<prudent_core::address::Ipv6Address, PeerConnection>,
+    /// Reverse pointer from thumbprint to the IPv6 it was registered
+    /// under. Lets [`QuicPeerLinks::unregister`] remove from both
+    /// indexes in O(1) without scanning `by_ipv6` for a matching
+    /// `remote_address()` — which would be ambiguous when two peers
+    /// share a remote address (NAT) and would silently leak a
+    /// `by_ipv6` entry if the scan found no match. The L15 binding
+    /// guarantees the thumbprint→IPv6 mapping is injective for a
+    /// given `network_gid`, so this map is always 1:1 with `by_thumb`.
+    by_thumb_to_ipv6: HashMap<PubkeyThumbprint, prudent_core::address::Ipv6Address>,
 }
 
 impl DualIndex {
@@ -135,6 +144,7 @@ impl DualIndex {
         Self {
             by_thumb: HashMap::new(),
             by_ipv6: HashMap::new(),
+            by_thumb_to_ipv6: HashMap::new(),
         }
     }
 }
@@ -181,8 +191,18 @@ impl QuicPeerLinks {
         conn: PeerConnection,
     ) {
         let mut guard = self.inner.write().expect("quic peer links poisoned");
+        // If a prior entry for this thumb is being replaced under a
+        // different IPv6 (shouldn't happen given L15 injectivity, but
+        // possible if a caller passes mismatched args), drop the
+        // stale by_ipv6 entry so the maps stay 1:1.
+        if let Some(prior_ipv6) = guard.by_thumb_to_ipv6.get(&peer).copied() {
+            if prior_ipv6 != ipv6 {
+                guard.by_ipv6.remove(&prior_ipv6);
+            }
+        }
         guard.by_thumb.insert(peer, conn.clone());
         guard.by_ipv6.insert(ipv6, conn);
+        guard.by_thumb_to_ipv6.insert(peer, ipv6);
     }
 
     /// Remove `peer` from the registry under both indexes. Returns
@@ -191,19 +211,16 @@ impl QuicPeerLinks {
     /// teardown (logging, metrics) before the `PeerConnection`'s
     /// `Drop` releases the quinn handle.
     ///
-    /// Looks up the matching IPv6 from `by_thumb` to avoid forcing
-    /// the caller to remember both keys at unregister time.
+    /// O(1): the `by_thumb_to_ipv6` reverse index hands us the
+    /// matching IPv6 directly, avoiding a linear scan over `by_ipv6`
+    /// for a `remote_address()` match. The L15 binding guarantees
+    /// the thumbprint→IPv6 mapping is injective so the reverse
+    /// pointer is unambiguous even when two peers share a NAT
+    /// `remote_address()`.
     pub fn unregister(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
         let mut guard = self.inner.write().expect("quic peer links poisoned");
         let removed = guard.by_thumb.remove(&peer)?;
-        // Find + remove the matching IPv6 entry. Linear scan over
-        // peer count (≤ MAX_DIRECT_PEERS, bounded small) — cheaper
-        // than caching the inverse map.
-        let ipv6_to_remove = guard
-            .by_ipv6
-            .iter()
-            .find_map(|(ipv6, c)| (c.remote_address() == removed.remote_address()).then_some(*ipv6));
-        if let Some(ipv6) = ipv6_to_remove {
+        if let Some(ipv6) = guard.by_thumb_to_ipv6.remove(&peer) {
             guard.by_ipv6.remove(&ipv6);
         }
         Some(removed)
@@ -240,12 +257,20 @@ impl QuicPeerLinks {
     /// data-plane forwarder's expected
     /// [`crate::data_plane::forwarder::PeerConnections`]
     /// `Arc<tokio::sync::RwLock<HashMap<Ipv6Address, PeerConnection>>>`
-    /// shape. Cloned each call (`outbound_loop` and
-    /// `inbound_loop_for_connection` hold this for their entire
-    /// lifetimes so subsequent mutations land on a different inner
-    /// map). The data-plane forwarder is being refactored in
-    /// 3-D.3b.1 onward to read directly from `QuicPeerLinks`; this
-    /// helper exists as a compatibility shim during the migration.
+    /// shape.
+    ///
+    /// **MIGRATION SHIM (3-D.3b.0 → 3-D.3b.1+).** This is a
+    /// frozen-in-time snapshot: the returned `Arc` owns a fresh
+    /// inner map, so subsequent `register`/`unregister` calls on
+    /// `self` are NOT visible to any holder of a prior snapshot.
+    /// Concretely, the data-plane forwarder loops that hold this
+    /// snapshot for their entire lifetimes will keep routing to
+    /// peers that have already disconnected (and miss peers that
+    /// have newly connected) until they re-snapshot. This is
+    /// acceptable for the short 3-D.3b.0 → 3-D.3b.1 window but is
+    /// the reason the forwarder refactor to direct `QuicPeerLinks`
+    /// reads is the next sub-batch. Do not add new callers of this
+    /// shim — `get_by_ipv6` is the live-read path.
     pub fn data_plane_snapshot(&self) -> crate::data_plane::forwarder::PeerConnections {
         use std::collections::HashMap as StdHashMap;
         let guard = self.inner.read().expect("quic peer links poisoned");
@@ -1178,20 +1203,40 @@ pub async fn run_runtime(
     let runner_config = RunnerConfig {
         tick_interval: Duration::from_millis(200),
         clock: Arc::new(prudent_core::clock::SystemClock),
-        mint_nonce: Arc::new(|_now_ms: u64| {
-            use crate::routing::election::NonceMaterial;
-            let mut epoch_id = [0u8; 16];
-            let mut jitter_buf = [0u8; 4];
-            // Kernel RNG: a sustained failure here is a serious
-            // system problem; fall back to all-zeros rather than
-            // panic the daemon. The runner clamps `aem_jitter_ms`
-            // anyway and `epoch_id` collisions are detected by
-            // `recent_epoch_ids`.
-            let _ = getrandom::fill(&mut epoch_id);
-            let _ = getrandom::fill(&mut jitter_buf);
-            NonceMaterial {
-                epoch_id,
-                aem_jitter_ms: u32::from_le_bytes(jitter_buf),
+        // Kernel-RNG-failure discipline: if `getrandom::fill` ever
+        // returns `Err`, we MUST NOT continue with predictable
+        // bytes — the resulting all-zero `epoch_id` would collide
+        // across every affected daemon and defeat `NonceMaterial`'s
+        // per-daemon distinctness across the mesh (the
+        // `recent_epoch_ids` collision detector only catches
+        // me-vs-me-recent, not me-vs-everyone-else). Bump the
+        // dedicated counter so a scrape between failure and
+        // systemd restart sees the increment, log at ERROR, then
+        // `process::abort()` so systemd brings up a clean daemon.
+        // `mint_nonce`'s closure signature is non-fallible (10+
+        // test callers; converting to `Result` is a larger surface
+        // change worth deferring to its own sub-batch) so we
+        // propagate the failure via abort rather than `Result`.
+        mint_nonce: Arc::new({
+            let nonce_metrics = Arc::clone(&metrics);
+            move |_now_ms: u64| {
+                use crate::routing::election::NonceMaterial;
+                let mut epoch_id = [0u8; 16];
+                let mut jitter_buf = [0u8; 4];
+                if let Err(e) = getrandom::fill(&mut epoch_id)
+                    .and_then(|()| getrandom::fill(&mut jitter_buf))
+                {
+                    nonce_metrics.inc_production_nonce_mint_rng_failures();
+                    tracing::error!(
+                        error = %e,
+                        "kernel RNG failed inside production mint_nonce; aborting daemon — continuing with predictable nonces would defeat NonceMaterial distinctness across the mesh"
+                    );
+                    std::process::abort();
+                }
+                NonceMaterial {
+                    epoch_id,
+                    aem_jitter_ms: u32::from_le_bytes(jitter_buf),
+                }
             }
         }),
         policy: None,

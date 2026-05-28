@@ -47,6 +47,23 @@ use tokio::time::timeout;
 
 const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
 
+// Named long-term seeds for the fixtures so assertions that re-derive
+// the L15 IPv6 from a seed (`derive_keyset_from_seed(CLIENT_SEED_PEER_UP)`)
+// share a single source of truth with `build_endpoint(CLIENT_SEED_PEER_UP, _)`.
+// A mismatch between the build-call seed and the assertion-side seed would
+// silently produce the wrong derived IPv6 and fail with an "IPv6 index not
+// populated" assertion — diagnosable but indirect.
+const SERVER_SEED_PEER_UP: [u8; 32] = [0x71; 32];
+const SERVER_TLS_SEED_PEER_UP: [u8; 32] = [0x72; 32];
+const CLIENT_SEED_PEER_UP: [u8; 32] = [0x73; 32];
+const CLIENT_TLS_SEED_PEER_UP: [u8; 32] = [0x74; 32];
+const SERVER_SEED_MAILBOX_CLOSED: [u8; 32] = [0x91; 32];
+const SERVER_TLS_SEED_MAILBOX_CLOSED: [u8; 32] = [0x92; 32];
+const CLIENT_SEED_MAILBOX_CLOSED: [u8; 32] = [0x93; 32];
+const CLIENT_TLS_SEED_MAILBOX_CLOSED: [u8; 32] = [0x94; 32];
+const SERVER_SEED_EARLY_SHUTDOWN: [u8; 32] = [0x81; 32];
+const SERVER_TLS_SEED_EARLY_SHUTDOWN: [u8; 32] = [0x82; 32];
+
 struct EndpointFixture {
     endpoint: PeerEndpoint,
     metrics: Arc<MeshMetrics>,
@@ -96,8 +113,8 @@ async fn next_event(
 /// `PeerConnection::peer_thumbprint()` recovers the L15 thumbprint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
-    let server = build_endpoint([0x71; 32], [0x72; 32]);
-    let client = build_endpoint([0x73; 32], [0x74; 32]);
+    let server = build_endpoint(SERVER_SEED_PEER_UP, SERVER_TLS_SEED_PEER_UP);
+    let client = build_endpoint(CLIENT_SEED_PEER_UP, CLIENT_TLS_SEED_PEER_UP);
     let server_addr = server.endpoint.local_addr().unwrap();
     let client_thumb = client.thumb;
 
@@ -141,7 +158,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     // time inside `handle_accepted_connection`.
     use prudent_core::address::derive_address_rfc4193;
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
-    let (client_keyset_typed, _) = derive_keyset_from_seed([0x73; 32]);
+    let (client_keyset_typed, _) = derive_keyset_from_seed(CLIENT_SEED_PEER_UP);
     let client_keyset = KeySetBytes::from(&client_keyset_typed);
     let expected_client_ipv6 = derive_address_rfc4193(TEST_GID, &client_keyset).unwrap();
 
@@ -273,8 +290,8 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
 async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
     use prudent_mesh::daemon::DaemonError;
 
-    let server = build_endpoint([0x91; 32], [0x92; 32]);
-    let client = build_endpoint([0x93; 32], [0x94; 32]);
+    let server = build_endpoint(SERVER_SEED_MAILBOX_CLOSED, SERVER_TLS_SEED_MAILBOX_CLOSED);
+    let client = build_endpoint(CLIENT_SEED_MAILBOX_CLOSED, CLIENT_TLS_SEED_MAILBOX_CLOSED);
     let server_addr = server.endpoint.local_addr().unwrap();
 
     let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
@@ -313,7 +330,7 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
-    let server = build_endpoint([0x81; 32], [0x82; 32]);
+    let server = build_endpoint(SERVER_SEED_EARLY_SHUTDOWN, SERVER_TLS_SEED_EARLY_SHUTDOWN);
 
     let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
     let (mailbox_tx, _mailbox_rx) = mpsc::channel::<TransportEvent<RoutingFrame>>(64);

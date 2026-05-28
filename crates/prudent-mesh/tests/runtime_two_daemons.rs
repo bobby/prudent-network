@@ -145,10 +145,44 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_b.metrics.production_bootstrap_connect_failures_total()
     );
 
+    // Daemon-A's bootstrap path: zero attempts (empty bootstrap
+    // list). Pinning this independently rather than inferring from
+    // overall daemon health verifies the bootstrap loop exited
+    // cleanly on the empty-list input instead of silently looping.
+    assert_eq!(
+        daemon_a.metrics.production_bootstrap_connect_attempts_total(),
+        0,
+        "daemon-A bootstrap attempts = {}; expected 0 because daemon-A has no bootstrap peers",
+        daemon_a.metrics.production_bootstrap_connect_attempts_total()
+    );
+    assert_eq!(
+        daemon_a.metrics.production_bootstrap_connect_failures_total(),
+        0,
+        "daemon-A bootstrap failures = {}; expected 0",
+        daemon_a.metrics.production_bootstrap_connect_failures_total()
+    );
+
     // Encode-failure counter should stay at 0 in both directions —
     // no envelope encode failures during normal mesh chatter.
     assert_eq!(daemon_a.metrics.production_envelope_encode_failed_total(), 0);
     assert_eq!(daemon_b.metrics.production_envelope_encode_failed_total(), 0);
+
+    // Nonce minting succeeded throughout. The production
+    // mint_nonce closure (review followup) aborts the daemon on
+    // any `getrandom::fill` failure; a non-zero counter here would
+    // mean a scrape landed between the failure-bump and the
+    // process::abort(). Pinning the negative invariant guards the
+    // discipline.
+    assert_eq!(
+        daemon_a.metrics.production_nonce_mint_rng_failures_total(),
+        0,
+        "daemon-A reported a kernel RNG failure"
+    );
+    assert_eq!(
+        daemon_b.metrics.production_nonce_mint_rng_failures_total(),
+        0,
+        "daemon-B reported a kernel RNG failure"
+    );
 
     // Shut both runtimes down. Each must drain within
     // RUNTIME_SHUTDOWN_BUDGET; we add a small wall-clock margin.

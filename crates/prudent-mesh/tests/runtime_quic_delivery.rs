@@ -43,6 +43,18 @@ use prudent_mesh::transport::PeerDelivery;
 
 const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
 
+// Named long-term seeds for the fixtures so assertions that re-derive
+// the L15 IPv6 from a seed share a single source of truth with the
+// `build_endpoint(SEED, _)` call site.
+const SERVER_SEED_DISPATCH: [u8; 32] = [0x42; 32];
+const SERVER_TLS_SEED_DISPATCH: [u8; 32] = [0x33; 32];
+const CLIENT_SEED_DISPATCH: [u8; 32] = [0x43; 32];
+const CLIENT_TLS_SEED_DISPATCH: [u8; 32] = [0x34; 32];
+const SERVER_SEED_UNREGISTER: [u8; 32] = [0x52; 32];
+const SERVER_TLS_SEED_UNREGISTER: [u8; 32] = [0x53; 32];
+const CLIENT_SEED_UNREGISTER: [u8; 32] = [0x54; 32];
+const CLIENT_TLS_SEED_UNREGISTER: [u8; 32] = [0x55; 32];
+
 struct EndpointFixture {
     endpoint: PeerEndpoint,
     metrics: Arc<MeshMetrics>,
@@ -73,8 +85,8 @@ fn build_endpoint(long_term_seed: [u8; 32], tls_seed: [u8; 32]) -> EndpointFixtu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
-    let server = build_endpoint([0x42; 32], [0x33; 32]);
-    let client = build_endpoint([0x43; 32], [0x34; 32]);
+    let server = build_endpoint(SERVER_SEED_DISPATCH, SERVER_TLS_SEED_DISPATCH);
+    let client = build_endpoint(CLIENT_SEED_DISPATCH, CLIENT_TLS_SEED_DISPATCH);
 
     let server_addr = server.endpoint.local_addr().unwrap();
 
@@ -107,7 +119,7 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
     // produce in production.
     use prudent_core::address::derive_address_rfc4193;
     use prudent_core::identity::KeySetBytes;
-    let (server_keyset_typed, _) = derive_keyset_from_seed([0x42; 32]);
+    let (server_keyset_typed, _) = derive_keyset_from_seed(SERVER_SEED_DISPATCH);
     let server_ipv6 =
         derive_address_rfc4193(TEST_GID, &KeySetBytes::from(&server_keyset_typed)).unwrap();
     links.register(server.thumb, server_ipv6, client_conn);
@@ -190,8 +202,8 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quic_delivery_unregister_removes_connection() {
-    let server = build_endpoint([0x52; 32], [0x53; 32]);
-    let client = build_endpoint([0x54; 32], [0x55; 32]);
+    let server = build_endpoint(SERVER_SEED_UNREGISTER, SERVER_TLS_SEED_UNREGISTER);
+    let client = build_endpoint(CLIENT_SEED_UNREGISTER, CLIENT_TLS_SEED_UNREGISTER);
     let server_addr = server.endpoint.local_addr().unwrap();
 
     // Spawn a brief accept on the server side so the client connect
@@ -212,7 +224,7 @@ async fn quic_delivery_unregister_removes_connection() {
     let links = Arc::new(QuicPeerLinks::new(TEST_GID));
     use prudent_core::address::derive_address_rfc4193;
     use prudent_core::identity::KeySetBytes;
-    let (server_keyset_typed, _) = derive_keyset_from_seed([0x52; 32]);
+    let (server_keyset_typed, _) = derive_keyset_from_seed(SERVER_SEED_UNREGISTER);
     let server_ipv6 =
         derive_address_rfc4193(TEST_GID, &KeySetBytes::from(&server_keyset_typed)).unwrap();
     links.register(server.thumb, server_ipv6, client_conn);

@@ -476,6 +476,19 @@ pub struct MeshMetrics {
     /// `feedback_dedicated_failure_counters.md`. In practice should
     /// stay at zero; non-zero implies a runner regression.
     production_envelope_encode_failed: AtomicU64,
+    /// Kernel RNG (`getrandom::fill`) failed inside the production
+    /// `mint_nonce` closure used by `daemon::runtime`. A non-zero
+    /// value indicates the kernel entropy source returned an error
+    /// — a serious system-level fault. The daemon aborts on the
+    /// first such failure rather than continuing with predictable
+    /// nonce material (which would defeat `NonceMaterial`'s
+    /// per-daemon distinctness across the mesh), so this counter
+    /// is at most `1` per daemon lifetime; the increment lands
+    /// before `process::abort()` so the bump is visible to any
+    /// scrape that lands between the failure and the systemd
+    /// restart. Dedicated counter per L28 /
+    /// `feedback_dedicated_failure_counters.md`.
+    production_nonce_mint_rng_failures: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -1153,6 +1166,15 @@ impl MeshMetrics {
     }
     pub fn production_envelope_encode_failed_total(&self) -> u64 {
         self.production_envelope_encode_failed
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_nonce_mint_rng_failures(&self) {
+        self.production_nonce_mint_rng_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_nonce_mint_rng_failures_total(&self) -> u64 {
+        self.production_nonce_mint_rng_failures
             .load(Ordering::Relaxed)
     }
 }

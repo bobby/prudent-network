@@ -539,6 +539,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Outbound HybridEnvelope44 canonical-encode failures in QuicDelivery::send_frame. Distinct from transport-side per-FrameKind *_send_failed_total counters: a non-zero value here signals a runner regression (a structurally invalid envelope handed to delivery), not a transport problem.",
         metrics.production_envelope_encode_failed_total(),
     );
+    emit(
+        &mut s,
+        "production_nonce_mint_rng_failures_total",
+        "Kernel RNG (getrandom::fill) failed inside the production mint_nonce closure used by daemon::runtime. The daemon process::abort()s on the first such failure rather than continuing with predictable nonces, so this counter is at most 1 per daemon lifetime; the increment lands before abort so a scrape between failure and systemd restart sees it. A non-zero value indicates a serious system-level fault (kernel entropy source unavailable).",
+        metrics.production_nonce_mint_rng_failures_total(),
+    );
 
     s
 }
