@@ -24,7 +24,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dcbor::{ByteString, Map, CBOR};
+use prudent_core::credentials::DidUri;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_mesh::daemon::generate_keys;
+use prudent_mesh::trust::SiteRootPubkey;
 use tempfile::TempDir;
 
 /// Build a valid (unsigned) `BootstrapList` CBOR file at `path`. The
@@ -43,6 +46,20 @@ fn write_bootstrap_list_cbor(path: &Path, network_gid: [u8; 5]) {
     m.insert("peers", peers);
     let cbor: CBOR = m.into();
     std::fs::write(path, cbor.to_cbor_data()).expect("write bootstrap.cbor");
+}
+
+/// Build a valid `SiteRootPubkey` CBOR file at `path`. The Site
+/// root keyset is derived from a fixed deterministic seed; the
+/// `did:web` URI is a placeholder. The daemon at this sub-batch
+/// (3-D.3c.0b) decodes + holds the value but does not yet wire
+/// it into a `Verifier` (3-D.3c.1+).
+fn write_valid_site_root_cbor(path: &Path) {
+    let (typed, _) = derive_keyset_from_seed([0xCD; 32]);
+    let sr = SiteRootPubkey::new(
+        DidUri::new("did:web:test-site.example.com").expect("valid did:web"),
+        KeySetBytes::from(&typed),
+    );
+    std::fs::write(path, sr.encode()).expect("write site-root.cbor");
 }
 
 /// Resolve the path to the `prudent-meshd` binary built by cargo for
@@ -90,11 +107,14 @@ fn sighup_triggers_reload_without_shutdown() {
     let bootstrap_path = dir.join("bootstrap.cbor");
     write_bootstrap_list_cbor(&bootstrap_path, [0x42; 5]);
 
-    // 3-D.2 doesn't actually decode site-root or VC files yet — the
-    // daemon only metadata-probes them on reload (3-D.3c will decode
-    // them). Empty placeholder files are sufficient.
+    // 3-D.3c.0b: `run_daemon` now decodes the Site root pubkey
+    // file at startup (fatal on failure per ADR-0068 §4), so this
+    // test must write a valid `SiteRootPubkey` fixture rather than
+    // an empty placeholder. The VC file is still metadata-probed
+    // until 3-D.3c.0c lands the VC loader; empty bytes still work
+    // there.
     let site_root = dir.join("site-root.cbor");
-    std::fs::write(&site_root, b"").expect("write site-root.cbor");
+    write_valid_site_root_cbor(&site_root);
     let vc_path = dir.join("vc.cbor");
     std::fs::write(&vc_path, b"").expect("write vc.cbor");
 
@@ -201,6 +221,21 @@ fn sighup_triggers_reload_without_shutdown() {
     assert!(
         stderr.contains("reload: config OK"),
         "daemon stderr missing config-reload log line; got:\n{stderr}"
+    );
+    // 3-D.3c.0b: site_root_pubkey now decoded at startup. If the
+    // file were corrupted the daemon wouldn't have reached the
+    // wait_for_socket assertion above; this log-line check is the
+    // L11 visibility tripwire so a silently-swallowed load-success
+    // would still fail the test.
+    assert!(
+        stderr.contains("site root pubkey loaded"),
+        "daemon stderr missing site-root-pubkey load log line; got:\n{stderr}"
+    );
+    // Sighup reload also re-validates the site root pubkey. The
+    // "OK" path log shape is `reload: site_root_pubkey OK`.
+    assert!(
+        stderr.contains("reload: site_root_pubkey OK"),
+        "daemon stderr missing site-root-pubkey reload log line; got:\n{stderr}"
     );
 }
 

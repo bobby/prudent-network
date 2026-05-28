@@ -31,6 +31,9 @@ pub mod signals;
 #[cfg(all(unix, not(madsim)))]
 pub mod stats;
 
+#[cfg(all(unix, not(madsim)))]
+pub mod trust_anchors;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -134,6 +137,17 @@ pub enum DaemonError {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[error("kernel TUN open failed: {0}")]
     KernelTunOpen(crate::tun::TunError),
+    /// 3-D.3c.0b: reading or decoding the Site root pubkey file
+    /// at `cfg.site_root_pubkey_path` failed. Per ADR-0068 §4
+    /// the daemon refuses to start. `path` is captured so the
+    /// operator's journald entry points at the offending file
+    /// rather than at a path-less wrapper.
+    #[error("site_root_pubkey at {path}: {source}")]
+    SiteRootLoad {
+        path: std::path::PathBuf,
+        #[source]
+        source: crate::trust::SiteRootError,
+    },
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
     /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
@@ -240,6 +254,21 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         peers = bootstrap.peers.len(),
         bootstrap_path = %cfg.bootstrap_list_path.display(),
         "bootstrap list loaded; network_gid derived from list"
+    );
+
+    // 3-D.3c.0b: load + decode the Site root pubkey from
+    // `cfg.site_root_pubkey_path`. Fatal on any failure per ADR-0068
+    // §4 — the daemon must not silently degrade trust-anchor
+    // discipline. The loaded value is logged + held; 3-D.3c.1 wires
+    // it into the admission `Verifier` when the `admission-trust`
+    // feature is on. Until then it serves as a startup-time
+    // canary: a corrupt or missing file fails fast, before peers
+    // start connecting against an unbacked trust anchor.
+    let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
+    tracing::info!(
+        site_did = %site_root.site_did.as_str(),
+        site_root_path = %cfg.site_root_pubkey_path.display(),
+        "site root pubkey loaded"
     );
 
     let cert_params = build_cert_params()?;
@@ -513,12 +542,22 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
         ),
     }
 
-    // 4. Existence probe on the trust-anchor files that 3-D.3c will
-    //    actually consume. No CBOR decode here — that decoder lives in
-    //    `prudent-admission` and is not yet wired into the daemon
-    //    (3-D.3c work). A missing file at reload time is still a
-    //    useful early warning.
-    probe_trust_anchor("site_root_pubkey", 0, &probe_cfg.site_root_pubkey_path);
+    // 4. Site root pubkey: re-decode (3-D.3c.0b upgraded this
+    //    from a metadata-only probe to a full parse) so a
+    //    corrupted file shows up at SIGHUP time rather than at
+    //    the next restart. Member VC files are still metadata-
+    //    probed until 3-D.3c.0c lands the VC loader.
+    match trust_anchors::validate_site_root_pubkey(&probe_cfg.site_root_pubkey_path) {
+        Ok(()) => tracing::info!(
+            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
+            "reload: site_root_pubkey OK"
+        ),
+        Err(e) => tracing::warn!(
+            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
+            error = %e,
+            "reload: site_root_pubkey FAILED — next restart would refuse to start"
+        ),
+    }
     for (i, path) in probe_cfg.member_vc_paths.iter().enumerate() {
         probe_trust_anchor("member_vc", i, path);
     }
