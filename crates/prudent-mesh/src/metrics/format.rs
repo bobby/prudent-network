@@ -322,6 +322,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "tun_packets_write_failed_total",
+        "Data-plane forwarder dispatch tried to write a Local-destined packet to the local TUN and got an I/O error from TunDevice::write_packet. The packet is dropped; the per-peer inbound loop (or outbound loop) continues — a transient TUN write failure does NOT cascade into a peer disconnect. Sustained increment indicates a host-level TUN problem (kernel pressure, namespace eviction).",
+        metrics.tun_packets_write_failed_total(),
+    );
+    emit(
+        &mut s,
         "data_frames_malformed_total",
         "QUIC Data frames received from a peer whose body failed IPv6 header parsing (distinct from tun_invalid_packets_total which tracks kernel-TUN reads). Sustained increment suggests a misbehaving peer.",
         metrics.data_frames_malformed_total(),
@@ -550,6 +556,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "production_runner_mailbox_full_total",
         "Per-peer inbound task tried to push a control TransportEvent::Frame into the runner mailbox via try_send and got Full. The frame was dropped (control frames are best-effort per MESH_ROUTING §4.1). Sustained increment signals the runner mailbox cap (RUNNER_MAILBOX_CAPACITY) is too small for the mesh's control-frame burst rate or the runner is slow to drain.",
         metrics.production_runner_mailbox_full_total(),
+    );
+    emit(
+        &mut s,
+        "production_peer_down_send_failed_total",
+        "Per-peer inbound task's cleanup path tried to send TransportEvent::PeerDown into the runner mailbox and got an Err (mailbox closed — runner has exited). The PeerDown is lost. Expected at daemon shutdown; anomalous at any other time.",
+        metrics.production_peer_down_send_failed_total(),
     );
 
     s

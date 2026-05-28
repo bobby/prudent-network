@@ -29,7 +29,7 @@ use std::sync::{Arc, RwLock};
 
 use prudent_core::address::Ipv6Address;
 
-use crate::metrics::{ForwardingOutcome, MeshMetrics};
+use crate::metrics::{ForwardingOutcome, FrameKind, MeshMetrics};
 use crate::quic::{PeerConnection, ReceivedFrame};
 use crate::tun::{device::MAX_TUN_PACKET_LEN, packet::parse_destination, TunDevice};
 
@@ -143,8 +143,15 @@ where
 
 /// Shared dispatch: given a parsed `dest`, look up the next hop and
 /// either write to TUN (Local), forward to the matching peer
-/// connection (Forward), or drop. Returns `Ok(())` on every outcome —
-/// drops are recorded as a metric counter, not an error.
+/// connection (Forward), or drop.
+///
+/// Always returns `Ok(())`. Per-packet failures (TUN write I/O error,
+/// QUIC `send_data` error to the next-hop peer) are caught here,
+/// bump their dedicated counters, and DO NOT propagate — a transient
+/// per-packet failure should not tear down the inbound or outbound
+/// loop. The fatal failure modes (TUN `read_packet` Err, peer
+/// `recv_frame` Err) live in the caller and are correctly propagated
+/// as `DataPlaneError` there. (3-D.3b review followup F2.)
 async fn dispatch<T, N>(
     next_hop: &N,
     dest: Ipv6Address,
@@ -159,9 +166,19 @@ where
 {
     match next_hop.lookup(dest) {
         NextHopDecision::Local => {
-            tun.write_packet(packet).await?;
-            metrics.inc_tun_packet_written();
-            metrics.inc_forwarding(ForwardingOutcome::Local);
+            match tun.write_packet(packet).await {
+                Ok(()) => {
+                    metrics.inc_tun_packet_written();
+                    metrics.inc_forwarding(ForwardingOutcome::Local);
+                }
+                Err(_e) => {
+                    // Transient TUN write failure (kernel pressure,
+                    // namespace eviction). Drop the packet; the inbound
+                    // loop continues so a per-host TUN hiccup doesn't
+                    // synchronously disconnect every peer (F2).
+                    metrics.inc_tun_packet_write_failed();
+                }
+            }
             Ok(())
         }
         NextHopDecision::Forward(peer_ipv6) => {
@@ -174,10 +191,25 @@ where
             match conn {
                 Some(conn) => {
                     // `send_data` itself bumps the per-frame-kind sent
-                    // counter; we add the forwarding-outcome counter
-                    // here to bracket the decision.
-                    conn.send_data(packet)?;
-                    metrics.inc_forwarding(ForwardingOutcome::Forward);
+                    // counter on success; we add the forwarding-
+                    // outcome counter here to bracket the decision.
+                    // On Err, bump the dedicated per-FrameKind
+                    // send-failed counter at the call site (per
+                    // `feedback_silent_drop_at_send_call_sites.md`)
+                    // and DROP — do not propagate, because the failed
+                    // send is to the *next-hop* peer, not the peer
+                    // whose inbound loop is running. Killing the
+                    // receiver because the relay target is unhappy is
+                    // wrong (F2).
+                    match conn.send_data(packet) {
+                        Ok(()) => {
+                            metrics.inc_forwarding(ForwardingOutcome::Forward);
+                        }
+                        Err(_e) => {
+                            metrics.inc_inter_peer_frame_send_failed(FrameKind::Data);
+                            metrics.inc_forwarding(ForwardingOutcome::Drop);
+                        }
+                    }
                     Ok(())
                 }
                 None => {

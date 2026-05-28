@@ -244,6 +244,9 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
             m.production_nonce_mint_rng_failures_total()
         }
         "production_runner_mailbox_full_total" => m.production_runner_mailbox_full_total(),
+        "production_peer_down_send_failed_total" => {
+            m.production_peer_down_send_failed_total()
+        }
         _ => return None,
     })
 }
@@ -295,6 +298,7 @@ const COUNTER_NAMES: &[&str] = &[
     "production_envelope_encode_failed_total",
     "production_nonce_mint_rng_failures_total",
     "production_runner_mailbox_full_total",
+    "production_peer_down_send_failed_total",
 ];
 
 #[cfg(test)]

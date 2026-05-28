@@ -511,6 +511,33 @@ pub struct MeshMetrics {
     /// channel-bridging the callback to a separate drain task
     /// (lose ordering). Neither is justified for v1.
     production_runner_mailbox_full: AtomicU64,
+
+    /// 3-D.3b review followup (F1): per-peer inbound task's cleanup
+    /// path tried to `mpsc::Sender::send(TransportEvent::PeerDown)`
+    /// into the runner mailbox and got Err — the runner mailbox
+    /// receiver has been dropped, i.e. the runner has already exited.
+    /// The PeerDown is lost; the daemon's runtime shutdown will tear
+    /// the per-peer task down shortly. Dedicated counter per
+    /// `feedback_silent_drop_at_send_call_sites.md`: every
+    /// `mpsc::Sender::send` Err on an outbound mailbox push gets its
+    /// own counter so a `let _ = ...` doesn't hide the failure mode.
+    /// A non-zero value indicates the runner shut down before the
+    /// per-peer inbound task finished cleanup, which is normal at
+    /// daemon exit but anomalous at any other time.
+    production_peer_down_send_failed: AtomicU64,
+
+    /// 3-D.3b review followup (F2): the data-plane forwarder's
+    /// `dispatch` tried to write a packet to the local TUN
+    /// (`NextHopDecision::Local`) and got an `Err` from
+    /// `TunDevice::write_packet`. The packet is dropped, the
+    /// per-peer inbound loop (or outbound loop) continues running —
+    /// a transient kernel-TUN write failure should NOT cascade into
+    /// a synchronous peer disconnect. Dedicated counter per L11 +
+    /// `feedback_dedicated_failure_counters.md`. Distinct from
+    /// `tun_packets_written_total` (success) and `tun_invalid_packets_total`
+    /// (parse failure on egress); this is the I/O-failure case on
+    /// inbound TUN write.
+    tun_packets_write_failed: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -1207,6 +1234,21 @@ impl MeshMetrics {
     pub fn production_nonce_mint_rng_failures_total(&self) -> u64 {
         self.production_nonce_mint_rng_failures
             .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_peer_down_send_failed(&self) {
+        self.production_peer_down_send_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_peer_down_send_failed_total(&self) -> u64 {
+        self.production_peer_down_send_failed.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_tun_packet_write_failed(&self) {
+        self.tun_packets_write_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn tun_packets_write_failed_total(&self) -> u64 {
+        self.tun_packets_write_failed.load(Ordering::Relaxed)
     }
 }
 

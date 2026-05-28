@@ -97,6 +97,33 @@ pub const BOOTSTRAP_RETRY_JITTER: Duration = Duration::from_secs(10);
 /// all bootstrap + on-demand connect call sites use the same value.
 pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 
+/// Control-plane half of [`QuicPeerLinks`]'s dual index: `by_thumb`
+/// and its reverse pointer `by_thumb_to_ipv6` (the L15 binding
+/// guarantees this mapping is injective). Guarded under one
+/// `std::sync::RwLock` so register/unregister stay atomic across
+/// the pair.
+struct ThumbIndex {
+    by_thumb: HashMap<PubkeyThumbprint, PeerConnection>,
+    /// Reverse pointer from thumbprint to the IPv6 it was registered
+    /// under. Lets [`QuicPeerLinks::unregister`] remove from both
+    /// indexes in O(1) without scanning `by_ipv6` for a matching
+    /// `remote_address()` — which would be ambiguous when two peers
+    /// share a remote address (NAT) and would silently leak a
+    /// `by_ipv6` entry if the scan found no match. The L15 binding
+    /// guarantees the thumbprint→IPv6 mapping is injective for a
+    /// given `network_gid`, so this map is always 1:1 with `by_thumb`.
+    by_thumb_to_ipv6: HashMap<PubkeyThumbprint, prudent_core::address::Ipv6Address>,
+}
+
+impl ThumbIndex {
+    fn new() -> Self {
+        Self {
+            by_thumb: HashMap::new(),
+            by_thumb_to_ipv6: HashMap::new(),
+        }
+    }
+}
+
 /// Shared registry of established peer QUIC connections, dual-indexed
 /// by the peer's L15 [`PubkeyThumbprint`] (control-plane lookup,
 /// used by [`QuicDelivery`]) AND
@@ -125,32 +152,6 @@ pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 /// derivation needs it, and a `QuicPeerLinks` instance is always
 /// tied to one network — sharing it across networks would conflate
 /// addressing.
-/// Control-plane half of the dual index: `by_thumb` and its reverse
-/// pointer `by_thumb_to_ipv6` (the L15 binding guarantees this
-/// mapping is injective). Guarded under one `std::sync::RwLock` so
-/// register/unregister stay atomic across the pair.
-struct ThumbIndex {
-    by_thumb: HashMap<PubkeyThumbprint, PeerConnection>,
-    /// Reverse pointer from thumbprint to the IPv6 it was registered
-    /// under. Lets [`QuicPeerLinks::unregister`] remove from both
-    /// indexes in O(1) without scanning `by_ipv6` for a matching
-    /// `remote_address()` — which would be ambiguous when two peers
-    /// share a remote address (NAT) and would silently leak a
-    /// `by_ipv6` entry if the scan found no match. The L15 binding
-    /// guarantees the thumbprint→IPv6 mapping is injective for a
-    /// given `network_gid`, so this map is always 1:1 with `by_thumb`.
-    by_thumb_to_ipv6: HashMap<PubkeyThumbprint, prudent_core::address::Ipv6Address>,
-}
-
-impl ThumbIndex {
-    fn new() -> Self {
-        Self {
-            by_thumb: HashMap::new(),
-            by_thumb_to_ipv6: HashMap::new(),
-        }
-    }
-}
-
 pub struct QuicPeerLinks {
     network_gid: prudent_core::address::NetworkGid,
     /// Control-plane half. Guarded under `std::sync::RwLock`.
@@ -609,7 +610,6 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
                             mailbox_tx.clone(),
                             Arc::clone(&metrics),
                             data_plane.clone(),
-                            shutdown_rx.resubscribe(),
                         )
                         .await
                         {
@@ -677,7 +677,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
-    shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     // Single cert parse → both indexes (control-plane thumbprint +
     // data-plane IPv6) so they cannot drift apart.
@@ -716,7 +715,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         mailbox_tx,
         metrics,
         data_plane,
-        shutdown_rx,
     ));
 
     Ok(())
@@ -750,10 +748,16 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
 ///
 /// On loop exit (clean close, transport error): unregister from
 /// `peers`, emit `PeerDown(peer_thumb)`, bump
-/// `production_peer_disconnected_total`. The explicit shutdown
-/// channel from the prior implementation is replaced by
-/// `endpoint.close()` at runtime shutdown — that drives
+/// `production_peer_disconnected_total`. There is no per-task
+/// shutdown channel — `endpoint.close()` at runtime shutdown drives
 /// `recv_frame()` to return cleanly so this task naturally exits.
+/// A wedged peer connection that does not respond to the endpoint
+/// close is covered by QUIC's idle timeout; if a tighter per-task
+/// shutdown becomes necessary, wrap the inbound loop in a
+/// `tokio::select!` against a `broadcast::Receiver<()>` here. (3-D.3b
+/// review followup F3: the prior signature carried an unused
+/// `_shutdown_rx` placeholder — removed so the call sites don't
+/// imply an interface contract the code doesn't honor.)
 async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     conn: PeerConnection,
     peer_thumb: PubkeyThumbprint,
@@ -761,7 +765,6 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
-    _shutdown_rx: broadcast::Receiver<()>,
 ) {
     let callback_metrics = Arc::clone(&metrics);
     let callback_mailbox = mailbox_tx.clone();
@@ -824,11 +827,23 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     //     runner gets UnknownPeer rather than a stale connection
     //     reference,
     //  2. emit PeerDown so the runner cleans up its peer-table
-    //     entry,
-    //  3. bump counter so operator dashboards reflect the
-    //     disconnect.
+    //     entry — a send Err here means the runner has exited; bump
+    //     the dedicated counter (F1) per `feedback_silent_drop_at_send_call_sites.md`
+    //     rather than `let _ = ...`,
+    //  3. bump the disconnected counter so operator dashboards
+    //     reflect the disconnect.
     peers.unregister(peer_thumb);
-    let _ = mailbox_tx.send(TransportEvent::PeerDown(peer_thumb)).await;
+    if mailbox_tx
+        .send(TransportEvent::PeerDown(peer_thumb))
+        .await
+        .is_err()
+    {
+        metrics.inc_production_peer_down_send_failed();
+        tracing::warn!(
+            peer = %hex::encode(peer_thumb.0),
+            "peer_inbound_task: runner mailbox closed; PeerDown lost (runner exited before per-peer cleanup)"
+        );
+    }
     metrics.inc_production_peer_disconnected();
     tracing::info!(
         peer = %hex::encode(peer_thumb.0),
@@ -1011,7 +1026,6 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
                 mailbox_tx.clone(),
                 Arc::clone(&metrics),
                 data_plane.clone(),
-                shutdown_rx.resubscribe(),
             )
             .await;
         }
@@ -1069,7 +1083,6 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
-    shutdown_rx: broadcast::Receiver<()>,
 ) {
     let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_CONCURRENCY_CAP));
     let mut handles = Vec::with_capacity(unconnected.len());
@@ -1099,7 +1112,6 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
         let mailbox_tx = mailbox_tx.clone();
         let metrics = Arc::clone(&metrics);
         let data_plane = data_plane.clone();
-        let shutdown_rx = shutdown_rx.resubscribe();
 
         let handle = tokio::spawn(async move {
             // The semaphore is only dropped when the outer sweep
@@ -1159,7 +1171,6 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                                     mailbox_tx,
                                     metrics.clone(),
                                     data_plane,
-                                    shutdown_rx,
                                 )
                                 .await
                                 {
@@ -1249,7 +1260,12 @@ fn jittered_retry_interval() -> Duration {
     }
     let r = u64::from_le_bytes(raw);
     // Map r to a signed jitter offset in
-    // [-JITTER_MS, +JITTER_MS].
+    // [-JITTER_MS, +JITTER_MS]. The `r % span` reduction has a
+    // ~span/2^64 ≈ 10⁻¹⁵ modulo bias against the largest residues —
+    // utterly negligible for retry jitter (it shifts the expected
+    // wait by < 1 ns) but noted so a future reuse of this helper in
+    // a context that *does* care about uniformity (cryptographic
+    // sampling, e.g.) doesn't inherit the bias silently.
     let jitter_ms = BOOTSTRAP_RETRY_JITTER.as_millis() as i64;
     let span = (2 * jitter_ms + 1) as u64;
     let offset_ms = (r % span) as i64 - jitter_ms;
@@ -1405,8 +1421,20 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     };
 
     // Spawn the TreeRunner. Holds the run-loop on its own internal
-    // tokio tasks; the returned handle exposes `snapshot()` +
-    // `subscribe()` for stats / observability.
+    // tokio tasks (event / tick / aem-tick); the returned handle
+    // exposes `snapshot()` + `subscribe()` for stats / observability.
+    //
+    // Shutdown ordering (F4): `_tree_runner` is held in this binding
+    // for the lifetime of `run_runtime`, including through the
+    // `runtime_shutdown_tx.send(())` broadcast and the post-shutdown
+    // join-with-budget below. The runner's event/tick/aem-tick tasks
+    // each hold their own `runtime_shutdown_tx.subscribe()` and exit
+    // cleanly on the broadcast; when `run_runtime` returns,
+    // `_tree_runner`'s Drop aborts any of those three tasks that
+    // didn't exit voluntarily within the budget. There is no public
+    // "shutdown_and_join" API yet — adding one is a v1.1 follow-up
+    // if/when an operator wants to observe the runner's drain
+    // separately from the sub-task drains we DO join below.
     let _tree_runner = TreeRunner::spawn_with(
         self_thumb,
         TreeRunnerExtra {
@@ -1570,9 +1598,13 @@ mod tests {
         assert_eq!(table.self_address(), self_addr);
     }
 
-    /// Unknown destination (not self, not in `peer_links`) → `Drop`.
-    /// L11 negative invariant: `Drop` is operator-visible via the
-    /// data-plane forwarder's `forwarding_drop_total` counter.
+    /// Unknown destination (not self, not in `peer_links`) → `Drop`
+    /// from the lookup itself. The L11 visibility (the data-plane
+    /// forwarder's `forwarding_drop_total` counter) is asserted in
+    /// the integration tests where `dispatch` is exercised against
+    /// this lookup (see `tests/runtime_outbound_loop.rs` and
+    /// `tests/runtime_ping6.rs`); this unit test pins the pure-
+    /// lookup contract only.
     #[test]
     fn direct_peers_table_returns_drop_for_unknown_destination() {
         use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};

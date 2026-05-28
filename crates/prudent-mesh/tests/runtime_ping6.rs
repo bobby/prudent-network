@@ -258,6 +258,13 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
     assert_eq!(daemon_b.metrics.production_envelope_encode_failed_total(), 0);
     assert_eq!(daemon_a.metrics.production_runner_mailbox_full_total(), 0);
     assert_eq!(daemon_b.metrics.production_runner_mailbox_full_total(), 0);
+    // F2 review followup: TUN write failures are a per-packet
+    // dropped-and-counted outcome that should NOT fire on the happy
+    // path (no kernel pressure, no namespace eviction during the
+    // test). A non-zero value here would indicate the new error-
+    // swallow path in `dispatch::Local` is mis-triggering.
+    assert_eq!(daemon_a.metrics.tun_packets_write_failed_total(), 0);
+    assert_eq!(daemon_b.metrics.tun_packets_write_failed_total(), 0);
 
     // Shutdown.
     let _ = a_shutdown_tx.send(());
