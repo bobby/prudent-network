@@ -178,6 +178,29 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     assert!(snap_guard.contains_key(&expected_client_ipv6));
     drop(snap_guard);
 
+    // 3-D.3b.1: DirectPeersNextHopTable reads live from the same
+    // QuicPeerLinks. Server's self_address derived from its own
+    // seed; routes the connected client as Forward(client_ipv6);
+    // routes an arbitrary other address as Drop; routes its own
+    // self_address as Local.
+    use prudent_mesh::daemon::runtime::DirectPeersNextHopTable;
+    use prudent_mesh::data_plane::next_hop::{NextHopDecision, NextHopTable};
+    let (server_keyset_typed, _) = derive_keyset_from_seed(SERVER_SEED_PEER_UP);
+    let server_keyset = KeySetBytes::from(&server_keyset_typed);
+    let server_ipv6 = derive_address_rfc4193(TEST_GID, &server_keyset).unwrap();
+    let next_hop = DirectPeersNextHopTable::new(server_ipv6, Arc::clone(&peers));
+    assert_eq!(next_hop.lookup(server_ipv6), NextHopDecision::Local);
+    assert_eq!(
+        next_hop.lookup(expected_client_ipv6),
+        NextHopDecision::Forward(expected_client_ipv6),
+        "registered peer routes as Forward(peer_ipv6)"
+    );
+    assert_eq!(
+        next_hop.lookup(prudent_core::address::Ipv6Address([0xfd; 16])),
+        NextHopDecision::Drop,
+        "unknown destination drops"
+    );
+
     // Production counters reflect the connection.
     assert_eq!(server.metrics.production_peer_connected_total(), 1);
     assert_eq!(server.metrics.production_peer_disconnected_total(), 0);

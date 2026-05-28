@@ -438,6 +438,79 @@ enum DeliveryErrorSource {
     Envelope(prudent_core::codec::cose::EnvelopeError),
 }
 
+// ===== DirectPeersNextHopTable (3-D.3b.1) ================================
+
+/// Live, [`QuicPeerLinks`]-backed
+/// [`crate::data_plane::next_hop::NextHopTable`] impl: every
+/// directly-connected peer is reachable as a one-hop
+/// [`crate::data_plane::next_hop::NextHopDecision::Forward`]
+/// to its own IPv6.
+///
+/// Lookup semantics:
+///   - `dest == self_address` → `Local`
+///   - `peer_links.get_by_ipv6(dest).is_some()` → `Forward(dest)`
+///   - otherwise → `Drop`
+///
+/// **Live, not snapshotted.** Each `lookup` does a fresh
+/// `QuicPeerLinks::get_by_ipv6` — so disconnects + re-connects
+/// since the table was constructed are visible to the very next
+/// forwarding decision. The data-plane forwarder loops hold this
+/// `Arc<dyn NextHopTable>` for their entire lifetimes; the
+/// dual-indexed registry under the hood is what makes the
+/// liveness work.
+///
+/// This is the production routing table for 3-D.3a — every direct
+/// peer can be reached in one hop, no multi-hop tree forwarding
+/// yet. Wiring the spanning-tree routing protocol's multi-hop
+/// output (greedy + snake fallback from `routing::forward`) into a
+/// dynamic `NextHopTable` impl is a later sub-batch; until then
+/// the daemon's data plane is "forward to direct peers only," which
+/// matches the routing protocol's behavior pre-convergence and is
+/// the minimum useful posture for ping6-between-direct-peers.
+pub struct DirectPeersNextHopTable {
+    self_address: prudent_core::address::Ipv6Address,
+    peer_links: Arc<QuicPeerLinks>,
+}
+
+impl DirectPeersNextHopTable {
+    /// Build a next-hop table against the shared peer registry.
+    /// `self_address` is the local node's L15-derived IPv6
+    /// (compute once at runtime startup via
+    /// [`prudent_core::address::derive_address_rfc4193`] against
+    /// the node's own keyset + network GID).
+    pub fn new(
+        self_address: prudent_core::address::Ipv6Address,
+        peer_links: Arc<QuicPeerLinks>,
+    ) -> Self {
+        Self {
+            self_address,
+            peer_links,
+        }
+    }
+
+    /// Borrow the local node's IPv6 — useful for tests + the
+    /// runtime's diagnostic logging.
+    pub fn self_address(&self) -> prudent_core::address::Ipv6Address {
+        self.self_address
+    }
+}
+
+impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
+    fn lookup(
+        &self,
+        dest: prudent_core::address::Ipv6Address,
+    ) -> crate::data_plane::next_hop::NextHopDecision {
+        use crate::data_plane::next_hop::NextHopDecision;
+        if dest == self.self_address {
+            NextHopDecision::Local
+        } else if self.peer_links.get_by_ipv6(dest).is_some() {
+            NextHopDecision::Forward(dest)
+        } else {
+            NextHopDecision::Drop
+        }
+    }
+}
+
 // ===== Accept loop + per-peer inbound task (3-D.3a.2) ===================
 
 /// Run the production accept loop on `endpoint` forever (until
@@ -1349,6 +1422,44 @@ mod tests {
             other => panic!("expected UnknownPeer, got {other:?}"),
         }
     }
+
+    /// `DirectPeersNextHopTable::lookup` returns `Local` for the
+    /// self-address branch even when no peers are registered.
+    /// Exercises the cheapest branch in isolation.
+    #[test]
+    fn direct_peers_table_returns_local_for_self_address() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let table = DirectPeersNextHopTable::new(self_addr, links);
+        assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
+        assert_eq!(table.self_address(), self_addr);
+    }
+
+    /// Unknown destination (not self, not in `peer_links`) → `Drop`.
+    /// L11 negative invariant: `Drop` is operator-visible via the
+    /// data-plane forwarder's `forwarding_drop_total` counter.
+    #[test]
+    fn direct_peers_table_returns_drop_for_unknown_destination() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let other = prudent_core::address::Ipv6Address([0xfe; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let table = DirectPeersNextHopTable::new(self_addr, links);
+        assert_eq!(table.lookup(other), NextHopDecision::Drop);
+    }
+
+    /// `Forward` branch — directly verifying the `get_by_ipv6` path
+    /// against a registered peer needs a real `PeerConnection`,
+    /// which lives in `tests/runtime_accept_loop.rs` post-3-D.3b.0
+    /// where the dual-index assertions also live. This unit test
+    /// just confirms the lookup matches the construction
+    /// parameters; the live `Forward(dest)` semantic is exercised
+    /// end-to-end by the ping6 test landing in 3-D.3b.4.
 
     /// `translate_received_frame` routes each opaque-Bytes variant
     /// straight through without re-decoding, and drops `Data` for
