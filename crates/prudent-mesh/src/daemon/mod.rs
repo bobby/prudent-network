@@ -124,6 +124,16 @@ pub enum DaemonError {
     /// error rather than panicked per L11.
     #[error("self IPv6 derivation: {0}")]
     SelfAddressDerive(prudent_core::address::AddressError),
+    /// 3-D.3b.4: opening the kernel TUN device failed at startup
+    /// (operator likely lacks `CAP_NET_ADMIN` on Linux or root
+    /// equivalence on macOS). The daemon refuses to start rather
+    /// than silently falling back to a no-op TUN — operators get
+    /// the discriminated cause in their journald, and ADR-0069
+    /// §5's "no silent 'daemon runs but ping6 fails'" rule
+    /// stays honored.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[error("kernel TUN open failed: {0}")]
+    KernelTunOpen(crate::tun::TunError),
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
     /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
@@ -266,32 +276,47 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // runtime drains in-flight QUIC connections, awaits sub-tasks
     // with `RUNTIME_SHUTDOWN_BUDGET`, then returns.
     //
-    // **TUN placeholder (3-D.3b.2 → 3-D.3b.4).** `run_runtime` now
-    // requires a `TunDevice` so the data-plane outbound loop can
-    // spawn. We pass `NoOpTunDevice` here as a placeholder: the
-    // daemon participates in the mesh's control plane (peer
-    // discovery, root election, peer-table maintenance) but
-    // discards all outbound IPv6 packets at the TUN boundary +
-    // never receives any. 3-D.3b.4 wires `KernelTunDevice`
-    // (Linux/macOS) so production daemons actually carry data.
-    // Existing tests (`tests/daemon_sighup_reload.rs`) that spawn
-    // the binary without root continue to work because the no-op
-    // TUN never touches the kernel.
+    // **TUN selection (3-D.3b.4).** `cfg.data_plane` decides
+    // between `KernelTunDevice` (production; opens a real TUN at
+    // the L15-derived IPv6) and `NoOpTunDevice` (headless;
+    // discards outbound IPv6 + never receives). Operators select
+    // explicitly per ADR-0069 §5's "no silent degradation"
+    // discipline. Tests that spawn the daemon binary without
+    // root (`tests/daemon_sighup_reload.rs`) set
+    // `data_plane = "disabled"` in their config TOML.
     let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(4);
     let runtime_endpoint = endpoint.clone();
     let runtime_metrics = Arc::clone(&metrics);
     let bootstrap_peers = bootstrap.peers.clone();
-    let tun: Arc<crate::tun::NoOpTunDevice> = Arc::new(crate::tun::NoOpTunDevice::new());
-    let runtime_handle = tokio::spawn(runtime::run_runtime(
-        self_thumb,
-        self_keyset_bytes,
-        secrets,
-        bootstrap_peers,
-        runtime_endpoint,
-        tun,
-        runtime_metrics,
-        runtime_shutdown_rx,
-    ));
+
+    let runtime_handle = match cfg.data_plane {
+        config::DataPlaneKind::Disabled => {
+            tracing::info!(
+                "data_plane = disabled; using NoOpTunDevice (headless mode — control plane only, no IPv6 carriage)"
+            );
+            let tun = Arc::new(crate::tun::NoOpTunDevice::new());
+            tokio::spawn(runtime::run_runtime(
+                self_thumb,
+                self_keyset_bytes,
+                secrets,
+                bootstrap_peers,
+                runtime_endpoint,
+                tun,
+                runtime_metrics,
+                runtime_shutdown_rx,
+            ))
+        }
+        config::DataPlaneKind::Kernel => spawn_kernel_runtime(
+            self_thumb,
+            self_keyset_bytes,
+            secrets,
+            bootstrap_peers,
+            runtime_endpoint,
+            gid,
+            runtime_metrics,
+            runtime_shutdown_rx,
+        )?,
+    };
 
     // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP
     // triggers a sanity-check reload (Wave D) without affecting
@@ -344,6 +369,72 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     tracing::info!("prudent-meshd exited cleanly");
     Ok(())
+}
+
+/// Spawn `run_runtime` with a real [`crate::tun::KernelTunDevice`].
+/// Linux + macOS only — on unsupported platforms the daemon refuses
+/// to start with `DaemonError::UnsupportedPlatform`.
+///
+/// Opens the TUN at the L15-derived IPv6 (the same address embedded
+/// in the node's hybrid cert's `SubjectCN`) and brings the interface
+/// up before handing the device to the runtime. `tappers` returns
+/// `EPERM` if the operator lacks `CAP_NET_ADMIN` (Linux) or root
+/// (macOS); the caller propagates that as `DaemonError::KernelTunOpen`.
+#[cfg(all(unix, not(madsim), any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_kernel_runtime(
+    self_thumb: prudent_core::identity::PubkeyThumbprint,
+    self_keyset: KeySetBytes,
+    secrets: SecretKeyBundle,
+    bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    endpoint: PeerEndpoint,
+    network_gid: prudent_core::address::NetworkGid,
+    metrics: Arc<MeshMetrics>,
+    shutdown_rx: broadcast::Receiver<()>,
+) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
+    let self_address = prudent_core::address::derive_address_rfc4193(network_gid, &self_keyset)
+        .map_err(DaemonError::SelfAddressDerive)?;
+    let tun = crate::tun::KernelTunDevice::new(self_address)
+        .map_err(DaemonError::KernelTunOpen)?;
+    let tun_name = tun
+        .name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "<unknown>".into());
+    tracing::info!(
+        tun = %tun_name,
+        address = %std::net::Ipv6Addr::from(self_address.0),
+        "data_plane = kernel; KernelTunDevice opened"
+    );
+    Ok(tokio::spawn(runtime::run_runtime(
+        self_thumb,
+        self_keyset,
+        secrets,
+        bootstrap_peers,
+        endpoint,
+        Arc::new(tun),
+        metrics,
+        shutdown_rx,
+    )))
+}
+
+/// `data_plane = "kernel"` on a non-Linux-non-macOS host: refuse to
+/// start per ADR-0069 §5. Operator gets a discriminated error
+/// rather than a silent fallback to NoOp.
+#[cfg(all(unix, not(madsim), not(any(target_os = "linux", target_os = "macos"))))]
+#[allow(clippy::too_many_arguments)]
+fn spawn_kernel_runtime(
+    _self_thumb: prudent_core::identity::PubkeyThumbprint,
+    _self_keyset: KeySetBytes,
+    _secrets: SecretKeyBundle,
+    _bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    _endpoint: PeerEndpoint,
+    _network_gid: prudent_core::address::NetworkGid,
+    _metrics: Arc<MeshMetrics>,
+    _shutdown_rx: broadcast::Receiver<()>,
+) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
+    Err(DaemonError::UnsupportedPlatform(
+        "data_plane = kernel requires Linux or macOS; set data_plane = \"disabled\" for control-plane-only operation",
+    ))
 }
 
 /// Sanity-check reload triggered by `SIGHUP` (Wave D).

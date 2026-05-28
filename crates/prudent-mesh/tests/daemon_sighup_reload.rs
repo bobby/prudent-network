@@ -103,6 +103,10 @@ fn sighup_triggers_reload_without_shutdown() {
     // Pick an ephemeral port the OS won't fight us over; `[::1]:0`
     // would have been even better but the config field requires a
     // concrete address. Using `0` lets the kernel pick.
+    // 3-D.3b.4: `data_plane = "disabled"` selects the
+    // `NoOpTunDevice` so the daemon doesn't try to open a kernel
+    // TUN (which would fail in CI without CAP_NET_ADMIN). The
+    // SIGHUP path being tested here is data-plane-agnostic.
     let config_body = format!(
         r#"
             listen                = "[::1]:0"
@@ -111,6 +115,7 @@ fn sighup_triggers_reload_without_shutdown() {
             bootstrap_list_path   = "{}"
             member_vc_paths       = ["{}"]
             stats_socket          = "{}"
+            data_plane            = "disabled"
         "#,
         keys_dir.display(),
         site_root.display(),

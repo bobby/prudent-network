@@ -1,0 +1,268 @@
+//! Integration test for 3-D.3b.4 — two-daemon **ping6 round trip**
+//! over `run_runtime`'s data plane.
+//!
+//! Closes the 3-D.3b arc: end-to-end bidirectional IPv6 datagram
+//! exchange between two in-process daemons. Combines every piece
+//! landed across 3-D.3b.0 → 3-D.3b.3:
+//!   - 3-D.3b.0 dual-indexed `QuicPeerLinks` (thumb + IPv6)
+//!   - 3-D.3b.1 `DirectPeersNextHopTable` live-reading the registry
+//!   - 3-D.3b.2 generic `run_runtime` taking `Arc<T: TunDevice>`
+//!     and spawning `outbound_loop`
+//!   - 3-D.3b.3 `peer_inbound_task` wrapping
+//!     `inbound_loop_for_connection` so received Data frames write
+//!     to the local TUN (Local) or relay over the next-hop peer
+//!     (Forward)
+//!
+//! Topology: daemon-A and daemon-B, each running `run_runtime`
+//! against a `MemoryTunDevice`. daemon-B bootstrap-connects to
+//! daemon-A. Test injects an IPv6 packet at A's TUN destined for
+//! B's L15 IPv6 → arrives at B's TUN. Then injects a packet at B's
+//! TUN destined for A's L15 IPv6 → arrives at A's TUN. Both
+//! directions verify the full TUN → outbound_loop → QUIC →
+//! inbound_loop_for_connection → TUN path.
+//!
+//! Negative invariants (L27): no encode failures, no forwarding
+//! drops, no malformed-data counts on either side.
+
+#![cfg(all(unix, feature = "daemon", not(madsim)))]
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use prudent_core::address::{derive_address_rfc4193, Ipv6Address, NetworkGid};
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
+use prudent_mesh::bootstrap::BootstrapPeer;
+use prudent_mesh::daemon::runtime::run_runtime;
+use prudent_mesh::metrics::MeshMetrics;
+use prudent_mesh::quic::PeerEndpoint;
+use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
+use prudent_mesh::tun::{MemoryTunControl, MemoryTunDevice};
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+
+const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
+
+const DAEMON_A_SEED: [u8; 32] = [0xE1; 32];
+const DAEMON_A_TLS_SEED: [u8; 32] = [0xE2; 32];
+const DAEMON_B_SEED: [u8; 32] = [0xE3; 32];
+const DAEMON_B_TLS_SEED: [u8; 32] = [0xE4; 32];
+
+struct Daemon {
+    endpoint: PeerEndpoint,
+    metrics: Arc<MeshMetrics>,
+    secrets: prudent_core::identity::SecretKeyBundle,
+    self_keyset: KeySetBytes,
+    thumb: PubkeyThumbprint,
+    address: Ipv6Address,
+    tun: Arc<MemoryTunDevice>,
+    tun_control: MemoryTunControl,
+}
+
+fn build_daemon(long_term_seed: [u8; 32], tls_seed: [u8; 32]) -> Daemon {
+    let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
+    let now: u64 = 1_900_000_000;
+    let params = HybridCertParams {
+        not_before_unix_secs: now,
+        not_after_unix_secs: now + 365 * 24 * 60 * 60,
+        serial_number: [0x77; 20],
+        tls_ed25519_seed: tls_seed,
+    };
+    let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
+    let thumb = keyset.thumbprint();
+    let self_keyset = KeySetBytes::from(&keyset);
+    let address = derive_address_rfc4193(TEST_GID, &self_keyset).unwrap();
+    let metrics = MeshMetrics::arc();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let endpoint =
+        PeerEndpoint::bind(bind, bundle, TEST_GID, TrustMode::TofuOpen, metrics.clone()).unwrap();
+    let (tun, tun_control) = MemoryTunDevice::new();
+    Daemon {
+        endpoint,
+        metrics,
+        secrets,
+        self_keyset,
+        thumb,
+        address,
+        tun,
+        tun_control,
+    }
+}
+
+/// Build a minimal IPv6 packet with the given src/dest. 40-byte
+/// header + a marker byte so the test can verify the right packet
+/// arrived (not just any packet).
+fn ipv6_packet(src: Ipv6Address, dest: Ipv6Address, marker: u8) -> Vec<u8> {
+    let mut p = vec![0u8; 41];
+    p[0] = 0x60; // version nibble
+    p[4] = 0;
+    p[5] = 1; // payload length = 1 byte
+    p[6] = 59; // next header = no-next
+    p[7] = 64; // hop limit
+    p[8..24].copy_from_slice(&src.0);
+    p[24..40].copy_from_slice(&dest.0);
+    p[40] = marker;
+    p
+}
+
+/// Wait for a packet at `tun_control` matching `expected_marker`
+/// within `deadline`. Drains intervening packets quietly so the
+/// test isn't sensitive to which iteration the target shows up on.
+async fn await_marker(
+    tun_control: &mut MemoryTunControl,
+    expected_marker: u8,
+    deadline: Duration,
+) -> Vec<u8> {
+    let end = Instant::now() + deadline;
+    while Instant::now() < end {
+        let remaining = end.saturating_duration_since(Instant::now());
+        match timeout(remaining, tun_control.recv_inbound()).await {
+            Ok(Some(pkt)) => {
+                if pkt.last().copied() == Some(expected_marker) {
+                    return pkt;
+                }
+                // Wrong packet — skip and keep waiting.
+            }
+            Ok(None) => panic!("MemoryTunDevice closed before packet arrived"),
+            Err(_) => break,
+        }
+    }
+    panic!(
+        "timed out waiting for IPv6 packet with marker 0x{expected_marker:02X} within {deadline:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
+    let daemon_a = build_daemon(DAEMON_A_SEED, DAEMON_A_TLS_SEED);
+    let daemon_b = build_daemon(DAEMON_B_SEED, DAEMON_B_TLS_SEED);
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_ipv6 = daemon_a.address;
+    let b_ipv6 = daemon_b.address;
+
+    // Extract the MemoryTunControl handles BEFORE the daemons are
+    // spawned (the Daemon struct doesn't let us share the control
+    // alongside the tun being moved into run_runtime).
+    let mut a_tun_control = daemon_a.tun_control;
+    let mut b_tun_control = daemon_b.tun_control;
+
+    // daemon-A: no bootstrap entries (accept side).
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::clone(&daemon_a.tun),
+        Arc::clone(&daemon_a.metrics),
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: bootstrap list contains daemon-A.
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("test daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::clone(&daemon_b.tun),
+        Arc::clone(&daemon_b.metrics),
+        b_shutdown_rx,
+    ));
+
+    // Wait for the bootstrap connect on B's side to register a
+    // peer on A's side. The L15-keyed registry is the canonical
+    // "ready" signal.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut both_connected = false;
+    while Instant::now() < deadline {
+        if daemon_a.metrics.production_peer_connected_total() >= 1
+            && daemon_b.metrics.production_peer_connected_total() >= 1
+        {
+            both_connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        both_connected,
+        "daemons never observed each other; A.peer_connected={}, B.peer_connected={}, B.bootstrap_attempts={}, B.bootstrap_failures={}",
+        daemon_a.metrics.production_peer_connected_total(),
+        daemon_b.metrics.production_peer_connected_total(),
+        daemon_b.metrics.production_bootstrap_connect_attempts_total(),
+        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+    );
+
+    // === Direction 1: A → B ===
+    // Inject a packet at A's TUN destined for B's IPv6. Expect it
+    // to appear at B's TUN.
+    let pkt_ab = ipv6_packet(a_ipv6, b_ipv6, 0xAB);
+    a_tun_control
+        .inject_outbound(pkt_ab.clone())
+        .await
+        .expect("inject A→B");
+    let received_at_b = await_marker(&mut b_tun_control, 0xAB, Duration::from_secs(5)).await;
+    assert_eq!(received_at_b, pkt_ab, "byte-identical packet at B's TUN");
+
+    // === Direction 2: B → A ===
+    let pkt_ba = ipv6_packet(b_ipv6, a_ipv6, 0xBA);
+    b_tun_control
+        .inject_outbound(pkt_ba.clone())
+        .await
+        .expect("inject B→A");
+    let received_at_a = await_marker(&mut a_tun_control, 0xBA, Duration::from_secs(5)).await;
+    assert_eq!(received_at_a, pkt_ba, "byte-identical packet at A's TUN");
+
+    // === Counters ===
+    // Both daemons sent at least one Data frame and received at
+    // least one. The forwarder marked each as Forward (outbound)
+    // and Local (inbound).
+    assert!(
+        daemon_a
+            .metrics
+            .inter_peer_frame_sent_total(prudent_mesh::metrics::FrameKind::Data)
+            >= 1
+    );
+    assert!(
+        daemon_b
+            .metrics
+            .inter_peer_frame_sent_total(prudent_mesh::metrics::FrameKind::Data)
+            >= 1
+    );
+    assert!(daemon_a.metrics.forwarding_forward_total() >= 1);
+    assert!(daemon_b.metrics.forwarding_forward_total() >= 1);
+    assert!(daemon_a.metrics.forwarding_local_total() >= 1);
+    assert!(daemon_b.metrics.forwarding_local_total() >= 1);
+    assert!(daemon_a.metrics.tun_packets_received_total() >= 1);
+    assert!(daemon_a.metrics.tun_packets_written_total() >= 1);
+    assert!(daemon_b.metrics.tun_packets_received_total() >= 1);
+    assert!(daemon_b.metrics.tun_packets_written_total() >= 1);
+
+    // L27 negative invariants on both sides.
+    assert_eq!(daemon_a.metrics.forwarding_drop_total(), 0);
+    assert_eq!(daemon_b.metrics.forwarding_drop_total(), 0);
+    assert_eq!(daemon_a.metrics.tun_invalid_packets_total(), 0);
+    assert_eq!(daemon_b.metrics.tun_invalid_packets_total(), 0);
+    assert_eq!(daemon_a.metrics.data_frames_malformed_total(), 0);
+    assert_eq!(daemon_b.metrics.data_frames_malformed_total(), 0);
+    assert_eq!(daemon_a.metrics.production_envelope_encode_failed_total(), 0);
+    assert_eq!(daemon_b.metrics.production_envelope_encode_failed_total(), 0);
+    assert_eq!(daemon_a.metrics.production_runner_mailbox_full_total(), 0);
+    assert_eq!(daemon_b.metrics.production_runner_mailbox_full_total(), 0);
+
+    // Shutdown.
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let join_deadline = Duration::from_secs(8);
+    let _ = timeout(join_deadline, a_handle).await;
+    let _ = timeout(join_deadline, b_handle).await;
+}

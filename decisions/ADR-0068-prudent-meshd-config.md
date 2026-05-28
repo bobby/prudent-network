@@ -32,6 +32,13 @@ Earlier 3-D.1 drafts of this ADR specified a hex-encoded `network_gid` TOML fiel
 
 In 3-D.2 the bootstrap file is currently a static unsigned `BootstrapList` (operator has fs-level trust); 3-D.3c will swap it to a `SignedBootstrapList` (ADR-0064) verified against trust anchors. Both shapes return the same inner `BootstrapList` to the daemon, so the GID extraction is unchanged across that switchover.
 
+**`data_plane` selector** (3-D.3b.4 — data-plane wiring sub-batch): the daemon's TUN backend is selected explicitly at config-parse time via the `data_plane` field. Two values:
+
+- `data_plane = "kernel"` (default; assumed when the field is absent) — production. The daemon opens a real `KernelTunDevice` at the L15-derived IPv6, bringing the interface up. Requires `CAP_NET_ADMIN` on Linux or root on macOS; on other platforms the daemon refuses to start with `DaemonError::UnsupportedPlatform`.
+- `data_plane = "disabled"` — headless. The daemon uses `NoOpTunDevice`: outbound packets are discarded at the TUN boundary, no packets are ever received from the host. The mesh's control plane (peer discovery, root election, peer-table maintenance) still runs end-to-end; only IPv6 carriage is silenced. Used by the daemon-binary subprocess tests (CI lacks `CAP_NET_ADMIN`) and by operator diagnostic / staging deployments that want to observe control-plane behaviour without opening a real kernel interface.
+
+The explicit selector — instead of silent fallback to NoOp on TUN-open failure — is ADR-0069 §5's "no silent 'daemon runs but ping6 fails'" rule: operators must opt into headless mode by name. A typo (`"kerbel"`) is a hard parse error rather than a silent fallback.
+
 ### 2. CLI surface: clap subcommands on one binary — `run` / `genkey` / `check-config`
 
 The binary is one `cargo build` artifact, deployed as one OpenWrt opkg, with subcommands as the only interaction surface:

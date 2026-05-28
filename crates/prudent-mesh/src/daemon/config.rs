@@ -38,6 +38,40 @@ pub const MAX_LISTEN_BYTES: usize = 128;
 /// deployment we want to support without an explicit ADR.
 pub const MAX_MEMBER_VC_PATHS: usize = 64;
 
+/// Which TUN backend the daemon should open at startup
+/// (3-D.3b.4). Per ADR-0069 §5: TUN open is the data-plane anchor
+/// — failing silently to a no-op TUN would let the daemon claim to
+/// participate in the mesh while not actually carrying any data,
+/// which the spec explicitly forbids. Operators choose at
+/// config-parse time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataPlaneKind {
+    /// Production: open a real
+    /// [`crate::tun::KernelTunDevice`] (Linux + macOS only) and
+    /// bring up the interface at the L15-derived IPv6 address.
+    /// On unsupported platforms, the daemon fails to start with
+    /// `DaemonError::UnsupportedPlatform`.
+    Kernel,
+    /// Headless: use
+    /// [`crate::tun::NoOpTunDevice`] — no IPv6 packets enter or
+    /// leave the host. The daemon participates in the mesh's
+    /// control plane (peer discovery, root election, peer-table
+    /// maintenance) but cannot carry data. Used by:
+    ///   - the daemon-binary subprocess tests (no root, no TUN
+    ///     permission in CI),
+    ///   - operator diagnostic / staging deployments that want
+    ///     to observe mesh control-plane behaviour without
+    ///     opening a real kernel interface.
+    Disabled,
+}
+
+impl Default for DataPlaneKind {
+    fn default() -> Self {
+        Self::Kernel
+    }
+}
+
 /// Errors surfaced by [`load_config`] / [`validate_config`].
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -92,6 +126,13 @@ struct DaemonConfigRaw {
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
     stats_socket: Option<PathBuf>,
+
+    /// TUN backend selector (3-D.3b.4). Defaults to
+    /// [`DataPlaneKind::Kernel`] when absent so production
+    /// deployments don't have to opt in; tests + headless ops
+    /// deployments set `data_plane = "disabled"`.
+    #[serde(default)]
+    data_plane: DataPlaneKind,
 }
 
 /// Validated daemon config — every field has a concrete value (defaults
@@ -109,6 +150,7 @@ pub struct DaemonConfig {
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
     pub stats_socket: PathBuf,
+    pub data_plane: DataPlaneKind,
 }
 
 impl DaemonConfigRaw {
@@ -136,6 +178,7 @@ impl DaemonConfigRaw {
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
             stats_socket,
+            data_plane: self.data_plane,
         })
     }
 }
@@ -250,6 +293,9 @@ mod tests {
         assert_eq!(cfg.keys_dir, PathBuf::from("./keys"));
         assert_eq!(cfg.stats_socket, PathBuf::from(DEFAULT_STATS_SOCKET));
         assert_eq!(cfg.member_vc_paths.len(), 1);
+        // 3-D.3b.4: omitted `data_plane` defaults to `Kernel` so
+        // production deployments don't have to opt in.
+        assert_eq!(cfg.data_plane, DataPlaneKind::Kernel);
     }
 
     #[test]
@@ -261,12 +307,41 @@ mod tests {
             bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v1.cbor", "/x/v2.cbor"]
             stats_socket          = "/run/prudent-meshd.sock"
+            data_plane            = "disabled"
         "#;
         let cfg = parse_config_str(s).expect("parse");
         assert_eq!(cfg.listen.port(), 9999);
         assert_eq!(cfg.keys_dir, PathBuf::from("/var/lib/prudent-mesh/keys"));
         assert_eq!(cfg.stats_socket, PathBuf::from("/run/prudent-meshd.sock"));
         assert_eq!(cfg.member_vc_paths.len(), 2);
+        assert_eq!(cfg.data_plane, DataPlaneKind::Disabled);
+    }
+
+    #[test]
+    fn data_plane_kernel_parses_explicitly() {
+        let s = r#"
+            site_root_pubkey_path = "/x/site.cbor"
+            bootstrap_list_path   = "/x/bootstrap.cbor"
+            member_vc_paths       = ["/x/v.cbor"]
+            data_plane            = "kernel"
+        "#;
+        let cfg = parse_config_str(s).expect("parse");
+        assert_eq!(cfg.data_plane, DataPlaneKind::Kernel);
+    }
+
+    #[test]
+    fn data_plane_unknown_value_is_rejected() {
+        // serde rejects unknown enum variants — operators with
+        // typos get a hard parse error rather than a silent fallback
+        // to Kernel.
+        let s = r#"
+            site_root_pubkey_path = "/x/site.cbor"
+            bootstrap_list_path   = "/x/bootstrap.cbor"
+            member_vc_paths       = ["/x/v.cbor"]
+            data_plane            = "kerbel"
+        "#;
+        let err = parse_config_str(s).unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
     }
 
     #[test]
