@@ -170,13 +170,14 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     );
     assert_eq!(peers.network_gid(), TEST_GID);
 
-    // data_plane_snapshot view round-trips the IPv6 → connection
-    // pairing — the data-plane forwarder reads this exact shape.
-    let snapshot = peers.data_plane_snapshot();
-    let snap_guard = snapshot.read().await;
-    assert_eq!(snap_guard.len(), 1);
-    assert!(snap_guard.contains_key(&expected_client_ipv6));
-    drop(snap_guard);
+    // data_plane_view hands out a clone of the shared inner
+    // Arc<RwLock<HashMap>> — the data-plane forwarder reads this
+    // exact shape, live.
+    let view = peers.data_plane_view();
+    let guard = view.read().expect("data_plane_view poisoned");
+    assert_eq!(guard.len(), 1);
+    assert!(guard.contains_key(&expected_client_ipv6));
+    drop(guard);
 
     // 3-D.3b.1: DirectPeersNextHopTable reads live from the same
     // QuicPeerLinks. Server's self_address derived from its own

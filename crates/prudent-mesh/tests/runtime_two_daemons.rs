@@ -26,6 +26,7 @@ use prudent_mesh::daemon::runtime::run_runtime;
 use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
+use prudent_mesh::tun::NoOpTunDevice;
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -74,6 +75,10 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
     let b_thumb = daemon_b.thumb;
 
     // daemon-A: no bootstrap entries (waits for inbound only).
+    // NoOpTunDevice: no data-plane assertions in this test —
+    // the two-daemon e2e is control-plane scoped. Real TUN
+    // wiring is exercised by `tests/runtime_outbound_loop.rs`
+    // (3-D.3b.2) and the eventual ping6 e2e (3-D.3b.4).
     let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
     let a_handle = tokio::spawn(run_runtime(
         a_thumb,
@@ -81,6 +86,7 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_a.secrets,
         Vec::new(),
         daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
         a_shutdown_rx,
     ));
@@ -98,6 +104,7 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_b.secrets,
         bootstrap_for_b,
         daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
         b_shutdown_rx,
     ));

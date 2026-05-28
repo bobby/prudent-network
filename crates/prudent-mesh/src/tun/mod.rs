@@ -40,6 +40,7 @@
 
 pub mod device;
 pub mod memory;
+pub mod noop;
 pub mod packet;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -47,6 +48,7 @@ pub mod kernel;
 
 pub use device::{TunDevice, TunError, MAX_TUN_PACKET_LEN};
 pub use memory::{MemoryTunControl, MemoryTunDevice, MEMORY_TUN_CHANNEL_DEPTH};
+pub use noop::NoOpTunDevice;
 pub use packet::{
     check_ipv6_header, parse_destination, parse_source, PacketParseError, IPV6_HEADER_LEN,
     IPV6_VERSION,

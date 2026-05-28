@@ -125,9 +125,12 @@ pub const BOOTSTRAP_SERVER_NAME: &str = "peer.prudent-mesh.local";
 /// derivation needs it, and a `QuicPeerLinks` instance is always
 /// tied to one network — sharing it across networks would conflate
 /// addressing.
-struct DualIndex {
+/// Control-plane half of the dual index: `by_thumb` and its reverse
+/// pointer `by_thumb_to_ipv6` (the L15 binding guarantees this
+/// mapping is injective). Guarded under one `std::sync::RwLock` so
+/// register/unregister stay atomic across the pair.
+struct ThumbIndex {
     by_thumb: HashMap<PubkeyThumbprint, PeerConnection>,
-    by_ipv6: HashMap<prudent_core::address::Ipv6Address, PeerConnection>,
     /// Reverse pointer from thumbprint to the IPv6 it was registered
     /// under. Lets [`QuicPeerLinks::unregister`] remove from both
     /// indexes in O(1) without scanning `by_ipv6` for a matching
@@ -139,11 +142,10 @@ struct DualIndex {
     by_thumb_to_ipv6: HashMap<PubkeyThumbprint, prudent_core::address::Ipv6Address>,
 }
 
-impl DualIndex {
+impl ThumbIndex {
     fn new() -> Self {
         Self {
             by_thumb: HashMap::new(),
-            by_ipv6: HashMap::new(),
             by_thumb_to_ipv6: HashMap::new(),
         }
     }
@@ -151,7 +153,17 @@ impl DualIndex {
 
 pub struct QuicPeerLinks {
     network_gid: prudent_core::address::NetworkGid,
-    inner: RwLock<DualIndex>,
+    /// Control-plane half. Guarded under `std::sync::RwLock`.
+    thumb: RwLock<ThumbIndex>,
+    /// Data-plane half. Lives under the same shared
+    /// [`crate::data_plane::forwarder::PeerConnections`] alias
+    /// (`Arc<std::sync::RwLock<HashMap<Ipv6Address, PeerConnection>>>`)
+    /// that the data-plane forwarder consumes — so handing
+    /// `Arc::clone(&self.ipv6)` to a forwarder loop gives a LIVE
+    /// view: subsequent `register`/`unregister` calls mutate the
+    /// shared inner map and the forwarder sees them on the next
+    /// dispatch (3-D.3b.2). No snapshot, no staleness.
+    ipv6: crate::data_plane::forwarder::PeerConnections,
 }
 
 impl QuicPeerLinks {
@@ -161,7 +173,8 @@ impl QuicPeerLinks {
     pub fn new(network_gid: prudent_core::address::NetworkGid) -> Self {
         Self {
             network_gid,
-            inner: RwLock::new(DualIndex::new()),
+            thumb: RwLock::new(ThumbIndex::new()),
+            ipv6: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -184,25 +197,30 @@ impl QuicPeerLinks {
     /// `handle_accepted_connection` in production) gets both from
     /// the single [`crate::quic::PeerConnection::peer_thumbprint_
     /// and_address`] cert extraction so they cannot disagree.
+    ///
+    /// Lock order: `thumb` first, then `ipv6`. Used consistently
+    /// across `register` and `unregister` so deadlocking is
+    /// structurally impossible.
     pub fn register(
         &self,
         peer: PubkeyThumbprint,
         ipv6: prudent_core::address::Ipv6Address,
         conn: PeerConnection,
     ) {
-        let mut guard = self.inner.write().expect("quic peer links poisoned");
+        let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
+        let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
         // If a prior entry for this thumb is being replaced under a
-        // different IPv6 (shouldn't happen given L15 injectivity, but
-        // possible if a caller passes mismatched args), drop the
-        // stale by_ipv6 entry so the maps stay 1:1.
-        if let Some(prior_ipv6) = guard.by_thumb_to_ipv6.get(&peer).copied() {
+        // different IPv6 (shouldn't happen given L15 injectivity,
+        // but possible if a caller passes mismatched args), drop
+        // the stale ipv6 entry so the maps stay 1:1.
+        if let Some(prior_ipv6) = thumb.by_thumb_to_ipv6.get(&peer).copied() {
             if prior_ipv6 != ipv6 {
-                guard.by_ipv6.remove(&prior_ipv6);
+                ipv6_map.remove(&prior_ipv6);
             }
         }
-        guard.by_thumb.insert(peer, conn.clone());
-        guard.by_ipv6.insert(ipv6, conn);
-        guard.by_thumb_to_ipv6.insert(peer, ipv6);
+        thumb.by_thumb.insert(peer, conn.clone());
+        thumb.by_thumb_to_ipv6.insert(peer, ipv6);
+        ipv6_map.insert(ipv6, conn);
     }
 
     /// Remove `peer` from the registry under both indexes. Returns
@@ -212,16 +230,17 @@ impl QuicPeerLinks {
     /// `Drop` releases the quinn handle.
     ///
     /// O(1): the `by_thumb_to_ipv6` reverse index hands us the
-    /// matching IPv6 directly, avoiding a linear scan over `by_ipv6`
-    /// for a `remote_address()` match. The L15 binding guarantees
-    /// the thumbprint→IPv6 mapping is injective so the reverse
-    /// pointer is unambiguous even when two peers share a NAT
-    /// `remote_address()`.
+    /// matching IPv6 directly, avoiding a linear scan over the
+    /// IPv6 map for a `remote_address()` match. The L15 binding
+    /// guarantees the thumbprint→IPv6 mapping is injective so the
+    /// reverse pointer is unambiguous even when two peers share a
+    /// NAT `remote_address()`.
     pub fn unregister(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
-        let mut guard = self.inner.write().expect("quic peer links poisoned");
-        let removed = guard.by_thumb.remove(&peer)?;
-        if let Some(ipv6) = guard.by_thumb_to_ipv6.remove(&peer) {
-            guard.by_ipv6.remove(&ipv6);
+        let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
+        let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
+        let removed = thumb.by_thumb.remove(&peer)?;
+        if let Some(ipv6) = thumb.by_thumb_to_ipv6.remove(&peer) {
+            ipv6_map.remove(&ipv6);
         }
         Some(removed)
     }
@@ -231,9 +250,9 @@ impl QuicPeerLinks {
     /// `quinn::Connection` which is `Arc`-shaped internally so the
     /// clone is just a refcount bump.
     pub fn get(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
-        self.inner
+        self.thumb
             .read()
-            .expect("quic peer links poisoned")
+            .expect("quic peer links thumb poisoned")
             .by_thumb
             .get(&peer)
             .cloned()
@@ -245,46 +264,35 @@ impl QuicPeerLinks {
         &self,
         ipv6: prudent_core::address::Ipv6Address,
     ) -> Option<PeerConnection> {
-        self.inner
+        self.ipv6
             .read()
-            .expect("quic peer links poisoned")
-            .by_ipv6
+            .expect("quic peer links ipv6 poisoned")
             .get(&ipv6)
             .cloned()
     }
 
-    /// Snapshot the IPv6 → [`PeerConnection`] view as the
-    /// data-plane forwarder's expected
-    /// [`crate::data_plane::forwarder::PeerConnections`]
-    /// `Arc<tokio::sync::RwLock<HashMap<Ipv6Address, PeerConnection>>>`
-    /// shape.
+    /// Hand out a clone of the SHARED data-plane IPv6 → connection
+    /// map as a [`crate::data_plane::forwarder::PeerConnections`].
+    /// This is a **live** view — the returned `Arc` and `self`
+    /// point at the same inner `RwLock<HashMap>`, so subsequent
+    /// `register`/`unregister` calls on `self` are immediately
+    /// visible to forwarder loops holding the clone.
     ///
-    /// **MIGRATION SHIM (3-D.3b.0 → 3-D.3b.1+).** This is a
-    /// frozen-in-time snapshot: the returned `Arc` owns a fresh
-    /// inner map, so subsequent `register`/`unregister` calls on
-    /// `self` are NOT visible to any holder of a prior snapshot.
-    /// Concretely, the data-plane forwarder loops that hold this
-    /// snapshot for their entire lifetimes will keep routing to
-    /// peers that have already disconnected (and miss peers that
-    /// have newly connected) until they re-snapshot. This is
-    /// acceptable for the short 3-D.3b.0 → 3-D.3b.1 window but is
-    /// the reason the forwarder refactor to direct `QuicPeerLinks`
-    /// reads is the next sub-batch. Do not add new callers of this
-    /// shim — `get_by_ipv6` is the live-read path.
-    pub fn data_plane_snapshot(&self) -> crate::data_plane::forwarder::PeerConnections {
-        use std::collections::HashMap as StdHashMap;
-        let guard = self.inner.read().expect("quic peer links poisoned");
-        let snapshot: StdHashMap<_, _> = guard.by_ipv6.clone();
-        std::sync::Arc::new(tokio::sync::RwLock::new(snapshot))
+    /// Replaces the 3-D.3b.0 frozen `data_plane_snapshot` shim
+    /// (which was visible only to a single point-in-time
+    /// snapshot and would have routed packets to disconnected
+    /// peers / missed newly-connected peers).
+    pub fn data_plane_view(&self) -> crate::data_plane::forwarder::PeerConnections {
+        Arc::clone(&self.ipv6)
     }
 
     /// Current number of registered peers. Cheap (read lock + len).
     /// Used by the stats UDS to report the daemon's view of the
     /// directly-connected peer count without taking the runner mutex.
     pub fn len(&self) -> usize {
-        self.inner
+        self.thumb
             .read()
-            .expect("quic peer links poisoned")
+            .expect("quic peer links thumb poisoned")
             .by_thumb
             .len()
     }
@@ -306,7 +314,7 @@ impl QuicPeerLinks {
 // internals.
 impl std::fmt::Debug for QuicPeerLinks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let guard = self.inner.read().expect("quic peer links poisoned");
+        let guard = self.thumb.read().expect("quic peer links thumb poisoned");
         f.debug_struct("QuicPeerLinks")
             .field("network_gid", &self.network_gid)
             .field("peer_count", &guard.by_thumb.len())
@@ -1232,19 +1240,30 @@ pub const RUNTIME_SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
 /// an over-cap peer list). Per-peer failures are logged + counted
 /// but do not return.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_runtime(
+pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     self_thumb: PubkeyThumbprint,
     self_keyset: prudent_core::identity::KeySetBytes,
     secrets: SecretKeyBundle,
     bootstrap_peers: Vec<BootstrapPeer>,
     endpoint: PeerEndpoint,
+    tun: Arc<T>,
     metrics: Arc<MeshMetrics>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     use crate::routing::runner::{RunnerConfig, TreeRunner, TreeRunnerExtra};
 
+    // Derive the local node's L15 IPv6 address from the network GID
+    // + self keyset. Used by [`DirectPeersNextHopTable`] to identify
+    // packets destined for this host (Local) vs. peers (Forward).
+    // The same derivation runs at handshake time in the TLS
+    // verifier; this is the post-bind, pre-spawn pre-compute.
+    let self_address =
+        prudent_core::address::derive_address_rfc4193(endpoint.network_gid(), &self_keyset)
+            .map_err(DaemonError::SelfAddressDerive)?;
+
     tracing::info!(
         self_thumb = %hex::encode(self_thumb.0),
+        self_address = %std::net::Ipv6Addr::from(self_address.0),
         bootstrap_peers = bootstrap_peers.len(),
         "run_runtime: starting"
     );
@@ -1354,7 +1373,38 @@ pub async fn run_runtime(
         runtime_shutdown_tx.subscribe(),
     ));
 
-    tracing::info!("run_runtime: TreeRunner + accept_loop + bootstrap_loop spawned");
+    // Spawn the data-plane outbound loop (3-D.3b.2). Reads packets
+    // from the TUN device, consults `DirectPeersNextHopTable`
+    // (live-reads `peer_links` per `get_by_ipv6`), and dispatches
+    // each packet to the next-hop peer's `PeerConnection`.
+    //
+    // **Live view, not snapshot.** `peer_links.data_plane_view()`
+    // hands the forwarder loop a clone of the SAME inner
+    // `Arc<RwLock<HashMap<Ipv6, PeerConnection>>>` that
+    // `register`/`unregister` mutate. Peers connected after spawn
+    // (including via bootstrap, which runs concurrently) are
+    // immediately visible on the next dispatch.
+    //
+    // `outbound_loop` does not currently subscribe to a shutdown
+    // channel of its own — its blocking `tun.read_packet()` only
+    // wakes when the task handle is `abort()`ed in the drain
+    // below. Adding a `select!` against shutdown is the right v1.1
+    // followup; for v1 we rely on abort, which is sufficient with
+    // a NoOpTunDevice (never wakes) or a real TUN (always wakes
+    // on real packets so the deadline + abort path fires reliably).
+    let outbound_next_hop: Arc<dyn crate::data_plane::next_hop::NextHopTable> = Arc::new(
+        DirectPeersNextHopTable::new(self_address, Arc::clone(&peer_links)),
+    );
+    let outbound_handle = tokio::spawn(crate::data_plane::forwarder::outbound_loop(
+        Arc::clone(&tun),
+        outbound_next_hop,
+        peer_links.data_plane_view(),
+        Arc::clone(&metrics),
+    ));
+
+    tracing::info!(
+        "run_runtime: TreeRunner + accept_loop + bootstrap_loop + outbound_loop spawned"
+    );
 
     // Wait for the external shutdown signal.
     let _ = external_shutdown_rx.recv().await;
@@ -1369,10 +1419,15 @@ pub async fn run_runtime(
     endpoint.close(0, b"prudent-meshd runtime shutdown");
 
     // Join sub-tasks with a budget (ADR-0069 §7) — a wedged peer
-    // connection shouldn't prevent daemon exit.
+    // connection shouldn't prevent daemon exit. `outbound_loop` is
+    // abort()ed explicitly here because it does not respond to the
+    // runtime broadcast (see spawn-site comment); the timeout
+    // protects against a wedged TUN-read.
+    outbound_handle.abort();
     let _ = tokio::time::timeout(RUNTIME_SHUTDOWN_BUDGET, async {
         let _ = accept_handle.await;
         let _ = bootstrap_handle.await;
+        let _ = outbound_handle.await;
     })
     .await;
 

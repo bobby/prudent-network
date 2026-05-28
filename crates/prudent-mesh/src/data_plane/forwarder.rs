@@ -25,9 +25,7 @@
 //! connects + removing them when a connection drops.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use tokio::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use prudent_core::address::Ipv6Address;
 
@@ -46,6 +44,14 @@ use super::next_hop::{NextHopDecision, NextHopTable};
 /// `connect` / `accept`; removal on connection drop is the caller's
 /// responsibility (typically inside a wrapper task that calls
 /// [`inbound_loop_for_connection`] and removes on return).
+///
+/// Backed by `std::sync::RwLock` (NOT `tokio::sync::RwLock`) so the
+/// production `QuicPeerLinks` registry can hand out a clone of its
+/// internal IPv6 index as a live shared view (3-D.3b.2 — the
+/// production `register`/`unregister` calls are sync and cannot
+/// `await` to acquire a tokio lock). Critical sections are O(1)
+/// HashMap operations; held strictly across a `get`/`insert`/
+/// `remove`, never across an `.await`.
 pub type PeerConnections = Arc<RwLock<HashMap<Ipv6Address, PeerConnection>>>;
 
 /// Read packets from `tun`, run the next-hop decision, dispatch.
@@ -60,7 +66,7 @@ pub async fn outbound_loop<T, N>(
 ) -> Result<(), DataPlaneError>
 where
     T: TunDevice,
-    N: NextHopTable,
+    N: NextHopTable + ?Sized,
 {
     let mut buf = vec![0u8; MAX_TUN_PACKET_LEN];
     loop {
@@ -99,7 +105,7 @@ pub async fn inbound_loop_for_connection<T, N, F>(
 ) -> Result<(), DataPlaneError>
 where
     T: TunDevice,
-    N: NextHopTable,
+    N: NextHopTable + ?Sized,
     F: FnMut(ReceivedFrame) + Send + 'static,
 {
     loop {
@@ -149,7 +155,7 @@ async fn dispatch<T, N>(
 ) -> Result<(), DataPlaneError>
 where
     T: TunDevice,
-    N: NextHopTable,
+    N: NextHopTable + ?Sized,
 {
     match next_hop.lookup(dest) {
         NextHopDecision::Local => {
@@ -159,8 +165,13 @@ where
             Ok(())
         }
         NextHopDecision::Forward(peer_ipv6) => {
-            let conns = peer_connections.read().await;
-            match conns.get(&peer_ipv6) {
+            // Sync RwLock — released before any `.await` follows.
+            let conn = peer_connections
+                .read()
+                .expect("peer_connections poisoned")
+                .get(&peer_ipv6)
+                .cloned();
+            match conn {
                 Some(conn) => {
                     // `send_data` itself bumps the per-frame-kind sent
                     // counter; we add the forwarding-outcome counter

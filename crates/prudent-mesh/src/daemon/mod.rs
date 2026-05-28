@@ -116,6 +116,14 @@ pub enum DaemonError {
     /// deliver inbound events.
     #[error("runner mailbox closed: {0}")]
     MailboxClosed(String),
+    /// 3-D.3b.2: deriving the local node's L15 IPv6 address from
+    /// the self-keyset + network GID failed inside
+    /// [`runtime::run_runtime`]. Unreachable in practice (the
+    /// keyset is the same one `build_self_signed_hybrid_cert`
+    /// already accepted) but surfaced as a discriminated startup
+    /// error rather than panicked per L11.
+    #[error("self IPv6 derivation: {0}")]
+    SelfAddressDerive(prudent_core::address::AddressError),
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
     /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
@@ -257,16 +265,30 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // shutdown channel. SIGTERM/SIGINT fire this channel; the
     // runtime drains in-flight QUIC connections, awaits sub-tasks
     // with `RUNTIME_SHUTDOWN_BUDGET`, then returns.
+    //
+    // **TUN placeholder (3-D.3b.2 → 3-D.3b.4).** `run_runtime` now
+    // requires a `TunDevice` so the data-plane outbound loop can
+    // spawn. We pass `NoOpTunDevice` here as a placeholder: the
+    // daemon participates in the mesh's control plane (peer
+    // discovery, root election, peer-table maintenance) but
+    // discards all outbound IPv6 packets at the TUN boundary +
+    // never receives any. 3-D.3b.4 wires `KernelTunDevice`
+    // (Linux/macOS) so production daemons actually carry data.
+    // Existing tests (`tests/daemon_sighup_reload.rs`) that spawn
+    // the binary without root continue to work because the no-op
+    // TUN never touches the kernel.
     let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(4);
     let runtime_endpoint = endpoint.clone();
     let runtime_metrics = Arc::clone(&metrics);
     let bootstrap_peers = bootstrap.peers.clone();
+    let tun: Arc<crate::tun::NoOpTunDevice> = Arc::new(crate::tun::NoOpTunDevice::new());
     let runtime_handle = tokio::spawn(runtime::run_runtime(
         self_thumb,
         self_keyset_bytes,
         secrets,
         bootstrap_peers,
         runtime_endpoint,
+        tun,
         runtime_metrics,
         runtime_shutdown_rx,
     ));
