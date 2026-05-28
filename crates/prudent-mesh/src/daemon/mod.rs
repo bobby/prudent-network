@@ -148,6 +148,17 @@ pub enum DaemonError {
         #[source]
         source: crate::trust::SiteRootError,
     },
+    /// 3-D.3c.0c: reading or decoding a Member VC envelope file
+    /// at one of `cfg.member_vc_paths` failed. Per ADR-0068 §4
+    /// the daemon refuses to start. Structural decode only — the
+    /// admission `Verifier` runs its 8-step pipeline at
+    /// `vc_negotiate` time (3-D.3c.2+).
+    #[error("member_vc at {path}: {source}")]
+    MemberVcLoad {
+        path: std::path::PathBuf,
+        #[source]
+        source: trust_anchors::MemberVcError,
+    },
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
     /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
@@ -269,6 +280,19 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         site_did = %site_root.site_did.as_str(),
         site_root_path = %cfg.site_root_pubkey_path.display(),
         "site root pubkey loaded"
+    );
+
+    // 3-D.3c.0c: load + structurally-decode every Member VC at
+    // `cfg.member_vc_paths`. Structural decode only — admission
+    // verification (chain walk, hybrid sig verify, status list,
+    // Rekor inclusion) lands at `vc_negotiate` time when the
+    // `admission-trust` feature is on (3-D.3c.2+). Until then the
+    // load is a startup-time canary: a corrupt file fails fast
+    // before peers connect.
+    let member_vcs = trust_anchors::load_member_vcs(&cfg.member_vc_paths)?;
+    tracing::info!(
+        count = member_vcs.len(),
+        "member VC envelope(s) loaded"
     );
 
     let cert_params = build_cert_params()?;
@@ -545,8 +569,7 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
     // 4. Site root pubkey: re-decode (3-D.3c.0b upgraded this
     //    from a metadata-only probe to a full parse) so a
     //    corrupted file shows up at SIGHUP time rather than at
-    //    the next restart. Member VC files are still metadata-
-    //    probed until 3-D.3c.0c lands the VC loader.
+    //    the next restart.
     match trust_anchors::validate_site_root_pubkey(&probe_cfg.site_root_pubkey_path) {
         Ok(()) => tracing::info!(
             site_root_path = %probe_cfg.site_root_pubkey_path.display(),
@@ -558,24 +581,28 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
             "reload: site_root_pubkey FAILED — next restart would refuse to start"
         ),
     }
+    // 5. Member VC files: 3-D.3c.0c upgraded these from
+    //    metadata-only probes to full HybridEnvelope44 decodes,
+    //    same rationale as site_root_pubkey above. Per-VC
+    //    failures are independent — one corrupt VC doesn't
+    //    suppress the validation of the others.
     for (i, path) in probe_cfg.member_vc_paths.iter().enumerate() {
-        probe_trust_anchor("member_vc", i, path);
+        match trust_anchors::validate_member_vc(path) {
+            Ok(()) => tracing::info!(
+                index = i,
+                path = %path.display(),
+                "reload: member_vc OK"
+            ),
+            Err(e) => tracing::warn!(
+                index = i,
+                path = %path.display(),
+                error = %e,
+                "reload: member_vc FAILED — next restart would refuse to start"
+            ),
+        }
     }
 }
 
-#[cfg(all(unix, not(madsim)))]
-fn probe_trust_anchor(kind: &'static str, index: usize, path: &Path) {
-    match std::fs::metadata(path) {
-        Ok(_) => tracing::info!(
-            kind, index, path = %path.display(),
-            "reload: trust-anchor file present"
-        ),
-        Err(e) => tracing::warn!(
-            kind, index, path = %path.display(), error = %e,
-            "reload: trust-anchor file MISSING — next restart would refuse to start"
-        ),
-    }
-}
 
 #[cfg(all(unix, not(madsim)))]
 fn build_cert_params() -> Result<HybridCertParams, DaemonError> {
