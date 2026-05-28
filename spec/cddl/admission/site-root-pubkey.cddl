@@ -1,0 +1,32 @@
+;;; SiteRootPubkey on-disk wire format (ADR-0071; 3-D.3c.0a)
+;;;
+;;; The Site root pubkey is THE admission trust anchor. Operators
+;;; install this file on each node out-of-band (scp, ansible,
+;;; pre-flash, …) at `cfg.site_root_pubkey_path`. `prudent-meshd`
+;;; reads it at startup and converts to a
+;;; `prudent_admission::verifier::TrustedRoot` to seed the
+;;; admission `Verifier`.
+;;;
+;;; dCBOR deterministic encoding (PROTOCOLS §2). Map keys are
+;;; emitted in lexicographic order; explicit ByteString at every
+;;; byte-string field (L3). L7 caps: every pubkey field has an
+;;; exact-length check (no .size ranges — the values are pinned by
+;;; ADR-0001 / `prudent_core::identity`).
+;;;
+;;; **No validity window. No outer signature.** See ADR-0071 for
+;;; the rationale. Operators rotate by replacing the file; trust
+;;; is filesystem permissions + out-of-band install.
+;;;
+;;; Forward compat: `v` is a hard version pin — `decode` rejects
+;;; anything other than the current version. A v2 format would add
+;;; a parallel `site-root-pubkey-v2.cddl` and a parallel parse
+;;; arm; clients explicitly choose which to accept.
+
+site-root-pubkey = {
+    "v"        : uint,                ; format version (= 1)
+    "site_did" : tstr .size (1..256), ; DID URI for the Site (MAX_DID_URI_LEN)
+    "ed25519"  : bytes .size 32,      ; ED25519_PUBKEY_LEN
+    "mldsa"    : bytes .size 1312,    ; MLDSA44_PUBKEY_LEN
+    "x25519"   : bytes .size 32,      ; X25519_PUBKEY_LEN
+    "mlkem"    : bytes .size 1184,    ; MLKEM768_PUBKEY_LEN
+}

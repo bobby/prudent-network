@@ -44,7 +44,12 @@ use thiserror::Error;
 
 pub mod disaster;
 pub mod revocation;
+pub mod site_root;
 pub mod vc_present;
+
+pub use site_root::{
+    SiteRootError, SiteRootPubkey, MAX_SITE_ROOT_PUBKEY_BYTES, SITE_ROOT_PUBKEY_VERSION,
+};
 
 #[cfg(feature = "admission-trust")]
 use self::disaster::CachedSnapshot;
