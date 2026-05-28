@@ -226,17 +226,33 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
         0
     );
 
-    // 3-D.3b.2 scope: daemon-A drops the Data frame in
-    // translate_received_frame (inbound_loop_for_connection
-    // integration lands in 3-D.3b.3). So tun_packets_written on
-    // daemon-A stays at 0. Asserting this explicitly pins the
-    // current state so the assertion flips meaningfully when
-    // 3-D.3b.3 lands.
-    assert_eq!(
-        daemon_a.metrics.tun_packets_written_total(),
-        0,
-        "Data frame should NOT have reached daemon-A's TUN until 3-D.3b.3 wires inbound_loop_for_connection"
+    // 3-D.3b.3: daemon-A's peer_inbound_task now wraps
+    // inbound_loop_for_connection — Data frames destined for
+    // daemon-A's own L15 IPv6 (which this packet is, since
+    // `dest = a_ipv6`) land in NextHopDecision::Local and get
+    // written to daemon-A's TUN. With daemon-A's TUN being a
+    // NoOpTunDevice, the write succeeds silently and the
+    // `tun_packets_written_total` counter ticks. This is the
+    // 3-D.3b.2 → 3-D.3b.3 flip: the negative invariant
+    // (`tun_packets_written == 0`) is now a positive invariant
+    // (`>= 1` within a polling deadline).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut a_wrote = false;
+    while Instant::now() < deadline {
+        if daemon_a.metrics.tun_packets_written_total() >= 1 {
+            a_wrote = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        a_wrote,
+        "daemon-A's inbound loop should have routed Data → TUN write within 2s; got tun_packets_written = {}",
+        daemon_a.metrics.tun_packets_written_total()
     );
+    // forwarding_local_total on daemon-A: the Data frame's
+    // destination matched daemon-A's self_address → NextHopDecision::Local.
+    assert!(daemon_a.metrics.forwarding_local_total() >= 1);
 
     // Shutdown.
     let _ = a_shutdown_tx.send(());

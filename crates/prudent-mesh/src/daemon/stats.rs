@@ -240,6 +240,10 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "production_envelope_encode_failed_total" => {
             m.production_envelope_encode_failed_total()
         }
+        "production_nonce_mint_rng_failures_total" => {
+            m.production_nonce_mint_rng_failures_total()
+        }
+        "production_runner_mailbox_full_total" => m.production_runner_mailbox_full_total(),
         _ => return None,
     })
 }
@@ -289,6 +293,8 @@ const COUNTER_NAMES: &[&str] = &[
     "production_bootstrap_connect_failures_total",
     "production_vc_negotiation_failed_total",
     "production_envelope_encode_failed_total",
+    "production_nonce_mint_rng_failures_total",
+    "production_runner_mailbox_full_total",
 ];
 
 #[cfg(test)]

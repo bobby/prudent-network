@@ -489,6 +489,28 @@ pub struct MeshMetrics {
     /// restart. Dedicated counter per L28 /
     /// `feedback_dedicated_failure_counters.md`.
     production_nonce_mint_rng_failures: AtomicU64,
+
+    /// 3-D.3b.3: per-peer inbound task's `on_control` callback
+    /// (driving `inbound_loop_for_connection`) tried to push a
+    /// translated `TransportEvent::Frame` into the runner mailbox
+    /// via `try_send` and got `TrySendError::Full`. The frame is
+    /// dropped — control frames are best-effort per
+    /// `MESH_ROUTING §4.1`, and the runner will receive the
+    /// retransmit / next-cycle equivalent. Bumped per dropped
+    /// frame so operator dashboards see persistent under-
+    /// provisioning of the runner mailbox (the default cap is
+    /// [`crate::daemon::runtime::RUNNER_MAILBOX_CAPACITY`]).
+    ///
+    /// **Why try_send instead of await:** the callback signature
+    /// of [`crate::data_plane::forwarder::inbound_loop_for_connection`]
+    /// is sync (`FnMut(ReceivedFrame)`), so the async mailbox
+    /// send must be non-blocking. Dropping on Full + counting is
+    /// the L11-correct fallback; deeper "lossless on-control"
+    /// semantics would require widening the callback signature
+    /// to `async FnMut` (Rust feature-gated as of 2026) or
+    /// channel-bridging the callback to a separate drain task
+    /// (lose ordering). Neither is justified for v1.
+    production_runner_mailbox_full: AtomicU64,
 }
 
 impl MeshMetrics {
@@ -1167,6 +1189,15 @@ impl MeshMetrics {
     pub fn production_envelope_encode_failed_total(&self) -> u64 {
         self.production_envelope_encode_failed
             .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_runner_mailbox_full(&self) {
+        self.production_runner_mailbox_full
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn production_runner_mailbox_full_total(&self) -> u64 {
+        self.production_runner_mailbox_full
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn inc_production_nonce_mint_rng_failures(&self) {

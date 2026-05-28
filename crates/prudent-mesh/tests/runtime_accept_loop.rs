@@ -35,12 +35,36 @@ use bytes::Bytes;
 
 use prudent_core::address::NetworkGid;
 use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
-use prudent_mesh::daemon::runtime::{accept_loop, QuicPeerLinks};
+use prudent_mesh::daemon::runtime::{
+    accept_loop, DirectPeersNextHopTable, InboundDataPlaneDeps, QuicPeerLinks,
+};
 use prudent_mesh::metrics::{FrameKind, MeshMetrics};
 use prudent_mesh::quic::{connect, PeerEndpoint};
 use prudent_mesh::routing::runner::RoutingFrame;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
 use prudent_mesh::transport::TransportEvent;
+use prudent_mesh::tun::NoOpTunDevice;
+
+/// Helper: build an [`InboundDataPlaneDeps`] suitable for control-
+/// plane-scoped accept-loop tests. NoOp TUN (data-plane outbound
+/// loop blocks forever, never matters for these tests) + a live
+/// [`DirectPeersNextHopTable`] keyed off the supplied
+/// `peer_links` so any control-frame dispatch path that happens
+/// to fall through `inbound_loop_for_connection`'s on_control
+/// route is exercised against a real next-hop table rather than a
+/// stub. `self_address` is the all-zeros L15 IPv6 — none of the
+/// in-bound frames in these tests are `Data` (which would be the
+/// only path that consults `self_address`), so the literal value
+/// is immaterial.
+fn test_data_plane(peer_links: &Arc<QuicPeerLinks>) -> InboundDataPlaneDeps<NoOpTunDevice> {
+    InboundDataPlaneDeps {
+        tun: Arc::new(NoOpTunDevice::new()),
+        next_hop: Arc::new(DirectPeersNextHopTable::new(
+            prudent_core::address::Ipv6Address([0; 16]),
+            Arc::clone(peer_links),
+        )),
+    }
+}
 
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::timeout;
@@ -127,11 +151,13 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     let accept_endpoint = server.endpoint.clone();
     let accept_peers = Arc::clone(&peers);
     let accept_metrics = Arc::clone(&server.metrics);
+    let accept_data_plane = test_data_plane(&peers);
     let accept_handle = tokio::spawn(accept_loop(
         accept_endpoint,
         accept_peers,
         mailbox_tx,
         accept_metrics,
+        accept_data_plane,
         shutdown_rx,
     ));
 
@@ -330,6 +356,7 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
         Arc::clone(&peers),
         mailbox_tx,
         Arc::clone(&server.metrics),
+        test_data_plane(&peers),
         shutdown_rx,
     ));
 
@@ -365,6 +392,7 @@ async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
         Arc::clone(&peers),
         mailbox_tx,
         Arc::clone(&server.metrics),
+        test_data_plane(&peers),
         shutdown_rx,
     ));
 

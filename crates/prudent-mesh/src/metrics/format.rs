@@ -545,6 +545,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Kernel RNG (getrandom::fill) failed inside the production mint_nonce closure used by daemon::runtime. The daemon process::abort()s on the first such failure rather than continuing with predictable nonces, so this counter is at most 1 per daemon lifetime; the increment lands before abort so a scrape between failure and systemd restart sees it. A non-zero value indicates a serious system-level fault (kernel entropy source unavailable).",
         metrics.production_nonce_mint_rng_failures_total(),
     );
+    emit(
+        &mut s,
+        "production_runner_mailbox_full_total",
+        "Per-peer inbound task tried to push a control TransportEvent::Frame into the runner mailbox via try_send and got Full. The frame was dropped (control frames are best-effort per MESH_ROUTING §4.1). Sustained increment signals the runner mailbox cap (RUNNER_MAILBOX_CAPACITY) is too small for the mesh's control-frame burst rate or the runner is slow to drain.",
+        metrics.production_runner_mailbox_full_total(),
+    );
 
     s
 }

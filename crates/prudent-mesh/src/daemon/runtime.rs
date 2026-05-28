@@ -519,6 +519,32 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
     }
 }
 
+// ===== Per-peer inbound data-plane deps (3-D.3b.3) ======================
+
+/// Per-peer inbound data-plane parameters shared by [`accept_loop`],
+/// [`bootstrap_loop`], and the per-peer inbound task they spawn via
+/// [`handle_accepted_connection`].
+///
+/// Bundled into a single struct so the loop function signatures
+/// stay readable as the data plane fleshes out — without this the
+/// accept-loop signature alone would push past 8 parameters. Each
+/// per-peer inbound task hands these into
+/// [`crate::data_plane::forwarder::inbound_loop_for_connection`]
+/// verbatim.
+pub struct InboundDataPlaneDeps<T: crate::tun::TunDevice + 'static> {
+    pub tun: Arc<T>,
+    pub next_hop: Arc<dyn crate::data_plane::next_hop::NextHopTable>,
+}
+
+impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
+    fn clone(&self) -> Self {
+        Self {
+            tun: Arc::clone(&self.tun),
+            next_hop: Arc::clone(&self.next_hop),
+        }
+    }
+}
+
 // ===== Accept loop + per-peer inbound task (3-D.3a.2) ===================
 
 /// Run the production accept loop on `endpoint` forever (until
@@ -558,11 +584,12 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
 /// errors → no shed (the OS will recover or the operator will notice
 /// via counters)." The `quic_handshakes_failed_total` counter already
 /// bumps inside [`accept`] on handshake-level failures.
-pub async fn accept_loop(
+pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     peers: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
+    data_plane: InboundDataPlaneDeps<T>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     loop {
@@ -581,6 +608,7 @@ pub async fn accept_loop(
                             Arc::clone(&peers),
                             mailbox_tx.clone(),
                             Arc::clone(&metrics),
+                            data_plane.clone(),
                             shutdown_rx.resubscribe(),
                         )
                         .await
@@ -643,11 +671,12 @@ pub async fn accept_loop(
 /// Returns an error only if the thumbprint extraction or `PeerUp`
 /// mailbox send fails. In either case the connection is dropped (no
 /// register, no inbound task spawn) so the registry stays consistent.
-async fn handle_accepted_connection(
+async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     conn: PeerConnection,
     peers: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
+    data_plane: InboundDataPlaneDeps<T>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     // Single cert parse → both indexes (control-plane thumbprint +
@@ -686,86 +715,107 @@ async fn handle_accepted_connection(
         peers,
         mailbox_tx,
         metrics,
+        data_plane,
         shutdown_rx,
     ));
 
     Ok(())
 }
 
-/// Drain inbound frames from `conn` and push translated
-/// [`RoutingFrame`] events into `mailbox_tx`. On exit (clean close,
-/// transport error, or shutdown signal), unregister from `peers`,
-/// emit `PeerDown(peer_thumb)`, and bump
-/// `production_peer_disconnected_total`.
+/// Per-peer inbound task: drives
+/// [`crate::data_plane::forwarder::inbound_loop_for_connection`]
+/// against the connection, with a sync `on_control` callback that
+/// translates each control [`ReceivedFrame`] into a
+/// [`RoutingFrame`] and pushes it into the runner mailbox.
 ///
-/// `ReceivedFrame::Data` is dropped in 3-D.3a.2 (the data-plane
-/// forwarder wiring lands in 3-D.3b). `RootAnnouncement` and
-/// `PeerAdvertisement` payloads are decoded as
-/// [`HybridEnvelope44`]; decode failure bumps
-/// `inter_peer_frame_decode_failed_total` and drops the frame (L11
-/// — the counter makes the silent drop visible without bringing
-/// down the connection).
-async fn peer_inbound_task(
+/// The data-plane forwarder handles `ReceivedFrame::Data` itself:
+/// destinations matching the local node's L15 address are written
+/// to `data_plane.tun`; destinations matching another connected
+/// peer's L15 address are forwarded over that peer's
+/// `PeerConnection` (the relay case); unknown destinations bump
+/// `forwarding_drop_total`. Control frames (`RootAnnouncement`,
+/// `PeerAdvertisement`, `RevocationMutation`, `AemPinSketch`,
+/// `AemNegentropy`) are routed to the callback.
+///
+/// **Sync callback + `try_send`.**
+/// [`inbound_loop_for_connection`]'s callback signature is
+/// `FnMut(ReceivedFrame) + Send + 'static`, so the mailbox push
+/// must be non-blocking. On `TrySendError::Full`, the frame is
+/// dropped and `production_runner_mailbox_full_total` ticks. On
+/// `TrySendError::Closed`, the runner has exited — we can't
+/// abort the inbound loop from inside the callback, but the
+/// callback's drops here are bounded (any further closed-mailbox
+/// sends are no-ops); the daemon's runtime shutdown path will
+/// abort the per-peer task shortly.
+///
+/// On loop exit (clean close, transport error): unregister from
+/// `peers`, emit `PeerDown(peer_thumb)`, bump
+/// `production_peer_disconnected_total`. The explicit shutdown
+/// channel from the prior implementation is replaced by
+/// `endpoint.close()` at runtime shutdown — that drives
+/// `recv_frame()` to return cleanly so this task naturally exits.
+async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     conn: PeerConnection,
     peer_thumb: PubkeyThumbprint,
     peers: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
-    mut shutdown_rx: broadcast::Receiver<()>,
+    data_plane: InboundDataPlaneDeps<T>,
+    _shutdown_rx: broadcast::Receiver<()>,
 ) {
-    loop {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.recv() => {
-                tracing::debug!(
-                    peer = %hex::encode(peer_thumb.0),
-                    "peer_inbound_task: shutdown signal; exiting"
+    let callback_metrics = Arc::clone(&metrics);
+    let callback_mailbox = mailbox_tx.clone();
+    let callback_thumb = peer_thumb;
+    let on_control = move |received: crate::quic::ReceivedFrame| {
+        let routing_frame = match translate_received_frame(received, &callback_metrics) {
+            Some(f) => f,
+            None => return,
+        };
+        let event = TransportEvent::Frame {
+            from: callback_thumb,
+            frame: routing_frame,
+        };
+        match callback_mailbox.try_send(event) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                callback_metrics.inc_production_runner_mailbox_full();
+                tracing::warn!(
+                    peer = %hex::encode(callback_thumb.0),
+                    "peer_inbound_task: runner mailbox full; dropping control frame"
                 );
-                break;
             }
-            recv = conn.recv_frame() => {
-                match recv {
-                    Ok(Some(received)) => {
-                        if let Some(routing_frame) =
-                            translate_received_frame(received, &metrics)
-                        {
-                            // Mailbox-closed means runner has exited;
-                            // exit the loop and let the cleanup path
-                            // bump PeerDown for symmetry.
-                            if mailbox_tx
-                                .send(TransportEvent::Frame {
-                                    from: peer_thumb,
-                                    frame: routing_frame,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(
-                                    peer = %hex::encode(peer_thumb.0),
-                                    "peer_inbound_task: mailbox closed; exiting"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) => {
-                        // Peer closed the connection cleanly.
-                        tracing::info!(
-                            peer = %hex::encode(peer_thumb.0),
-                            "peer_inbound_task: peer closed connection"
-                        );
-                        break;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            peer = %hex::encode(peer_thumb.0),
-                            error = %e,
-                            "peer_inbound_task: transport error; exiting"
-                        );
-                        break;
-                    }
-                }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(
+                    peer = %hex::encode(callback_thumb.0),
+                    "peer_inbound_task: runner mailbox closed; subsequent control frames will be dropped until task exits"
+                );
             }
+        }
+    };
+
+    let result = crate::data_plane::forwarder::inbound_loop_for_connection(
+        conn,
+        Arc::clone(&data_plane.tun),
+        Arc::clone(&data_plane.next_hop),
+        peers.data_plane_view(),
+        Arc::clone(&metrics),
+        on_control,
+    )
+    .await;
+
+    match result {
+        Ok(()) => {
+            tracing::info!(
+                peer = %hex::encode(peer_thumb.0),
+                "peer_inbound_task: peer closed connection"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                peer = %hex::encode(peer_thumb.0),
+                error = %e,
+                "peer_inbound_task: inbound loop exited with error"
+            );
         }
     }
 
@@ -788,11 +838,24 @@ async fn peer_inbound_task(
 }
 
 /// Translate a [`ReceivedFrame`] into a [`RoutingFrame`] suitable for
-/// the runner mailbox. Returns `None` for frames the runner does not
-/// consume in 3-D.3a.2 (`Data` — pending the data-plane wiring in
-/// 3-D.3b) or for envelopes whose body fails canonical decode (the
-/// `inter_peer_frame_decode_failed_total` counter bumps so the drop
-/// is visible per L11).
+/// the runner mailbox. Returns `None` for envelopes whose body fails
+/// canonical decode (`inter_peer_frame_decode_failed_total` bumps so
+/// the drop is visible per L11) and for `Data` frames (defense in
+/// depth — see below).
+///
+/// **`Data` arm is unreachable in production.** Post-3-D.3b.3,
+/// [`crate::data_plane::forwarder::inbound_loop_for_connection`]
+/// routes `ReceivedFrame::Data` to its own dispatch path (TUN write
+/// for Local destinations, peer-forward for Forward destinations,
+/// `forwarding_drop_total` for unreachable destinations) and never
+/// hands `Data` to the `on_control` callback. Keeping the
+/// `Data → None` arm here as defense in depth: if a future refactor
+/// changes the forwarder's contract and starts routing `Data` to
+/// `on_control`, the runtime won't translate it to a `RoutingFrame`
+/// it doesn't have a variant for; instead the frame is silently
+/// dropped at this boundary. A future audit that finds the `Data`
+/// arm firing in production is a hint that the forwarder's contract
+/// has drifted.
 fn translate_received_frame(
     received: ReceivedFrame,
     metrics: &MeshMetrics,
@@ -826,13 +889,11 @@ fn translate_received_frame(
         ReceivedFrame::AemPinSketch(bytes) => Some(RoutingFrame::AemPinSketch(bytes)),
         ReceivedFrame::AemNegentropy(bytes) => Some(RoutingFrame::AemNegentropy(bytes)),
         ReceivedFrame::Data(_) => {
-            // Data-plane forwarder integration lands in 3-D.3b. Until
-            // then, `Data` frames are accepted by the QUIC receive
-            // path (the `inter_peer_frame_data_received_total` counter
-            // bumps inside `recv_frame`) but cannot be forwarded —
-            // there is no TUN to write them to and no next-hop table
-            // to consult. Dropping here is the only honest choice
-            // until the data plane lands.
+            // Defense in depth (3-D.3b.3): inbound_loop_for_connection
+            // routes Data to its own dispatch and never hands it to
+            // on_control. If this arm ever fires in production the
+            // forwarder's contract has drifted — see the function
+            // docstring.
             None
         }
     }
@@ -889,13 +950,14 @@ fn translate_received_frame(
 ///
 /// Returns `Ok(())` only on shutdown signal. Connect failures do not
 /// terminate the loop.
-pub async fn bootstrap_loop(
+pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     bootstrap_peers: Vec<BootstrapPeer>,
     self_thumb: PubkeyThumbprint,
     peer_links: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
+    data_plane: InboundDataPlaneDeps<T>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     if bootstrap_peers.len() > crate::bootstrap::MAX_BOOTSTRAP_PEERS {
@@ -948,6 +1010,7 @@ pub async fn bootstrap_loop(
                 Arc::clone(&peer_links),
                 mailbox_tx.clone(),
                 Arc::clone(&metrics),
+                data_plane.clone(),
                 shutdown_rx.resubscribe(),
             )
             .await;
@@ -999,12 +1062,13 @@ pub async fn bootstrap_loop(
 ///      tries the next address. Empty-addresses (defense in depth;
 ///      `BootstrapPeer::validate` rejects this at load time)
 ///      bumps the same counter.
-async fn run_bootstrap_sweep(
+async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
     endpoint: &PeerEndpoint,
     unconnected: &[&BootstrapPeer],
     peer_links: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
+    data_plane: InboundDataPlaneDeps<T>,
     shutdown_rx: broadcast::Receiver<()>,
 ) {
     let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_CONCURRENCY_CAP));
@@ -1034,6 +1098,7 @@ async fn run_bootstrap_sweep(
         let peer_links = Arc::clone(&peer_links);
         let mailbox_tx = mailbox_tx.clone();
         let metrics = Arc::clone(&metrics);
+        let data_plane = data_plane.clone();
         let shutdown_rx = shutdown_rx.resubscribe();
 
         let handle = tokio::spawn(async move {
@@ -1093,6 +1158,7 @@ async fn run_bootstrap_sweep(
                                     peer_links,
                                     mailbox_tx,
                                     metrics.clone(),
+                                    data_plane,
                                     shutdown_rx,
                                 )
                                 .await
@@ -1353,12 +1419,25 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         runtime_shutdown_tx.subscribe(),
     );
 
+    // Construct the per-peer inbound data-plane deps once and
+    // clone into accept_loop + bootstrap_loop; each spawned
+    // per-peer inbound task gets a fresh clone via
+    // `handle_accepted_connection`.
+    let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> = Arc::new(
+        DirectPeersNextHopTable::new(self_address, Arc::clone(&peer_links)),
+    );
+    let inbound_data_plane = InboundDataPlaneDeps {
+        tun: Arc::clone(&tun),
+        next_hop: Arc::clone(&next_hop_for_inbound),
+    };
+
     // Spawn the accept loop.
     let accept_handle = tokio::spawn(accept_loop(
         endpoint.clone(),
         Arc::clone(&peer_links),
         mailbox_tx.clone(),
         Arc::clone(&metrics),
+        inbound_data_plane.clone(),
         runtime_shutdown_tx.subscribe(),
     ));
 
@@ -1370,6 +1449,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         Arc::clone(&peer_links),
         mailbox_tx,
         Arc::clone(&metrics),
+        inbound_data_plane,
         runtime_shutdown_tx.subscribe(),
     ));
 
@@ -1392,12 +1472,9 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // followup; for v1 we rely on abort, which is sufficient with
     // a NoOpTunDevice (never wakes) or a real TUN (always wakes
     // on real packets so the deadline + abort path fires reliably).
-    let outbound_next_hop: Arc<dyn crate::data_plane::next_hop::NextHopTable> = Arc::new(
-        DirectPeersNextHopTable::new(self_address, Arc::clone(&peer_links)),
-    );
     let outbound_handle = tokio::spawn(crate::data_plane::forwarder::outbound_loop(
         Arc::clone(&tun),
-        outbound_next_hop,
+        Arc::clone(&next_hop_for_inbound),
         peer_links.data_plane_view(),
         Arc::clone(&metrics),
     ));

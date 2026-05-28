@@ -22,13 +22,29 @@ use std::time::Duration;
 use prudent_core::address::NetworkGid;
 use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
 use prudent_mesh::bootstrap::BootstrapPeer;
-use prudent_mesh::daemon::runtime::{accept_loop, bootstrap_loop, QuicPeerLinks};
+use prudent_mesh::daemon::runtime::{
+    accept_loop, bootstrap_loop, DirectPeersNextHopTable, InboundDataPlaneDeps, QuicPeerLinks,
+};
 use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
 use prudent_mesh::routing::runner::RoutingFrame;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
 use prudent_mesh::transport::TransportEvent;
+use prudent_mesh::tun::NoOpTunDevice;
 use tokio::sync::{broadcast, mpsc};
+
+/// Helper: control-plane-scoped [`InboundDataPlaneDeps`] for the
+/// bootstrap-loop tests. NoOp TUN + live next-hop table (zero
+/// self-address — none of these tests inject `Data` frames).
+fn test_data_plane(peer_links: &Arc<QuicPeerLinks>) -> InboundDataPlaneDeps<NoOpTunDevice> {
+    InboundDataPlaneDeps {
+        tun: Arc::new(NoOpTunDevice::new()),
+        next_hop: Arc::new(DirectPeersNextHopTable::new(
+            prudent_core::address::Ipv6Address([0; 16]),
+            Arc::clone(peer_links),
+        )),
+    }
+}
 use tokio::time::timeout;
 
 const TEST_GID: NetworkGid = NetworkGid([0xAB, 0xCD, 0xEF, 0x01, 0x02]);
@@ -93,6 +109,7 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
         Arc::clone(&a_peers),
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
+        test_data_plane(&a_peers),
         a_shutdown_rx,
     ));
 
@@ -109,6 +126,7 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
         Arc::clone(&b_peers),
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
+        test_data_plane(&b_peers),
         b_shutdown_rx,
     ));
 
@@ -178,6 +196,7 @@ async fn bootstrap_loop_bumps_failure_counter_on_unreachable_peer() {
         Arc::clone(&peers),
         mailbox_tx,
         Arc::clone(&daemon_b.metrics),
+        test_data_plane(&peers),
         shutdown_rx,
     ));
 
@@ -248,9 +267,10 @@ async fn bootstrap_loop_rejects_oversized_peer_list() {
         daemon.endpoint.clone(),
         peers,
         PubkeyThumbprint([0xFF; 32]),
-        peer_links,
+        Arc::clone(&peer_links),
         mailbox_tx,
         Arc::clone(&daemon.metrics),
+        test_data_plane(&peer_links),
         shutdown_rx,
     )
     .await;
@@ -293,6 +313,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         Arc::clone(&a_peers),
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
+        test_data_plane(&a_peers),
         a_shutdown_rx,
     ));
 
@@ -311,6 +332,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         Arc::clone(&b_peers),
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
+        test_data_plane(&b_peers),
         b_shutdown_rx,
     ));
 
@@ -381,6 +403,7 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
         Arc::clone(&a_peers),
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
+        test_data_plane(&a_peers),
         a_shutdown_rx,
     ));
 
@@ -396,6 +419,7 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
         Arc::clone(&b_peers),
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
+        test_data_plane(&b_peers),
         b_shutdown_rx,
     ));
 
@@ -468,6 +492,7 @@ async fn bootstrap_loop_skips_self_thumbprint_in_eligible_set() {
         Arc::clone(&peers),
         mailbox_tx,
         Arc::clone(&daemon_b.metrics),
+        test_data_plane(&peers),
         shutdown_rx,
     ));
 
