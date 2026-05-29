@@ -2,14 +2,14 @@
 //!
 //! Library code shared with `bin/prudent-meshd.rs`: TOML config
 //! parsing, PEM keyfile I/O, shutdown-signal handling, the local
-//! UDS stats query surface, and the top-level [`run_daemon`] entry
+//! UDS stats query surface, and the top-level `run_daemon` entry
 //! that ties them together.
 //!
-//! **Scope of the 3-D.2 sub-batch.** [`run_daemon`] loads the
+//! **Scope of the 3-D.2 sub-batch.** `run_daemon` loads the
 //! config + key bundle, builds a hybrid self-signed cert from the
 //! four long-term keys, binds the QUIC [`crate::quic::PeerEndpoint`],
 //! spawns the stats UDS listener, and blocks on
-//! [`signals::shutdown_signal`]. It does **NOT** yet spawn a
+//! `signals::shutdown_signal`. It does **NOT** yet spawn a
 //! production `TreeRunner` or run accept/connect loops — those are
 //! 3-D.3's work. The 3-D.2 daemon is "the outer ring": it proves
 //! the keyfile + cert + endpoint + signal + stats chain end-to-end,
@@ -259,7 +259,7 @@ pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
 ///
 /// `config_path` is the on-disk source for `cfg`; it is held so
 /// that SIGHUP can re-validate the config file itself (not just
-/// the files it references) — see [`handle_sighup_reload`].
+/// the files it references) — see `handle_sighup_reload`.
 ///
 /// On `SIGTERM` / `SIGINT`: closes the QUIC endpoint with a clean
 /// goodbye, aborts the stats listener, awaits the runtime drain
@@ -319,10 +319,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // load is a startup-time canary: a corrupt file fails fast
     // before peers connect.
     let member_vcs = trust_anchors::load_member_vcs(&cfg.member_vc_paths)?;
-    tracing::info!(
-        count = member_vcs.len(),
-        "member VC envelope(s) loaded"
-    );
+    tracing::info!(count = member_vcs.len(), "member VC envelope(s) loaded");
 
     // 3-D.3c.3: build the admission context that the runtime hands to
     // its accept + bootstrap loops so each successful TLS handshake
@@ -492,7 +489,10 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             }
         }
     };
-    tracing::info!(?shutdown_reason, "shutdown signal received; draining runtime");
+    tracing::info!(
+        ?shutdown_reason,
+        "shutdown signal received; draining runtime"
+    );
 
     // Fire runtime shutdown + await drain. `run_runtime` itself
     // closes the endpoint + joins its sub-tasks with the
@@ -543,8 +543,7 @@ fn spawn_kernel_runtime(
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
     let self_address = prudent_core::address::derive_address_rfc4193(network_gid, &self_keyset)
         .map_err(DaemonError::SelfAddressDerive)?;
-    let tun = crate::tun::KernelTunDevice::new(self_address)
-        .map_err(DaemonError::KernelTunOpen)?;
+    let tun = crate::tun::KernelTunDevice::new(self_address).map_err(DaemonError::KernelTunOpen)?;
     let tun_name = tun
         .name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -701,7 +700,6 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
         }
     }
 }
-
 
 #[cfg(all(unix, not(madsim)))]
 fn build_cert_params() -> Result<HybridCertParams, DaemonError> {

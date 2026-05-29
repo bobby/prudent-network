@@ -8,7 +8,7 @@
 //! # How disaster mode works in the mesh
 //!
 //! 1. Operator detects Rekor unreachability (> 72 h per `ADMISSION.md §14`).
-//! 2. Operator calls [`DisasterModeConfig::build_verifier`] with a
+//! 2. Operator calls [`CachedSnapshot::build_verifier`] with a
 //!    pre-fetched [`CachedSnapshot`] to get a disaster-mode-enabled
 //!    `Verifier`, then passes the config to the runner via
 //!    [`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`].

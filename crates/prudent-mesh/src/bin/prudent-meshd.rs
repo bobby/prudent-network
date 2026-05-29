@@ -2,10 +2,12 @@
 //!
 //! clap-derive subcommands per ADR-0068 decision 2:
 //!
-//!   prudent-meshd run --config <path>
-//!   prudent-meshd genkey --out-dir <path> [--force]
-//!   prudent-meshd check-config <path>
-//!   prudent-meshd stats [--socket <path>] <query>
+//! ```text
+//! prudent-meshd run --config <path>
+//! prudent-meshd genkey --out-dir <path> [--force]
+//! prudent-meshd check-config <path>
+//! prudent-meshd stats [--socket <path>] <query>
+//! ```
 //!
 //! Logs to stderr via `tracing-subscriber` with `RUST_LOG`-controlled
 //! filtering (ADR-0068 decision 6). On `SIGTERM` / `SIGINT` the `run`

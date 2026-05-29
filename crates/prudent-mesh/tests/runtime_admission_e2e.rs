@@ -38,12 +38,7 @@
 //! duplication — at three copies the savings clear the cost of the
 //! shared-module indirection.
 
-#![cfg(all(
-    unix,
-    feature = "daemon",
-    feature = "admission-trust",
-    not(madsim)
-))]
+#![cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
 
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -236,11 +231,7 @@ struct Daemon {
 /// from the seed rather than try to clone `SecretKeyBundle` (which
 /// isn't `Clone`-derivable: ML-DSA / ML-KEM secrets are zeroize-
 /// only and the bundle deliberately exposes no copy).
-fn build_daemon(
-    long_term_seed: [u8; 32],
-    tls_seed: [u8; 32],
-    verifier: Arc<Verifier>,
-) -> Daemon {
+fn build_daemon(long_term_seed: [u8; 32], tls_seed: [u8; 32], verifier: Arc<Verifier>) -> Daemon {
     let (typed, secrets) = derive_keyset_from_seed(long_term_seed);
     let now: u64 = 1_900_000_000;
     let params = HybridCertParams {
@@ -393,20 +384,34 @@ async fn two_daemons_with_valid_vcs_register_peer() {
          peer_connected = {}, peer_vc_invalid = {}, peer_rejected = {}, \
          stream_failed = {}, codec_failed = {}, timeout = {}, conn_closed = {}",
         daemon_a.metrics.production_peer_connected_total(),
-        daemon_a.metrics.production_vc_negotiation_peer_vc_invalid_total(),
-        daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
-        daemon_a.metrics.production_vc_negotiation_stream_failed_total(),
-        daemon_a.metrics.production_vc_negotiation_codec_failed_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_peer_vc_invalid_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_peer_rejected_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_stream_failed_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_codec_failed_total(),
         daemon_a.metrics.production_vc_negotiation_timeout_total(),
-        daemon_a.metrics.production_vc_negotiation_connection_closed_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_connection_closed_total(),
     );
     assert!(
         b_saw,
         "daemon-B never registered a peer through the gate; \
          peer_connected = {}, attempts = {}, failures = {}",
         daemon_b.metrics.production_peer_connected_total(),
-        daemon_b.metrics.production_bootstrap_connect_attempts_total(),
-        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total(),
     );
 
     // Negative invariant (per L11 + L28): a successful admission
@@ -416,19 +421,27 @@ async fn two_daemons_with_valid_vcs_register_peer() {
     for (label, count) in [
         (
             "peer_rejected_a",
-            daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
+            daemon_a
+                .metrics
+                .production_vc_negotiation_peer_rejected_total(),
         ),
         (
             "peer_vc_invalid_a",
-            daemon_a.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+            daemon_a
+                .metrics
+                .production_vc_negotiation_peer_vc_invalid_total(),
         ),
         (
             "stream_failed_a",
-            daemon_a.metrics.production_vc_negotiation_stream_failed_total(),
+            daemon_a
+                .metrics
+                .production_vc_negotiation_stream_failed_total(),
         ),
         (
             "codec_failed_a",
-            daemon_a.metrics.production_vc_negotiation_codec_failed_total(),
+            daemon_a
+                .metrics
+                .production_vc_negotiation_codec_failed_total(),
         ),
         (
             "timeout_a",
@@ -436,23 +449,33 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         ),
         (
             "connection_closed_a",
-            daemon_a.metrics.production_vc_negotiation_connection_closed_total(),
+            daemon_a
+                .metrics
+                .production_vc_negotiation_connection_closed_total(),
         ),
         (
             "peer_rejected_b",
-            daemon_b.metrics.production_vc_negotiation_peer_rejected_total(),
+            daemon_b
+                .metrics
+                .production_vc_negotiation_peer_rejected_total(),
         ),
         (
             "peer_vc_invalid_b",
-            daemon_b.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+            daemon_b
+                .metrics
+                .production_vc_negotiation_peer_vc_invalid_total(),
         ),
         (
             "stream_failed_b",
-            daemon_b.metrics.production_vc_negotiation_stream_failed_total(),
+            daemon_b
+                .metrics
+                .production_vc_negotiation_stream_failed_total(),
         ),
         (
             "codec_failed_b",
-            daemon_b.metrics.production_vc_negotiation_codec_failed_total(),
+            daemon_b
+                .metrics
+                .production_vc_negotiation_codec_failed_total(),
         ),
         (
             "timeout_b",
@@ -460,7 +483,9 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         ),
         (
             "connection_closed_b",
-            daemon_b.metrics.production_vc_negotiation_connection_closed_total(),
+            daemon_b
+                .metrics
+                .production_vc_negotiation_connection_closed_total(),
         ),
     ] {
         assert_eq!(
@@ -586,7 +611,9 @@ async fn wrong_scope_vc_blocked_at_gate() {
     let b_rejected = daemon_b
         .metrics
         .production_vc_negotiation_peer_rejected_total();
-    let b_attempts = daemon_b.metrics.production_bootstrap_connect_attempts_total();
+    let b_attempts = daemon_b
+        .metrics
+        .production_bootstrap_connect_attempts_total();
 
     assert!(
         a_invalid >= 1,
@@ -620,12 +647,16 @@ async fn wrong_scope_vc_blocked_at_gate() {
     // The wrong-direction counters must stay at zero — the rejected-
     // bucket attribution is what makes operator alerting meaningful.
     assert_eq!(
-        daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
+        daemon_a
+            .metrics
+            .production_vc_negotiation_peer_rejected_total(),
         0,
         "daemon-A bumped peer_rejected (we sent VcResult to bob, we didn't receive one)"
     );
     assert_eq!(
-        daemon_b.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+        daemon_b
+            .metrics
+            .production_vc_negotiation_peer_vc_invalid_total(),
         0,
         "daemon-B bumped peer_vc_invalid (we never verified alice's VC — alice rejected us first)"
     );

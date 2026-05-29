@@ -150,14 +150,21 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
 
     // Daemon-B's bootstrap path: ≥1 attempt, 0 failures.
     assert!(
-        daemon_b.metrics.production_bootstrap_connect_attempts_total() >= 1,
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total()
+            >= 1,
         "daemon-B bootstrap attempts = 0; bootstrap loop didn't run"
     );
     assert_eq!(
-        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total(),
         0,
         "unexpected bootstrap failures: {}",
-        daemon_b.metrics.production_bootstrap_connect_failures_total()
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total()
     );
 
     // Daemon-A's bootstrap path: zero attempts (empty bootstrap
@@ -165,22 +172,36 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
     // overall daemon health verifies the bootstrap loop exited
     // cleanly on the empty-list input instead of silently looping.
     assert_eq!(
-        daemon_a.metrics.production_bootstrap_connect_attempts_total(),
+        daemon_a
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
         0,
         "daemon-A bootstrap attempts = {}; expected 0 because daemon-A has no bootstrap peers",
-        daemon_a.metrics.production_bootstrap_connect_attempts_total()
+        daemon_a
+            .metrics
+            .production_bootstrap_connect_attempts_total()
     );
     assert_eq!(
-        daemon_a.metrics.production_bootstrap_connect_failures_total(),
+        daemon_a
+            .metrics
+            .production_bootstrap_connect_failures_total(),
         0,
         "daemon-A bootstrap failures = {}; expected 0",
-        daemon_a.metrics.production_bootstrap_connect_failures_total()
+        daemon_a
+            .metrics
+            .production_bootstrap_connect_failures_total()
     );
 
     // Encode-failure counter should stay at 0 in both directions —
     // no envelope encode failures during normal mesh chatter.
-    assert_eq!(daemon_a.metrics.production_envelope_encode_failed_total(), 0);
-    assert_eq!(daemon_b.metrics.production_envelope_encode_failed_total(), 0);
+    assert_eq!(
+        daemon_a.metrics.production_envelope_encode_failed_total(),
+        0
+    );
+    assert_eq!(
+        daemon_b.metrics.production_envelope_encode_failed_total(),
+        0
+    );
 
     // Nonce minting succeeded throughout. The production
     // mint_nonce closure (review followup) aborts the daemon on

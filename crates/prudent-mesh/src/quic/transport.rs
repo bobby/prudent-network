@@ -99,7 +99,7 @@ impl PeerConnection {
         &self.endpoint
     }
 
-    /// Extract the peer's L15 [`PubkeyThumbprint`] from the verified
+    /// Extract the peer's L15 [`PubkeyThumbprint`](prudent_core::identity::PubkeyThumbprint) from the verified
     /// hybrid cert that drove this connection's handshake.
     ///
     /// The TLS verifier already L15-validated the cert at handshake
@@ -158,9 +158,7 @@ impl PeerConnection {
     /// `peer_thumbprint` and `peer_thumbprint_and_address`.
     fn with_peer_cert<T>(
         &self,
-        f: impl FnOnce(
-            &rustls::pki_types::CertificateDer<'_>,
-        ) -> Result<T, crate::tls::VerifyRejection>,
+        f: impl FnOnce(&rustls::pki_types::CertificateDer<'_>) -> Result<T, crate::tls::VerifyRejection>,
     ) -> Result<T, QuicError> {
         use rustls::pki_types::CertificateDer;
 

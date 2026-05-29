@@ -191,8 +191,14 @@ async fn two_node_direct_round_trip() {
     let b_from_a = accept_task.await.unwrap();
 
     // Wire connections into the per-node maps.
-    conns_a.write().expect("conns poisoned").insert(addr_b, a_to_b.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_a, b_from_a.clone());
+    conns_a
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, a_to_b.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_a, b_from_a.clone());
 
     // Spawn forwarder loops.
     spawn_forwarder(
@@ -321,10 +327,22 @@ async fn three_node_linear_relay_to_c() {
     let b_from_c = accept_b_from_c.await.unwrap();
 
     // Wire connections.
-    conns_a.write().expect("conns poisoned").insert(addr_b, a_to_b.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_a, b_from_a.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_c, b_from_c.clone());
-    conns_c.write().expect("conns poisoned").insert(addr_b, c_to_b.clone());
+    conns_a
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, a_to_b.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_a, b_from_a.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_c, b_from_c.clone());
+    conns_c
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, c_to_b.clone());
 
     // Spawn forwarder loops on all three nodes.
     spawn_forwarder(

@@ -12,13 +12,13 @@
 //!
 //! # Semantics
 //!
-//! - [`Self::read_packet`] resolves to a never-completing future
+//! - [`read_packet`](super::TunDevice::read_packet) resolves to a never-completing future
 //!   ([`std::future::pending`]). The data-plane `outbound_loop`
 //!   that holds this `TunDevice` blocks indefinitely on its first
 //!   read — equivalent to "no packets are ever generated on the
 //!   host." The loop wakes only when its task handle is
 //!   `abort()`ed at shutdown.
-//! - [`Self::write_packet`] returns `Ok(())` without doing
+//! - [`write_packet`](super::TunDevice::write_packet) returns `Ok(())` without doing
 //!   anything. The data-plane `inbound_loop_for_connection` (and
 //!   the `dispatch` helper invoked by `outbound_loop` on `Local`
 //!   decisions) hands the packet here and it's silently dropped.

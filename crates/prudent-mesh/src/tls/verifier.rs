@@ -96,7 +96,7 @@ impl HybridCertVerifier {
 
     /// Convenience constructor for callers (mostly tests) that hold an
     /// owned [`TrustMode`] and want the verifier to wrap it in a fresh,
-    /// independent [`ArcSwap`] cell.
+    /// independent [`ArcSwap`](arc_swap::ArcSwap) cell.
     pub fn with_owned_mode(network_gid: NetworkGid, mode: TrustMode) -> Self {
         Self::new(network_gid, Arc::new(arc_swap::ArcSwap::from_pointee(mode)))
     }
@@ -206,7 +206,7 @@ pub enum VerifyRejection {
 
     /// `KeySetBytes::thumbprint()` rejected the four extracted pubkey
     /// byte arrays. In principle unreachable from
-    /// [`extract_long_term_thumbprint_from_cert`] because
+    /// `extract_long_term_thumbprint_from_cert` because
     /// `pull_extension` already pins the byte lengths to the canonical
     /// values; surfaced as a discriminated variant rather than
     /// `expect`-panicked per L11.
@@ -532,9 +532,8 @@ impl ClientCertVerifier for HybridCertVerifier {
 pub(crate) fn extract_long_term_thumbprint_from_cert(
     cert: &CertificateDer<'_>,
 ) -> Result<PubkeyThumbprint, VerifyRejection> {
-    extract_long_term_keyset_from_cert(cert).and_then(|k| {
-        k.thumbprint().map_err(VerifyRejection::ThumbprintCompute)
-    })
+    extract_long_term_keyset_from_cert(cert)
+        .and_then(|k| k.thumbprint().map_err(VerifyRejection::ThumbprintCompute))
 }
 
 /// Extract both the [`PubkeyThumbprint`] and the L15-derived
@@ -563,7 +562,9 @@ pub(crate) fn extract_long_term_address_and_thumbprint_from_cert(
 ) -> Result<(PubkeyThumbprint, prudent_core::address::Ipv6Address), VerifyRejection> {
     let keyset = extract_long_term_keyset_from_cert(cert)?;
     let address = prudent_core::address::derive_address_rfc4193(network_gid, &keyset)?;
-    let thumb = keyset.thumbprint().map_err(VerifyRejection::ThumbprintCompute)?;
+    let thumb = keyset
+        .thumbprint()
+        .map_err(VerifyRejection::ThumbprintCompute)?;
     Ok((thumb, address))
 }
 

@@ -259,8 +259,14 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
     assert_eq!(daemon_b.metrics.tun_invalid_packets_total(), 0);
     assert_eq!(daemon_a.metrics.data_frames_malformed_total(), 0);
     assert_eq!(daemon_b.metrics.data_frames_malformed_total(), 0);
-    assert_eq!(daemon_a.metrics.production_envelope_encode_failed_total(), 0);
-    assert_eq!(daemon_b.metrics.production_envelope_encode_failed_total(), 0);
+    assert_eq!(
+        daemon_a.metrics.production_envelope_encode_failed_total(),
+        0
+    );
+    assert_eq!(
+        daemon_b.metrics.production_envelope_encode_failed_total(),
+        0
+    );
     assert_eq!(daemon_a.metrics.production_runner_mailbox_full_total(), 0);
     assert_eq!(daemon_b.metrics.production_runner_mailbox_full_total(), 0);
     // F2 review followup: TUN write failures are a per-packet

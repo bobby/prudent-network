@@ -157,9 +157,16 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
     assert_eq!(b_peers.len(), 1);
 
     // Daemon-B's bootstrap counters reflect a single attempt + success.
-    assert_eq!(daemon_b.metrics.production_bootstrap_connect_attempts_total(), 1);
     assert_eq!(
-        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        1
+    );
+    assert_eq!(
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total(),
         0
     );
     assert_eq!(daemon_b.metrics.production_peer_connected_total(), 1);
@@ -380,8 +387,12 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
     // (the first, unreachable attempt). Could also be 2 failures
     // depending on timing — what matters is that the connection
     // succeeded despite the first failing.
-    let attempts = daemon_b.metrics.production_bootstrap_connect_attempts_total();
-    let failures = daemon_b.metrics.production_bootstrap_connect_failures_total();
+    let attempts = daemon_b
+        .metrics
+        .production_bootstrap_connect_attempts_total();
+    let failures = daemon_b
+        .metrics
+        .production_bootstrap_connect_failures_total();
     assert_eq!(attempts, 2, "two address attempts: unreachable + real");
     assert_eq!(failures, 1, "first attempt failed (timeout/refused)");
     assert_eq!(daemon_b.metrics.production_peer_connected_total(), 1);
@@ -457,7 +468,12 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
         other => panic!("daemon-B expected PeerUp, got {other:?}"),
     }
     assert_eq!(b_peers.len(), 1);
-    assert_eq!(daemon_b.metrics.production_bootstrap_connect_attempts_total(), 1);
+    assert_eq!(
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        1
+    );
 
     // Verify eligibility derivation directly: with the peer
     // registered in b_peers, a manually-evaluated "is_none" check

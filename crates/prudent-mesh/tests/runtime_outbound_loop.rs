@@ -168,8 +168,12 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
     assert!(
         b_saw_peer,
         "daemon-B never registered daemon-A as a peer (bootstrap attempts={}, failures={})",
-        daemon_b.metrics.production_bootstrap_connect_attempts_total(),
-        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total(),
     );
 
     // Inject an IPv6 packet at daemon-B's TUN destined for

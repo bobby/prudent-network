@@ -2,7 +2,7 @@
 //!
 //! Emits one JSON object per line into a file. The
 //! [`crate::aggregator::TickReport`] stream is left semantically
-//! untouched: [`tap_ticks`] forwards every report through to the
+//! untouched: [`tap_ticks`](crate::jsonl_sink::tap_ticks) forwards every report through to the
 //! aggregator after writing a JSONL record, so the existing
 //! convergence-CSV / aggregator-summary path is unchanged. The viewer
 //! at `viz/` plays the JSONL back as a force-directed graph.

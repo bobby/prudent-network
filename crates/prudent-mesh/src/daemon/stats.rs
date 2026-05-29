@@ -223,9 +223,7 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "peer_advertisements_emitted_total" => m.peer_advertisements_emitted_total(),
         "peer_advertisements_accepted_total" => m.peer_advertisements_accepted_total(),
         // Daemon production runtime (3-D.3a, ADR-0069 §9).
-        "production_accept_loop_iterations_total" => {
-            m.production_accept_loop_iterations_total()
-        }
+        "production_accept_loop_iterations_total" => m.production_accept_loop_iterations_total(),
         "production_peer_connected_total" => m.production_peer_connected_total(),
         "production_peer_disconnected_total" => m.production_peer_disconnected_total(),
         "production_bootstrap_connect_attempts_total" => {
@@ -246,22 +244,14 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "production_vc_negotiation_codec_failed_total" => {
             m.production_vc_negotiation_codec_failed_total()
         }
-        "production_vc_negotiation_timeout_total" => {
-            m.production_vc_negotiation_timeout_total()
-        }
+        "production_vc_negotiation_timeout_total" => m.production_vc_negotiation_timeout_total(),
         "production_vc_negotiation_connection_closed_total" => {
             m.production_vc_negotiation_connection_closed_total()
         }
-        "production_envelope_encode_failed_total" => {
-            m.production_envelope_encode_failed_total()
-        }
-        "production_nonce_mint_rng_failures_total" => {
-            m.production_nonce_mint_rng_failures_total()
-        }
+        "production_envelope_encode_failed_total" => m.production_envelope_encode_failed_total(),
+        "production_nonce_mint_rng_failures_total" => m.production_nonce_mint_rng_failures_total(),
         "production_runner_mailbox_full_total" => m.production_runner_mailbox_full_total(),
-        "production_peer_down_send_failed_total" => {
-            m.production_peer_down_send_failed_total()
-        }
+        "production_peer_down_send_failed_total" => m.production_peer_down_send_failed_total(),
         _ => return None,
     })
 }

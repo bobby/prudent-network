@@ -64,7 +64,7 @@ pub struct AdmissionFetchDeps {
 }
 
 /// Coordinates bootstrap sources. The background task is owned by the
-/// [`JoinHandle`] returned from [`spawn`] / [`spawn_with_admission`].
+/// [`JoinHandle`] returned from [`Self::spawn`] / [`Self::spawn_with_admission`].
 pub struct BootstrapManager;
 
 impl BootstrapManager {

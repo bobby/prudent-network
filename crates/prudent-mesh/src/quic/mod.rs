@@ -32,7 +32,7 @@
 //! # What does NOT ship in 2C.4
 //!
 //! - `TreeRunner` integration — `prudent_mesh::routing::runner`
-//!   continues to use the in-process [`prudent_sim`] transport for
+//!   continues to use the in-process `prudent_sim` transport for
 //!   the routing-level tests. Wiring `TreeRunner` onto
 //!   `PeerEndpoint` lands in 2C.7.
 //! - TUN integration — 2C.5.

@@ -181,8 +181,7 @@ pub fn build_admission_verifier(
     use std::sync::Arc;
 
     let trusted_roots = vec![site_root.to_trusted_root()];
-    let status_provider: Arc<dyn StatusBucketProvider> =
-        Arc::new(InMemoryStatusProvider::new());
+    let status_provider: Arc<dyn StatusBucketProvider> = Arc::new(InMemoryStatusProvider::new());
     let sth_cache: Arc<dyn STHCache> = Arc::new(MemorySTHCache::new());
     Arc::new(Verifier::new(
         trusted_roots,

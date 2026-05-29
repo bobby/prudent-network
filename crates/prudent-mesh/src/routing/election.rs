@@ -402,11 +402,9 @@ impl ElectionState {
     /// Sybil root would remain elected for up to `ROOT_TIMEOUT_MS`
     /// after cutover, since the state machine only learns of the
     /// switch through new announcements. Clearing immediately makes
-    /// the next [`handle_tick`] treat the slot as empty, so the
+    /// the next `handle_tick` treat the slot as empty, so the
     /// authorized admin's first announcement is accepted on the
     /// `local_timed_out` path rather than fighting `WorseCandidate`.
-    ///
-    /// [`handle_tick`]: ElectionState::handle_tick
     pub fn set_mode(&mut self, mode: ElectionMode) {
         let was_v2 = self.mode.is_v2();
         self.mode = mode;

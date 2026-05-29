@@ -72,7 +72,7 @@ impl Default for DataPlaneKind {
     }
 }
 
-/// Errors surfaced by [`load_config`] / [`validate_config`].
+/// Errors surfaced by [`load_config`] / [`validate_config`](super::validate_config).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("config file read failed: {0}")]

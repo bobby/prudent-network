@@ -194,10 +194,7 @@ fn sighup_triggers_reload_without_shutdown() {
     // immediately on signal receipt.
     thread::sleep(Duration::from_millis(250));
 
-    let still_alive = child
-        .try_wait()
-        .expect("try_wait after SIGHUP")
-        .is_none();
+    let still_alive = child.try_wait().expect("try_wait after SIGHUP").is_none();
     assert!(
         still_alive,
         "daemon exited after SIGHUP — should have stayed up and reloaded"

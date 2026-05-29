@@ -42,6 +42,14 @@ hybrid-envelope-44 = bstr  ; canonical-encoded COSE_Sign44 bytes
 
 ; Structural enumeration of the framed datagram variants. The
 ; `[tag, body]` shape is NOT the wire layout — see header comment.
+;
+; The tag values are written in DECIMAL here, not hex: the `cddl`
+; (anweiss, RFC 8610 reference impl) `compile-cddl` parser used by the
+; CI parse-check lane interprets a `0x..` literal as the start of an
+; RFC 8610 hexfloat and rejects `0x01` with "Invalid hexfloat". The
+; on-wire tag bytes are unchanged — decimal `1` and `0x01` denote the
+; same value; the hex form is retained in the trailing comments for
+; cross-reference against `framing.rs` and the ADRs.
 inter-peer-datagram = root-announcement-frame
                     / peer-advertisement-frame
                     / data-frame
@@ -49,9 +57,9 @@ inter-peer-datagram = root-announcement-frame
                     / aem-pinsketch-frame
                     / aem-negentropy-frame
 
-root-announcement-frame   = [0x01, hybrid-envelope-44]
-peer-advertisement-frame  = [0x02, hybrid-envelope-44]
-data-frame                = [0x03, bstr]  ; IPv6 datagram, ≥ 40 bytes (IPv6 header floor)
-revocation-mutation-frame = [0x04, bstr]  ; dCBOR-encoded RevocationMutation body (Phase 3B, ADR-0060)
-aem-pinsketch-frame       = [0x05, bstr]  ; raw minisketch_rs sketch bytes (Phase 3F, ADR-0066)
-aem-negentropy-frame      = [0x06, bstr]  ; raw Negentropy v1 message bytes (Phase 3F, ADR-0066)
+root-announcement-frame   = [1, hybrid-envelope-44]  ; tag 0x01
+peer-advertisement-frame  = [2, hybrid-envelope-44]  ; tag 0x02
+data-frame                = [3, bstr]  ; tag 0x03 — IPv6 datagram, ≥ 40 bytes (IPv6 header floor)
+revocation-mutation-frame = [4, bstr]  ; tag 0x04 — dCBOR-encoded RevocationMutation body (Phase 3B, ADR-0060)
+aem-pinsketch-frame       = [5, bstr]  ; tag 0x05 — raw minisketch_rs sketch bytes (Phase 3F, ADR-0066)
+aem-negentropy-frame      = [6, bstr]  ; tag 0x06 — raw Negentropy v1 message bytes (Phase 3F, ADR-0066)
