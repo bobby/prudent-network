@@ -1562,6 +1562,16 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         mint_nonce: Arc::new({
             let nonce_metrics = Arc::clone(&metrics);
             move |_now_ms: u64| {
+                // This internal `getrandom::fill` is the one place the
+                // daemon reads a non-deterministic input directly rather
+                // than taking it caller-supplied (the `NonceMaterial`
+                // pattern). It is permitted *only* because the entire
+                // `runtime` module is `#[cfg(not(madsim))]`-gated (see the
+                // rationale at `daemon::mod`), so it is invisible to the
+                // L18 / ADR-0009 determinism lane. The madsim-exercised
+                // TreeRunner tests feed `NonceMaterial` from a seeded
+                // source instead. Do not lift this into a madsim-reachable
+                // path.
                 use crate::routing::election::NonceMaterial;
                 let mut epoch_id = [0u8; 16];
                 let mut jitter_buf = [0u8; 4];
@@ -1791,13 +1801,13 @@ mod tests {
         assert_eq!(table.lookup(other), NextHopDecision::Drop);
     }
 
-    /// `Forward` branch — directly verifying the `get_by_ipv6` path
-    /// against a registered peer needs a real `PeerConnection`,
-    /// which lives in `tests/runtime_accept_loop.rs` post-3-D.3b.0
-    /// where the dual-index assertions also live. This unit test
-    /// just confirms the lookup matches the construction
-    /// parameters; the live `Forward(dest)` semantic is exercised
-    /// end-to-end by the ping6 test landing in 3-D.3b.4.
+    // `Forward` branch — directly verifying the `get_by_ipv6` path
+    // against a registered peer needs a real `PeerConnection`, which
+    // lives in `tests/runtime_accept_loop.rs` post-3-D.3b.0 where the
+    // dual-index assertions also live. This unit test just confirms
+    // the lookup matches the construction parameters; the live
+    // `Forward(dest)` semantic is exercised end-to-end by the ping6
+    // test landing in 3-D.3b.4.
 
     /// `translate_received_frame` routes each opaque-Bytes variant
     /// straight through without re-decoding, and drops `Data` for
@@ -1828,10 +1838,11 @@ mod tests {
         );
     }
 
-    /// Jittered retry interval is always within [base - jitter, base
-    /// + jitter] and never negative. The internal bit-arithmetic
-    /// would buggily over-shift if either constant changes; pinning
-    /// the contract here catches that at PR-time.
+    /// Jittered retry interval is always within
+    /// `[base - jitter, base + jitter]` and never negative. The
+    /// internal bit-arithmetic would buggily over-shift if either
+    /// constant changes; pinning the contract here catches that at
+    /// PR-time.
     #[test]
     fn jittered_retry_interval_stays_within_bounds() {
         let lo = BOOTSTRAP_RETRY_INTERVAL.saturating_sub(BOOTSTRAP_RETRY_JITTER);

@@ -140,7 +140,10 @@ async fn soak_with_packet_loss_and_churn() {
     tracing::info!("Initial convergence achieved — starting churn soak");
 
     // Soak loop: apply churn while asserting convergence holds.
-    let soak_duration = Duration::from_secs(soak_duration_secs());
+    // Resolve the env override once so the loop ceiling and the
+    // completion log below cannot disagree.
+    let soak_secs = soak_duration_secs();
+    let soak_duration = Duration::from_secs(soak_secs);
     let churn_interval = Duration::from_secs(CHURN_INTERVAL_SECS);
     let respawn_delay = Duration::from_secs(RESPAWN_DELAY_SECS);
 
@@ -204,7 +207,7 @@ async fn soak_with_packet_loss_and_churn() {
 
     tracing::info!(
         %churn_count,
-        duration_sec = soak_duration_secs(),
+        duration_sec = soak_secs,
         "Soak complete — no convergence regression"
     );
 
