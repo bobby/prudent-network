@@ -134,6 +134,64 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
     load_member_vc(path).map(|_| ())
 }
 
+// ---- Admission Verifier construction (3-D.3c.1) --------------------------
+
+/// Build an admission [`prudent_admission::verifier::Verifier`]
+/// from a loaded [`SiteRootPubkey`].
+///
+/// The Verifier is seeded with:
+///   - **One trusted root** (the loaded Site root). Multi-Site
+///     federation lands later — for now the daemon trusts exactly
+///     the one Site whose pubkey is in `cfg.site_root_pubkey_path`.
+///   - **An empty in-process status provider** (`InMemoryStatusProvider`).
+///     No revocation buckets are wired; the verifier's status-list
+///     check will fail-closed on any credential whose status list
+///     it doesn't have. Production wiring (HTTPS fetch from the
+///     issuer's `did:web` `StatusList2025` service entry) is a
+///     deferred follow-up — 3-D.3c.4's admission-trust e2e will
+///     pre-seed the buckets explicitly.
+///   - **An empty in-process STH cache** (`MemorySTHCache`).
+///     Inclusion-proof verification will fail-closed without a
+///     pre-warmed checkpoint. Same production-wiring caveat as the
+///     status provider; 3-D.3c.4 pre-seeds.
+///   - **A caller-supplied `rekor_log_id`.** Until the daemon
+///     resolves the issuer Site's `did:web` `RekorV2` service
+///     entry, callers stub this with a fixed value (typically
+///     all-zeros for in-process tests). Wiring the real
+///     log-id discovery is a deferred follow-up.
+///
+/// **The returned verifier admits nothing in production yet.** It
+/// will fail every `verify()` at the status-list or Rekor step
+/// because the in-process stubs are empty. The structural intent
+/// is to land the Verifier-construction surface so 3-D.3c.2 can
+/// wire `TrustMode::AdmissionGated { verifier, required_scope }`
+/// without a follow-on signature change. Tests in 3-D.3c.4 pre-
+/// seed the stubs to drive end-to-end admission.
+///
+/// Feature-gated on `admission-trust` because `Verifier` lives in
+/// `prudent-admission` and the daemon's default build doesn't link
+/// it.
+#[cfg(feature = "admission-trust")]
+pub fn build_admission_verifier(
+    site_root: &SiteRootPubkey,
+    rekor_log_id: prudent_admission::transparency::LogId,
+) -> std::sync::Arc<prudent_admission::verifier::Verifier> {
+    use prudent_admission::transparency::{MemorySTHCache, STHCache};
+    use prudent_admission::verifier::{InMemoryStatusProvider, StatusBucketProvider, Verifier};
+    use std::sync::Arc;
+
+    let trusted_roots = vec![site_root.to_trusted_root()];
+    let status_provider: Arc<dyn StatusBucketProvider> =
+        Arc::new(InMemoryStatusProvider::new());
+    let sth_cache: Arc<dyn STHCache> = Arc::new(MemorySTHCache::new());
+    Arc::new(Verifier::new(
+        trusted_roots,
+        status_provider,
+        sth_cache,
+        rekor_log_id,
+    ))
+}
+
 // ---- Helpers re-exported for the test fixtures ---------------------------
 
 /// Resolve a `SiteRootError` to its triggering path for tests +
@@ -316,5 +374,26 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_member_vc_envelope(dir.path(), "vc.cbor");
         validate_member_vc(&path).expect("validate ok");
+    }
+
+    /// `build_admission_verifier` produces a `Verifier` carrying the
+    /// loaded Site root in its trusted-roots set. The verifier's
+    /// `verify()` call will fail-closed on the empty in-process
+    /// status + STH stubs — 3-D.3c.4 will pre-seed those — but the
+    /// shape of the build is verifiable here without driving any
+    /// admission flow.
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn build_admission_verifier_carries_the_loaded_site_root() {
+        use prudent_admission::transparency::LogId;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_valid_site_root(dir.path());
+        let site_root = load_site_root_pubkey(&path).expect("load");
+        let verifier = build_admission_verifier(&site_root, LogId::new([0u8; 32]));
+        let roots = verifier.trusted_roots();
+        assert_eq!(roots.len(), 1, "single Site root deployment");
+        assert_eq!(roots[0].site, site_root.site_did);
+        assert_eq!(roots[0].root_pubkeys, site_root.root_keyset);
     }
 }
