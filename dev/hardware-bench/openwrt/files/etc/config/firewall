@@ -1,0 +1,52 @@
+# /etc/config/firewall — Prudent Mesh H1 hardware bench
+#
+# Permissive between Prudent-internal zones (liahona, halow_mesh, prdt0)
+# so member phones on Liahona reach router-hosted services and (via the
+# prudent→wan forwarding + masq) the public internet through the gateway
+# node. WAN is firewalled normally.
+#
+# This is what makes "one Router serving as an internet gateway via
+# Ethernet" work: the `wan` zone has masq=1 and there is a
+# prudent→wan forwarding rule. On the non-gateway node, leave the
+# Ethernet unplugged (or it simply has no default route).
+
+config defaults
+    option syn_flood   '1'
+    option input       'ACCEPT'
+    option output      'ACCEPT'
+    option forward     'REJECT'
+
+config zone
+    option name        'prudent'
+    list   network     'liahona'
+    list   network     'halow_mesh'
+    list   network     'prdt0'
+    option input       'ACCEPT'
+    option output      'ACCEPT'
+    option forward     'ACCEPT'
+
+config zone
+    option name        'wan'
+    list   network     'wan'
+    list   network     'wan6'
+    option input       'REJECT'
+    option output      'ACCEPT'
+    option forward     'REJECT'
+    option masq        '1'
+    option mtu_fix     '1'
+
+# Internet gateway: member/phone traffic egresses to the WAN (NAT44).
+config forwarding
+    option src 'prudent'
+    option dest 'wan'
+
+# Prudent Mesh inter-peer QUIC link (UDP/16384) on the HaLow mesh
+# segment. On real devices the mesh is in the `prudent` zone (input
+# ACCEPT), so this rule is belt-and-suspenders; kept explicit so the
+# port is documented.
+config rule
+    option name 'Allow-Prudent-QUIC'
+    option src 'prudent'
+    option dest_port '16384'
+    option proto 'udp'
+    option target 'ACCEPT'

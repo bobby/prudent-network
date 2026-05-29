@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for prudent-meshd (Prudent Mesh data-plane
+# daemon). H1 hardware bench (ADR-0072/0073).
+#
+# START=70 brings the mesh up after netifd (so the HaLow mesh0 + eth0
+# carriers exist) but the daemon also tolerates the link arriving late
+# (bootstrap connect loop retries).
+
+USE_PROCD=1
+START=70
+STOP=20
+
+PROG="/usr/bin/prudent-meshd"
+CONF="/etc/prudent-mesh/config.toml"
+
+start_service() {
+    [ -f "$CONF" ] || {
+        logger -t prudent-meshd "missing $CONF; firstboot did not run yet"
+        return 1
+    }
+    procd_open_instance
+    procd_set_param command "$PROG" run --config "$CONF"
+    # RUST_LOG controls verbosity; override via /etc/config or env.
+    procd_set_param env RUST_LOG="${PRUDENT_MESHD_LOG:-info}"
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    # prudent-meshd opens a kernel TUN (data_plane = kernel) → needs
+    # CAP_NET_ADMIN, i.e. root.
+    procd_set_param user root
+    procd_close_instance
+}
+
+stop_service() {
+    :
+}

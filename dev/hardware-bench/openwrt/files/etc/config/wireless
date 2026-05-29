@@ -1,0 +1,57 @@
+# /etc/config/wireless — Prudent Mesh H1 hardware bench
+#
+# Two radios per ROCK 2A node:
+#   radio0  WiFi HaLow MM8108 (Gateworks GW16167, USB 2.0)  -> 802.11s mesh
+#   radio1  on-board WiFi 6 (2.4/5 GHz)                      -> Liahona AP
+#
+# Per-bench values (mesh_id, key, liahona_psk) are templated into this
+# file by /etc/uci-defaults/99-prudent-firstboot from the per-device
+# manifest (/etc/prudent-mesh/device.toml).
+#
+# !!! HaLow UCI caveat (validated at bench Stage 4) !!!
+# The MM8108 is driven by the out-of-tree Morse Micro `morse_driver`
+# (morse.ko + dot11ah.ko shim) which presents to mac80211 with an
+# 802.11ah↔802.11ac translation layer. The exact UCI knobs (band/htmode/
+# channel naming) follow the Morse Micro OpenWrt fork conventions and
+# MUST be reconciled against their docs during Stage 3/4 bring-up — the
+# values below mirror glassfire's MM6108 best-guess starting point.
+# 902–928 MHz US ISM, 2 MHz channel, MCS 0–4 (≈0.65–6.5 Mbps).
+
+config wifi-device 'radio0'
+    option type     'mac80211'
+    option phy      'phy0'
+    option band     '900M'
+    option htmode   'HE2'                 # 2 MHz channel
+    option channel  '7'                   # ~915 MHz center, US ISM
+    option country  'US'
+    option txpower  '24'                  # dBm — MM8108 max ~26; re-clamp per region
+
+# 802.11s mesh point on the HaLow radio. mesh_id + key are rewritten at
+# first boot from /etc/prudent-mesh/device.toml.
+config wifi-iface 'mesh'
+    option device       'radio0'
+    option ifname       'mesh0'
+    option mode         'mesh'
+    option mesh_id      'prudent-bench-PLACEHOLDER'
+    option encryption   'sae'             # WPA3-SAE link encryption
+    option key          'PLACEHOLDER_MESH_PSK'
+    option mesh_fwding  '1'
+    option network      'halow_mesh'
+
+# 2.4/5 GHz on-board WiFi 6 — Liahona AP for member phones.
+config wifi-device 'radio1'
+    option type     'mac80211'
+    option phy      'phy1'
+    option band     '2g'
+    option htmode   'HE40'
+    option country  'US'
+    option disabled '0'
+
+config wifi-iface 'liahona'
+    option device       'radio1'
+    option ifname       'wlan1'
+    option mode         'ap'
+    option ssid         'Prudent-Bench'
+    option encryption   'sae'             # WPA3-Personal
+    option key          'PLACEHOLDER_LIAHONA_PSK'
+    option network      'liahona'

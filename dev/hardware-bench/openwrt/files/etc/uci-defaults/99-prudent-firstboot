@@ -1,0 +1,91 @@
+#!/bin/sh
+# /etc/uci-defaults/99-prudent-firstboot
+#
+# Runs once on first boot. Reads /etc/prudent-mesh/device.toml (left by
+# the flashing tool's seed-firstboot.sh), generates the prudent-meshd
+# keyset + TOFU trust artifacts on-device, patches the wireless UCI
+# (mesh_id + WPA3-SAE PSKs), sets the hostname, enables + starts the
+# service, then deletes itself so later boots are fast.
+#
+# The bootstrap list is created with the network_gid and ZERO peers
+# (valid per BootstrapList::validate). The two nodes are paired AFTER
+# boot by the operator's dev/hardware-bench/pair-nodes.sh, which reads
+# each node's thumbprint via `prudent-meshd node-info` and rewrites the
+# other node's bootstrap.cbor (mDNS auto-discovery is not wired into the
+# daemon run path; ADR-0073 / bench README).
+
+set -e
+
+PM_DIR="/etc/prudent-mesh"
+DEVICE_TOML="$PM_DIR/device.toml"
+KEYS_DIR="$PM_DIR/keys"
+BIN="/usr/bin/prudent-meshd"
+
+# Enable the service unconditionally — the binary is baked into the
+# rootfs but procd doesn't auto-enable services dropped that way.
+[ -x /etc/init.d/prudent-meshd ] && /etc/init.d/prudent-meshd enable
+
+if [ ! -f "$DEVICE_TOML" ]; then
+    logger -t prudent-firstboot "no device.toml; node unprovisioned"
+    rm -f /etc/uci-defaults/99-prudent-firstboot
+    exit 0
+fi
+
+# Tiny TOML reader — no python3 / awk dependency.
+toml_get() {
+    grep -E "^${1}[[:space:]]*=" "$DEVICE_TOML" | head -n1 \
+        | sed -E "s/^${1}[[:space:]]*=[[:space:]]*\"?([^\"]*)\"?[[:space:]]*\$/\1/"
+}
+
+SERIAL="$(toml_get serial)"
+NETWORK_GID="$(toml_get network_gid)"
+MESH_ID="$(toml_get mesh_id)"
+MESH_PSK="$(toml_get mesh_psk)"
+LIAHONA_PSK="$(toml_get liahona_psk)"
+
+if [ -z "$NETWORK_GID" ]; then
+    logger -t prudent-firstboot "device.toml missing network_gid; refusing to provision"
+    exit 1
+fi
+
+# 1. Four-PEM keyset (idempotent — never clobber an existing key).
+mkdir -p "$KEYS_DIR"
+if [ ! -f "$KEYS_DIR/ed25519.pem" ]; then
+    "$BIN" genkey --out-dir "$KEYS_DIR"
+fi
+chmod 0700 "$KEYS_DIR"
+
+# 2. Stub site root (TOFU build still requires a decodable file; ADR-0068 §4).
+[ -f "$PM_DIR/site-root.cbor" ] || "$BIN" gen-stub-site-root --out "$PM_DIR/site-root.cbor"
+
+# 3. Bootstrap list: network_gid + ZERO peers. Peers added post-boot by
+#    pair-nodes.sh. (network_gid MUST match on both nodes or they derive
+#    different IPv6 addresses and won't recognise each other.)
+[ -f "$PM_DIR/bootstrap.cbor" ] || \
+    "$BIN" gen-bootstrap --out "$PM_DIR/bootstrap.cbor" --network-gid "$NETWORK_GID"
+
+# 4. Patch the wireless UCI with the per-bench mesh_id + SAE PSKs.
+[ -n "$MESH_ID" ]     && uci set wireless.mesh.mesh_id="$MESH_ID"
+[ -n "$MESH_PSK" ]    && uci set wireless.mesh.key="$MESH_PSK"
+[ -n "$LIAHONA_PSK" ] && uci set wireless.liahona.key="$LIAHONA_PSK"
+uci commit wireless
+
+# 5. Hostname from serial.
+if [ -n "$SERIAL" ]; then
+    uci set system.@system[0].hostname="$SERIAL"
+    uci commit system
+    echo "$SERIAL" > /proc/sys/kernel/hostname
+fi
+
+# 6. Log this node's identity so the operator's pairing step can read it
+#    (also retrievable any time via `prudent-meshd node-info`).
+"$BIN" node-info --keys-dir "$KEYS_DIR" --network-gid "$NETWORK_GID" 2>/dev/null \
+    | logger -t prudent-firstboot
+
+# 7. Start the daemon.
+/etc/init.d/prudent-meshd enable
+/etc/init.d/prudent-meshd start
+
+logger -t prudent-firstboot "provisioned ${SERIAL} (network_gid=${NETWORK_GID})"
+rm -f /etc/uci-defaults/99-prudent-firstboot
+exit 0

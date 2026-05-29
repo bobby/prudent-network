@@ -1,0 +1,27 @@
+# /etc/prudent-mesh/config.toml — Prudent Mesh daemon config (ADR-0068).
+#
+# Static: no per-device templating needed. The per-device artifacts this
+# references (keys/, bootstrap.cbor, site-root.cbor) are generated on the
+# device at first boot by /etc/uci-defaults/99-prudent-firstboot, and the
+# bootstrap peer list is filled in post-boot by the operator's
+# pair-nodes.sh over SSH (TOFU two-node bring-up).
+#
+# TOFU posture: the daemon is built WITHOUT the `admission-trust` Cargo
+# feature, so trust mode is TrustMode::TofuOpen — the stub site-root.cbor
+# is loaded (ADR-0068 §4 required-file invariant) but never used as a
+# real trust anchor. member_vc_paths is empty.
+
+# Bind all interfaces on UDP/16384 — peers reach this via the HaLow mesh0
+# link (Stage 5) or eth0 (Stage 2).
+listen = "[::]:16384"
+
+keys_dir = "/etc/prudent-mesh/keys"
+site_root_pubkey_path = "/etc/prudent-mesh/site-root.cbor"
+bootstrap_list_path = "/etc/prudent-mesh/bootstrap.cbor"
+member_vc_paths = []
+
+stats_socket = "/var/run/prudent-meshd.sock"
+
+# Open a real kernel TUN (prdt0) at the L15-derived RFC 4193 ULA address.
+# Requires CAP_NET_ADMIN (the init script runs as root).
+data_plane = "kernel"
