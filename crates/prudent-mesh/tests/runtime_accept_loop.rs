@@ -201,12 +201,16 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
 
     // data_plane_view hands out a clone of the shared inner
     // Arc<RwLock<HashMap>> — the data-plane forwarder reads this
-    // exact shape, live.
+    // exact shape, live. Scoped in a block so the read guard is
+    // provably released before the `.await`s below (clippy's
+    // `await_holding_lock` ignores an explicit `drop`, so the block
+    // is what makes the non-overlap unambiguous).
     let view = peers.data_plane_view();
-    let guard = view.read().expect("data_plane_view poisoned");
-    assert_eq!(guard.len(), 1);
-    assert!(guard.contains_key(&expected_client_ipv6));
-    drop(guard);
+    {
+        let guard = view.read().expect("data_plane_view poisoned");
+        assert_eq!(guard.len(), 1);
+        assert!(guard.contains_key(&expected_client_ipv6));
+    }
 
     // 3-D.3b.1: DirectPeersNextHopTable reads live from the same
     // QuicPeerLinks. Server's self_address derived from its own

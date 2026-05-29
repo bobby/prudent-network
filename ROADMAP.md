@@ -89,6 +89,8 @@ Key properties:
 
 **L22 — `#[cfg(test)]` is per-crate.** Test-only code that needs to cross crate boundaries goes behind a feature flag (or `any(feature = "test-utils", test)`). A CI `--no-default-features` build catches workspace feature-unification masking the issue locally.
 
+*Sharpened (commit `7522f9f`, daemon track + Phase 3F).* The same blind spot extends to **feature-gated modules** (`#[cfg(feature = "daemon")]`) and **cfg-gated test files** (`#![cfg(madsim)]`): a default-feature local `cargo test` never compiles them, so they can sit broken on `main` while every local run stays green — the `Rust` workflow was red for a week (2026-05-22 → 2026-05-29) behind exactly this, across five independent lanes (fmt, cddl, doc, madsim, no-default). Two corollaries: (1) a per-sub-phase "gate met" claim must run the *actual* CI lane set — madsim, `--no-default-features`, `--all-features`, cddl, doc — not a default-feature local proxy. (2) For a CI-repair commit, the confirmed-green run **is** the deliverable: wait for the slowest lane (madsim `--release`) to finish before declaring the repair done. `7522f9f` declared the lanes fixed while the madsim suite was still running, and a sixth breakage (`soak_1k_node` const-eval, E0015) — masked because cargo stops reporting once one target fails to compile — surfaced only after, forcing the follow-up `29a41cb`. The two-commit cascade is the lesson: a repair landed on an unconfirmed run is not a repair.
+
 ### 2.5 Operational lessons
 
 **L23 — Per-spec ADR pattern.** One ADR per non-obvious decision, numbered, statused (`Proposed` / `Accepted` / `Superseded by ADR-NNNN`). Sylvan's ADR-0001..0018 carried the working notes that prose specs cannot. Live in `decisions/` per spec.

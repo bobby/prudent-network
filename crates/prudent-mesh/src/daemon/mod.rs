@@ -22,6 +22,19 @@
 pub mod config;
 pub mod keyfile;
 
+// The `not(madsim)` gate on the modules below is load-bearing, not
+// incidental. Two reasons compound: (a) they bind real Unix I/O
+// (quinn UDP sockets, UDS listeners, kernel TUN) that the madsim
+// runtime does not provide; (b) `runtime::run_runtime` mints
+// production nonces with an *internal* `getrandom::fill` (see
+// `mint_nonce` there) — a non-deterministic input that, if compiled
+// into the madsim lane, would violate the L18 / ADR-0009 determinism
+// self-check. The determinism-safe path is the caller-supplied
+// `NonceMaterial` exercised by the madsim TreeRunner tests; the
+// daemon's real-RNG mint stays out of that lane by construction. Do
+// not relax these gates to `cfg(unix)` alone without first routing
+// the daemon's nonce source through a swappable trait (cf. the
+// `Clock` trait at `prudent_admission::agents::common::clock`).
 #[cfg(all(unix, not(madsim)))]
 pub mod runtime;
 

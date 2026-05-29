@@ -51,8 +51,15 @@ jobs:
         run: ./dev/check-l5-witness.sh
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      # `--all-features` is load-bearing (L22): without it clippy runs
+      # the default feature set (prudent-mesh `default = []`), so lints
+      # in feature-gated code — the entire `daemon` module, the
+      # `admission-trust` paths — are never checked. The `cargo test`
+      # step below compiles those features but does not run clippy, so
+      # before this flag a daemon-gated clippy violation was caught by
+      # no lane at all. Mirror any feature added to the test step here.
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: cargo test
         run: cargo test --workspace --release --all-features
 
