@@ -124,6 +124,9 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -144,6 +147,8 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
         daemon_b.endpoint.clone(),
         Arc::clone(&b_tun),
         Arc::clone(&daemon_b.metrics),
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 

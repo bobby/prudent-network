@@ -158,6 +158,9 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
         mailbox_tx,
         accept_metrics,
         accept_data_plane,
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     ));
 
@@ -357,6 +360,9 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
         mailbox_tx,
         Arc::clone(&server.metrics),
         test_data_plane(&peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     ));
 
@@ -393,6 +399,9 @@ async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
         mailbox_tx,
         Arc::clone(&server.metrics),
         test_data_plane(&peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     ));
 

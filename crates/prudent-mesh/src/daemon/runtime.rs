@@ -546,6 +546,69 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
     }
 }
 
+// ===== Admission context (3-D.3c.3) =====================================
+//
+// Bundles everything the per-peer accept/connect path needs to run
+// `vc_negotiate` against an inbound or outbound peer before emitting
+// `PeerUp`. Feature-gated on `admission-trust`: in builds without the
+// feature the `Verifier` type doesn't link, the gate code path is
+// cfg-stripped, and the parameter doesn't exist on the loop signatures
+// — keeping the L22 lane (no-default-features) clean.
+//
+// Cloned by the per-task code paths; the inner `Arc<VcPresentation>`
+// share-clones the on-disk-derived presentation across every peer
+// without reallocating the underlying CBOR bytes per connection.
+
+/// Admission-trust context handed to the accept + bootstrap loops so
+/// they can run `PeerConnection::vc_negotiate` before emitting
+/// `PeerUp`. Built once at boot from the daemon's first Member VC
+/// (`cfg.member_vc_paths[0]`) per ADR-0068's "one identity per
+/// daemon" deployment shape; multi-VC selection-by-peer-scope is a
+/// deferred follow-up.
+#[cfg(feature = "admission-trust")]
+#[derive(Clone)]
+pub struct AdmissionContext {
+    /// The VC presentation this daemon offers to every peer. Wrapped
+    /// in `Arc` so the per-task clones don't reallocate the
+    /// underlying CBOR bytes.
+    pub local_vc: Arc<crate::trust::VcPresentation>,
+}
+
+/// Map a [`crate::trust::TrustError`] returned by `vc_negotiate` to
+/// the per-variant counter bump per L28 /
+/// `feedback_dedicated_failure_counters.md`. Every runtime-
+/// observable variant has its own counter; the programmer-bug
+/// `NotApplicable` and the post-success `DirectPeerCapReached`
+/// variants are not counted here (`NotApplicable` is a logic bug
+/// that hits `debug_assert!` in `vc_negotiate`; `DirectPeerCapReached`
+/// is not surfaced by `vc_negotiate` itself).
+#[cfg(feature = "admission-trust")]
+fn bump_vc_negotiation_counter(metrics: &MeshMetrics, err: &crate::trust::TrustError) {
+    use crate::trust::TrustError;
+    match err {
+        TrustError::PeerRejected { .. } => metrics.inc_production_vc_negotiation_peer_rejected(),
+        TrustError::PeerVcInvalid => metrics.inc_production_vc_negotiation_peer_vc_invalid(),
+        TrustError::Stream(_) => metrics.inc_production_vc_negotiation_stream_failed(),
+        TrustError::Codec(_) => metrics.inc_production_vc_negotiation_codec_failed(),
+        TrustError::Timeout => metrics.inc_production_vc_negotiation_timeout(),
+        TrustError::ConnectionClosed => metrics.inc_production_vc_negotiation_connection_closed(),
+        // Both `NotApplicable` and `DirectPeerCapReached` are logic
+        // bugs at this call site — `vc_negotiate` is only called
+        // after `requires_vc_exchange()` returns true (so
+        // `NotApplicable` cannot fire), and `DirectPeerCapReached`
+        // is produced by the runner's admit path, not by
+        // `vc_negotiate`. If either reaches here, log at error so a
+        // dispatch regression surfaces.
+        TrustError::NotApplicable | TrustError::DirectPeerCapReached => {
+            tracing::error!(
+                error = %err,
+                "vc_negotiate returned a variant the gate site does not produce — \
+                 dispatch logic bug; no counter bumped (would taint per-reason alerting)"
+            );
+        }
+    }
+}
+
 // ===== Accept loop + per-peer inbound task (3-D.3a.2) ===================
 
 /// Run the production accept loop on `endpoint` forever (until
@@ -585,12 +648,14 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 /// errors → no shed (the OS will recover or the operator will notice
 /// via counters)." The `quic_handshakes_failed_total` counter already
 /// bumps inside [`accept`] on handshake-level failures.
+#[allow(clippy::too_many_arguments)]
 pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     peers: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
+    #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     loop {
@@ -610,6 +675,11 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
                             mailbox_tx.clone(),
                             Arc::clone(&metrics),
                             data_plane.clone(),
+                            #[cfg(feature = "admission-trust")]
+                            admission.clone(),
+                            // inbound: the remote initiated the handshake
+                            #[cfg(feature = "admission-trust")]
+                            false,
                         )
                         .await
                         {
@@ -671,12 +741,25 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
 /// Returns an error only if the thumbprint extraction or `PeerUp`
 /// mailbox send fails. In either case the connection is dropped (no
 /// register, no inbound task spawn) so the registry stays consistent.
+///
+/// **3-D.3c.3 — admission gate.** With the `admission-trust` feature
+/// on and the endpoint's `TrustMode` requiring VC exchange, this
+/// function runs `PeerConnection::vc_negotiate` **before** register +
+/// `PeerUp`. The `is_initiator` flag carries the connection direction
+/// (`true` = outbound bootstrap connect; `false` = inbound accept).
+/// On failure: per-variant counter bumped (per L28 /
+/// `feedback_dedicated_failure_counters.md`), connection closed with
+/// QUIC code `1` and a short reason byte string, function returns
+/// `Ok(())` — VC rejection is a per-peer event, not a daemon-level
+/// failure; we keep the loop running.
 async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     conn: PeerConnection,
     peers: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
+    #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
+    #[cfg(feature = "admission-trust")] is_initiator: bool,
 ) -> Result<(), DaemonError> {
     // Single cert parse → both indexes (control-plane thumbprint +
     // data-plane IPv6) so they cannot drift apart.
@@ -685,6 +768,59 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         .map_err(DaemonError::AcceptPeerIdentity)?;
 
     let remote_addr = conn.remote_address();
+
+    // 3-D.3c.3: admission gate. Runs before register + PeerUp so a
+    // failed VC negotiation never reaches the runner's PeerTable —
+    // the dropped connection is invisible from the routing layer's
+    // perspective, exactly as if the TLS handshake itself had
+    // failed. `requires_vc_exchange()` cheaply rules out TofuOpen
+    // mode (the only case where the gate is a true no-op).
+    #[cfg(feature = "admission-trust")]
+    if let Some(admission) = &admission {
+        if conn.endpoint().trust_mode().requires_vc_exchange() {
+            let now_ms = match std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+            {
+                Ok(d) => d.as_millis() as u64,
+                Err(e) => {
+                    tracing::error!(
+                        peer = %hex::encode(peer_thumb.0),
+                        error = %e,
+                        "vc_negotiate: system clock before UNIX_EPOCH — closing connection rather than presenting against undefined now_ms"
+                    );
+                    conn.quinn().close(quinn::VarInt::from_u32(1), b"clock-skew");
+                    return Ok(());
+                }
+            };
+            match conn
+                .vc_negotiate(is_initiator, &admission.local_vc, now_ms)
+                .await
+            {
+                Ok(_claim) => {
+                    tracing::info!(
+                        peer = %hex::encode(peer_thumb.0),
+                        is_initiator,
+                        "vc_negotiate: admission OK"
+                    );
+                }
+                Err(err) => {
+                    bump_vc_negotiation_counter(&metrics, &err);
+                    tracing::warn!(
+                        peer = %hex::encode(peer_thumb.0),
+                        remote = %remote_addr,
+                        is_initiator,
+                        error = %err,
+                        "vc_negotiate: admission rejected; closing connection (no register, no PeerUp)"
+                    );
+                    // Close cleanly so the remote sees a discrete
+                    // rejection rather than a silent drop.
+                    conn.quinn()
+                        .close(quinn::VarInt::from_u32(1), b"vc-rejected");
+                    return Ok(());
+                }
+            }
+        }
+    }
 
     // Register first so a frame arriving immediately after PeerUp
     // (a fast peer sending Hello-equivalents) finds the connection
@@ -965,6 +1101,7 @@ fn translate_received_frame(
 ///
 /// Returns `Ok(())` only on shutdown signal. Connect failures do not
 /// terminate the loop.
+#[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     bootstrap_peers: Vec<BootstrapPeer>,
@@ -973,6 +1110,7 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
+    #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     if bootstrap_peers.len() > crate::bootstrap::MAX_BOOTSTRAP_PEERS {
@@ -1026,6 +1164,8 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
                 mailbox_tx.clone(),
                 Arc::clone(&metrics),
                 data_plane.clone(),
+                #[cfg(feature = "admission-trust")]
+                admission.clone(),
             )
             .await;
         }
@@ -1076,6 +1216,7 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
 ///      tries the next address. Empty-addresses (defense in depth;
 ///      `BootstrapPeer::validate` rejects this at load time)
 ///      bumps the same counter.
+#[allow(clippy::too_many_arguments)]
 async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
     endpoint: &PeerEndpoint,
     unconnected: &[&BootstrapPeer],
@@ -1083,6 +1224,7 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
+    #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
 ) {
     let semaphore = Arc::new(Semaphore::new(BOOTSTRAP_CONCURRENCY_CAP));
     let mut handles = Vec::with_capacity(unconnected.len());
@@ -1112,6 +1254,8 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
         let mailbox_tx = mailbox_tx.clone();
         let metrics = Arc::clone(&metrics);
         let data_plane = data_plane.clone();
+        #[cfg(feature = "admission-trust")]
+        let admission = admission.clone();
 
         let handle = tokio::spawn(async move {
             // The semaphore is only dropped when the outer sweep
@@ -1171,6 +1315,11 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                                     mailbox_tx,
                                     metrics.clone(),
                                     data_plane,
+                                    #[cfg(feature = "admission-trust")]
+                                    admission,
+                                    // outbound bootstrap — we initiated
+                                    #[cfg(feature = "admission-trust")]
+                                    true,
                                 )
                                 .await
                                 {
@@ -1330,6 +1479,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     tun: Arc<T>,
     metrics: Arc<MeshMetrics>,
+    #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
     use crate::routing::runner::{RunnerConfig, TreeRunner, TreeRunnerExtra};
@@ -1466,6 +1616,8 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         mailbox_tx.clone(),
         Arc::clone(&metrics),
         inbound_data_plane.clone(),
+        #[cfg(feature = "admission-trust")]
+        admission.clone(),
         runtime_shutdown_tx.subscribe(),
     ));
 
@@ -1478,6 +1630,8 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         mailbox_tx,
         Arc::clone(&metrics),
         inbound_data_plane,
+        #[cfg(feature = "admission-trust")]
+        admission,
         runtime_shutdown_tx.subscribe(),
     ));
 
@@ -1724,9 +1878,36 @@ mod tests {
         m.inc_production_bootstrap_connect_failures();
         assert_eq!(m.production_bootstrap_connect_failures_total(), 1);
 
-        assert_eq!(m.production_vc_negotiation_failed_total(), 0);
-        m.inc_production_vc_negotiation_failed();
-        assert_eq!(m.production_vc_negotiation_failed_total(), 1);
+        // 3-D.3c.3: per-variant VC-negotiation failure counters
+        // (L28 / `feedback_dedicated_failure_counters.md`). One
+        // counter per `TrustError` runtime-observable variant; no
+        // bulk rollup — operators query per-reason and alerting
+        // policy fires on the specific failure shape that matters
+        // (e.g. timeout DoS vs. peer-rejected staleness vs.
+        // peer-vc-invalid revocation-storm).
+        assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 0);
+        m.inc_production_vc_negotiation_peer_rejected();
+        assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 1);
+
+        assert_eq!(m.production_vc_negotiation_peer_vc_invalid_total(), 0);
+        m.inc_production_vc_negotiation_peer_vc_invalid();
+        assert_eq!(m.production_vc_negotiation_peer_vc_invalid_total(), 1);
+
+        assert_eq!(m.production_vc_negotiation_stream_failed_total(), 0);
+        m.inc_production_vc_negotiation_stream_failed();
+        assert_eq!(m.production_vc_negotiation_stream_failed_total(), 1);
+
+        assert_eq!(m.production_vc_negotiation_codec_failed_total(), 0);
+        m.inc_production_vc_negotiation_codec_failed();
+        assert_eq!(m.production_vc_negotiation_codec_failed_total(), 1);
+
+        assert_eq!(m.production_vc_negotiation_timeout_total(), 0);
+        m.inc_production_vc_negotiation_timeout();
+        assert_eq!(m.production_vc_negotiation_timeout_total(), 1);
+
+        assert_eq!(m.production_vc_negotiation_connection_closed_total(), 0);
+        m.inc_production_vc_negotiation_connection_closed();
+        assert_eq!(m.production_vc_negotiation_connection_closed_total(), 1);
 
         // Review followup: dedicated encode-failure counter (kept
         // distinct from per-FrameKind send-failed aggregates per
@@ -1736,4 +1917,76 @@ mod tests {
         assert_eq!(m.production_envelope_encode_failed_total(), 1);
     }
 
+    /// 3-D.3c.3 — locks in the [`TrustError`] → counter mapping per
+    /// L28 / `feedback_dedicated_failure_counters.md`. Every variant
+    /// `vc_negotiate` can return at the gate site bumps a distinct
+    /// counter; the test fails if a refactor collapses two variants
+    /// onto the same counter (which would taint operator alerting
+    /// on a specific failure shape). `NotApplicable` and
+    /// `DirectPeerCapReached` MUST NOT bump any counter — they are
+    /// dispatch logic bugs at the gate site, logged at error
+    /// rather than counted (counting them would inflate the
+    /// dispatch-bug case into the named-failure counters).
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn bump_vc_negotiation_counter_routes_each_trust_error_to_its_own_bucket() {
+        use crate::trust::TrustError;
+
+        // Build a fresh registry per arm so the assertion is
+        // unambiguous: only the named counter is non-zero.
+        fn assert_bump_increments_only<F: Fn(&MeshMetrics)>(err: TrustError, expect: F) {
+            let m = MeshMetrics::new();
+            bump_vc_negotiation_counter(&m, &err);
+            expect(&m);
+            // Negative invariant: NO other vc_negotiation_* counter
+            // should fire on the same dispatch.
+            let total = m.production_vc_negotiation_peer_rejected_total()
+                + m.production_vc_negotiation_peer_vc_invalid_total()
+                + m.production_vc_negotiation_stream_failed_total()
+                + m.production_vc_negotiation_codec_failed_total()
+                + m.production_vc_negotiation_timeout_total()
+                + m.production_vc_negotiation_connection_closed_total();
+            assert_eq!(
+                total, 1,
+                "exactly one vc_negotiation counter must fire per TrustError"
+            );
+        }
+
+        assert_bump_increments_only(
+            TrustError::PeerRejected {
+                reason: "x".into(),
+            },
+            |m| assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 1),
+        );
+        assert_bump_increments_only(TrustError::PeerVcInvalid, |m| {
+            assert_eq!(m.production_vc_negotiation_peer_vc_invalid_total(), 1)
+        });
+        assert_bump_increments_only(TrustError::Stream("io".into()), |m| {
+            assert_eq!(m.production_vc_negotiation_stream_failed_total(), 1)
+        });
+        assert_bump_increments_only(TrustError::Codec("decode".into()), |m| {
+            assert_eq!(m.production_vc_negotiation_codec_failed_total(), 1)
+        });
+        assert_bump_increments_only(TrustError::Timeout, |m| {
+            assert_eq!(m.production_vc_negotiation_timeout_total(), 1)
+        });
+        assert_bump_increments_only(TrustError::ConnectionClosed, |m| {
+            assert_eq!(m.production_vc_negotiation_connection_closed_total(), 1)
+        });
+
+        // Dispatch-bug variants: counters must STAY at zero. The
+        // helper logs at error so operators see the dispatch
+        // regression, but we deliberately do NOT count it under any
+        // named failure bucket (would taint per-reason alerting).
+        for dispatch_bug in [TrustError::NotApplicable, TrustError::DirectPeerCapReached] {
+            let m = MeshMetrics::new();
+            bump_vc_negotiation_counter(&m, &dispatch_bug);
+            assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 0);
+            assert_eq!(m.production_vc_negotiation_peer_vc_invalid_total(), 0);
+            assert_eq!(m.production_vc_negotiation_stream_failed_total(), 0);
+            assert_eq!(m.production_vc_negotiation_codec_failed_total(), 0);
+            assert_eq!(m.production_vc_negotiation_timeout_total(), 0);
+            assert_eq!(m.production_vc_negotiation_connection_closed_total(), 0);
+        }
+    }
 }

@@ -234,8 +234,23 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "production_bootstrap_connect_failures_total" => {
             m.production_bootstrap_connect_failures_total()
         }
-        "production_vc_negotiation_failed_total" => {
-            m.production_vc_negotiation_failed_total()
+        "production_vc_negotiation_peer_rejected_total" => {
+            m.production_vc_negotiation_peer_rejected_total()
+        }
+        "production_vc_negotiation_peer_vc_invalid_total" => {
+            m.production_vc_negotiation_peer_vc_invalid_total()
+        }
+        "production_vc_negotiation_stream_failed_total" => {
+            m.production_vc_negotiation_stream_failed_total()
+        }
+        "production_vc_negotiation_codec_failed_total" => {
+            m.production_vc_negotiation_codec_failed_total()
+        }
+        "production_vc_negotiation_timeout_total" => {
+            m.production_vc_negotiation_timeout_total()
+        }
+        "production_vc_negotiation_connection_closed_total" => {
+            m.production_vc_negotiation_connection_closed_total()
         }
         "production_envelope_encode_failed_total" => {
             m.production_envelope_encode_failed_total()
@@ -294,7 +309,12 @@ const COUNTER_NAMES: &[&str] = &[
     "production_peer_disconnected_total",
     "production_bootstrap_connect_attempts_total",
     "production_bootstrap_connect_failures_total",
-    "production_vc_negotiation_failed_total",
+    "production_vc_negotiation_peer_rejected_total",
+    "production_vc_negotiation_peer_vc_invalid_total",
+    "production_vc_negotiation_stream_failed_total",
+    "production_vc_negotiation_codec_failed_total",
+    "production_vc_negotiation_timeout_total",
+    "production_vc_negotiation_connection_closed_total",
     "production_envelope_encode_failed_total",
     "production_nonce_mint_rng_failures_total",
     "production_runner_mailbox_full_total",

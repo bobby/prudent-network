@@ -88,6 +88,12 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
+        // 3-D.3c.3: TofuOpen test — admission context is None
+        // (this fixture builds PeerEndpoint with
+        // TrustMode::TofuOpen, so requires_vc_exchange()==false
+        // and the gate is a no-op).
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -106,6 +112,8 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 

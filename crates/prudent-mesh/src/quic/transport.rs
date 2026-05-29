@@ -90,6 +90,15 @@ impl PeerConnection {
         &self.connection
     }
 
+    /// Borrow the parent [`PeerEndpoint`]. Lets callers (notably the
+    /// daemon's `handle_accepted_connection` admission gate) consult
+    /// the endpoint's current `TrustMode` before deciding whether to
+    /// run `vc_negotiate`. Cheap — `PeerEndpoint` is `Clone` over an
+    /// `Arc`-shaped interior.
+    pub fn endpoint(&self) -> &PeerEndpoint {
+        &self.endpoint
+    }
+
     /// Extract the peer's L15 [`PubkeyThumbprint`] from the verified
     /// hybrid cert that drove this connection's handshake.
     ///

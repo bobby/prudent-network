@@ -158,6 +158,9 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_a.endpoint.clone(),
         Arc::clone(&daemon_a.tun),
         Arc::clone(&daemon_a.metrics),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -176,6 +179,8 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_b.endpoint.clone(),
         Arc::clone(&daemon_b.tun),
         Arc::clone(&daemon_b.metrics),
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 

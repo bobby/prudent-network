@@ -535,9 +535,39 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
-        "production_vc_negotiation_failed_total",
-        "Post-handshake VC negotiations that failed admission verification or peer-side rejection (ADR-0069 §6, admission-trust gated). Pre-3-D.3c this counter stays at zero — defined now so the operator-visible counter set is stable across the feature flip.",
-        metrics.production_vc_negotiation_failed_total(),
+        "production_vc_negotiation_peer_rejected_total",
+        "Post-handshake VC negotiation: remote peer rejected our VC (TrustError::PeerRejected). Operator response: check our credential's expiry, revocation, scope, or whether our cached status list is stale. Per-variant counter (L28).",
+        metrics.production_vc_negotiation_peer_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_peer_vc_invalid_total",
+        "Post-handshake VC negotiation: local verifier rejected the peer's presented VC (TrustError::PeerVcInvalid). One of the 8 admission-pipeline steps failed. Per-variant counter (L28) — disjoint from peer_rejected (us-rejected vs them-rejected).",
+        metrics.production_vc_negotiation_peer_vc_invalid_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_stream_failed_total",
+        "Post-handshake VC negotiation: QUIC stream-0 I/O error (TrustError::Stream). Wire-layer trouble — distinct from the verifier-side rejections so operators can route the alert correctly.",
+        metrics.production_vc_negotiation_stream_failed_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_codec_failed_total",
+        "Post-handshake VC negotiation: wire-format decode error or L7 cap exceeded (TrustError::Codec). Sustained increment under low connection counts can indicate an attacker spraying malformed presentations.",
+        metrics.production_vc_negotiation_codec_failed_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_timeout_total",
+        "Post-handshake VC negotiation: exceeded VC_NEGOTIATION_TIMEOUT_MS (TrustError::Timeout). DoS-shape (resource pin) — slow remote that completed TLS but did not progress the VC exchange.",
+        metrics.production_vc_negotiation_timeout_total(),
+    );
+    emit(
+        &mut s,
+        "production_vc_negotiation_connection_closed_total",
+        "Post-handshake VC negotiation: QUIC connection closed mid-exchange (TrustError::ConnectionClosed). Remote dropped on purpose without sending a VcResult.",
+        metrics.production_vc_negotiation_connection_closed_total(),
     );
     emit(
         &mut s,

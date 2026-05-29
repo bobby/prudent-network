@@ -457,14 +457,55 @@ pub struct MeshMetrics {
     /// a stale bootstrap list or a network-side reachability
     /// problem.
     production_bootstrap_connect_failures: AtomicU64,
-    /// Post-handshake VC negotiations that failed admission
-    /// verification or peer-side rejection (ADR-0069 §6, gated on
-    /// the `admission-trust` feature). Pre-3-D.3c this counter
-    /// stays at zero — the path that bumps it lands when VC
-    /// negotiation is wired into the inbound task. Defined now so
-    /// the operator-visible counter set is stable across the
-    /// admission-trust feature flip.
-    production_vc_negotiation_failed: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation failed because the
+    /// **remote peer** rejected our VC presentation
+    /// (`TrustError::PeerRejected { reason }`). The remote ran its
+    /// own admission verification against our `VcPresentation` and
+    /// returned `VcResult { accepted: false }`. Operator-side
+    /// reasons: our credential expired, was revoked, has wrong
+    /// scope for the remote's required policy, or our cached
+    /// status list is stale. Dedicated counter per L28 /
+    /// `feedback_dedicated_failure_counters.md`: do NOT roll up
+    /// with `peer_vc_invalid` — they identify different parties
+    /// (us-rejected vs them-rejected) and require different
+    /// operator responses.
+    production_vc_negotiation_peer_rejected: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation failed because the
+    /// **local verifier** rejected the peer's presented VC
+    /// (`TrustError::PeerVcInvalid`). One of the 8 admission
+    /// pipeline steps failed: envelope decode, hybrid signature,
+    /// temporal validity, X-Site TC chain walk, status-list miss,
+    /// Rekor inclusion proof, or capability-scope match. Dedicated
+    /// counter — see `peer_rejected` doc for the disjunction.
+    production_vc_negotiation_peer_vc_invalid: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation failed at the
+    /// QUIC-stream-0 layer (`TrustError::Stream`) — open / write /
+    /// read on the bidi negotiation stream errored. Distinct from
+    /// the verifier-side failures above so operators can
+    /// distinguish wire-layer trouble from admission-policy
+    /// trouble.
+    production_vc_negotiation_stream_failed: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation failed at the wire-
+    /// format layer (`TrustError::Codec`) — `VcPresentation` /
+    /// `VcResult` dCBOR decode failed or L7 cap exceeded. Distinct
+    /// from `stream_failed` so an attacker spraying malformed
+    /// presentations is visible separately from a flaky transport.
+    production_vc_negotiation_codec_failed: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation exceeded
+    /// `VC_NEGOTIATION_TIMEOUT_MS` (`TrustError::Timeout`).
+    /// Typically a slow / wedged remote that completed the TLS
+    /// handshake but did not progress the VC exchange — a DoS
+    /// shape (resource pin) distinct from the rejection shapes
+    /// above. Dedicated counter so the operator's alerting can
+    /// fire on `_total > 0` independently.
+    production_vc_negotiation_timeout: AtomicU64,
+    /// 3-D.3c.3: post-handshake VC negotiation aborted because the
+    /// QUIC connection closed mid-exchange
+    /// (`TrustError::ConnectionClosed`). Distinct from `timeout`
+    /// (which sees the connection still open) and `stream_failed`
+    /// (which is a specific stream-IO error). Typically the remote
+    /// dropped on purpose without sending a `VcResult`.
+    production_vc_negotiation_connection_closed: AtomicU64,
     /// `QuicDelivery::send_frame` rejected an outbound envelope
     /// because its canonical-encode failed (`HybridEnvelope44::encode`
     /// returned `Err`). This is internal-bug territory — the runner
@@ -1200,12 +1241,57 @@ impl MeshMetrics {
             .load(Ordering::Relaxed)
     }
 
-    pub fn inc_production_vc_negotiation_failed(&self) {
-        self.production_vc_negotiation_failed
+    pub fn inc_production_vc_negotiation_peer_rejected(&self) {
+        self.production_vc_negotiation_peer_rejected
             .fetch_add(1, Ordering::Relaxed);
     }
-    pub fn production_vc_negotiation_failed_total(&self) -> u64 {
-        self.production_vc_negotiation_failed
+    pub fn production_vc_negotiation_peer_rejected_total(&self) -> u64 {
+        self.production_vc_negotiation_peer_rejected
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_peer_vc_invalid(&self) {
+        self.production_vc_negotiation_peer_vc_invalid
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_peer_vc_invalid_total(&self) -> u64 {
+        self.production_vc_negotiation_peer_vc_invalid
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_stream_failed(&self) {
+        self.production_vc_negotiation_stream_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_stream_failed_total(&self) -> u64 {
+        self.production_vc_negotiation_stream_failed
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_codec_failed(&self) {
+        self.production_vc_negotiation_codec_failed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_codec_failed_total(&self) -> u64 {
+        self.production_vc_negotiation_codec_failed
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_timeout(&self) {
+        self.production_vc_negotiation_timeout
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_timeout_total(&self) -> u64 {
+        self.production_vc_negotiation_timeout
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_vc_negotiation_connection_closed(&self) {
+        self.production_vc_negotiation_connection_closed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_vc_negotiation_connection_closed_total(&self) -> u64 {
+        self.production_vc_negotiation_connection_closed
             .load(Ordering::Relaxed)
     }
 

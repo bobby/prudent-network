@@ -170,6 +170,26 @@ pub enum DaemonError {
     /// production.
     #[error("too many bootstrap peers handed to bootstrap_loop: {0} > {1}")]
     TooManyBootstrapPeers(usize, usize),
+    /// 3-D.3c.3: the daemon was built with the `admission-trust`
+    /// feature on but `cfg.member_vc_paths` was empty — the daemon
+    /// has nothing to present to peers under the post-handshake VC
+    /// negotiation protocol (ADR-0069 §6) and would reject every
+    /// incoming connection at the gate. Fail-fast at startup per
+    /// ADR-0068 §4 "no silent degradation" rather than running a
+    /// gated daemon that admits zero peers.
+    #[cfg(feature = "admission-trust")]
+    #[error("admission-trust feature requires at least one entry in member_vc_paths")]
+    AdmissionTrustWithoutMemberVc,
+    /// 3-D.3c.3: re-encoding the loaded Member VC envelope into a
+    /// `VcPresentation` failed. Unreachable in practice (the bytes
+    /// were just decoded successfully under dCBOR's deterministic
+    /// profile so the round-trip is byte-equal by construction);
+    /// surfaced rather than panicked so a regression in
+    /// `HybridEnvelope44::encode` fails with a useful operator log
+    /// instead of a panic in the spawn task.
+    #[cfg(feature = "admission-trust")]
+    #[error("member VC envelope encode for vc_negotiate presentation: {0}")]
+    MemberVcEncode(prudent_core::codec::cose::EnvelopeError),
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed
@@ -294,6 +314,40 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         "member VC envelope(s) loaded"
     );
 
+    // 3-D.3c.3: build the admission context that the runtime hands to
+    // its accept + bootstrap loops so each successful TLS handshake
+    // gates on `vc_negotiate` before emitting `PeerUp`. Feature-gated
+    // — the no-admission-trust build doesn't link `prudent-admission`
+    // and the path is cfg-stripped end-to-end.
+    //
+    // **Empty member_vcs under admission-trust is a fatal config
+    // error.** The daemon would otherwise pass `None` for the
+    // admission context, the gate would short-circuit, and every
+    // peer connection would silently fall through to register/PeerUp
+    // without admission verification — exactly the silent-degradation
+    // failure mode ADR-0068 §4 forbids. Fail at startup.
+    #[cfg(feature = "admission-trust")]
+    let admission_context = {
+        let first_vc = member_vcs
+            .first()
+            .ok_or(DaemonError::AdmissionTrustWithoutMemberVc)?;
+        let vc_cbor = first_vc.encode().map_err(DaemonError::MemberVcEncode)?;
+        let presentation = crate::trust::VcPresentation {
+            vc_cbor,
+            // X-Site TC chain: within-site (issuer = trusted Site
+            // root) is the v1 deployment shape; multi-site federation
+            // chains are a deferred follow-up.
+            chain_cbor: Vec::new(),
+            // Re-Affirmation Credential: only presented under
+            // partition; the disaster-mode RAC mint flow is a
+            // deferred follow-up.
+            rac_cbor: None,
+        };
+        Some(runtime::AdmissionContext {
+            local_vc: Arc::new(presentation),
+        })
+    };
+
     let cert_params = build_cert_params()?;
     let cert_bundle = build_self_signed_hybrid_cert(&keyset, &secrets, gid, cert_params)?;
     tracing::info!("hybrid self-signed cert built");
@@ -366,6 +420,8 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 runtime_endpoint,
                 tun,
                 runtime_metrics,
+                #[cfg(feature = "admission-trust")]
+                admission_context.clone(),
                 runtime_shutdown_rx,
             ))
         }
@@ -377,6 +433,8 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             runtime_endpoint,
             gid,
             runtime_metrics,
+            #[cfg(feature = "admission-trust")]
+            admission_context.clone(),
             runtime_shutdown_rx,
         )?,
     };
@@ -453,6 +511,7 @@ fn spawn_kernel_runtime(
     endpoint: PeerEndpoint,
     network_gid: prudent_core::address::NetworkGid,
     metrics: Arc<MeshMetrics>,
+    #[cfg(feature = "admission-trust")] admission: Option<runtime::AdmissionContext>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
     let self_address = prudent_core::address::derive_address_rfc4193(network_gid, &self_keyset)
@@ -476,6 +535,8 @@ fn spawn_kernel_runtime(
         endpoint,
         Arc::new(tun),
         metrics,
+        #[cfg(feature = "admission-trust")]
+        admission,
         shutdown_rx,
     )))
 }
@@ -493,6 +554,7 @@ fn spawn_kernel_runtime(
     _endpoint: PeerEndpoint,
     _network_gid: prudent_core::address::NetworkGid,
     _metrics: Arc<MeshMetrics>,
+    #[cfg(feature = "admission-trust")] _admission: Option<runtime::AdmissionContext>,
     _shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
     Err(DaemonError::UnsupportedPlatform(

@@ -110,6 +110,9 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
         test_data_plane(&a_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -127,6 +130,9 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
         test_data_plane(&b_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 
@@ -197,6 +203,9 @@ async fn bootstrap_loop_bumps_failure_counter_on_unreachable_peer() {
         mailbox_tx,
         Arc::clone(&daemon_b.metrics),
         test_data_plane(&peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     ));
 
@@ -271,6 +280,9 @@ async fn bootstrap_loop_rejects_oversized_peer_list() {
         mailbox_tx,
         Arc::clone(&daemon.metrics),
         test_data_plane(&peer_links),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     )
     .await;
@@ -314,6 +326,9 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
         test_data_plane(&a_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -333,6 +348,9 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
         test_data_plane(&b_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 
@@ -404,6 +422,9 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
         a_mailbox_tx,
         Arc::clone(&daemon_a.metrics),
         test_data_plane(&a_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         a_shutdown_rx,
     ));
 
@@ -420,6 +441,9 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
         b_mailbox_tx,
         Arc::clone(&daemon_b.metrics),
         test_data_plane(&b_peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         b_shutdown_rx,
     ));
 
@@ -493,6 +517,9 @@ async fn bootstrap_loop_skips_self_thumbprint_in_eligible_set() {
         mailbox_tx,
         Arc::clone(&daemon_b.metrics),
         test_data_plane(&peers),
+        // 3-D.3c.3: TofuOpen test — no admission context.
+        #[cfg(feature = "admission-trust")]
+        None,
         shutdown_rx,
     ));
 
