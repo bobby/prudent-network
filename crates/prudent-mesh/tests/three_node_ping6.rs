@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use std::sync::RwLock;
 
@@ -191,8 +191,14 @@ async fn two_node_direct_round_trip() {
     let b_from_a = accept_task.await.unwrap();
 
     // Wire connections into the per-node maps.
-    conns_a.write().expect("conns poisoned").insert(addr_b, a_to_b.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_a, b_from_a.clone());
+    conns_a
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, a_to_b.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_a, b_from_a.clone());
 
     // Spawn forwarder loops.
     spawn_forwarder(
@@ -245,6 +251,23 @@ async fn two_node_direct_round_trip() {
     // Positive forwarding counters: each node sent one packet (Forward)
     // and received one (Local). Metrics verify the loops completed
     // the full outbound → QUIC → inbound → TUN path in both directions.
+    //
+    // The inbound Local-path counters (`forwarding_local`,
+    // `tun_packets_written`) are bumped by the forwarder task AFTER
+    // `tun.write_packet().await` returns — the same write the
+    // `expect_tun_inbound` calls above observed — so they can lag the
+    // observed delivery by a scheduler tick. Poll until they settle
+    // before the exact-count asserts, which otherwise race on a
+    // contended CI runner.
+    let counter_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < counter_deadline
+        && !(node_a.metrics.forwarding_local_total() >= 1
+            && node_a.metrics.tun_packets_written_total() >= 1
+            && node_b.metrics.forwarding_local_total() >= 1
+            && node_b.metrics.tun_packets_written_total() >= 1)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(node_a.metrics.forwarding_forward_total(), 1);
     assert_eq!(node_a.metrics.forwarding_local_total(), 1);
     assert_eq!(node_a.metrics.tun_packets_received_total(), 1);
@@ -321,10 +344,22 @@ async fn three_node_linear_relay_to_c() {
     let b_from_c = accept_b_from_c.await.unwrap();
 
     // Wire connections.
-    conns_a.write().expect("conns poisoned").insert(addr_b, a_to_b.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_a, b_from_a.clone());
-    conns_b.write().expect("conns poisoned").insert(addr_c, b_from_c.clone());
-    conns_c.write().expect("conns poisoned").insert(addr_b, c_to_b.clone());
+    conns_a
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, a_to_b.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_a, b_from_a.clone());
+    conns_b
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_c, b_from_c.clone());
+    conns_c
+        .write()
+        .expect("conns poisoned")
+        .insert(addr_b, c_to_b.clone());
 
     // Spawn forwarder loops on all three nodes.
     spawn_forwarder(
@@ -396,7 +431,17 @@ async fn three_node_linear_relay_to_c() {
     expect_tun_inbound(&mut node_a.tun_control, &packet_ca, Duration::from_secs(5)).await;
 
     // Sanity: B's forward counter saw both directions; A and C
-    // mostly recorded Local + (one sent per direction).
+    // mostly recorded Local + (one sent per direction). The Local-path
+    // `tun_packets_written` counters lag the observed TUN delivery by a
+    // scheduler tick (see the counter note in the round-trip test
+    // above), so poll until they settle before asserting.
+    let counter_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < counter_deadline
+        && !(node_a.metrics.tun_packets_written_total() >= 1
+            && node_c.metrics.tun_packets_written_total() >= 1)
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         node_b.metrics.forwarding_forward_total() >= 2,
         "B must have forwarded at least the A→C and C→A packets",

@@ -73,7 +73,7 @@ pub enum QuicError {
     PeerIdentityMissing,
 
     /// Re-parsing the peer's already-verified cert failed in
-    /// [`crate::tls::verifier::extract_long_term_thumbprint_from_cert`].
+    /// `crate::tls::verifier::extract_long_term_thumbprint_from_cert`.
     /// In-principle unreachable because the same cert passed
     /// [`crate::tls::HybridCertVerifier`] at handshake time; surfaced
     /// rather than panicked.

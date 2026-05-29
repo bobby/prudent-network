@@ -3,7 +3,8 @@
 //!
 //! `prudent-meshd` reads a `SiteRootPubkey` from
 //! `cfg.site_root_pubkey_path` at startup and converts it into a
-//! [`TrustedRoot`] to seed the admission [`Verifier`]
+//! [`TrustedRoot`](prudent_admission::verifier::TrustedRoot) to seed
+//! the admission [`Verifier`](prudent_admission::verifier::Verifier)
 //! (`admission-trust` feature). Operators install the file
 //! out-of-band; filesystem permissions (`chmod 0600`) are the trust
 //! gate. No outer hybrid signature on the file itself — a Site root
@@ -154,18 +155,12 @@ impl SiteRootPubkey {
             "ed25519",
             ByteString::from(self.root_keyset.ed25519.as_slice()),
         );
-        m.insert(
-            "mldsa",
-            ByteString::from(self.root_keyset.mldsa.as_slice()),
-        );
+        m.insert("mldsa", ByteString::from(self.root_keyset.mldsa.as_slice()));
         m.insert(
             "x25519",
             ByteString::from(self.root_keyset.x25519.as_slice()),
         );
-        m.insert(
-            "mlkem",
-            ByteString::from(self.root_keyset.mlkem.as_slice()),
-        );
+        m.insert("mlkem", ByteString::from(self.root_keyset.mlkem.as_slice()));
         let cbor: CBOR = m.into();
         cbor.to_cbor_data()
     }
@@ -180,11 +175,7 @@ impl SiteRootPubkey {
             .map_err(|e| SiteRootError::Codec(e.to_string()))?;
         let map = match cbor.into_case() {
             CBORCase::Map(m) => m,
-            _ => {
-                return Err(SiteRootError::Structural(
-                    "expected top-level map".into(),
-                ))
-            }
+            _ => return Err(SiteRootError::Structural("expected top-level map".into())),
         };
 
         let version: u64 = extract_u64(&map, "v")?;
@@ -271,12 +262,12 @@ fn extract_bytes_exact(
     key: &'static str,
     expected_len: usize,
 ) -> Result<Vec<u8>, SiteRootError> {
-    let bs = map.extract::<&str, ByteString>(key).map_err(|e| {
-        match map.get::<&str, CBOR>(key) {
-            None => SiteRootError::MissingField(key),
-            Some(_) => SiteRootError::Structural(format!("field `{key}`: {e}")),
-        }
-    })?;
+    let bs =
+        map.extract::<&str, ByteString>(key)
+            .map_err(|e| match map.get::<&str, CBOR>(key) {
+                None => SiteRootError::MissingField(key),
+                Some(_) => SiteRootError::Structural(format!("field `{key}`: {e}")),
+            })?;
     let bytes = bs.data().to_vec();
     if bytes.len() != expected_len {
         return Err(SiteRootError::WrongLength {

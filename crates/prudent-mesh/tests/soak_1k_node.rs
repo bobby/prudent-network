@@ -32,15 +32,24 @@ use prudent_sim::topology::random_mesh;
 
 /// Node count for the soak. Override at compile time for EC2 runs:
 /// `RUSTFLAGS="--cfg madsim" SOAK_NODE_COUNT=1000 cargo test ...`
-const SOAK_NODE_COUNT: u32 = option_env!("SOAK_NODE_COUNT")
-    .and_then(|s| s.parse().ok())
-    .unwrap_or(200);
+///
+/// Not a `const`: `option_env!(...).and_then(...).unwrap_or(...)` calls
+/// non-const `Option` methods, so the env-override parse lives in a
+/// helper fn (evaluated once at the start of the test).
+fn soak_node_count() -> u32 {
+    option_env!("SOAK_NODE_COUNT")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(200)
+}
 
 /// Soak duration in virtual seconds. Default 5 minutes for local smoke;
-/// EC2 script overrides to 86400 (24h).
-const SOAK_DURATION_SECS: u64 = option_env!("SOAK_DURATION_SECS")
-    .and_then(|s| s.parse().ok())
-    .unwrap_or(300);
+/// EC2 script overrides to 86400 (24h). See [`soak_node_count`] for why
+/// this is a fn rather than a `const`.
+fn soak_duration_secs() -> u64 {
+    option_env!("SOAK_DURATION_SECS")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300)
+}
 
 /// Churn interval in virtual seconds: kill one node every 60s (0.1% of
 /// 1000 nodes = 1 node / 1000 per second ≈ 1 node / 60s at N=1000).
@@ -64,7 +73,7 @@ const CONVERGE_TIMEOUT_SECS: u64 = 120;
 #[ignore = "1k-node soak; run manually or on EC2 (see dev/ec2-benchmark-launch.sh)"]
 async fn soak_with_packet_loss_and_churn() {
     let top_seed = [0xCFu8; 32];
-    let n = SOAK_NODE_COUNT;
+    let n = soak_node_count();
 
     let cfg = FleetConfig::<AemStubRunner> {
         top_seed,
@@ -131,7 +140,7 @@ async fn soak_with_packet_loss_and_churn() {
     tracing::info!("Initial convergence achieved — starting churn soak");
 
     // Soak loop: apply churn while asserting convergence holds.
-    let soak_duration = Duration::from_secs(SOAK_DURATION_SECS);
+    let soak_duration = Duration::from_secs(soak_duration_secs());
     let churn_interval = Duration::from_secs(CHURN_INTERVAL_SECS);
     let respawn_delay = Duration::from_secs(RESPAWN_DELAY_SECS);
 
@@ -195,7 +204,7 @@ async fn soak_with_packet_loss_and_churn() {
 
     tracing::info!(
         %churn_count,
-        duration_sec = SOAK_DURATION_SECS,
+        duration_sec = soak_duration_secs(),
         "Soak complete — no convergence regression"
     );
 

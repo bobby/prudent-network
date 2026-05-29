@@ -274,9 +274,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
 
     // 3. Client closes its connection. The server's inbound task
     //    detects the close and emits PeerDown.
-    client_conn
-        .quinn()
-        .close(0u32.into(), b"test goodbye");
+    client_conn.quinn().close(0u32.into(), b"test goodbye");
     // Drop our client-side handle so the connection actually closes.
     drop(client_conn);
 
@@ -376,9 +374,7 @@ async fn accept_loop_returns_mailbox_closed_when_runner_mailbox_dropped() {
     let join = timeout(Duration::from_secs(5), handle).await;
     match join {
         Ok(Ok(Err(DaemonError::MailboxClosed(_)))) => {}
-        other => panic!(
-            "expected accept_loop to return MailboxClosed, got {other:?}"
-        ),
+        other => panic!("expected accept_loop to return MailboxClosed, got {other:?}"),
     }
     // Registry stays empty — handle_accepted_connection unregistered
     // on the PeerUp send failure.

@@ -168,7 +168,7 @@ pub struct QuicPeerLinks {
 }
 
 impl QuicPeerLinks {
-    /// Empty registry tied to a specific [`NetworkGid`]. The GID is
+    /// Empty registry tied to a specific [`NetworkGid`](prudent_core::address::NetworkGid). The GID is
     /// captured so [`Self::register`] can derive each peer's L15
     /// IPv6 address from its thumbprint at insert time.
     pub fn new(network_gid: prudent_core::address::NetworkGid) -> Self {
@@ -261,10 +261,7 @@ impl QuicPeerLinks {
 
     /// Look up the connection for `ipv6` via the data-plane index.
     /// Used by the data-plane forwarder's dispatch.
-    pub fn get_by_ipv6(
-        &self,
-        ipv6: prudent_core::address::Ipv6Address,
-    ) -> Option<PeerConnection> {
+    pub fn get_by_ipv6(&self, ipv6: prudent_core::address::Ipv6Address) -> Option<PeerConnection> {
         self.ipv6
             .read()
             .expect("quic peer links ipv6 poisoned")
@@ -380,11 +377,7 @@ impl QuicDelivery {
 }
 
 impl PeerDelivery<RoutingFrame> for QuicDelivery {
-    fn send_frame(
-        &self,
-        peer: PubkeyThumbprint,
-        frame: RoutingFrame,
-    ) -> Result<(), DeliveryError> {
+    fn send_frame(&self, peer: PubkeyThumbprint, frame: RoutingFrame) -> Result<(), DeliveryError> {
         let Some(conn) = self.peers.get(peer) else {
             return Err(DeliveryError::UnknownPeer { peer });
         };
@@ -399,11 +392,15 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
         // a runner regression behind a transport-failure signal.
         let send_result = match frame {
             RoutingFrame::RootAnn(env) => match env.encode() {
-                Ok(bytes) => conn.send_root_announcement(&bytes).map_err(DeliveryErrorSource::Quic),
+                Ok(bytes) => conn
+                    .send_root_announcement(&bytes)
+                    .map_err(DeliveryErrorSource::Quic),
                 Err(e) => Err(DeliveryErrorSource::Envelope(e)),
             },
             RoutingFrame::PeerAd(env) => match env.encode() {
-                Ok(bytes) => conn.send_peer_advertisement(&bytes).map_err(DeliveryErrorSource::Quic),
+                Ok(bytes) => conn
+                    .send_peer_advertisement(&bytes)
+                    .map_err(DeliveryErrorSource::Quic),
                 Err(e) => Err(DeliveryErrorSource::Envelope(e)),
             },
             RoutingFrame::RevMut(body) => conn
@@ -524,7 +521,7 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
 
 /// Per-peer inbound data-plane parameters shared by [`accept_loop`],
 /// [`bootstrap_loop`], and the per-peer inbound task they spawn via
-/// [`handle_accepted_connection`].
+/// `handle_accepted_connection`.
 ///
 /// Bundled into a single struct so the loop function signatures
 /// stay readable as the data plane fleshes out — without this the
@@ -871,12 +868,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     }
 
     tokio::spawn(peer_inbound_task(
-        conn,
-        peer_thumb,
-        peers,
-        mailbox_tx,
-        metrics,
-        data_plane,
+        conn, peer_thumb, peers, mailbox_tx, metrics, data_plane,
     ));
 
     Ok(())
@@ -1573,8 +1565,8 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                 use crate::routing::election::NonceMaterial;
                 let mut epoch_id = [0u8; 16];
                 let mut jitter_buf = [0u8; 4];
-                if let Err(e) = getrandom::fill(&mut epoch_id)
-                    .and_then(|()| getrandom::fill(&mut jitter_buf))
+                if let Err(e) =
+                    getrandom::fill(&mut epoch_id).and_then(|()| getrandom::fill(&mut jitter_buf))
                 {
                     nonce_metrics.inc_production_nonce_mint_rng_failures();
                     tracing::error!(
@@ -1729,7 +1721,7 @@ mod tests {
     /// fixture so the test is independent of `quinn` plumbing.
     #[test]
     fn quic_peer_links_register_get_unregister_round_trip() {
-        let links = QuicPeerLinks::new(prudent_core::address::NetworkGid::new([0;5]));
+        let links = QuicPeerLinks::new(prudent_core::address::NetworkGid::new([0; 5]));
         assert!(links.is_empty());
         assert_eq!(links.len(), 0);
 
@@ -1750,7 +1742,9 @@ mod tests {
     /// failure path without needing a real connection.
     #[test]
     fn quic_delivery_returns_unknown_peer_when_empty() {
-        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new([0;5])));
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
         let metrics = Arc::new(MeshMetrics::new());
         let delivery = QuicDelivery::new(Arc::clone(&links), Arc::clone(&metrics));
 
@@ -1814,10 +1808,7 @@ mod tests {
 
         let body = bytes::Bytes::from_static(b"x");
 
-        match translate_received_frame(
-            ReceivedFrame::RevocationMutation(body.clone()),
-            &metrics,
-        ) {
+        match translate_received_frame(ReceivedFrame::RevocationMutation(body.clone()), &metrics) {
             Some(RoutingFrame::RevMut(b)) => assert_eq!(b, body),
             other => panic!("expected RevMut, got {other:?}"),
         }
@@ -1978,12 +1969,9 @@ mod tests {
             );
         }
 
-        assert_bump_increments_only(
-            TrustError::PeerRejected {
-                reason: "x".into(),
-            },
-            |m| assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 1),
-        );
+        assert_bump_increments_only(TrustError::PeerRejected { reason: "x".into() }, |m| {
+            assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 1)
+        });
         assert_bump_increments_only(TrustError::PeerVcInvalid, |m| {
             assert_eq!(m.production_vc_negotiation_peer_vc_invalid_total(), 1)
         });

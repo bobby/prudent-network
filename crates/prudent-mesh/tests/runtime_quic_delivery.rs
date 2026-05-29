@@ -175,7 +175,10 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
 
     // Client-side sent counters (one per FrameKind).
     let cm = &client.metrics;
-    assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::RevocationMutation), 1);
+    assert_eq!(
+        cm.inter_peer_frame_sent_total(FrameKind::RevocationMutation),
+        1
+    );
     assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::AemPinSketch), 1);
     assert_eq!(cm.inter_peer_frame_sent_total(FrameKind::AemNegentropy), 1);
 

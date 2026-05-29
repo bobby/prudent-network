@@ -1327,11 +1327,13 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
     pub fn production_peer_down_send_failed_total(&self) -> u64 {
-        self.production_peer_down_send_failed.load(Ordering::Relaxed)
+        self.production_peer_down_send_failed
+            .load(Ordering::Relaxed)
     }
 
     pub fn inc_tun_packet_write_failed(&self) {
-        self.tun_packets_write_failed.fetch_add(1, Ordering::Relaxed);
+        self.tun_packets_write_failed
+            .fetch_add(1, Ordering::Relaxed);
     }
     pub fn tun_packets_write_failed_total(&self) -> u64 {
         self.tun_packets_write_failed.load(Ordering::Relaxed)

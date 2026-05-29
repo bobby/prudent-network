@@ -168,8 +168,12 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
     assert!(
         b_saw_peer,
         "daemon-B never registered daemon-A as a peer (bootstrap attempts={}, failures={})",
-        daemon_b.metrics.production_bootstrap_connect_attempts_total(),
-        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        daemon_b
+            .metrics
+            .production_bootstrap_connect_failures_total(),
     );
 
     // Inject an IPv6 packet at daemon-B's TUN destined for
@@ -241,10 +245,17 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
     // 3-D.3b.2 → 3-D.3b.3 flip: the negative invariant
     // (`tun_packets_written == 0`) is now a positive invariant
     // (`>= 1` within a polling deadline).
+    // Poll both Local-path counters together: the forwarder bumps
+    // `tun_packets_written` then `forwarding_local` after the TUN write
+    // returns, so wait for both to settle rather than asserting
+    // `forwarding_local` synchronously after the write-counter poll
+    // (a small but real race on a contended CI runner).
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut a_wrote = false;
     while Instant::now() < deadline {
-        if daemon_a.metrics.tun_packets_written_total() >= 1 {
+        if daemon_a.metrics.tun_packets_written_total() >= 1
+            && daemon_a.metrics.forwarding_local_total() >= 1
+        {
             a_wrote = true;
             break;
         }
@@ -252,8 +263,9 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
     }
     assert!(
         a_wrote,
-        "daemon-A's inbound loop should have routed Data → TUN write within 2s; got tun_packets_written = {}",
-        daemon_a.metrics.tun_packets_written_total()
+        "daemon-A's inbound loop should have routed Data → TUN write within 2s; got tun_packets_written = {}, forwarding_local = {}",
+        daemon_a.metrics.tun_packets_written_total(),
+        daemon_a.metrics.forwarding_local_total()
     );
     // forwarding_local_total on daemon-A: the Data frame's
     // destination matched daemon-A's self_address → NextHopDecision::Local.
