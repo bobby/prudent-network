@@ -7,13 +7,15 @@
 1. **Prudent Admission** — a federated, PQ-aware admission and key-rotation control plane. Issues credentials that downstream consumers (Nebula CA, Yggdrasil peering allowlists, MeshCore/Reticulum group keys, Tor v3 onion client auth) use to admit, authenticate, and revoke members across organisational boundaries. This is the genuinely novel artifact — no existing tool ships federated PQ-aware admission with disaster tolerance.
 2. **Prudent Mesh** — a single-tier IP overlay mesh routing protocol (Yggdrasil-class) that exercises Prudent Admission end-to-end. Production-validated primitives only: tree routing + snake fallback, PinSketch + Negentropy anti-entropy, QUIC + TLS 1.3 hybrid handshake, RFC 4193 ULA addressing.
 
-A third document, **Prudent Protocols**, is the shared cryptographic algorithm registry and phasing roadmap that both specs reference. A fourth, **ROADMAP.md**, is the implementation plan (24 lessons learned + crate layout + phased delivery + research index).
+A third document, **Prudent Protocols**, is the shared cryptographic algorithm registry and phasing roadmap that both specs reference. A fourth, **ROADMAP.md**, is the implementation plan (28 lessons learned + crate layout + phased delivery + research index).
 
 The project name and branding were chosen via the clearance analysis in `BRAND.md`. The crate family ships as `prudent-*`; GitHub org is `@prudent` (pending claim); primary domain is `prudent.rs`.
 
 ## Status
 
-**Design-draft stage, no code yet.** As of mid-2026, the four design documents are at v0.1/v0.2. The CDDL schemas, conformance vectors, and Rust/Go reference implementations enumerated in the specs do not yet exist; they are Phase-0 deliverables per `ROADMAP §4`. Do not attempt `cargo build` against this directory until Phase-0 crates land.
+**Implementation underway — Phases 0–3 complete.** As of 2026-05-29, Phases 0 through 3 have landed, including Phase 3F (AEM production integration) and the `prudent-meshd` daemon track (3-D.0 → 3-D.3c, ADR-0072). Real code lives under `crates/`: `prudent-core`, `prudent-sim`, `prudent-mesh` (incl. the `prudent-meshd` daemon binary), `prudent-admission`, `prudent-conformance`, plus the `rbsr` (Negentropy) and `minisketch` (PinSketch) anti-entropy crates. CDDL schemas live under `spec/cddl/`, conformance vectors under `spec/vectors/`. `cargo build` / `cargo test` work today and the `Rust` CI workflow is green on `main`. Phase 4 (scale validation + v2) is gated per `ROADMAP §8` and not yet started. The four design documents remain the normative source of truth (v0.2).
+
+**Still outstanding:** the Go second implementation (`reference-impl-go`, not yet created) and therefore the two-implementation byte-equality gate — a v1-freeze requirement (see "Important notes for future sessions" below).
 
 The companion **sylvan** project (`../sylvan/`) is the prior-art implementation whose Phase 1–5.3 work surfaced the lessons distilled in `ROADMAP §2`. Sylvan is **the source of lessons**, not the source of code: do not copy sylvan code into prudent without re-deriving it against the prudent specs. (Cross-binding identity, addressing semantics, and the strict-subset CBOR discipline differ in non-obvious ways between the two projects.)
 
@@ -24,7 +26,7 @@ The companion **sylvan** project (`../sylvan/`) is the prior-art implementation 
 | `ADMISSION.md` | Prudent Admission spec, v0.2 | Working on credentials, DIDs, status lists, transparency log, Disaster Mode, federation |
 | `MESH_ROUTING.md` | Prudent Mesh spec, v0.2 | Working on addressing, tree routing, anti-entropy, QUIC transport, bootstrap |
 | `PROTOCOLS.md` | Shared crypto registry + phasing, v0.2 | Picking algorithm codepoints; consulting the cross-protocol identity binding (`§4`); planning a phase cutover |
-| `ROADMAP.md` | Implementation plan + 24 lessons-learned, v0.1 | Starting any implementation work; reviewing a PR; deciding whether a behaviour matches a load-bearing lesson |
+| `ROADMAP.md` | Implementation plan + 28 lessons-learned, v0.1 | Starting any implementation work; reviewing a PR; deciding whether a behaviour matches a load-bearing lesson |
 | `BRAND.md` | Trademark/namespace clearance for the "Prudent" name | Anything that touches naming, public-facing copy, USPTO drafting, or the GitHub org |
 | `research/` | 38 reference papers, RFCs, drafts, specs | Citing prior art in an ADR; verifying wire-format details against the actual standard |
 | `research/README.md` | Index mapping each reference → which spec section cites it | Locating the canonical source for a given protocol decision |
@@ -68,9 +70,9 @@ The companion **sylvan** project (`../sylvan/`) is the prior-art implementation 
 
 This is why `prudent-core` is one crate, not three (ADR-0003): every type that participates in the L15 binding — `identity::PubkeyThumbprint`, `address::Ipv6Iid`, `credentials::VcSubject`, `codec::cose::HybridEnvelope` — lives in the same crate, so the binding is enforced by module structure rather than by cross-crate coordination.
 
-## Planned crate layout
+## Crate layout
 
-Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Six Rust crates grouped by **deployable artifact** + the sibling Go workspace.
+Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Rust crates grouped by **deployable artifact** + the (still-planned) sibling Go workspace. The diagram below is the ADR-0003 target; what has landed today is `prudent-core`, `prudent-sim`, `prudent-mesh`, `prudent-admission`, `prudent-conformance`, `rbsr`, and `minisketch` (the PinSketch backend) — `reference-impl-go` is not yet created.
 
 ```
 prudent/
@@ -108,7 +110,7 @@ prudent/
 
 **`prudent-sim`** stays separate because of its compile-time `cfg(madsim)` surface and dev-dep posture. **`prudent-conformance`** stays separate so the harness can depend on `prudent-core` and reference-impl-go outputs without circularity. **`rbsr`** stays separate by deliberate plan (NEGENTROPY.md): dual-licensed and extractable.
 
-## Tech Stack (planned)
+## Tech Stack
 
 - **Core:** Rust (2021 edition), tokio async runtime
 - **Determinism testing:** `madsim` (compile-time switch via `RUSTFLAGS="--cfg madsim"`)
@@ -122,26 +124,34 @@ prudent/
 
 ## Build & Run
 
-**Currently:** two Phase-0 crates have landed — `crates/prudent-core` (currently exposes the `identity` module; the `codec`, `crypto`, `address`, `credentials`, `status_list`, and `capability` modules land across the remainder of Phase 0) and `crates/prudent-sim` (actor sim framework). The CDDL skeleton and conformance vectors arrive alongside the `codec` and `crypto` module landings.
-
-**When Phase 0 lands, the expected commands will be:**
+**Phases 0–3 have landed; these commands work today** under the pinned stable toolchain (1.89 via `rust-toolchain.toml`). The `Rust` CI workflow mirrors them — a sub-phase is not "gate met" until the full lane set is green locally, not just a default-feature `cargo test` (lesson L22; a week of red CI was the cost).
 
 ```bash
-# Standard test (parallel tokio)
-cargo test --release
+# Standard test (parallel tokio), all features
+cargo test --workspace --all-features
 
 # Deterministic simulation test (madsim)
-RUSTFLAGS="--cfg madsim" cargo test --release
+RUSTFLAGS="--cfg madsim" cargo test --workspace
 
-# No-default-features build (catches workspace feature unification bugs — lesson L22)
-cargo test --no-default-features
+# No-default-features build (catches workspace feature-unification bugs — lesson L22)
+cargo test --workspace --no-default-features
 
-# Conformance vectors against both implementations
-cargo test -p conformance
-( cd reference-impl-go && go test ./conformance/... )
+# Lints / format / docs. clippy MUST be --all-features or feature-gated code
+# (the whole `daemon` module, the `admission-trust` paths) is linted by no lane (L22).
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
-# CDDL schema validation
+# Run / validate the production daemon (feature-gated)
+cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- run --config /etc/prudent-mesh/config.toml
+cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- check-config /etc/prudent-mesh/config.toml
+
+# Conformance vectors (Rust side; the Go second implementation is not yet built)
+cargo test -p prudent-conformance
+
+# CDDL schema validation + parse-check
 cddl spec/cddl/credentials/member-vc.cddl validate spec/vectors/positive/member-vc-001.cbor
+cddl compile-cddl --cddl spec/cddl/routing/datagram.cddl
 ```
 
 Both madsim and tokio CI lanes run per PR. The madsim lane runs each test at 10 different runtime seeds with a determinism-self-check (`MADSIM_TEST_NUM=10 MADSIM_TEST_CHECK_DETERMINISM=1`, ADR-0009) so interleaving-dependent flakiness surfaces fast. Failing seeds become deterministic regression vectors at `spec/vectors/sim-regressions/SEED-{hex}.bincode` (lesson L18).
@@ -175,7 +185,7 @@ These are the rules that exist because their absence cost sylvan real time. Each
 - **L20 — On macOS, use `vmmap --summary` Physical-footprint, not `ps RSS`.** They diverge by 3×+ under pressure.
 - **L21 — 10k+ node sims need EC2 c8g.4xlarge (32 GB Graviton).** Local M1 swap-thrashes.
 
-The full 24-lesson list lives in `ROADMAP §2`. When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
+The full 28-lesson list lives in `ROADMAP §2` (L25–L28 are prudent's own, added since the original sylvan-derived L1–L24). When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
 
 ### Crypto + state-machine design discipline (corollaries to L7–L11, L15, L18)
 
@@ -239,7 +249,7 @@ Boundaries chosen deliberately. Future-session sessions: do not propose extendin
 
 ## Relationship to Sylvan
 
-`../sylvan/` is the prior implementation that informed prudent's design. Its Phase 1–5.3 work (commits `b63d7a5..f13c7b5`) surfaced the 24 lessons in `ROADMAP §2`. Several of its ADRs (0005, 0008, 0011, 0016, 0017, 0018) are cited by lesson number.
+`../sylvan/` is the prior implementation that informed prudent's design. Its Phase 1–5.3 work (commits `b63d7a5..f13c7b5`) surfaced the first 24 lessons (L1–L24) in `ROADMAP §2`; L25–L28 were added from prudent's own phase reviews. Several of its ADRs (0005, 0008, 0011, 0016, 0017, 0018) are cited by lesson number.
 
 **Sylvan is the lesson source, not the code source.** Do not blanket-port sylvan crates into prudent. Specific differences that prevent direct reuse:
 
@@ -252,7 +262,7 @@ When a sylvan pattern *is* worth reusing (e.g., the tier-aware peer selection tr
 
 ## Lessons-Learned discipline
 
-`ROADMAP §2` enumerates 24 lessons named `L1` through `L24`. The pattern for adding a new one:
+`ROADMAP §2` enumerates 28 lessons named `L1` through `L28`. The pattern for adding a new one:
 
 1. The lesson must come from a *specific cost incurred*. Speculative "best practices" do not earn a number.
 2. The lesson body has three parts: the rule, why (often a past incident), and how to apply.
@@ -297,7 +307,7 @@ Known stale-reference caveats already captured in NOTES:
 ## Important notes for future sessions
 
 - **The four spec documents are the source of truth.** When prose in CLAUDE.md and a spec disagree, the spec wins; update CLAUDE.md.
-- **The 24 lessons in `ROADMAP §2` are append-only history.** Do not re-number, do not delete, do not soften. New lessons append.
+- **The lessons in `ROADMAP §2` (L1–L28) are append-only history.** Do not re-number, do not delete, do not soften. New lessons append.
 - **The two-implementation gate is non-negotiable.** v1 freeze requires Rust + Go byte-equality on every conformance vector. Plan for it from Phase 0.
 - **Madsim and tokio CI lanes both run per PR.** Semantic divergence between them is a blocker.
 - **Prudent's value is concentrated in admission, not routing.** When prioritising work, admission ships first per `PROTOCOLS §5.1`. Routing is the reference data plane; the genuine novelty is the federated, partition-tolerant, PQ-aware admission layer.
