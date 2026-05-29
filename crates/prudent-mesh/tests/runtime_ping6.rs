@@ -228,29 +228,61 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
     assert_eq!(received_at_a, pkt_ba, "byte-identical packet at A's TUN");
 
     // === Counters ===
-    // Both daemons sent at least one Data frame and received at
-    // least one. The forwarder marked each as Forward (outbound)
-    // and Local (inbound).
-    assert!(
-        daemon_a
+    // Both daemons sent at least one Data frame and received at least
+    // one; the forwarder marked each as Forward (outbound) and Local
+    // (inbound). The inbound Local-path counters (`forwarding_local`,
+    // `tun_packets_written`) are bumped by the forwarder task AFTER
+    // `tun.write_packet().await` returns (data_plane::forwarder) — and
+    // that write is precisely the channel send `await_marker` observed
+    // above. So these counters can lag the observed delivery by a
+    // scheduler tick: poll with a deadline rather than asserting
+    // synchronously, which races on a contended CI runner (the product
+    // ordering is correct — counter-after-successful-write, since the
+    // write-failure arm bumps `tun_packets_write_failed` instead).
+    use prudent_mesh::metrics::FrameKind;
+    let counter_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let settled = daemon_a
             .metrics
-            .inter_peer_frame_sent_total(prudent_mesh::metrics::FrameKind::Data)
+            .inter_peer_frame_sent_total(FrameKind::Data)
             >= 1
-    );
-    assert!(
-        daemon_b
-            .metrics
-            .inter_peer_frame_sent_total(prudent_mesh::metrics::FrameKind::Data)
-            >= 1
-    );
-    assert!(daemon_a.metrics.forwarding_forward_total() >= 1);
-    assert!(daemon_b.metrics.forwarding_forward_total() >= 1);
-    assert!(daemon_a.metrics.forwarding_local_total() >= 1);
-    assert!(daemon_b.metrics.forwarding_local_total() >= 1);
-    assert!(daemon_a.metrics.tun_packets_received_total() >= 1);
-    assert!(daemon_a.metrics.tun_packets_written_total() >= 1);
-    assert!(daemon_b.metrics.tun_packets_received_total() >= 1);
-    assert!(daemon_b.metrics.tun_packets_written_total() >= 1);
+            && daemon_b
+                .metrics
+                .inter_peer_frame_sent_total(FrameKind::Data)
+                >= 1
+            && daemon_a.metrics.forwarding_forward_total() >= 1
+            && daemon_b.metrics.forwarding_forward_total() >= 1
+            && daemon_a.metrics.forwarding_local_total() >= 1
+            && daemon_b.metrics.forwarding_local_total() >= 1
+            && daemon_a.metrics.tun_packets_received_total() >= 1
+            && daemon_a.metrics.tun_packets_written_total() >= 1
+            && daemon_b.metrics.tun_packets_received_total() >= 1
+            && daemon_b.metrics.tun_packets_written_total() >= 1;
+        if settled {
+            break;
+        }
+        assert!(
+            Instant::now() < counter_deadline,
+            "data-plane counters did not settle within 5s: \
+             A[sent={} fwd={} local={} tun_rx={} tun_tx={}] \
+             B[sent={} fwd={} local={} tun_rx={} tun_tx={}]",
+            daemon_a
+                .metrics
+                .inter_peer_frame_sent_total(FrameKind::Data),
+            daemon_a.metrics.forwarding_forward_total(),
+            daemon_a.metrics.forwarding_local_total(),
+            daemon_a.metrics.tun_packets_received_total(),
+            daemon_a.metrics.tun_packets_written_total(),
+            daemon_b
+                .metrics
+                .inter_peer_frame_sent_total(FrameKind::Data),
+            daemon_b.metrics.forwarding_forward_total(),
+            daemon_b.metrics.forwarding_local_total(),
+            daemon_b.metrics.tun_packets_received_total(),
+            daemon_b.metrics.tun_packets_written_total(),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // L27 negative invariants on both sides.
     assert_eq!(daemon_a.metrics.forwarding_drop_total(), 0);
