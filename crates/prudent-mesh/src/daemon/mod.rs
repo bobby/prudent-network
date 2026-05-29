@@ -44,7 +44,6 @@ use crate::bootstrap::{BootstrapError, BootstrapList};
 use crate::metrics::MeshMetrics;
 use crate::quic::PeerEndpoint;
 use crate::tls::{build_self_signed_hybrid_cert, HybridCertParams};
-use crate::trust::TrustMode;
 
 pub use config::{load_config, parse_config_str, ConfigError, DaemonConfig};
 pub use keyfile::{load_keyset, write_keyset, KeyfileError};
@@ -301,16 +300,27 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     let metrics = Arc::new(MeshMetrics::new());
 
+    // 3-D.3c.2: trust-mode selection is a Cargo-feature switch, not
+    // a runtime knob. With `admission-trust` ON the daemon publishes
+    // `TrustMode::AdmissionGated` carrying a `Verifier` seeded from
+    // the loaded Site root (verifier admits nothing in production
+    // yet — the in-process status + STH stubs are empty; see
+    // `trust_anchors::build_trust_mode` doc). Without the feature
+    // the daemon publishes `TrustMode::TofuOpen` (phase 1/2 posture).
+    let trust_mode = trust_anchors::build_trust_mode(&site_root);
+    let trust_label = trust_anchors::trust_mode_label(&trust_mode);
+
     let endpoint = PeerEndpoint::bind(
         cfg.listen,
         cert_bundle,
         gid,
-        TrustMode::TofuOpen,
+        trust_mode,
         Arc::clone(&metrics),
     )?;
     tracing::info!(
         local = ?endpoint.local_addr().ok(),
-        "QUIC endpoint bound (trust = TofuOpen)"
+        trust = trust_label,
+        "QUIC endpoint bound"
     );
 
     let stats_handle = stats::spawn_stats_listener(&cfg.stats_socket, Arc::clone(&metrics))?;

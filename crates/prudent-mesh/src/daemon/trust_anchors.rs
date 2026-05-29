@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use prudent_core::codec::cose::HybridEnvelope44;
 
-use crate::trust::SiteRootPubkey;
+use crate::trust::{SiteRootPubkey, TrustMode};
 
 use super::DaemonError;
 
@@ -190,6 +190,76 @@ pub fn build_admission_verifier(
         sth_cache,
         rekor_log_id,
     ))
+}
+
+// ---- TrustMode selection (3-D.3c.2) -------------------------------------
+
+/// Build the [`TrustMode`] the daemon publishes into its
+/// [`crate::quic::PeerEndpoint`] at boot time.
+///
+/// The selection is a compile-time switch on the `admission-trust`
+/// Cargo feature, NOT a runtime knob — choosing trust modes via
+/// config would be a silent-degradation foot-gun per ADR-0068 §4:
+/// an operator who set `trust = "tofu_open"` in a config file
+/// expected to gate VC presentation would discover the
+/// misconfiguration only when an unverified peer joined. Cargo
+/// features make the choice visible at `cargo build` time + at the
+/// `prudent-meshd --version` surface (deferred follow-up).
+///
+/// - **`admission-trust` ON** →
+///   [`TrustMode::AdmissionGated`] with
+///   [`build_admission_verifier`]'s output as the verifier and
+///   `Scope::admission("mesh.peer")` as the required scope. Matches
+///   the in-process VC-handshake tests in
+///   `tests/vc_handshake.rs` + ADR-0069 §6.
+/// - **`admission-trust` OFF** → [`TrustMode::TofuOpen`]. The
+///   daemon's pre-admission posture (TOFU on the L15-bound hybrid
+///   cert; no post-handshake VC exchange). Used by phases 1 / 2
+///   builds + by operator deployments that haven't yet provisioned
+///   trust anchors.
+///
+/// **`rekor_log_id` placeholder.** Until the daemon resolves the
+/// issuer Site's `did:web` `RekorV2` service entry — a deferred
+/// follow-up — the verifier is constructed with `LogId::new([0u8;
+/// 32])`. This is **not** a security shortcut: the in-process
+/// `MemorySTHCache` stub is empty, so the verifier's Rekor-inclusion
+/// step fails-closed on every credential it sees, log-id mismatch
+/// or no. The structural plumbing lands here; 3-D.3c.4's
+/// admission-trust e2e pre-seeds the STH cache + status provider +
+/// LogId explicitly to drive admission end-to-end.
+pub fn build_trust_mode(site_root: &SiteRootPubkey) -> TrustMode {
+    #[cfg(feature = "admission-trust")]
+    {
+        use prudent_admission::transparency::LogId;
+        use prudent_core::capability::Scope;
+
+        let verifier = build_admission_verifier(site_root, LogId::new([0u8; 32]));
+        let required_scope = Scope::admission("mesh.peer")
+            .expect("mesh.peer is a valid admission scope (compile-time string)");
+        TrustMode::AdmissionGated {
+            verifier,
+            required_scope,
+        }
+    }
+    #[cfg(not(feature = "admission-trust"))]
+    {
+        let _ = site_root;
+        TrustMode::TofuOpen
+    }
+}
+
+/// Short label for a [`TrustMode`] suitable for the boot log line.
+/// Kept separate from `TrustMode`'s `Debug` impl because the boot
+/// log wants a single bare word, not the debug-struct shape the
+/// runner uses elsewhere.
+pub fn trust_mode_label(mode: &TrustMode) -> &'static str {
+    match mode {
+        TrustMode::TofuOpen => "TofuOpen",
+        #[cfg(feature = "admission-trust")]
+        TrustMode::AdmissionGated { .. } => "AdmissionGated",
+        #[cfg(feature = "admission-trust")]
+        TrustMode::Disaster { .. } => "Disaster",
+    }
 }
 
 // ---- Helpers re-exported for the test fixtures ---------------------------
@@ -395,5 +465,53 @@ mod tests {
         assert_eq!(roots.len(), 1, "single Site root deployment");
         assert_eq!(roots[0].site, site_root.site_did);
         assert_eq!(roots[0].root_pubkeys, site_root.root_keyset);
+    }
+
+    /// `build_trust_mode` returns `AdmissionGated` when the
+    /// `admission-trust` feature is on, with the loaded Site root in
+    /// the verifier's trusted-roots set and `mesh.peer` as the
+    /// required scope. Negative invariant: must NOT return
+    /// `TofuOpen` under this feature config (would silently open the
+    /// daemon to unverified peers).
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn build_trust_mode_returns_admission_gated_under_feature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_valid_site_root(dir.path());
+        let site_root = load_site_root_pubkey(&path).expect("load");
+        let mode = build_trust_mode(&site_root);
+        match &mode {
+            TrustMode::AdmissionGated {
+                verifier,
+                required_scope,
+            } => {
+                let roots = verifier.trusted_roots();
+                assert_eq!(roots.len(), 1, "single Site root deployment");
+                assert_eq!(roots[0].site, site_root.site_did);
+                assert_eq!(
+                    required_scope.as_string(),
+                    "mesh.peer",
+                    "ADR-0069 §6: peer-connect scope"
+                );
+            }
+            other => panic!("expected AdmissionGated under admission-trust feature; got {other:?}"),
+        }
+        assert_eq!(trust_mode_label(&mode), "AdmissionGated");
+    }
+
+    /// Without the `admission-trust` feature, `build_trust_mode`
+    /// must return `TofuOpen`. The negative invariant is enforced
+    /// at the type level (the `AdmissionGated` variant doesn't
+    /// exist in this build), but the explicit assertion guards
+    /// against a future variant being mis-routed here.
+    #[cfg(not(feature = "admission-trust"))]
+    #[test]
+    fn build_trust_mode_returns_tofu_open_without_feature() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_valid_site_root(dir.path());
+        let site_root = load_site_root_pubkey(&path).expect("load");
+        let mode = build_trust_mode(&site_root);
+        assert!(matches!(mode, TrustMode::TofuOpen));
+        assert_eq!(trust_mode_label(&mode), "TofuOpen");
     }
 }
