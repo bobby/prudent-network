@@ -64,12 +64,14 @@ Prudent's specs.
 ```bash
 cd dev/hardware-bench
 ./build-image.sh                          # ImageBuilder fast path
+# Keep the PSK out of argv / shell history (see "Security posture" below).
+printf '%s' 'bench-psk' > mesh.psk && chmod 0600 mesh.psk
 # Node A
 ./flash-device.sh --media=microsd --device=/dev/diskN \
-    --serial=PM-HW-0001 --network-gid=cafebabe11 --mesh-psk='bench-psk'
+    --serial=PM-HW-0001 --network-gid=cafebabe11 --mesh-psk-file=./mesh.psk
 # Node B — SAME --network-gid
 ./flash-device.sh --media=microsd --device=/dev/diskN \
-    --serial=PM-HW-0002 --network-gid=cafebabe11 --mesh-psk='bench-psk'
+    --serial=PM-HW-0002 --network-gid=cafebabe11 --mesh-psk-file=./mesh.psk
 ```
 
 Boot both on Ethernet, find their IPs, then pair over Ethernet:
@@ -152,3 +154,28 @@ openwrt/
    `bootstrap.cbor`, then restarts — establishing TOFU peering.
 
 See **ADR-0072** (daemon track) and **ADR-0073** (TUN crate swap).
+
+## Security posture (this is a lab bench, not a deployment topology)
+
+This pipeline is for the H1 hardware bench on an isolated lab network.
+Two deliberate trade-offs make it convenient but **must not** be carried
+into any real deployment:
+
+- **Open root SSH.** `pair-nodes.sh` and the runbook drive each node as
+  `root@<ip>` over Dropbear, the `prudent-meshd` daemon runs as `root`
+  (it needs `CAP_NET_ADMIN` to open the kernel TUN), and the image ships
+  no enforced root password / key step. That is a fully-open root SSH
+  surface. Acceptable only on an air-gapped bench; before this topology
+  goes anywhere else, set a root password or install authorized keys and
+  disable password login in the Dropbear UCI.
+- **TOFU trust, no admission control plane.** The daemon is built
+  *without* the `admission-trust` feature → `TrustMode::TofuOpen`. The
+  stub `site-root.cbor` satisfies the ADR-0068 §4 required-decodable-file
+  invariant but is never a real trust anchor. There is no revocation, no
+  credential expiry, no federation — peers are trusted on first sight.
+- **PSK handling.** Prefer the `--mesh-psk-file` / `--liahona-psk-file`
+  flags on `flash-device.sh` / `gen-device-manifest.sh`: the PSK is read
+  from a file and forwarded as a *path*, so it never lands in argv (where
+  it would leak via `ps`, `/proc/<pid>/cmdline`, and shell history). The
+  `--mesh-psk` argv forms remain for single-user lab hosts only. The
+  on-device `device.toml` is written `0600`.

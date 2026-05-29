@@ -35,7 +35,9 @@ use prudent_core::address::{derive_address_rfc4193, Ipv6Address, NetworkGid};
 use prudent_core::credentials::DidUri;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 
-use crate::bootstrap::{BootstrapError, BootstrapList, BootstrapPeer, MAX_BOOTSTRAP_PEERS};
+use crate::bootstrap::{
+    BootstrapError, BootstrapList, BootstrapPeer, MAX_ADDRESSES_PER_PEER, MAX_BOOTSTRAP_PEERS,
+};
 use crate::trust::SiteRootPubkey;
 
 use super::{keyset_from_secrets, load_keyset, KeyfileError};
@@ -106,6 +108,17 @@ pub enum ProvisionError {
     /// also reject it, but we fail early with the precise count.
     #[error("too many peers: {got} > {max}")]
     TooManyPeers { got: usize, max: usize },
+    /// A single `--peer` spec listed more comma-separated addresses than
+    /// [`MAX_ADDRESSES_PER_PEER`]. Caps the caller-controlled address
+    /// iteration *before* building the address vector
+    /// (`feedback_cap_caller_iteration`); `BootstrapPeer::validate` would
+    /// also reject it, but we fail early with the precise count + index.
+    #[error("peer spec {index}: too many addresses: {got} > {max}")]
+    TooManyAddresses {
+        index: usize,
+        got: usize,
+        max: usize,
+    },
     /// Constructing / validating the bootstrap list failed.
     #[error("bootstrap list: {0}")]
     Bootstrap(#[from] BootstrapError),
@@ -201,8 +214,20 @@ fn parse_peer_spec(index: usize, spec: &str) -> Result<BootstrapPeer, ProvisionE
                 spec: spec.to_string(),
             })?;
     let thumbprint = parse_thumbprint("peer thumbprint", thumb_hex)?;
-    let mut addresses = Vec::new();
-    for addr in addr_csv.split(',').filter(|a| !a.is_empty()) {
+    // Cap the caller-controlled address iteration BEFORE parsing each
+    // element (`feedback_cap_caller_iteration`): bound the count up front
+    // rather than relying on `BootstrapPeer::validate` to reject an
+    // already-built oversized vector.
+    let nonempty: Vec<&str> = addr_csv.split(',').filter(|a| !a.is_empty()).collect();
+    if nonempty.len() > MAX_ADDRESSES_PER_PEER {
+        return Err(ProvisionError::TooManyAddresses {
+            index,
+            got: nonempty.len(),
+            max: MAX_ADDRESSES_PER_PEER,
+        });
+    }
+    let mut addresses = Vec::with_capacity(nonempty.len());
+    for addr in nonempty {
         let parsed: SocketAddr = addr
             .parse()
             .map_err(|source| ProvisionError::PeerSpecAddr {
@@ -369,6 +394,32 @@ mod tests {
         assert!(matches!(
             err,
             ProvisionError::PeerSpecShape { index: 0, .. }
+        ));
+    }
+
+    #[test]
+    fn too_many_addresses_per_peer_is_capped_before_build() {
+        let dir = tempdir().unwrap();
+        super::super::generate_keys(dir.path()).unwrap();
+        let info = node_info(dir.path(), Some(GID_HEX)).unwrap();
+        let thumb_hex = hex::encode(info.thumbprint.as_bytes());
+
+        // MAX_ADDRESSES_PER_PEER + 1 comma-separated addresses on one peer.
+        let too_many = (0..=MAX_ADDRESSES_PER_PEER)
+            .map(|i| format!("127.0.0.1:{}", 16384 + i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let spec = format!("{thumb_hex}@{too_many}");
+
+        let out = dir.path().join("b.cbor");
+        let err = gen_bootstrap(&out, GID_HEX, 0, 1, &[spec]).unwrap_err();
+        assert!(matches!(
+            err,
+            ProvisionError::TooManyAddresses {
+                index: 0,
+                got,
+                max
+            } if got == MAX_ADDRESSES_PER_PEER + 1 && max == MAX_ADDRESSES_PER_PEER
         ));
     }
 }

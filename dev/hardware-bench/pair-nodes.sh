@@ -58,9 +58,15 @@ read_thumb() {
         | sed -n 's/^thumbprint=//p'
 }
 read_addr() {
-    # First global-scope IPv6 on the interface (ULA from ip6assign or a
-    # GUA). Falls back to nothing if the link isn't up yet.
-    ssh "$1" "ip -6 addr show dev '$IFACE' scope global 2>/dev/null | awk '/inet6/{print \$2}' | cut -d/ -f1 | head -n1"
+    # A STABLE global-scope IPv6 on the interface (ULA from ip6assign or a
+    # GUA). We must avoid SLAAC privacy/temporary addresses (which rotate
+    # and aren't a durable QUIC endpoint) and deprecated ones, and the pick
+    # must be deterministic regardless of the kernel's listing order — so
+    # skip `temporary`/`deprecated` inet6 lines and `sort` the survivors
+    # before taking the first. Falls back to nothing if the link isn't up.
+    ssh "$1" "ip -6 addr show dev '$IFACE' scope global 2>/dev/null \
+        | awk '/inet6/ && \$0 !~ /(temporary|deprecated)/ {print \$2}' \
+        | cut -d/ -f1 | sort | head -n1"
 }
 
 echo "==> reading identities (gid=$GID, iface=$IFACE)"

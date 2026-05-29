@@ -78,12 +78,15 @@ if [ -n "$SERIAL" ]; then
 fi
 
 # 6. Log this node's identity so the operator's pairing step can read it
-#    (also retrievable any time via `prudent-meshd node-info`).
-"$BIN" node-info --keys-dir "$KEYS_DIR" --network-gid "$NETWORK_GID" 2>/dev/null \
+#    (also retrievable any time via `prudent-meshd node-info`). Route
+#    stderr into the log too (no `2>/dev/null`): node-info is the
+#    operator's primary way to read the thumbprint for pairing, so a
+#    failure here must be visible in `logread`, not silently swallowed.
+"$BIN" node-info --keys-dir "$KEYS_DIR" --network-gid "$NETWORK_GID" 2>&1 \
     | logger -t prudent-firstboot
 
-# 7. Start the daemon.
-/etc/init.d/prudent-meshd enable
+# 7. Start the daemon (already `enable`d unconditionally at the top of
+#    this script).
 /etc/init.d/prudent-meshd start
 
 logger -t prudent-firstboot "provisioned ${SERIAL} (network_gid=${NETWORK_GID})"

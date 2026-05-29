@@ -9,11 +9,16 @@
 #
 # Usage (microSD, the bench path):
 #   ./flash-device.sh --media=microsd --device=/dev/diskN \
-#       --serial=PM-HW-0001 --network-gid=cafebabe11 --mesh-psk='bench-psk'
+#       --serial=PM-HW-0001 --network-gid=cafebabe11 --mesh-psk-file=./mesh.psk
 #
 #   The SECOND node MUST use the SAME --network-gid:
 #   ./flash-device.sh --media=microsd --device=/dev/diskN \
-#       --serial=PM-HW-0002 --network-gid=cafebabe11 --mesh-psk='bench-psk'
+#       --serial=PM-HW-0002 --network-gid=cafebabe11 --mesh-psk-file=./mesh.psk
+#
+# Secret hygiene: prefer --mesh-psk-file / --liahona-psk-file (the PSK is
+# read from a file and forwarded as a file path, never placed in argv where
+# it leaks via `ps` / /proc/<pid>/cmdline / shell history). The --mesh-psk /
+# --liahona-psk argv forms are kept for single-user lab hosts only.
 #
 # After both boot, pair them: ./pair-nodes.sh --gid cafebabe11 --iface eth0 \
 #       --node root@<ip-1> --node root@<ip-2>
@@ -25,35 +30,50 @@ cd "$SCRIPT_DIR"
 source "$SCRIPT_DIR/pins.env"
 
 MEDIA="microsd"; DEVICE=""; SERIAL=""; NETWORK_GID=""; MESH_PSK=""
-LIAHONA_PSK=""; MESH_ID=""; IMAGE=""; ASSUME_YES=0
+MESH_PSK_FILE=""; LIAHONA_PSK=""; LIAHONA_PSK_FILE=""; MESH_ID=""; IMAGE=""; ASSUME_YES=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --media=*)        MEDIA="${1#*=}"; shift ;;
-        --device=*)       DEVICE="${1#*=}"; shift ;;
-        --serial=*)       SERIAL="${1#*=}"; shift ;;
-        --network-gid=*)  NETWORK_GID="${1#*=}"; shift ;;
-        --mesh-psk=*)     MESH_PSK="${1#*=}"; shift ;;
-        --liahona-psk=*)  LIAHONA_PSK="${1#*=}"; shift ;;
-        --mesh-id=*)      MESH_ID="${1#*=}"; shift ;;
-        --image=*)        IMAGE="${1#*=}"; shift ;;
-        --yes|-y)         ASSUME_YES=1; shift ;;
+        --media=*)            MEDIA="${1#*=}"; shift ;;
+        --device=*)           DEVICE="${1#*=}"; shift ;;
+        --serial=*)           SERIAL="${1#*=}"; shift ;;
+        --network-gid=*)      NETWORK_GID="${1#*=}"; shift ;;
+        --mesh-psk=*)         MESH_PSK="${1#*=}"; shift ;;
+        --mesh-psk-file=*)    MESH_PSK_FILE="${1#*=}"; shift ;;
+        --liahona-psk=*)      LIAHONA_PSK="${1#*=}"; shift ;;
+        --liahona-psk-file=*) LIAHONA_PSK_FILE="${1#*=}"; shift ;;
+        --mesh-id=*)          MESH_ID="${1#*=}"; shift ;;
+        --image=*)            IMAGE="${1#*=}"; shift ;;
+        --yes|-y)             ASSUME_YES=1; shift ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
 done
 
-[[ -n "$SERIAL" && -n "$NETWORK_GID" && -n "$MESH_PSK" ]] || {
-    echo "required: --serial, --network-gid (10 hex), --mesh-psk" >&2; exit 1; }
+[[ -n "$SERIAL" && -n "$NETWORK_GID" && ( -n "$MESH_PSK" || -n "$MESH_PSK_FILE" ) ]] || {
+    echo "required: --serial, --network-gid (10 hex), and --mesh-psk OR --mesh-psk-file" >&2; exit 1; }
 [[ -n "$IMAGE" ]] || IMAGE="$SCRIPT_DIR/target/image-prudent-${IMAGE_REV}.img"
 [[ -f "$IMAGE" ]] || { echo "image not found: $IMAGE (run build-image.sh)" >&2; exit 1; }
 
 DEVICE_DIR="$SCRIPT_DIR/target/devices/$SERIAL"
 mkdir -p "$DEVICE_DIR"
 
-# 1) Per-device manifest.
+# 1) Per-device manifest. Forward the PSK *file path* (not its contents)
+#    when given, so the secret never lands in this or the child's argv.
+MESH_PSK_ARGS=()
+if [[ -n "$MESH_PSK_FILE" ]]; then MESH_PSK_ARGS=(--mesh-psk-file "$MESH_PSK_FILE")
+else MESH_PSK_ARGS=(--mesh-psk "$MESH_PSK"); fi
+LIAHONA_PSK_ARGS=()
+if [[ -n "$LIAHONA_PSK_FILE" ]]; then LIAHONA_PSK_ARGS=(--liahona-psk-file "$LIAHONA_PSK_FILE")
+elif [[ -n "$LIAHONA_PSK" ]]; then LIAHONA_PSK_ARGS=(--liahona-psk "$LIAHONA_PSK"); fi
+
+# `${arr[@]+"${arr[@]}"}` guards empty-array expansion under `set -u`
+# (macOS ships bash 3.2, where a bare `"${arr[@]}"` on an empty array is an
+# unbound-variable error).
 "$SCRIPT_DIR/provisioning/gen-device-manifest.sh" \
-    --serial "$SERIAL" --network-gid "$NETWORK_GID" --mesh-psk "$MESH_PSK" \
-    ${MESH_ID:+--mesh-id "$MESH_ID"} ${LIAHONA_PSK:+--liahona-psk "$LIAHONA_PSK"} \
+    --serial "$SERIAL" --network-gid "$NETWORK_GID" \
+    ${MESH_PSK_ARGS[@]+"${MESH_PSK_ARGS[@]}"} \
+    ${MESH_ID:+--mesh-id "$MESH_ID"} \
+    ${LIAHONA_PSK_ARGS[@]+"${LIAHONA_PSK_ARGS[@]}"} \
     --device-dir "$DEVICE_DIR"
 
 # 2) Seed the manifest into a copy of the image.

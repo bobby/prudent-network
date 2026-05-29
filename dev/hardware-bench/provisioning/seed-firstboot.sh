@@ -10,6 +10,14 @@
 # (device dir → /etc/prudent-mesh/ instead of /etc/glassfire/).
 
 set -euo pipefail
+
+# Pin the seeding container by multi-arch index digest (not a floating
+# `alpine:3.19` tag) so the one container that actually runs in this
+# pipeline is reproducible. Override via $SEED_ALPINE_IMAGE if needed.
+# Refresh with:
+#   docker buildx imagetools inspect alpine:3.19 --format '{{.Manifest.Digest}}'
+SEED_ALPINE_IMAGE="${SEED_ALPINE_IMAGE:-alpine:3.19@sha256:6baf43584bcb78f2e5847d1de515f23499913ac9f12bdf834811a3145eb11ca1}"
+
 BASE_IMAGE=""; DEVICE_DIR=""; OUTPUT=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -33,7 +41,7 @@ echo "==> seeding $(basename "$OUTPUT") via privileged Docker loopback mount"
 docker run --rm --privileged \
     -v "$(dirname "$OUT_ABS"):/work:rw" \
     -v "$DEV_ABS:/manifest:ro" \
-    alpine:3.19 sh -eu -c "
+    "$SEED_ALPINE_IMAGE" sh -eu -c "
         apk add --no-cache util-linux e2fsprogs parted squashfs-tools >/dev/null 2>&1
         IMG=/work/$(basename "$OUT_ABS")
         TABLE=\$(parted -m -s \"\$IMG\" unit B print 2>/dev/null)

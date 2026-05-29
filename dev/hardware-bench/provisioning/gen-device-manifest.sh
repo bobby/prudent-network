@@ -8,7 +8,12 @@
 #
 # Usage:
 #   gen-device-manifest.sh --serial PM-HW-0001 --network-gid cafebabe11 \
-#       --mesh-psk "$MESH_PSK" --device-dir target/devices/PM-HW-0001
+#       --mesh-psk-file ./mesh.psk --device-dir target/devices/PM-HW-0001
+#
+# Secret hygiene: prefer `--mesh-psk-file` / `--liahona-psk-file` (the PSK
+# is read from a file, never placed in argv where it leaks via `ps` /
+# /proc/<pid>/cmdline and shell history). The `--mesh-psk` / `--liahona-psk`
+# argv forms are kept for convenience on single-user lab hosts only.
 #
 # network_gid MUST be the same 10-hex-char value on every node of the
 # same mesh — it is the L15 IPv6-derivation salt and the QUIC peering
@@ -23,14 +28,24 @@ MESH_PSK=""
 LIAHONA_PSK=""
 DEVICE_DIR=""
 
+# Read a secret from a file (whole file, trailing newline stripped). Used
+# by the *-psk-file flags so the secret never enters argv.
+read_secret_file() {
+    [[ -f "$1" ]] || { echo "gen-device-manifest.sh: psk file not found: $1" >&2; exit 1; }
+    # Strip a single trailing newline; preserve everything else verbatim.
+    printf '%s' "$(cat "$1")"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --serial)       SERIAL="$2"; shift 2 ;;
-        --network-gid)  NETWORK_GID="$2"; shift 2 ;;
-        --mesh-id)      MESH_ID="$2"; shift 2 ;;
-        --mesh-psk)     MESH_PSK="$2"; shift 2 ;;
-        --liahona-psk)  LIAHONA_PSK="$2"; shift 2 ;;
-        --device-dir)   DEVICE_DIR="$2"; shift 2 ;;
+        --serial)           SERIAL="$2"; shift 2 ;;
+        --network-gid)      NETWORK_GID="$2"; shift 2 ;;
+        --mesh-id)          MESH_ID="$2"; shift 2 ;;
+        --mesh-psk)         MESH_PSK="$2"; shift 2 ;;
+        --mesh-psk-file)    MESH_PSK="$(read_secret_file "$2")"; shift 2 ;;
+        --liahona-psk)      LIAHONA_PSK="$2"; shift 2 ;;
+        --liahona-psk-file) LIAHONA_PSK="$(read_secret_file "$2")"; shift 2 ;;
+        --device-dir)       DEVICE_DIR="$2"; shift 2 ;;
         *) echo "gen-device-manifest.sh: unknown arg $1" >&2; exit 1 ;;
     esac
 done
