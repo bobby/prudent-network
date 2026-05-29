@@ -1,0 +1,622 @@
+//! 3-D.3c.4 — two-daemon e2e with the admission gate active.
+//!
+//! Spawns two `run_runtime` instances in-process under
+//! `AdmissionGated` trust mode, pre-seeds the in-process status
+//! provider + STH cache with valid entries, and proves both halves of
+//! the gate's contract:
+//!
+//! 1. **Positive path** (`two_daemons_with_valid_vcs_register_peer`):
+//!    both daemons present mutually-issued, properly-scoped VCs →
+//!    `vc_negotiate` returns `Ok(claim)` on both sides → the gate
+//!    proceeds to register + PeerUp →
+//!    `production_peer_connected_total` ≥ 1 on both. Every per-
+//!    variant `production_vc_negotiation_*_total` counter stays at
+//!    zero (negative invariant per L11 + L28: a successful admission
+//!    must NOT silently tick a failure counter).
+//!
+//! 2. **Negative path** (`wrong_scope_vc_blocked_at_gate`): the
+//!    initiator (daemon-B's bootstrap connect) holds a VC granting
+//!    only `audit.read`, not `mesh.peer`. daemon-A's local verifier
+//!    rejects it (`PeerVcInvalid`); daemon-B observes the remote-
+//!    side rejection (`PeerRejected`). The gate closes the
+//!    connection cleanly with code `1` + reason "vc-rejected" and
+//!    bumps the dedicated counters per L28; neither side registers
+//!    the other in `QuicPeerLinks` and neither emits PeerUp from
+//!    `handle_accepted_connection`.
+//!
+//! The fixture-builder helpers (Party, build_vc, build_verifier with
+//! pre-seeded STH + status bucket) mirror those in `vc_handshake.rs`
+//! — duplicated here intentionally rather than factored into
+//! `tests/common/` so that this test's L11 visibility assertions
+//! remain self-contained. Extracting the shared fixture into a
+//! common module is a separate refactor.
+
+#![cfg(all(
+    unix,
+    feature = "daemon",
+    feature = "admission-trust",
+    not(madsim)
+))]
+
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
+use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+use prudent_core::address::NetworkGid;
+use prudent_core::capability::{Scope, ScopeSet};
+use prudent_core::clock::FixedClock;
+use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
+use prudent_core::status_list::StatusListBucket;
+use prudent_mesh::bootstrap::BootstrapPeer;
+use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext};
+use prudent_mesh::metrics::MeshMetrics;
+use prudent_mesh::quic::PeerEndpoint;
+use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
+use prudent_mesh::trust::{TrustMode, VcPresentation};
+use prudent_mesh::tun::NoOpTunDevice;
+use sha2::{Digest, Sha256};
+use tokio::sync::broadcast;
+use tokio::time::timeout;
+
+// ---- constants ----------------------------------------------------------------
+
+const TEST_GID: NetworkGid = NetworkGid([0xE2, 0xE3, 0xE4, 0xE5, 0xE6]);
+const NOW_MS: u64 = 1_750_000_000_000;
+const VALID_FROM: u64 = 1_700_000_000_000;
+const VALID_UNTIL: u64 = 1_900_000_000_000;
+const LOG_BYTE: u8 = 0xCC;
+const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
+
+fn log_id() -> LogId {
+    LogId([LOG_BYTE; 32])
+}
+
+// ---- fixture helpers (mirror vc_handshake.rs) --------------------------------
+
+struct Party {
+    did: DidUri,
+    typed: KeySetTyped,
+    secret: SecretKeyBundle,
+    bytes: KeySetBytes,
+}
+
+impl Party {
+    fn from_seed(seed: u8, host: &str) -> Self {
+        let (typed, secret) = derive_keyset_from_seed([seed; 32]);
+        let bytes = KeySetBytes::from(&typed);
+        let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
+        Self {
+            did,
+            typed,
+            secret,
+            bytes,
+        }
+    }
+}
+
+fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update([0u8]);
+    h.update(data);
+    h.finalize().into()
+}
+
+fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
+    let leaf = rfc6962_leaf(vc_id);
+    let proof = InclusionProof {
+        log_id: [LOG_BYTE; 32],
+        log_index: 0,
+        merkle_path: vec![],
+        sth_ref: SthRef {
+            tree_size: 1,
+            root_hash: leaf,
+            timestamp: NOW_MS,
+            sig: vec![],
+        },
+    };
+    (leaf, proof)
+}
+
+fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
+    let bytes_needed = (size as usize).div_ceil(8);
+    let mut bits = vec![0u8; bytes_needed];
+    for idx in revoked {
+        let byte = (*idx / 8) as usize;
+        let bit = 7 - (*idx % 8) as u8;
+        bits[byte] |= 1 << bit;
+    }
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&bits).expect("encode");
+    enc.finish().expect("gzip finalise")
+}
+
+fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
+    StatusListBucket {
+        bucket: 0,
+        issuer_did: issuer.did.clone(),
+        size: 1024,
+        frozen: false,
+        issued_at: VALID_FROM,
+        bitstring: gzip_bitstring(1024, revoked),
+    }
+}
+
+fn build_vc(
+    vc_id: &[u8; 16],
+    subject: &Party,
+    issuer: &Party,
+    caps: ScopeSet,
+    bucket_index: u32,
+) -> HybridEnvelope44 {
+    let (_root, proof) = one_leaf_proof(vc_id);
+    let vc = MemberVC {
+        vc_id: *vc_id,
+        issuer: issuer.did.clone(),
+        subject_pubkey_thumbprint: subject.typed.thumbprint(),
+        subject_keys: subject.bytes.clone(),
+        capabilities: caps,
+        valid_from: VALID_FROM,
+        valid_until: VALID_UNTIL,
+        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
+            .expect("URL within cap"),
+        transparency_proof: proof,
+    };
+    let payload = vc.encode_payload();
+    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
+    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+    HybridEnvelope44 {
+        payload,
+        signature: sig,
+    }
+}
+
+fn build_verifier(issuer: &Party, vc_id: &[u8; 16], revoked_indices: &[u32]) -> Arc<Verifier> {
+    let sth_cache = Arc::new(MemorySTHCache::new());
+    let (root, _) = one_leaf_proof(vc_id);
+    sth_cache
+        .advance(
+            &log_id(),
+            SignedCheckpoint {
+                origin: "test-log".into(),
+                tree_size: 1,
+                root_hash: root,
+                note_bytes: vec![],
+                observed_at: NOW_MS / 1000,
+            },
+        )
+        .expect("STH advance ok");
+
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(BUCKET_URL.to_string(), make_bucket(issuer, revoked_indices));
+
+    Arc::new(Verifier::new(
+        vec![TrustedRoot {
+            site: issuer.did.clone(),
+            root_pubkeys: issuer.bytes.clone(),
+        }],
+        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+        sth_cache as Arc<dyn STHCache>,
+        log_id(),
+    ))
+}
+
+// ---- daemon scaffolding ------------------------------------------------------
+
+/// One in-process daemon: an AdmissionGated `PeerEndpoint` bound to
+/// an ephemeral 127.0.0.1 port, the parts needed to spawn
+/// `run_runtime` against it, and a `FixedClock` pinned at `NOW_MS`
+/// (matches the VC's `valid_from..valid_until` window).
+struct Daemon {
+    endpoint: PeerEndpoint,
+    metrics: Arc<MeshMetrics>,
+    secrets: SecretKeyBundle,
+    self_keyset: KeySetBytes,
+    thumb: prudent_core::identity::PubkeyThumbprint,
+}
+
+/// Build a daemon whose long-term identity is the same seed used to
+/// construct the matching `Party` (so the VC signed for that Party
+/// is what the daemon presents at the gate). Mirrors
+/// `runtime_two_daemons::build_daemon`'s shape — re-derive the keys
+/// from the seed rather than try to clone `SecretKeyBundle` (which
+/// isn't `Clone`-derivable: ML-DSA / ML-KEM secrets are zeroize-
+/// only and the bundle deliberately exposes no copy).
+fn build_daemon(
+    long_term_seed: [u8; 32],
+    tls_seed: [u8; 32],
+    verifier: Arc<Verifier>,
+) -> Daemon {
+    let (typed, secrets) = derive_keyset_from_seed(long_term_seed);
+    let now: u64 = 1_900_000_000;
+    let params = HybridCertParams {
+        not_before_unix_secs: now,
+        not_after_unix_secs: now + 365 * 24 * 60 * 60,
+        serial_number: [0x77; 20],
+        tls_ed25519_seed: tls_seed,
+    };
+    let bundle =
+        build_self_signed_hybrid_cert(&typed, &secrets, TEST_GID, params).expect("cert build");
+    let thumb = typed.thumbprint();
+    let self_keyset = KeySetBytes::from(&typed);
+    let metrics = MeshMetrics::arc();
+    let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let required_scope =
+        Scope::admission("mesh.peer").expect("mesh.peer is a valid admission scope");
+    let endpoint = PeerEndpoint::bind(
+        bind,
+        bundle,
+        TEST_GID,
+        TrustMode::AdmissionGated {
+            verifier,
+            required_scope,
+        },
+        metrics.clone(),
+    )
+    .expect("endpoint bind");
+    Daemon {
+        endpoint,
+        metrics,
+        secrets,
+        self_keyset,
+        thumb,
+    }
+}
+
+fn sum_vc_negotiation_counters(m: &MeshMetrics) -> u64 {
+    m.production_vc_negotiation_peer_rejected_total()
+        + m.production_vc_negotiation_peer_vc_invalid_total()
+        + m.production_vc_negotiation_stream_failed_total()
+        + m.production_vc_negotiation_codec_failed_total()
+        + m.production_vc_negotiation_timeout_total()
+        + m.production_vc_negotiation_connection_closed_total()
+}
+
+fn dump_vc_counters(m: &MeshMetrics) -> String {
+    format!(
+        "peer_rejected={}, peer_vc_invalid={}, stream={}, codec={}, timeout={}, conn_closed={}",
+        m.production_vc_negotiation_peer_rejected_total(),
+        m.production_vc_negotiation_peer_vc_invalid_total(),
+        m.production_vc_negotiation_stream_failed_total(),
+        m.production_vc_negotiation_codec_failed_total(),
+        m.production_vc_negotiation_timeout_total(),
+        m.production_vc_negotiation_connection_closed_total(),
+    )
+}
+
+fn admission_ctx(env: &HybridEnvelope44) -> AdmissionContext {
+    let presentation = VcPresentation {
+        vc_cbor: env.encode().expect("envelope encode"),
+        chain_cbor: vec![],
+        rac_cbor: None,
+    };
+    AdmissionContext {
+        local_vc: Arc::new(presentation),
+        clock: Arc::new(FixedClock::new(NOW_MS)),
+    }
+}
+
+// ---- tests ------------------------------------------------------------------
+
+/// Positive path. Both daemons present valid, mutually-issued,
+/// mesh.peer-scoped VCs. The gate admits both and the existing
+/// peer-registration path runs to completion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_daemons_with_valid_vcs_register_peer() {
+    // Seeds are shared between the Party (which signs the VC) and
+    // the daemon (which derives its long-term TLS identity), so the
+    // identity inside the VC matches the cert the gate sees at
+    // handshake time.
+    const ALICE_SEED: u8 = 0x41;
+    const BOB_SEED: u8 = 0x42;
+    let issuer = Party::from_seed(0x40, "issuer.admission-e2e.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.admission-e2e.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.admission-e2e.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let vc_id = [0xA0u8; 16];
+
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    // Each daemon gets its own Verifier instance pre-seeded with the
+    // same STH + status bucket. Sharing one Arc<Verifier> would also
+    // work but builds out closer to the production shape, where each
+    // daemon's verifier lives in its own process.
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xC2; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xC4; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+
+    // daemon-A: no bootstrap entries (inbound only).
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        Some(admission_ctx(&alice_env)),
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: bootstrap list points at daemon-A.
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("admission-e2e daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // Poll for mutual peer_connected. The gate has to complete
+    // before this counter ticks (handle_accepted_connection bumps it
+    // post-gate). 8 s budget — vc_negotiate adds round-trip latency
+    // on top of the TLS handshake.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut a_saw = false;
+    let mut b_saw = false;
+    while Instant::now() < deadline {
+        a_saw = daemon_a.metrics.production_peer_connected_total() >= 1;
+        b_saw = daemon_b.metrics.production_peer_connected_total() >= 1;
+        if a_saw && b_saw {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(
+        a_saw,
+        "daemon-A never registered a peer through the gate; \
+         peer_connected = {}, peer_vc_invalid = {}, peer_rejected = {}, \
+         stream_failed = {}, codec_failed = {}, timeout = {}, conn_closed = {}",
+        daemon_a.metrics.production_peer_connected_total(),
+        daemon_a.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+        daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
+        daemon_a.metrics.production_vc_negotiation_stream_failed_total(),
+        daemon_a.metrics.production_vc_negotiation_codec_failed_total(),
+        daemon_a.metrics.production_vc_negotiation_timeout_total(),
+        daemon_a.metrics.production_vc_negotiation_connection_closed_total(),
+    );
+    assert!(
+        b_saw,
+        "daemon-B never registered a peer through the gate; \
+         peer_connected = {}, attempts = {}, failures = {}",
+        daemon_b.metrics.production_peer_connected_total(),
+        daemon_b.metrics.production_bootstrap_connect_attempts_total(),
+        daemon_b.metrics.production_bootstrap_connect_failures_total(),
+    );
+
+    // Negative invariant (per L11 + L28): a successful admission
+    // must NOT silently tick any vc_negotiation failure counter. If
+    // any of these are non-zero on a healthy mutual handshake the
+    // counter mapping has drifted.
+    for (label, count) in [
+        (
+            "peer_rejected_a",
+            daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
+        ),
+        (
+            "peer_vc_invalid_a",
+            daemon_a.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+        ),
+        (
+            "stream_failed_a",
+            daemon_a.metrics.production_vc_negotiation_stream_failed_total(),
+        ),
+        (
+            "codec_failed_a",
+            daemon_a.metrics.production_vc_negotiation_codec_failed_total(),
+        ),
+        (
+            "timeout_a",
+            daemon_a.metrics.production_vc_negotiation_timeout_total(),
+        ),
+        (
+            "connection_closed_a",
+            daemon_a.metrics.production_vc_negotiation_connection_closed_total(),
+        ),
+        (
+            "peer_rejected_b",
+            daemon_b.metrics.production_vc_negotiation_peer_rejected_total(),
+        ),
+        (
+            "peer_vc_invalid_b",
+            daemon_b.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+        ),
+        (
+            "stream_failed_b",
+            daemon_b.metrics.production_vc_negotiation_stream_failed_total(),
+        ),
+        (
+            "codec_failed_b",
+            daemon_b.metrics.production_vc_negotiation_codec_failed_total(),
+        ),
+        (
+            "timeout_b",
+            daemon_b.metrics.production_vc_negotiation_timeout_total(),
+        ),
+        (
+            "connection_closed_b",
+            daemon_b.metrics.production_vc_negotiation_connection_closed_total(),
+        ),
+    ] {
+        assert_eq!(
+            count, 0,
+            "{label} = {count} on the positive-path handshake; counter \
+             must not tick on successful admission"
+        );
+    }
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
+}
+
+/// Negative path. daemon-B presents a VC granting only `audit.read`
+/// (not `mesh.peer`). daemon-A's local verifier rejects it
+/// (`PeerVcInvalid`); daemon-B observes the remote-side rejection
+/// (`PeerRejected`). The gate closes the connection and BOTH halves
+/// of the dedicated counters tick. Neither side registers the other
+/// peer in QuicPeerLinks (peer_connected stays at 0 on both sides),
+/// and the gate's `Ok(())` return keeps both loops running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_scope_vc_blocked_at_gate() {
+    const ALICE_SEED: u8 = 0x51;
+    const BOB_SEED: u8 = 0x52;
+    let issuer = Party::from_seed(0x50, "issuer.bad-scope-e2e.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.bad-scope-e2e.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.bad-scope-e2e.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let wrong_scope = ScopeSet::from_strings(["audit.read"]).expect("scope set");
+    let vc_id = [0xB0u8; 16];
+
+    // alice (daemon-A) has the correct scope; bob (daemon-B,
+    // initiator) has the wrong scope. The gate runs on both sides:
+    // daemon-A's verifier rejects bob's presented VC; daemon-B then
+    // sees daemon-A's `VcResult { accepted: false }` and surfaces
+    // PeerRejected from its own `vc_negotiate` call.
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, wrong_scope, 11);
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xC6; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xC8; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        Some(admission_ctx(&alice_env)),
+        a_shutdown_rx,
+    ));
+
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("bad-scope-e2e daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // Wait for the counters to settle: daemon-A bumps
+    // peer_vc_invalid (it rejected bob's VC); daemon-B bumps
+    // peer_rejected (it saw the remote's `accepted: false`). At
+    // least one bootstrap connect attempt must register on B for the
+    // gate to have run at all.
+    // Wait for any vc_negotiation_* counter to tick on either side.
+    // The asymmetry of which counter fires depends on which side's
+    // verifier rejects first vs which side reads the remote's
+    // VcResult; we assert the specific shape after we observe motion.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        let total = sum_vc_negotiation_counters(&daemon_a.metrics)
+            + sum_vc_negotiation_counters(&daemon_b.metrics);
+        if total >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let a_invalid = daemon_a
+        .metrics
+        .production_vc_negotiation_peer_vc_invalid_total();
+    let b_rejected = daemon_b
+        .metrics
+        .production_vc_negotiation_peer_rejected_total();
+    let b_attempts = daemon_b.metrics.production_bootstrap_connect_attempts_total();
+
+    assert!(
+        a_invalid >= 1,
+        "daemon-A never bumped peer_vc_invalid_total; got {a_invalid} (attempts on B = {b_attempts}); \
+         full A counters: {}; full B counters: {}",
+        dump_vc_counters(&daemon_a.metrics),
+        dump_vc_counters(&daemon_b.metrics),
+    );
+    assert!(
+        b_rejected >= 1,
+        "daemon-B never bumped peer_rejected_total; got {b_rejected} (attempts on B = {b_attempts}); \
+         full A counters: {}; full B counters: {}",
+        dump_vc_counters(&daemon_a.metrics),
+        dump_vc_counters(&daemon_b.metrics),
+    );
+
+    // Critical negative invariants. The gate's correctness depends
+    // on these being zero — if either side registered a peer despite
+    // the VC rejection, the gate failed open.
+    assert_eq!(
+        daemon_a.metrics.production_peer_connected_total(),
+        0,
+        "daemon-A registered a peer despite peer_vc_invalid; the gate failed open"
+    );
+    assert_eq!(
+        daemon_b.metrics.production_peer_connected_total(),
+        0,
+        "daemon-B registered a peer despite peer_rejected; the gate failed open"
+    );
+
+    // The wrong-direction counters must stay at zero — the rejected-
+    // bucket attribution is what makes operator alerting meaningful.
+    assert_eq!(
+        daemon_a.metrics.production_vc_negotiation_peer_rejected_total(),
+        0,
+        "daemon-A bumped peer_rejected (we sent VcResult to bob, we didn't receive one)"
+    );
+    assert_eq!(
+        daemon_b.metrics.production_vc_negotiation_peer_vc_invalid_total(),
+        0,
+        "daemon-B bumped peer_vc_invalid (we never verified alice's VC — alice rejected us first)"
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
+}

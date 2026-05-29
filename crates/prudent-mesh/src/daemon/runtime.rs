@@ -559,15 +559,6 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 // share-clones the on-disk-derived presentation across every peer
 // without reallocating the underlying CBOR bytes per connection.
 
-/// QUIC application close code emitted when `vc_negotiate` rejects an
-/// otherwise-successful TLS handshake. Named rather than inline so a
-/// future remote-side retry / alerting policy can switch on a stable
-/// symbol instead of a magic number; also forces a code reviewer to
-/// pick a fresh number when adding a new close reason rather than
-/// silently re-using `1`.
-#[cfg(feature = "admission-trust")]
-pub const CLOSE_CODE_VC_REJECTED: u32 = 1;
-
 /// Admission-trust context handed to the accept + bootstrap loops so
 /// they can run `PeerConnection::vc_negotiate` before emitting
 /// `PeerUp`. Built once at boot from the daemon's single Member VC
@@ -842,14 +833,27 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         remote = %remote_addr,
                         is_initiator,
                         error = %err,
-                        "vc_negotiate: admission rejected; closing connection (no register, no PeerUp)"
+                        "vc_negotiate: admission rejected; draining + dropping connection (no register, no PeerUp)"
                     );
-                    // Close cleanly so the remote sees a discrete
-                    // rejection rather than a silent drop.
-                    conn.quinn().close(
-                        quinn::VarInt::from_u32(CLOSE_CODE_VC_REJECTED),
-                        b"vc-rejected",
-                    );
+                    // Brief drain before dropping the connection.
+                    // `vc_present`'s `write_lp` writes bytes into
+                    // the QUIC send buffer without calling
+                    // `SendStream::finish()`; if we drop the
+                    // connection immediately on the rejecter side,
+                    // the QUIC engine sends `CONNECTION_CLOSE` while
+                    // the peer's still-unacknowledged read of our
+                    // `VcResult` is in flight. The peer then sees
+                    // `Stream("connection lost")` instead of the
+                    // clean `PeerRejected` it should observe — the
+                    // gate's per-variant counter on the peer side
+                    // gets misrouted (`stream_failed` instead of
+                    // `peer_rejected`). A short drain lets the QUIC
+                    // engine flush buffered stream data before the
+                    // close frame races out. (Caught by
+                    // `runtime_admission_e2e::wrong_scope_vc_blocked_at_gate`
+                    // before this fix; 100 ms is comfortable for
+                    // loopback + 1 RTT WAN round-trips alike.)
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     return Ok(());
                 }
             }
