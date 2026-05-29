@@ -15,14 +15,15 @@
 //! | [`device`] | `TunDevice` trait (native `async fn`) |
 //! | [`memory`] | `MemoryTunDevice` for tests |
 //! | [`packet`] | IPv6 header parsing helpers |
-//! | [`kernel`] | `KernelTunDevice` (Linux + macOS, via `tappers`) |
+//! | [`kernel`] | `KernelTunDevice` (Linux + macOS, via `tun-rs`) |
 //!
 //! # What ships in 2C.5
 //!
 //! - The trait + memory impl + IPv6 packet parse helpers, all unit-
 //!   tested under the unprivileged tokio test runtime.
-//! - The kernel impl wrapping `tappers::tokio::AsyncTun` — compiled
+//! - The kernel impl wrapping `tun_rs::AsyncDevice` — compiled
 //!   in on Linux + macOS, gated by `#[cfg(target_os = ...)]`.
+//!   (ADR-0073 swapped the backing crate from `tappers` to `tun-rs`.)
 //! - Three new operator counters: `tun_packets_{received,written,
 //!   invalid}_total`.
 //!
@@ -35,8 +36,8 @@
 //! - **Privileged CI lane.** The kernel impl's integration test is
 //!   `#[ignore]` by default; production validation requires a
 //!   `CAP_NET_ADMIN`-equipped CI lane (or manual run).
-//! - **Windows wintun.** `tappers` supports it via the `wintun`
-//!   feature but no Prudent ops team has requested it yet.
+//! - **Windows wintun.** `tun-rs` supports it (Wintun driver) but no
+//!   Prudent ops team has requested it yet.
 
 pub mod device;
 pub mod memory;

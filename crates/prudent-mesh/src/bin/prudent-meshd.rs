@@ -9,6 +9,16 @@
 //! prudent-meshd stats [--socket <path>] <query>
 //! ```
 //!
+//! H1 hardware-bench provisioning helpers (TOFU two-node bring-up, no
+//! admission control plane):
+//!
+//! ```text
+//! prudent-meshd node-info --keys-dir <dir> [--network-gid <hex10>]
+//! prudent-meshd gen-bootstrap --out <file> --network-gid <hex10> \
+//!     --peer <THUMBHEX@ADDR[,ADDR…]> [--peer …]
+//! prudent-meshd gen-stub-site-root --out <file> [--did <did>] [--seed-hex <hex32>]
+//! ```
+//!
 //! Logs to stderr via `tracing-subscriber` with `RUST_LOG`-controlled
 //! filtering (ADR-0068 decision 6). On `SIGTERM` / `SIGINT` the `run`
 //! subcommand drains the QUIC endpoint, aborts the stats listener,
@@ -76,6 +86,46 @@ enum Cmd {
         #[arg(value_name = "QUERY")]
         query: Vec<String>,
     },
+    /// Print this node's pubkey thumbprint (and, with `--network-gid`,
+    /// its derived RFC 4193 IPv6 address) from an on-disk four-PEM
+    /// keyset. Bench helper: the peer node's first-boot reads this to
+    /// build its bootstrap list. Emits `key=value` lines on stdout.
+    NodeInfo {
+        #[arg(long, value_name = "DIR")]
+        keys_dir: PathBuf,
+        #[arg(long, value_name = "HEX10")]
+        network_gid: Option<String>,
+    },
+    /// Generate a static bootstrap-list CBOR file. Each `--peer` is
+    /// `THUMBHEX@ADDR[,ADDR,…]` (IPv6 needs brackets, e.g.
+    /// `[fd00::1]:16384`). The daemon derives its `network_gid` from
+    /// this file at `run` time, so the bench tooling must emit it.
+    GenBootstrap {
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, value_name = "HEX10")]
+        network_gid: String,
+        #[arg(long = "peer", value_name = "THUMB@ADDR")]
+        peers: Vec<String>,
+        #[arg(long, default_value_t = 0, value_name = "EPOCH_MS")]
+        valid_from: u64,
+        // Default ≈ 2100-01-01T00:00:00Z in epoch-ms — effectively
+        // "no expiry" for a bench list.
+        #[arg(long, default_value_t = 4_102_444_800_000, value_name = "EPOCH_MS")]
+        valid_until: u64,
+    },
+    /// Generate a minimal, decodable stub site-root CBOR. A TOFU build
+    /// (no `admission-trust`) still requires a parseable
+    /// `site_root_pubkey` file (ADR-0068 §4); this satisfies that
+    /// invariant without a real admission control plane.
+    GenStubSiteRoot {
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        #[arg(long, value_name = "DID")]
+        did: Option<String>,
+        #[arg(long, value_name = "HEX32")]
+        seed_hex: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +162,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),
         Cmd::Stats { socket, query } => cmd_stats(&socket, &query.join(" ")),
+        Cmd::NodeInfo {
+            keys_dir,
+            network_gid,
+        } => cmd_node_info(&keys_dir, network_gid.as_deref()),
+        Cmd::GenBootstrap {
+            out,
+            network_gid,
+            peers,
+            valid_from,
+            valid_until,
+        } => cmd_gen_bootstrap(&out, &network_gid, valid_from, valid_until, &peers),
+        Cmd::GenStubSiteRoot { out, did, seed_hex } => {
+            cmd_gen_stub_site_root(&out, did.as_deref(), seed_hex.as_deref())
+        }
     }
 }
 
@@ -147,6 +211,53 @@ fn cmd_genkey(out_dir: &std::path::Path, force: bool) -> Result<(), DaemonError>
     eprintln!(
         "prudent-meshd genkey: wrote 4 PEM files to {}",
         out_dir.display()
+    );
+    Ok(())
+}
+
+fn cmd_node_info(keys_dir: &std::path::Path, network_gid: Option<&str>) -> Result<(), DaemonError> {
+    let info = prudent_mesh::daemon::provision::node_info(keys_dir, network_gid)?;
+    // Data-emitting subcommand (like `stats`): write `key=value` lines to
+    // stdout so a first-boot shell script can
+    // `grep '^thumbprint=' | cut -d= -f2`.
+    println!("thumbprint={}", hex::encode(info.thumbprint.as_bytes()));
+    if let Some(addr) = info.address {
+        println!("address={}", std::net::Ipv6Addr::from(addr.0));
+    }
+    Ok(())
+}
+
+fn cmd_gen_bootstrap(
+    out: &std::path::Path,
+    network_gid: &str,
+    valid_from: u64,
+    valid_until: u64,
+    peers: &[String],
+) -> Result<(), DaemonError> {
+    let n = prudent_mesh::daemon::provision::gen_bootstrap(
+        out,
+        network_gid,
+        valid_from,
+        valid_until,
+        peers,
+    )?;
+    eprintln!(
+        "prudent-meshd gen-bootstrap: wrote {} peer(s) to {}",
+        n,
+        out.display()
+    );
+    Ok(())
+}
+
+fn cmd_gen_stub_site_root(
+    out: &std::path::Path,
+    did: Option<&str>,
+    seed_hex: Option<&str>,
+) -> Result<(), DaemonError> {
+    prudent_mesh::daemon::provision::gen_stub_site_root(out, did, seed_hex)?;
+    eprintln!(
+        "prudent-meshd gen-stub-site-root: wrote stub site root to {}",
+        out.display()
     );
     Ok(())
 }

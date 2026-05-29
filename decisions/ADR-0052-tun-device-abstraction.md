@@ -1,6 +1,6 @@
 # ADR-0052 — `prudent_mesh::tun` device abstraction (Phase 2C.5)
 
-**Status:** Accepted
+**Status:** Accepted — crate choice (`tappers`) **superseded by ADR-0073** (`tun-rs`); trait shape + test posture remain in force
 **Date:** 2026-05-22
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0047 (Yggdrasil-class IP overlay), ADR-0048 (inter-peer framing — IPv6 header floor), ADR-0051 (`quinn` glue); `MESH_ROUTING.md §4.4` (user-facing IPv6 interface); ADR-0001 (license + dependency baseline — `tun` 0.7+ is WTFPL, outside the allowlist); lessons **L7** (size caps), **L11** (discriminated outcomes), **L18** / **L26** (no internal non-determinism)
