@@ -30,6 +30,13 @@
 //! `tests/common/` so that this test's L11 visibility assertions
 //! remain self-contained. Extracting the shared fixture into a
 //! common module is a separate refactor.
+//!
+//! TODO(extract-to-common): two copies of the ~150-LoC Party /
+//! build_vc / build_verifier fixture now live in this tree
+//! (`vc_handshake.rs` and here). A third copy is the trigger to
+//! move them into `tests/common/admission_fixtures.rs` and drop the
+//! duplication — at three copies the savings clear the cost of the
+//! shared-module indirection.
 
 #![cfg(all(
     unix,
@@ -270,15 +277,6 @@ fn build_daemon(
     }
 }
 
-fn sum_vc_negotiation_counters(m: &MeshMetrics) -> u64 {
-    m.production_vc_negotiation_peer_rejected_total()
-        + m.production_vc_negotiation_peer_vc_invalid_total()
-        + m.production_vc_negotiation_stream_failed_total()
-        + m.production_vc_negotiation_codec_failed_total()
-        + m.production_vc_negotiation_timeout_total()
-        + m.production_vc_negotiation_connection_closed_total()
-}
-
 fn dump_vc_counters(m: &MeshMetrics) -> String {
     format!(
         "peer_rejected={}, peer_vc_invalid={}, stream={}, codec={}, timeout={}, conn_closed={}",
@@ -472,10 +470,27 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         );
     }
 
-    let _ = a_shutdown_tx.send(());
-    let _ = b_shutdown_tx.send(());
-    let _ = timeout(Duration::from_secs(8), a_handle).await;
-    let _ = timeout(Duration::from_secs(8), b_handle).await;
+    // Assert clean shutdown: each runtime must observe the
+    // broadcast signal, drain its loops, and return Ok within the
+    // 8 s budget. Swallowing the result here would hide a regression
+    // where shutdown wedges (e.g. an inbound task stuck on a closed
+    // mailbox) or panics (JoinError::Panic).
+    a_shutdown_tx
+        .send(())
+        .expect("daemon-A shutdown broadcast must reach the runtime");
+    b_shutdown_tx
+        .send(())
+        .expect("daemon-B shutdown broadcast must reach the runtime");
+    timeout(Duration::from_secs(8), a_handle)
+        .await
+        .expect("daemon-A did not exit within 8 s of shutdown signal")
+        .expect("daemon-A panicked during shutdown")
+        .expect("daemon-A run_runtime returned Err on shutdown");
+    timeout(Duration::from_secs(8), b_handle)
+        .await
+        .expect("daemon-B did not exit within 8 s of shutdown signal")
+        .expect("daemon-B panicked during shutdown")
+        .expect("daemon-B run_runtime returned Err on shutdown");
 }
 
 /// Negative path. daemon-B presents a VC granting only `audit.read`
@@ -546,20 +561,20 @@ async fn wrong_scope_vc_blocked_at_gate() {
         b_shutdown_rx,
     ));
 
-    // Wait for the counters to settle: daemon-A bumps
-    // peer_vc_invalid (it rejected bob's VC); daemon-B bumps
-    // peer_rejected (it saw the remote's `accepted: false`). At
-    // least one bootstrap connect attempt must register on B for the
-    // gate to have run at all.
-    // Wait for any vc_negotiation_* counter to tick on either side.
-    // The asymmetry of which counter fires depends on which side's
-    // verifier rejects first vs which side reads the remote's
-    // VcResult; we assert the specific shape after we observe motion.
+    // Poll directly on the two counters we'll assert on, not on the
+    // aggregate sum: an early return that satisfies the sum with
+    // two ticks of an unrelated counter (e.g. two `stream_failed`s)
+    // would otherwise reach the asserts only to fail there, masking
+    // the real shape of the regression behind a misleading message.
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
-        let total = sum_vc_negotiation_counters(&daemon_a.metrics)
-            + sum_vc_negotiation_counters(&daemon_b.metrics);
-        if total >= 2 {
+        let a_invalid = daemon_a
+            .metrics
+            .production_vc_negotiation_peer_vc_invalid_total();
+        let b_rejected = daemon_b
+            .metrics
+            .production_vc_negotiation_peer_rejected_total();
+        if a_invalid >= 1 && b_rejected >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -615,8 +630,25 @@ async fn wrong_scope_vc_blocked_at_gate() {
         "daemon-B bumped peer_vc_invalid (we never verified alice's VC — alice rejected us first)"
     );
 
-    let _ = a_shutdown_tx.send(());
-    let _ = b_shutdown_tx.send(());
-    let _ = timeout(Duration::from_secs(8), a_handle).await;
-    let _ = timeout(Duration::from_secs(8), b_handle).await;
+    // Assert clean shutdown: each runtime must observe the
+    // broadcast signal, drain its loops, and return Ok within the
+    // 8 s budget. Swallowing the result here would hide a regression
+    // where shutdown wedges (e.g. an inbound task stuck on a closed
+    // mailbox) or panics (JoinError::Panic).
+    a_shutdown_tx
+        .send(())
+        .expect("daemon-A shutdown broadcast must reach the runtime");
+    b_shutdown_tx
+        .send(())
+        .expect("daemon-B shutdown broadcast must reach the runtime");
+    timeout(Duration::from_secs(8), a_handle)
+        .await
+        .expect("daemon-A did not exit within 8 s of shutdown signal")
+        .expect("daemon-A panicked during shutdown")
+        .expect("daemon-A run_runtime returned Err on shutdown");
+    timeout(Duration::from_secs(8), b_handle)
+        .await
+        .expect("daemon-B did not exit within 8 s of shutdown signal")
+        .expect("daemon-B panicked during shutdown")
+        .expect("daemon-B run_runtime returned Err on shutdown");
 }

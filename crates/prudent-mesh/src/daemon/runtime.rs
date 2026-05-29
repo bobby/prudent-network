@@ -833,27 +833,15 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         remote = %remote_addr,
                         is_initiator,
                         error = %err,
-                        "vc_negotiate: admission rejected; draining + dropping connection (no register, no PeerUp)"
+                        "vc_negotiate: admission rejected; dropping connection (no register, no PeerUp)"
                     );
-                    // Brief drain before dropping the connection.
-                    // `vc_present`'s `write_lp` writes bytes into
-                    // the QUIC send buffer without calling
-                    // `SendStream::finish()`; if we drop the
-                    // connection immediately on the rejecter side,
-                    // the QUIC engine sends `CONNECTION_CLOSE` while
-                    // the peer's still-unacknowledged read of our
-                    // `VcResult` is in flight. The peer then sees
-                    // `Stream("connection lost")` instead of the
-                    // clean `PeerRejected` it should observe — the
-                    // gate's per-variant counter on the peer side
-                    // gets misrouted (`stream_failed` instead of
-                    // `peer_rejected`). A short drain lets the QUIC
-                    // engine flush buffered stream data before the
-                    // close frame races out. (Caught by
-                    // `runtime_admission_e2e::wrong_scope_vc_blocked_at_gate`
-                    // before this fix; 100 ms is comfortable for
-                    // loopback + 1 RTT WAN round-trips alike.)
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    // The peer-delivery sync point lives in
+                    // `negotiate_vc_inner`: its `send.finish()` +
+                    // `send.stopped().await` pair ensures the
+                    // VcResult has been transport-ACKed before
+                    // negotiate_vc returns, so dropping the
+                    // connection here cannot race the close frame
+                    // ahead of buffered stream data.
                     return Ok(());
                 }
             }

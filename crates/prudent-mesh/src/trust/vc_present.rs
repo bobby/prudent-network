@@ -393,6 +393,24 @@ async fn negotiate_vc_inner(
         read_lp(&mut recv, MAX_VC_RESULT_BYTES),
     );
     write_result2?;
+
+    // Half-close our send half and wait for the peer's transport to ACK
+    // the FIN. Without this sync point the caller can drop the QUIC
+    // connection while our VcResult bytes are still buffered: the
+    // resulting CONNECTION_CLOSE races out ahead of the stream data and
+    // the peer observes `Stream("connection lost")` instead of the clean
+    // VcResult we sent — the gate's per-variant counter on the peer side
+    // gets misrouted (`stream_failed` instead of `peer_rejected`).
+    // `stopped()` resolves once the peer's transport has either ACKed our
+    // FIN (Ok(None)) or signalled STOP_SENDING (Ok(Some(_))); either way
+    // our bytes have reached the wire. Errors are best-effort — if the
+    // peer already reset or the connection died there is nothing more we
+    // can do, and the outer `VC_NEGOTIATION_TIMEOUT_MS` bounds the wait.
+    // (Caught by `runtime_admission_e2e::wrong_scope_vc_blocked_at_gate`
+    // before this fix.)
+    let _ = send.finish();
+    let _ = send.stopped().await;
+
     let peer_result = VcResult::decode(&peer_result_bytes?)?;
 
     // Step 6: both sides must have accepted. We check the peer's result AFTER
