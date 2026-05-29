@@ -90,7 +90,9 @@ Reject for the same reason as the explicit outer hybrid envelope — adds 3293-b
 
 ### Put the type in `prudent-admission::verifier`
 
-Considered, then rejected. The on-disk encoding is a daemon-config concern (the daemon owns the path, the bytes, the load-fail discriminated error). `prudent-admission` consumes the resulting `TrustedRoot` — it doesn't need to know about the disk format. Placing `SiteRootPubkey` in `prudent_mesh::trust::site_root` (where `TrustMode` already lives) keeps the layering correct: prudent-admission ← prudent-mesh::trust ← daemon. The `to_trusted_root()` conversion is feature-gated on `admission-trust` so the disk-only path doesn't drag in the full admission stack.
+Considered, then rejected for v1. The on-disk encoding is a daemon-config concern (the daemon owns the path, the bytes, the load-fail discriminated error). `prudent-admission` consumes the resulting `TrustedRoot` — it doesn't need to know about the disk format. Placing `SiteRootPubkey` in `prudent_mesh::trust::site_root` (where `TrustMode` already lives) keeps the layering correct: prudent-admission ← prudent-mesh::trust ← daemon. The `to_trusted_root()` conversion is feature-gated on `admission-trust` so the disk-only path doesn't drag in the full admission stack.
+
+**v1 placement, revisitable.** This is the right call as long as `prudent-mesh` is the only consumer of the on-disk format. If a future non-mesh consumer materially needs it — e.g., a `prudent-admission-cli` that inspects Site root files without linking `prudent-mesh`, or a sibling `prudent-tools` audit crate — the right move is to lift `SiteRootPubkey` into `prudent_core::credentials::site_root` (one layer below both admission and mesh, alongside `DidUri`) rather than pulling `prudent-mesh` into the audit crate's dep tree. The conversion-via-`to_trusted_root` boundary preserves either placement. Revisit the moment a second consumer appears; until then the daemon-local placement is the simplest correct shape.
 
 ## Implementation notes
 

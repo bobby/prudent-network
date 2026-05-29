@@ -180,6 +180,16 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("admission-trust feature requires at least one entry in member_vc_paths")]
     AdmissionTrustWithoutMemberVc,
+    /// 3-D.3c.3 (review followup): the daemon was built with
+    /// `admission-trust` on and `cfg.member_vc_paths` contains more
+    /// than one entry. Multi-VC selection-by-peer-scope is a deferred
+    /// follow-up; until it lands the daemon would silently advertise
+    /// only `member_vc_paths[0]` and ignore the rest. ADR-0068 §4
+    /// "no silent degradation" → refuse to start until the operator
+    /// either provisions exactly one VC or selection-by-scope ships.
+    #[cfg(feature = "admission-trust")]
+    #[error("admission-trust feature requires exactly one entry in member_vc_paths (got {count}); multi-VC selection-by-peer-scope is a deferred follow-up — see 3-D.3c roadmap")]
+    MultipleMemberVcsNotYetSupported { count: usize },
     /// 3-D.3c.3: re-encoding the loaded Member VC envelope into a
     /// `VcPresentation` failed. Unreachable in practice (the bytes
     /// were just decoded successfully under dCBOR's deterministic
@@ -320,14 +330,25 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // — the no-admission-trust build doesn't link `prudent-admission`
     // and the path is cfg-stripped end-to-end.
     //
-    // **Empty member_vcs under admission-trust is a fatal config
-    // error.** The daemon would otherwise pass `None` for the
-    // admission context, the gate would short-circuit, and every
-    // peer connection would silently fall through to register/PeerUp
-    // without admission verification — exactly the silent-degradation
-    // failure mode ADR-0068 §4 forbids. Fail at startup.
+    // **Two fatal config errors here, both ADR-0068 §4 "no silent
+    // degradation":**
+    //
+    // 1. Empty `member_vcs` → the daemon would pass `None` for the
+    //    admission context, the gate would short-circuit, and every
+    //    peer connection would silently fall through to register /
+    //    PeerUp without admission verification.
+    // 2. `member_vcs.len() > 1` → multi-VC selection-by-peer-scope
+    //    is a deferred follow-up; until it lands the daemon would
+    //    silently advertise only `member_vcs[0]` and ignore the rest,
+    //    a quiet operator footgun (operator provisioned three VCs;
+    //    only one is offered). Refuse to start.
     #[cfg(feature = "admission-trust")]
     let admission_context = {
+        if member_vcs.len() > 1 {
+            return Err(DaemonError::MultipleMemberVcsNotYetSupported {
+                count: member_vcs.len(),
+            });
+        }
         let first_vc = member_vcs
             .first()
             .ok_or(DaemonError::AdmissionTrustWithoutMemberVc)?;
@@ -345,6 +366,12 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         };
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
+            // L26: production daemon clock — `SystemClock` is the
+            // permitted wall-clock source at the system boundary;
+            // the determinism lane is cfg-excluded from this module
+            // (`daemon::runtime` is `#[cfg(not(madsim))]`) so
+            // construction here is sound.
+            clock: Arc::new(prudent_core::clock::SystemClock),
         })
     };
 

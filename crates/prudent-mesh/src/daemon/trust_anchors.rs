@@ -233,6 +233,24 @@ pub fn build_trust_mode(site_root: &SiteRootPubkey) -> TrustMode {
         use prudent_admission::transparency::LogId;
         use prudent_core::capability::Scope;
 
+        // 3-D.3c.3 (review followup): warn loudly that the stub
+        // all-zero `LogId` is in effect. This is NOT a security
+        // shortcut today — the in-process `MemorySTHCache` is empty,
+        // so the verifier's Rekor-inclusion step fails-closed on
+        // every credential regardless of log-id match. The risk is
+        // sequencing: when the STH-cache wiring lands and a real
+        // STH is pre-seeded, the all-zero `LogId` becomes the gate
+        // that silently rejects every credential. The boot warn is
+        // the operator's "this build does not yet talk to a real
+        // Rekor log" canary; remove the log line in the commit that
+        // wires real `did:web`-resolved `RekorV2` log-id discovery.
+        tracing::warn!(
+            site_did = %site_root.site_did.as_str(),
+            "build_trust_mode: admission verifier built with stub rekor_log_id = [0u8; 32]. \
+             Every credential will fail Rekor-inclusion verification until real did:web \
+             RekorV2 log-id discovery ships (deferred follow-up after 3-D.3c)."
+        );
+
         let verifier = build_admission_verifier(site_root, LogId::new([0u8; 32]));
         let required_scope = Scope::admission("mesh.peer")
             .expect("mesh.peer is a valid admission scope (compile-time string)");
@@ -344,6 +362,16 @@ mod tests {
     /// "decodes cleanly, would fail crypto-verify" fixture the
     /// daemon's 3-D.3c.0c loader expects (verifier-side checks
     /// land in 3-D.3c.2+).
+    ///
+    /// **Scope of this fixture.** Appropriate ONLY for testing the
+    /// structural-decode layer (loader IO, error path discrimination,
+    /// L7 caps). If you need a fixture that survives the verifier's
+    /// 8-step pipeline — hybrid signature verification, chain walk,
+    /// status-list check, Rekor inclusion — reach past structural
+    /// decode and use `tests/vc_handshake.rs`'s real-keyed fixture
+    /// builder, or land your test inside the 3-D.3c.4 admission-trust
+    /// e2e harness instead. The zero-signature shape used here would
+    /// fail every crypto check at the verifier.
     fn fixture_member_vc_envelope() -> HybridEnvelope44 {
         use prudent_core::crypto::hybrid::HybridSignature44;
         let signature =

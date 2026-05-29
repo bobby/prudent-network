@@ -559,12 +559,22 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 // share-clones the on-disk-derived presentation across every peer
 // without reallocating the underlying CBOR bytes per connection.
 
+/// QUIC application close code emitted when `vc_negotiate` rejects an
+/// otherwise-successful TLS handshake. Named rather than inline so a
+/// future remote-side retry / alerting policy can switch on a stable
+/// symbol instead of a magic number; also forces a code reviewer to
+/// pick a fresh number when adding a new close reason rather than
+/// silently re-using `1`.
+#[cfg(feature = "admission-trust")]
+pub const CLOSE_CODE_VC_REJECTED: u32 = 1;
+
 /// Admission-trust context handed to the accept + bootstrap loops so
 /// they can run `PeerConnection::vc_negotiate` before emitting
-/// `PeerUp`. Built once at boot from the daemon's first Member VC
-/// (`cfg.member_vc_paths[0]`) per ADR-0068's "one identity per
-/// daemon" deployment shape; multi-VC selection-by-peer-scope is a
-/// deferred follow-up.
+/// `PeerUp`. Built once at boot from the daemon's single Member VC
+/// (per ADR-0068's "one identity per daemon" deployment shape).
+/// Multi-VC selection-by-peer-scope is a deferred follow-up;
+/// `run_daemon` fails-fast at startup if `cfg.member_vc_paths.len() > 1`
+/// rather than silently picking `[0]`.
 #[cfg(feature = "admission-trust")]
 #[derive(Clone)]
 pub struct AdmissionContext {
@@ -572,6 +582,32 @@ pub struct AdmissionContext {
     /// in `Arc` so the per-task clones don't reallocate the
     /// underlying CBOR bytes.
     pub local_vc: Arc<crate::trust::VcPresentation>,
+    /// Wall-clock source for `vc_negotiate`. Held behind
+    /// `Arc<dyn Clock>` so the gate site never reads
+    /// `std::time::SystemTime::now()` directly — production passes
+    /// `SystemClock`; tests / determinism lanes pass `FixedClock`.
+    /// Matches the L26 / `feedback_no_internal_random` discipline:
+    /// non-deterministic inputs to library code are caller-supplied
+    /// so a future flip of `daemon::runtime` into the madsim lane
+    /// stays sound. (Today `daemon::runtime` is
+    /// `#[cfg(all(unix, not(madsim)))]`, so the determinism check
+    /// doesn't exercise it — but threading the clock now keeps the
+    /// surface honest before more call sites accrete around the
+    /// direct-`SystemTime` shape.)
+    pub clock: Arc<dyn prudent_core::clock::Clock>,
+}
+
+/// Render a [`prudent_core::capability::ScopeSet`] as a
+/// comma-separated list for the boot / admission log lines. Bounded
+/// by `MAX_SCOPES_PER_SET` upstream so the formatted string is
+/// itself bounded.
+#[cfg(feature = "admission-trust")]
+fn fmt_scopes(set: &prudent_core::capability::ScopeSet) -> String {
+    set.as_slice()
+        .iter()
+        .map(|s| s.as_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Map a [`crate::trust::TrustError`] returned by `vc_negotiate` to
@@ -778,28 +814,24 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     #[cfg(feature = "admission-trust")]
     if let Some(admission) = &admission {
         if conn.endpoint().trust_mode().requires_vc_exchange() {
-            let now_ms = match std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-            {
-                Ok(d) => d.as_millis() as u64,
-                Err(e) => {
-                    tracing::error!(
-                        peer = %hex::encode(peer_thumb.0),
-                        error = %e,
-                        "vc_negotiate: system clock before UNIX_EPOCH — closing connection rather than presenting against undefined now_ms"
-                    );
-                    conn.quinn().close(quinn::VarInt::from_u32(1), b"clock-skew");
-                    return Ok(());
-                }
-            };
+            // L26: now_ms is sourced from the caller-supplied
+            // `Arc<dyn Clock>` on `AdmissionContext`, not from a
+            // direct `SystemTime::now()` read. Production wires
+            // `SystemClock` at `run_daemon` boot; the determinism
+            // lane (if a future change ever lands the gate under
+            // madsim) would wire `FixedClock`.
+            let now_ms = admission.clock.now_ms();
             match conn
                 .vc_negotiate(is_initiator, &admission.local_vc, now_ms)
                 .await
             {
-                Ok(_claim) => {
+                Ok(claim) => {
                     tracing::info!(
                         peer = %hex::encode(peer_thumb.0),
                         is_initiator,
+                        issuer = %claim.issuer.as_str(),
+                        granted_scopes = claim.effective_capabilities.len(),
+                        scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
                 }
@@ -814,8 +846,10 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                     );
                     // Close cleanly so the remote sees a discrete
                     // rejection rather than a silent drop.
-                    conn.quinn()
-                        .close(quinn::VarInt::from_u32(1), b"vc-rejected");
+                    conn.quinn().close(
+                        quinn::VarInt::from_u32(CLOSE_CODE_VC_REJECTED),
+                        b"vc-rejected",
+                    );
                     return Ok(());
                 }
             }
