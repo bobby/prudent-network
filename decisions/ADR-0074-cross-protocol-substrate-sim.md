@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-05-31
 **Deciders:** Bobby Calderwood
-**Related:** ADR-0002 (sim-actor framework), ADR-0009 (madsim multi-seed), ADR-0024 (agents + RevocationPoller), ADR-0059–ADR-0062 (mesh trust modes), ADR-0060 (RevocationMutation flood), ADR-0070 (sim→mesh dep arrow)
+**Related:** ADR-0002 (sim-actor framework), ADR-0003 (crate consolidation — the "group by deployable artifact" baseline this adds a test-only member to), ADR-0009 (madsim multi-seed), ADR-0024 (agents + RevocationPoller), ADR-0059–ADR-0062 (mesh trust modes), ADR-0060 (RevocationMutation flood), ADR-0070 (sim→mesh dep arrow)
 
 ## Context
 
@@ -13,7 +13,7 @@ The existing `prudent-sim` crate models a single data plane (Prudent Mesh) and d
 
 ## Decision
 
-1. Introduce a new workspace crate **`crates/prudent-interop/`** whose sole purpose is the cross-protocol substrate simulation. It is a **test-only crate — no production code or public API ships from it**; it depends on `prudent-core`, `prudent-admission` (all four `agent-*` features), and `prudent-mesh` (feature `admission-trust`).
+1. Introduce a new workspace crate **`crates/prudent-interop/`** whose sole purpose is the cross-protocol substrate simulation. It is a **test-only crate — no production code or public API ships from it**; it depends on `prudent-core`, `prudent-admission` (all four `agent-*` features), and `prudent-mesh` (feature `admission-trust`). This is a deliberate, bounded deviation from ADR-0003's "group crates by deployable artifact": ADR-0003 governs *shipped* artifacts, and `prudent-interop` ships nothing (`publish = false`, zero production code) — so it doesn't dilute the deployable-artifact grouping, it just gives the cross-protocol harness a home that the existing `prudent-sim`/`prudent-mesh` members can't host without the coupling problems below.
 2. The harness models the admission control plane as caller-authored `AgentState` snapshots (via `AgentState::new_synthetic`), **not** a live Rekor/transparency log. Cryptographic verification of credentials remains the responsibility of the unit and `*_e2e.rs` suites; this harness tests **propagation and fan-out**, not signature validity. This boundary is load-bearing: the harness is not a substitute for the admission-crypto e2e tests.
 3. A single revocation delta (a thumbprint moved into `revoked_thumbprints`) is asserted to fan out, from the same delta, to: the **Nebula** removal marker, the **Yggdrasil** allowlist shrink, the **MeshCore** group-PSK re-rotation, the **Tor** `.auth` removal, **and** the Prudent Mesh `RevocationMutation` flood path (the revoked thumbprint round-trips the mutation wire form and deduplicates in the `RevocationCache`). Consumers project to a private `TempDir`; assertions are on each agent's in-memory `Output`, never by reading the filesystem back.
 4. The harness obeys the L18/L26 determinism contract: caller-supplied `now_ms`, caller-seeded `ChaCha20Rng` for MeshCore, no `SystemTime`/`getrandom`/`OsRng`.

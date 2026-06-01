@@ -31,6 +31,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use thiserror::Error;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
@@ -103,21 +104,43 @@ pub enum LinkOp {
     Degrade(LinkKind, LinkParams),
 }
 
+/// Maximum number of [`LinkEvent`]s a single schedule may carry. Caps the
+/// caller-supplied event vector before the driver sorts + iterates it
+/// (`feedback_cap_caller_iteration` / L7): a bench link schedule is tens
+/// of events, so this ceiling is generous, but it bounds the spawned
+/// task's sort + iteration cost rather than trusting the caller.
+pub const MAX_LINK_EVENTS: usize = 65_536;
+
+/// Errors from constructing a link schedule.
+#[derive(Debug, Error)]
+pub enum ScheduleError {
+    /// The event vector exceeded [`MAX_LINK_EVENTS`].
+    #[error("too many link events: {got} > {max}", max = MAX_LINK_EVENTS)]
+    TooManyEvents { got: usize },
+}
+
 /// Spawn the schedule driver. Events are applied in ascending `at`
 /// order (the driver sorts, so out-of-order input still fires
 /// correctly); each fires by sleeping to its absolute time relative to
 /// spawn. The join handle resolves to the number of successfully
 /// applied events (L11: a short count signals an event whose endpoints
 /// were unknown / self-linked).
+///
+/// Returns [`ScheduleError::TooManyEvents`] (without spawning) when
+/// `events` exceeds [`MAX_LINK_EVENTS`].
 pub fn spawn_link_schedule<R>(
     fleet: Arc<Mutex<Fleet<R>>>,
     mut events: Vec<LinkEvent>,
-) -> JoinHandle<usize>
+) -> Result<JoinHandle<usize>, ScheduleError>
 where
     R: TreeRunnerLike,
     R::Frame: FrameSize,
 {
-    tokio::spawn(async move {
+    // L7: bound the caller-controlled vector before the driver touches it.
+    if events.len() > MAX_LINK_EVENTS {
+        return Err(ScheduleError::TooManyEvents { got: events.len() });
+    }
+    Ok(tokio::spawn(async move {
         events.sort_by_key(|e| e.at);
         let start = tokio::time::Instant::now();
         let mut applied = 0usize;
@@ -152,7 +175,7 @@ where
             }
         }
         applied
-    })
+    }))
 }
 
 /// Wire one event's endpoints, honouring its `directional` flag.

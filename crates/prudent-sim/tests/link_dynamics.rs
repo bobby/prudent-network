@@ -123,7 +123,8 @@ async fn scheduled_break_removes_link_at_fire_time() {
     let handle = spawn_link_schedule(
         Arc::clone(&fleet),
         vec![LinkEvent::break_at(Duration::from_millis(50), a, b)],
-    );
+    )
+    .expect("schedule within MAX_LINK_EVENTS");
     let applied = handle.await.expect("schedule task joins");
     assert_eq!(applied, 1, "the single break event fired");
 
@@ -159,7 +160,8 @@ async fn scheduled_break_then_restore_heals_link() {
             LinkEvent::restore_at(Duration::from_millis(150), a, b, LinkKind::Ethernet),
             LinkEvent::break_at(Duration::from_millis(50), a, b),
         ],
-    );
+    )
+    .expect("schedule within MAX_LINK_EVENTS");
     let applied = handle.await.expect("schedule task joins");
     assert_eq!(applied, 2, "both break + restore fired");
 
