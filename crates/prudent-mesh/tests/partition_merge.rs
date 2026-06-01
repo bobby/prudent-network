@@ -34,8 +34,8 @@
 //! re-adoption — even though `smaller_thumb` is true. The global-min root
 //! also never times out (it keeps refreshing), so it never mints a fresh
 //! epoch to bypass the defence. Net: two merged partitions with stable
-//! refreshing roots stay split in v1. This is a real protocol gap worth a
-//! tracking issue; the freshness timeout heals *dead* roots, not
+//! refreshing roots stay split in v1. This is a real protocol gap tracked
+//! in issue #7; the freshness timeout heals *dead* roots, not
 //! *partitioned-but-alive* ones that later re-merge.
 //!
 //! Drift is bounded well under `ROOT_ANNOUNCEMENT_MAX_AGE_MS` (60 s) so
