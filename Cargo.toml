@@ -6,6 +6,7 @@ members = [
     "crates/prudent-admission",
     "crates/prudent-conformance",
     "crates/prudent-core",
+    "crates/prudent-interop",
     "crates/prudent-mesh",
     "crates/prudent-sim",
 ]
