@@ -179,17 +179,21 @@ tracing-subscriber = { workspace = true, optional = true }
 # the workspace's `unsafe_code = "forbid"` lint rules out raw libc.
 rustix       = { version = "1.1", default-features = false, features = ["process", "fs"], optional = true }
 
-# Phase 2C.5 (ADR-0052): `prudent_mesh::tun::kernel` wraps `tappers`'
-# `AsyncTun` for the production TUN device on Linux + macOS. Picked
-# over `tun 0.7+` (WTFPL — outside ADR-0001's license allowlist) and
-# over `tun-rs` (newer fork lineage, more flux). `tappers` is
-# MIT OR Apache-2.0 from the pkts-rs org, has native tokio support
-# (`async fn send` / `async fn recv`), and dispatches per platform
-# via `cfg(target_os = "…")` inside the crate. Only consumed by the
-# `tun::kernel` submodule; the `MemoryTunDevice` test impl needs no
-# external dep.
+# Phase 2C.5 / ADR-0073 (supersedes ADR-0052's `tappers` choice):
+# `prudent_mesh::tun::kernel` wraps `tun-rs`' `AsyncDevice` for the
+# production TUN device on Linux + macOS. ADR-0052 originally picked
+# `tappers`, but `tappers 0.4.2` fails to cross-compile to
+# `aarch64-unknown-linux-musl` (OpenWrt-native, the H1 hardware-bench
+# target): its hand-rolled rtnetlink uses `libc` constants musl's
+# `libc` crate doesn't define (`RTA_NEWDST/PREF/EXPIRES`) and assumes
+# the glibc `ioctl` request type. `tun-rs` (Apache-2.0, pure-Rust
+# `netlink-packet-route` for address config) cross-compiles cleanly to
+# musl, keeps native tokio async (`async fn recv` / `send`), and is
+# multi-platform — preserving every reason ADR-0052 chose `tappers`.
+# Only consumed by the `tun::kernel` submodule; the `MemoryTunDevice`
+# test impl needs no external dep.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-tappers      = { version = "0.4", default-features = false, features = ["tokio"] }
+tun-rs       = { version = "2.8", default-features = false, features = ["async_tokio"] }
 
 # `tokio` is cfg-split to match the prudent-admission + prudent-sim
 # pattern (ADR-0007). cfg(madsim) swaps in `madsim-tokio` so the

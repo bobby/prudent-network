@@ -1,10 +1,22 @@
-//! Real-OS TUN device backed by `tappers::tokio::AsyncTun`
-//! (Phase 2C.5, ADR-0052).
+//! Real-OS TUN device backed by `tun-rs` `AsyncDevice`
+//! (Phase 2C.5; ADR-0073, superseding ADR-0052's `tappers` choice).
 //!
 //! Linux + macOS only. Compiled in via
 //! `#[cfg(any(target_os = "linux", target_os = "macos"))]` — Windows
 //! (wintun) is deferred until a Prudent ops team needs it; iOS /
 //! Android / FreeBSD are out of scope for v1.
+//!
+//! # Why `tun-rs` and not `tappers`
+//!
+//! ADR-0052 originally wrapped `tappers::tokio::AsyncTun`. `tappers
+//! 0.4.2` does not cross-compile to `aarch64-unknown-linux-musl` (the
+//! OpenWrt-native target for the H1 hardware bench): its hand-rolled
+//! rtnetlink references `libc` constants musl's `libc` crate omits
+//! (`RTA_NEWDST` / `RTA_PREF` / `RTA_EXPIRES`) and assumes the glibc
+//! `ioctl` request type (`c_ulong` vs musl's `c_int`). `tun-rs` uses
+//! pure-Rust `netlink-packet-route` for address config and cross-
+//! compiles cleanly to musl while keeping native tokio async and
+//! multi-platform coverage. See ADR-0073.
 //!
 //! # Test posture
 //!
@@ -20,75 +32,72 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use tappers::tokio::AsyncTun;
-use tappers::{AddAddress, AddAddressV6, DeviceState};
+use tun_rs::{AsyncDevice, DeviceBuilder};
 
 use prudent_core::address::Ipv6Address;
 
 use crate::tun::device::{TunDevice, TunError, MAX_TUN_PACKET_LEN};
 
-/// Production TUN device wrapping `tappers::tokio::AsyncTun`.
+/// Host prefix length assigned to the mesh TUN interface. `MESH_ROUTING
+/// §2.1` gives a `/48` per network with the IID consuming the low 80
+/// bits; `/64` is the conventional host prefix the routing layer
+/// expects on the interface.
+const MESH_TUN_PREFIX_LEN: u8 = 64;
+
+/// Production TUN device wrapping `tun_rs::AsyncDevice`.
 ///
 /// The constructor brings the interface up and assigns the mesh-derived
 /// IPv6 address. The address is the same one embedded in the node's
 /// hybrid cert's `SubjectCommonName` (see
 /// [`crate::tls::HybridCertBundle::ipv6_address`]).
 pub struct KernelTunDevice {
-    tun: AsyncTun,
+    dev: AsyncDevice,
 }
 
 impl KernelTunDevice {
     /// Open a fresh TUN device, assign `address` (mesh-derived IPv6
-    /// per `MESH_ROUTING.md §2.1`), bring it up, and wrap.
+    /// per `MESH_ROUTING.md §2.1`) as a `/64`, bring it up, and wrap.
     ///
     /// The interface name is OS-assigned (e.g. `utun4` on macOS,
     /// `tun0` on Linux). Callers that need a stable name pass it via
     /// [`Self::new_named`].
     pub fn new(address: Ipv6Address) -> Result<Self, TunError> {
-        let mut tun = AsyncTun::new()?;
-        Self::configure(&mut tun, address)?;
-        Ok(Self { tun })
+        let ip = std::net::Ipv6Addr::from(address.0);
+        let dev = DeviceBuilder::new()
+            .ipv6(ip, MESH_TUN_PREFIX_LEN)
+            .enable(true)
+            .build_async()?;
+        Ok(Self { dev })
     }
 
     /// Open a TUN device with a caller-supplied interface name.
     ///
     /// On macOS the name MUST match `utun<N>` (N ∈ 0..=255); on Linux
-    /// it must be a valid `IFNAMSIZ`-bounded string. tappers returns
+    /// it must be a valid `IFNAMSIZ`-bounded string. `tun-rs` returns
     /// an I/O error if the name is invalid.
     pub fn new_named(if_name: &str, address: Ipv6Address) -> Result<Self, TunError> {
-        let iface =
-            tappers::Interface::new(if_name).map_err(|e| TunError::Io(std::io::Error::other(e)))?;
-        let mut tun = AsyncTun::new_named(iface)?;
-        Self::configure(&mut tun, address)?;
-        Ok(Self { tun })
-    }
-
-    fn configure(tun: &mut AsyncTun, address: Ipv6Address) -> Result<(), TunError> {
         let ip = std::net::Ipv6Addr::from(address.0);
-        // `/64` matches the routing layer's view (`MESH_ROUTING §2.1`
-        // gives a `/48` per network with the IID consuming the low
-        // 80 bits; `/64` is the conventional host prefix).
-        let mut req_v6 = AddAddressV6::new(ip);
-        req_v6.set_netmask(64);
-        let req = AddAddress::V6(req_v6);
-        tun.add_addr(req)?;
-        tun.set_state(DeviceState::Up)?;
-        Ok(())
+        let dev = DeviceBuilder::new()
+            .name(if_name)
+            .ipv6(ip, MESH_TUN_PREFIX_LEN)
+            .enable(true)
+            .build_async()?;
+        Ok(Self { dev })
     }
 
-    /// Borrow the underlying `tappers` handle. Exposed for tests +
-    /// for the future runner integration that may want to query MTU
-    /// / interface name dynamically.
-    pub fn tappers(&self) -> &AsyncTun {
-        &self.tun
+    /// Borrow the underlying `tun-rs` handle. Exposed for tests + for
+    /// the future runner integration that may want to query MTU /
+    /// interface name dynamically.
+    pub fn device(&self) -> &AsyncDevice {
+        &self.dev
     }
 
     /// Interface name as assigned by the kernel. Returns an
     /// `OsString` so callers can decide on lossy / strict UTF-8
     /// conversion at their boundary.
     pub fn name(&self) -> Result<std::ffi::OsString, TunError> {
-        let iface = self.tun.name()?;
-        Ok(iface.name())
+        let name = self.dev.name()?;
+        Ok(std::ffi::OsString::from(name))
     }
 }
 
@@ -102,7 +111,7 @@ impl TunDevice for KernelTunDevice {
         if buf.len() < MAX_TUN_PACKET_LEN {
             return Err(TunError::BufferTooSmall { len: buf.len() });
         }
-        let n = self.tun.recv(buf).await?;
+        let n = self.dev.recv(buf).await?;
         Ok(n)
     }
 
@@ -110,7 +119,7 @@ impl TunDevice for KernelTunDevice {
         if packet.len() > MAX_TUN_PACKET_LEN {
             return Err(TunError::TooLarge { len: packet.len() });
         }
-        let n = self.tun.send(packet).await?;
+        let n = self.dev.send(packet).await?;
         if n != packet.len() {
             return Err(TunError::Io(std::io::Error::other(format!(
                 "short write to TUN: wrote {n} of {} bytes",

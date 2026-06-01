@@ -1,0 +1,56 @@
+# /etc/config/network — Prudent Mesh H1 hardware bench (ADR-0072/0073)
+#
+# Adapted from glassfire/mesh/image. Four networks of interest:
+#   wan / wan6     -> Ethernet uplink (internet gateway node)
+#   liahona        -> 2.4/5 GHz on-board WiFi 6 AP subnet for member phones
+#   halow_mesh     -> 802.11s HaLow (MM8108) mesh L2 segment
+#
+# prudent-meshd creates the `prdt0` TUN at the L15-derived RFC 4193 ULA
+# address (fd<network_gid>::IID/64) and bridges these at the IPv6 overlay
+# layer — NOT via L2 bridging. We declare prdt0 here as proto=none
+# (unmanaged) so netifd knows the interface name and the firewall zone
+# can reference it.
+#
+# NOTE: prudent-meshd routes on per-member IIDs (Yggdrasil-class), not
+# downstream prefixes — so phone↔router and phone↔internet-gateway work,
+# but phone-A↔phone-B *across* the mesh is not supported in v1 without
+# prefix routing. See ADR-0047 / the bench README.
+
+config interface 'loopback'
+    option device   'lo'
+    option proto    'static'
+    option ipaddr   '127.0.0.1'
+    option netmask  '255.0.0.0'
+
+config globals 'globals'
+    # Conventional ULA for the LOCAL (downstream) segments only. The mesh
+    # overlay's fd<network_gid>::/48 is managed entirely by prudent-meshd
+    # on prdt0 and is independent of this.
+    option ula_prefix 'fdab:cdef:1234::/48'
+
+config interface 'wan'
+    option device   'eth0'
+    option proto    'dhcp'
+
+config interface 'wan6'
+    option device   'eth0'
+    option proto    'dhcpv6'
+
+# Liahona AP — member phones land here (reach router services + the
+# Ethernet internet gateway via the `prudent`→`wan` firewall forwarding).
+config interface 'liahona'
+    option proto      'static'
+    option ipaddr     '10.74.99.1'
+    option netmask    '255.255.255.0'
+    option ip6assign  '64'
+
+# 802.11s HaLow mesh — the L2 link prudent-meshd's QUIC peers traverse.
+config interface 'halow_mesh'
+    option proto      'static'
+    option ip6assign  '64'
+
+# Prudent Mesh overlay TUN — created by prudent-meshd, managed as
+# unmanaged so the firewall zone can reference it.
+config interface 'prdt0'
+    option device 'prdt0'
+    option proto  'none'

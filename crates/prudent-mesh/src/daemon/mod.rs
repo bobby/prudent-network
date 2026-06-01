@@ -21,6 +21,11 @@
 
 pub mod config;
 pub mod keyfile;
+// NB: no outer `///` doc here on purpose. `provision.rs`'s own `//!`
+// documents the module; adding an outer doc at this `pub mod` site makes
+// rustdoc resolve the inner doc's intra-doc links in *this* (`daemon`)
+// scope rather than `provision`'s, breaking every `[`item`]` link.
+pub mod provision;
 
 // The `not(madsim)` gate on the modules below is load-bearing, not
 // incidental. Two reasons compound: (a) they bind real Unix I/O
@@ -115,6 +120,11 @@ pub enum DaemonError {
     /// the non-unix / madsim stubs of `run` / `stats`).
     #[error("subcommand not supported on this build: {0}")]
     UnsupportedPlatform(&'static str),
+    /// Bench / operator provisioning helper failure — the `node-info`,
+    /// `gen-bootstrap`, or `gen-stub-site-root` subcommands. See
+    /// [`provision`].
+    #[error("provision: {0}")]
+    Provision(#[from] provision::ProvisionError),
     /// 3-D.3a.2: the accept loop failed to extract a peer
     /// [`prudent_core::identity::PubkeyThumbprint`] from an
     /// otherwise-successful handshake. In practice unreachable
@@ -538,7 +548,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 ///
 /// Opens the TUN at the L15-derived IPv6 (the same address embedded
 /// in the node's hybrid cert's `SubjectCN`) and brings the interface
-/// up before handing the device to the runtime. `tappers` returns
+/// up before handing the device to the runtime. `tun-rs` returns
 /// `EPERM` if the operator lacks `CAP_NET_ADMIN` (Linux) or root
 /// (macOS); the caller propagates that as `DaemonError::KernelTunOpen`.
 #[cfg(all(unix, not(madsim), any(target_os = "linux", target_os = "macos")))]
