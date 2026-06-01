@@ -35,6 +35,18 @@ use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbpr
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
+/// Lowercase-hex of a thumbprint — the per-member identifier the Tor and
+/// MeshCore agents key their artifacts by (matches `agents::common::hex_lower`).
+/// The `gateway_node` test uses this as the expected cross-plane join key.
+pub fn thumb_hex(thumb: PubkeyThumbprint) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(64);
+    for b in thumb.0 {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
 /// Build a synthetic verified member. Mirrors the `multi_agent_demo`
 /// fixture: `tag` seeds every per-tool subkey so members are distinct
 /// and deterministic. `caps` are the capability scope strings the member
@@ -74,8 +86,12 @@ pub fn agent_state(
 }
 
 /// What each consumer agent did when projecting one [`AgentState`]. The
-/// fields are the fan-out signal the harness asserts on.
-#[derive(Debug, Default, Clone, Copy)]
+/// count fields are the fan-out signal `revocation_fanout` asserts on;
+/// the `*_ids` lists carry the per-member thumbprint-hex identifiers
+/// (Tor and MeshCore both key by `hex_lower(thumbprint)`), which the
+/// `gateway_node` test uses to assert the L15 cross-binding — that one
+/// identity is the consistent join key across heterogeneous data planes.
+#[derive(Debug, Default, Clone)]
 pub struct ConsumerReactions {
     pub nebula_manifests: usize,
     pub nebula_removals: usize,
@@ -84,6 +100,12 @@ pub struct ConsumerReactions {
     pub meshcore_recipients: usize,
     pub tor_emitted: usize,
     pub tor_removed: usize,
+    /// Thumbprint-hex of each member Tor admitted this tick.
+    pub tor_emitted_ids: Vec<String>,
+    /// Thumbprint-hex of each member Tor removed this tick.
+    pub tor_removed_ids: Vec<String>,
+    /// Thumbprint-hex of each MeshCore PSK-envelope recipient this tick.
+    pub meshcore_recipient_ids: Vec<String>,
 }
 
 /// Holds the four consumer agents + their private working dirs so a
@@ -158,6 +180,9 @@ impl SubstrateHarness {
             meshcore_recipients: meshcore.emitted_recipients.len(),
             tor_emitted: tor.emitted_clients.len(),
             tor_removed: tor.removed_clients.len(),
+            tor_emitted_ids: tor.emitted_clients.clone(),
+            tor_removed_ids: tor.removed_clients.clone(),
+            meshcore_recipient_ids: meshcore.emitted_recipients.clone(),
         }
     }
 }
