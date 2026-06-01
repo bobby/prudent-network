@@ -21,7 +21,7 @@ use prudent_sim::aggregator::AggregatorConfig;
 use prudent_sim::fleet::{Fleet, FleetConfig};
 use prudent_sim::link::LinkKind;
 use prudent_sim::runner::{StubTreeRunner, StubTreeRunnerConfig};
-use prudent_sim::schedule::{spawn_link_schedule, LinkEvent};
+use prudent_sim::schedule::{spawn_link_schedule, LinkEvent, ScheduleError, MAX_LINK_EVENTS};
 use prudent_sim::PubkeyThumbprint;
 use tokio::sync::Mutex;
 
@@ -174,5 +174,42 @@ async fn scheduled_break_then_restore_heals_link() {
         2,
         "link healed back to bidirectional after restore"
     );
+    let _ = fleet.shutdown().await;
+}
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn link_schedule_rejects_oversize_event_vector() {
+    // The cap (L7 / feedback_cap_caller_iteration) is checked before the
+    // driver task is spawned, so this needs no real nodes — the dummy
+    // endpoints are never touched.
+    let fleet = Arc::new(Mutex::new(Fleet::<StubTreeRunner>::spawn(base_config(
+        [0x5E; 32],
+    ))));
+    let a = PubkeyThumbprint([1u8; 32]);
+    let b = PubkeyThumbprint([2u8; 32]);
+
+    // One past the cap → rejected, no task spawned.
+    let over = vec![LinkEvent::break_at(Duration::ZERO, a, b); MAX_LINK_EVENTS + 1];
+    let err = spawn_link_schedule(Arc::clone(&fleet), over).expect_err("over-cap must error");
+    assert!(
+        matches!(err, ScheduleError::TooManyEvents { got } if got == MAX_LINK_EVENTS + 1),
+        "expected TooManyEvents, got {err:?}"
+    );
+
+    // A single event is within the cap → accepted. With no matching
+    // nodes, the break applies nothing (applied == 0).
+    let handle = spawn_link_schedule(
+        Arc::clone(&fleet),
+        vec![LinkEvent::break_at(Duration::ZERO, a, b)],
+    )
+    .expect("within cap");
+    let applied = handle.await.expect("schedule task joins");
+    assert_eq!(applied, 0, "break on an unknown link applies nothing");
+
+    let fleet = Arc::try_unwrap(fleet)
+        .ok()
+        .expect("sole owner after schedule joins")
+        .into_inner();
     let _ = fleet.shutdown().await;
 }
