@@ -3,7 +3,7 @@
 **Status:** Accepted
 **Date:** 2026-06-01
 **Deciders:** Bobby Calderwood
-**Related:** ADR-0059 (post-handshake VC presentation / admission gate), ADR-0060 (RevocationMutation flood), ADR-0061 (PeerDown VC re-verification), ADR-0066 (disconnect_peer ordering), ADR-0024 (RevocationPoller). Addresses issue #11 (lands the eviction *mechanism*; full closure when the daemon poller→sweep wiring lands — see Scope); ADR-0074 deferred this.
+**Related:** ADR-0059 (post-handshake VC presentation / admission gate), ADR-0060 (RevocationMutation flood), ADR-0061 (PeerDown VC re-verification), ADR-0066 (disconnect_peer ordering), ADR-0024 (RevocationPoller). Closes issue #11 (eviction loop wired + tested end-to-end at the daemon level; the production signal *source* is dormant pending real status polling — see Scope/Consequences); ADR-0074 deferred this.
 
 ## Context
 
@@ -15,7 +15,7 @@ A peer admitted to the `PeerTable` was **never evicted if its credential was rev
 2. The daemon runtime runs a **revocation-sweep task** subscribing to a revocation signal — a `tokio::sync::watch` of the current revoked-thumbprint set — and calls `disconnect_revoked` on each update. The signal's **source is a `RevocationPoller`** (ADR-0024), the same status-list-polling machinery the consumer agents already consume; the mesh daemon becomes another subscriber. This keeps the status-list logic in one place (the poller, already built + tested) and the data plane a pure consumer.
 3. A dedicated `peer_revocation_evicted_total` counter (L11 / `feedback_dedicated_failure_counters`) records evictions distinctly from AEM-driven `disconnect_peer` calls.
 
-**Scope of this increment.** It lands the eviction *mechanism* (`disconnect_revoked` + counter) and its runner-level test. The production poller→watch→sweep wiring is a thin integration layer; this ADR fixes its shape so it isn't re-litigated.
+**Scope (landed).** Both halves are now in: (a) the eviction *mechanism* — `TreeRunner::disconnect_revoked` + the `peer_revocation_evicted` counter, with a runner-level test; and (b) the *daemon wiring* — `AdmissionContext` carries a `revoked_rx` watch receiver, `run_runtime` wraps the runner in `Arc` and spawns a `revocation_sweep_loop` that calls `disconnect_revoked` on each signal change, and a daemon-level end-to-end test (`runtime_admission_e2e::revocation_signal_evicts_connected_peer`) connects two admission-gated daemons and proves eviction. The one piece still dormant is the production signal *source*: `run_daemon` holds the sender but nothing drives it yet, because production's verifier uses the empty status stub (`trust_anchors::build_trust_mode` — the daemon "admits nothing in production yet"). A `RevocationPoller` over a real status provider replaces that holder when status polling lands — the **same** gating as the admission gate itself, not specific to eviction.
 
 ## Why eviction-by-thumbprint (not re-verify-all or parse-the-flood)
 
@@ -38,7 +38,8 @@ The thumbprint is what the `PeerTable` is keyed by and what a `RevocationPoller`
 - `TreeRunner::disconnect_revoked` in `crates/prudent-mesh/src/routing/runner.rs`; snapshot `direct_peers` under the state lock, release, then `disconnect_peer` each target (each re-locks — never hold the lock across it).
 - Counter `peer_revocation_evicted` in `metrics/registry.rs` + `metrics/format.rs`.
 - Test: `crates/prudent-mesh/tests/revocation_eviction.rs` — two `NodeActor<TreeRunner>` over the actor-sim transport (per `revocation_propagation.rs`), connect them, `disconnect_revoked({peer_b})` on A, assert B leaves A's peer set and the counter bumps. Closes issue #11's core.
-- Production wiring: daemon `run_runtime` subscribes to a `RevocationPoller` watch and spawns the sweep task. (Integration layer; shape fixed here.)
+- Daemon wiring (landed): `AdmissionContext::revoked_rx` (`watch::Receiver`); `run_runtime` `Arc`s the runner + spawns `revocation_sweep_loop` (aborted + joined at shutdown, then the runner Arc is dropped so F4 ordering holds); `run_daemon` creates the channel and parks the sender alive via a `revoked_tx.closed()` holder task. The sole remaining step — driving the sender from a `RevocationPoller` over a real status provider — is the same real-status infra the verifier needs.
+- Daemon-level test: `runtime_admission_e2e::revocation_signal_evicts_connected_peer`.
 
 ## References
 

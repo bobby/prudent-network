@@ -384,6 +384,22 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // deferred follow-up.
             rac_cbor: None,
         };
+        // ADR-0075 (issue #11): mid-session revocation signal. The daemon
+        // holds the sender; `run_runtime` spawns a sweep task on the
+        // receiver that evicts connected peers via
+        // `TreeRunner::disconnect_revoked`. No real revocation source is
+        // wired yet — production's verifier uses the empty status stub
+        // (`trust_anchors::build_trust_mode`), so the channel stays
+        // open-but-idle and the sweep waits. A `RevocationPoller`
+        // (ADR-0024) over a real status provider replaces this holder
+        // when status polling lands; the eviction loop is already closed.
+        let (revoked_tx, revoked_rx) =
+            tokio::sync::watch::channel(Arc::new(std::collections::HashSet::new()));
+        // Keep the sender alive exactly as long as the runtime's receiver
+        // lives: `closed()` resolves when every receiver drops (i.e. when
+        // `run_runtime` returns at shutdown), so the holder task exits
+        // cleanly with no leak.
+        tokio::spawn(async move { revoked_tx.closed().await });
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
             // L26: production daemon clock — `SystemClock` is the
@@ -392,6 +408,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // (`daemon::runtime` is `#[cfg(not(madsim))]`) so
             // construction here is sound.
             clock: Arc::new(prudent_core::clock::SystemClock),
+            revoked_rx,
         })
     };
 

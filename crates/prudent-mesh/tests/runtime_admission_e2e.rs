@@ -40,10 +40,14 @@
 
 #![cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use prudent_core::identity::PubkeyThumbprint;
+use tokio::sync::watch;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -280,16 +284,36 @@ fn dump_vc_counters(m: &MeshMetrics) -> String {
     )
 }
 
-fn admission_ctx(env: &HybridEnvelope44) -> AdmissionContext {
+/// Build an admission context plus the revocation-signal sender. The
+/// sender drives `run_runtime`'s ADR-0075 sweep task; tests that exercise
+/// mid-session eviction keep it and fire revoked thumbprints.
+fn admission_ctx_revocable(
+    env: &HybridEnvelope44,
+) -> (
+    AdmissionContext,
+    watch::Sender<Arc<HashSet<PubkeyThumbprint>>>,
+) {
     let presentation = VcPresentation {
         vc_cbor: env.encode().expect("envelope encode"),
         chain_cbor: vec![],
         rac_cbor: None,
     };
-    AdmissionContext {
-        local_vc: Arc::new(presentation),
-        clock: Arc::new(FixedClock::new(NOW_MS)),
-    }
+    let (revoked_tx, revoked_rx) = watch::channel(Arc::new(HashSet::new()));
+    (
+        AdmissionContext {
+            local_vc: Arc::new(presentation),
+            clock: Arc::new(FixedClock::new(NOW_MS)),
+            revoked_rx,
+        },
+        revoked_tx,
+    )
+}
+
+/// Admission context for tests that don't exercise revocation. The
+/// signal sender is dropped, so the sweep task exits immediately (a
+/// no-op) — leaving the connection paths exactly as before ADR-0075.
+fn admission_ctx(env: &HybridEnvelope44) -> AdmissionContext {
+    admission_ctx_revocable(env).0
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -682,4 +706,111 @@ async fn wrong_scope_vc_blocked_at_gate() {
         .expect("daemon-B did not exit within 8 s of shutdown signal")
         .expect("daemon-B panicked during shutdown")
         .expect("daemon-B run_runtime returned Err on shutdown");
+}
+
+/// ADR-0075 / issue #11: mid-session revocation eviction, end-to-end at
+/// the daemon level. Two daemons connect under admission gating; once
+/// daemon-A has B registered as a direct peer, firing a revocation naming
+/// B on A's revocation signal makes A's `run_runtime` sweep task call
+/// `TreeRunner::disconnect_revoked`, evicting B and bumping the dedicated
+/// `peer_revocation_evicted` counter. In production a `RevocationPoller`
+/// drives this signal; here the test does. This closes the loop the
+/// runner-level `revocation_eviction.rs` test exercises in isolation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_signal_evicts_connected_peer() {
+    const ALICE_SEED: u8 = 0x51;
+    const BOB_SEED: u8 = 0x52;
+    let issuer = Party::from_seed(0x50, "issuer.evict-e2e.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.evict-e2e.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.evict-e2e.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let vc_id = [0xB0u8; 16];
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xD2; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xD4; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_metrics = Arc::clone(&daemon_a.metrics);
+
+    // daemon-A keeps its revocation sender so the test can fire it.
+    let (a_ctx, a_revoked_tx) = admission_ctx_revocable(&alice_env);
+
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        Some(a_ctx),
+        a_shutdown_rx,
+    ));
+
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("evict-e2e daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // Wait until A has registered B through the gate.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if a_metrics.production_peer_connected_total() >= 1 {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "daemon-A never registered B before revocation");
+    // Let the PeerUp reach the runner's direct_peers.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Fire a revocation naming B on A's signal.
+    a_revoked_tx
+        .send(Arc::new(HashSet::from([b_thumb])))
+        .expect("A revocation receiver alive");
+
+    // A's sweep must evict B — the dedicated counter bumps.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut evicted = false;
+    while Instant::now() < deadline {
+        if a_metrics.peer_revocation_evicted_total() >= 1 {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        evicted,
+        "daemon-A did not evict revoked peer B (peer_revocation_evicted = {})",
+        a_metrics.peer_revocation_evicted_total(),
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
 }

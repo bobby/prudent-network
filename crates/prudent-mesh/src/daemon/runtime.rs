@@ -58,7 +58,7 @@ use std::time::Duration;
 
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
-use tokio::sync::{broadcast, mpsc, Semaphore};
+use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
 use crate::bootstrap::BootstrapPeer;
 use crate::metrics::MeshMetrics;
@@ -583,6 +583,19 @@ pub struct AdmissionContext {
     /// surface honest before more call sites accrete around the
     /// direct-`SystemTime` shape.)
     pub clock: Arc<dyn prudent_core::clock::Clock>,
+    /// Mid-session revocation signal (ADR-0075, issue #11). The current
+    /// set of revoked `PubkeyThumbprint`s; `run_runtime` spawns a sweep
+    /// task that, on each change, calls
+    /// [`crate::routing::runner::TreeRunner::disconnect_revoked`] to
+    /// evict any connected peer now in the set. The **source** is a
+    /// `RevocationPoller` (ADR-0024) in production — the same status-list
+    /// polling machinery the consumer agents consume. Until a real
+    /// status source is wired (production's verifier currently uses the
+    /// empty status stub — see `trust_anchors::build_trust_mode`), the
+    /// daemon holds the sender and never fires it, so the sweep is wired
+    /// but dormant; the loop is the gap #11 named, and it activates the
+    /// moment a source drives this channel. Tests drive it directly.
+    pub revoked_rx: watch::Receiver<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
 }
 
 /// Render a [`prudent_core::capability::ScopeSet`] as a
@@ -1613,7 +1626,12 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // "shutdown_and_join" API yet — adding one is a v1.1 follow-up
     // if/when an operator wants to observe the runner's drain
     // separately from the sub-task drains we DO join below.
-    let _tree_runner = TreeRunner::spawn_with(
+    // ADR-0075: `Arc` so the revocation-sweep task can share the runner
+    // (`disconnect_revoked` is `&self`, and a spawned task needs an owned
+    // handle). The sweep task releases its clone on shutdown, so the
+    // explicit `drop(tree_runner)` after the join below remains the last
+    // ref — preserving the F4 Drop-aborts-runner-subtasks ordering.
+    let tree_runner = Arc::new(TreeRunner::spawn_with(
         self_thumb,
         TreeRunnerExtra {
             self_keyset,
@@ -1623,7 +1641,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         delivery,
         mailbox_rx,
         runtime_shutdown_tx.subscribe(),
-    );
+    ));
 
     // Construct the per-peer inbound data-plane deps once and
     // clone into accept_loop + bootstrap_loop; each spawned
@@ -1636,6 +1654,12 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         tun: Arc::clone(&tun),
         next_hop: Arc::clone(&next_hop_for_inbound),
     };
+
+    // ADR-0075: capture the revocation signal (if admission is active)
+    // before `admission` is moved into the bootstrap loop below, so the
+    // revocation-sweep task can subscribe to it.
+    #[cfg(feature = "admission-trust")]
+    let revoked_rx = admission.as_ref().map(|a| a.revoked_rx.clone());
 
     // Spawn the accept loop.
     let accept_handle = tokio::spawn(accept_loop(
@@ -1689,6 +1713,20 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         Arc::clone(&metrics),
     ));
 
+    // ADR-0075 (issue #11): mid-session revocation eviction. Watches the
+    // revocation signal and disconnects any connected peer that becomes
+    // revoked. Dormant until a source drives the channel
+    // (`AdmissionContext::revoked_rx`); this is the closed half of #11 —
+    // the daemon now ACTS on revocation rather than only flooding it.
+    #[cfg(feature = "admission-trust")]
+    let revocation_sweep_handle = revoked_rx.map(|rx| {
+        tokio::spawn(revocation_sweep_loop(
+            Arc::clone(&tree_runner),
+            rx,
+            runtime_shutdown_tx.subscribe(),
+        ))
+    });
+
     tracing::info!(
         "run_runtime: TreeRunner + accept_loop + bootstrap_loop + outbound_loop spawned"
     );
@@ -1718,8 +1756,56 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     })
     .await;
 
+    // ADR-0075: stop the revocation-sweep task and release its runner
+    // Arc clone, then drop the local runner Arc so the runner's Drop
+    // aborts its event/tick subtasks (F4 ordering).
+    #[cfg(feature = "admission-trust")]
+    if let Some(h) = revocation_sweep_handle {
+        h.abort();
+        let _ = h.await;
+    }
+    drop(tree_runner);
+
     tracing::info!("run_runtime: drained; returning");
     Ok(())
+}
+
+/// Mid-session revocation-eviction sweep (ADR-0075, issue #11).
+///
+/// Watches the revocation signal; on each change, evicts every
+/// currently-connected peer whose thumbprint is now revoked via
+/// [`crate::routing::runner::TreeRunner::disconnect_revoked`]. Exits on
+/// the runtime shutdown broadcast, or when the signal sender is dropped
+/// (no revocation source wired — the dormant production state today).
+#[cfg(feature = "admission-trust")]
+async fn revocation_sweep_loop(
+    runner: Arc<crate::routing::runner::TreeRunner>,
+    mut revoked_rx: watch::Receiver<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return,
+            changed = revoked_rx.changed() => {
+                if changed.is_err() {
+                    // Sender dropped: no revocation source (dormant). Done.
+                    return;
+                }
+                let revoked = revoked_rx.borrow_and_update().clone();
+                if revoked.is_empty() {
+                    continue;
+                }
+                let evicted = runner.disconnect_revoked(&revoked).await;
+                if evicted > 0 {
+                    tracing::info!(
+                        evicted,
+                        "revocation sweep: disconnected revoked peer(s) (ADR-0075)"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
