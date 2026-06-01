@@ -3796,6 +3796,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "prudent-interop"
+version = "0.1.0"
+dependencies = [
+ "prudent-admission",
+ "prudent-core",
+ "prudent-mesh",
+ "rand_chacha 0.10.0",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "prudent-mesh"
 version = "0.1.0"
 dependencies = [

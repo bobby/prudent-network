@@ -1,0 +1,40 @@
+[package]
+name         = "prudent-interop"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0"
+publish      = false
+description  = "Cross-protocol substrate simulation (ADR-0074): proves Prudent Admission binds heterogeneous data planes — one AgentState revocation delta fans out to the MeshCore/Yggdrasil/Tor consumer projections and the Prudent Mesh revocation-propagation path. Test-only crate; no production code ships from it."
+
+[lib]
+name = "prudent_interop"
+path = "src/lib.rs"
+
+[dependencies]
+# Identity + capability + credential wire types (the L15 anchor).
+prudent-core = { path = "../prudent-core", features = ["crypto"] }
+# All four consumer agents — the heterogeneous data-plane projections.
+prudent-admission = { path = "../prudent-admission", features = [
+    "agent-nebula",
+    "agent-yggdrasil",
+    "agent-meshcore",
+    "agent-tor",
+] }
+# Mesh revocation-propagation wire types behind the admission-trust gate.
+prudent-mesh = { path = "../prudent-mesh", default-features = false, features = ["admission-trust"] }
+# Caller-supplied RNG for the MeshCore agent (L26: no internal
+# randomness). Must match the workspace pin (0.10 → rand_core 0.10) so
+# `ChaCha20Rng` implements the `rand_core::Rng` trait the MeshCore agent
+# takes as `Box<dyn RngTrait + Send>`.
+rand_chacha = { workspace = true }
+# Working dirs for the stateful agents (Nebula/Tor diff against on-disk
+# artifacts; MeshCore tracks the prior member set). Test-only crate, so
+# a normal dep is acceptable.
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
