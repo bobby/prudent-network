@@ -19,13 +19,14 @@ use std::time::Duration;
 
 use prudent_core::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::actor::{NodeActor, NodeActorConfig};
 use crate::aggregator::{aggregator, AggregatorConfig, AggregatorSummary, TickReport};
 use crate::link::{LinkKind, LinkParams};
+use crate::peer::PeerTransport;
 use crate::runner::{TreeRunnerLike, TreeSnapshotLike};
 use crate::topology::mix_seed;
 use crate::transport::FrameSize;
@@ -88,6 +89,16 @@ where
     aggregator_tx: mpsc::Sender<TickReport<R::Snapshot>>,
     aggregator_handle: JoinHandle<AggregatorSummary>,
     aggregator_shutdown_tx: broadcast::Sender<()>,
+    /// Live-membership verifying-key directory (Tier 2 node-join
+    /// plumbing). Tracks nodes admitted via [`Self::spawn_node_live`]
+    /// and is broadcast on every membership change. A signature-
+    /// verifying production runner subscribes via
+    /// [`Self::vk_directory_rx`]; the Phase-0 stub ignores it. Bulk
+    /// [`Self::spawn_node`] does NOT populate this (it is the static
+    /// pre-verification setup path), so a directory-driven test should
+    /// admit *all* its nodes through `spawn_node_live`.
+    directory: HashMap<PubkeyThumbprint, KeySetBytes>,
+    vk_directory_tx: watch::Sender<Arc<HashMap<PubkeyThumbprint, KeySetBytes>>>,
 }
 
 impl<R: TreeRunnerLike> Fleet<R>
@@ -102,12 +113,15 @@ where
         let agg_cfg = cfg.aggregator.clone();
         let aggregator_handle =
             tokio::spawn(aggregator(aggregator_rx, agg_cfg, aggregator_shutdown_rx));
+        let (vk_directory_tx, _vk_directory_rx) = watch::channel(Arc::new(HashMap::new()));
         Self {
             cfg,
             actors: HashMap::new(),
             aggregator_tx,
             aggregator_handle,
             aggregator_shutdown_tx,
+            directory: HashMap::new(),
+            vk_directory_tx,
         }
     }
 
@@ -141,19 +155,59 @@ where
     /// Spawn a fresh node at index `idx`. Identity derived
     /// deterministically from `(top_seed, idx)` via the four-keygen
     /// pipeline.
+    ///
+    /// This is the bulk / static-setup path: it does NOT populate the
+    /// live-membership [`Self::vk_directory_rx`] directory (skipping the
+    /// `KeySetBytes` projection saves ~2.6 KB of allocation+memcpy per
+    /// node — meaningful at the N=200 madsim scale). For node-join
+    /// scenarios that need directory propagation, use
+    /// [`Self::spawn_node_live`].
     pub fn spawn_node(&mut self, idx: u32) -> PubkeyThumbprint
     where
         R::Config: Clone,
     {
-        // Compute the thumb directly from the typed keyset; sim-actor
-        // does NOT need `KeySetBytes` per spawn (the runner does not
-        // verify signatures). Skipping the bytes projection saves
-        // ~2.6 KB of allocation+memcpy per node — meaningful at the
-        // N=200 madsim scale. ADR-0004: secrets dropped on scope exit
-        // (ZeroizeOnDrop).
         let (typed, _secrets) = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
         let thumb = typed.thumbprint();
+        self.spawn_actor_for(thumb);
+        thumb
+    }
 
+    /// Spawn a node and admit it to the live-membership directory.
+    ///
+    /// Identical wiring to [`Self::spawn_node`] (same deterministic
+    /// `(top_seed, idx)` identity), but it also records the node's
+    /// keyset in the directory and broadcasts the updated directory on
+    /// the `vk_directory` watch channel ([`Self::vk_directory_rx`]).
+    /// Works at setup time or mid-run — the latter is the **Tier 2
+    /// node-join primitive**: spawn a joiner, then
+    /// [`Self::wire_link`] it into the existing mesh.
+    ///
+    /// The Phase-0 [`crate::runner::StubTreeRunner`] does not consume
+    /// the directory (it verifies no signatures), so the watch is
+    /// forward-looking plumbing for the signature-verifying production
+    /// runner. The broadcast is observable today, so join tests can
+    /// assert membership propagation (L19: the directory is a single
+    /// last-value-wins `watch`, never a per-fixture parallel index).
+    pub fn spawn_node_live(&mut self, idx: u32) -> PubkeyThumbprint
+    where
+        R::Config: Clone,
+    {
+        // ADR-0004: secrets dropped on scope exit (ZeroizeOnDrop).
+        let (typed, _secrets) = derive_keyset_from_seed(mix_seed(self.cfg.top_seed, idx));
+        let thumb = typed.thumbprint();
+        let bytes = KeySetBytes::from(&typed);
+        self.spawn_actor_for(thumb);
+        self.directory.insert(thumb, bytes);
+        self.broadcast_directory();
+        thumb
+    }
+
+    /// Build a [`NodeActor`] for `thumb` and insert it into the fleet.
+    /// Shared by [`Self::spawn_node`] and [`Self::spawn_node_live`].
+    fn spawn_actor_for(&mut self, thumb: PubkeyThumbprint)
+    where
+        R::Config: Clone,
+    {
         let mut actor_cfg = NodeActorConfig::<R>::for_test(thumb, self.cfg.runner_cfg.clone());
         actor_cfg.mailbox_capacity = self.cfg.mailbox_capacity;
         actor_cfg.report_interval = self.cfg.report_interval;
@@ -164,7 +218,21 @@ where
 
         let actor = NodeActor::spawn(actor_cfg, self.aggregator_tx.clone());
         self.actors.insert(thumb, actor);
-        thumb
+    }
+
+    /// Subscribe to the live-membership verifying-key directory. The
+    /// receiver observes the latest directory snapshot and every
+    /// subsequent change driven by [`Self::spawn_node_live`] /
+    /// [`Self::kill_node`].
+    pub fn vk_directory_rx(&self) -> watch::Receiver<Arc<HashMap<PubkeyThumbprint, KeySetBytes>>> {
+        self.vk_directory_tx.subscribe()
+    }
+
+    /// Broadcast the current directory snapshot. `watch::Sender::send`
+    /// only errs when there are no receivers, which is benign — the
+    /// latest value is retained for future subscribers.
+    fn broadcast_directory(&self) {
+        let _ = self.vk_directory_tx.send(Arc::new(self.directory.clone()));
     }
 
     /// Wire a bidirectional link between two nodes with the kind's
@@ -180,6 +248,11 @@ where
     }
 
     /// Wire a bidirectional link with explicit [`LinkParams`].
+    ///
+    /// Implemented as two [`Self::wire_link_directional`] calls so the
+    /// symmetric and asymmetric paths share one wiring primitive. The
+    /// first directional call validates both endpoints exist before it
+    /// touches either half, so a failed wire leaves the fleet untouched.
     pub async fn wire_link_with_params(
         &mut self,
         a: PubkeyThumbprint,
@@ -187,48 +260,106 @@ where
         kind: LinkKind,
         params: LinkParams,
     ) -> Result<(), FleetError> {
-        if a == b {
+        self.wire_link_directional(a, b, kind, params.clone())
+            .await?;
+        self.wire_link_directional(b, a, kind, params).await?;
+        Ok(())
+    }
+
+    /// Wire **one half** of a link: `from`'s [`crate::transport::VirtualTransport`] gains
+    /// an outbound link to `to`, so `from` can send frames to `to`. The
+    /// reverse direction is untouched.
+    ///
+    /// This is the asymmetric-link primitive (Tier 1): wiring only
+    /// `a→b` models a link where `a` reaches `b` but `b` cannot reach
+    /// `a`. A synthetic [`crate::peer::TransportEvent::PeerUp`] is
+    /// delivered to `from`'s own mailbox (matching what an inbound QUIC
+    /// accept would surface on the production path).
+    pub async fn wire_link_directional(
+        &mut self,
+        from: PubkeyThumbprint,
+        to: PubkeyThumbprint,
+        kind: LinkKind,
+        params: LinkParams,
+    ) -> Result<(), FleetError> {
+        if from == to {
             return Err(FleetError::SelfLink);
         }
-        let (transport_a, mailbox_a) = {
-            let actor = self.actors.get(&a).ok_or(FleetError::UnknownNode(a))?;
-            (actor.transport(), actor.mailbox_tx())
-        };
-        let (transport_b, mailbox_b) = {
-            let actor = self.actors.get(&b).ok_or(FleetError::UnknownNode(b))?;
-            (actor.transport(), actor.mailbox_tx())
-        };
-        transport_a
-            .wire_link(b, mailbox_b, kind, params.clone())
-            .await;
-        transport_b.wire_link(a, mailbox_a, kind, params).await;
+        // `to`'s mailbox is the channel `from`'s transport pushes frames
+        // into. Resolve both endpoints before the wiring `await` so a
+        // missing node leaves nothing partially wired.
+        let mailbox_to = self
+            .actors
+            .get(&to)
+            .ok_or(FleetError::UnknownNode(to))?
+            .mailbox_tx();
+        let transport_from = self
+            .actors
+            .get(&from)
+            .ok_or(FleetError::UnknownNode(from))?
+            .transport();
+        transport_from.wire_link(to, mailbox_to, kind, params).await;
         Ok(())
     }
 
     /// Unwire a bidirectional link. Triggers synthetic `PeerDown` on
-    /// each side.
+    /// each side. Both endpoints are validated before either half is
+    /// touched, so the unwire stays atomic.
     pub async fn unwire_link(
         &mut self,
         a: PubkeyThumbprint,
         b: PubkeyThumbprint,
     ) -> Result<(), FleetError> {
-        let transport_a = self
-            .actors
-            .get(&a)
-            .ok_or(FleetError::UnknownNode(a))?
-            .transport();
-        let transport_b = self
-            .actors
-            .get(&b)
-            .ok_or(FleetError::UnknownNode(b))?
-            .transport();
-        transport_a.unwire_link(b).await;
-        transport_b.unwire_link(a).await;
+        if !self.actors.contains_key(&a) {
+            return Err(FleetError::UnknownNode(a));
+        }
+        if !self.actors.contains_key(&b) {
+            return Err(FleetError::UnknownNode(b));
+        }
+        self.unwire_link_directional(a, b).await?;
+        self.unwire_link_directional(b, a).await?;
         Ok(())
     }
 
+    /// Unwire **one half** of a link: remove `from`'s outbound link to
+    /// `to`. `from` can no longer send to `to`, and a synthetic
+    /// [`crate::peer::TransportEvent::PeerDown`] is delivered to `from`'s
+    /// own mailbox so `from`'s runner observes the half-break (L11 — the
+    /// directional loss is visible, not silent). The reverse direction
+    /// is untouched, modelling a one-way link failure.
+    pub async fn unwire_link_directional(
+        &mut self,
+        from: PubkeyThumbprint,
+        to: PubkeyThumbprint,
+    ) -> Result<(), FleetError> {
+        let transport_from = self
+            .actors
+            .get(&from)
+            .ok_or(FleetError::UnknownNode(from))?
+            .transport();
+        transport_from.unwire_link(to).await;
+        Ok(())
+    }
+
+    /// All directed half-links currently wired, as `(from, to)` pairs:
+    /// `from`'s [`crate::transport::VirtualTransport`] holds an outbound link to `to`. A
+    /// healthy bidirectional link appears as two entries (`(a, b)` and
+    /// `(b, a)`); an asymmetric link appears as one. Used by the churn
+    /// driver's flap selector and by tests asserting topology.
+    pub fn wired_links(&self) -> Vec<(PubkeyThumbprint, PubkeyThumbprint)> {
+        let mut out = Vec::new();
+        for (from, actor) in &self.actors {
+            for to in actor.transport().connected_peers() {
+                out.push((*from, to));
+            }
+        }
+        out
+    }
+
     /// Remove a node from the fleet. Triggers `PeerDown` on every
-    /// remaining peer that had this node wired. Drops the actor.
+    /// remaining peer that had this node wired. Drops the actor. If the
+    /// node was a live-membership member, removes it from the directory
+    /// and rebroadcasts.
     pub async fn kill_node(&mut self, target: PubkeyThumbprint) -> Result<(), FleetError> {
         let actor = self
             .actors
@@ -238,6 +369,9 @@ where
             other.transport().unwire_link(target).await;
         }
         actor.shutdown().await;
+        if self.directory.remove(&target).is_some() {
+            self.broadcast_directory();
+        }
         Ok(())
     }
 

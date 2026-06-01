@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use rand::Rng as _;
@@ -54,6 +55,25 @@ pub use prudent_mesh::transport::FrameSize;
 impl FrameSize for crate::runner::StubFrame {
     fn encoded_len(&self) -> usize {
         self.0.len()
+    }
+}
+
+/// Serialization delay for `encoded_len` bytes on a link advertising
+/// `throughput_bps` bits/sec: `encoded_len * 8 / bps` seconds. Returns
+/// [`Duration::ZERO`] when the link advertises no throughput cap
+/// (`None`) or a zero rate. Pure + deterministic — the throughput half
+/// of the Tier 1 link model. Saturating arithmetic guards the
+/// `bytes → bits → nanos` widening against overflow on absurd inputs.
+fn serialization_delay(encoded_len: usize, throughput_bps: Option<u64>) -> Duration {
+    match throughput_bps {
+        Some(bps) if bps > 0 => {
+            let ns = (encoded_len as u64)
+                .saturating_mul(8)
+                .saturating_mul(1_000_000_000)
+                / bps;
+            Duration::from_nanos(ns)
+        }
+        _ => Duration::ZERO,
     }
 }
 
@@ -186,12 +206,25 @@ where
         // Drop dice + latency sample. Both consume the per-transport
         // RNG so cross-frame randomness is deterministic at a fixed
         // seed.
-        let (drop, delay) = {
+        let (drop, propagation_delay) = {
             let mut rng = self.rng.lock().expect("rng mutex poisoned");
             let drop = params.drop_rate > 0.0 && rng.gen::<f64>() < params.drop_rate;
             let delay = params.latency.sample(&mut rng);
             (drop, delay)
         };
+
+        // Throughput model (ADR-0002 §7 / Tier 1): add the *serialization
+        // delay* — the time to clock `encoded_len` bytes onto a link of
+        // `throughput_bps` bits/sec — on top of the propagation latency
+        // sampled above. This is deterministic (derived purely from frame
+        // size + the link's advertised rate, no RNG and no wall-clock), so
+        // it composes with the L18 determinism lane. A v1 limitation: only
+        // serialization is modelled, NOT queue backpressure — a saturated
+        // link slows every frame by its serialization time but does not
+        // build a queue, drop, or reorder. Token-bucket backpressure is
+        // deferred (see plan "Open risks").
+        let delay = propagation_delay
+            .saturating_add(serialization_delay(encoded_len, params.throughput_bps));
         if drop {
             // Silent drop — matches a lossy radio.
             return Ok(());
@@ -274,6 +307,34 @@ where
 mod tests {
     use super::*;
     use crate::runner::StubFrame;
+
+    #[test]
+    fn serialization_delay_no_cap_is_zero() {
+        assert_eq!(serialization_delay(1500, None), Duration::ZERO);
+        assert_eq!(serialization_delay(1500, Some(0)), Duration::ZERO);
+    }
+
+    #[test]
+    fn serialization_delay_matches_bytes_over_rate() {
+        // 1500 bytes = 12_000 bits. At 2 Mbit/s (HaLow default) that is
+        // 12_000 / 2_000_000 = 6 ms of serialization time.
+        let d = serialization_delay(1500, Some(2_000_000));
+        assert_eq!(d, Duration::from_millis(6));
+        // A 250-byte frame on the same link: 2000 bits / 2e6 = 1 ms.
+        assert_eq!(
+            serialization_delay(250, Some(2_000_000)),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[test]
+    fn serialization_delay_is_deterministic() {
+        // Pure function of (len, rate): same inputs → identical output,
+        // no RNG / wall-clock (L18).
+        let a = serialization_delay(4096, Some(1_000_000));
+        let b = serialization_delay(4096, Some(1_000_000));
+        assert_eq!(a, b);
+    }
 
     #[cfg_attr(madsim, madsim::test)]
     #[cfg_attr(not(madsim), tokio::test)]
