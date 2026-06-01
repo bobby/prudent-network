@@ -26,7 +26,10 @@
 //!
 //! All three are admin one-shots, not exercised by the L18 madsim lane;
 //! the [`derive_keyset_from_seed`] call in [`gen_stub_site_root`] takes a
-//! caller-supplied (or fixed) seed, not an internal RNG read.
+//! caller-supplied (or fixed) seed, not an internal RNG read. Unlike the
+//! `runtime` / `signals` modules, this one is **not** gated on `unix` /
+//! `not(madsim)`: it is pure file I/O + crypto derivation with no sockets
+//! or TUN, so it compiles on every target the daemon feature builds for.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -288,8 +291,8 @@ pub fn gen_bootstrap(
 
 /// Write a minimal, decodable stub [`SiteRootPubkey`] CBOR to `out`.
 ///
-/// `did` defaults to [`DEFAULT_STUB_SITE_DID`]; the keyset is derived from
-/// `seed_hex` (a 32-byte hex seed) or [`DEFAULT_STUB_SEED`]. The result is
+/// `did` defaults to `DEFAULT_STUB_SITE_DID`; the keyset is derived from
+/// `seed_hex` (a 32-byte hex seed) or `DEFAULT_STUB_SEED`. The result is
 /// only ever used to satisfy the daemon's required-decodable-site-root
 /// invariant under a TOFU build — never as a real trust anchor.
 pub fn gen_stub_site_root(

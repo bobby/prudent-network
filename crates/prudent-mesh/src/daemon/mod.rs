@@ -21,9 +21,10 @@
 
 pub mod config;
 pub mod keyfile;
-/// Bench / operator provisioning one-shots (node-info, gen-bootstrap,
-/// gen-stub-site-root) for the H1 hardware bench. Not gated on unix /
-/// madsim — pure file I/O + crypto derivation, no sockets or TUN.
+// NB: no outer `///` doc here on purpose. `provision.rs`'s own `//!`
+// documents the module; adding an outer doc at this `pub mod` site makes
+// rustdoc resolve the inner doc's intra-doc links in *this* (`daemon`)
+// scope rather than `provision`'s, breaking every `[`item`]` link.
 pub mod provision;
 
 // The `not(madsim)` gate on the modules below is load-bearing, not
