@@ -24,10 +24,10 @@ The existing `prudent-sim` crate models a single data plane (Prudent Mesh) and d
 
 **Negative / residual risk.** A new workspace member adds a CI lane and feature-matrix surface (L22 — the harness must build under `--all-features`). The harness tests *propagation*, not credential cryptography, so it is **not** a substitute for the `*_e2e.rs` suites; §Decision-2 records that boundary. Subprocess interop with real `yggdrasild`/MeshCore binaries stays out of scope (remains the `#[ignore]`-gated `*_e2e.rs` path) to keep the lane deterministic.
 
-**Deferred (documented, not silently dropped).** Two scenarios from the original Tier 3 plan are follow-ups built on `SubstrateHarness`:
-- **`gateway_node`** — a node participating in two sub-nets, verifying a credential admitted in one is honored across the boundary (L8 + L15 under multi-protocol stress).
-- **`disaster_consumers`** — partition the substrate and assert all consumers fall back consistently to the 30-day `CachedSnapshot` (`trust/disaster.rs`).
-Additionally, the **networked** mesh `PeerTable` eviction (driving a `RevocationMutation` into a *running* admission-gated mesh sub-net and observing the peer leave) is deferred: it needs a `prudent-meshd`-style daemon harness. The current keystone binds the revocation to the mesh propagation **wire path** (`RevocationMutation` round-trip + `RevocationCache` dedup), which is the data-plane-agnostic propagation primitive.
+**Follow-up status.**
+- **`gateway_node`** — *implemented* (`tests/gateway_node.rs`): a gateway member holding `mesh.peer + lora.member + service.client` is admitted to all three planes under one identity, asserting `hex_lower(thumbprint)` is the consistent cross-plane join key (L15), and that revoking it ejects it from every plane. Required exposing the per-member identifier lists on `ConsumerReactions`.
+- **`disaster_consumers`** — *reframed, not implemented as a consumer-layer test.* The original framing ("all consumers fall back to the 30-day `CachedSnapshot`") was imprecise: the consumer agents have **no** disaster behavior — they project whatever `AgentState` the `RevocationPoller` serves (which, under Disaster Mode, is built from the cached snapshot). `CachedSnapshot` / `TrustMode::Disaster` is a **mesh trust-gate** concern, already covered by the Phase 3D `prudent-mesh` `disaster_mode.rs` tests (ADR-0062). There is no distinct consumer-layer disaster scenario to add; the data-plane-agnostic fallback lives one layer down.
+- **Networked mesh `PeerTable` eviction** — still deferred: driving a `RevocationMutation` into a *running* admission-gated mesh sub-net and observing the peer leave needs a `prudent-meshd`-style daemon harness. The keystone binds revocation to the mesh propagation **wire path** (`RevocationMutation` round-trip + `RevocationCache` dedup), the data-plane-agnostic propagation primitive.
 
 ## Alternatives considered
 
