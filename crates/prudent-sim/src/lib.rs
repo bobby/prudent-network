@@ -57,6 +57,7 @@ pub mod fleet;
 pub mod link;
 pub mod peer;
 pub mod runner;
+pub mod schedule;
 pub mod topology;
 pub mod transport;
 
