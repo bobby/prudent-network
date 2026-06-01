@@ -177,6 +177,16 @@ pub struct MeshMetrics {
     /// scrape (e.g., `env="prod"` label) or use a non-zero rate
     /// threshold when reading from a sim source.
     aem_disconnect_close_failed: AtomicU64,
+    /// ADR-0075: peers evicted by `TreeRunner::disconnect_revoked` —
+    /// mid-session revocation eviction. Bumped once per peer actually
+    /// found connected and disconnected because its thumbprint appeared
+    /// in the revoked set. Distinct from `aem_peer_disconnected` (which
+    /// counts AEM/operator disconnect *calls*): this is the
+    /// revocation-driven cause specifically (L11 /
+    /// `feedback_dedicated_failure_counters`). A healthy fleet sees this
+    /// move only on genuine credential revocations (a few/day per the
+    /// PROTOCOLS revocation budget).
+    peer_revocation_evicted: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
@@ -725,6 +735,13 @@ impl MeshMetrics {
         self.aem_peer_disconnected.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// ADR-0075: bump once per peer evicted by
+    /// `TreeRunner::disconnect_revoked` (mid-session revocation
+    /// eviction).
+    pub fn inc_peer_revocation_evicted(&self) {
+        self.peer_revocation_evicted.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
     /// `disconnect_peer` calls where no registered
     /// `quinn::Connection` was found for the peer. Sim path bumps
@@ -964,6 +981,11 @@ impl MeshMetrics {
     /// observations.
     pub fn aem_peer_demerited_total(&self) -> u64 {
         self.aem_peer_demerited.load(Ordering::Relaxed)
+    }
+    /// ADR-0075: cumulative peers evicted by `disconnect_revoked`
+    /// (mid-session revocation eviction).
+    pub fn peer_revocation_evicted_total(&self) -> u64 {
+        self.peer_revocation_evicted.load(Ordering::Relaxed)
     }
     /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls.
     pub fn aem_peer_disconnected_total(&self) -> u64 {

@@ -1691,6 +1691,46 @@ impl TreeRunner {
 
         aem_close_extracted_conn(conn_to_close, self.self_thumb, peer, &self.metrics);
     }
+
+    /// Evict every currently-connected direct peer whose thumbprint is
+    /// in `revoked` — the **mid-session revocation-eviction** path
+    /// (ADR-0075, closes issue #11). Returns the number of peers
+    /// actually evicted, and bumps `peer_revocation_evicted` per
+    /// eviction (L11 — distinct from the AEM/operator disconnect
+    /// counter).
+    ///
+    /// Eviction is keyed by [`PubkeyThumbprint`] — the same key the
+    /// peer table uses — so it needs no retained VC and no parsing of
+    /// the opaque `RevocationMutation` body. The caller supplies the
+    /// revoked set; in production that is a `RevocationPoller` watch
+    /// (ADR-0075 §2).
+    ///
+    /// Snapshots `direct_peers ∩ revoked` under a short state-lock, then
+    /// releases the lock and calls [`Self::disconnect_peer`] per target
+    /// (which re-locks and honours the ADR-0066 §3
+    /// routing-cleanup-before-QUIC-close ordering). The lock is never
+    /// held across `disconnect_peer`.
+    pub async fn disconnect_revoked(
+        &self,
+        revoked: &std::collections::HashSet<PubkeyThumbprint>,
+    ) -> usize {
+        if revoked.is_empty() {
+            return 0;
+        }
+        let targets: Vec<PubkeyThumbprint> = {
+            let s = self.state.lock().await;
+            s.direct_peers
+                .iter()
+                .filter(|p| revoked.contains(*p))
+                .copied()
+                .collect()
+        };
+        for peer in &targets {
+            self.disconnect_peer(*peer).await;
+            self.metrics.inc_peer_revocation_evicted();
+        }
+        targets.len()
+    }
 }
 
 // --- TreeRunnerLike adapter ----------------------------------------------
