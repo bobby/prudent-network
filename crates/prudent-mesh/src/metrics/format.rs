@@ -210,6 +210,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "AEM `disconnect_peer` calls with no QUIC connection registered to close (Phase 3F, ADR-0066). Expected in actor-sim tests; non-zero in production indicates `admit_quic_peer_with_vc` is being skipped or AEM is firing on already-departed peers.",
         metrics.aem_disconnect_close_failed_total(),
     );
+    emit(
+        &mut s,
+        "peer_revocation_evicted_total",
+        "Connected peers evicted by `TreeRunner::disconnect_revoked` because their thumbprint appeared in the revoked set (ADR-0075, mid-session revocation eviction). Distinct from `aem_peer_disconnected_total`: this is the revocation-driven cause specifically. Moves only on genuine credential revocations.",
+        metrics.peer_revocation_evicted_total(),
+    );
 
     // --- QUIC + inter-peer framing (Phase 2C.4, ADR-0051) ---
     emit(
