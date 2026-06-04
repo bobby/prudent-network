@@ -1,0 +1,34 @@
+[package]
+name = "prudent-viz-bevy"
+version = "0.1.0"
+description = "Bevy desktop visualizer for Prudent mesh simulations — renders/replays scenario traces at 10k+ node scale."
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+# Own workspace root — wgpu/winit/GUI deps must stay out of the main
+# prudent workspace (CI + L22 lanes). Repo root also lists it in exclude.
+[workspace]
+
+[dependencies]
+# `bevy_remote` enables the Bevy Remote Protocol (RemotePlugin +
+# RemoteHttpPlugin) so the app can be introspected/driven headlessly via
+# HTTP (curl, or the bevy_brp_mcp server) — our verify loop.
+bevy = { version = "0.18", features = ["bevy_remote"] }
+# BrpExtrasPlugin bundles RemotePlugin + RemoteHttpPlugin AND adds the
+# extras methods (screenshot, input simulation, clean shutdown) the
+# bevy_brp_mcp server (v0.19) uses. Paired version with the MCP binary.
+bevy_brp_extras = "0.19"
+# NOTE: camera pan/zoom (bevy_pancam) deferred — its version numbers do
+# not track Bevy's (bevy_pancam 0.18 pulls bevy 0.16). Pin the correct
+# bevy-0.18-compatible release, or hand-roll a pan/zoom system, in P2/P3.
+
+# The UI-agnostic scenario engine — used here for its `RunSummary` type
+# (trace deserialization). Live runs (P2) will call its `run`/streaming API.
+prudent-viz-core = { path = "../crates/prudent-viz-core" }
+serde_json = "1"
+
+# A bevy app benefits from optimized deps even in dev builds.
+[profile.dev.package."*"]
+opt-level = 3
