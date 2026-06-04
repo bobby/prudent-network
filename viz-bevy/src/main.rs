@@ -13,6 +13,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::PrimitiveTopology;
 use bevy::window::WindowResolution;
 use bevy_brp_extras::BrpExtrasPlugin;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
@@ -56,10 +58,10 @@ struct NodeIndex {
     by_thumb: HashMap<String, Entity>,
 }
 
-#[derive(Resource, Default)]
-struct Graph {
-    edges: Vec<(Vec2, Vec2)>,
-}
+/// Marker for the single static edge-mesh entity (a LineList of all edges,
+/// built once per scene), so it can be despawned on rebuild.
+#[derive(Component)]
+struct EdgeMesh;
 
 /// Live per-node elected root, for the convergence readout.
 #[derive(Resource, Default)]
@@ -143,7 +145,6 @@ fn main() {
         .init_resource::<Trace>()
         .insert_resource(Playback::default())
         .init_resource::<NodeIndex>()
-        .init_resource::<Graph>()
         .init_resource::<LiveRoots>()
         .init_resource::<SimBridge>()
         .init_resource::<EguiWantsPointer>()
@@ -154,7 +155,7 @@ fn main() {
         .add_systems(EguiPrimaryContextPass, ui_system)
         .add_systems(
             Update,
-            (poll_sim, advance_playback, draw_edges, camera_pan_zoom),
+            (poll_sim, advance_playback, camera_pan_zoom),
         )
         .run();
 }
@@ -243,13 +244,15 @@ fn compute_layout(summary: &RunSummary) -> (Vec<String>, HashMap<String, Vec2>) 
     (nodes, pos)
 }
 
-/// Build (or rebuild) the node entities + edge geometry for a summary.
-/// Caller must despawn existing `NodeMarker` entities first.
+/// Build (or rebuild) the node sprites + the static edge mesh for a
+/// summary. Caller must despawn existing `NodeMarker` / `EdgeMesh`
+/// entities first.
 fn build_scene(
     commands: &mut Commands,
     summary: &RunSummary,
     node_index: &mut NodeIndex,
-    graph: &mut Graph,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ColorMaterial>,
     playback: &mut Playback,
 ) {
     let (nodes, pos) = compute_layout(summary);
@@ -272,11 +275,28 @@ fn build_scene(
         node_index.by_thumb.insert(n.clone(), e);
     }
 
-    graph.edges = summary
-        .edges
-        .iter()
-        .filter_map(|e| Some((*pos.get(&e[0])?, *pos.get(&e[1])?)))
-        .collect();
+    // Edges as a single static LineList mesh — built once, drawn by the
+    // GPU every frame for free (vs. 500k per-frame gizmo line_2d calls).
+    let mut verts: Vec<[f32; 3]> = Vec::with_capacity(summary.edges.len() * 2);
+    for e in &summary.edges {
+        if let (Some(a), Some(b)) = (pos.get(&e[0]), pos.get(&e[1])) {
+            verts.push([a.x, a.y, 0.0]);
+            verts.push([b.x, b.y, 0.0]);
+        }
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::RENDER_WORLD);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, verts);
+    let mesh_handle = meshes.add(mesh);
+    let mat = materials.add(ColorMaterial {
+        color: EDGE_COLOR,
+        ..default()
+    });
+    commands.spawn((
+        Mesh2d(mesh_handle),
+        MeshMaterial2d(mat),
+        Transform::from_xyz(0.0, 0.0, 0.0),
+        EdgeMesh,
+    ));
 
     playback.cursor = 0;
     playback.virtual_ms = 0.0;
@@ -284,12 +304,14 @@ fn build_scene(
     playback.playing = true;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     mut commands: Commands,
     initial: Res<InitialTrace>,
     mut trace: ResMut<Trace>,
     mut node_index: ResMut<NodeIndex>,
-    mut graph: ResMut<Graph>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     mut playback: ResMut<Playback>,
 ) {
     commands.spawn(Camera2d);
@@ -303,7 +325,14 @@ fn setup(
                     "[viz-bevy] loaded {path}: {} nodes, {} edges, {} events",
                     summary.node_count, summary.edge_count, summary.event_count
                 );
-                build_scene(&mut commands, &summary, &mut node_index, &mut graph, &mut playback);
+                build_scene(
+                    &mut commands,
+                    &summary,
+                    &mut node_index,
+                    &mut meshes,
+                    &mut materials,
+                    &mut playback,
+                );
                 trace.summary = Some(summary);
             }
             Err(e) => eprintln!("[viz-bevy] could not load {path}: {e}"),
@@ -312,13 +341,15 @@ fn setup(
 }
 
 /// Receive a completed background run and rebuild the scene.
+#[allow(clippy::too_many_arguments)]
 fn poll_sim(
     bridge: Res<SimBridge>,
     mut commands: Commands,
-    nodes_q: Query<Entity, With<NodeMarker>>,
+    old_q: Query<Entity, Or<(With<NodeMarker>, With<EdgeMesh>)>>,
     mut trace: ResMut<Trace>,
     mut node_index: ResMut<NodeIndex>,
-    mut graph: ResMut<Graph>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     mut playback: ResMut<Playback>,
     mut live: ResMut<LiveRoots>,
     mut ui: ResMut<UiState>,
@@ -328,11 +359,18 @@ fn poll_sim(
     };
     match msg {
         SimMsg::Done(summary) => {
-            for e in &nodes_q {
+            for e in &old_q {
                 commands.entity(e).despawn();
             }
             live.by_node.clear();
-            build_scene(&mut commands, &summary, &mut node_index, &mut graph, &mut playback);
+            build_scene(
+                &mut commands,
+                &summary,
+                &mut node_index,
+                &mut meshes,
+                &mut materials,
+                &mut playback,
+            );
             ui.status = format!(
                 "✓ {} nodes • {} edges • {:?} • 0–{} ms",
                 summary.node_count, summary.edge_count, summary.runner, summary.max_ms
@@ -344,12 +382,6 @@ fn poll_sim(
             ui.status = format!("✗ {e}");
             ui.running = false;
         }
-    }
-}
-
-fn draw_edges(mut gizmos: Gizmos, graph: Res<Graph>) {
-    for (a, b) in &graph.edges {
-        gizmos.line_2d(*a, *b, EDGE_COLOR);
     }
 }
 
