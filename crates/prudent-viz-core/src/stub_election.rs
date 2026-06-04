@@ -19,7 +19,7 @@ pub async fn run(
     nodes: u32,
     top_seed: [u8; 32],
 ) -> DriverOutput {
-    let n = nodes.clamp(3, 50_000) as usize;
+    let n = nodes.clamp(3, 100_000) as usize;
     let advert = Duration::from_millis(100);
     let report = Duration::from_millis(150);
 

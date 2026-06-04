@@ -431,8 +431,8 @@ fn ui_system(
                 ui.selectable_value(&mut ui_state.runner, RunnerKind::Real, "Real (fidelity)");
             });
             let max_nodes = match ui_state.runner {
-                RunnerKind::Real => 300,
-                RunnerKind::Stub => 50_000,
+                RunnerKind::Real => 5_000,
+                RunnerKind::Stub => 100_000,
             };
             if ui_state.nodes > max_nodes {
                 ui_state.nodes = max_nodes;

@@ -20,7 +20,7 @@ pub async fn run(
     nodes: u32,
     top_seed: [u8; 32],
 ) -> DriverOutput {
-    let n = nodes.clamp(3, 300) as usize;
+    let n = nodes.clamp(3, 5_000) as usize;
     let tuning = NodeTuning::default();
     let clock = FixedClock::new(1_700_000_000_000);
     let nonce_rng = Arc::new(Mutex::new(ChaCha20Rng::from_seed(top_seed)));
