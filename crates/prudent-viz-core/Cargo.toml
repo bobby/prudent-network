@@ -11,8 +11,8 @@ publish = false
 # workspace. The main workspace's madsim CI lane builds members with
 # `--cfg madsim`, which swaps prudent-sim/prudent-mesh to madsim-tokio;
 # this crate is a real-tokio consumer and would break under that swap.
-# Keeping it standalone (like viz-app/src-tauri) avoids the conflict.
-# The repo root also lists it under `[workspace] exclude`.
+# Keeping it standalone (like viz-bevy) avoids the conflict. The repo
+# root also lists it under `[workspace] exclude`.
 [workspace]
 
 [lib]

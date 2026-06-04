@@ -2,7 +2,7 @@
 
 A native Bevy (wgpu/Metal) renderer for Prudent mesh simulation scenarios, built to
 scale to 10k+ nodes. It depends on the UI-agnostic engine crate `prudent-viz-core`
-(shared with the capture tool, and — until retired — the Tauri `viz-app`).
+(shared with the headless `prudent-viz-capture` tool).
 
 ## Status
 

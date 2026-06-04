@@ -6,7 +6,6 @@
 
 # Generated visualizer content / build output.
 viz-bevy/traces/
-viz-app/src-tauri/gen/
 
 # Local Claude config (personal, not shared).
 .claude/settings.local.json

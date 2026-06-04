@@ -2,9 +2,8 @@
 //!
 //! Runs a Prudent mesh simulation in-process, taps the per-actor
 //! `TickReport` stream into the canonical `JsonlSink` format, and hands
-//! the resulting event timeline back to a renderer (the Bevy app, the
-//! headless capture tool, or — until it is retired — the Tauri app),
-//! which paces playback by `wall_ms`.
+//! the resulting event timeline back to a renderer (the Bevy app or the
+//! headless capture tool), which paces playback by `wall_ms`.
 //!
 //! Reusing the real `prudent_sim::jsonl_sink::tap_ticks` means a live run
 //! and a saved `.jsonl` trace are byte-identical — one renderer plays
@@ -93,9 +92,9 @@ pub struct DriverOutput {
     pub notes: String,
 }
 
-/// Result handed to a renderer (Tauri command return, Bevy app, or a
-/// captured `.json` trace on disk). `Deserialize` lets the capture tool
-/// write it and the Bevy app read it back into the same type.
+/// Result handed to a renderer (the Bevy app, or a captured `.json` trace
+/// on disk). `Deserialize` lets the capture tool write it and the Bevy
+/// app read it back into the same type.
 #[derive(Serialize, Deserialize)]
 pub struct RunSummary {
     pub id: String,
