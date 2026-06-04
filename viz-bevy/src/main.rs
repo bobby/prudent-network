@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
 use bevy_brp_extras::BrpExtrasPlugin;
@@ -113,6 +114,11 @@ impl Default for SimBridge {
 #[derive(Resource)]
 struct InitialTrace(Option<String>);
 
+/// Whether egui currently wants the pointer (hovering/using the panel), so
+/// the camera pan/zoom system can stand down and not fight the UI.
+#[derive(Resource, Default)]
+struct EguiWantsPointer(bool);
+
 #[derive(Component)]
 struct NodeMarker;
 
@@ -140,12 +146,16 @@ fn main() {
         .init_resource::<Graph>()
         .init_resource::<LiveRoots>()
         .init_resource::<SimBridge>()
+        .init_resource::<EguiWantsPointer>()
         .insert_resource(UiState::default())
         .add_systems(Startup, setup)
         // egui multipass requires the UI system in EguiPrimaryContextPass,
         // not Update (else `available_rect() before Context::run()`).
         .add_systems(EguiPrimaryContextPass, ui_system)
-        .add_systems(Update, (poll_sim, advance_playback, draw_edges))
+        .add_systems(
+            Update,
+            (poll_sim, advance_playback, draw_edges, camera_pan_zoom),
+        )
         .run();
 }
 
@@ -393,6 +403,7 @@ fn ui_system(
     node_index: Res<NodeIndex>,
     mut live: ResMut<LiveRoots>,
     mut sprites: Query<&mut Sprite, With<NodeMarker>>,
+    mut egui_wants: ResMut<EguiWantsPointer>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -516,5 +527,49 @@ fn ui_system(
                 Err(e) => SimMsg::Err(e),
             });
         });
+    }
+
+    egui_wants.0 = ctx.wants_pointer_input() || ctx.is_pointer_over_area();
+}
+
+/// Hand-rolled 2D camera control: left-drag to pan, wheel to zoom. Stands
+/// down while the pointer is over / using the egui panel.
+fn camera_pan_zoom(
+    wants: Res<EguiWantsPointer>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut motion: MessageReader<MouseMotion>,
+    mut cam: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+) {
+    let Ok((mut transform, mut projection)) = cam.single_mut() else {
+        return;
+    };
+    let Projection::Orthographic(ortho) = projection.as_mut() else {
+        return;
+    };
+
+    if wants.0 {
+        wheel.clear();
+        motion.clear();
+        return;
+    }
+
+    // Wheel zoom (scale clamps so you can't lose the graph entirely).
+    for ev in wheel.read() {
+        let step = match ev.unit {
+            MouseScrollUnit::Line => ev.y,
+            MouseScrollUnit::Pixel => ev.y / 50.0,
+        };
+        let factor = (1.0 - step * 0.12).clamp(0.5, 2.0);
+        ortho.scale = (ortho.scale * factor).clamp(0.02, 40.0);
+    }
+
+    // Left-drag pan (screen delta → world units, scaled by zoom).
+    if buttons.pressed(MouseButton::Left) {
+        let delta: Vec2 = motion.read().map(|m| m.delta).sum();
+        transform.translation.x -= delta.x * ortho.scale;
+        transform.translation.y += delta.y * ortho.scale;
+    } else {
+        motion.clear();
     }
 }
