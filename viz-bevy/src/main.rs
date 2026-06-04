@@ -1,20 +1,22 @@
-//! Prudent simulation visualizer — Bevy renderer (P1 vertical slice).
+//! Prudent simulation visualizer — Bevy renderer.
 //!
-//! Loads a captured `RunSummary` trace (from `prudent-viz-capture`), lays
-//! the nodes out by routing-tree depth (concentric rings), and replays the
-//! event timeline — colouring each node by its `elected_root` as the
-//! simulation converges. Edges are drawn as gizmo lines.
+//! Runs scenarios live (via `prudent-viz-core` on a background thread) or
+//! replays a captured trace, lays nodes out by routing-tree depth
+//! (concentric rings), and animates each node's `elected_root` as the
+//! election converges. An egui panel drives scenario/runner/parameters +
+//! playback. BRP (RemotePlugin + bevy_brp_extras) makes it drivable and
+//! screenshottable via bevy_brp_mcp.
 //!
-//! Verify headlessly via the Bevy Remote Protocol (BRP) HTTP server on
-//! `127.0.0.1:15702` (curl, or the bevy_brp_mcp server).
-//!
-//! Usage: `cargo run -- [path/to/trace.json]`  (default: traces/election-200.json)
+//! Usage: `cargo run -- [path/to/trace.json]` (optional initial trace).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
 use bevy_brp_extras::BrpExtrasPlugin;
+use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
+use crossbeam_channel::{Receiver, Sender};
+use prudent_viz_core::{catalog, RunSummary, RunnerKind};
 
 const NODE_UNELECTED: Color = Color::srgb(0.28, 0.33, 0.40);
 const EDGE_COLOR: Color = Color::srgba(0.15, 0.20, 0.30, 0.5);
@@ -22,9 +24,9 @@ const LAYOUT_RADIUS: f32 = 360.0;
 
 // ---- Resources ----
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 struct Trace {
-    summary: prudent_viz_core::RunSummary,
+    summary: Option<RunSummary>,
 }
 
 #[derive(Resource)]
@@ -33,6 +35,7 @@ struct Playback {
     cursor: usize,
     playing: bool,
     speed: f32,
+    max_ms: f64,
 }
 
 impl Default for Playback {
@@ -40,8 +43,9 @@ impl Default for Playback {
         Self {
             virtual_ms: 0.0,
             cursor: 0,
-            playing: true,
+            playing: false,
             speed: 1.0,
+            max_ms: 1.0,
         }
     }
 }
@@ -51,27 +55,69 @@ struct NodeIndex {
     by_thumb: HashMap<String, Entity>,
 }
 
-/// Precomputed edge geometry for gizmo drawing.
 #[derive(Resource, Default)]
 struct Graph {
     edges: Vec<(Vec2, Vec2)>,
 }
 
+/// Live per-node elected root, for the convergence readout.
+#[derive(Resource, Default)]
+struct LiveRoots {
+    by_node: HashMap<String, String>,
+}
+
+/// egui-bound control state.
+#[derive(Resource)]
+struct UiState {
+    scenario: String,
+    nodes: u32,
+    seed_hex: String,
+    runner: RunnerKind,
+    running: bool,
+    status: String,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            scenario: "election".to_string(),
+            nodes: 2000,
+            seed_hex: "2a".to_string(),
+            runner: RunnerKind::Stub,
+            running: false,
+            status: "Pick parameters and Run.".to_string(),
+        }
+    }
+}
+
+enum SimMsg {
+    Done(Box<RunSummary>),
+    Err(String),
+}
+
+/// Send+Sync channel from the background sim thread into the ECS.
+#[derive(Resource)]
+struct SimBridge {
+    tx: Sender<SimMsg>,
+    rx: Receiver<SimMsg>,
+}
+
+impl Default for SimBridge {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self { tx, rx }
+    }
+}
+
+/// Optional initial trace path passed on the command line.
+#[derive(Resource)]
+struct InitialTrace(Option<String>);
+
 #[derive(Component)]
 struct NodeMarker;
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "traces/election-200.json".to_string());
-    let bytes = std::fs::read(&path)
-        .unwrap_or_else(|e| panic!("failed to read trace {path}: {e}"));
-    let summary: prudent_viz_core::RunSummary =
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("failed to parse trace: {e}"));
-    eprintln!(
-        "[viz-bevy] loaded {}: {} nodes, {} edges, {} events, span 0–{} ms",
-        path, summary.node_count, summary.edge_count, summary.event_count, summary.max_ms
-    );
+    let initial = std::env::args().nth(1);
 
     App::new()
         .add_plugins(
@@ -84,21 +130,26 @@ fn main() {
                 ..default()
             }),
         )
-        // Bundles RemotePlugin + RemoteHttpPlugin (BRP on 15702) plus the
-        // bevy_brp_extras methods (screenshot/input/shutdown) the MCP uses.
         .add_plugins(BrpExtrasPlugin)
+        .add_plugins(EguiPlugin::default())
         .insert_resource(ClearColor(Color::srgb(0.06, 0.09, 0.16)))
-        .insert_resource(Trace { summary })
+        .insert_resource(InitialTrace(initial))
+        .init_resource::<Trace>()
         .insert_resource(Playback::default())
         .init_resource::<NodeIndex>()
         .init_resource::<Graph>()
+        .init_resource::<LiveRoots>()
+        .init_resource::<SimBridge>()
+        .insert_resource(UiState::default())
         .add_systems(Startup, setup)
-        .add_systems(Update, (advance_playback, draw_edges))
+        // egui multipass requires the UI system in EguiPrimaryContextPass,
+        // not Update (else `available_rect() before Context::run()`).
+        .add_systems(EguiPrimaryContextPass, ui_system)
+        .add_systems(Update, (poll_sim, advance_playback, draw_edges))
         .run();
 }
 
-/// Deterministic colour from an `elected_root` thumbprint (mirrors the
-/// SVG renderer's hue hash so the two are visually comparable).
+/// Deterministic colour from an `elected_root` thumbprint.
 fn root_color(root: &str) -> Color {
     let mut h: u32 = 0;
     for b in root.bytes().take(6) {
@@ -107,15 +158,29 @@ fn root_color(root: &str) -> Color {
     Color::hsl(h as f32, 0.65, 0.52)
 }
 
-/// Build the node set, a final parent map, and concentric-ring positions.
-fn compute_layout(summary: &prudent_viz_core::RunSummary) -> (Vec<String>, HashMap<String, Vec2>) {
-    // Node set: every edge endpoint, plus any node that reports a tick.
+fn parse_seed_hex(s: &str) -> [u8; 32] {
+    let s = s.trim().trim_start_matches("0x");
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    let mut bi = 0;
+    let bytes = s.as_bytes();
+    while i + 1 < bytes.len() + 1 && i + 2 <= s.len() && bi < 32 {
+        if let Ok(b) = u8::from_str_radix(&s[i..i + 2], 16) {
+            out[bi] = b;
+            bi += 1;
+        }
+        i += 2;
+    }
+    out
+}
+
+/// Node set + concentric-ring positions from the routing tree.
+fn compute_layout(summary: &RunSummary) -> (Vec<String>, HashMap<String, Vec2>) {
     let mut nodes: BTreeSet<String> = BTreeSet::new();
     for e in &summary.edges {
         nodes.insert(e[0].clone());
         nodes.insert(e[1].clone());
     }
-    // Final parent per node, taken from the last tick_report we see.
     let mut parent: HashMap<String, String> = HashMap::new();
     for ev in &summary.events {
         if ev.get("kind").and_then(|v| v.as_str()) == Some("tick_report") {
@@ -129,8 +194,6 @@ fn compute_layout(summary: &prudent_viz_core::RunSummary) -> (Vec<String>, HashM
     }
     let nodes: Vec<String> = nodes.into_iter().collect();
 
-    // Depth = steps to a self-parent (root) following the parent chain,
-    // capped to break cycles / missing links.
     let depth_of = |start: &str| -> u32 {
         let mut cur = start.to_string();
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -149,7 +212,6 @@ fn compute_layout(summary: &prudent_viz_core::RunSummary) -> (Vec<String>, HashM
     let depths: HashMap<String, u32> = nodes.iter().map(|n| (n.clone(), depth_of(n))).collect();
     let max_depth = depths.values().copied().max().unwrap_or(0).max(1);
 
-    // Place each depth level on its own concentric ring.
     let mut by_depth: HashMap<u32, Vec<&String>> = HashMap::new();
     for n in &nodes {
         by_depth.entry(depths[n]).or_default().push(n);
@@ -171,17 +233,19 @@ fn compute_layout(summary: &prudent_viz_core::RunSummary) -> (Vec<String>, HashM
     (nodes, pos)
 }
 
-fn setup(
-    mut commands: Commands,
-    trace: Res<Trace>,
-    mut node_index: ResMut<NodeIndex>,
-    mut graph: ResMut<Graph>,
+/// Build (or rebuild) the node entities + edge geometry for a summary.
+/// Caller must despawn existing `NodeMarker` entities first.
+fn build_scene(
+    commands: &mut Commands,
+    summary: &RunSummary,
+    node_index: &mut NodeIndex,
+    graph: &mut Graph,
+    playback: &mut Playback,
 ) {
-    commands.spawn(Camera2d);
+    let (nodes, pos) = compute_layout(summary);
+    let node_size = (480.0 / (nodes.len().max(1) as f32).sqrt()).clamp(3.0, 16.0);
 
-    let (nodes, pos) = compute_layout(&trace.summary);
-    let node_size = (480.0 / (nodes.len().max(1) as f32).sqrt()).clamp(4.0, 16.0);
-
+    node_index.by_thumb.clear();
     for n in &nodes {
         let p = pos.get(n).copied().unwrap_or(Vec2::ZERO);
         let e = commands
@@ -198,22 +262,79 @@ fn setup(
         node_index.by_thumb.insert(n.clone(), e);
     }
 
-    graph.edges = trace
-        .summary
+    graph.edges = summary
         .edges
         .iter()
-        .filter_map(|e| {
-            let a = pos.get(&e[0])?;
-            let b = pos.get(&e[1])?;
-            Some((*a, *b))
-        })
+        .filter_map(|e| Some((*pos.get(&e[0])?, *pos.get(&e[1])?)))
         .collect();
 
-    eprintln!(
-        "[viz-bevy] spawned {} node entities, {} edges, node_size={node_size:.1}",
-        nodes.len(),
-        graph.edges.len()
-    );
+    playback.cursor = 0;
+    playback.virtual_ms = 0.0;
+    playback.max_ms = summary.max_ms.max(1) as f64;
+    playback.playing = true;
+}
+
+fn setup(
+    mut commands: Commands,
+    initial: Res<InitialTrace>,
+    mut trace: ResMut<Trace>,
+    mut node_index: ResMut<NodeIndex>,
+    mut graph: ResMut<Graph>,
+    mut playback: ResMut<Playback>,
+) {
+    commands.spawn(Camera2d);
+
+    if let Some(path) = &initial.0 {
+        match std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| {
+            serde_json::from_slice::<RunSummary>(&b).map_err(|e| e.to_string())
+        }) {
+            Ok(summary) => {
+                eprintln!(
+                    "[viz-bevy] loaded {path}: {} nodes, {} edges, {} events",
+                    summary.node_count, summary.edge_count, summary.event_count
+                );
+                build_scene(&mut commands, &summary, &mut node_index, &mut graph, &mut playback);
+                trace.summary = Some(summary);
+            }
+            Err(e) => eprintln!("[viz-bevy] could not load {path}: {e}"),
+        }
+    }
+}
+
+/// Receive a completed background run and rebuild the scene.
+fn poll_sim(
+    bridge: Res<SimBridge>,
+    mut commands: Commands,
+    nodes_q: Query<Entity, With<NodeMarker>>,
+    mut trace: ResMut<Trace>,
+    mut node_index: ResMut<NodeIndex>,
+    mut graph: ResMut<Graph>,
+    mut playback: ResMut<Playback>,
+    mut live: ResMut<LiveRoots>,
+    mut ui: ResMut<UiState>,
+) {
+    let Ok(msg) = bridge.rx.try_recv() else {
+        return;
+    };
+    match msg {
+        SimMsg::Done(summary) => {
+            for e in &nodes_q {
+                commands.entity(e).despawn();
+            }
+            live.by_node.clear();
+            build_scene(&mut commands, &summary, &mut node_index, &mut graph, &mut playback);
+            ui.status = format!(
+                "✓ {} nodes • {} edges • {:?} • 0–{} ms",
+                summary.node_count, summary.edge_count, summary.runner, summary.max_ms
+            );
+            ui.running = false;
+            trace.summary = Some(*summary);
+        }
+        SimMsg::Err(e) => {
+            ui.status = format!("✗ {e}");
+            ui.running = false;
+        }
+    }
 }
 
 fn draw_edges(mut gizmos: Gizmos, graph: Res<Graph>) {
@@ -227,12 +348,16 @@ fn advance_playback(
     mut playback: ResMut<Playback>,
     trace: Res<Trace>,
     node_index: Res<NodeIndex>,
+    mut live: ResMut<LiveRoots>,
     mut sprites: Query<&mut Sprite, With<NodeMarker>>,
 ) {
+    let Some(summary) = trace.summary.as_ref() else {
+        return;
+    };
     if playback.playing {
         playback.virtual_ms += (time.delta_secs() * playback.speed) as f64 * 1000.0;
     }
-    let events = &trace.summary.events;
+    let events = &summary.events;
     while playback.cursor < events.len() {
         let ev = &events[playback.cursor];
         let wall = ev.get("wall_ms").and_then(|v| v.as_u64()).unwrap_or(0) as f64;
@@ -241,14 +366,14 @@ fn advance_playback(
         }
         if ev.get("kind").and_then(|v| v.as_str()) == Some("tick_report") {
             if let Some(thumb) = ev.get("self_thumb").and_then(|v| v.as_str()) {
+                let root = ev.get("elected_root").and_then(|v| v.as_str());
                 if let Some(&entity) = node_index.by_thumb.get(thumb) {
                     if let Ok(mut sprite) = sprites.get_mut(entity) {
-                        sprite.color = ev
-                            .get("elected_root")
-                            .and_then(|v| v.as_str())
-                            .map(root_color)
-                            .unwrap_or(NODE_UNELECTED);
+                        sprite.color = root.map(root_color).unwrap_or(NODE_UNELECTED);
                     }
+                }
+                if let Some(r) = root {
+                    live.by_node.insert(thumb.to_string(), r.to_string());
                 }
             }
         }
@@ -256,5 +381,140 @@ fn advance_playback(
     }
     if playback.cursor >= events.len() {
         playback.playing = false;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ui_system(
+    mut contexts: EguiContexts,
+    mut ui_state: ResMut<UiState>,
+    mut playback: ResMut<Playback>,
+    bridge: Res<SimBridge>,
+    node_index: Res<NodeIndex>,
+    mut live: ResMut<LiveRoots>,
+    mut sprites: Query<&mut Sprite, With<NodeMarker>>,
+) {
+    let Ok(ctx) = contexts.ctx_mut() else {
+        return;
+    };
+
+    let mut run_clicked = false;
+    let mut reset_clicked = false;
+
+    egui::Window::new("Prudent — controls")
+        .default_width(280.0)
+        .show(ctx, |ui| {
+            ui.heading("Scenario");
+            egui::ComboBox::from_id_salt("scenario")
+                .selected_text(ui_state.scenario.clone())
+                .show_ui(ui, |ui| {
+                    for s in catalog().into_iter().filter(|s| s.implemented) {
+                        ui.selectable_value(&mut ui_state.scenario, s.id.to_string(), s.title);
+                    }
+                });
+
+            ui.add_space(6.0);
+            ui.label("Runner");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut ui_state.runner, RunnerKind::Stub, "Stub (scale)");
+                ui.selectable_value(&mut ui_state.runner, RunnerKind::Real, "Real (fidelity)");
+            });
+            let max_nodes = match ui_state.runner {
+                RunnerKind::Real => 300,
+                RunnerKind::Stub => 50_000,
+            };
+            if ui_state.nodes > max_nodes {
+                ui_state.nodes = max_nodes;
+            }
+            ui.add(
+                egui::Slider::new(&mut ui_state.nodes, 3..=max_nodes)
+                    .text("nodes")
+                    .logarithmic(true),
+            );
+            ui.horizontal(|ui| {
+                ui.label("seed");
+                ui.text_edit_singleline(&mut ui_state.seed_hex);
+            });
+
+            ui.add_space(4.0);
+            if ui
+                .add_enabled(!ui_state.running, egui::Button::new("▶  Run scenario"))
+                .clicked()
+            {
+                run_clicked = true;
+            }
+            ui.label(&ui_state.status);
+
+            ui.separator();
+            ui.heading("Playback");
+            ui.horizontal(|ui| {
+                if ui.button(if playback.playing { "⏸" } else { "▶" }).clicked() {
+                    playback.playing = !playback.playing;
+                }
+                if ui.button("⟲ reset").clicked() {
+                    reset_clicked = true;
+                }
+            });
+            let max_ms = playback.max_ms;
+            ui.add(egui::Slider::new(&mut playback.virtual_ms, 0.0..=max_ms).text("ms"));
+            ui.add(egui::Slider::new(&mut playback.speed, 0.1..=20.0).text("speed×"));
+
+            // Convergence readout.
+            let total = node_index.by_thumb.len();
+            if total > 0 {
+                let distinct: HashSet<&String> = live.by_node.values().collect();
+                let elected = live.by_node.len();
+                if distinct.len() == 1 && elected == total {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(34, 197, 94),
+                        format!("✓ converged — 1 root, all {total} nodes"),
+                    );
+                } else {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(249, 115, 22),
+                        format!(
+                            "{} distinct root(s) • {elected}/{total} elected",
+                            distinct.len()
+                        ),
+                    );
+                }
+            }
+        });
+
+    if reset_clicked {
+        playback.cursor = 0;
+        playback.virtual_ms = 0.0;
+        playback.playing = false;
+        live.by_node.clear();
+        for mut sprite in &mut sprites {
+            sprite.color = NODE_UNELECTED;
+        }
+    }
+
+    if run_clicked {
+        ui_state.running = true;
+        ui_state.status = "running…".to_string();
+        let tx = bridge.tx.clone();
+        let scenario = ui_state.scenario.clone();
+        let nodes = ui_state.nodes;
+        let seed = parse_seed_hex(&ui_state.seed_hex);
+        let runner = ui_state.runner;
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(SimMsg::Err(format!("tokio runtime: {e}")));
+                    return;
+                }
+            };
+            let res = rt.block_on(prudent_viz_core::run(&scenario, nodes, seed, runner));
+            let _ = tx.send(match res {
+                Ok(s) => SimMsg::Done(Box::new(s)),
+                Err(e) => SimMsg::Err(e),
+            });
+        });
     }
 }

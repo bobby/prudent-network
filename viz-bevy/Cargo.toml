@@ -24,10 +24,19 @@ bevy_brp_extras = "0.19"
 # not track Bevy's (bevy_pancam 0.18 pulls bevy 0.16). Pin the correct
 # bevy-0.18-compatible release, or hand-roll a pan/zoom system, in P2/P3.
 
-# The UI-agnostic scenario engine — used here for its `RunSummary` type
-# (trace deserialization). Live runs (P2) will call its `run`/streaming API.
+# In-app control panel (immediate-mode GUI). Version paired with Bevy 0.18.
+bevy_egui = "0.39"
+
+# The UI-agnostic scenario engine — `RunSummary` type for traces + `run`
+# for live in-app runs.
 prudent-viz-core = { path = "../crates/prudent-viz-core" }
 serde_json = "1"
+# Live runs execute the (tokio-based) engine on a dedicated thread; this
+# crate builds the runtime there and pipes results back into the ECS.
+tokio = { version = "1", features = ["rt-multi-thread"] }
+# Send+Sync channel for thread → ECS (std mpsc's Receiver isn't Sync, so
+# it can't be a Bevy Resource).
+crossbeam-channel = "0.5"
 
 # A bevy app benefits from optimized deps even in dev builds.
 [profile.dev.package."*"]
