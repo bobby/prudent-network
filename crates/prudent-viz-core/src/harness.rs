@@ -113,6 +113,24 @@ pub fn spawn_node(
     Node { actor, thumb }
 }
 
+/// Derive a stub node's thumbprint from `(top_seed, idx)`. Uses the FULL
+/// 32-bit index (four seed bytes) so identities stay distinct up to 2^32
+/// nodes — folding only the low 16 bits collided past 65_536.
+fn stub_thumb(top_seed: [u8; 32], idx: u32) -> PubkeyThumbprint {
+    use rand_chacha::rand_core::RngCore as _;
+    let mut seed = top_seed;
+    let ib = idx.to_le_bytes();
+    seed[0] ^= ib[0];
+    seed[1] ^= ib[1];
+    seed[2] ^= ib[2];
+    seed[3] ^= ib[3];
+    seed[4] ^= 0x5B; // distinguish stub keyspace (separate from the index bytes)
+    let mut rng = ChaCha20Rng::from_seed(seed);
+    let mut tb = [0u8; 32];
+    rng.fill_bytes(&mut tb);
+    PubkeyThumbprint(tb)
+}
+
 /// Spawn one cheap `StubTreeRunner` node. No PQ keygen — the thumbprint
 /// is derived deterministically from `(top_seed, idx)` via ChaCha, so
 /// 10k+ nodes spawn in well under a second.
@@ -123,15 +141,7 @@ pub fn spawn_stub_node(
     report_interval: Duration,
     aggregator_tx: mpsc::Sender<TickReport<StubTreeSnapshot>>,
 ) -> Node<StubTreeRunner> {
-    use rand_chacha::rand_core::RngCore as _;
-    let mut seed = top_seed;
-    seed[0] ^= (idx & 0xFF) as u8;
-    seed[1] ^= ((idx >> 8) & 0xFF) as u8;
-    seed[2] = 0x5B; // distinguish stub keyspace
-    let mut rng = ChaCha20Rng::from_seed(seed);
-    let mut tb = [0u8; 32];
-    rng.fill_bytes(&mut tb);
-    let thumb = PubkeyThumbprint(tb);
+    let thumb = stub_thumb(top_seed, idx);
     let cfg = StubTreeRunnerConfig { advert_interval };
     let mut actor_cfg = NodeActorConfig::<StubTreeRunner>::for_test(thumb, cfg);
     actor_cfg.mailbox_capacity = 4096;
@@ -258,5 +268,20 @@ where
         node_thumbs,
         edges,
         notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stub_thumb;
+    use std::collections::HashSet;
+
+    /// Regression: stub identities must stay distinct past 65_536 — the
+    /// 16-bit-index derivation collided there, corrupting 100k runs.
+    #[test]
+    fn stub_thumbs_distinct_to_100k() {
+        let seed = [0u8; 32];
+        let set: HashSet<_> = (0..100_000u32).map(|i| stub_thumb(seed, i)).collect();
+        assert_eq!(set.len(), 100_000, "stub thumbprints collided");
     }
 }
