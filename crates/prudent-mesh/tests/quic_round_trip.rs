@@ -3,7 +3,10 @@
 //! Two `PeerEndpoint`s on `127.0.0.1` ephemeral ports complete a real
 //! hybrid TLS 1.3 handshake (X25519MLKEM768 KEX, hybrid Ed25519+
 //! ML-DSA-44 self-signed cert with full L15 binding verify) and
-//! exchange framed inter-peer datagrams over QUIC datagrams.
+//! exchange framed inter-peer frames: control frames (RootAnnouncement,
+//! PeerAdvertisement) over QUIC uni streams and Data over a QUIC
+//! datagram (ADR-0076 — control frames carry hybrid PQ signatures that
+//! exceed the datagram MTU, so they ride reliable streams).
 //!
 //! Discipline:
 //! - L4 — handshake fails when the client offers ONLY classical
@@ -62,17 +65,29 @@ async fn quic_round_trip_with_hybrid_handshake() {
 
     let server_addr = server_endpoint.local_addr().unwrap();
 
-    // Server accept-loop task.
+    // Server accept-loop task. Control frames (RootAnnouncement,
+    // PeerAdvertisement) arrive over uni streams and Data over a
+    // datagram (ADR-0076), so drain BOTH carriers until all three are
+    // in. Cross-carrier arrival order is nondeterministic.
     let server_task = tokio::spawn(async move {
         let conn = accept(&server_endpoint)
             .await
             .expect("accept ok")
             .expect("incoming present");
-        // Receive 3 frames: one of each tag.
         let mut frames = Vec::new();
-        for _ in 0..3 {
-            let frame = conn.recv_frame().await.unwrap().expect("frame present");
-            frames.push(frame);
+        while frames.len() < 3 {
+            tokio::select! {
+                datagram = conn.recv_frame() => {
+                    if let Some(f) = datagram.unwrap() {
+                        frames.push(f);
+                    }
+                }
+                accepted = conn.accept_control_stream() => {
+                    if let Some(mut stream) = accepted.unwrap() {
+                        frames.push(conn.read_control_frame(&mut stream).await.unwrap());
+                    }
+                }
+            }
         }
         (server_endpoint, conn, frames)
     });
@@ -104,12 +119,33 @@ async fn quic_round_trip_with_hybrid_handshake() {
             .expect("server task didn't panic");
 
     assert_eq!(frames.len(), 3);
-    assert_eq!(frames[0].kind(), FrameKind::RootAnnouncement);
-    assert_eq!(frames[0].body(), &root_envelope[..]);
-    assert_eq!(frames[1].kind(), FrameKind::PeerAdvertisement);
-    assert_eq!(frames[1].body(), &peer_envelope[..]);
-    assert_eq!(frames[2].kind(), FrameKind::Data);
-    assert_eq!(frames[2].body(), &ipv6[..]);
+    // Match by kind, not arrival index — the two carriers (stream +
+    // datagram) deliver in nondeterministic relative order.
+    let find = |k: FrameKind| {
+        frames
+            .iter()
+            .find(|f| f.kind() == k)
+            .unwrap_or_else(|| panic!("missing {k:?} frame"))
+    };
+    assert_eq!(find(FrameKind::RootAnnouncement).body(), &root_envelope[..]);
+    assert_eq!(
+        find(FrameKind::PeerAdvertisement).body(),
+        &peer_envelope[..]
+    );
+    assert_eq!(find(FrameKind::Data).body(), &ipv6[..]);
+
+    // Control-frame sends are spawned (ADR-0076), so their per-FrameKind
+    // sent counters bump asynchronously after the uni-stream finishes.
+    // Poll briefly rather than racing the spawn. Data is a synchronous
+    // datagram send, so its counter is already set.
+    for _ in 0..200 {
+        if client_metrics.inter_peer_frame_sent_total(FrameKind::RootAnnouncement) == 1
+            && client_metrics.inter_peer_frame_sent_total(FrameKind::PeerAdvertisement) == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // Positive counters.
     assert_eq!(client_metrics.quic_handshakes_succeeded_total(), 1);
@@ -149,6 +185,8 @@ async fn quic_round_trip_with_hybrid_handshake() {
     assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
     assert_eq!(client_metrics.quic_datagram_send_failed_total(), 0);
     assert_eq!(server_metrics.quic_datagram_send_failed_total(), 0);
+    assert_eq!(client_metrics.quic_stream_send_failed_total(), 0);
+    assert_eq!(server_metrics.quic_stream_send_failed_total(), 0);
 }
 
 /// Two peers built from the same `long_term_seed` would produce two

@@ -254,27 +254,32 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
         .send_aem_pinsketch(b"pinsketch-body")
         .expect("send pinsketch ok");
 
-    // Expect the two Frame events in send order.
-    match next_event(&mut mailbox_rx).await {
-        TransportEvent::Frame { from, frame } => {
-            assert_eq!(from, client_thumb);
-            match frame {
-                RoutingFrame::RevMut(b) => assert_eq!(b.as_ref(), b"rev-body"),
-                other => panic!("expected RevMut, got {other:?}"),
+    // Expect the two Frame events. Control frames each ride their own
+    // independently-spawned uni stream (ADR-0076), so arrival order is
+    // nondeterministic — collect both and assert the set, not the order.
+    let mut got_revmut = false;
+    let mut got_pinsketch = false;
+    for _ in 0..2 {
+        match next_event(&mut mailbox_rx).await {
+            TransportEvent::Frame { from, frame } => {
+                assert_eq!(from, client_thumb);
+                match frame {
+                    RoutingFrame::RevMut(b) => {
+                        assert_eq!(b.as_ref(), b"rev-body");
+                        got_revmut = true;
+                    }
+                    RoutingFrame::AemPinSketch(b) => {
+                        assert_eq!(b.as_ref(), b"pinsketch-body");
+                        got_pinsketch = true;
+                    }
+                    other => panic!("expected RevMut or AemPinSketch, got {other:?}"),
+                }
             }
+            other => panic!("expected Frame, got {other:?}"),
         }
-        other => panic!("expected Frame(RevMut), got {other:?}"),
     }
-    match next_event(&mut mailbox_rx).await {
-        TransportEvent::Frame { from, frame } => {
-            assert_eq!(from, client_thumb);
-            match frame {
-                RoutingFrame::AemPinSketch(b) => assert_eq!(b.as_ref(), b"pinsketch-body"),
-                other => panic!("expected AemPinSketch, got {other:?}"),
-            }
-        }
-        other => panic!("expected Frame(AemPinSketch), got {other:?}"),
-    }
+    assert!(got_revmut, "received the RevMut frame");
+    assert!(got_pinsketch, "received the AemPinSketch frame");
 
     // 3. Client closes its connection. The server's inbound task
     //    detects the close and emits PeerDown.

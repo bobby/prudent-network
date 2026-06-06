@@ -38,11 +38,26 @@ use prudent_core::address::Ipv6Address;
 
 use crate::tun::device::{TunDevice, TunError, MAX_TUN_PACKET_LEN};
 
-/// Host prefix length assigned to the mesh TUN interface. `MESH_ROUTING
-/// §2.1` gives a `/48` per network with the IID consuming the low 80
-/// bits; `/64` is the conventional host prefix the routing layer
-/// expects on the interface.
-const MESH_TUN_PREFIX_LEN: u8 = 64;
+/// Prefix length the mesh address is assigned with on the TUN
+/// interface. `MESH_ROUTING §2.1` gives a `/48` per network (the
+/// `fd` + 5-byte `network_gid`), with the per-member IID consuming the
+/// low 80 bits.
+///
+/// We assign the member address with the **network `/48`** (not a host
+/// `/64`) deliberately: that single assignment installs the connected
+/// route `fd<gid>::/48 dev tun0`, which is the covering route the kernel
+/// needs to send traffic for *every* peer's address (each peer sits in
+/// its own `/64` within the shared `/48`) into the TUN, where the daemon
+/// forwards it via the tree/next-hop tables. The node's own address is
+/// still a local `/128` (the kernel's local table delivers it up the
+/// stack), so self-traffic isn't looped.
+///
+/// Without this the kernel only had the member's own `/64` connected
+/// route, so `ping6 <peer-overlay-addr>` failed with `Network
+/// unreachable` *before the packet ever reached the daemon* — the H1
+/// hardware bench surfaced exactly this once QUIC peering + tree routing
+/// were otherwise converging.
+const MESH_TUN_PREFIX_LEN: u8 = 48;
 
 /// Production TUN device wrapping `tun_rs::AsyncDevice`.
 ///

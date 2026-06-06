@@ -1,9 +1,9 @@
 # ADR-0051 — `quinn` glue + `PeerTransport` for inter-peer QUIC (Phase 2C.4)
 
-**Status:** Accepted
+**Status:** Accepted — *carrier amended by ADR-0076 (control frames moved datagram→uni stream after the H1 bench `SendDatagram(TooLarge)` finding; data plane stays datagrams)*
 **Date:** 2026-05-22
 **Deciders:** Bobby Calderwood (Evident Systems)
-**Related:** ADR-0047 (Yggdrasil-class IP overlay), ADR-0048 (inter-peer datagram framing), ADR-0049 (hybrid TLS KEX config), ADR-0050 (hybrid TLS cert + verifier); `MESH_ROUTING.md §4.1` (inter-peer QUIC link); lessons **L7** (size caps — inherited from framing module + quinn's own datagram negotiation), **L11** (discriminated outcomes), **L26** (no internal non-determinism in madsim-tested code), **L27** (negative invariants in tests)
+**Related:** ADR-0047 (Yggdrasil-class IP overlay), ADR-0048 (inter-peer datagram framing), ADR-0049 (hybrid TLS KEX config), ADR-0050 (hybrid TLS cert + verifier), ADR-0076 (control-frame carrier amendment); `MESH_ROUTING.md §4.1` (inter-peer QUIC link); lessons **L7** (size caps — inherited from framing module + quinn's own datagram negotiation), **L11** (discriminated outcomes), **L26** (no internal non-determinism in madsim-tested code), **L27** (negative invariants in tests), **L29** (PQ-signed control frames ride streams, not datagrams)
 
 ## Context
 

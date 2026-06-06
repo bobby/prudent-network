@@ -55,6 +55,26 @@ pub enum QuicError {
     #[error("send_datagram error: {0}")]
     SendDatagram(#[from] quinn::SendDatagramError),
 
+    /// `SendStream::write_all` on a control-frame uni stream failed
+    /// (peer reset the stream, connection closed underneath, etc.).
+    /// Control frames (hybrid-signed RootAnnouncement / PeerAdvertisement
+    /// and the AEM / RevocationMutation bodies) ride reliable uni
+    /// streams rather than datagrams because their ML-DSA signatures
+    /// exceed the QUIC DATAGRAM size on real (≤1500-MTU) links.
+    #[error("uni-stream write error: {0}")]
+    StreamWrite(#[from] quinn::WriteError),
+
+    /// `SendStream::finish` on a control-frame uni stream failed
+    /// because the stream was already closed / reset.
+    #[error("uni-stream finish on closed stream: {0}")]
+    StreamClosed(#[from] quinn::ClosedStream),
+
+    /// `RecvStream::read_to_end` on an inbound control-frame uni stream
+    /// failed — peer reset mid-frame, exceeded the
+    /// `MAX_CONTROL_FRAME_BYTES` cap (L7), or the connection dropped.
+    #[error("uni-stream read error: {0}")]
+    StreamRead(#[from] quinn::ReadToEndError),
+
     /// `framing::decode_frame` rejected an inbound datagram.
     /// Operator logs the variant; the counter side bumps
     /// `inter_peer_frame_decode_failed_total` /

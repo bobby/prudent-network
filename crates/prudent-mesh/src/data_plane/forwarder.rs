@@ -109,9 +109,29 @@ where
     F: FnMut(ReceivedFrame) + Send + 'static,
 {
     loop {
-        let frame = match connection.recv_frame().await? {
-            Some(f) => f,
-            None => return Ok(()), // peer closed cleanly
+        // Two QUIC carriers feed the same frame handler (ADR-0051 +
+        // the stream-carrier fix): data-plane IPv6 packets arrive as
+        // datagrams; hybrid-signed control frames (too large for a
+        // datagram on a real link) arrive as uni streams.
+        //
+        // Cancel-safety: `read_datagram` and `accept_uni` are both
+        // cancel-safe to drop, so whichever loses the `select!` is
+        // discarded cleanly. The uni-stream READ happens in the arm
+        // *body* (after `accept_control_stream` wins), NOT as a select
+        // await point — otherwise a concurrently-ready datagram could
+        // cancel an in-progress stream read and silently lose a frame.
+        let frame = tokio::select! {
+            datagram = connection.recv_frame() => match datagram? {
+                Some(f) => f,
+                None => return Ok(()), // peer closed cleanly
+            },
+            accepted = connection.accept_control_stream() => {
+                let mut stream = match accepted? {
+                    Some(s) => s,
+                    None => return Ok(()), // peer closed cleanly
+                };
+                connection.read_control_frame(&mut stream).await?
+            }
         };
 
         match frame {

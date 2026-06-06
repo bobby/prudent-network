@@ -190,6 +190,7 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "quic_handshakes_succeeded_total" => m.quic_handshakes_succeeded_total(),
         "quic_handshakes_failed_total" => m.quic_handshakes_failed_total(),
         "quic_datagram_send_failed_total" => m.quic_datagram_send_failed_total(),
+        "quic_stream_send_failed_total" => m.quic_stream_send_failed_total(),
         // Inter-peer frames (per FrameKind)
         "inter_peer_frame_root_announcement_received_total" => {
             m.inter_peer_frame_received_total(FrameKind::RootAnnouncement)
@@ -279,6 +280,7 @@ const COUNTER_NAMES: &[&str] = &[
     "quic_handshakes_succeeded_total",
     "quic_handshakes_failed_total",
     "quic_datagram_send_failed_total",
+    "quic_stream_send_failed_total",
     "inter_peer_frame_root_announcement_received_total",
     "inter_peer_frame_root_announcement_sent_total",
     "inter_peer_frame_peer_advertisement_received_total",

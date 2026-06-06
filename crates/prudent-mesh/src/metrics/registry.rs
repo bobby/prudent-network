@@ -258,6 +258,15 @@ pub struct MeshMetrics {
     /// the send: datagram too large for negotiated max, connection
     /// closed, etc.). Discriminated cause is in error logs per L11.
     quic_datagram_send_failed: AtomicU64,
+    /// Uni-stream control-frame send failures — `open_uni` /
+    /// `write_all` / `finish` errors when shipping a hybrid-signed
+    /// control frame (RootAnnouncement / PeerAdvertisement / AEM /
+    /// RevocationMutation) over its reliable QUIC uni stream. Distinct
+    /// from `quic_datagram_send_failed` (the data-plane carrier) so an
+    /// operator can tell a control-plane transport fault from a
+    /// data-plane one (L28). The per-FrameKind
+    /// `inter_peer_frame_*_send_failed_total` also bumps alongside.
+    quic_stream_send_failed: AtomicU64,
 
     /// `quinn::Endpoint::rebind` calls — i.e., local-side path
     /// changes (operator-driven socket swap, IP change, etc.). The
@@ -777,6 +786,10 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_quic_stream_send_failed(&self) {
+        self.quic_stream_send_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_inter_peer_frame_received(&self, kind: FrameKind) {
         let counter = match kind {
             FrameKind::RootAnnouncement => &self.inter_peer_frame_root_announcement_received,
@@ -1004,6 +1017,9 @@ impl MeshMetrics {
     }
     pub fn quic_datagram_send_failed_total(&self) -> u64 {
         self.quic_datagram_send_failed.load(Ordering::Relaxed)
+    }
+    pub fn quic_stream_send_failed_total(&self) -> u64 {
+        self.quic_stream_send_failed.load(Ordering::Relaxed)
     }
     pub fn quic_handshakes_failed_total(&self) -> u64 {
         self.quic_handshakes_failed.load(Ordering::Relaxed)

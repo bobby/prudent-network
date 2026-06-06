@@ -233,8 +233,14 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "quic_datagram_send_failed_total",
-        "send_datagram failures on established connections (datagram too large, connection closed, etc.; discriminated cause in error logs).",
+        "send_datagram failures on established connections (datagram too large, connection closed, etc.; discriminated cause in error logs). Data-plane carrier only.",
         metrics.quic_datagram_send_failed_total(),
+    );
+    emit(
+        &mut s,
+        "quic_stream_send_failed_total",
+        "Uni-stream control-frame send failures (open_uni/write_all/finish) for hybrid-signed RootAnnouncement/PeerAdvertisement/AEM/RevocationMutation frames. Control-plane carrier; distinct from the data-plane quic_datagram_send_failed_total.",
+        metrics.quic_stream_send_failed_total(),
     );
     emit(
         &mut s,

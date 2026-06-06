@@ -9,11 +9,31 @@
 //!
 //! # Framing
 //!
-//! Every datagram sent via `PeerConnection::send_*` is built by the
+//! Every frame sent via `PeerConnection::send_*` is built by the
 //! corresponding `prudent_core::routing::framing::encode_*` helper
-//! (ADR-0048). The leading-byte tag (0x01 / 0x02 / 0x03) is the only
-//! discriminator; the QUIC datagram body is opaque to quinn and
-//! transparent to receivers via [`PeerConnection::recv_frame`].
+//! (ADR-0048). The leading-byte tag (0x01 / 0x02 / 0x03 / …) is the
+//! only discriminator; the body is opaque to quinn. The wire bytes are
+//! identical regardless of QUIC carrier.
+//!
+//! # Carrier: datagrams vs. uni streams
+//!
+//! Two QUIC carriers, chosen by frame size, with **identical** framing:
+//!
+//! - **Data** frames (encapsulated IPv6, ≤ overlay MTU) ride QUIC
+//!   **datagrams** — lossy, UDP-like semantics are correct for forwarded
+//!   IP packets, and they fit the path MTU. Received via
+//!   [`PeerConnection::recv_frame`].
+//! - **Control** frames (`RootAnnouncement`, `PeerAdvertisement`,
+//!   `RevocationMutation`, AEM `PinSketch` / `Negentropy`) carry hybrid
+//!   PQ signatures (~2.4–3.3 KB) that **exceed the QUIC DATAGRAM size on
+//!   real (≤1500-MTU) links** (RFC 9221 — datagrams cannot fragment), so
+//!   they ride reliable **unidirectional streams**, one frame per stream.
+//!   Received via [`PeerConnection::accept_control_stream`] +
+//!   [`PeerConnection::read_control_frame`].
+//!
+//! This split is why the prior datagram-only transport converged over
+//! loopback (64 KB MTU) but not over real hardware (the hardware bench
+//! surfaced `SendDatagram(TooLarge)` on every control frame).
 //!
 //! # Connection lifecycle
 //!
@@ -36,7 +56,7 @@ use prudent_core::routing::framing::{
     encode_root_announcement_frame, InterPeerDatagram,
 };
 
-use crate::metrics::FrameKind;
+use crate::metrics::{FrameKind, MeshMetrics};
 #[cfg(feature = "admission-trust")]
 use crate::trust::{negotiate_vc, TrustError, TrustMode, VcPresentation};
 #[cfg(feature = "admission-trust")]
@@ -60,6 +80,15 @@ static DISASTER_REQUIRED_SCOPE: LazyLock<prudent_core::capability::Scope> = Lazy
 
 use super::endpoint::PeerEndpoint;
 use super::error::QuicError;
+
+/// Hard cap on a single inbound control-frame uni stream (L7).
+///
+/// Hybrid (Ed25519 + ML-DSA) `RootAnnouncement` / `PeerAdvertisement`
+/// envelopes run ~2.4–3.3 KB; the AEM (`PinSketch` / `Negentropy`) and
+/// `RevocationMutation` bodies are bounded by their own protocol caps.
+/// 64 KiB is a generous ceiling that still bounds the per-stream
+/// allocation a hostile peer can force in `read_to_end`.
+const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 
 /// Established inter-peer QUIC connection.
 ///
@@ -177,29 +206,29 @@ impl PeerConnection {
     ///
     /// `envelope_bytes` is the canonical-encoded
     /// `HybridEnvelope44(RootAnnouncement)` from the routing layer —
-    /// already-signed bytes, ready to wire-frame. The QUIC datagram
-    /// channel is lossy (no retransmit); peers re-derive state from
-    /// subsequent announcements (`MESH_ROUTING §4.1`).
+    /// already-signed bytes, ready to wire-frame. Carried over a
+    /// reliable QUIC uni stream (the hybrid signature exceeds the
+    /// datagram MTU); the routing layer is still self-healing — peers
+    /// re-derive state from subsequent announcements (`MESH_ROUTING
+    /// §4.1`).
+    ///
+    /// Synchronous per the [`crate::transport::PeerDelivery`] contract:
+    /// the canonical frame is built here (so encode errors return
+    /// inline) and the async uni-stream send is spawned best-effort.
+    /// The per-FrameKind sent / send-failed counters are bumped in the
+    /// spawned task.
     pub fn send_root_announcement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
         let framed = encode_root_announcement_frame(envelope_bytes)?;
-        self.connection
-            .send_datagram(Bytes::from(framed))
-            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
-        self.endpoint
-            .metrics()
-            .inc_inter_peer_frame_sent(FrameKind::RootAnnouncement);
+        self.spawn_control_send(framed, FrameKind::RootAnnouncement);
         Ok(())
     }
 
-    /// Send a hybrid-signed `PeerAdvertisement` envelope.
+    /// Send a hybrid-signed `PeerAdvertisement` envelope over a uni
+    /// stream (see [`Self::send_root_announcement`] for the carrier +
+    /// best-effort-spawn rationale).
     pub fn send_peer_advertisement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
         let framed = encode_peer_advertisement_frame(envelope_bytes)?;
-        self.connection
-            .send_datagram(Bytes::from(framed))
-            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
-        self.endpoint
-            .metrics()
-            .inc_inter_peer_frame_sent(FrameKind::PeerAdvertisement);
+        self.spawn_control_send(framed, FrameKind::PeerAdvertisement);
         Ok(())
     }
 
@@ -224,12 +253,7 @@ impl PeerConnection {
     /// `step_inbound`. The framing layer treats it as opaque.
     pub fn send_aem_pinsketch(&self, body: &[u8]) -> Result<(), QuicError> {
         let framed = prudent_core::routing::framing::encode_aem_pinsketch_frame(body)?;
-        self.connection
-            .send_datagram(Bytes::from(framed))
-            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
-        self.endpoint
-            .metrics()
-            .inc_inter_peer_frame_sent(FrameKind::AemPinSketch);
+        self.spawn_control_send(framed, FrameKind::AemPinSketch);
         Ok(())
     }
 
@@ -240,12 +264,7 @@ impl PeerConnection {
     /// `step_inbound`. The framing layer treats it as opaque.
     pub fn send_aem_negentropy(&self, body: &[u8]) -> Result<(), QuicError> {
         let framed = prudent_core::routing::framing::encode_aem_negentropy_frame(body)?;
-        self.connection
-            .send_datagram(Bytes::from(framed))
-            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
-        self.endpoint
-            .metrics()
-            .inc_inter_peer_frame_sent(FrameKind::AemNegentropy);
+        self.spawn_control_send(framed, FrameKind::AemNegentropy);
         Ok(())
     }
 
@@ -263,13 +282,66 @@ impl PeerConnection {
     /// without a production transport. This method closes that gap.
     pub fn send_revocation_mutation(&self, body: &[u8]) -> Result<(), QuicError> {
         let framed = prudent_core::routing::framing::encode_revocation_mutation_frame(body)?;
-        self.connection
-            .send_datagram(Bytes::from(framed))
-            .inspect_err(|_| self.endpoint.metrics().inc_quic_datagram_send_failed())?;
-        self.endpoint
-            .metrics()
-            .inc_inter_peer_frame_sent(FrameKind::RevocationMutation);
+        self.spawn_control_send(framed, FrameKind::RevocationMutation);
         Ok(())
+    }
+
+    /// Spawn the async uni-stream send of an already-framed control
+    /// frame, one stream per frame.
+    ///
+    /// The [`crate::transport::PeerDelivery`] send path is synchronous
+    /// and best-effort (ADR-0070: "accepted for delivery", not
+    /// "delivered"), but a uni-stream send is async — so we spawn it and
+    /// return. The per-FrameKind `inter_peer_frame_sent` counter bumps
+    /// on success; on failure both the dedicated
+    /// `quic_stream_send_failed_total` and the per-FrameKind
+    /// `inter_peer_frame_*_send_failed_total` bump and the cause is
+    /// logged (L11 / L28 — no silent drop). Spawned tasks are bounded in
+    /// practice by the steady-state control-frame cadence + quinn's
+    /// per-connection concurrent-uni-stream flow control.
+    fn spawn_control_send(&self, framed: Vec<u8>, kind: FrameKind) {
+        let connection = self.connection.clone();
+        let metrics = self.endpoint.metrics().clone();
+        tokio::spawn(async move {
+            match send_framed_uni(&connection, &framed).await {
+                Ok(()) => metrics.inc_inter_peer_frame_sent(kind),
+                Err(e) => {
+                    metrics.inc_quic_stream_send_failed();
+                    metrics.inc_inter_peer_frame_send_failed(kind);
+                    tracing::warn!(error = %e, frame_kind = ?kind, "uni-stream control-frame send failed");
+                }
+            }
+        });
+    }
+
+    /// Accept the next inbound control-frame uni stream.
+    ///
+    /// Split from [`Self::read_control_frame`] so the inbound loop can
+    /// use *only this* as a `tokio::select!` await point: `accept_uni`
+    /// is cancel-safe to drop, whereas a combined accept-then-read
+    /// future would lose an accepted stream if cancelled mid-read.
+    /// `Ok(None)` on clean peer close.
+    pub async fn accept_control_stream(&self) -> Result<Option<quinn::RecvStream>, QuicError> {
+        match self.connection.accept_uni().await {
+            Ok(stream) => Ok(Some(stream)),
+            Err(quinn::ConnectionError::ApplicationClosed(_)) => Ok(None),
+            Err(quinn::ConnectionError::LocallyClosed) => Ok(None),
+            Err(e) => Err(QuicError::Connection(e)),
+        }
+    }
+
+    /// Read + decode one control frame from an accepted uni stream.
+    ///
+    /// Reads to end (capped at [`MAX_CONTROL_FRAME_BYTES`], L7) and
+    /// decodes the same leading-tag framing as [`Self::recv_frame`].
+    /// Call this AFTER [`Self::accept_control_stream`] resolves, outside
+    /// any `select!` arm, so the read can't be cancelled mid-frame.
+    pub async fn read_control_frame(
+        &self,
+        stream: &mut quinn::RecvStream,
+    ) -> Result<ReceivedFrame, QuicError> {
+        let raw = stream.read_to_end(MAX_CONTROL_FRAME_BYTES).await?;
+        self.decode_inbound(Bytes::from(raw))
     }
 
     /// Run the post-handshake VC negotiation protocol (Phase 3A, ADR-0059).
@@ -355,63 +427,86 @@ impl PeerConnection {
     /// `inter_peer_frame_decode_failed_total` on failure.
     pub async fn recv_frame(&self) -> Result<Option<ReceivedFrame>, QuicError> {
         match self.connection.read_datagram().await {
-            Ok(bytes) => match decode_frame(&bytes) {
-                Ok(InterPeerDatagram::RootAnnouncement(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::RootAnnouncement);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::RootAnnouncement(body_bytes)))
-                }
-                Ok(InterPeerDatagram::PeerAdvertisement(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::PeerAdvertisement);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::PeerAdvertisement(body_bytes)))
-                }
-                Ok(InterPeerDatagram::Data(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::Data);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::Data(body_bytes)))
-                }
-                Ok(InterPeerDatagram::RevocationMutation(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::RevocationMutation);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::RevocationMutation(body_bytes)))
-                }
-                Ok(InterPeerDatagram::AemPinSketch(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::AemPinSketch);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::AemPinSketch(body_bytes)))
-                }
-                Ok(InterPeerDatagram::AemNegentropy(body)) => {
-                    self.endpoint
-                        .metrics()
-                        .inc_inter_peer_frame_received(FrameKind::AemNegentropy);
-                    let body_bytes = bytes.slice_ref(body);
-                    Ok(Some(ReceivedFrame::AemNegentropy(body_bytes)))
-                }
-                Err(prudent_core::routing::framing::FramingError::UnknownTag { tag }) => {
-                    self.endpoint.metrics().inc_inter_peer_frame_unknown_tag();
-                    Err(QuicError::Framing(
-                        prudent_core::routing::framing::FramingError::UnknownTag { tag },
-                    ))
-                }
-                Err(other) => {
-                    self.endpoint.metrics().inc_inter_peer_frame_decode_failed();
-                    Err(QuicError::Framing(other))
-                }
-            },
+            Ok(bytes) => self.decode_inbound(bytes).map(Some),
             Err(quinn::ConnectionError::ApplicationClosed(_)) => Ok(None),
             Err(quinn::ConnectionError::LocallyClosed) => Ok(None),
             Err(e) => Err(QuicError::Connection(e)),
+        }
+    }
+
+    /// Decode one inbound frame's bytes (datagram body OR uni-stream
+    /// read-to-end) into a [`ReceivedFrame`], bumping the matching
+    /// `inter_peer_frame_*_received` counter on success or the
+    /// `unknown_tag` / `decode_failed` counter on failure. Shared by
+    /// [`Self::recv_frame`] (datagram) and [`Self::read_control_frame`]
+    /// (uni stream) — the framing is carrier-independent.
+    fn decode_inbound(&self, bytes: Bytes) -> Result<ReceivedFrame, QuicError> {
+        match decode_frame(&bytes) {
+            Ok(frame) => Ok(received_from_decoded(
+                frame,
+                &bytes,
+                self.endpoint.metrics(),
+            )),
+            Err(prudent_core::routing::framing::FramingError::UnknownTag { tag }) => {
+                self.endpoint.metrics().inc_inter_peer_frame_unknown_tag();
+                Err(QuicError::Framing(
+                    prudent_core::routing::framing::FramingError::UnknownTag { tag },
+                ))
+            }
+            Err(other) => {
+                self.endpoint.metrics().inc_inter_peer_frame_decode_failed();
+                Err(QuicError::Framing(other))
+            }
+        }
+    }
+}
+
+/// Send one already-framed control frame over a fresh QUIC
+/// unidirectional stream: open → `write_all` → `finish`. One frame per
+/// stream keeps decode trivial (read-to-end == exactly one frame) and
+/// avoids cross-frame head-of-line blocking. `finish()` (sync in quinn
+/// 0.11) cleanly closes the stream so the buffered bytes are delivered
+/// by the connection driver even after the `SendStream` handle drops.
+async fn send_framed_uni(connection: &Connection, framed: &[u8]) -> Result<(), QuicError> {
+    let mut uni = connection.open_uni().await?;
+    uni.write_all(framed).await?;
+    uni.finish()?;
+    Ok(())
+}
+
+/// Map a decoded [`InterPeerDatagram`] to its owned [`ReceivedFrame`],
+/// slicing the body out of the carrier `bytes` and bumping the matching
+/// `inter_peer_frame_*_received` counter. Carrier-independent (datagram
+/// or uni stream).
+fn received_from_decoded(
+    frame: InterPeerDatagram<'_>,
+    bytes: &Bytes,
+    metrics: &MeshMetrics,
+) -> ReceivedFrame {
+    match frame {
+        InterPeerDatagram::RootAnnouncement(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::RootAnnouncement);
+            ReceivedFrame::RootAnnouncement(bytes.slice_ref(body))
+        }
+        InterPeerDatagram::PeerAdvertisement(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::PeerAdvertisement);
+            ReceivedFrame::PeerAdvertisement(bytes.slice_ref(body))
+        }
+        InterPeerDatagram::Data(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::Data);
+            ReceivedFrame::Data(bytes.slice_ref(body))
+        }
+        InterPeerDatagram::RevocationMutation(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::RevocationMutation);
+            ReceivedFrame::RevocationMutation(bytes.slice_ref(body))
+        }
+        InterPeerDatagram::AemPinSketch(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::AemPinSketch);
+            ReceivedFrame::AemPinSketch(bytes.slice_ref(body))
+        }
+        InterPeerDatagram::AemNegentropy(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::AemNegentropy);
+            ReceivedFrame::AemNegentropy(bytes.slice_ref(body))
         }
     }
 }

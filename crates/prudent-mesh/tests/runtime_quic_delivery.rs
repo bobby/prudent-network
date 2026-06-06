@@ -7,19 +7,13 @@
 //!
 //! # Wire-roundtrip scope
 //!
-//! The wire-roundtrip test covers only the three opaque-Bytes
-//! variants — `RevMut`, `AemPinSketch`, `AemNegentropy` — because
-//! a canonically-encoded `HybridEnvelope44` is ~2.5 KB (2420-byte
-//! ML-DSA-44 signature + 64-byte Ed25519 signature + CBOR framing),
-//! which exceeds quinn's default datagram MTU on loopback. The
-//! production code path for `RootAnn` / `PeerAd` calls
-//! `env.encode()` then `PeerConnection::send_root_announcement`
-//! (same shape as the other variants); the dispatch correctness for
-//! those variants is verified by direct source-level review of
-//! `QuicDelivery::send_frame`'s match arms. Sizing
-//! `HybridEnvelope44` to fit in a datagram (or moving large
-//! envelopes onto streams) is a separate concern outside this
-//! sub-batch's scope.
+//! This test covers the three opaque-Bytes variants — `RevMut`,
+//! `AemPinSketch`, `AemNegentropy` — for fixture simplicity (no
+//! `HybridEnvelope44` construction needed). All control frames now
+//! ride reliable uni streams (ADR-0076), so the ~2.5 KB envelope size
+//! that previously exceeded the loopback datagram MTU is no longer a
+//! limitation; `RootAnn` / `PeerAd` dispatch over the same stream
+//! carrier is exercised end-to-end by `quic_round_trip.rs`.
 //!
 //! `QuicPeerLinks::unregister` is covered by a second test that
 //! drives the cleanup-on-close path.
@@ -36,7 +30,7 @@ use prudent_core::address::NetworkGid;
 use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
 use prudent_mesh::daemon::runtime::{QuicDelivery, QuicPeerLinks};
 use prudent_mesh::metrics::{FrameKind, MeshMetrics};
-use prudent_mesh::quic::{accept, connect, PeerEndpoint, ReceivedFrame};
+use prudent_mesh::quic::{accept, connect, PeerEndpoint};
 use prudent_mesh::routing::runner::RoutingFrame;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
 use prudent_mesh::transport::PeerDelivery;
@@ -97,10 +91,22 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
             .await
             .expect("accept ok")
             .expect("incoming present");
+        // Control frames (RevMut / AEM) ride uni streams (ADR-0076);
+        // drain both carriers until all three arrive.
         let mut received = Vec::new();
-        for _ in 0..3 {
-            let frame = conn.recv_frame().await.unwrap().expect("frame present");
-            received.push(frame);
+        while received.len() < 3 {
+            tokio::select! {
+                datagram = conn.recv_frame() => {
+                    if let Some(f) = datagram.unwrap() {
+                        received.push(f);
+                    }
+                }
+                accepted = conn.accept_control_stream() => {
+                    if let Some(mut stream) = accepted.unwrap() {
+                        received.push(conn.read_control_frame(&mut stream).await.unwrap());
+                    }
+                }
+            }
         }
         (server.endpoint, server.metrics, conn, received)
     });
@@ -161,20 +167,29 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
     assert_eq!(frames.len(), 3, "exactly three frames received");
 
     // Each variant arrived with the correct FrameKind tag — proves
-    // dispatch reached the right `PeerConnection::send_*` method
-    // (a wrong dispatch would have produced a different tag).
-    let kinds: Vec<FrameKind> = frames.iter().map(ReceivedFrame::kind).collect();
-    assert_eq!(
-        kinds,
-        vec![
-            FrameKind::RevocationMutation,
-            FrameKind::AemPinSketch,
-            FrameKind::AemNegentropy,
-        ]
-    );
+    // dispatch reached the right `PeerConnection::send_*` method (a
+    // wrong dispatch would have produced a different tag). Order is NOT
+    // asserted: each control frame rides its own uni stream sent from
+    // an independently-spawned task (ADR-0076), so arrival order is
+    // nondeterministic — assert presence-by-kind instead.
+    let count = |k: FrameKind| frames.iter().filter(|f| f.kind() == k).count();
+    assert_eq!(count(FrameKind::RevocationMutation), 1);
+    assert_eq!(count(FrameKind::AemPinSketch), 1);
+    assert_eq!(count(FrameKind::AemNegentropy), 1);
 
-    // Client-side sent counters (one per FrameKind).
+    // Client-side sent counters (one per FrameKind). Control-frame
+    // sends are spawned, so the counters bump asynchronously after the
+    // uni-stream finishes — poll briefly rather than racing the spawn.
     let cm = &client.metrics;
+    for _ in 0..200 {
+        if cm.inter_peer_frame_sent_total(FrameKind::RevocationMutation) == 1
+            && cm.inter_peer_frame_sent_total(FrameKind::AemPinSketch) == 1
+            && cm.inter_peer_frame_sent_total(FrameKind::AemNegentropy) == 1
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         cm.inter_peer_frame_sent_total(FrameKind::RevocationMutation),
         1
@@ -199,6 +214,7 @@ async fn quic_delivery_dispatches_bytes_variants_to_correct_send_method() {
     // No send-side failures, no decode failures, no unknown tags
     // (L27 — explicit negative invariants).
     assert_eq!(cm.quic_datagram_send_failed_total(), 0);
+    assert_eq!(cm.quic_stream_send_failed_total(), 0);
     assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
     assert_eq!(server_metrics.inter_peer_frame_unknown_tag_total(), 0);
 }

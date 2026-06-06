@@ -7,7 +7,7 @@
 1. **Prudent Admission** — a federated, PQ-aware admission and key-rotation control plane. Issues credentials that downstream consumers (Nebula CA, Yggdrasil peering allowlists, MeshCore/Reticulum group keys, Tor v3 onion client auth) use to admit, authenticate, and revoke members across organisational boundaries. This is the genuinely novel artifact — no existing tool ships federated PQ-aware admission with disaster tolerance.
 2. **Prudent Mesh** — a single-tier IP overlay mesh routing protocol (Yggdrasil-class) that exercises Prudent Admission end-to-end. Production-validated primitives only: tree routing + snake fallback, PinSketch + Negentropy anti-entropy, QUIC + TLS 1.3 hybrid handshake, RFC 4193 ULA addressing.
 
-A third document, **Prudent Protocols**, is the shared cryptographic algorithm registry and phasing roadmap that both specs reference. A fourth, **ROADMAP.md**, is the implementation plan (28 lessons learned + crate layout + phased delivery + research index).
+A third document, **Prudent Protocols**, is the shared cryptographic algorithm registry and phasing roadmap that both specs reference. A fourth, **ROADMAP.md**, is the implementation plan (29 lessons learned + crate layout + phased delivery + research index).
 
 The project name and branding were chosen via the clearance analysis in `BRAND.md`. The crate family ships as `prudent-*`; GitHub org is `@prudent` (pending claim); primary domain is `prudent.rs`.
 
@@ -26,7 +26,7 @@ The companion **sylvan** project (`../sylvan/`) is the prior-art implementation 
 | `ADMISSION.md` | Prudent Admission spec, v0.2 | Working on credentials, DIDs, status lists, transparency log, Disaster Mode, federation |
 | `MESH_ROUTING.md` | Prudent Mesh spec, v0.2 | Working on addressing, tree routing, anti-entropy, QUIC transport, bootstrap |
 | `PROTOCOLS.md` | Shared crypto registry + phasing, v0.2 | Picking algorithm codepoints; consulting the cross-protocol identity binding (`§4`); planning a phase cutover |
-| `ROADMAP.md` | Implementation plan + 28 lessons-learned, v0.1 | Starting any implementation work; reviewing a PR; deciding whether a behaviour matches a load-bearing lesson |
+| `ROADMAP.md` | Implementation plan + 29 lessons-learned, v0.1 | Starting any implementation work; reviewing a PR; deciding whether a behaviour matches a load-bearing lesson |
 | `BRAND.md` | Trademark/namespace clearance for the "Prudent" name | Anything that touches naming, public-facing copy, USPTO drafting, or the GitHub org |
 | `research/` | 38 reference papers, RFCs, drafts, specs | Citing prior art in an ADR; verifying wire-format details against the actual standard |
 | `research/README.md` | Index mapping each reference → which spec section cites it | Locating the canonical source for a given protocol decision |
@@ -185,7 +185,7 @@ These are the rules that exist because their absence cost sylvan real time. Each
 - **L20 — On macOS, use `vmmap --summary` Physical-footprint, not `ps RSS`.** They diverge by 3×+ under pressure.
 - **L21 — 10k+ node sims need EC2 c8g.4xlarge (32 GB Graviton).** Local M1 swap-thrashes.
 
-The full 28-lesson list lives in `ROADMAP §2` (L25–L28 are prudent's own, added since the original sylvan-derived L1–L24). When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
+The full 29-lesson list lives in `ROADMAP §2` (L25–L29 are prudent's own, added since the original sylvan-derived L1–L24). When a PR adds or changes load-bearing behaviour, cite the relevant `L#` in the commit body.
 
 ### Crypto + state-machine design discipline (corollaries to L7–L11, L15, L18)
 
@@ -262,7 +262,7 @@ When a sylvan pattern *is* worth reusing (e.g., the tier-aware peer selection tr
 
 ## Lessons-Learned discipline
 
-`ROADMAP §2` enumerates 28 lessons named `L1` through `L28`. The pattern for adding a new one:
+`ROADMAP §2` enumerates 29 lessons named `L1` through `L29`. The pattern for adding a new one:
 
 1. The lesson must come from a *specific cost incurred*. Speculative "best practices" do not earn a number.
 2. The lesson body has three parts: the rule, why (often a past incident), and how to apply.
@@ -307,7 +307,7 @@ Known stale-reference caveats already captured in NOTES:
 ## Important notes for future sessions
 
 - **The four spec documents are the source of truth.** When prose in CLAUDE.md and a spec disagree, the spec wins; update CLAUDE.md.
-- **The lessons in `ROADMAP §2` (L1–L28) are append-only history.** Do not re-number, do not delete, do not soften. New lessons append.
+- **The lessons in `ROADMAP §2` (L1–L29) are append-only history.** Do not re-number, do not delete, do not soften. New lessons append.
 - **The two-implementation gate is non-negotiable.** v1 freeze requires Rust + Go byte-equality on every conformance vector. Plan for it from Phase 0.
 - **Madsim and tokio CI lanes both run per PR.** Semantic divergence between them is a blocker.
 - **Prudent's value is concentrated in admission, not routing.** When prioritising work, admission ships first per `PROTOCOLS §5.1`. Routing is the reference data plane; the genuine novelty is the federated, partition-tolerant, PQ-aware admission layer.
