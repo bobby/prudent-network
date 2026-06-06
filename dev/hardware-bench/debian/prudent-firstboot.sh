@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# /usr/local/sbin/prudent-firstboot.sh
+#
+# Debian/BSP analogue of the OpenWrt first-boot hook
+# (../openwrt/files/etc/uci-defaults/99-prudent-firstboot). Runs once
+# (gated by prudent-firstboot.service's .provisioned sentinel), via
+# systemd oneshot, BEFORE prudent-meshd.service. Reuses the SAME
+# prudent-meshd provisioning subcommands; only the OS glue (hostname,
+# network) differs from the OpenWrt UCI version.
+#
+# Produces exactly the same on-device state as the OpenWrt hook:
+#   /etc/prudent-mesh/keys/{ed25519,mldsa,x25519,mlkem}.pem  (0600, dir 0700)
+#   /etc/prudent-mesh/site-root.cbor                          (stub, TOFU)
+#   /etc/prudent-mesh/bootstrap.cbor                          (network_gid, ZERO peers)
+# plus the per-node mesh ULA + radio PSKs templated from device.toml.
+# Peers are added post-boot by ../pair-nodes.sh (TOFU). The mesh ULA is
+# recorded to /etc/prudent-mesh/mesh.env and applied to mesh0 by the
+# HaLow bring-up (Phase 3), since mesh0 doesn't exist until
+# wpa_supplicant_s1g creates it.
+
+set -eu
+
+PM_DIR="/etc/prudent-mesh"
+DEVICE_TOML="$PM_DIR/device.toml"
+KEYS_DIR="$PM_DIR/keys"
+BIN="/usr/bin/prudent-meshd"
+SENTINEL="$PM_DIR/.provisioned"
+
+[ -x "$BIN" ] || { echo "prudent-firstboot: $BIN missing" >&2; exit 1; }
+if [ ! -f "$DEVICE_TOML" ]; then
+    echo "prudent-firstboot: no device.toml; node unprovisioned" | systemd-cat -t prudent-firstboot
+    touch "$SENTINEL"
+    exit 0
+fi
+
+# Tiny TOML reader — same shape as the OpenWrt hook (no python/awk dep).
+toml_get() {
+    grep -E "^${1}[[:space:]]*=" "$DEVICE_TOML" | head -n1 \
+        | sed -E "s/^${1}[[:space:]]*=[[:space:]]*\"?([^\"]*)\"?[[:space:]]*\$/\1/"
+}
+
+SERIAL="$(toml_get serial)"
+NETWORK_GID="$(toml_get network_gid)"
+MESH_ID="$(toml_get mesh_id)"
+MESH_PSK="$(toml_get mesh_psk)"
+LIAHONA_PSK="$(toml_get liahona_psk)"
+
+[ -n "$NETWORK_GID" ] || { echo "prudent-firstboot: device.toml missing network_gid" >&2; exit 1; }
+
+# 1. Four-PEM keyset (idempotent — never clobber an existing key).
+mkdir -p "$KEYS_DIR"
+[ -f "$KEYS_DIR/ed25519.pem" ] || "$BIN" genkey --out-dir "$KEYS_DIR"
+chmod 0700 "$KEYS_DIR"
+
+# 2. Stub site root (TOFU build still needs a decodable file; ADR-0068 §4).
+[ -f "$PM_DIR/site-root.cbor" ] || "$BIN" gen-stub-site-root --out "$PM_DIR/site-root.cbor"
+
+# 3. Bootstrap list: network_gid + ZERO peers (pair-nodes.sh fills it later).
+[ -f "$PM_DIR/bootstrap.cbor" ] || \
+    "$BIN" gen-bootstrap --out "$PM_DIR/bootstrap.cbor" --network-gid "$NETWORK_GID"
+
+# 4. Hostname from serial.
+[ -n "$SERIAL" ] && hostnamectl set-hostname "$SERIAL" 2>/dev/null || true
+
+# 5. Per-node mesh ULA host id (the OpenWrt benchlink analogue, now on the
+#    HaLow mesh0 iface). Derive ::N from the serial's trailing digits;
+#    record for the HaLow bring-up to `ip -6 addr add` once mesh0 exists.
+BENCH_HOSTID="$(printf '%s' "$SERIAL" | tr -cd '0-9' | sed 's/^0*//')"
+[ -n "$BENCH_HOSTID" ] || BENCH_HOSTID=1
+cat > "$PM_DIR/mesh.env" <<EOF
+# Written by prudent-firstboot.sh — consumed by the HaLow bring-up.
+MESH_IFACE=mesh0
+MESH_ULA=fdab:cdef:1234:ffff::${BENCH_HOSTID}/64
+MESH_ID=${MESH_ID}
+EOF
+
+# 6. Template the radio config PSKs in place (if the configs were deployed).
+WPA_MESH="$PM_DIR/wpa_supplicant_s1g-mesh.conf"
+HOSTAPD_LIAHONA="$PM_DIR/hostapd-liahona.conf"
+if [ -f "$WPA_MESH" ]; then
+    sed -i "s|__MESH_ID__|${MESH_ID}|g; s|__MESH_PSK__|${MESH_PSK}|g" "$WPA_MESH"
+fi
+if [ -f "$HOSTAPD_LIAHONA" ]; then
+    sed -i "s|__LIAHONA_PSK__|${LIAHONA_PSK}|g" "$HOSTAPD_LIAHONA"
+fi
+
+# 7. Log this node's identity (the pairing step reads it; also any time via
+#    `prudent-meshd node-info`). Surface failures in the journal (no 2>/dev/null).
+"$BIN" node-info --keys-dir "$KEYS_DIR" --network-gid "$NETWORK_GID" 2>&1 \
+    | systemd-cat -t prudent-firstboot
+
+touch "$SENTINEL"
+echo "prudent-firstboot: provisioned ${SERIAL} (network_gid=${NETWORK_GID})" | systemd-cat -t prudent-firstboot
