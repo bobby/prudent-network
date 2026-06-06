@@ -74,16 +74,43 @@ printf '%s' 'bench-psk' > mesh.psk && chmod 0600 mesh.psk
     --serial=PM-HW-0002 --network-gid=cafebabe11 --mesh-psk-file=./mesh.psk
 ```
 
-Boot both on Ethernet, find their IPs, then pair over Ethernet:
+Each node boots with a deterministic **bench-link ULA** on `eth0`:
+`fdab:cdef:1234:ffff::N`, where `N` is the serial's trailing number
+(PM-HW-0001 → `::1`, PM-HW-0002 → `::2`; set at first boot by
+`99-prudent-firstboot`). This is pure IPv6 and needs **no DHCP/RA** — it's
+both how the nodes peer (QUIC/16384) and how you SSH them. The shipped
+firewall opens SSH + QUIC for this link via two **LAB-ONLY** rules
+(`Bench-SSH-WAN`, `Bench-Prudent-QUIC-WAN` — see "Security posture").
+
+> **Why not just DHCP on your LAN?** `eth0` *is* a DHCP client (for the
+> Stage-6 gateway role), but (a) the `wan` zone rejects inbound SSH/QUIC by
+> default, and (b) `pair-nodes.sh` needs a **scope-global IPv6** on the
+> peering iface, which an IPv4-only LAN won't provide — and dialing an IPv4
+> peer from the daemon's `[::]` endpoint is a quinn dual-stack gamble. The
+> static ULA sidesteps all three: deterministic, scope-global, pure IPv6.
+
+Put **both nodes *and* your Mac on one L2 segment** — a small unmanaged
+Ethernet switch. (A single-port USB/Thunderbolt adapter reaches only one
+node at a time, which isn't enough: `pair-nodes.sh` SSHes both nodes and
+the nodes must reach each other.) Give the Mac an address in the same /64,
+then pair + verify over the ULA:
 
 ```bash
+# On the Mac (replace en7 with your Ethernet iface):
+sudo ifconfig en7 inet6 add fdab:cdef:1234:ffff::100/64
+ping6 -c2 fdab:cdef:1234:ffff::1     # node A reachable? (add %en7 if needed)
+ping6 -c2 fdab:cdef:1234:ffff::2     # node B reachable?
+
+# Pair over the bench link. pair-nodes.sh reads each node's scope-global
+# IPv6 on eth0 (the ULA) and writes it into the other's bootstrap.cbor:
 ./pair-nodes.sh --gid cafebabe11 --iface eth0 \
-    --node root@<ip-1> --node root@<ip-2>
-# Verify:
-ssh root@<ip-1> 'prudent-meshd stats --socket /var/run/prudent-meshd.sock get production_peer_connected_total'
-# ping6 the peer's prdt0 overlay address:
-ssh root@<ip-2> 'ip -6 addr show prdt0'
-ssh root@<ip-1> 'ping6 -c5 <peer-prdt0-addr>'
+    --node root@fdab:cdef:1234:ffff::1 \
+    --node root@fdab:cdef:1234:ffff::2
+
+# Verify peering + overlay ping:
+ssh root@fdab:cdef:1234:ffff::1 'prudent-meshd stats --socket /var/run/prudent-meshd.sock get production_peer_connected_total'
+ssh root@fdab:cdef:1234:ffff::2 'ip -6 addr show prdt0'        # note B's prdt0 addr
+ssh root@fdab:cdef:1234:ffff::1 'ping6 -c5 <peer-prdt0-addr>'
 ```
 
 Pass = both report `production_peer_connected_total ≥ 1` and `ping6`

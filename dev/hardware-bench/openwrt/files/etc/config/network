@@ -36,6 +36,26 @@ config interface 'wan6'
     option device   'eth0'
     option proto    'dhcpv6'
 
+# --- Stage 1-2 Ethernet bench link (LAB ONLY) -----------------------------
+# A deterministic ULA on eth0 so the two nodes peer over Ethernet
+# (QUIC/16384) and the operator's Mac can SSH them, WITHOUT depending on a
+# DHCP/RA-capable LAN — pure IPv6, scope-global, which is exactly what
+# pair-nodes.sh reads off the peering iface (so it works unmodified). The
+# host id (::N) is templated per node at first boot by 99-prudent-firstboot
+# from the serial's trailing digits (PM-HW-0001 -> ::1, PM-HW-0002 -> ::2).
+# Declared as an `@wan` alias AND listed in the `wan` firewall zone, so the
+# two Bench-* accept rules in /etc/config/firewall open SSH + QUIC for it.
+#
+# REMOVE before Stage 6: a node facing a real internet uplink must NOT carry
+# this + its open-SSH rules. See dev/hardware-bench/README.md "Stage 1-2".
+config interface 'benchlink'
+    option device   '@wan'
+    option proto    'static'
+    # Placeholder host id — 99-prudent-firstboot overwrites ::N per node
+    # before `uci commit network`. A static iface needs an address to come
+    # up, so a concrete value is required here.
+    option ip6addr  'fdab:cdef:1234:ffff::1/64'
+
 # Liahona AP — member phones land here (reach router services + the
 # Ethernet internet gateway via the `prudent`→`wan` firewall forwarding).
 config interface 'liahona'

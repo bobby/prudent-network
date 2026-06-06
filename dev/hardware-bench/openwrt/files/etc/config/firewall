@@ -29,6 +29,10 @@ config zone
     option name        'wan'
     list   network     'wan'
     list   network     'wan6'
+    # Stage 1-2 Ethernet bench link (LAB ONLY) — its ULA shares eth0, so
+    # classify it into the same zone and open it with the Bench-* rules
+    # below. See /etc/config/network 'benchlink'.
+    list   network     'benchlink'
     option input       'REJECT'
     option output      'ACCEPT'
     option forward     'REJECT'
@@ -50,3 +54,38 @@ config rule
     option dest_port '16384'
     option proto 'udp'
     option target 'ACCEPT'
+
+# --- Stage 1-2 Ethernet bench (LAB ONLY) ----------------------------------
+# Open SSH + inter-node QUIC on the `wan` zone so the operator's Mac can SSH
+# the nodes and they can peer over the eth0 `benchlink` ULA (see
+# /etc/config/network). This deliberately exposes root SSH on the Ethernet
+# uplink — acceptable ONLY on an isolated lab segment with no real WAN.
+# REMOVE both rules before a node is attached to a real internet uplink
+# (the Stage 6 gateway role). Mirrors the open-root-SSH posture already
+# documented in dev/hardware-bench/README.md "Security posture".
+# IPv6 neighbor discovery (+ ping/PMTUD) on the wan zone. The bench's
+# minimal firewall replaced OpenWrt's stock defaults, which dropped the
+# stock `Allow-ICMPv6-Input` rule — without it the `wan`-zoned benchlink
+# ULA can't resolve a peer's ULA→MAC, so inter-node QUIC never leaves
+# (every routing frame times out). The H1 bench surfaced this as a
+# silent non-convergence. LAB scope, like the rest of these rules.
+config rule
+    option name      'Bench-Allow-ICMPv6'
+    option src       'wan'
+    option proto     'icmp'
+    option family    'ipv6'
+    option target    'ACCEPT'
+
+config rule
+    option name      'Bench-SSH-WAN'
+    option src       'wan'
+    option proto     'tcp'
+    option dest_port '22'
+    option target    'ACCEPT'
+
+config rule
+    option name      'Bench-Prudent-QUIC-WAN'
+    option src       'wan'
+    option proto     'udp'
+    option dest_port '16384'
+    option target    'ACCEPT'

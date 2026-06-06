@@ -1,0 +1,4 @@
+# Per-run bench secrets + artifacts — never commit.
+target/
+*.psk
+*.gid

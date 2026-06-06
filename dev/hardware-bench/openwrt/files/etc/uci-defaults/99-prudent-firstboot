@@ -70,6 +70,20 @@ chmod 0700 "$KEYS_DIR"
 [ -n "$LIAHONA_PSK" ] && uci set wireless.liahona.key="$LIAHONA_PSK"
 uci commit wireless
 
+# 4b. Bench-link ULA host id (Stage 1-2 Ethernet peering; LAB ONLY).
+#     Derive a per-node host id from the serial's trailing digits so the
+#     two nodes get distinct, stable ULAs on eth0 (PM-HW-0001 -> ::1,
+#     PM-HW-0002 -> ::2) with NO DHCP/RA on the bench segment. The
+#     `benchlink` interface + the firewall Bench-* rules ship in the rootfs
+#     UCI (see /etc/config/{network,firewall}); here we only fill in ::N.
+#     `tr -cd` + `sed 's/^0*//'` is busybox-safe; empty (all-zero serial)
+#     falls back to ::1. Operators must use DISTINCT serials per node.
+BENCH_HOSTID="$(printf '%s' "$SERIAL" | tr -cd '0-9' | sed 's/^0*//')"
+[ -n "$BENCH_HOSTID" ] || BENCH_HOSTID=1
+uci set network.benchlink.ip6addr="fdab:cdef:1234:ffff::${BENCH_HOSTID}/64"
+uci commit network
+logger -t prudent-firstboot "benchlink ULA set to fdab:cdef:1234:ffff::${BENCH_HOSTID}/64"
+
 # 5. Hostname from serial.
 if [ -n "$SERIAL" ]; then
     uci set system.@system[0].hostname="$SERIAL"
