@@ -583,6 +583,14 @@ fn spawn_kernel_runtime(
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
     let self_address = prudent_core::address::derive_address_rfc4193(network_gid, &self_keyset)
         .map_err(DaemonError::SelfAddressDerive)?;
+    // Pin the overlay interface name to `prdt0` on Linux so it matches
+    // the spec + deployment config (the firewall `prudent` zone,
+    // /etc/config/network, MESH_ROUTING §4.4). macOS requires a
+    // `utun<N>` name, so dev builds there take the OS-assigned name.
+    #[cfg(target_os = "linux")]
+    let tun = crate::tun::KernelTunDevice::new_named("prdt0", self_address)
+        .map_err(DaemonError::KernelTunOpen)?;
+    #[cfg(not(target_os = "linux"))]
     let tun = crate::tun::KernelTunDevice::new(self_address).map_err(DaemonError::KernelTunOpen)?;
     let tun_name = tun
         .name()

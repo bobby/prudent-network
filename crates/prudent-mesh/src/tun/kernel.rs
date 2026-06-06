@@ -59,6 +59,18 @@ use crate::tun::device::{TunDevice, TunError, MAX_TUN_PACKET_LEN};
 /// were otherwise converging.
 const MESH_TUN_PREFIX_LEN: u8 = 48;
 
+/// MTU assigned to the mesh TUN.
+///
+/// Data-plane IPv6 packets ride QUIC **datagrams** (ADR-0076), which
+/// cannot exceed the path MTU (RFC 9221 — no fragmentation); a full
+/// link-MTU (1500) encapsulated packet would fail
+/// `SendDatagramError::TooLarge` once framed. 1280 is the IPv6 minimum
+/// link MTU (RFC 8200 §5) — always carriable, leaves ample headroom for
+/// the 1-byte frame tag plus QUIC/UDP/IP overhead inside a datagram on
+/// any ≥1500-MTU underlay, and needs no per-path PMTU tuning. Control
+/// frames are unaffected — they ride reliable streams, not datagrams.
+const MESH_TUN_MTU: u16 = 1280;
+
 /// Production TUN device wrapping `tun_rs::AsyncDevice`.
 ///
 /// The constructor brings the interface up and assigns the mesh-derived
@@ -71,15 +83,17 @@ pub struct KernelTunDevice {
 
 impl KernelTunDevice {
     /// Open a fresh TUN device, assign `address` (mesh-derived IPv6
-    /// per `MESH_ROUTING.md §2.1`) as a `/64`, bring it up, and wrap.
+    /// per `MESH_ROUTING.md §2.1`) with the network `/48`, set the MTU,
+    /// bring it up, and wrap.
     ///
     /// The interface name is OS-assigned (e.g. `utun4` on macOS,
-    /// `tun0` on Linux). Callers that need a stable name pass it via
+    /// `tun0` on Linux). The daemon pins `prdt0` on Linux via
     /// [`Self::new_named`].
     pub fn new(address: Ipv6Address) -> Result<Self, TunError> {
         let ip = std::net::Ipv6Addr::from(address.0);
         let dev = DeviceBuilder::new()
             .ipv6(ip, MESH_TUN_PREFIX_LEN)
+            .mtu(MESH_TUN_MTU)
             .enable(true)
             .build_async()?;
         Ok(Self { dev })
@@ -95,6 +109,7 @@ impl KernelTunDevice {
         let dev = DeviceBuilder::new()
             .name(if_name)
             .ipv6(ip, MESH_TUN_PREFIX_LEN)
+            .mtu(MESH_TUN_MTU)
             .enable(true)
             .build_async()?;
         Ok(Self { dev })
