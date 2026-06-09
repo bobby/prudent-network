@@ -75,13 +75,19 @@ MESH_ID=${MESH_ID}
 EOF
 
 # 6. Template the radio config PSKs in place (if the configs were deployed).
+# Escape the sed REPLACEMENT metacharacters (\, &, and the | delimiter) so a
+# secret containing any of them substitutes literally instead of corrupting
+# the expression or re-inserting the match. (Secrets are single-line PSKs.)
 WPA_MESH="$PM_DIR/wpa_supplicant_s1g-mesh.conf"
 HOSTAPD_LIAHONA="$PM_DIR/hostapd-liahona.conf"
+sed_escape() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 if [ -f "$WPA_MESH" ]; then
-    sed -i "s|__MESH_ID__|${MESH_ID}|g; s|__MESH_PSK__|${MESH_PSK}|g" "$WPA_MESH"
+    [ -n "$MESH_PSK" ] || echo "prudent-firstboot: WARN empty mesh_psk — $WPA_MESH will have an empty sae_password (mesh won't authenticate)" | systemd-cat -t prudent-firstboot
+    sed -i "s|__MESH_ID__|$(sed_escape "$MESH_ID")|g; s|__MESH_PSK__|$(sed_escape "$MESH_PSK")|g" "$WPA_MESH"
 fi
 if [ -f "$HOSTAPD_LIAHONA" ]; then
-    sed -i "s|__LIAHONA_PSK__|${LIAHONA_PSK}|g" "$HOSTAPD_LIAHONA"
+    [ -n "$LIAHONA_PSK" ] || echo "prudent-firstboot: WARN empty liahona_psk — $HOSTAPD_LIAHONA will have an empty wpa_passphrase (hostapd won't start)" | systemd-cat -t prudent-firstboot
+    sed -i "s|__LIAHONA_PSK__|$(sed_escape "$LIAHONA_PSK")|g" "$HOSTAPD_LIAHONA"
 fi
 
 # 7. Log this node's identity (the pairing step reads it; also any time via

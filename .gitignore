@@ -1,2 +1,8 @@
 /target/
 **/*.rs.bk
+
+# OS images for the hardware bench — large binaries, never commit (sourced
+# from the vendor per dev/hardware-bench/debian/README.md).
+*.img
+*.img.xz
+*.img.gz

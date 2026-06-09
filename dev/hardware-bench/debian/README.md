@@ -54,7 +54,8 @@ across E20C / ROCK 2A / ROCK 2F:
 ```bash
 ssh-copy-id -o StrictHostKeyChecking=accept-new radxa@<ip>
 ssh -t radxa@<ip> 'echo "radxa ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/99-prudent-bench >/dev/null && sudo chmod 440 /etc/sudoers.d/99-prudent-bench'
-sudo ./apply-pcie-rail-fix.sh   # (run on the node; then reboot)
+# Push + run the GW16167 PCIe-rail fix on the node, then reboot:
+scp apply-pcie-rail-fix.sh radxa@<ip>: && ssh radxa@<ip> 'sudo bash ~/apply-pcie-rail-fix.sh && sudo reboot'
 ```
 Lab-only posture (open key + NOPASSWD sudo), mirroring the OpenWrt bench.
 
@@ -71,49 +72,78 @@ First boot runs `prudent-firstboot.service` (`prudent-firstboot.sh`):
 keys, stub site-root, empty bootstrap, hostname, and the per-node mesh ULA
 (recorded to `/etc/prudent-mesh/mesh.env`). `prudent-meshd.service` then
 opens `prdt0` at the `/48` (MTU 1280). Pair over the HaLow mesh with
-`../pair-nodes.sh --iface mesh0 --restart-cmd 'systemctl restart prudent-meshd'`
-(once `pair-nodes.sh` gains `--restart-cmd`).
+`../pair-nodes.sh --iface mesh0 --restart-cmd 'systemctl restart prudent-meshd'`.
 
 ## Phase 1 — `morse_driver` build (resume here)
 
-Kernel headers are present (`/lib/modules/$(uname -r)/build`,
-`linux-headers-radxa-rk3528`), plus `gcc`/`make`/`git`. Build **natively**
-on the node (no cross-compile), for **USB**:
+Gateworks confirms there is **no prebuilt driver package** for generic
+Debian/Ubuntu/Armbian (no `.deb`/DKMS/apt/precompiled `.ko`) — build from
+source. All sources are **public on GitHub** (no portal/EULA, firmware
+included); exact revs pinned in `pins.env`. The build is scripted — run on
+the node, in order:
 
 ```bash
-# IMPORTANT: clone WITH submodules — the build needs mmrc-submodule
-git clone --recurse-submodules https://github.com/MorseMicro/morse_driver.git
-cd morse_driver
-make KERNEL_SRC=/lib/modules/$(uname -r)/build \
-     CONFIG_WLAN_VENDOR_MORSE=m CONFIG_MORSE_USB=y CONFIG_MORSE_USER_ACCESS=y -j"$(nproc)"
+# 1. driver (Gateworks fork — GW16167-correct config; clones WITH submodules)
+./morse/build-morse-driver.sh
+# 2. firmware (public binaries → /lib/firmware/morse via the repo Makefile)
+./morse/install-firmware.sh
+# 3. s1g userspace tools (wpa_supplicant_s1g + hostapd_s1g + morse_cli)
+./morse/build-s1g-tools.sh
+# 4. load + verify
+sudo modprobe morse_usb
+iw phy            # expect a sub-1 GHz (S1G) phy
+dmesg | grep -i morse
 ```
-(First attempt failed with `mmrc-submodule/src/core/mmrc.h: No such file`
-because of a `--depth 1` clone without submodules — the fix is
-`--recurse-submodules` / `git submodule update --init --recursive`.)
 
-Still TODO for Phase 1:
-- **Firmware is NOT in the driver repo** (only the loader `firmware.c`,
-  which reads from `MORSE_FW_DIR`). Source the **MM8108 firmware blobs**
-  (`bcf_*.bin`, `fmac…`) from Morse Micro's release/portal **or** extract
-  them from Gateworks' `gw-openwrt-packages` `mm8108-firmware` package, and
-  drop them in `MORSE_FW_DIR` (grep `firmware.c`/`firmware.h` for the exact
-  path; commonly `/lib/firmware/morse`).
-- Install + load: `insmod` the dot11ah shim then `morse_usb`; verify `iw
-  phy` shows a **sub-1 GHz (S1G)** phy and `dmesg` shows MM8108 registering.
-- Grab the **s1g userspace tools** (`wpa_supplicant_s1g`, `hostapd_s1g`,
-  `morse_cli`) from the Morse release / Gateworks feed for Phase 3.
+Key facts behind the scripts (from the Gateworks GW16167 wiki):
+- **Driver:** `Gateworks/morse_driver` @ `1.16.4-gateworks` — the GW16167
+  fork, **not** bare `MorseMicro/morse_driver`. Native aarch64 USB build
+  against the BSP headers (`/lib/modules/$(uname -r)/build`, present). The
+  first manual attempt failed on `mmrc-submodule/src/core/mmrc.h` from a
+  `--depth 1` clone without submodules; the script uses `--recurse-submodules`.
+- **Firmware:** `MorseMicro/morse-firmware` @ `1.16` — public prebuilt
+  binaries (`mm8108b2-rl.bin` + BCFs); the repo Makefile installs them to
+  `/lib/firmware/morse` (= `MORSE_FW_DIR`). No portal. *Confirm the GW16167
+  board-config (BCF) is the right one for TX power/antenna/region.*
+- **s1g tools:** `MorseMicro/hostap` @ `1.16.4` (→ `wpa_supplicant_s1g`,
+  `hostapd_s1g`) + `MorseMicro/morse_cli` @ `1.16.4`. The hostap fork uses
+  Morse s1g defconfigs — finish that build per its README on first run.
 
-## Phases 2–5
+## Phases 2–5 (config templates staged here)
 
-2. `prudent-meshd` systemd service (done — units + provisioning here).
-3. 802.11s HaLow mesh via `wpa_supplicant_s1g`; pair + validate Stage 1-2
-   over HaLow (overlay `ping6`, Ethernet unplugged).
-4. Liahona AP on the AIC8800 (`hostapd`) — driver already loaded.
-5. NAT gateway (`nftables` masquerade `prudent → wan`).
+2. `prudent-meshd` systemd service — `systemd/*.service` + provisioning (done).
+3. 802.11s HaLow mesh — `wireless/wpa_supplicant_s1g-mesh.conf` (mesh point +
+   SAE; PSK templated by firstboot), brought up by `wireless/halow-mesh-up.sh`
+   (creates `mesh0`, assigns the mesh ULA from `mesh.env`). Then pair +
+   validate Stage 1-2 over HaLow (overlay `ping6`, Ethernet unplugged).
+   *Set the S1G channel/op_class in the conf before TX — both nodes must match.*
+4. Liahona AP on the AIC8800 — `wireless/hostapd-liahona.conf` (`wlan0`,
+   WPA3-SAE; driver already loaded).
+5. NAT gateway — `firewall/nftables.conf` (masquerade Liahona → uplink;
+   allows QUIC/16384 + ICMPv6). Set `WAN`/`LAN` iface names to the node's.
+
+## Subtree layout
+
+```
+debian/
+├── pins.env                      driver/firmware/tool revs (all public GitHub)
+├── deploy.sh                     push binary + configs + units over SSH
+├── apply-pcie-rail-fix.sh        on-node: GW16167 PCIe-slot rail always-on
+├── prudent-firstboot.sh          on-node first-boot provisioning + templating
+├── systemd/                      prudent-meshd.service, prudent-firstboot.service
+├── overlays/                     rock-2a-enable-pcie-rail-always-on.dts
+├── morse/                        build-morse-driver.sh, install-firmware.sh,
+│                                 build-s1g-tools.sh
+├── wireless/                     wpa_supplicant_s1g-mesh.conf, hostapd-liahona.conf,
+│                                 halow-mesh-up.sh
+└── firewall/                     nftables.conf
+```
 
 ## Status (2026-06)
 
 - ✅ Phase 0 — platform up on Radxa Debian; **both radios enumerate on USB**
   (GW16167 HaLow stable at boot with the rail fix; AIC8800/Liahona OOB).
-- ⏳ Phase 1 — `morse_driver` build in progress (needs submodules +
-  firmware, above).
+- ⏳ Phase 1 — build scripts + pinned sources staged (`morse/`, `pins.env`);
+  the build/load/verify-S1G loop runs on the node when boards are reachable.
+- 📝 Phases 3–5 config templates staged (`wireless/`, `firewall/`) — applied
+  during their phases once the HaLow phy is up.

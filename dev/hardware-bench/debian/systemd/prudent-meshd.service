@@ -14,6 +14,11 @@ Documentation=https://prudent.rs
 # depend on mesh0 existing first.
 After=network.target prudent-firstboot.service
 Wants=prudent-firstboot.service
+# Don't thrash if the daemon is wedged on a config/cert error. These are
+# [Unit]-section directives in modern systemd — placed here, NOT in
+# [Service] (systemd silently ignores StartLimit* under [Service]).
+StartLimitIntervalSec=3600
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -26,9 +31,6 @@ ExecStart=/usr/bin/prudent-meshd run --config /etc/prudent-mesh/config.toml
 Environment=RUST_LOG=info
 Restart=on-failure
 RestartSec=2
-# Don't thrash if the daemon is wedged on a config/cert error.
-StartLimitIntervalSec=3600
-StartLimitBurst=5
 
 [Install]
 WantedBy=multi-user.target

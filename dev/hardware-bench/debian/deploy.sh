@@ -43,7 +43,10 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$TARGET" && -n "$SERIAL" && -n "$NETWORK_GID" ]] || {
     echo "deploy.sh: --target, --serial, --network-gid required" >&2; exit 1; }
-[[ -f "$BIN" ]] || { echo "deploy.sh: binary not found: $BIN (cross-compile first)" >&2; exit 1; }
+[[ -f "$BIN" ]] || { echo "deploy.sh: binary not found: $BIN" >&2
+    echo "  cross-compile first (the bin has required-features=[\"daemon\"]):" >&2
+    echo "  cargo zigbuild -p prudent-mesh --features daemon --bin prudent-meshd --release --target aarch64-unknown-linux-musl" >&2
+    exit 1; }
 
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 "$TARGET")
 SCP=(scp -O -o BatchMode=yes)
@@ -56,12 +59,18 @@ MANIFEST_ARGS=(--serial "$SERIAL" --network-gid "$NETWORK_GID" --device-dir "$DE
 "$BENCH_DIR/provisioning/gen-device-manifest.sh" "${MANIFEST_ARGS[@]}"
 
 echo "==> staging files to $TARGET:/tmp/prudent-deploy"
-"${SSH[@]}" 'rm -rf /tmp/prudent-deploy && mkdir -p /tmp/prudent-deploy/{bin,etc,sysd}'
+# Explicit dirs (not brace expansion) — `ssh host '...'` runs under the
+# target's login shell, which may be POSIX sh (dash/ash) where {a,b,c} is
+# not expanded and would create one literal directory.
+"${SSH[@]}" 'rm -rf /tmp/prudent-deploy && mkdir -p /tmp/prudent-deploy/bin /tmp/prudent-deploy/etc /tmp/prudent-deploy/sbin /tmp/prudent-deploy/sysd'
 "${SCP[@]}" "$BIN"                                                    "$TARGET:/tmp/prudent-deploy/bin/prudent-meshd"
 "${SCP[@]}" "$BENCH_DIR/openwrt/files/etc/prudent-mesh/config.toml"   "$TARGET:/tmp/prudent-deploy/etc/config.toml"
 "${SCP[@]}" "$DEV_DIR/device.toml"                                    "$TARGET:/tmp/prudent-deploy/etc/device.toml"
-"${SCP[@]}" "$SCRIPT_DIR/prudent-firstboot.sh"                        "$TARGET:/tmp/prudent-deploy/etc/prudent-firstboot.sh"
+"${SCP[@]}" "$SCRIPT_DIR/prudent-firstboot.sh"                        "$TARGET:/tmp/prudent-deploy/sbin/prudent-firstboot.sh"
 "${SCP[@]}" "$SCRIPT_DIR"/systemd/*.service                          "$TARGET:/tmp/prudent-deploy/sysd/"
+# On-node HaLow mesh bring-up (Phase 3) — operator runs it on the node.
+[[ -f "$SCRIPT_DIR/wireless/halow-mesh-up.sh" ]] && \
+    "${SCP[@]}" "$SCRIPT_DIR/wireless/halow-mesh-up.sh"               "$TARGET:/tmp/prudent-deploy/sbin/halow-mesh-up.sh"
 # Radio configs are optional at this stage (added in Phase 1/3/4).
 for cfg in "$SCRIPT_DIR"/wireless/wpa_supplicant_s1g-mesh.conf "$SCRIPT_DIR"/wireless/hostapd-liahona.conf; do
     [[ -f "$cfg" ]] && "${SCP[@]}" "$cfg" "$TARGET:/tmp/prudent-deploy/etc/"
@@ -73,7 +82,8 @@ echo "==> installing on $TARGET"
     install -d -m0755 /etc/prudent-mesh
     install -m0644 /tmp/prudent-deploy/etc/config.toml          /etc/prudent-mesh/config.toml
     install -m0600 /tmp/prudent-deploy/etc/device.toml          /etc/prudent-mesh/device.toml
-    install -m0755 /tmp/prudent-deploy/etc/prudent-firstboot.sh /usr/local/sbin/prudent-firstboot.sh
+    install -m0755 /tmp/prudent-deploy/sbin/prudent-firstboot.sh /usr/local/sbin/prudent-firstboot.sh
+    [ -f /tmp/prudent-deploy/sbin/halow-mesh-up.sh ] && install -m0755 /tmp/prudent-deploy/sbin/halow-mesh-up.sh /usr/local/sbin/halow-mesh-up.sh || true
     [ -f /tmp/prudent-deploy/etc/wpa_supplicant_s1g-mesh.conf ] && install -m0600 /tmp/prudent-deploy/etc/wpa_supplicant_s1g-mesh.conf /etc/prudent-mesh/ || true
     [ -f /tmp/prudent-deploy/etc/hostapd-liahona.conf ]        && install -m0600 /tmp/prudent-deploy/etc/hostapd-liahona.conf        /etc/prudent-mesh/ || true
     install -m0644 /tmp/prudent-deploy/sysd/*.service /etc/systemd/system/

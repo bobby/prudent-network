@@ -20,6 +20,10 @@
 #   --iface eth0   : Stage 2 (peer over Ethernet)
 #   --iface mesh0  : Stage 5 (peer over the 802.11s HaLow mesh)
 #
+#   --restart-cmd  : how to restart the daemon on each node. Default is the
+#                    OpenWrt procd path; pass the systemd form on Debian:
+#                      --restart-cmd 'systemctl restart prudent-meshd'
+#
 # The peer reach ADDRESS is each node's global/ULA IPv6 on <iface> (where
 # its QUIC endpoint, bound to [::]:16384, is reachable). The mesh OVERLAY
 # address (prdt0) is the thing being established and is NOT used here.
@@ -31,20 +35,22 @@ IFACE="eth0"
 PORT="16384"
 KEYS_DIR="/etc/prudent-mesh/keys"
 PM_DIR="/etc/prudent-mesh"
+RESTART_CMD="/etc/init.d/prudent-meshd restart"
 NODES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --gid)    GID="$2"; shift 2 ;;
-        --iface)  IFACE="$2"; shift 2 ;;
-        --port)   PORT="$2"; shift 2 ;;
-        --node)   NODES+=("$2"); shift 2 ;;
+        --gid)         GID="$2"; shift 2 ;;
+        --iface)       IFACE="$2"; shift 2 ;;
+        --port)        PORT="$2"; shift 2 ;;
+        --restart-cmd) RESTART_CMD="$2"; shift 2 ;;
+        --node)        NODES+=("$2"); shift 2 ;;
         *) echo "pair-nodes.sh: unknown arg $1" >&2; exit 1 ;;
     esac
 done
 
 if [[ -z "$GID" || "${#NODES[@]}" -ne 2 ]]; then
-    echo "usage: pair-nodes.sh --gid <hex10> [--iface eth0|mesh0] [--port 16384] --node <ssh-a> --node <ssh-b>" >&2
+    echo "usage: pair-nodes.sh --gid <hex10> [--iface eth0|mesh0] [--port 16384] [--restart-cmd <cmd>] --node <ssh-a> --node <ssh-b>" >&2
     exit 1
 fi
 
@@ -85,8 +91,8 @@ done
 
 # Write each node's bootstrap list pointing at the OTHER, then restart.
 echo "==> writing bootstrap lists + restarting daemons"
-ssh "$A" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${B_THUMB}@[${B_ADDR}]:${PORT}' && /etc/init.d/prudent-meshd restart"
-ssh "$B" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${A_THUMB}@[${A_ADDR}]:${PORT}' && /etc/init.d/prudent-meshd restart"
+ssh "$A" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${B_THUMB}@[${B_ADDR}]:${PORT}' && ${RESTART_CMD}"
+ssh "$B" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${A_THUMB}@[${A_ADDR}]:${PORT}' && ${RESTART_CMD}"
 
 echo "==> paired. Verify peering on either node:"
 echo "    ssh $A 'prudent-meshd stats --socket /var/run/prudent-meshd.sock get production_peer_connected_total'"

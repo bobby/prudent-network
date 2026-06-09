@@ -52,7 +52,9 @@ dtc -I dts -O dtb "$tmp/in.dts" -o "$tmp/out.dtbo" 2>/dev/null
 dtc -I dtb -O dts "$tmp/out.dtbo" 2>/dev/null | grep -q 'vcc3v3-pcie:gpio' \
     || { echo "recompiled overlay lost its fixups — refusing to install"; exit 1; }
 
-[ -f "$LIVE.orig" ] || { [ -f "$LIVE" ] && cp "$LIVE" "$LIVE.orig"; } || true
+# Back up the pristine stock overlay (whether it was $LIVE or still
+# $DISABLED) before overwriting/removing it, so there's a recovery copy.
+[ -f "$LIVE.orig" ] || cp "$SRC" "$LIVE.orig"
 cp "$tmp/out.dtbo" "$LIVE"
 [ -f "$DISABLED" ] && rm -f "$DISABLED" || true   # ensure it's the enabled name
 u-boot-update
