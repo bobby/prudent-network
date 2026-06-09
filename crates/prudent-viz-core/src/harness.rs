@@ -230,6 +230,7 @@ where
     let max_settle = Duration::from_millis(8_000 + (n as u64) * 90);
     let start = tokio::time::Instant::now();
     let mut stable = 0u32;
+    let mut converged = false;
     loop {
         tokio::time::sleep(poll).await;
         let mut roots: HashSet<PubkeyThumbprint> = HashSet::new();
@@ -249,6 +250,7 @@ where
         }
         let elapsed = start.elapsed();
         if elapsed >= min_settle && stable >= 2 {
+            converged = true;
             break;
         }
         if elapsed >= max_settle {
@@ -256,6 +258,29 @@ where
             break;
         }
     }
+
+    // The convergence poll reads each node's LIVE snapshot, but the captured
+    // trace comes from the periodic tick_report stream, which lags the
+    // snapshot by up to one `report_interval` — and under heavy load some
+    // emitters are starved entirely in the final window. A short grace lets
+    // most nodes flush a post-convergence report (smoother animation)…
+    if converged {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    // …but the trace's FINAL state is taken deterministically from the live
+    // snapshots the poll already verified converged, so the replay can never
+    // end on stale straggler roots regardless of emitter timing. The engine
+    // appends these as a synthetic final frame.
+    let final_roots: Vec<(String, Option<String>)> = nodes_vec
+        .iter()
+        .map(|node| {
+            (
+                thumb_hex(node.thumb),
+                node.actor.snapshot().elected_root().map(thumb_hex),
+            )
+        })
+        .collect();
 
     // Concurrent shutdown — sequential summed to ~110 s at N=300.
     let mut shutdowns = JoinSet::new();
@@ -268,6 +293,7 @@ where
         node_thumbs,
         edges,
         notes,
+        final_roots,
     }
 }
 

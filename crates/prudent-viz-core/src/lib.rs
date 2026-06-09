@@ -90,6 +90,10 @@ pub struct DriverOutput {
     /// Undirected edges as spawn-order index pairs.
     pub edges: Vec<(usize, usize)>,
     pub notes: String,
+    /// Each node's final elected root (hex), read from the live snapshot at
+    /// shutdown. Appended as a synthetic final frame so the replay's end
+    /// state is the verified converged state, not the lagging tick stream.
+    pub final_roots: Vec<(String, Option<String>)>,
 }
 
 /// Result handed to a renderer (the Bevy app, or a captured `.json` trace
@@ -202,6 +206,27 @@ where
         }
     }
     events.sort_by_key(|e| e.get("wall_ms").and_then(|v| v.as_u64()).unwrap_or(0));
+
+    // Append a synthetic final frame from the verified-converged snapshots
+    // (one tick_report per node at the end), so the replay's end state is
+    // the true converged state even where the periodic stream dropped a
+    // straggler's final root. Placed after the last real event; thinning
+    // then keeps only the ones that actually changed (the stragglers).
+    let synth_ms = events
+        .last()
+        .and_then(|e| e.get("wall_ms").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+        + 1;
+    for (thumb, root) in &out.final_roots {
+        if let Some(r) = root {
+            events.push(serde_json::json!({
+                "kind": "tick_report",
+                "wall_ms": synth_ms,
+                "self_thumb": thumb,
+                "elected_root": r,
+            }));
+        }
+    }
 
     // Thin redundant tick_reports: keep a node's first sighting and each
     // elected_root transition, dropping the identical "still root X"
