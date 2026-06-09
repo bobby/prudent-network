@@ -14,7 +14,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bevy::input::mouse::{MouseMotion, MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::PrimitiveTopology;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::window::WindowResolution;
 use bevy_brp_extras::BrpExtrasPlugin;
 use bevy_egui::{egui, EguiContexts, EguiPlugin, EguiPrimaryContextPass};
@@ -53,10 +53,21 @@ impl Default for Playback {
     }
 }
 
+/// thumbprint → node index (0..n). All nodes live in ONE quad mesh; node
+/// `i` owns vertices `[4i, 4i+4)` and its colour is those four verts.
 #[derive(Resource, Default)]
 struct NodeIndex {
-    by_thumb: HashMap<String, Entity>,
+    by_thumb: HashMap<String, usize>,
 }
+
+/// Handle to the single node quad-mesh, so playback can mutate per-node
+/// colours without touching 100k separate entities.
+#[derive(Resource, Default)]
+struct NodeMeshHandle(Option<Handle<Mesh>>);
+
+/// Marker for the single node quad-mesh entity.
+#[derive(Component)]
+struct NodeMesh;
 
 /// Marker for the single static edge-mesh entity (a LineList of all edges,
 /// built once per scene), so it can be despawned on rebuild.
@@ -125,9 +136,6 @@ struct InitialTrace(Option<String>);
 #[derive(Resource, Default)]
 struct EguiWantsPointer(bool);
 
-#[derive(Component)]
-struct NodeMarker;
-
 fn main() {
     let initial = std::env::args().nth(1);
 
@@ -149,6 +157,7 @@ fn main() {
         .init_resource::<Trace>()
         .insert_resource(Playback::default())
         .init_resource::<NodeIndex>()
+        .init_resource::<NodeMeshHandle>()
         .init_resource::<LiveRoots>()
         .init_resource::<SimBridge>()
         .init_resource::<EguiWantsPointer>()
@@ -251,33 +260,59 @@ fn compute_layout(summary: &RunSummary) -> (Vec<String>, HashMap<String, Vec2>) 
 /// Build (or rebuild) the node sprites + the static edge mesh for a
 /// summary. Caller must despawn existing `NodeMarker` / `EdgeMesh`
 /// entities first.
+/// Linear RGBA for a mesh ATTRIBUTE_COLOR vertex.
+fn color_rgba(c: Color) -> [f32; 4] {
+    let l = c.to_linear();
+    [l.red, l.green, l.blue, l.alpha]
+}
+
 fn build_scene(
     commands: &mut Commands,
     summary: &RunSummary,
     node_index: &mut NodeIndex,
+    node_mesh_handle: &mut NodeMeshHandle,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<ColorMaterial>,
     playback: &mut Playback,
 ) {
     let (nodes, pos) = compute_layout(summary);
     let node_size = (480.0 / (nodes.len().max(1) as f32).sqrt()).clamp(3.0, 16.0);
+    let half = node_size * 0.5;
 
+    // All nodes in ONE quad mesh with per-vertex colour. The 2D
+    // ColorMaterial pipeline multiplies a white base by the vertex colour
+    // (VERTEX_COLORS), so one draw call renders every node and playback
+    // mutates the colour attribute in place — no per-entity extraction.
     node_index.by_thumb.clear();
-    for n in &nodes {
-        let p = pos.get(n).copied().unwrap_or(Vec2::ZERO);
-        let e = commands
-            .spawn((
-                Sprite {
-                    color: NODE_UNELECTED,
-                    custom_size: Some(Vec2::splat(node_size)),
-                    ..default()
-                },
-                Transform::from_xyz(p.x, p.y, 1.0),
-                NodeMarker,
-            ))
-            .id();
-        node_index.by_thumb.insert(n.clone(), e);
+    let n = nodes.len();
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n * 4);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(n * 4);
+    let mut indices: Vec<u32> = Vec::with_capacity(n * 6);
+    let gray = color_rgba(NODE_UNELECTED);
+    for (i, name) in nodes.iter().enumerate() {
+        let p = pos.get(name).copied().unwrap_or(Vec2::ZERO);
+        positions.push([p.x - half, p.y - half, 0.0]);
+        positions.push([p.x + half, p.y - half, 0.0]);
+        positions.push([p.x + half, p.y + half, 0.0]);
+        positions.push([p.x - half, p.y + half, 0.0]);
+        colors.extend_from_slice(&[gray; 4]);
+        let b = (i * 4) as u32;
+        indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        node_index.by_thumb.insert(name.clone(), i);
     }
+    let mut node_mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    node_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    node_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    node_mesh.insert_indices(Indices::U32(indices));
+    let nh = meshes.add(node_mesh);
+    let node_mat = materials.add(ColorMaterial::from(Color::WHITE));
+    commands.spawn((
+        Mesh2d(nh.clone()),
+        MeshMaterial2d(node_mat),
+        Transform::from_xyz(0.0, 0.0, 1.0),
+        NodeMesh,
+    ));
+    node_mesh_handle.0 = Some(nh);
 
     // Edges as a single static LineList mesh — built once, drawn by the
     // GPU every frame for free (vs. 500k per-frame gizmo line_2d calls).
@@ -314,6 +349,7 @@ fn setup(
     initial: Res<InitialTrace>,
     mut trace: ResMut<Trace>,
     mut node_index: ResMut<NodeIndex>,
+    mut node_mesh_handle: ResMut<NodeMeshHandle>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut playback: ResMut<Playback>,
@@ -333,6 +369,7 @@ fn setup(
                     &mut commands,
                     &summary,
                     &mut node_index,
+                    &mut node_mesh_handle,
                     &mut meshes,
                     &mut materials,
                     &mut playback,
@@ -349,9 +386,10 @@ fn setup(
 fn poll_sim(
     bridge: Res<SimBridge>,
     mut commands: Commands,
-    old_q: Query<Entity, Or<(With<NodeMarker>, With<EdgeMesh>)>>,
+    old_q: Query<Entity, Or<(With<NodeMesh>, With<EdgeMesh>)>>,
     mut trace: ResMut<Trace>,
     mut node_index: ResMut<NodeIndex>,
+    mut node_mesh_handle: ResMut<NodeMeshHandle>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut playback: ResMut<Playback>,
@@ -371,6 +409,7 @@ fn poll_sim(
                 &mut commands,
                 &summary,
                 &mut node_index,
+                &mut node_mesh_handle,
                 &mut meshes,
                 &mut materials,
                 &mut playback,
@@ -394,8 +433,9 @@ fn advance_playback(
     mut playback: ResMut<Playback>,
     trace: Res<Trace>,
     node_index: Res<NodeIndex>,
+    node_mesh_handle: Res<NodeMeshHandle>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut live: ResMut<LiveRoots>,
-    mut sprites: Query<&mut Sprite, With<NodeMarker>>,
 ) {
     let Some(summary) = trace.summary.as_ref() else {
         return;
@@ -404,6 +444,9 @@ fn advance_playback(
         playback.virtual_ms += (time.delta_secs() * playback.speed) as f64 * 1000.0;
     }
     let events = &summary.events;
+    // Stage colour changes this frame, then apply them to the node mesh in
+    // one pass (one re-upload only when something actually changed).
+    let mut changed: Vec<(usize, [f32; 4])> = Vec::new();
     while playback.cursor < events.len() {
         let ev = &events[playback.cursor];
         let wall = ev.get("wall_ms").and_then(|v| v.as_u64()).unwrap_or(0) as f64;
@@ -413,10 +456,11 @@ fn advance_playback(
         if ev.get("kind").and_then(|v| v.as_str()) == Some("tick_report") {
             if let Some(thumb) = ev.get("self_thumb").and_then(|v| v.as_str()) {
                 let root = ev.get("elected_root").and_then(|v| v.as_str());
-                if let Some(&entity) = node_index.by_thumb.get(thumb) {
-                    if let Ok(mut sprite) = sprites.get_mut(entity) {
-                        sprite.color = root.map(root_color).unwrap_or(NODE_UNELECTED);
-                    }
+                if let Some(&i) = node_index.by_thumb.get(thumb) {
+                    let rgba = root
+                        .map(|r| color_rgba(root_color(r)))
+                        .unwrap_or_else(|| color_rgba(NODE_UNELECTED));
+                    changed.push((i, rgba));
                 }
                 if let Some(r) = root {
                     live.by_node.insert(thumb.to_string(), r.to_string());
@@ -424,6 +468,25 @@ fn advance_playback(
             }
         }
         playback.cursor += 1;
+    }
+    if !changed.is_empty() {
+        if let Some(handle) = &node_mesh_handle.0 {
+            if let Some(mesh) = meshes.get_mut(handle) {
+                if let Some(VertexAttributeValues::Float32x4(cols)) =
+                    mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+                {
+                    for (i, rgba) in changed {
+                        let b = i * 4;
+                        if b + 3 < cols.len() {
+                            cols[b] = rgba;
+                            cols[b + 1] = rgba;
+                            cols[b + 2] = rgba;
+                            cols[b + 3] = rgba;
+                        }
+                    }
+                }
+            }
+        }
     }
     if playback.cursor >= events.len() {
         playback.playing = false;
@@ -438,7 +501,8 @@ fn ui_system(
     bridge: Res<SimBridge>,
     node_index: Res<NodeIndex>,
     mut live: ResMut<LiveRoots>,
-    mut sprites: Query<&mut Sprite, With<NodeMarker>>,
+    node_mesh_handle: Res<NodeMeshHandle>,
+    mut meshes: ResMut<Assets<Mesh>>,
     mut camera: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
     time: Res<Time>,
     mut egui_wants: ResMut<EguiWantsPointer>,
@@ -547,8 +611,16 @@ fn ui_system(
         playback.virtual_ms = 0.0;
         playback.playing = false;
         live.by_node.clear();
-        for mut sprite in &mut sprites {
-            sprite.color = NODE_UNELECTED;
+        // Re-grey every node vertex in the node mesh.
+        if let Some(handle) = &node_mesh_handle.0 {
+            if let Some(mesh) = meshes.get_mut(handle) {
+                if let Some(VertexAttributeValues::Float32x4(cols)) =
+                    mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+                {
+                    let gray = color_rgba(NODE_UNELECTED);
+                    cols.iter_mut().for_each(|c| *c = gray);
+                }
+            }
         }
     }
 
