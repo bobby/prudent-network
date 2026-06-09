@@ -32,10 +32,15 @@ cd "$SRC"
 git submodule update --init --recursive
 
 echo "==> building (native aarch64, USB)"
+# CONFIG_MORSE_VENDOR_COMMAND=y is REQUIRED: wiphy.c/mesh.c/bss_stats.c call
+# morse_vendor_* unconditionally, but vendor.o is gated on this flag — without
+# it the per-object build succeeds then modpost dies with ~10 undefined
+# morse_vendor_* symbols. (Found on the GW16167 bench, 2026-06.)
 make KERNEL_SRC="$KSRC" \
      CONFIG_WLAN_VENDOR_MORSE=m \
      CONFIG_MORSE_USB=y \
      CONFIG_MORSE_USER_ACCESS=y \
+     CONFIG_MORSE_VENDOR_COMMAND=y \
      -j"$(nproc)"
 
 echo "==> built modules:"; find . -name '*.ko' -printf '  %p\n'
@@ -53,6 +58,9 @@ fi
 sudo depmod -a
 
 echo "==> done. After firmware is in $MORSE_FW_DIR:"
-echo "      sudo modprobe morse_usb        # (loads the dot11ah shim too)"
-echo "      iw phy                         # expect a sub-1GHz (S1G) phy"
-echo "      dmesg | grep -i morse          # MM8108 registering"
+echo "      sudo modprobe morse            # USB is built into morse.ko (NOT morse_usb);"
+echo "                                     # pulls in dot11ah. Creates wlanN (Morse OUI 0c:bf:74)."
+echo "      /sbin/iw dev                   # HaLow netdev (iw lives in /sbin, off the ssh PATH)"
+echo "      dmesg | grep -i morse          # MM8108 registering + firmware/BCF load"
+echo "  NOTE: the phy presents dot11ah-TRANSLATED 5 GHz channels to mac80211;"
+echo "        the RF is really sub-1 GHz S1G. Use morse_cli for real S1G channels."

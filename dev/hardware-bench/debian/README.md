@@ -74,7 +74,7 @@ keys, stub site-root, empty bootstrap, hostname, and the per-node mesh ULA
 opens `prdt0` at the `/48` (MTU 1280). Pair over the HaLow mesh with
 `../pair-nodes.sh --iface mesh0 --restart-cmd 'systemctl restart prudent-meshd'`.
 
-## Phase 1 — `morse_driver` build (resume here)
+## Phase 1 — `morse_driver` build ✅ (validated on board B, 2026-06-09)
 
 Gateworks confirms there is **no prebuilt driver package** for generic
 Debian/Ubuntu/Armbian (no `.deb`/DKMS/apt/precompiled `.ko`) — build from
@@ -83,40 +83,54 @@ included); exact revs pinned in `pins.env`. The build is scripted — run on
 the node, in order:
 
 ```bash
+sudo apt-get install -y iw build-essential   # iw lands in /sbin (off ssh PATH)
 # 1. driver (Gateworks fork — GW16167-correct config; clones WITH submodules)
 ./morse/build-morse-driver.sh
-# 2. firmware (public binaries → /lib/firmware/morse via the repo Makefile)
+# 2. firmware (mm8108 + all BCFs → /lib/firmware/morse)
 ./morse/install-firmware.sh
 # 3. s1g userspace tools (wpa_supplicant_s1g + hostapd_s1g + morse_cli)
 ./morse/build-s1g-tools.sh
 # 4. load + verify
-sudo modprobe morse_usb
-iw phy            # expect a sub-1 GHz (S1G) phy
-dmesg | grep -i morse
+sudo modprobe morse                # USB is built INTO morse.ko (NOT a morse_usb.ko)
+/sbin/iw dev                       # -> wlanN with Morse OUI 0c:bf:74 (the HaLow radio)
+dmesg | grep -i morse              # MM8108 + mm8108b2-rl.bin + bcf_boardtype_0807 load
 ```
 
-Key facts behind the scripts (from the Gateworks GW16167 wiki):
-- **Driver:** `Gateworks/morse_driver` @ `1.16.4-gateworks` — the GW16167
-  fork, **not** bare `MorseMicro/morse_driver`. Native aarch64 USB build
-  against the BSP headers (`/lib/modules/$(uname -r)/build`, present). The
-  first manual attempt failed on `mmrc-submodule/src/core/mmrc.h` from a
-  `--depth 1` clone without submodules; the script uses `--recurse-submodules`.
-- **Firmware:** `MorseMicro/morse-firmware` @ `1.16` — public prebuilt
-  binaries (`mm8108b2-rl.bin` + BCFs); the repo Makefile installs them to
-  `/lib/firmware/morse` (= `MORSE_FW_DIR`). No portal. *Confirm the GW16167
-  board-config (BCF) is the right one for TX power/antenna/region.*
+What the hardware taught us (the scripts now bake these in):
+- **Driver build needs `CONFIG_MORSE_VENDOR_COMMAND=y`** — without it the
+  per-object compile succeeds but modpost dies on ~10 undefined `morse_vendor_*`
+  symbols (`wiphy.c`/`mesh.c`/`bss_stats.c` call them; `vendor.o` is flag-gated).
+  `Gateworks/morse_driver@1.16.4-gateworks`, native aarch64 USB build against
+  the BSP headers; clone **with submodules** (the `mmrc-submodule` `mmrc.h`
+  failure was a `--depth 1`-without-submodules clone).
+- **`make install` in `morse-firmware` only lays down `mm6108.bin`** — its
+  `SRC_FILES` hardcodes the MM6108 blob, so the GW16167 (which the driver
+  detects as **MM8108**) gets `mm8108b2-rl.bin not found (-2)`. The mm8108
+  firmware AND the per-board BCFs (`bcf_boardtype_0807.bin` for the GW16167)
+  *are* in the repo, just uninstalled — `install-firmware.sh` now copies the
+  whole `firmware/` + `bcf/` set.
+- **The phy presents `dot11ah`-translated 5 GHz channels** to mac80211; the RF
+  is really sub-1 GHz S1G. `iw phy` showing a 5 GHz band is expected — use
+  `morse_cli` for real S1G channels.
 - **s1g tools:** `MorseMicro/hostap` @ `1.16.4` (→ `wpa_supplicant_s1g`,
-  `hostapd_s1g`) + `MorseMicro/morse_cli` @ `1.16.4`. The hostap fork uses
-  Morse s1g defconfigs — finish that build per its README on first run.
+  `hostapd_s1g`) + `MorseMicro/morse_cli` @ `1.16.4` — finish the hostap build
+  per its README (Morse s1g defconfig).
 
 ## Phases 2–5 (config templates staged here)
 
 2. `prudent-meshd` systemd service — `systemd/*.service` + provisioning (done).
-3. 802.11s HaLow mesh — `wireless/wpa_supplicant_s1g-mesh.conf` (mesh point +
-   SAE; PSK templated by firstboot), brought up by `wireless/halow-mesh-up.sh`
-   (creates `mesh0`, assigns the mesh ULA from `mesh.env`). Then pair +
-   validate Stage 1-2 over HaLow (overlay `ping6`, Ethernet unplugged).
-   *Set the S1G channel/op_class in the conf before TX — both nodes must match.*
+3. HaLow L2 link — pair + validate Stage 1-2 over HaLow (overlay `ping6`,
+   Ethernet unplugged). **⚠️ 802.11s is NOT available on this kernel:** the BSP
+   kernel ships `# CONFIG_MAC80211_MESH is not set`, so the Morse phy advertises
+   IBSS/managed/AP/monitor but **no mesh point** (the "mesh point" line in
+   `iw list` is the AIC8800's phy, not HaLow). Options, easiest first:
+   **(a) IBSS/ad-hoc** over HaLow (Morse supports it; sufficient to carry IP
+   between 2 nodes — the pragmatic bench path); **(b) AP/managed** (one node AP,
+   one STA); **(c)** rebuild the BSP kernel with `CONFIG_MAC80211_MESH=y` or
+   apply Morse's mac80211 backport patches to get real 802.11s. The staged
+   `wpa_supplicant_s1g-mesh.conf` (mode=5) + `halow-mesh-up.sh` assume (c); for
+   (a)/(b) they need rework. *Set the S1G channel/op_class before TX — both
+   nodes must match.*
 4. Liahona AP on the AIC8800 — `wireless/hostapd-liahona.conf` (`wlan0`,
    WPA3-SAE; driver already loaded).
 5. NAT gateway — `firewall/nftables.conf` (masquerade Liahona → uplink;
@@ -143,7 +157,10 @@ debian/
 
 - ✅ Phase 0 — platform up on Radxa Debian; **both radios enumerate on USB**
   (GW16167 HaLow stable at boot with the rail fix; AIC8800/Liahona OOB).
-- ⏳ Phase 1 — build scripts + pinned sources staged (`morse/`, `pins.env`);
-  the build/load/verify-S1G loop runs on the node when boards are reachable.
-- 📝 Phases 3–5 config templates staged (`wireless/`, `firewall/`) — applied
-  during their phases once the HaLow phy is up.
+- ✅ Phase 1 — `morse_driver` built + loaded on **board B (192.168.1.40)**;
+  MM8108 firmware + BCF load, HaLow netdev `wlan1` (Morse OUI `0c:bf:74`) up.
+  Scripts corrected for the vendor flag + mm8108/BCF install. Node A (.37)
+  pending (needs key/access setup + the same build).
+- ⏳ Phase 3 — **blocked on the 802.11s-not-in-kernel finding above**; needs an
+  IBSS/AP/kernel decision before the HaLow L2 link + Stage 1-2 validation.
+- 📝 Phases 4–5 config templates staged (`wireless/`, `firewall/`).
