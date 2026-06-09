@@ -10,6 +10,12 @@ members = [
     "crates/prudent-mesh",
     "crates/prudent-sim",
 ]
+# Visualizer crates are their own workspace roots, kept out of the main
+# workspace. viz-bevy (wgpu/GUI deps) must not enter the L22
+# no-default-features lane or CI matrix. prudent-viz-core is a real-tokio
+# consumer and is excluded so the madsim CI lane (which swaps
+# prudent-sim/mesh to madsim-tokio) never builds it.
+exclude = ["crates/prudent-viz-core", "viz-bevy"]
 
 [workspace.package]
 version      = "0.1.0"

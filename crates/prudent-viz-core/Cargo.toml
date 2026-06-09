@@ -1,0 +1,29 @@
+[package]
+name = "prudent-viz-core"
+version = "0.1.0"
+description = "UI-agnostic engine for the Prudent simulation visualizer: runs mesh scenarios (real TreeRunner or cheap StubTreeRunner), taps the per-actor TickReport stream into the canonical JSONL DemoEvent timeline, and returns/streams it for a renderer (Bevy app, capture tool) to play back."
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+# Own workspace root: deliberately EXCLUDED from the main prudent
+# workspace. The main workspace's madsim CI lane builds members with
+# `--cfg madsim`, which swaps prudent-sim/prudent-mesh to madsim-tokio;
+# this crate is a real-tokio consumer and would break under that swap.
+# Keeping it standalone (like viz-bevy) avoids the conflict. The repo
+# root also lists it under `[workspace] exclude`.
+[workspace]
+
+[lib]
+name = "prudent_viz_core"
+path = "src/lib.rs"
+
+[dependencies]
+prudent-core = { path = "../prudent-core" }
+prudent-sim  = { path = "../prudent-sim", default-features = false, features = ["viz"] }
+prudent-mesh = { path = "../prudent-mesh" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+rand_chacha = { version = "0.3", default-features = false, features = ["std"] }

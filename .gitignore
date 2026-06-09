@@ -1,2 +1,12 @@
 /target/
+# Nested workspace build dirs (viz-app, viz-bevy, prudent-viz-core are
+# their own workspace roots, each with its own target/).
+**/target/
 **/*.rs.bk
+
+# Generated visualizer content / build output.
+viz-bevy/traces/
+
+# Local Claude config (personal, not shared).
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
