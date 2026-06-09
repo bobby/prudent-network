@@ -77,6 +77,9 @@ struct UiState {
     seed_hex: String,
     runner: RunnerKind,
     running: bool,
+    /// Real-time seconds (Time::elapsed) when the current run started, for
+    /// the liveness counter while `running`.
+    run_started_secs: f64,
     status: String,
 }
 
@@ -88,6 +91,7 @@ impl Default for UiState {
             seed_hex: "2a".to_string(),
             runner: RunnerKind::Stub,
             running: false,
+            run_started_secs: 0.0,
             status: "Pick parameters and Run.".to_string(),
         }
     }
@@ -435,6 +439,8 @@ fn ui_system(
     node_index: Res<NodeIndex>,
     mut live: ResMut<LiveRoots>,
     mut sprites: Query<&mut Sprite, With<NodeMarker>>,
+    mut camera: Query<(&mut Transform, &mut Projection), With<Camera2d>>,
+    time: Res<Time>,
     mut egui_wants: ResMut<EguiWantsPointer>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
@@ -443,6 +449,7 @@ fn ui_system(
 
     let mut run_clicked = false;
     let mut reset_clicked = false;
+    let mut reset_view = false;
 
     egui::Window::new("Prudent — controls")
         .default_width(280.0)
@@ -486,7 +493,15 @@ fn ui_system(
             {
                 run_clicked = true;
             }
-            ui.label(&ui_state.status);
+            if ui_state.running {
+                let elapsed = time.elapsed_secs_f64() - ui_state.run_started_secs;
+                ui.colored_label(
+                    egui::Color32::from_rgb(249, 115, 22),
+                    format!("running… {elapsed:.0}s  (sim runs on a worker thread)"),
+                );
+            } else {
+                ui.label(&ui_state.status);
+            }
 
             ui.separator();
             ui.heading("Playback");
@@ -496,6 +511,9 @@ fn ui_system(
                 }
                 if ui.button("⟲ reset").clicked() {
                     reset_clicked = true;
+                }
+                if ui.button("⌖ fit view").clicked() {
+                    reset_view = true;
                 }
             });
             let max_ms = playback.max_ms;
@@ -534,8 +552,19 @@ fn ui_system(
         }
     }
 
+    if reset_view {
+        if let Ok((mut transform, mut projection)) = camera.single_mut() {
+            transform.translation.x = 0.0;
+            transform.translation.y = 0.0;
+            if let Projection::Orthographic(ortho) = projection.as_mut() {
+                ortho.scale = 1.0;
+            }
+        }
+    }
+
     if run_clicked {
         ui_state.running = true;
+        ui_state.run_started_secs = time.elapsed_secs_f64();
         ui_state.status = "running…".to_string();
         let tx = bridge.tx.clone();
         let scenario = ui_state.scenario.clone();
@@ -596,7 +625,10 @@ fn camera_pan_zoom(
         ortho.scale = (ortho.scale * factor).clamp(0.02, 40.0);
     }
 
-    // Left-drag pan (screen delta → world units, scaled by zoom).
+    // Left-drag pan with a "grab" feel — the graph follows the cursor.
+    // Screen delta → world units, scaled by zoom. Screen Y is down-positive
+    // while world Y is up, so x subtracts and y adds (verified on macOS via
+    // the BRP drag test: down-drag moves the camera up, content follows).
     if buttons.pressed(MouseButton::Left) {
         let delta: Vec2 = motion.read().map(|m| m.delta).sum();
         transform.translation.x -= delta.x * ortho.scale;
