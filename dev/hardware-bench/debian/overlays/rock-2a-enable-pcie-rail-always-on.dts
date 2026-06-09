@@ -1,0 +1,121 @@
+/*
+ * rock-2a-enable-pcie-rail-always-on.dts
+ *
+ * Captured + patched Radxa device-tree overlay for the H1 hardware bench
+ * (ROCK 2A / RK3528A, Radxa Debian BSP, kernel 6.1.43-26-rk2312).
+ *
+ * This is Radxa's stock "Enable PCIe" overlay (/boot/dtbo/
+ * rock-2a-enable-pcie.dtbo) with ONE addition: `regulator-always-on;`
+ * on the `vcc3v3_pcie` slot regulator (fragment@0).
+ *
+ * WHY (hard-won, 2026-06): the Gateworks GW16167 Wi-Fi HaLow card is USB
+ * silicon (Morse MM8108) but sits in a Waveshare PCIe-to-M.2-E HAT and
+ * draws its 3.3V from the PCIe slot rail `vcc3v3_pcie`. The stock overlay
+ * lets the `rk-pcie` driver disable that rail ~2s after the PCIe link
+ * fails (there is no PCIe device — the card is USB), cutting power so the
+ * GW16167 USB disconnects. `regulator-always-on` keeps the rail powered
+ * from boot, so the card enumerates at boot (325b:8100 "MM81xx Wi-Fi
+ * HaLow 802.11ah Transceiver") and STAYS across reboots. The PCIe link
+ * itself never trains (lspci empty) — expected; the card is USB.
+ *
+ * GOTCHA: a loose HAT USB pigtail presents identically to the power-cut
+ * symptom (card absent). Seat the pigtail before debugging power. The
+ * robust alternative that avoids this overlay entirely is a native USB
+ * connection (USB-powered M.2-E adapter or an MM8108 USB dongle).
+ *
+ * Apply with ../apply-pcie-rail-fix.sh (preferred — it patches whatever
+ * stock overlay the installed image ships), or compile + install this
+ * verbatim:
+ *   dtc -I dts -O dtb rock-2a-enable-pcie-rail-always-on.dts \
+ *       -o /boot/dtbo/rock-2a-enable-pcie.dtbo && sudo u-boot-update && reboot
+ *
+ * The `target = <0xffffffff>` placeholders + __fixups__ are resolved at
+ * overlay-apply time by U-Boot (do NOT hand-edit them).
+ */
+/dts-v1/;
+
+/ {
+
+	metadata {
+		title = "Enable PCIe";
+		compatible = "radxa,rock-2a";
+		category = "misc";
+		exclusive = "pcie2x1";
+		description = "After enabling PCIe, the USB OTG port supports up to high speed";
+	};
+
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+
+			vcc3v3-pcie {
+				compatible = "regulator-fixed";
+				regulator-name = "vcc3v3_pcie";
+				regulator-always-on;
+				regulator-min-microvolt = <0x325aa0>;
+				regulator-max-microvolt = <0x325aa0>;
+				startup-delay-us = <0x1388>;
+				enable-active-high;
+				gpio = <0xffffffff 0x04 0x00>;
+				vin-supply = <0xffffffff>;
+				phandle = <0x01>;
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <0xffffffff>;
+
+		__overlay__ {
+			enable-active-high;
+			gpio = <0xffffffff 0x05 0x00>;
+		};
+	};
+
+	fragment@2 {
+		target = <0xffffffff>;
+
+		__overlay__ {
+			phys = <0xffffffff>;
+			phy-names = "usb2-phy";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,usb2-lpm-disable;
+		};
+	};
+
+	fragment@3 {
+		target = <0xffffffff>;
+
+		__overlay__ {
+			reset-gpios = <0xffffffff 0x02 0x00>;
+			vpcie3v3-supply = <0x01>;
+			status = "okay";
+		};
+	};
+
+	__symbols__ {
+		vcc3v3_pcie = "/fragment@0/__overlay__/vcc3v3-pcie";
+	};
+
+	__fixups__ {
+		gpio1 = "/fragment@0/__overlay__/vcc3v3-pcie:gpio:0\0/fragment@3/__overlay__:reset-gpios:0";
+		vcc5v0_sys = "/fragment@0/__overlay__/vcc3v3-pcie:vin-supply:0";
+		pcie_usb_selection = "/fragment@1:target:0";
+		gpio4 = "/fragment@1/__overlay__:gpio:0";
+		usbdrd_dwc3 = "/fragment@2:target:0";
+		u2phy_otg = "/fragment@2/__overlay__:phys:0";
+		pcie2x1 = "/fragment@3:target:0";
+	};
+
+	__local_fixups__ {
+
+		fragment@3 {
+
+			__overlay__ {
+				vpcie3v3-supply = <0x00>;
+			};
+		};
+	};
+};
