@@ -116,21 +116,41 @@ What the hardware taught us (the scripts now bake these in):
   `hostapd_s1g`) + `MorseMicro/morse_cli` @ `1.16.4` — finish the hostap build
   per its README (Morse s1g defconfig).
 
+## Real 802.11s — mesh-enabled BSP kernel (`kernel/`)
+
+The stock BSP kernel ships **`# CONFIG_MAC80211_MESH is not set`** with
+`mac80211` **built-in** (`=y`), so the Morse HaLow phy advertises
+IBSS/managed/AP/monitor but **no mesh point** — and a module swap / Morse's
+mac80211 backport can't override a built-in stack. The "mesh point" you see in
+`iw list` is the *AIC8800's* phy, not HaLow. Real 802.11s over HaLow therefore
+needs a **kernel rebuild** (IBSS/ad-hoc would carry IP between nodes without
+one, but Prudent already meshes at L3, so we went for genuine 802.11s).
+
+`kernel/` makes this reproducible — same discipline as `morse/`:
+```bash
+./kernel/build-mesh-kernel.sh      # clone @ PINNED commit, baseline+mesh.config, bindeb-pkg (~2h)
+./kernel/install-mesh-kernel.sh ~  # dpkg -i image+headers; new boot entry, stock kept as fallback
+# reboot; then rebuild morse against the new kernel (vermagic changed)
+```
+- **Build once, install on every node** (identical hw) — copy the `.deb`s, don't rebuild.
+- **Pin the commit, not the branch** (`pins.env KERNEL_REF`): the rolling
+  `rkr4.1` branch advanced **6.1.43 → 6.1.84** between the factory image and our
+  build — a branch ref would silently drift. `config-rk3528-bookworm.baseline`
+  is the captured config of record; `mesh.config` holds the deltas (enable mesh,
+  **and disable the Mali GPU** — the Bifrost `mali.ko` fails modpost on 6.1.84
+  with a DMA_BUF-namespace import error, collateral of the version drift; a
+  headless mesh node needs no GPU).
+- The new kernel is `6.1.84-mesh`, **distinct** from stock `6.1.43-26-rk2312`,
+  so the working kernel remains a u-boot fallback entry (serial-console recoverable).
+- The `.deb`s are build artifacts (gitignored, like the daemon binary + OS image).
+
 ## Phases 2–5 (config templates staged here)
 
 2. `prudent-meshd` systemd service — `systemd/*.service` + provisioning (done).
-3. HaLow L2 link — pair + validate Stage 1-2 over HaLow (overlay `ping6`,
-   Ethernet unplugged). **⚠️ 802.11s is NOT available on this kernel:** the BSP
-   kernel ships `# CONFIG_MAC80211_MESH is not set`, so the Morse phy advertises
-   IBSS/managed/AP/monitor but **no mesh point** (the "mesh point" line in
-   `iw list` is the AIC8800's phy, not HaLow). Options, easiest first:
-   **(a) IBSS/ad-hoc** over HaLow (Morse supports it; sufficient to carry IP
-   between 2 nodes — the pragmatic bench path); **(b) AP/managed** (one node AP,
-   one STA); **(c)** rebuild the BSP kernel with `CONFIG_MAC80211_MESH=y` or
-   apply Morse's mac80211 backport patches to get real 802.11s. The staged
-   `wpa_supplicant_s1g-mesh.conf` (mode=5) + `halow-mesh-up.sh` assume (c); for
-   (a)/(b) they need rework. *Set the S1G channel/op_class before TX — both
-   nodes must match.*
+3. 802.11s HaLow mesh — after the mesh kernel is in, bring up `mesh0` via
+   `wireless/wpa_supplicant_s1g-mesh.conf` (mode=5) + `halow-mesh-up.sh`, then
+   pair + validate Stage 1-2 over HaLow (overlay `ping6`, Ethernet unplugged).
+   *Set the S1G channel/op_class before TX — both nodes must match.*
 4. Liahona AP on the AIC8800 — `wireless/hostapd-liahona.conf` (`wlan0`,
    WPA3-SAE; driver already loaded).
 5. NAT gateway — `firewall/nftables.conf` (masquerade Liahona → uplink;
@@ -148,6 +168,8 @@ debian/
 ├── overlays/                     rock-2a-enable-pcie-rail-always-on.dts
 ├── morse/                        build-morse-driver.sh, install-firmware.sh,
 │                                 build-s1g-tools.sh
+├── kernel/                       build-mesh-kernel.sh, install-mesh-kernel.sh,
+│                                 mesh.config, config-rk3528-bookworm.baseline
 ├── wireless/                     wpa_supplicant_s1g-mesh.conf, hostapd-liahona.conf,
 │                                 halow-mesh-up.sh
 └── firewall/                     nftables.conf
@@ -161,6 +183,8 @@ debian/
   MM8108 firmware + BCF load, HaLow netdev `wlan1` (Morse OUI `0c:bf:74`) up.
   Scripts corrected for the vendor flag + mm8108/BCF install. Node A (.37)
   pending (needs key/access setup + the same build).
-- ⏳ Phase 3 — **blocked on the 802.11s-not-in-kernel finding above**; needs an
-  IBSS/AP/kernel decision before the HaLow L2 link + Stage 1-2 validation.
+- 🔨 Mesh kernel — `kernel/` build scripts + pinned source landed; `6.1.84-mesh`
+  building on board B (one-time, then the `.deb` installs on both nodes).
+- ⏳ Phase 3 — gated on the mesh kernel booting + `iw list` showing mesh point,
+  then `mesh0` bring-up + Stage 1-2 validation over HaLow.
 - 📝 Phases 4–5 config templates staged (`wireless/`, `firewall/`).

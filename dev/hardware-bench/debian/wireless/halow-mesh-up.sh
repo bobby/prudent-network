@@ -1,49 +1,64 @@
 #!/usr/bin/env bash
+# halow-mesh-up.sh — bring up the GW16167 (Morse MM8108) as an 802.11s S1G mesh
+# point via wpa_supplicant_s1g, and assign this node's overlay-peer ULA. Safe to
+# run at boot (prudent-halow-mesh.service) or by hand; idempotent.
 #
-# Bring up the 802.11s HaLow mesh on a Radxa Debian bench node and assign the
-# node's mesh ULA. Run ON the node (root). Idempotent.
+# US S1G channel 5 (904.5 MHz, 1 MHz BW). Open mesh — Prudent's TOFU/admission
+# layer is the real security boundary.
 #
-#   1. start wpa_supplicant_s1g with the rendered mesh conf  (creates mesh0)
-#   2. wait for mesh0 to appear
-#   3. assign the per-node mesh ULA recorded in mesh.env by firstboot
-#
-# Phase-3 L2 check after this:  iw dev mesh0 station dump   (peer present)
-# Then pair Prudent over it:    pair-nodes.sh --iface mesh0 \
-#                                  --restart-cmd 'systemctl restart prudent-meshd'
+# NB: do NOT create a new vif named mesh0 — systemd-udevd renames it back to
+# wlx<mac> (predictable naming), which makes wpa lose it. Set type in place on
+# the morse iface (whose name is MAC-derived and differs per board; detect it by
+# driver = morse_usb).
+set -u
 
-set -euo pipefail
+CONF=/etc/prudent-mesh/wpa_supplicant_s1g-mesh.conf
+MESH_ENV=/etc/prudent-mesh/mesh.env
 
-CONF="${MESH_CONF:-/etc/prudent-mesh/wpa_supplicant_s1g-mesh.conf}"
-ENVF="${MESH_ENV:-/etc/prudent-mesh/mesh.env}"
-IFACE="${MESH_IFACE:-mesh0}"
-WPA_BIN="${WPA_S1G_BIN:-wpa_supplicant_s1g}"
-
-[ -r "$CONF" ] || { echo "missing mesh conf $CONF (run firstboot/deploy first)" >&2; exit 1; }
-
-# 1. wpa_supplicant_s1g (mesh0 is created by the driver/supplicant).
-if ! pgrep -af "$WPA_BIN.*$CONF" >/dev/null; then
-    echo "==> starting $WPA_BIN on $IFACE"
-    "$WPA_BIN" -B -i "$IFACE" -c "$CONF" -D nl80211
-fi
-
-# 2. wait for the iface.
-for _ in $(seq 1 20); do
-    ip link show "$IFACE" >/dev/null 2>&1 && break
-    sleep 0.5
+# --- find the morse iface (driver morse_usb); poll, since at boot it appears
+#     asynchronously after the GW16167 USB device enumerates + modalias autoload.
+find_morse_if() {
+	for n in /sys/class/net/wl*; do
+		[ -e "$n" ] || continue
+		d=$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)" 2>/dev/null)
+		case "$d" in morse*) basename "$n"; return 0 ;; esac
+	done
+	return 1
+}
+MIF=""
+for _ in $(seq 1 30); do
+	MIF="$(find_morse_if || true)"
+	[ -n "$MIF" ] && break
+	# nudge the module in case udev hasn't autoloaded it yet
+	modprobe morse 2>/dev/null || true
+	sleep 2
 done
-ip link show "$IFACE" >/dev/null 2>&1 || { echo "$IFACE did not appear" >&2; exit 1; }
-ip link set "$IFACE" up
+[ -n "$MIF" ] || { echo "ERROR: no morse iface (driver morse_usb) after 60s — GW16167 not enumerated?" >&2; exit 1; }
+echo "morse iface=$MIF"
 
-# 3. assign the mesh ULA (MESH_ULA=fd<gid>::N/64, written by firstboot).
-if [ -r "$ENVF" ]; then
-    # shellcheck source=/dev/null
-    . "$ENVF"
-    if [ -n "${MESH_ULA:-}" ]; then
-        ip -6 addr replace "$MESH_ULA" dev "$IFACE"
-        echo "==> $IFACE up, mesh ULA $MESH_ULA"
-    fi
-else
-    echo "WARN: $ENVF absent — mesh ULA not assigned (firstboot writes it)" >&2
+# --- (re)start wpa_supplicant_s1g on the morse iface as an S1G mesh point.
+pkill -f "wpa_supplicant_s1g.*-i $MIF" 2>/dev/null || true
+sleep 1
+ip link set "$MIF" down 2>/dev/null || true
+iw dev "$MIF" set type mp 2>/dev/null || iw dev "$MIF" set type mesh 2>/dev/null || true
+mkdir -p /var/run/wpa_supplicant_s1g
+wpa_supplicant_s1g -i "$MIF" -c "$CONF" -D nl80211 -B -f /tmp/wpa_s1g.log
+
+# --- assign this node's mesh ULA (recorded by prudent-firstboot in mesh.env).
+#     prudent-meshd peers over this address; the overlay (prdt0) rides it.
+if [ -r "$MESH_ENV" ]; then
+	# shellcheck source=/dev/null
+	. "$MESH_ENV"
+	if [ -n "${MESH_ULA:-}" ]; then
+		ip -6 addr flush dev "$MIF" scope global 2>/dev/null || true
+		ip -6 addr add "$MESH_ULA" dev "$MIF" 2>/dev/null || true
+		echo "assigned $MESH_ULA on $MIF"
+	fi
 fi
+ip link set "$MIF" up 2>/dev/null || true
 
-echo "==> L2 check: iw dev $IFACE station dump"
+# --- brief status (non-fatal).
+sleep 5
+echo "=== $MIF ==="; ip -br addr show "$MIF" 2>/dev/null || true
+echo "=== peers ==="; iw dev "$MIF" station dump 2>/dev/null | grep -E "Station|mesh plink|signal:" || echo "  (no peers yet — needs the other node up)"
+exit 0

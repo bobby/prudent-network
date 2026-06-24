@@ -26,7 +26,13 @@ sudo install -d -m0755 "$MORSE_FW_DIR"
 # Flatten every firmware blob + every BCF into MORSE_FW_DIR. The driver loads
 # them by bare filename (morse/mm8108b2-rl.bin, morse/bcf_boardtype_0807.bin),
 # so a flat copy of the whole set lets it pick what the detected chip+board need.
-find firmware bcf -type f -name '*.bin' -print0 | sudo xargs -0 -I{} install -m0644 {} "$MORSE_FW_DIR/"
+# `-xtype f` (NOT `-type f`): the per-board BCFs are SYMLINKS into the generic
+# set (e.g. bcf_boardtype_0807.bin -> bcf_mf15457.bin). `-type f` skips symlinks,
+# so the driver's requested morse/bcf_boardtype_0807.bin ends up missing and the
+# probe fails -2 even though the firmware loaded. `-xtype f` matches symlinks
+# whose target is a regular file; `install` then copies the dereferenced content.
+# (Found on the GW16167 Armbian bench, 2026-06.)
+find firmware bcf -xtype f -name '*.bin' -print0 | sudo xargs -0 -I{} install -m0644 {} "$MORSE_FW_DIR/"
 
 # `|| true`: diagnostic listing — don't let `set -o pipefail` abort the
 # (already-successful) install if the pipe closes early (SIGPIPE on ls).

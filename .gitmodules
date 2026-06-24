@@ -1,0 +1,3 @@
+[submodule "dev/hardware-bench/armbian"]
+	path = dev/hardware-bench/armbian
+	url = https://github.com/armbian/build.git

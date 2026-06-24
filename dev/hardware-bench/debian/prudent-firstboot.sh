@@ -74,20 +74,46 @@ MESH_ULA=fdab:cdef:1234:ffff::${BENCH_HOSTID}/64
 MESH_ID=${MESH_ID}
 EOF
 
-# 6. Template the radio config PSKs in place (if the configs were deployed).
+# 6. Template the radio config PSKs in place (only where a placeholder exists).
 # Escape the sed REPLACEMENT metacharacters (\, &, and the | delimiter) so a
 # secret containing any of them substitutes literally instead of corrupting
 # the expression or re-inserting the match. (Secrets are single-line PSKs.)
+# NB: the validated S1G mesh config is OPEN (key_mgmt=NONE) — Prudent's TOFU
+# layer is the security boundary — so it carries no __MESH_PSK__ placeholder and
+# the substitution is a no-op there. Only warn about a missing PSK when the
+# config actually expects one (a SAE variant with the placeholder present).
 WPA_MESH="$PM_DIR/wpa_supplicant_s1g-mesh.conf"
 HOSTAPD_LIAHONA="$PM_DIR/hostapd-liahona.conf"
 sed_escape() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
 if [ -f "$WPA_MESH" ]; then
-    [ -n "$MESH_PSK" ] || echo "prudent-firstboot: WARN empty mesh_psk — $WPA_MESH will have an empty sae_password (mesh won't authenticate)" | systemd-cat -t prudent-firstboot
+    if grep -q '__MESH_PSK__' "$WPA_MESH" && [ -z "$MESH_PSK" ]; then
+        echo "prudent-firstboot: WARN $WPA_MESH expects a PSK but mesh_psk is empty" | systemd-cat -t prudent-firstboot
+    fi
     sed -i "s|__MESH_ID__|$(sed_escape "$MESH_ID")|g; s|__MESH_PSK__|$(sed_escape "$MESH_PSK")|g" "$WPA_MESH"
 fi
 if [ -f "$HOSTAPD_LIAHONA" ]; then
-    [ -n "$LIAHONA_PSK" ] || echo "prudent-firstboot: WARN empty liahona_psk — $HOSTAPD_LIAHONA will have an empty wpa_passphrase (hostapd won't start)" | systemd-cat -t prudent-firstboot
+    if grep -q '__LIAHONA_PSK__' "$HOSTAPD_LIAHONA" && [ -z "$LIAHONA_PSK" ]; then
+        echo "prudent-firstboot: WARN $HOSTAPD_LIAHONA expects a PSK but liahona_psk is empty" | systemd-cat -t prudent-firstboot
+    fi
     sed -i "s|__LIAHONA_PSK__|$(sed_escape "$LIAHONA_PSK")|g" "$HOSTAPD_LIAHONA"
+fi
+
+# 6b. Time sync: fill the chrony peer ULA (the OTHER bench node's static HaLow
+# ULA — 2-node complement) into the image-baked chrony.conf template. This keeps
+# both boards on a common clock; a >60 s inter-board skew silently rejects every
+# RootAnnouncement (RK3528 has no RTC). See debian/timesync/chrony-prudent.conf.
+CHRONY_CONF="/etc/chrony/chrony.conf"
+if [ -f "$CHRONY_CONF" ] && grep -q '__PEER_ULA__' "$CHRONY_CONF"; then
+    case "$BENCH_HOSTID" in
+        1) PEER_HOSTID=2 ;;
+        2) PEER_HOSTID=1 ;;
+        *) PEER_HOSTID="" ;;
+    esac
+    if [ -n "$PEER_HOSTID" ]; then
+        sed -i "s|__PEER_ULA__|fdab:cdef:1234:ffff::${PEER_HOSTID}|g" "$CHRONY_CONF"
+        systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
+        echo "prudent-firstboot: chrony peer = fdab:cdef:1234:ffff::${PEER_HOSTID}" | systemd-cat -t prudent-firstboot
+    fi
 fi
 
 # 7. Log this node's identity (the pairing step reads it; also any time via
