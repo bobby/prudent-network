@@ -56,11 +56,36 @@ SSID + iface names) and the STA client config from `device.toml`
 (`sta_ssid` / `sta_psk`). An empty `sta_ssid` disables the STA arm — the board
 then stays in Liahona-AP mode whenever there is no Ethernet.
 
+## Pure-IPv6 phone path (works without NAT64/DNS64)
+
+A phone on a **non-gateway** board's Liahona AP reaches the IPv6 internet
+end-to-end with no NAT64/DNS64:
+
+- the AP hands the phone an IPv6 ULA (`fd74:9900::/64`) via SLAAC + RA, a default
+  route (the board), and a public IPv6 resolver (RDNSS) — see
+  `dnsmasq-liahona.conf`;
+- `setup_liahona_v6` (in `prudent-netmgr.sh`) enables IPv6 forwarding and
+  installs a **NAT66** rule masquerading the Liahona prefix onto the board's own
+  `prdt0` (mesh) address, in a dedicated `ip6 prudent_liahona` table.
+
+The NAT66 is the load-bearing trick: the mesh routes **member** addresses (L15
+hybrid-key IIDs), not the phone's subnet, so the phone is masqueraded to look
+like it originates from the board (a member). Replies route back to the board
+as a normal peer; the board un-NATs to the phone. On a gateway the phone
+egresses via the uplink instead (the `ip6 nat` uplink-masquerade fires by output
+interface), so the same rules cover both roles. Path:
+
+```
+iPhone (fd74:9900::x) → board A (NAT66 → A's mesh addr) → HaLow → board B
+  → (NAT66 → B's global IPv6) → IPv6 internet → … → back
+```
+
+Use a dual-stack / IPv6 test site (`test-ipv6.com`, `ipv6.google.com`).
+
 ## Known follow-up
 
-IPv4-via-NAT64 from a **non-gateway** board needs its resolver to return
-`64:ff9b::` addresses (DNS64). Cross-node DNS64 orchestration (pointing a
-non-gateway node's resolver at a gateway's unbound over the mesh) is deferred;
-the IPv6-native mesh→gateway→internet path works today for non-gateway nodes,
-and every board with its own uplink (the two locked bench use-cases) gets full
-IPv4+IPv6 via its local NAT64/DNS64.
+**IPv4-only sites** from any non-gateway phone still need NAT64 + DNS64 returning
+`64:ff9b::` addresses. Cross-node DNS64 orchestration (a non-gateway resolver
+forwarding to a gateway's unbound over the mesh) is deferred; the pure-IPv6 path
+above covers dual-stack sites today, and every board with its own uplink (the
+two locked bench use-cases) gets full IPv4+IPv6 via its local NAT64/DNS64.

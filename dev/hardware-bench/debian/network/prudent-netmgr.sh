@@ -48,7 +48,9 @@ ETH_IFACE="end1"                     # RK3528 GMAC (Radxa BSP)
 WLAN_IFACE="wlan0"                   # on-board AIC8800
 MESH_IFACE="mesh0"                   # HaLow S1G mesh (managed by halow-mesh-up)
 TUN_IFACE="prdt0"                    # Prudent overlay TUN (managed by the daemon)
-LIAHONA_ADDR="10.74.99.1/24"         # AP gateway address for phones
+LIAHONA_ADDR="10.74.99.1/24"         # AP gateway address for phones (IPv4)
+LIAHONA6_ADDR="fd74:9900::1/64"      # AP gateway address for phones (IPv6 ULA)
+LIAHONA6_PREFIX="fd74:9900::/64"     # the Liahona IPv6 prefix (for NAT66 + RA)
 NAT64_PREFIX="64:ff9b::/96"          # well-known NAT64 prefix (RFC 6052)
 STA_SSID=""                          # configured Wi-Fi to join when no Ethernet
 TICK_SECS=20                         # safety re-eval cadence
@@ -80,9 +82,35 @@ stop_dhcp()  { command -v dhcpcd >/dev/null 2>&1 && dhcpcd -k "$1" >/dev/null 2>
 
 # --- wlan0 role transitions ------------------------------------------------
 
+# ADR-0077 pure-IPv6 Liahona: give phones a routable IPv6 path across the mesh
+# with NO NAT64/DNS64. The mesh routes member addresses (the L15 hybrid-key
+# IIDs), not the phone's subnet — so we masquerade the Liahona prefix onto THIS
+# node's own prdt0 (mesh) address (NAT66). Replies then route back to us as a
+# normal mesh peer, and we un-NAT to the phone. On a gateway the phone egresses
+# via the uplink instead (the gateway nftables `ip6 nat` uplink-masquerade fires
+# by oifname), so this prdt0-scoped rule is inert there — both rules coexist and
+# self-select by output interface. Kept in a dedicated table so the gateway
+# disable_nat (which deletes `ip6 nat`) never touches it.
+setup_liahona_v6() {
+    sysctl -wq net.ipv6.conf.all.forwarding=1 2>/dev/null || true
+    ip -6 addr add "$LIAHONA6_ADDR" dev "$WLAN_IFACE" 2>/dev/null || true
+    nft add table ip6 prudent_liahona 2>/dev/null || true
+    nft 'add chain ip6 prudent_liahona postrouting { type nat hook postrouting priority srcnat ; }' 2>/dev/null || true
+    # Idempotent: flush our chain before re-adding the single rule.
+    nft flush chain ip6 prudent_liahona postrouting 2>/dev/null || true
+    nft add rule ip6 prudent_liahona postrouting ip6 saddr "$LIAHONA6_PREFIX" oifname "$TUN_IFACE" masquerade 2>/dev/null \
+        || log "WARN could not install Liahona NAT66 rule (phones won't reach the mesh over IPv6)"
+}
+
+teardown_liahona_v6() {
+    nft delete table ip6 prudent_liahona 2>/dev/null || true
+    ip -6 addr flush dev "$WLAN_IFACE" 2>/dev/null || true
+}
+
 stop_ap() {
     systemctl stop prudent-liahona-ap.service 2>/dev/null || true
     systemctl stop prudent-liahona-dhcp.service 2>/dev/null || true
+    teardown_liahona_v6
     ip addr flush dev "$WLAN_IFACE" 2>/dev/null || true
 }
 
@@ -92,6 +120,7 @@ start_ap() {
     ip addr flush dev "$WLAN_IFACE" 2>/dev/null || true
     ip addr add "$LIAHONA_ADDR" dev "$WLAN_IFACE" 2>/dev/null || true
     ip link set "$WLAN_IFACE" up 2>/dev/null || true
+    setup_liahona_v6
     systemctl restart prudent-liahona-ap.service 2>/dev/null || true
     systemctl restart prudent-liahona-dhcp.service 2>/dev/null || true
 }
