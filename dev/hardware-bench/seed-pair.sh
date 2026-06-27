@@ -25,7 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 NETWORK_GID=""; SERIAL_A="PM-HW-0001"; SERIAL_B="PM-HW-0002"; MESH_ID="prudent-halow"
-WIFI_SSID=""; WIFI_PSK_FILE=""; SSH_PUBKEY=""; MESH_PSK_FILE=""
+WIFI_SSID=""; WIFI_PSK_FILE=""; SSH_PUBKEY=""; MESH_PSK_FILE=""; LIAHONA_PSK_FILE=""
 OUT_DIR="$SCRIPT_DIR/target/paired"
 BIN="$REPO_ROOT/target/aarch64-unknown-linux-musl/release/prudent-meshd"
 PORT=16384
@@ -41,6 +41,7 @@ while [[ $# -gt 0 ]]; do
 		--wifi-psk-file) WIFI_PSK_FILE="$2"; shift 2 ;;
 		--ssh-pubkey) SSH_PUBKEY="$2"; shift 2 ;;
 		--mesh-psk-file) MESH_PSK_FILE="$2"; shift 2 ;;
+		--liahona-psk-file) LIAHONA_PSK_FILE="$2"; shift 2 ;;
 		--out-dir) OUT_DIR="$2"; shift 2 ;;
 		--binary) BIN="$2"; shift 2 ;;
 		*) echo "seed-pair.sh: unknown arg $1" >&2; exit 1 ;;
@@ -90,6 +91,7 @@ common=(--network-gid "$NETWORK_GID" --mesh-id "$MESH_ID")
 [[ -n "$WIFI_PSK_FILE" ]] && common+=(--wifi-psk-file "$WIFI_PSK_FILE")
 [[ -n "$SSH_PUBKEY" ]]    && common+=(--ssh-pubkey "$SSH_PUBKEY")
 [[ -n "$MESH_PSK_FILE" ]] && common+=(--mesh-psk-file "$MESH_PSK_FILE")
+[[ -n "$LIAHONA_PSK_FILE" ]] && common+=(--liahona-psk-file "$LIAHONA_PSK_FILE")
 
 echo "==> seeding $SERIAL_A"
 "$SCRIPT_DIR/seed-armbian-image.sh" --serial "$SERIAL_A" \
