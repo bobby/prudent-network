@@ -71,9 +71,14 @@ has_carrier() {
 }
 
 # An interface has a usable IPv4 lease when it carries a non-link-local
-# global address.
+# global address. CRUCIAL: exclude the 169.254/16 IPv4LL (APIPA) fallback —
+# dhcpcd assigns it as `scope global noprefixroute` when DHCP fails, so a bare
+# `scope global` check false-matches it and would declare an uplink (and flip
+# the node to gateway) on a board that has carrier but NO DHCP lease / no
+# internet. (H1 bench: board B sat on 169.254 yet claimed gateway=true.)
 has_ipv4() {
-    ip -4 -o addr show dev "$1" scope global 2>/dev/null | grep -q .
+    ip -4 -o addr show dev "$1" scope global 2>/dev/null \
+        | grep -oE 'inet [0-9.]+' | grep -vE '^inet 169\.254\.' | grep -q inet
 }
 
 # --- DHCP client (dhcpcd is baked; fall back to busybox udhcpc shape) -------
