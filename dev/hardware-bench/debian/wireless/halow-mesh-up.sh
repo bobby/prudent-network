@@ -10,10 +10,15 @@
 # wlx<mac> (predictable naming), which makes wpa lose it. Set type in place on
 # the morse iface (whose name is MAC-derived and differs per board; detect it by
 # driver = morse_usb).
-set -u
+set -euo pipefail
 
 CONF=/etc/prudent-mesh/wpa_supplicant_s1g-mesh.conf
 MESH_ENV=/etc/prudent-mesh/mesh.env
+
+# The mesh config is load-bearing: without it wpa_supplicant_s1g cannot join
+# the S1G mesh. Fail fast (and let systemd mark the unit failed) rather than
+# limp on to ULA assignment + `exit 0` while the L2 link is silently down.
+[ -r "$CONF" ] || { echo "ERROR: missing/unreadable mesh conf $CONF" >&2; exit 1; }
 
 # --- find the morse iface (driver morse_usb); poll, since at boot it appears
 #     asynchronously after the GW16167 USB device enumerates + modalias autoload.

@@ -241,9 +241,13 @@ where
             // backstop. On the origination path the local node is the
             // source host, not a router, so the packet is forwarded
             // unchanged (RFC 8200).
-            let relayed: Vec<u8> = if is_relay {
+            // On the relay path `decrement_hop_limit` returns an owned,
+            // mutated copy; on the origination path nothing is mutated, so
+            // borrow the caller's buffer (`send_data` takes `&[u8]`) — no
+            // per-packet allocation/memcpy on the hot path.
+            let relayed: std::borrow::Cow<'_, [u8]> = if is_relay {
                 match crate::tun::packet::decrement_hop_limit(packet) {
-                    Some(buf) => buf,
+                    Some(buf) => std::borrow::Cow::Owned(buf),
                     None => {
                         metrics.inc_hop_limit_exceeded();
                         metrics.inc_forwarding(ForwardingOutcome::Drop);
@@ -251,7 +255,7 @@ where
                     }
                 }
             } else {
-                packet.to_vec()
+                std::borrow::Cow::Borrowed(packet)
             };
             // Sync RwLock — released before any `.await` follows.
             let conn = peer_connections
@@ -272,7 +276,7 @@ where
                     // whose inbound loop is running. Killing the
                     // receiver because the relay target is unhappy is
                     // wrong (F2).
-                    match conn.send_data(&relayed) {
+                    match conn.send_data(relayed.as_ref()) {
                         Ok(()) => {
                             metrics.inc_forwarding(ForwardingOutcome::Forward);
                         }
@@ -296,10 +300,29 @@ where
             // non-member (internet) address. Write the packet back to
             // the local TUN; the host kernel — whose real default route
             // on a gateway is the uplink, never `prdt0` — routes it out
-            // + NATs it. No hop-limit decrement here (the kernel does
-            // that when it forwards). Loop guard 1: a gateway returns
-            // Egress, never Forward, for a non-member destination.
-            match tun.write_packet(packet).await {
+            // + NATs it. On the relay path the gateway is itself a
+            // forwarding router for this packet, so decrement the IPv6
+            // hop limit first (RFC 8200) and drop an expired packet with
+            // the universal loop-backstop counter — defense in depth
+            // against a host whose kernel route still points a covering
+            // prefix back at `prdt0` (loop guard 2 on the egress path).
+            // On the origination path the local node is the source host,
+            // not a router, so the packet egresses unchanged. Loop guard
+            // 1: a gateway returns Egress, never Forward, for a non-member
+            // destination.
+            let egressed: std::borrow::Cow<'_, [u8]> = if is_relay {
+                match crate::tun::packet::decrement_hop_limit(packet) {
+                    Some(buf) => std::borrow::Cow::Owned(buf),
+                    None => {
+                        metrics.inc_hop_limit_exceeded();
+                        metrics.inc_forwarding(ForwardingOutcome::Drop);
+                        return Ok(());
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(packet)
+            };
+            match tun.write_packet(egressed.as_ref()).await {
                 Ok(()) => {
                     metrics.inc_gateway_egress();
                 }

@@ -142,6 +142,13 @@ pub struct MeshMetrics {
     /// `forwarding_drop` so operators can tell "no route to a member"
     /// from "no gateway for the internet".
     gateway_no_gateway_known_drop: AtomicU64,
+    /// Packets dropped because their destination is inside this mesh's
+    /// own `fd[GID]::/48` ULA but we hold no route to it (a multi-hop or
+    /// currently-unreachable member). Distinct from the gateway drops:
+    /// these are in-mesh destinations that MUST NOT be egressed toward
+    /// the internet uplink (ADR-0077; would otherwise leak the ULA and
+    /// silently mis-deliver).
+    mesh_no_route_drop: AtomicU64,
     /// Packets dropped because their IPv6 hop limit reached 0/1 on a
     /// Forward decision — the universal routing-loop backstop (ADR-0077
     /// loop guard 2).
@@ -755,6 +762,9 @@ impl MeshMetrics {
         self.gateway_no_gateway_known_drop
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_mesh_no_route_drop(&self) {
+        self.mesh_no_route_drop.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_hop_limit_exceeded(&self) {
         self.hop_limit_exceeded.fetch_add(1, Ordering::Relaxed);
     }
@@ -988,6 +998,9 @@ impl MeshMetrics {
     }
     pub fn gateway_no_gateway_known_drop_total(&self) -> u64 {
         self.gateway_no_gateway_known_drop.load(Ordering::Relaxed)
+    }
+    pub fn mesh_no_route_drop_total(&self) -> u64 {
+        self.mesh_no_route_drop.load(Ordering::Relaxed)
     }
     pub fn hop_limit_exceeded_total(&self) -> u64 {
         self.hop_limit_exceeded.load(Ordering::Relaxed)

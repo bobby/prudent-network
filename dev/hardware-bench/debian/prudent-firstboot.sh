@@ -42,6 +42,11 @@ toml_get() {
 SERIAL="$(toml_get serial)"
 NETWORK_GID="$(toml_get network_gid)"
 MESH_ID="$(toml_get mesh_id)"
+# Default to the shipped SSID when device.toml omits mesh_id — an empty value
+# would template the S1G mesh config down to `ssid=""`, which fails the mesh
+# join. (The radio config carries the `__MESH_ID__` token so a configured
+# mesh_id gives each deployment a distinct L2 SSID.)
+[ -n "$MESH_ID" ] || MESH_ID=prudent-halow
 MESH_PSK="$(toml_get mesh_psk)"
 LIAHONA_PSK="$(toml_get liahona_psk)"
 
@@ -111,9 +116,18 @@ if [ -f "$CHRONY_CONF" ] && grep -q '__PEER_ULA__' "$CHRONY_CONF"; then
     esac
     if [ -n "$PEER_HOSTID" ]; then
         sed -i "s|__PEER_ULA__|fdab:cdef:1234:ffff::${PEER_HOSTID}|g" "$CHRONY_CONF"
-        systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
         echo "prudent-firstboot: chrony peer = fdab:cdef:1234:ffff::${PEER_HOSTID}" | systemd-cat -t prudent-firstboot
+    else
+        # No 2-node complement for this host id (the static peer model is
+        # 1<->2). Leaving the literal __PEER_ULA__ token in place would make
+        # chrony fail to parse and never start — and with no RTC the node
+        # would free-run and silently reject every RootAnnouncement. Strip
+        # the fallback peer line instead; the NTP pools remain as the
+        # primary source.
+        sed -i '/__PEER_ULA__/d' "$CHRONY_CONF"
+        echo "prudent-firstboot: WARN no 2-node chrony peer for host id ${BENCH_HOSTID}; dropped peer line, relying on NTP pools" | systemd-cat -t prudent-firstboot
     fi
+    systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
 fi
 
 # 7. Log this node's identity (the pairing step reads it; also any time via

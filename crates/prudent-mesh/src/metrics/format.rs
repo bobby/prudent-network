@@ -200,6 +200,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "mesh_no_route_drop_total",
+        "Packets dropped: destination is an in-mesh ULA with no route (never egressed to the uplink).",
+        metrics.mesh_no_route_drop_total(),
+    );
+    emit(
+        &mut s,
         "hop_limit_exceeded_total",
         "Packets dropped because the IPv6 hop limit reached 0/1 on a Forward (routing-loop backstop).",
         metrics.hop_limit_exceeded_total(),

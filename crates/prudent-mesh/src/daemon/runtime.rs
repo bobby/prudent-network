@@ -550,6 +550,19 @@ impl DirectPeersNextHopTable {
             .filter(|addr| self.peer_links.get_by_ipv6(*addr).is_some())
             .min()
     }
+
+    /// ADR-0077: true when `dest` falls inside this mesh's own
+    /// `fd[GID]::/48` ULA (RFC 4193 prefix byte ‖ the 40-bit network
+    /// GID). Such an address names a mesh member; a non-matching address
+    /// is a non-member (internet) destination. The gateway/egress path
+    /// is reserved for non-members — an in-mesh ULA we have no route to
+    /// must be dropped, never egressed toward the uplink.
+    fn is_mesh_local(&self, dest: prudent_core::address::Ipv6Address) -> bool {
+        use prudent_core::address::{NETWORK_GID_LEN_BYTES, RFC4193_PREFIX_BYTE};
+        let gid = self.peer_links.network_gid();
+        let bytes = dest.as_bytes();
+        bytes[0] == RFC4193_PREFIX_BYTE && bytes[1..1 + NETWORK_GID_LEN_BYTES] == *gid.as_bytes()
+    }
 }
 
 impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
@@ -564,15 +577,36 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
         if self.peer_links.get_by_ipv6(dest).is_some() {
             return NextHopDecision::Forward(dest);
         }
-        // ADR-0077: unknown destination = non-member (internet) address.
-        // A gateway egresses it locally; a client forwards it toward a
-        // known direct-peer gateway; otherwise it drops with the
-        // dedicated counter (loop guard 1 keeps this loop-free — a
-        // gateway never forwards an unknown dest).
+        // ADR-0077: a destination inside this mesh's own `fd[GID]::/48`
+        // ULA is a mesh member we hold no direct link to (a multi-hop
+        // member, or one currently unreachable). It MUST NOT be treated
+        // as an internet destination: egressing/forwarding it toward a
+        // gateway would both leak the in-mesh ULA toward the uplink and
+        // silently fail to deliver. Drop it locally (the pre-ADR-0077
+        // behavior for an unroutable member dest). Only a destination
+        // OUTSIDE the mesh /48 is a genuine non-member (internet) address.
+        if self.is_mesh_local(dest) {
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_mesh_no_route_drop();
+            }
+            return NextHopDecision::Drop;
+        }
+        // Non-member (internet) destination. A gateway egresses it
+        // locally; a client forwards it toward a known direct-peer
+        // gateway; otherwise it drops with the dedicated counter (loop
+        // guard 1 keeps this loop-free — a gateway never forwards an
+        // unknown dest).
         if self.is_gateway {
             return NextHopDecision::Egress;
         }
         if let Some(gw) = self.direct_gateway_ipv6() {
+            // This node is a client routing toward someone else's uplink.
+            // Bump the dedicated counter here (the data-plane Forward arm
+            // counts it as an ordinary forward, so this is the only place
+            // gateway_selected_total becomes live in production).
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_gateway_selected();
+            }
             return NextHopDecision::Forward(gw);
         }
         if let Some(m) = self.metrics.as_ref() {
@@ -2010,6 +2044,67 @@ mod tests {
         );
         assert_eq!(table.lookup(internet), NextHopDecision::Drop);
         assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 1);
+    }
+
+    /// ADR-0077 regression: a destination inside this mesh's own
+    /// `fd[GID]::/48` ULA that we hold no route to MUST be dropped with
+    /// the dedicated `mesh_no_route_drop` counter — never egressed toward
+    /// the uplink. Even a gateway node, which egresses genuine internet
+    /// destinations, must NOT egress an in-mesh ULA (that would leak the
+    /// ULA toward the internet AND fail to deliver).
+    #[test]
+    fn direct_peers_table_gateway_drops_unrouted_mesh_local_not_egress() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let gid = prudent_core::address::NetworkGid::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        // self + an unrouted member both inside fd[GID]::/48.
+        let self_addr = prudent_core::address::Ipv6Address([
+            0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mesh_peer = prudent_core::address::Ipv6Address([
+            0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]);
+        let links = Arc::new(QuicPeerLinks::new(gid));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // gateway — would Egress an *internet* dest
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(mesh_peer), NextHopDecision::Drop);
+        assert_eq!(metrics.mesh_no_route_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
+        // A genuine internet dest (prefix ≠ fd[GID]) still egresses.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
+    /// ADR-0077 regression: a non-gateway client must also drop an
+    /// unrouted in-mesh ULA rather than forward it toward a gateway.
+    #[test]
+    fn direct_peers_table_client_drops_unrouted_mesh_local() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let gid = prudent_core::address::NetworkGid::new([0x01, 0x02, 0x03, 0x04, 0x05]);
+        let self_addr = prudent_core::address::Ipv6Address([
+            0xfd, 0x01, 0x02, 0x03, 0x04, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mesh_peer = prudent_core::address::Ipv6Address([
+            0xfd, 0x01, 0x02, 0x03, 0x04, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+        ]);
+        let links = Arc::new(QuicPeerLinks::new(gid));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            false, // client
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(mesh_peer), NextHopDecision::Drop);
+        assert_eq!(metrics.mesh_no_route_drop_total(), 1);
+        // Not counted as "no gateway known" — it never reached that path.
+        assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 0);
     }
 
     // `Forward` branch — directly verifying the `get_by_ipv6` path

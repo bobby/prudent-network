@@ -2215,15 +2215,23 @@ async fn handle_frame(
             // counter). A peer absent from the map was not VC-admitted
             // (TofuOpen) — its signed flag is trusted as-is. The
             // unconditionally-compiled routing core stays VC-free.
+            //
+            // The gate keys on `from` — the AUTHENTICATED connection
+            // identity (the `peer_thumb` established by the VC handshake,
+            // the same key `vc_gateway_authorization` is populated under).
+            // It must NOT key on `adv.node_pubkey_thumbprint`: that field
+            // is self-declared and unbound (the advert's hybrid signature
+            // only covers `node_keyset.{ed25519,mldsa}`, and the KEM
+            // pubkeys that complete the thumbprint are attacker-chosen),
+            // so an unauthorized member could set it to any value to miss
+            // the map lookup and keep `is_gateway = true`. Binding by the
+            // authenticated `from` closes that bypass (L15 / L8).
             #[cfg(feature = "admission-trust")]
             let adv = {
                 let mut adv = adv;
-                if adv.is_gateway {
-                    let peer_thumb = PubkeyThumbprint(adv.node_pubkey_thumbprint);
-                    if s.vc_gateway_authorization.get(&peer_thumb) == Some(&false) {
-                        adv.is_gateway = false;
-                        metrics.inc_gateway_claim_unauthorized();
-                    }
+                if adv.is_gateway && s.vc_gateway_authorization.get(&from) == Some(&false) {
+                    adv.is_gateway = false;
+                    metrics.inc_gateway_claim_unauthorized();
                 }
                 adv
             };
