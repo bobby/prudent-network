@@ -62,8 +62,12 @@ apt-get install -y --no-install-recommends \
 	hostapd dnsmasq nftables wpasupplicant dhcpcd5 tayga unbound iproute2 || \
 	apt-get install -y --no-install-recommends \
 		hostapd dnsmasq nftables wpasupplicant dhcpcd tayga unbound iproute2
-# Disable the packaged defaults — prudent-netmgr owns these lifecycles.
-for svc in hostapd dnsmasq unbound tayga systemd-resolved; do
+# Disable the packaged defaults — prudent-netmgr owns these lifecycles. dhcpcd
+# is included: its master service manages ALL interfaces by default and would
+# run a DHCP client on wlan0, clobbering the static Liahona AP address; prudent-
+# netmgr instead drives DHCP per-interface via `dhcpcd -n <iface>` (unaffected
+# by masking the unit, which only blocks `systemctl start`).
+for svc in hostapd dnsmasq unbound tayga dhcpcd systemd-resolved; do
 	systemctl disable "$svc" >/dev/null 2>&1 || true
 	systemctl mask    "$svc" >/dev/null 2>&1 || true
 done

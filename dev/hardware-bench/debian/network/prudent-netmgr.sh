@@ -125,15 +125,24 @@ start_sta() {
 apply_gateway_flag() {
     local want="$1" cur=""
     [ -f "$GW_FILE" ] && cur="$(cat "$GW_FILE")"
+    # Already in the desired state → nothing to do. The early return also avoids
+    # rewriting config.toml (a fresh inode the daemon may be watching) on every
+    # safety tick.
+    [ "$cur" = "$want" ] && return 0
     if grep -qE '^[[:space:]]*gateway[[:space:]]*=' "$DAEMON_CONF" 2>/dev/null; then
         sed -i -E "s/^[[:space:]]*gateway[[:space:]]*=.*/gateway = ${want}/" "$DAEMON_CONF"
     else
         printf '\n# ADR-0077: set by prudent-netmgr when an uplink is present.\ngateway = %s\n' "$want" >> "$DAEMON_CONF"
     fi
-    if [ "$cur" != "$want" ]; then
+    log "gateway flag → $want; restarting prudent-meshd"
+    # Persist the new flag to the state file ONLY if the restart succeeded. A
+    # swallowed failure that still recorded `want` would make cur==want on the
+    # next tick and never retry — config.toml would say gateway=true while the
+    # daemon never re-read it and never advertised is_gateway (L11).
+    if systemctl restart prudent-meshd.service 2>/dev/null; then
         echo "$want" > "$GW_FILE"
-        log "gateway flag → $want; restarting prudent-meshd"
-        systemctl restart prudent-meshd.service 2>/dev/null || true
+    else
+        log "WARN prudent-meshd restart failed (gateway=$want not yet active; retrying next tick)"
     fi
 }
 
@@ -143,15 +152,25 @@ enable_nat() {
     # nftables ruleset is uplink-parameterised via an include var file.
     printf 'define UPLINK = "%s"\n' "$uplink" > "$PM_DIR/nft-uplink.conf"
     nft -f "$PM_DIR/nftables.conf" 2>/dev/null || log "WARN nft load failed"
-    # NAT64 (IPv6-only mesh → IPv4 internet) + DNS64.
-    systemctl restart prudent-nat64.service 2>/dev/null || true
-    systemctl restart prudent-dns64.service 2>/dev/null || true
+    # NAT64 (IPv6-only mesh → IPv4 internet) + DNS64. Surface a failed start:
+    # nat64-up.sh runs `set -euo pipefail` as ExecStartPre, so a missing tayga
+    # or /dev/net/tun fails the unit silently; without this log the box would
+    # advertise is_gateway while dropping all 64:ff9b::/96 egress with nothing
+    # in the journal to explain it (L11).
+    systemctl restart prudent-nat64.service 2>/dev/null || log "WARN prudent-nat64 restart failed (NAT64 egress down)"
+    systemctl restart prudent-dns64.service 2>/dev/null || log "WARN prudent-dns64 restart failed (DNS64 down)"
 }
 
 disable_nat() {
     systemctl stop prudent-nat64.service 2>/dev/null || true
     systemctl stop prudent-dns64.service 2>/dev/null || true
-    nft flush ruleset 2>/dev/null || true
+    # Delete ONLY the tables this script owns (see nftables.conf) — never
+    # `nft flush ruleset`, which would wipe any co-resident host rules (the
+    # meshd daemon's, operator-added input/SSH allows) that have nothing to do
+    # with NAT64 and would not return until an uplink reappears.
+    nft delete table inet filter 2>/dev/null || true
+    nft delete table ip nat 2>/dev/null || true
+    nft delete table ip6 nat 2>/dev/null || true
 }
 
 # Non-gateway nodes route internet-bound traffic into the mesh; the daemon
@@ -182,8 +201,15 @@ evaluate() {
         # every tick); only the uplink/gateway side re-applies idempotently.
         role="sta"
         uplink="$WLAN_IFACE"
-    elif start_sta; then
-        # No Ethernet but the configured Wi-Fi joined → STA uplink.
+    elif [ "$cur_role" != "ap" ] && start_sta; then
+        # No Ethernet, and not already settled as the Liahona AP → try the
+        # configured Wi-Fi. start_sta calls stop_ap to free the single radio
+        # before probing, so we MUST NOT probe while already serving Liahona:
+        # a configured-but-unreachable SSID would otherwise tear the AP down
+        # every tick (start_sta fails, role stays "ap" == cur_role, so the
+        # change-guarded start_ap never re-fires) and strand the AP down for
+        # good. Once we fall back to the AP we stay there until a topology
+        # change (Ethernet appears) or the manager restarts.
         role="sta"
         uplink="$WLAN_IFACE"
     else
@@ -206,11 +232,15 @@ evaluate() {
     local cur_uplink=""; [ -f "$UPLINK_FILE" ] && cur_uplink="$(cat "$UPLINK_FILE")"
     if [ "$uplink" != "none" ]; then
         apply_gateway_flag true
-        enable_nat "$uplink"
+        # (Re)load NAT/NAT64 only when the uplink actually changes. Restarting
+        # tayga + unbound every safety tick would drop all live NAT64
+        # translation sessions and the DNS64 cache (and bounce the masquerade)
+        # roughly every TICK_SECS; the services self-heal via systemd Restart=.
+        [ "$uplink" != "$cur_uplink" ] && enable_nat "$uplink"
         remove_mesh_default_route
     else
         apply_gateway_flag false
-        disable_nat
+        [ "$uplink" != "$cur_uplink" ] && disable_nat
         install_mesh_default_route
     fi
     if [ "$uplink" != "$cur_uplink" ]; then

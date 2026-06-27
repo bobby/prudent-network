@@ -144,9 +144,19 @@ ETH_IFACE=${ETH_IFACE}
 WLAN_IFACE=wlan0
 MESH_IFACE=mesh0
 TUN_IFACE=prdt0
-STA_SSID=${STA_SSID}
 EOF
+# Emit STA_SSID shell-quoted: an SSID may contain spaces or shell metacharacters
+# (e.g. "My Network"), and prudent-netmgr.sh sources this file — an unquoted
+# value would be mis-split (STA_SSID=My, then `Network` run as a command) and
+# the Wi-Fi uplink would never associate.
+printf 'STA_SSID=%q\n' "$STA_SSID" >> "$PM_DIR/netmgr.env"
 chmod 0600 "$PM_DIR/netmgr.env"
+# Seed a default nftables uplink define so /etc/prudent-mesh/nftables.conf is
+# loadable standalone: its `include "nft-uplink.conf"` precedes `flush ruleset`,
+# so a missing file aborts the WHOLE ruleset (no NAT, no input allows). The
+# default is the Ethernet iface; prudent-netmgr overwrites it with the live
+# uplink on every role change.
+printf 'define UPLINK = "%s"\n' "$ETH_IFACE" > "$PM_DIR/nft-uplink.conf"
 STA_CONF="$PM_DIR/wpa_supplicant-sta.conf"
 if [ -f "$STA_CONF" ]; then
     if [ -z "$STA_SSID" ]; then
