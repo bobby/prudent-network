@@ -1,0 +1,13 @@
+# prudent-liahona-dhcp.service — dnsmasq DHCP for the Liahona subnet.
+# Serves 10.74.99.0/24 to phones associated to the Liahona AP. Started/stopped
+# by prudent-netmgr alongside the AP. `--except-interface` keeps dnsmasq off
+# every other link (it must not answer DHCP on the uplink or the mesh).
+[Unit]
+Description=Prudent Liahona DHCP (dnsmasq on wlan0)
+After=prudent-liahona-ap.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/prudent-mesh/dnsmasq-liahona.conf
+Restart=on-failure
+RestartSec=3

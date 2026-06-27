@@ -77,7 +77,7 @@ command -v docker > /dev/null 2>&1 || { echo "seed: docker (OrbStack) required f
 
 # --- Stage the files to bake (host side) ------------------------------------
 STAGE="$(mktemp -d)"; trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/wireless" "$STAGE/systemd"
+mkdir -p "$STAGE/wireless" "$STAGE/systemd" "$STAGE/sbin"
 cp "$BIN"                                              "$STAGE/prudent-meshd"
 cp "$SCRIPT_DIR/openwrt/files/etc/prudent-mesh/config.toml" "$STAGE/config.toml"
 cp "$SCRIPT_DIR/debian/prudent-firstboot.sh"          "$STAGE/prudent-firstboot.sh"
@@ -88,9 +88,21 @@ if compgen -G "$SCRIPT_DIR/debian/systemd/prudent-meshd.service.d/*.conf" >/dev/
 	mkdir -p "$STAGE/systemd/prudent-meshd.service.d"
 	cp "$SCRIPT_DIR"/debian/systemd/prudent-meshd.service.d/*.conf "$STAGE/systemd/prudent-meshd.service.d/"
 fi
+# Radio + NAT64 configs → /etc/prudent-mesh (installed from $STAGE/wireless).
 for c in "$SCRIPT_DIR"/debian/wireless/wpa_supplicant_s1g-mesh.conf \
-	"$SCRIPT_DIR"/debian/wireless/hostapd-liahona.conf; do
+	"$SCRIPT_DIR"/debian/wireless/hostapd-liahona.conf \
+	"$SCRIPT_DIR"/debian/wireless/dnsmasq-liahona.conf \
+	"$SCRIPT_DIR"/debian/wireless/wpa_supplicant-sta.conf \
+	"$SCRIPT_DIR"/debian/firewall/nftables.conf \
+	"$SCRIPT_DIR"/debian/nat64/tayga.conf \
+	"$SCRIPT_DIR"/debian/nat64/unbound-dns64.conf; do
 	[[ -f "$c" ]] && cp "$c" "$STAGE/wireless/"
+done
+# ADR-0077 Part B host-network scripts → /usr/local/sbin.
+for s in "$SCRIPT_DIR"/debian/network/prudent-netmgr.sh \
+	"$SCRIPT_DIR"/debian/nat64/nat64-up.sh \
+	"$SCRIPT_DIR"/debian/nat64/nat64-down.sh; do
+	[[ -f "$s" ]] && cp "$s" "$STAGE/sbin/"
 done
 
 # Pre-pairing: stage the keyset + the cross-peer bootstrap if given.
@@ -198,6 +210,11 @@ docker run --rm --privileged \
 	[ -f /stage/device.toml ] && install -m0600 /stage/device.toml /mnt/root/etc/prudent-mesh/device.toml || true
 	install -D -m0755 /stage/prudent-firstboot.sh        /mnt/root/usr/local/sbin/prudent-firstboot.sh
 	install -D -m0755 /stage/halow-mesh-up.sh            /mnt/root/usr/local/sbin/halow-mesh-up.sh
+	# ADR-0077 Part B host-network scripts → /usr/local/sbin (renamed without
+	# the .sh where the unit ExecStart expects the bare name).
+	[ -f /stage/sbin/prudent-netmgr.sh ] && install -D -m0755 /stage/sbin/prudent-netmgr.sh /mnt/root/usr/local/sbin/prudent-netmgr.sh || true
+	[ -f /stage/sbin/nat64-up.sh ]   && install -D -m0755 /stage/sbin/nat64-up.sh   /mnt/root/usr/local/sbin/prudent-nat64-up.sh || true
+	[ -f /stage/sbin/nat64-down.sh ] && install -D -m0755 /stage/sbin/nat64-down.sh /mnt/root/usr/local/sbin/prudent-nat64-down.sh || true
 	for w in /stage/wireless/*; do [ -f "$w" ] && install -m0600 "$w" /mnt/root/etc/prudent-mesh/ || true; done
 	install -m0644 /stage/systemd/*.service             /mnt/root/etc/systemd/system/
 	# prudent-meshd ordering drop-in (After=prudent-timesync / network).
@@ -216,7 +233,10 @@ docker run --rm --privileged \
 
 	# Enable the units offline (systemctl-enable equivalent = WantedBy symlinks).
 	install -d -m0755 /mnt/root/etc/systemd/system/multi-user.target.wants
-	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync; do
+	# prudent-netmgr is the only Part B unit enabled at boot; it owns the
+	# lifecycle of liahona-ap/dhcp, wifi-sta, nat64, and dns64 (no boot
+	# symlinks for those — they start/stop on role + uplink changes).
+	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync prudent-netmgr; do
 		[ -f "/mnt/root/etc/systemd/system/${u}.service" ] \
 			&& ln -sf "../${u}.service" "/mnt/root/etc/systemd/system/multi-user.target.wants/${u}.service"
 	done

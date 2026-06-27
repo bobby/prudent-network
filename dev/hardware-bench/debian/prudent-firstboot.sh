@@ -42,6 +42,9 @@ toml_get() {
 SERIAL="$(toml_get serial)"
 NETWORK_GID="$(toml_get network_gid)"
 MESH_ID="$(toml_get mesh_id)"
+STA_SSID="$(toml_get sta_ssid)"      # configured Wi-Fi uplink (ADR-0077 Part B)
+STA_PSK="$(toml_get sta_psk)"
+ETH_IFACE="$(toml_get eth_iface)"; [ -n "$ETH_IFACE" ] || ETH_IFACE=end1
 # Default to the shipped SSID when device.toml omits mesh_id — an empty value
 # would template the S1G mesh config down to `ssid=""`, which fails the mesh
 # join. (The radio config carries the `__MESH_ID__` token so a configured
@@ -128,6 +131,28 @@ if [ -f "$CHRONY_CONF" ] && grep -q '__PEER_ULA__' "$CHRONY_CONF"; then
         echo "prudent-firstboot: WARN no 2-node chrony peer for host id ${BENCH_HOSTID}; dropped peer line, relying on NTP pools" | systemd-cat -t prudent-firstboot
     fi
     systemctl restart chrony 2>/dev/null || systemctl restart chronyd 2>/dev/null || true
+fi
+
+# 6c. Host network role manager (ADR-0077 Part B). Write netmgr.env (the STA
+#     uplink SSID + iface names; everything else defaults in prudent-netmgr.sh)
+#     and substitute the configured-Wi-Fi STA client config. An empty STA_SSID
+#     means "no configured Wi-Fi" — prudent-netmgr then stays in Liahona-AP mode
+#     whenever there's no Ethernet, which is the correct fallback.
+cat > "$PM_DIR/netmgr.env" <<EOF
+# Written by prudent-firstboot.sh — consumed by prudent-netmgr.sh (ADR-0077).
+ETH_IFACE=${ETH_IFACE}
+WLAN_IFACE=wlan0
+MESH_IFACE=mesh0
+TUN_IFACE=prdt0
+STA_SSID=${STA_SSID}
+EOF
+chmod 0600 "$PM_DIR/netmgr.env"
+STA_CONF="$PM_DIR/wpa_supplicant-sta.conf"
+if [ -f "$STA_CONF" ]; then
+    if [ -z "$STA_SSID" ]; then
+        echo "prudent-firstboot: no sta_ssid; STA uplink disabled (Liahona-AP fallback)" | systemd-cat -t prudent-firstboot
+    fi
+    sed -i "s|__STA_SSID__|$(sed_escape "$STA_SSID")|g; s|__STA_PSK__|$(sed_escape "$STA_PSK")|g" "$STA_CONF"
 fi
 
 # 7. Log this node's identity (the pairing step reads it; also any time via

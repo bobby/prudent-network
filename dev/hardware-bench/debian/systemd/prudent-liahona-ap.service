@@ -1,0 +1,14 @@
+# prudent-liahona-ap.service — hostapd for the Liahona AP on wlan0 (AIC8800).
+# Started/stopped by prudent-netmgr when wlan0 is in AP role. Standard nl80211
+# hostapd (NOT the s1g fork — Liahona is ordinary 2.4 GHz Wi-Fi for phones).
+[Unit]
+Description=Prudent Liahona AP (hostapd on wlan0)
+After=prudent-netmgr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/hostapd /etc/prudent-mesh/hostapd-liahona.conf
+Restart=on-failure
+RestartSec=3
+
+# No [Install]: lifecycle is owned by prudent-netmgr, not boot ordering.

@@ -1,0 +1,13 @@
+# prudent-dns64.service — DNS64 resolver (unbound) for a Prudent Mesh gateway.
+# Gateway-only: prudent-netmgr starts this with the uplink. Runs a dedicated
+# unbound instance on loopback:5353 (see unbound-dns64.conf); dnsmasq (Liahona)
+# and the gateway's resolv.conf forward to it. Paired with prudent-nat64.
+[Unit]
+Description=Prudent Mesh DNS64 (unbound)
+After=prudent-netmgr.service prudent-nat64.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/unbound -d -c /etc/prudent-mesh/unbound-dns64.conf
+Restart=on-failure
+RestartSec=3

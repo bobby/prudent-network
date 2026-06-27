@@ -1,0 +1,20 @@
+# prudent-netmgr.service — host network role manager (ADR-0077 Part B).
+#
+# Long-running loop: decides the wlan0 role (Liahona AP vs configured-Wi-Fi
+# STA), tracks the uplink (Ethernet / Wi-Fi / none), flips the daemon's
+# `gateway` flag + NAT/NAT64 + the mesh default route accordingly. Re-evaluates
+# on `ip monitor` events and a periodic tick. See prudent-netmgr.sh.
+[Unit]
+Description=Prudent Mesh host network role manager (Liahona AP / uplink / gateway)
+After=network.target prudent-firstboot.service prudent-meshd.service
+Wants=prudent-meshd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/prudent-netmgr.sh
+Restart=always
+RestartSec=5
+# Needs CAP_NET_ADMIN for ip/nft/sysctl; runs as root on the lab bench.
+
+[Install]
+WantedBy=multi-user.target

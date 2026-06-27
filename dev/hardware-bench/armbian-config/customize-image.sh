@@ -51,6 +51,25 @@ apt-get install -y --no-install-recommends \
 apt-get install -y --no-install-recommends \
 	libnl-3-200 libnl-genl-3-200 libnl-route-3-200 libusb-1.0-0 || true
 
+# ADR-0077 Part B host networking layer: Liahona AP (hostapd + dnsmasq), the
+# configured-Wi-Fi STA (wpasupplicant), DHCP client (dhcpcd5), firewall/NAT
+# (nftables), and NAT64/DNS64 (tayga + unbound). All driven by prudent-netmgr;
+# the distro default services for these MUST be disabled so they don't fight
+# our per-role units (e.g. a default dnsmasq on :53, unbound on :53, or hostapd
+# trying to start at boot).
+log "apt: Part B host-network stack (hostapd/dnsmasq/nftables/wpasupplicant/dhcpcd5/tayga/unbound)"
+apt-get install -y --no-install-recommends \
+	hostapd dnsmasq nftables wpasupplicant dhcpcd5 tayga unbound iproute2 || \
+	apt-get install -y --no-install-recommends \
+		hostapd dnsmasq nftables wpasupplicant dhcpcd tayga unbound iproute2
+# Disable the packaged defaults — prudent-netmgr owns these lifecycles.
+for svc in hostapd dnsmasq unbound tayga systemd-resolved; do
+	systemctl disable "$svc" >/dev/null 2>&1 || true
+	systemctl mask    "$svc" >/dev/null 2>&1 || true
+done
+# hostapd ships masked-by-default on Debian via /etc/default/hostapd; our unit
+# invokes the binary directly with our config, so the default is irrelevant.
+
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 
 # ---------------------------------------------------------------------------
