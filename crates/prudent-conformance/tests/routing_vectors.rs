@@ -45,6 +45,12 @@ const PEER_ADVERTISEMENT_VECTORS: &[(&str, [u8; 32])] = &[
     ("routing/positive/peer-advertisement-003.cbor", [0xC2; 32]),
     ("routing/positive/peer-advertisement-004.cbor", [0xC3; 32]),
     ("routing/positive/peer-advertisement-005.cbor", [0xC4; 32]),
+    // ADR-0077: positive gateway advert (is_gateway = true), reuses
+    // the seed-0xC0 keyset.
+    (
+        "routing/positive/peer-advertisement-gateway-001.cbor",
+        [0xC0; 32],
+    ),
 ];
 
 #[test]
@@ -101,6 +107,46 @@ fn positive_peer_advertisement_round_trips_and_verifies() {
         )
         .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
+}
+
+/// ADR-0077: the gateway positive vector decodes with `is_gateway =
+/// true`, and the five baseline vectors decode as non-gateway.
+#[test]
+fn peer_advertisement_gateway_flag_decodes() {
+    let bytes =
+        load_vector("routing/positive/peer-advertisement-gateway-001.cbor").expect("vector load");
+    let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
+    let pa = PeerAdvertisement::decode_from_envelope(&env).expect("decode PA");
+    assert!(
+        pa.is_gateway,
+        "gateway vector must decode is_gateway = true"
+    );
+
+    let bytes = load_vector("routing/positive/peer-advertisement-001.cbor").expect("vector load");
+    let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
+    let pa = PeerAdvertisement::decode_from_envelope(&env).expect("decode PA");
+    assert!(
+        !pa.is_gateway,
+        "baseline vector must decode is_gateway = false"
+    );
+}
+
+/// ADR-0077: a peer_advertisement payload missing the required
+/// `is_gateway` field is rejected with the discriminated
+/// `MissingField("is_gateway")` — never silently defaulted (L11).
+#[test]
+fn negative_peer_advertisement_missing_is_gateway_rejects() {
+    use prudent_core::credentials::CredentialError;
+    let bytes = load_vector("routing/negative/peer-advertisement-missing-is_gateway-001.cbor")
+        .expect("vector load");
+    let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::MissingField("is_gateway"))
+        ),
+        "wrong discriminator: {err:?}",
+    );
 }
 
 #[test]

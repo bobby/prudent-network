@@ -158,6 +158,7 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_a.endpoint.clone(),
         Arc::clone(&daemon_a.tun),
         Arc::clone(&daemon_a.metrics),
+        false, // ADR-0077: not a gateway in this test
         // 3-D.3c.3: TofuOpen test — no admission context.
         #[cfg(feature = "admission-trust")]
         None,
@@ -179,6 +180,7 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_b.endpoint.clone(),
         Arc::clone(&daemon_b.tun),
         Arc::clone(&daemon_b.metrics),
+        false, // ADR-0077: not a gateway in this test
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,

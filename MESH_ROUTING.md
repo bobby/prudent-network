@@ -94,12 +94,15 @@ PeerAdvertisement = {
   "neighbor_count": <uint>,
   "uptime_ms": <uint>,
   "advertised_at": <epoch ms>,
+  "is_gateway": <bool>,                    // ADR-0077: egresses non-member dests
   "ed25519_sig": <64 B>,                   // over the canonical-encoded above
   "mldsa_sig": <bytes>                     // hybrid signature, ML-DSA-44
 }
 ```
 
 Sent every 30 seconds + ±5s jitter per peer. Receivers update their local view of the peer's coordinate and use it for greedy-routing decisions.
+
+**`is_gateway` (ADR-0077).** A node sets `is_gateway = true` to advertise that it holds a live uplink and will egress non-member (internet) destinations on the mesh's behalf. The flag is inside the hybrid-signed payload, so the claim cannot be stripped or forged off a legitimately-signed advertisement. A node routing a packet whose destination is not a mesh member forwards it toward the nearest advertised gateway (greedy/snake toward the gateway's thumbprint); the gateway hands the packet to its host kernel for NAT/NAT64 egress. A gateway never forwards a non-member destination to another gateway (loop guard), and every relay decrements the IPv6 hop limit (universal loop backstop). Under the `admission-trust` data plane, a gateway claim from a peer whose Member VC lacks the `mesh.gateway` capability is downgraded to `false`; the TOFU data plane trusts the signed flag as-is. The host owns the `::/0 dev prdt0` default-route lifecycle (it is not installed by the daemon).
 
 ### 3.4 Root election and RootAnnouncement
 

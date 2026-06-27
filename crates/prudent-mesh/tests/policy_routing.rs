@@ -241,6 +241,7 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         tier: PeerTier::Single,
         signal_strength: None,
         last_seen_ms: 1_000_000,
+        is_gateway: false,
     };
     let candidates = [only_hop.clone()];
     let inputs = ForwardingInputs {
@@ -249,6 +250,8 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         dest_thumb,
         dest_coord: Some(&dest_coord),
         candidates: &candidates,
+        dest_is_member: true,
+        self_is_gateway: false,
     };
 
     let no_policy_decision = pick_next_hop(&inputs);

@@ -360,6 +360,16 @@ struct RunnerState {
     /// Only present when the `admission-trust` feature is enabled.
     #[cfg(feature = "admission-trust")]
     disaster_batch_submitter: Option<Arc<dyn prudent_admission::disaster::BatchSubmitter>>,
+    /// ADR-0077: per-VC-admitted-peer gateway authorization. Presence of
+    /// a key means the peer was admitted via a Member VC; the value is
+    /// whether that VC's `effective_capabilities` include `mesh.gateway`.
+    /// Populated at VC admission (`admit_quic_peer_with_vc`); consulted
+    /// at advert ingest to downgrade an unauthorized `is_gateway` claim.
+    /// A peer ABSENT from this map was not VC-admitted (TofuOpen) — its
+    /// signed flag is trusted as-is (no capability enforcement in TOFU).
+    /// Only present under `admission-trust`.
+    #[cfg(feature = "admission-trust")]
+    vc_gateway_authorization: std::collections::BTreeMap<PubkeyThumbprint, bool>,
     /// Phase 3E (ADR-0063): shared handle to the QUIC
     /// [`crate::quic::endpoint::PeerEndpoint`]'s [`crate::trust::TrustMode`].
     /// `None` = no endpoint attached (mesh-routing-only deployments or unit
@@ -415,6 +425,11 @@ struct RunnerState {
     /// `TreeRunner` (in that order, so admission-state cleanup
     /// completes before transport teardown).
     peer_connections: std::collections::BTreeMap<PubkeyThumbprint, quinn::Connection>,
+    /// ADR-0077: whether this node advertises `is_gateway = true` and
+    /// will egress non-member destinations. Owned by the host
+    /// role-manager (set via [`TreeRunner::set_gateway`] before
+    /// `start()`); the daemon never probes interfaces (L26).
+    is_gateway: bool,
 }
 
 /// Production root-election runner. Implements
@@ -547,6 +562,8 @@ impl TreeRunner {
             #[cfg(feature = "admission-trust")]
             disaster_batch_submitter: None,
             #[cfg(feature = "admission-trust")]
+            vc_gateway_authorization: std::collections::BTreeMap::new(),
+            #[cfg(feature = "admission-trust")]
             endpoint_trust_mode: None,
             #[cfg(feature = "admission-trust")]
             pre_disaster_trust_mode: None,
@@ -559,6 +576,10 @@ impl TreeRunner {
             aem_pinsketch: crate::aem::PinSketchReconciler::new(),
             aem_negentropy: crate::aem::NegentropyReconciler::new(),
             peer_connections: std::collections::BTreeMap::new(),
+            // ADR-0077: default non-gateway. The daemon flips this via
+            // `TreeRunner::set_gateway` before `start()` when the host
+            // role-manager reports a live uplink + `gateway = true`.
+            is_gateway: false,
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -944,6 +965,7 @@ impl TreeRunner {
                     tier: e.tier,
                     signal_strength: e.signal_strength,
                     last_seen_ms: e.last_seen_ms,
+                    is_gateway: e.is_gateway,
                 },
                 None => crate::peer::selection::PeerCandidate {
                     thumb: *t,
@@ -955,6 +977,8 @@ impl TreeRunner {
                     tier: crate::peer::selection::PeerTier::Single,
                     signal_strength: None,
                     last_seen_ms: 0,
+                    // No advert yet → unknown gateway status → false.
+                    is_gateway: false,
                 },
             })
             .collect();
@@ -964,6 +988,11 @@ impl TreeRunner {
             dest_thumb,
             dest_coord: dest_coord.as_ref(),
             candidates: &candidates,
+            // This thumbprint-keyed API only ever routes toward known
+            // members; the non-member (gateway) path is reached through
+            // the data-plane surface (`DirectPeersNextHopTable`).
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // Phase 2B.3 (ADR-0044): when a policy is configured,
         // tiebreak greedy/snake equivalents via the policy. `None`
@@ -1001,6 +1030,17 @@ impl TreeRunner {
                     self.metrics.inc_forwarding_snake_fallback();
                 }
             }
+            // ADR-0077: the gateway variants are unreachable through
+            // this member-only API (dest_is_member is always true), but
+            // the match stays exhaustive + counts them correctly should
+            // a future caller route a non-member destination here.
+            ForwardingDecision::ToGateway(_) => {
+                self.metrics.inc_forwarding(ForwardingOutcome::Forward);
+                self.metrics.inc_gateway_selected();
+            }
+            ForwardingDecision::Egress => {
+                self.metrics.inc_gateway_egress();
+            }
             ForwardingDecision::Drop => {
                 self.metrics.inc_forwarding(ForwardingOutcome::Drop);
             }
@@ -1020,6 +1060,18 @@ impl TreeRunner {
     /// counters without taking the runner mutex.
     pub fn metrics(&self) -> Arc<crate::metrics::MeshMetrics> {
         self.metrics.clone()
+    }
+
+    /// ADR-0077: set whether this node advertises `is_gateway = true`
+    /// (i.e. that it holds a live uplink and will egress non-member
+    /// destinations on the mesh's behalf). The host role-manager owns
+    /// this decision; the daemon calls this before `start()` so the
+    /// very first `PeerAdvertisement` already carries the correct
+    /// claim. The daemon never probes interfaces (L26) — the value is
+    /// always supplied from outside.
+    pub async fn set_gateway(&self, is_gateway: bool) {
+        let mut s = self.state.lock().await;
+        s.is_gateway = is_gateway;
     }
 
     /// Current snapshot.
@@ -1603,10 +1655,23 @@ impl TreeRunner {
         local_vc: &crate::trust::VcPresentation,
         now_ms: u64,
     ) -> Result<(), crate::trust::TrustError> {
-        let _verified_claim = peer_conn
+        let verified_claim = peer_conn
             .vc_negotiate(is_initiator, local_vc, now_ms)
             .await
             .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?;
+        // ADR-0077: record whether this peer's VC authorizes it to act
+        // as an internet gateway (the `mesh.gateway` scope). The advert-
+        // ingest path consults this set to downgrade an unauthorized
+        // `is_gateway` claim (L15: the signed flag is authentic to the
+        // keyset, but authorization is a VC-scoped property).
+        let gateway_scope = prudent_core::capability::Scope::Admission("mesh.gateway".into());
+        let authorized = verified_claim
+            .effective_capabilities
+            .contains(&gateway_scope);
+        {
+            let mut s = self.state.lock().await;
+            s.vc_gateway_authorization.insert(peer_thumb, authorized);
+        }
         // Phase 3F (ADR-0066) sub-batch 3F.3: atomic admit + QUIC
         // registration via `admit_direct_peer_with_quic` — both inserts
         // happen under a single lock acquisition, closing the two-lock
@@ -2144,6 +2209,24 @@ async fn handle_frame(
                 );
                 return Err(());
             }
+            // ADR-0077: admission-trust gateway gate. If this peer was
+            // VC-admitted and its VC does NOT carry `mesh.gateway`,
+            // downgrade an `is_gateway` claim to false (+ dedicated
+            // counter). A peer absent from the map was not VC-admitted
+            // (TofuOpen) — its signed flag is trusted as-is. The
+            // unconditionally-compiled routing core stays VC-free.
+            #[cfg(feature = "admission-trust")]
+            let adv = {
+                let mut adv = adv;
+                if adv.is_gateway {
+                    let peer_thumb = PubkeyThumbprint(adv.node_pubkey_thumbprint);
+                    if s.vc_gateway_authorization.get(&peer_thumb) == Some(&false) {
+                        adv.is_gateway = false;
+                        metrics.inc_gateway_claim_unauthorized();
+                    }
+                }
+                adv
+            };
             let witness = new_verified_peer_advertisement(&adv);
             // ADR-0042 option 1: state machine returns NoChange
             // for the freshness timer. The peer-table update is
@@ -2473,7 +2556,11 @@ async fn emit_peer_advertisement(
         neighbor_count: s.direct_peers.len() as u32,
         uptime_ms: 0,
         advertised_at: now_ms,
+        is_gateway: s.is_gateway,
     };
+    if adv.is_gateway {
+        metrics.inc_gateway_advertised();
+    }
     let payload = adv.encode_payload();
     let digest = peer_advertisement_signing_input(&payload);
     let sig = sign_hybrid_44(&s.secrets.ed25519, &s.secrets.mldsa, &digest);
@@ -2731,6 +2818,10 @@ fn aem_close_extracted_conn(
 fn cleanup_after_peer_down(s: &mut RunnerState, peer: PubkeyThumbprint) {
     s.direct_peers.remove(&peer);
     s.election.remove_authorized_root(peer);
+    // ADR-0077 (L7 hygiene): drop the peer's gateway-authorization
+    // record so the map stays bounded by the live direct-peer set.
+    #[cfg(feature = "admission-trust")]
+    s.vc_gateway_authorization.remove(&peer);
 }
 
 /// Phase 3F (ADR-0066) sub-batch 3F.3: insert `peer_thumb` into

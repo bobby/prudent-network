@@ -332,7 +332,7 @@ impl PeerConnection {
 
     /// Read + decode one control frame from an accepted uni stream.
     ///
-    /// Reads to end (capped at [`MAX_CONTROL_FRAME_BYTES`], L7) and
+    /// Reads to end (capped at `MAX_CONTROL_FRAME_BYTES`, L7) and
     /// decodes the same leading-tag framing as [`Self::recv_frame`].
     /// Call this AFTER [`Self::accept_control_stream`] resolves, outside
     /// any `select!` arm, so the read can't be cancelled mid-frame.

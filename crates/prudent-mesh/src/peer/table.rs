@@ -56,6 +56,11 @@ pub struct PeerEntry {
     /// ([`PeerTable::find_by_address`]) is O(log N) instead of
     /// O(N) over the table.
     pub node_address: Ipv6Address,
+    /// ADR-0077: the peer most recently advertised `is_gateway = true`.
+    /// Set from the (hybrid-signature-covered) advert field, then
+    /// optionally downgraded by the admission-trust gate. Read by the
+    /// forwarder to route non-member destinations toward a gateway.
+    pub is_gateway: bool,
 }
 
 /// Discriminated outcome of [`PeerTable::update_from_advert`] (L11).
@@ -135,6 +140,7 @@ impl PeerTable {
             tier: PeerTier::Single,
             neighbor_count: adv.neighbor_count,
             node_address: adv.node_address,
+            is_gateway: adv.is_gateway,
         };
         let mut inner = self.inner.write().expect("peer table rwlock poisoned");
         // Always honour a refresh: an already-known peer cannot be
@@ -218,7 +224,23 @@ impl PeerTable {
                 tier: e.tier,
                 signal_strength: e.signal_strength,
                 last_seen_ms: e.last_seen_ms,
+                is_gateway: e.is_gateway,
             })
+            .collect()
+    }
+
+    /// ADR-0077: IPv6 addresses of every peer currently advertising
+    /// `is_gateway = true`. The data-plane next-hop table uses this to
+    /// route non-member (internet) destinations toward a gateway. The
+    /// caller intersects with its live transport links before
+    /// forwarding (a gateway in the table may not be a direct peer).
+    pub fn gateway_addresses(&self) -> Vec<Ipv6Address> {
+        let inner = self.inner.read().expect("peer table rwlock poisoned");
+        inner
+            .entries
+            .values()
+            .filter(|e| e.is_gateway)
+            .map(|e| e.node_address)
             .collect()
     }
 
@@ -286,6 +308,7 @@ mod tests {
             neighbor_count: 3,
             uptime_ms: 0,
             advertised_at: ms,
+            is_gateway: false,
         }
     }
 
@@ -455,6 +478,7 @@ mod tests {
                 neighbor_count: 1,
                 uptime_ms: 0,
                 advertised_at: 1_100,
+                is_gateway: false,
             };
             let _ = t.update_from_advert(&a, 1_100);
         }
@@ -483,6 +507,7 @@ mod tests {
                 neighbor_count: 1,
                 uptime_ms: 0,
                 advertised_at: 1_000_000,
+                is_gateway: false,
             };
             match t.update_from_advert(&a, 1_000_000) {
                 UpdateOutcome::FullRefusedNew { .. } => refused += 1,

@@ -24,8 +24,8 @@ use crate::address::Ipv6Address;
 use crate::codec::cose::HybridEnvelope44;
 use crate::codec::domain_separated_digest;
 use crate::credentials::{
-    extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
-    insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
+    extract_bool, extract_bytes16, extract_bytes32, extract_protocol_version,
+    extract_string_capped, extract_u64, insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::KeySetBytes;
@@ -64,6 +64,13 @@ pub struct PeerAdvertisement {
     pub uptime_ms: u64,
     /// Epoch ms the advertisement was built.
     pub advertised_at: u64,
+    /// ADR-0077: the node asserts it holds a live uplink and will
+    /// egress non-member (internet) destinations on the mesh's behalf.
+    /// Inside the signing input, so the claim is covered by the
+    /// node's hybrid signature (cannot be stripped or forged off a
+    /// legitimately-signed advert). The host role-manager owns the
+    /// value; the daemon never probes interfaces (L26).
+    pub is_gateway: bool,
 }
 
 impl PeerAdvertisement {
@@ -131,6 +138,10 @@ impl PeerAdvertisement {
         let uptime_ms = extract_u64(&map, "uptime_ms").map_err(RoutingWireError::Credential)?;
         let advertised_at =
             extract_u64(&map, "advertised_at").map_err(RoutingWireError::Credential)?;
+        // ADR-0077: required field. Absent → discriminated MissingField
+        // (L11); a decoder never silently defaults a stripped gateway
+        // claim to false.
+        let is_gateway = extract_bool(&map, "is_gateway").map_err(RoutingWireError::Credential)?;
 
         Ok(Self {
             node_pubkey_thumbprint,
@@ -140,6 +151,7 @@ impl PeerAdvertisement {
             neighbor_count,
             uptime_ms,
             advertised_at,
+            is_gateway,
         })
     }
 
@@ -158,6 +170,7 @@ impl PeerAdvertisement {
         map.insert("neighbor_count", self.neighbor_count as u64);
         map.insert("uptime_ms", self.uptime_ms);
         map.insert("advertised_at", self.advertised_at);
+        map.insert("is_gateway", self.is_gateway);
         map
     }
 }
@@ -185,6 +198,7 @@ mod tests {
             neighbor_count: 12,
             uptime_ms: 3_600_000,
             advertised_at: 1_700_000_000_000,
+            is_gateway: false,
         }
     }
 
@@ -194,6 +208,63 @@ mod tests {
         let bytes = pa.encode_payload();
         let decoded = PeerAdvertisement::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, pa);
+    }
+
+    #[test]
+    fn gateway_flag_round_trips() {
+        let mut pa = sample();
+        pa.is_gateway = true;
+        let bytes = pa.encode_payload();
+        let decoded = PeerAdvertisement::decode_payload(&bytes).expect("decode");
+        assert!(decoded.is_gateway);
+        assert_eq!(decoded, pa);
+    }
+
+    #[test]
+    fn rejects_missing_is_gateway() {
+        // ADR-0077: `is_gateway` is required. An advert built without
+        // it (e.g. a pre-ADR-0077 encoder) is rejected with the
+        // discriminated MissingField error — never defaulted to false.
+        // Build the canonical map omitting only `is_gateway`.
+        let pa = sample();
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert("type", "peer_advertisement".to_string());
+        insert_bytes(
+            &mut map,
+            "node_pubkey_thumbprint",
+            &pa.node_pubkey_thumbprint,
+        );
+        map.insert("node_keyset", keyset_to_map(&pa.node_keyset));
+        insert_bytes(&mut map, "node_address", pa.node_address.as_bytes());
+        map.insert("tree_coord", pa.tree_coord.to_map());
+        map.insert("neighbor_count", pa.neighbor_count as u64);
+        map.insert("uptime_ms", pa.uptime_ms);
+        map.insert("advertised_at", pa.advertised_at);
+        // deliberately NO is_gateway
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
+        let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+        assert!(matches!(
+            err,
+            RoutingWireError::Credential(crate::credentials::CredentialError::MissingField(
+                "is_gateway"
+            ))
+        ));
+    }
+
+    #[test]
+    fn gateway_flag_changes_signing_digest() {
+        // ADR-0077 / L25: the flag is inside the signing input, so a
+        // gateway claim cannot be stripped or forged off a legitimately
+        // signed advert — flipping it changes the digest the hybrid
+        // signature covers.
+        let mut off = sample();
+        off.is_gateway = false;
+        let mut on = sample();
+        on.is_gateway = true;
+        let d_off = peer_advertisement_signing_input(&off.encode_payload());
+        let d_on = peer_advertisement_signing_input(&on.encode_payload());
+        assert_ne!(d_off, d_on);
     }
 
     #[test]

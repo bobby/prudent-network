@@ -40,6 +40,12 @@ pub enum NextHopDecision {
     Local,
     /// Forward via the named peer (peer's IPv6 address).
     Forward(Ipv6Address),
+    /// ADR-0077: the destination is a non-member (internet) address and
+    /// **this node is a gateway** — write the packet back to the TUN so
+    /// the host kernel routes it out the uplink (with NAT/NAT64). Distinct
+    /// from `Local` only so the forwarder can count egress separately;
+    /// both terminate the mesh path at the local TUN.
+    Egress,
     /// No route — drop.
     Drop,
 }

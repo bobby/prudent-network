@@ -123,6 +123,34 @@ pub struct MeshMetrics {
     /// `self_tree_coord`, churn, or partition).
     forwarding_snake_fallback: AtomicU64,
 
+    // Internet-gateway counters (ADR-0077). Each decision / failure
+    // mode gets its own dedicated counter (L11 / L28) — no differential
+    // or absence-of-increment signals.
+    /// `PeerAdvertisement`s this node emitted carrying `is_gateway =
+    /// true`. Lets an operator confirm the host role-manager actually
+    /// flipped the gateway flag when it claimed an uplink.
+    gateway_advertised: AtomicU64,
+    /// Forwarding decisions that selected a gateway next-hop for a
+    /// non-member (internet) destination — i.e. this node is a client
+    /// routing toward someone else's uplink.
+    gateway_selected: AtomicU64,
+    /// Non-member packets this node (a gateway) handed to its own
+    /// kernel for NAT egress (`NextHopDecision::Egress`).
+    gateway_egress: AtomicU64,
+    /// Non-member packets dropped because no gateway is known and this
+    /// node is not itself a gateway. Distinct from the generic
+    /// `forwarding_drop` so operators can tell "no route to a member"
+    /// from "no gateway for the internet".
+    gateway_no_gateway_known_drop: AtomicU64,
+    /// Packets dropped because their IPv6 hop limit reached 0/1 on a
+    /// Forward decision — the universal routing-loop backstop (ADR-0077
+    /// loop guard 2).
+    hop_limit_exceeded: AtomicU64,
+    /// Gateway claims downgraded to `false` because the peer's VC
+    /// `ScopeSet` lacked `mesh.gateway` (admission-trust path). The
+    /// peer is NOT disconnected — this is a policy event.
+    gateway_claim_unauthorized: AtomicU64,
+
     // Tick counters.
     /// Every timer-task iteration, regardless of election outcome.
     /// The canonical "election fired" counter is
@@ -712,6 +740,29 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- internet gateway (ADR-0077) ---------------------------------
+
+    pub fn inc_gateway_advertised(&self) {
+        self.gateway_advertised.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_selected(&self) {
+        self.gateway_selected.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_egress(&self) {
+        self.gateway_egress.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_no_gateway_known_drop(&self) {
+        self.gateway_no_gateway_known_drop
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_hop_limit_exceeded(&self) {
+        self.hop_limit_exceeded.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_claim_unauthorized(&self) {
+        self.gateway_claim_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- ticks --------------------------------------------------------
 
     pub fn inc_tick_elapsed(&self) {
@@ -925,6 +976,24 @@ impl MeshMetrics {
     }
     pub fn forwarding_snake_fallback_total(&self) -> u64 {
         self.forwarding_snake_fallback.load(Ordering::Relaxed)
+    }
+    pub fn gateway_advertised_total(&self) -> u64 {
+        self.gateway_advertised.load(Ordering::Relaxed)
+    }
+    pub fn gateway_selected_total(&self) -> u64 {
+        self.gateway_selected.load(Ordering::Relaxed)
+    }
+    pub fn gateway_egress_total(&self) -> u64 {
+        self.gateway_egress.load(Ordering::Relaxed)
+    }
+    pub fn gateway_no_gateway_known_drop_total(&self) -> u64 {
+        self.gateway_no_gateway_known_drop.load(Ordering::Relaxed)
+    }
+    pub fn hop_limit_exceeded_total(&self) -> u64 {
+        self.hop_limit_exceeded.load(Ordering::Relaxed)
+    }
+    pub fn gateway_claim_unauthorized_total(&self) -> u64 {
+        self.gateway_claim_unauthorized.load(Ordering::Relaxed)
     }
     pub fn peer_advertisements_accepted_total(&self) -> u64 {
         self.peer_advertisements_accepted.load(Ordering::Relaxed)

@@ -484,6 +484,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 runtime_endpoint,
                 tun,
                 runtime_metrics,
+                cfg.gateway,
                 #[cfg(feature = "admission-trust")]
                 admission_context.clone(),
                 runtime_shutdown_rx,
@@ -497,6 +498,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             runtime_endpoint,
             gid,
             runtime_metrics,
+            cfg.gateway,
             #[cfg(feature = "admission-trust")]
             admission_context.clone(),
             runtime_shutdown_rx,
@@ -578,6 +580,7 @@ fn spawn_kernel_runtime(
     endpoint: PeerEndpoint,
     network_gid: prudent_core::address::NetworkGid,
     metrics: Arc<MeshMetrics>,
+    gateway: bool,
     #[cfg(feature = "admission-trust")] admission: Option<runtime::AdmissionContext>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -609,6 +612,7 @@ fn spawn_kernel_runtime(
         endpoint,
         Arc::new(tun),
         metrics,
+        gateway,
         #[cfg(feature = "admission-trust")]
         admission,
         shutdown_rx,

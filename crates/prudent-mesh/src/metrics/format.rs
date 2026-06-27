@@ -173,6 +173,44 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.forwarding_snake_fallback_total(),
     );
 
+    // --- internet gateway (ADR-0077) ---
+    emit(
+        &mut s,
+        "gateway_advertised_total",
+        "PeerAdvertisements this node emitted with is_gateway=true.",
+        metrics.gateway_advertised_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_selected_total",
+        "Forwarding decisions that selected a gateway next-hop for a non-member destination.",
+        metrics.gateway_selected_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_egress_total",
+        "Non-member packets handed to the local kernel for NAT egress (this node is a gateway).",
+        metrics.gateway_egress_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_no_gateway_known_drop_total",
+        "Non-member packets dropped because no gateway is known and this node is not a gateway.",
+        metrics.gateway_no_gateway_known_drop_total(),
+    );
+    emit(
+        &mut s,
+        "hop_limit_exceeded_total",
+        "Packets dropped because the IPv6 hop limit reached 0/1 on a Forward (routing-loop backstop).",
+        metrics.hop_limit_exceeded_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_claim_unauthorized_total",
+        "Gateway claims downgraded to false because the peer VC lacked the mesh.gateway scope.",
+        metrics.gateway_claim_unauthorized_total(),
+    );
+
     // --- ticks ---
     emit(
         &mut s,

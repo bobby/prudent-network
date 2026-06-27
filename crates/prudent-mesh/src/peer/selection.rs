@@ -80,6 +80,10 @@ pub struct PeerCandidate {
     /// Consumed by the future `RandomReachable` policy + by the
     /// election state machine's staleness checks.
     pub last_seen_ms: u64,
+    /// ADR-0077: the peer advertises it can egress non-member
+    /// (internet) destinations. Read by `pick_gateway_next_hop` when
+    /// routing a packet whose destination is not a mesh member.
+    pub is_gateway: bool,
 }
 
 /// Discriminated reason a [`SelectionPolicy`] returned no peer (L11).
@@ -329,6 +333,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: None,
             last_seen_ms: 0,
+            is_gateway: false,
         }
     }
 
@@ -384,6 +389,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: signal,
             last_seen_ms: last_seen,
+            is_gateway: false,
         }
     }
 

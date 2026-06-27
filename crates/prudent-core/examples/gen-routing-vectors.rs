@@ -112,6 +112,10 @@ fn write_positive_peer_advertisements(dir: &Path) {
             neighbor_count: (i + 3) as u32,
             uptime_ms: 60_000 * (i + 1) as u64,
             advertised_at: T0 + (i as u64) * 30_000,
+            // ADR-0077: the five baseline positive vectors are all
+            // non-gateway; the gateway=true positive lives in the
+            // dedicated `peer-advertisement-gateway-001` vector below.
+            is_gateway: false,
         };
         let payload = pa.encode_payload();
         let digest = peer_advertisement_signing_input(&payload);
@@ -126,6 +130,38 @@ fn write_positive_peer_advertisements(dir: &Path) {
             &format!("peer-advertisement-{:03}.cbor", i + 1),
             &bytes,
         );
+    }
+
+    // ADR-0077: a positive vector carrying `is_gateway = true`. Reuses
+    // peer seed [0] but flips the gateway flag so the conformance
+    // harness exercises decode + signature-verify of a gateway advert.
+    {
+        let (node_ks, node_sks) = derive_keyset_from_seed(PEER_SEEDS[0]);
+        let kb: KeySetBytes = (&node_ks).into();
+        let addr = derive_address_rfc4193(gid, &kb).expect("derive");
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: node_ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: addr,
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: root_thumb,
+                root_sequence: 1,
+                path: vec![1],
+            },
+            neighbor_count: 3,
+            uptime_ms: 60_000,
+            advertised_at: T0,
+            is_gateway: true,
+        };
+        let payload = pa.encode_payload();
+        let digest = peer_advertisement_signing_input(&payload);
+        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+        let env = HybridEnvelope44 {
+            payload,
+            signature: sig,
+        };
+        let bytes = env.encode().expect("encode envelope");
+        write_bytes(dir, "peer-advertisement-gateway-001.cbor", &bytes);
     }
 }
 
@@ -218,6 +254,61 @@ fn write_negative_vectors(dir: &Path) {
         map.insert("root_keyset", CBOR::from(ks_map));
         let bytes_mut = CBOR::from(map).to_cbor_data();
         write_bytes(dir, "keyset-mldsa-wrong-len-001.cbor", &bytes_mut);
+    }
+
+    // ADR-0077: peer_advertisement-missing-is_gateway — a valid
+    // peer_advertisement payload with the required `is_gateway` field
+    // removed. The decoder must reject with the discriminated
+    // `MissingField("is_gateway")` (L11), never silently default to
+    // non-gateway. Built by encoding a real advert, decoding to a map,
+    // and copying every field EXCEPT is_gateway into a fresh map.
+    {
+        let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+        let (node_ks, _) = derive_keyset_from_seed(PEER_SEEDS[0]);
+        let kb: KeySetBytes = (&node_ks).into();
+        let addr = derive_address_rfc4193(gid, &kb).expect("derive");
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: node_ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: addr,
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: [0xB0; 32],
+                root_sequence: 1,
+                path: vec![1],
+            },
+            neighbor_count: 3,
+            uptime_ms: 60_000,
+            advertised_at: T0,
+            is_gateway: true,
+        };
+        let src = match CBOR::try_from_data(pa.encode_payload())
+            .expect("decode")
+            .into_case()
+        {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("not a map"),
+        };
+        let mut out = Map::new();
+        for key in [
+            "v",
+            "type",
+            "node_pubkey_thumbprint",
+            "node_keyset",
+            "node_address",
+            "tree_coord",
+            "neighbor_count",
+            "uptime_ms",
+            "advertised_at",
+        ] {
+            let v = src.get::<&str, CBOR>(key).expect("field present");
+            out.insert(key.to_string(), v);
+        }
+        let bytes = CBOR::from(out).to_cbor_data();
+        write_bytes(
+            dir,
+            "peer-advertisement-missing-is_gateway-001.cbor",
+            &bytes,
+        );
     }
 }
 

@@ -133,6 +133,15 @@ struct DaemonConfigRaw {
     /// deployments set `data_plane = "disabled"`.
     #[serde(default)]
     data_plane: DataPlaneKind,
+
+    /// ADR-0077: whether this node is an internet gateway — it holds a
+    /// live uplink and will egress non-member destinations on the
+    /// mesh's behalf. Defaults to `false`. The host role-manager
+    /// (`prudent-netmgr`) owns this value: it flips the flag + restarts
+    /// the daemon when the uplink comes/goes. The daemon never probes
+    /// interfaces itself (L26).
+    #[serde(default)]
+    gateway: bool,
 }
 
 /// Validated daemon config — every field has a concrete value (defaults
@@ -151,6 +160,11 @@ pub struct DaemonConfig {
     pub member_vc_paths: Vec<PathBuf>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
+    /// ADR-0077: internet-gateway role — `true` when this node holds a
+    /// live uplink and egresses non-member destinations for the mesh.
+    /// The host role-manager owns the value (flips it + restarts the
+    /// daemon); the daemon never probes interfaces (L26).
+    pub gateway: bool,
 }
 
 impl DaemonConfigRaw {
@@ -179,6 +193,7 @@ impl DaemonConfigRaw {
             member_vc_paths: self.member_vc_paths,
             stats_socket,
             data_plane: self.data_plane,
+            gateway: self.gateway,
         })
     }
 }

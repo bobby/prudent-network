@@ -476,6 +476,17 @@ enum DeliveryErrorSource {
 pub struct DirectPeersNextHopTable {
     self_address: prudent_core::address::Ipv6Address,
     peer_links: Arc<QuicPeerLinks>,
+    /// ADR-0077: shared peer table, consulted on an unknown destination
+    /// to find a direct-peer gateway. `None` keeps the pre-ADR-0077
+    /// "Drop unknown destinations" behaviour (tests that don't exercise
+    /// the gateway path).
+    peer_table: Option<Arc<crate::peer::PeerTable>>,
+    /// ADR-0077: whether THIS node is a gateway. An unknown destination
+    /// resolves to `Egress` (hand to local kernel) when set.
+    is_gateway: bool,
+    /// Shared metrics so the gateway drop path bumps its dedicated
+    /// counter (L11). `None` in legacy constructions.
+    metrics: Option<Arc<MeshMetrics>>,
 }
 
 impl DirectPeersNextHopTable {
@@ -484,6 +495,10 @@ impl DirectPeersNextHopTable {
     /// (compute once at runtime startup via
     /// [`prudent_core::address::derive_address_rfc4193`] against
     /// the node's own keyset + network GID).
+    ///
+    /// This legacy constructor has no gateway support — unknown
+    /// destinations always `Drop`. Use [`Self::with_gateway`] to wire
+    /// the ADR-0077 default-route / egress path.
     pub fn new(
         self_address: prudent_core::address::Ipv6Address,
         peer_links: Arc<QuicPeerLinks>,
@@ -491,6 +506,29 @@ impl DirectPeersNextHopTable {
         Self {
             self_address,
             peer_links,
+            peer_table: None,
+            is_gateway: false,
+            metrics: None,
+        }
+    }
+
+    /// ADR-0077 gateway-aware constructor. `peer_table` is the runner's
+    /// shared table (so gateway flags are read from the same advert
+    /// ingest); `is_gateway` is this node's own role (host-supplied via
+    /// the daemon config); `metrics` carries the dedicated counters.
+    pub fn with_gateway(
+        self_address: prudent_core::address::Ipv6Address,
+        peer_links: Arc<QuicPeerLinks>,
+        peer_table: Arc<crate::peer::PeerTable>,
+        is_gateway: bool,
+        metrics: Arc<MeshMetrics>,
+    ) -> Self {
+        Self {
+            self_address,
+            peer_links,
+            peer_table: Some(peer_table),
+            is_gateway,
+            metrics: Some(metrics),
         }
     }
 
@@ -498,6 +536,19 @@ impl DirectPeersNextHopTable {
     /// runtime's diagnostic logging.
     pub fn self_address(&self) -> prudent_core::address::Ipv6Address {
         self.self_address
+    }
+
+    /// ADR-0077: pick a direct-peer gateway's IPv6 to forward an
+    /// unknown (non-member) destination toward. Deterministic:
+    /// lex-min gateway address among direct-peer gateways. Returns
+    /// `None` when no direct-peer gateway is currently linked.
+    fn direct_gateway_ipv6(&self) -> Option<prudent_core::address::Ipv6Address> {
+        let table = self.peer_table.as_ref()?;
+        table
+            .gateway_addresses()
+            .into_iter()
+            .filter(|addr| self.peer_links.get_by_ipv6(*addr).is_some())
+            .min()
     }
 }
 
@@ -508,12 +559,26 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
     ) -> crate::data_plane::next_hop::NextHopDecision {
         use crate::data_plane::next_hop::NextHopDecision;
         if dest == self.self_address {
-            NextHopDecision::Local
-        } else if self.peer_links.get_by_ipv6(dest).is_some() {
-            NextHopDecision::Forward(dest)
-        } else {
-            NextHopDecision::Drop
+            return NextHopDecision::Local;
         }
+        if self.peer_links.get_by_ipv6(dest).is_some() {
+            return NextHopDecision::Forward(dest);
+        }
+        // ADR-0077: unknown destination = non-member (internet) address.
+        // A gateway egresses it locally; a client forwards it toward a
+        // known direct-peer gateway; otherwise it drops with the
+        // dedicated counter (loop guard 1 keeps this loop-free — a
+        // gateway never forwards an unknown dest).
+        if self.is_gateway {
+            return NextHopDecision::Egress;
+        }
+        if let Some(gw) = self.direct_gateway_ipv6() {
+            return NextHopDecision::Forward(gw);
+        }
+        if let Some(m) = self.metrics.as_ref() {
+            m.inc_gateway_no_gateway_known_drop();
+        }
+        NextHopDecision::Drop
     }
 }
 
@@ -1510,6 +1575,10 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     tun: Arc<T>,
     metrics: Arc<MeshMetrics>,
+    // ADR-0077: whether this node advertises `is_gateway = true` and
+    // egresses non-member destinations. Host-supplied via the daemon
+    // config (`gateway`); the daemon never probes interfaces (L26).
+    gateway: bool,
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
@@ -1643,13 +1712,25 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         runtime_shutdown_tx.subscribe(),
     ));
 
+    // ADR-0077: set the host-supplied gateway role before the runner's
+    // first advertisement tick, so the very first PeerAdvertisement
+    // already carries the correct `is_gateway` claim.
+    tree_runner.set_gateway(gateway).await;
+
     // Construct the per-peer inbound data-plane deps once and
     // clone into accept_loop + bootstrap_loop; each spawned
     // per-peer inbound task gets a fresh clone via
-    // `handle_accepted_connection`.
-    let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> = Arc::new(
-        DirectPeersNextHopTable::new(self_address, Arc::clone(&peer_links)),
-    );
+    // `handle_accepted_connection`. ADR-0077: the gateway-aware table
+    // shares the runner's peer table so peer gateway flags are read
+    // from the same advert ingest.
+    let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> =
+        Arc::new(DirectPeersNextHopTable::with_gateway(
+            self_address,
+            Arc::clone(&peer_links),
+            tree_runner.peer_table(),
+            gateway,
+            Arc::clone(&metrics),
+        ));
     let inbound_data_plane = InboundDataPlaneDeps {
         tun: Arc::clone(&tun),
         next_hop: Arc::clone(&next_hop_for_inbound),
@@ -1885,6 +1966,50 @@ mod tests {
         )));
         let table = DirectPeersNextHopTable::new(self_addr, links);
         assert_eq!(table.lookup(other), NextHopDecision::Drop);
+    }
+
+    /// ADR-0077: a gateway node egresses an unknown (non-member)
+    /// destination locally — never forwarding it (loop guard 1).
+    #[test]
+    fn direct_peers_table_gateway_egresses_unknown_destination() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // this node IS a gateway
+            MeshMetrics::arc(),
+        );
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+        // Self still routes Local.
+        assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
+    }
+
+    /// ADR-0077: a non-gateway node with no known gateway drops an
+    /// unknown destination and bumps the dedicated counter (L11).
+    #[test]
+    fn direct_peers_table_no_gateway_known_drops_with_counter() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(), // empty → no gateway known
+            false,                         // not a gateway
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+        assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 1);
     }
 
     // `Forward` branch — directly verifying the `get_by_ipv6` path

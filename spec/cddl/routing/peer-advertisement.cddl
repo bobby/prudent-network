@@ -19,6 +19,13 @@ tree_coordinate = {
   "path":                   [*32 (uint .size 2)]
 }
 
+; `is_gateway` (ADR-0077): the node asserts it holds a live uplink and
+; will egress non-member (internet) destinations for the mesh. Required,
+; not optional — dCBOR is deterministic and an optional bool would admit
+; two encodings of "not a gateway" (absent vs false). The field is inside
+; the signing input, so the claim is covered by the node's hybrid
+; signature and cannot be stripped or forged off a legitimate advert.
+
 peer_advertisement = {
   "v":                      1,
   "type":                   "peer_advertisement",
@@ -28,5 +35,6 @@ peer_advertisement = {
   "tree_coord":             tree_coordinate,
   "neighbor_count":         uint .size 4,
   "uptime_ms":              uint .size 8,
-  "advertised_at":          uint .size 8
+  "advertised_at":          uint .size 8,
+  "is_gateway":             bool
 }

@@ -77,6 +77,35 @@ pub fn parse_destination(packet: &[u8]) -> Result<Ipv6Address, PacketParseError>
     Ok(Ipv6Address(bytes))
 }
 
+/// Byte offset of the IPv6 hop-limit field (RFC 8200 §3).
+pub const IPV6_HOP_LIMIT_OFFSET: usize = 7;
+
+/// ADR-0077 loop guard 2: decrement the IPv6 hop limit before
+/// relaying a packet to another mesh peer. Returns a fresh buffer with
+/// the hop limit decremented by one, or `None` if the packet has
+/// already expired (hop limit 0 or 1 — forwarding it would let it
+/// arrive at the next hop with 0, which RFC 8200 §3 forbids).
+///
+/// This is the universal routing-loop backstop: every `Forward`
+/// decrements, so any loop — gateway-induced or otherwise — burns
+/// down the hop limit and terminates. Origination (a locally-sourced
+/// packet leaving via the TUN) also decrements; starting one hop
+/// lower is harmless and keeps the single relay path uniform.
+///
+/// `None` callers MUST bump `hop_limit_exceeded_total` (L11) and drop.
+pub fn decrement_hop_limit(packet: &[u8]) -> Option<Vec<u8>> {
+    if packet.len() <= IPV6_HOP_LIMIT_OFFSET {
+        return None;
+    }
+    let hop = packet[IPV6_HOP_LIMIT_OFFSET];
+    if hop <= 1 {
+        return None;
+    }
+    let mut out = packet.to_vec();
+    out[IPV6_HOP_LIMIT_OFFSET] = hop - 1;
+    Some(out)
+}
+
 /// Extract the IPv6 source address (bytes 8..24 of the header).
 pub fn parse_source(packet: &[u8]) -> Result<Ipv6Address, PacketParseError> {
     check_ipv6_header(packet)?;
@@ -176,6 +205,30 @@ mod tests {
             parse_destination(&short),
             Err(PacketParseError::TooShort { len: 23 }),
         );
+    }
+
+    #[test]
+    fn decrement_hop_limit_decrements_by_one() {
+        let mut p = well_formed_ipv6();
+        p[IPV6_HOP_LIMIT_OFFSET] = 64;
+        let out = decrement_hop_limit(&p).expect("should decrement");
+        assert_eq!(out[IPV6_HOP_LIMIT_OFFSET], 63);
+        // Rest of the packet is untouched.
+        assert_eq!(&out[8..40], &p[8..40]);
+    }
+
+    #[test]
+    fn decrement_hop_limit_expires_at_one() {
+        let mut p = well_formed_ipv6();
+        p[IPV6_HOP_LIMIT_OFFSET] = 1;
+        assert_eq!(decrement_hop_limit(&p), None);
+        p[IPV6_HOP_LIMIT_OFFSET] = 0;
+        assert_eq!(decrement_hop_limit(&p), None);
+    }
+
+    #[test]
+    fn decrement_hop_limit_rejects_truncated_packet() {
+        assert_eq!(decrement_hop_limit(&[0x60u8; 4]), None);
     }
 
     #[test]

@@ -1065,6 +1065,7 @@ mod tests {
             neighbor_count: 1,
             uptime_ms: 0,
             advertised_at: 1_500_000,
+            is_gateway: false,
         };
         for now in [1_010_000, 1_020_000, 1_050_000] {
             let w = new_verified_peer_advertisement(&pa);

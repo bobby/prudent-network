@@ -65,8 +65,21 @@ pub enum ForwardingDecision {
     Local,
     /// Forward to the named peer.
     Forward(PubkeyThumbprint),
-    /// No suitable next-hop (peer table empty). Caller decides
-    /// whether to queue + retry or drop.
+    /// ADR-0077: the destination is a non-member (internet) address and
+    /// the next hop toward the chosen gateway is the named peer. Behaves
+    /// like [`ForwardingDecision::Forward`] for the carrier, but the
+    /// distinct variant lets the caller count gateway routing separately
+    /// (`gateway_selected_total`).
+    ToGateway(PubkeyThumbprint),
+    /// ADR-0077: the destination is a non-member (internet) address and
+    /// **this node is a gateway** — terminate the mesh path and hand the
+    /// packet to the local kernel for NAT egress out the uplink. A
+    /// gateway never returns `Forward`/`ToGateway` for a non-member
+    /// destination (loop guard 1).
+    Egress,
+    /// No suitable next-hop (peer table empty, or no gateway known for a
+    /// non-member destination). Caller decides whether to queue + retry
+    /// or drop.
     Drop,
 }
 
@@ -88,6 +101,17 @@ pub struct ForwardingInputs<'a> {
     /// See the module-level "candidates is the link-neighbour set"
     /// docs for the rationale.
     pub candidates: &'a [PeerCandidate],
+    /// ADR-0077: whether `dest_thumb`/`dest_coord` name a known mesh
+    /// member. `true` keeps the ordinary greedy + snake member-routing
+    /// path. `false` means the destination is a non-member (internet)
+    /// address with no thumbprint — route toward a gateway instead
+    /// (`dest_thumb`/`dest_coord` are then ignored).
+    pub dest_is_member: bool,
+    /// ADR-0077: whether **this node** is a gateway (holds a live
+    /// uplink). When a non-member destination arrives and this is set,
+    /// the decision is [`ForwardingDecision::Egress`] — never a forward
+    /// (loop guard 1).
+    pub self_is_gateway: bool,
 }
 
 /// True when `self_coord` is the runner's non-root bootstrap
@@ -99,8 +123,62 @@ fn is_non_root_placeholder(self_thumb: PubkeyThumbprint, self_coord: &TreeCoordi
     self_coord.path.is_empty() && self_coord.root_pubkey_thumbprint != self_thumb.0
 }
 
+/// ADR-0077: route a non-member (internet) destination toward a
+/// gateway. A gateway terminates the path locally ([`Egress`]);
+/// everyone else forwards toward the nearest advertised gateway by
+/// reusing the ordinary greedy/snake recursion toward the gateway's
+/// thumbprint. No gateway known → [`Drop`].
+///
+/// Loop-free by construction (ADR-0077 loop guard 1): a gateway never
+/// returns a forward for a non-member destination, so two gateways
+/// cannot ping-pong an internet packet.
+///
+/// [`Egress`]: ForwardingDecision::Egress
+/// [`Drop`]: ForwardingDecision::Drop
+fn route_to_gateway(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
+    if inputs.self_is_gateway {
+        return ForwardingDecision::Egress;
+    }
+    // Nearest advertised gateway by tree distance from self; ties
+    // broken by lex-min thumbprint (deterministic, L18).
+    let chosen = inputs
+        .candidates
+        .iter()
+        .filter(|c| c.is_gateway)
+        .min_by(|a, b| {
+            let da = tree_distance(inputs.self_coord, &a.tree_coord).unwrap_or(usize::MAX);
+            let db = tree_distance(inputs.self_coord, &b.tree_coord).unwrap_or(usize::MAX);
+            da.cmp(&db).then_with(|| a.thumb.cmp(&b.thumb))
+        });
+    let Some(gw) = chosen else {
+        return ForwardingDecision::Drop;
+    };
+    // Recurse ordinary member-routing toward the gateway's thumbprint.
+    let toward = ForwardingInputs {
+        self_thumb: inputs.self_thumb,
+        self_coord: inputs.self_coord,
+        dest_thumb: gw.thumb,
+        dest_coord: Some(&gw.tree_coord),
+        candidates: inputs.candidates,
+        dest_is_member: true,
+        self_is_gateway: false,
+    };
+    match pick_next_hop(&toward) {
+        ForwardingDecision::Forward(t) => ForwardingDecision::ToGateway(t),
+        // The gateway is a member that is not self, so member-routing
+        // never returns Local here; Drop/other propagate as Drop.
+        _ => ForwardingDecision::Drop,
+    }
+}
+
 /// Pure forwarding decision. See module docs for the algorithm.
 pub fn pick_next_hop(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
+    // ADR-0077: a non-member destination has no thumbprint to route
+    // by — hand it to the gateway path before the member-routing steps.
+    if !inputs.dest_is_member {
+        return route_to_gateway(inputs);
+    }
+
     // Step 1: local.
     if inputs.dest_thumb == inputs.self_thumb {
         return ForwardingDecision::Local;
@@ -202,6 +280,14 @@ pub fn pick_next_hop_with_policy(
     inputs: &ForwardingInputs<'_>,
     policy: &dyn crate::peer::selection::SelectionPolicy,
 ) -> ForwardingDecision {
+    // ADR-0077: non-member destinations take the gateway path. Gateway
+    // selection itself is not policy-tiebroken (nearest-by-tree-distance
+    // is deterministic); the recursion toward the gateway thumbprint
+    // does run the no-policy greedy/snake, which is sufficient for the
+    // one-hop bench + the multi-hop sim.
+    if !inputs.dest_is_member {
+        return route_to_gateway(inputs);
+    }
     // Steps 1, 2, drop-empty: same as the no-policy path (these are
     // structural decisions, not policy choices).
     if inputs.dest_thumb == inputs.self_thumb {
@@ -319,6 +405,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: None,
             last_seen_ms: 0,
+            is_gateway: false,
         }
     }
 
@@ -332,6 +419,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x11; 32]),
             dest_coord: None,
             candidates: &[],
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Local);
     }
@@ -351,6 +440,8 @@ mod tests {
             dest_thumb,
             dest_coord: Some(&coord(r, vec![1, 3])),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -368,6 +459,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x22; 32]),
             dest_coord: Some(&coord(r, vec![2])),
             candidates: &[],
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Drop);
     }
@@ -394,6 +487,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x99; 32]),
             dest_coord: Some(&dest_c),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Forward(a.thumb));
     }
@@ -413,6 +508,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0xC1; 32]),
             dest_coord: Some(&dest_c),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // Snake: dest_thumb 0xC1, peers 0x50 and 0xC0. XOR(0xC1, 0xC0)=0x01, XOR(0xC1, 0x50)=0x91 — pick p2.
         assert_eq!(
@@ -434,6 +531,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x90; 32]),
             dest_coord: None, // unknown — skip greedy
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // XOR(0x90, 0x91)=0x01, XOR(0x90, 0x10)=0x80 — near wins.
         assert_eq!(
@@ -456,6 +555,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x90; 32]),
             dest_coord: Some(&dest_c),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // Greedy fails (different root → tree_distance None);
         // snake delivers to the only peer.
@@ -480,6 +581,8 @@ mod tests {
             dest_thumb: PubkeyThumbprint([0x80; 32]),
             dest_coord: None,
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -515,6 +618,8 @@ mod tests {
             dest_thumb,
             dest_coord: Some(&coord(r, vec![1, 3])),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         let decision = pick_next_hop(&inputs);
         assert_ne!(
@@ -556,9 +661,106 @@ mod tests {
             dest_thumb,
             dest_coord: Some(&dest_c),
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // Snake picks `b` (XOR(0x99, 0x98)=0x01 < XOR(0x99, 0xAA)=0x33).
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Forward(b.thumb));
+    }
+
+    // --- gateway routing (ADR-0077) -------------------------------------
+
+    fn gw_cand(thumb: [u8; 32], tc: TreeCoordinate) -> PeerCandidate {
+        PeerCandidate {
+            is_gateway: true,
+            ..cand(thumb, tc)
+        }
+    }
+
+    #[test]
+    fn non_member_dest_with_self_gateway_egresses() {
+        // ADR-0077 loop guard 1: a gateway terminates a non-member
+        // destination locally, never forwarding it.
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let cs = [gw_cand([0x22; 32], coord(r, vec![1]))];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x11; 32]),
+            self_coord: &self_c,
+            dest_thumb: PubkeyThumbprint([0; 32]),
+            dest_coord: None,
+            candidates: &cs,
+            dest_is_member: false,
+            self_is_gateway: true,
+        };
+        assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Egress);
+    }
+
+    #[test]
+    fn non_member_dest_routes_toward_direct_gateway() {
+        // A non-gateway client forwards a non-member dest toward the
+        // gateway, which here is a direct neighbour → ToGateway(gw).
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]); // self is root
+        let gw = gw_cand([0x22; 32], coord(r, vec![1]));
+        let cs = [gw.clone()];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x11; 32]),
+            self_coord: &self_c,
+            dest_thumb: PubkeyThumbprint([0; 32]),
+            dest_coord: None,
+            candidates: &cs,
+            dest_is_member: false,
+            self_is_gateway: false,
+        };
+        assert_eq!(
+            pick_next_hop(&inputs),
+            ForwardingDecision::ToGateway(gw.thumb)
+        );
+    }
+
+    #[test]
+    fn non_member_dest_with_no_gateway_drops() {
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        // A non-gateway neighbour — no egress path.
+        let cs = [cand([0x22; 32], coord(r, vec![1]))];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x11; 32]),
+            self_coord: &self_c,
+            dest_thumb: PubkeyThumbprint([0; 32]),
+            dest_coord: None,
+            candidates: &cs,
+            dest_is_member: false,
+            self_is_gateway: false,
+        };
+        assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Drop);
+    }
+
+    #[test]
+    fn nearest_gateway_selected_by_tree_distance() {
+        // Two gateways; the nearer one (by tree distance from self) is
+        // chosen. self is root [], gw_near at [1] (dist 1), gw_far at
+        // [2,3,4] (dist 3). Both direct neighbours → ToGateway carries
+        // the chosen gateway's own thumb.
+        let r = [0x11; 32];
+        let self_c = coord(r, vec![]); // self is root
+        let gw_near = gw_cand([0x30; 32], coord(r, vec![1]));
+        let gw_far = gw_cand([0x40; 32], coord(r, vec![2, 3, 4]));
+        let cs = [gw_far, gw_near.clone()];
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint(r),
+            self_coord: &self_c,
+            dest_thumb: PubkeyThumbprint([0; 32]),
+            dest_coord: None,
+            candidates: &cs,
+            dest_is_member: false,
+            self_is_gateway: false,
+        };
+        assert_eq!(
+            pick_next_hop(&inputs),
+            ForwardingDecision::ToGateway(gw_near.thumb)
+        );
     }
 
     // --- pick_next_hop_with_policy (Phase 2B.3 / ADR-0044) ---------------
@@ -588,6 +790,8 @@ mod tests {
             dest_thumb,
             dest_coord: None,
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         let policy = SignalStrengthTopK::new(1);
         assert_eq!(run_with(&inputs, &policy), ForwardingDecision::Local);
@@ -598,6 +802,8 @@ mod tests {
             dest_thumb,
             dest_coord: None,
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         assert_eq!(
             run_with(&inputs, &policy),
@@ -627,6 +833,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: Some(50),
             last_seen_ms: 0,
+            is_gateway: false,
         };
         let p_mid_sig = PeerCandidate {
             thumb: PubkeyThumbprint([0x20; 32]),
@@ -634,6 +841,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: Some(100),
             last_seen_ms: 0,
+            is_gateway: false,
         };
         let p_high_sig = PeerCandidate {
             thumb: PubkeyThumbprint([0x30; 32]),
@@ -641,6 +849,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: Some(200),
             last_seen_ms: 0,
+            is_gateway: false,
         };
         // Explanatory shape — the real test runs against `inputs2`
         // below, which uses depth-1 peers + a dest with first port
@@ -688,6 +897,8 @@ mod tests {
                     ..p_high_sig.clone()
                 },
             ],
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         // self_d = 3; all three peers at distance (1-1)+(3-1) = 2 → tie.
         // Without policy: (XOR to 0xCC, then lex-min thumb).
@@ -723,6 +934,8 @@ mod tests {
             dest_thumb,
             dest_coord: None,
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         let policy = SignalStrengthTopK::new(1);
         // AllFiltered → fallback to lex-min thumb in the tie set
@@ -747,6 +960,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: None,
             last_seen_ms: 1_000,
+            is_gateway: false,
         };
         let p_b = PeerCandidate {
             thumb: PubkeyThumbprint([0x90; 32]),
@@ -754,6 +968,7 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: None,
             last_seen_ms: 1_000,
+            is_gateway: false,
         };
         let cs = [p_a, p_b];
         let inputs = ForwardingInputs {
@@ -762,6 +977,8 @@ mod tests {
             dest_thumb,
             dest_coord: None,
             candidates: &cs,
+            dest_is_member: true,
+            self_is_gateway: false,
         };
         let clock = std::sync::Arc::new(prudent_core::clock::FixedClock::new(1_000));
         let policy_1 = RandomReachable::from_seed([0x42; 32], clock.clone(), u64::MAX);
