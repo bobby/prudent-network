@@ -81,6 +81,17 @@ has_ipv4() {
         | grep -oE 'inet [0-9.]+' | grep -vE '^inet 169\.254\.' | grep -q inet
 }
 
+# An interface has a usable IPv6 uplink when it carries a global-UNICAST
+# (2000::/3) address — an internet-routable v6. This excludes fe80 link-local
+# (scope link, already filtered) AND fd00::/8 ULAs (the mesh fd<gid>::/48 and
+# the Liahona fd74:9900::/64, which are local-only, never an uplink). Lets an
+# IPv6-ONLY uplink mark the node a gateway even when DHCPv4 fails (e.g. the
+# router serves IPv6 via SLAAC but won't hand out a v4 lease).
+has_ipv6() {
+    ip -6 -o addr show dev "$1" scope global 2>/dev/null \
+        | grep -oiE 'inet6 [0-9a-f:]+' | grep -qiE '^inet6 [23][0-9a-f]*:'
+}
+
 # --- DHCP client (dhcpcd is baked; fall back to busybox udhcpc shape) -------
 start_dhcp() { command -v dhcpcd >/dev/null 2>&1 && dhcpcd -n "$1" >/dev/null 2>&1 || true; }
 stop_dhcp()  { command -v dhcpcd >/dev/null 2>&1 && dhcpcd -k "$1" >/dev/null 2>&1 || true; }
@@ -141,11 +152,11 @@ start_sta() {
     stop_ap
     log "wlan0 → STA (joining '$STA_SSID')"
     systemctl restart prudent-wifi-sta.service 2>/dev/null || return 1
-    # Bounded wait for association + DHCP lease.
+    # Bounded wait for association + a usable lease (IPv4 or global IPv6).
     start_dhcp "$WLAN_IFACE"
     local i
     for i in $(seq 1 15); do
-        if has_ipv4 "$WLAN_IFACE"; then return 0; fi
+        if has_ipv4 "$WLAN_IFACE" || has_ipv6 "$WLAN_IFACE"; then return 0; fi
         sleep 1
     done
     return 1
@@ -225,12 +236,15 @@ evaluate() {
     local cur_role=""; [ -f "$ROLE_FILE" ] && cur_role="$(cat "$ROLE_FILE")"
 
     if has_carrier "$ETH_IFACE"; then
-        # Ethernet present → AP role, Ethernet uplink.
+        # Ethernet present → AP role, Ethernet uplink. A usable uplink is a real
+        # IPv4 lease OR a global IPv6 (the pure-IPv6 case: the router serves v6
+        # via SLAAC but no v4 lease — the mesh + phone path are IPv6-only, so v6
+        # alone is enough to be a gateway).
         ip link set "$ETH_IFACE" up 2>/dev/null || true
         has_ipv4 "$ETH_IFACE" || start_dhcp "$ETH_IFACE"
         role="ap"
-        has_ipv4 "$ETH_IFACE" && uplink="$ETH_IFACE"
-    elif [ "$cur_role" = "sta" ] && has_ipv4 "$WLAN_IFACE"; then
+        { has_ipv4 "$ETH_IFACE" || has_ipv6 "$ETH_IFACE"; } && uplink="$ETH_IFACE"
+    elif [ "$cur_role" = "sta" ] && { has_ipv4 "$WLAN_IFACE" || has_ipv6 "$WLAN_IFACE"; }; then
         # Already a STA with a live lease → keep it (don't churn wpa_supplicant
         # every tick); only the uplink/gateway side re-applies idempotently.
         role="sta"
