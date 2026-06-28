@@ -1,0 +1,12 @@
+# prudent-halow-watchdog.timer — poll the HaLow mesh health every 30s.
+# Starts 2 min after boot so the initial bring-up + S1G peering settles first.
+[Unit]
+Description=Periodic Prudent HaLow mesh watchdog
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

@@ -83,6 +83,7 @@ cp "$SCRIPT_DIR/openwrt/files/etc/prudent-mesh/config.toml" "$STAGE/config.toml"
 cp "$SCRIPT_DIR/debian/prudent-firstboot.sh"          "$STAGE/prudent-firstboot.sh"
 cp "$SCRIPT_DIR/debian/wireless/halow-mesh-up.sh"     "$STAGE/halow-mesh-up.sh"
 cp "$SCRIPT_DIR"/debian/systemd/*.service             "$STAGE/systemd/"
+compgen -G "$SCRIPT_DIR/debian/systemd/*.timer" >/dev/null && cp "$SCRIPT_DIR"/debian/systemd/*.timer "$STAGE/systemd/"
 # prudent-meshd ordering drop-in (After=prudent-timesync, etc.)
 if compgen -G "$SCRIPT_DIR/debian/systemd/prudent-meshd.service.d/*.conf" >/dev/null; then
 	mkdir -p "$STAGE/systemd/prudent-meshd.service.d"
@@ -154,17 +155,23 @@ ExecStartPost=/usr/sbin/dhcpcd -b wlan0
 [Install]
 WantedBy=multi-user.target
 EOF
-	# SSH access: prefer the Mac's pubkey (passwordless). Fall back to password.
-	[[ -z "$SSH_PUBKEY" ]] && SSH_PUBKEY="$(ls "$HOME"/.ssh/id_*.pub 2>/dev/null | grep -v -- '-cert' | head -1 || true)"
-	if [[ -n "$SSH_PUBKEY" && -f "$SSH_PUBKEY" ]]; then
-		cp "$SSH_PUBKEY" "$STAGE/wifi/authorized_keys"
-		echo "seed: SSH key auth via $(basename "$SSH_PUBKEY")"
-	else
-		echo "seed: WARN no SSH pubkey found — root will use PASSWORD auth (root/${ROOT_PW})" >&2
-	fi
-	# Belt-and-suspenders sshd policy (default already PermitRootLogin yes).
-	printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > "$STAGE/wifi/99-prudent.conf"
 fi
+
+# SSH access — ALWAYS staged (decoupled from --wifi-ssid). Reaching a board over
+# SSH (e.g. over the Liahona AP, or a hotspot) needs the key + sshd policy
+# regardless of whether the management-WiFi substrate is configured. (H1 bench:
+# without --wifi-ssid the boards had NO authorized_keys and we had to fall back
+# to password auth over serial.) Prefer the Mac's pubkey (passwordless).
+mkdir -p "$STAGE/ssh"
+[[ -z "$SSH_PUBKEY" ]] && SSH_PUBKEY="$(ls "$HOME"/.ssh/id_*.pub 2>/dev/null | grep -v -- '-cert' | head -1 || true)"
+if [[ -n "$SSH_PUBKEY" && -f "$SSH_PUBKEY" ]]; then
+	cp "$SSH_PUBKEY" "$STAGE/ssh/authorized_keys"
+	echo "seed: SSH key auth via $(basename "$SSH_PUBKEY")"
+else
+	echo "seed: WARN no SSH pubkey found — root will use PASSWORD auth (root/${ROOT_PW})" >&2
+fi
+# Belt-and-suspenders sshd policy (default already PermitRootLogin yes).
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > "$STAGE/ssh/99-prudent.conf"
 
 # Per-node manifest (optional: omit --serial to seed a common image and drop
 # device.toml over the serial console later).
@@ -217,6 +224,7 @@ docker run --rm --privileged \
 	[ -f /stage/sbin/nat64-down.sh ] && install -D -m0755 /stage/sbin/nat64-down.sh /mnt/root/usr/local/sbin/prudent-nat64-down.sh || true
 	for w in /stage/wireless/*; do [ -f "$w" ] && install -m0600 "$w" /mnt/root/etc/prudent-mesh/ || true; done
 	install -m0644 /stage/systemd/*.service             /mnt/root/etc/systemd/system/
+	compgen -G "/stage/systemd/*.timer" >/dev/null && install -m0644 /stage/systemd/*.timer /mnt/root/etc/systemd/system/ || true
 	# prudent-meshd ordering drop-in (After=prudent-timesync / network).
 	if [ -d /stage/systemd/prudent-meshd.service.d ]; then
 		install -d -m0755 /mnt/root/etc/systemd/system/prudent-meshd.service.d
@@ -240,6 +248,23 @@ docker run --rm --privileged \
 		[ -f "/mnt/root/etc/systemd/system/${u}.service" ] \
 			&& ln -sf "../${u}.service" "/mnt/root/etc/systemd/system/multi-user.target.wants/${u}.service"
 	done
+	# Enable timers (the HaLow watchdog) under timers.target.
+	if compgen -G "/mnt/root/etc/systemd/system/*.timer" >/dev/null; then
+		install -d -m0755 /mnt/root/etc/systemd/system/timers.target.wants
+		for t in /mnt/root/etc/systemd/system/*.timer; do
+			ln -sf "../$(basename "$t")" "/mnt/root/etc/systemd/system/timers.target.wants/$(basename "$t")"
+		done
+	fi
+
+	# SSH access — ALWAYS installed (decoupled from the WiFi substrate).
+	if [ -d /stage/ssh ]; then
+		install -D -m0644 /stage/ssh/99-prudent.conf /mnt/root/etc/ssh/sshd_config.d/99-prudent.conf
+		if [ -f /stage/ssh/authorized_keys ]; then
+			install -d -m0700 /mnt/root/root/.ssh
+			install -m0600 /stage/ssh/authorized_keys /mnt/root/root/.ssh/authorized_keys
+			echo "ssh: seeded authorized_keys (passwordless root)"
+		fi
+	fi
 
 	# Optional WiFi substrate (staged only when --wifi-ssid was given).
 	if [ -d /stage/wifi ]; then
@@ -247,12 +272,7 @@ docker run --rm --privileged \
 		install -D -m0644 /stage/wifi/aic8800.conf             /mnt/root/etc/modules-load.d/aic8800.conf
 		install -m0644    /stage/wifi/prudent-wifi.service     /mnt/root/etc/systemd/system/prudent-wifi.service
 		ln -sf ../prudent-wifi.service /mnt/root/etc/systemd/system/multi-user.target.wants/prudent-wifi.service
-		install -D -m0644 /stage/wifi/99-prudent.conf          /mnt/root/etc/ssh/sshd_config.d/99-prudent.conf
-		if [ -f /stage/wifi/authorized_keys ]; then
-			install -d -m0700 /mnt/root/root/.ssh
-			install -m0600 /stage/wifi/authorized_keys /mnt/root/root/.ssh/authorized_keys
-		fi
-		echo "wifi: seeded wlan0 hotspot-join + ssh"
+		echo "wifi: seeded wlan0 hotspot-join substrate"
 	fi
 
 	# Headless serial login: skip Armbian first-login wizard + set a known root pw.

@@ -42,6 +42,7 @@ STATE_DIR="/run/prudent-netmgr"
 ROLE_FILE="$STATE_DIR/role"          # last applied wlan0 role: ap | sta
 GW_FILE="$STATE_DIR/gateway"         # last applied gateway flag: true | false
 UPLINK_FILE="$STATE_DIR/uplink"      # last applied uplink iface (or "none")
+ETH_CARRIER_FILE="$STATE_DIR/eth_carrier"  # last Ethernet carrier: 1 | 0
 
 # --- defaults (overridable via netmgr.env) ---------------------------------
 ETH_IFACE="end1"                     # RK3528 GMAC (Radxa BSP)
@@ -121,6 +122,22 @@ setup_liahona_v6() {
 teardown_liahona_v6() {
     nft delete table ip6 prudent_liahona 2>/dev/null || true
     ip -6 addr flush dev "$WLAN_IFACE" 2>/dev/null || true
+}
+
+# Clamp TCP MSS for traffic crossing the 1280-MTU overlay (prdt0). ICMP works
+# without this, but TCP (HTTPS) blackholes when a large segment exceeds the mesh
+# MTU and PMTUD is dropped along the path. 1220 = 1280 - 40 (IPv6 hdr) - 20 (TCP
+# hdr). Applied to forwarded SYN/SYN-ACK in BOTH directions (iif/oif prdt0) so
+# both endpoints negotiate a fitting MSS. Idempotent; kept in its own table so
+# nothing else flushes it. Every node that relays mesh TCP needs this — called
+# unconditionally from evaluate().
+ensure_mss_clamp() {
+    nft add table ip6 prudent_mss 2>/dev/null || true
+    nft 'add chain ip6 prudent_mss forward { type filter hook forward priority mangle ; policy accept ; }' 2>/dev/null || true
+    nft flush chain ip6 prudent_mss forward 2>/dev/null || true
+    nft add rule ip6 prudent_mss forward oifname "$TUN_IFACE" tcp flags syn tcp option maxseg size set 1220 2>/dev/null \
+        || log "WARN could not install MSS clamp (TCP over the mesh may stall on large segments)"
+    nft add rule ip6 prudent_mss forward iifname "$TUN_IFACE" tcp flags syn tcp option maxseg size set 1220 2>/dev/null || true
 }
 
 stop_ap() {
@@ -235,6 +252,20 @@ evaluate() {
 
     local cur_role=""; [ -f "$ROLE_FILE" ] && cur_role="$(cat "$ROLE_FILE")"
 
+    # Detect an Ethernet carrier DROP (was up last tick, gone now). Removing the
+    # cable is a topology change that warrants a fresh STA probe even though we
+    # were in AP role — otherwise the AP-stickiness guard (which exists to stop
+    # per-tick AP churn against an unreachable Wi-Fi) would also block the
+    # legitimate AP→STA switch when Ethernet is unplugged, stranding the node on
+    # the Liahona AP with no uplink. (H1 bench: had to clear /run to force STA.)
+    local eth_now=0; has_carrier "$ETH_IFACE" && eth_now=1
+    local eth_was=1; [ -f "$ETH_CARRIER_FILE" ] && eth_was="$(cat "$ETH_CARRIER_FILE")"
+    local eth_dropped=0; [ "$eth_was" = "1" ] && [ "$eth_now" = "0" ] && eth_dropped=1
+    echo "$eth_now" > "$ETH_CARRIER_FILE"
+
+    # TCP-over-mesh MSS clamp — always ensured (every node relays mesh TCP).
+    ensure_mss_clamp
+
     if has_carrier "$ETH_IFACE"; then
         # Ethernet present → AP role, Ethernet uplink. A usable uplink is a real
         # IPv4 lease OR a global IPv6 (the pure-IPv6 case: the router serves v6
@@ -249,15 +280,14 @@ evaluate() {
         # every tick); only the uplink/gateway side re-applies idempotently.
         role="sta"
         uplink="$WLAN_IFACE"
-    elif [ "$cur_role" != "ap" ] && start_sta; then
-        # No Ethernet, and not already settled as the Liahona AP → try the
-        # configured Wi-Fi. start_sta calls stop_ap to free the single radio
-        # before probing, so we MUST NOT probe while already serving Liahona:
-        # a configured-but-unreachable SSID would otherwise tear the AP down
-        # every tick (start_sta fails, role stays "ap" == cur_role, so the
-        # change-guarded start_ap never re-fires) and strand the AP down for
-        # good. Once we fall back to the AP we stay there until a topology
-        # change (Ethernet appears) or the manager restarts.
+    elif { [ "$cur_role" != "ap" ] || [ "$eth_dropped" = "1" ]; } && start_sta; then
+        # No Ethernet, and either not already settled as the Liahona AP OR the
+        # Ethernet cable was just unplugged (topology change → re-probe). The
+        # AP-stickiness guard (`cur_role != ap`) exists so a configured-but-
+        # unreachable SSID doesn't tear the AP down every tick (start_sta fails,
+        # role stays "ap" == cur_role, change-guarded start_ap never re-fires,
+        # AP stranded down). But `eth_dropped` overrides it once, so removing
+        # Ethernet correctly triggers the AP→STA switch.
         role="sta"
         uplink="$WLAN_IFACE"
     else
