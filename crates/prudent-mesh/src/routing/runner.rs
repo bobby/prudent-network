@@ -430,6 +430,15 @@ struct RunnerState {
     /// role-manager (set via [`TreeRunner::set_gateway`] before
     /// `start()`); the daemon never probes interfaces (L26).
     is_gateway: bool,
+    /// Network GID used to derive THIS node's mesh IPv6 in
+    /// [`emit_peer_advertisement`]. MUST match the GID the daemon uses
+    /// to register peers in `QuicPeerLinks` (the cert-derived address),
+    /// otherwise the advertised `node_address` won't match the
+    /// transport-layer key and address-keyed lookups (the ADR-0077
+    /// gateway selection, the peer address index) silently fail to
+    /// resolve. Defaults to the all-zero placeholder; the daemon sets
+    /// the real GID via [`TreeRunner::set_network_gid`] before `start()`.
+    network_gid: prudent_core::address::NetworkGid,
 }
 
 /// Production root-election runner. Implements
@@ -580,6 +589,10 @@ impl TreeRunner {
             // `TreeRunner::set_gateway` before `start()` when the host
             // role-manager reports a live uplink + `gateway = true`.
             is_gateway: false,
+            // Placeholder GID; the daemon overrides via set_network_gid
+            // before start() so advertised addresses match the real
+            // overlay/peer-links addresses (load-bearing for ADR-0077).
+            network_gid: prudent_core::address::NetworkGid::new([0u8; 5]),
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -1072,6 +1085,19 @@ impl TreeRunner {
     pub async fn set_gateway(&self, is_gateway: bool) {
         let mut s = self.state.lock().await;
         s.is_gateway = is_gateway;
+    }
+
+    /// Set the network GID used to derive this node's advertised mesh
+    /// address. The daemon calls this before `start()` with the same GID
+    /// it uses to derive the node's transport cert / `QuicPeerLinks`
+    /// key, so advertised `node_address` matches the real overlay
+    /// address. Without this the runner advertises a placeholder
+    /// (all-zero-GID) address and ADR-0077 gateway selection — which
+    /// matches the advertised address against `peer_links` — never
+    /// resolves a gateway.
+    pub async fn set_network_gid(&self, gid: prudent_core::address::NetworkGid) {
+        let mut s = self.state.lock().await;
+        s.network_gid = gid;
     }
 
     /// Current snapshot.
@@ -2535,12 +2561,14 @@ async fn emit_peer_advertisement(
     // mesh-side cross-binding via `prudent_core::address`). The
     // RFC-4193 form is the default v1 mode.
     let address = match prudent_core::address::derive_address_rfc4193(
-        // Use a fixed all-zero network GID at the runner level;
-        // future deploys will wire this from operator config (Phase
-        // 2E bootstrap). The byte value is not load-bearing for
-        // 2B.2 forwarding tests since `PeerAdvertisement` carries
-        // the address as data.
-        prudent_core::address::NetworkGid::new([0u8; 5]),
+        // The REAL network GID (set by the daemon via set_network_gid),
+        // so the advertised `node_address` equals the node's actual
+        // overlay / QuicPeerLinks address. This is load-bearing for
+        // ADR-0077 gateway selection (which matches the advertised
+        // address against peer_links) and for the receiver's
+        // address→thumbprint index. (Was an all-zero placeholder, which
+        // silently broke both.)
+        s.network_gid,
         &s.self_keyset,
     ) {
         Ok(a) => a,
