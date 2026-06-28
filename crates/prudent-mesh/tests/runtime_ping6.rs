@@ -318,3 +318,122 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
     let _ = timeout(join_deadline, a_handle).await;
     let _ = timeout(join_deadline, b_handle).await;
 }
+
+/// Regression for the zero-GID advertised-address bug (ADR-0077): a non-gateway
+/// node only resolves a gateway when the gateway's ADVERTISED `node_address`
+/// matches its `peer_links` (cert-derived) address. `emit_peer_advertisement`
+/// once derived the advertised address with a placeholder all-zero GID, so the
+/// two never matched and `direct_gateway_ipv6` filtered every gateway out —
+/// internet-bound traffic was silently dropped. Unit tests missed it because
+/// they build peer tables with correct addresses; only the full
+/// advert→peer_table→gateway-select→egress path (two real daemons) exercises it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_egresses_non_member_destination_across_two_daemons() {
+    let daemon_a = build_daemon(DAEMON_A_SEED, DAEMON_A_TLS_SEED);
+    let daemon_b = build_daemon(DAEMON_B_SEED, DAEMON_B_TLS_SEED);
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_ipv6 = daemon_a.address;
+
+    let a_tun_control = daemon_a.tun_control;
+    let mut b_tun_control = daemon_b.tun_control;
+
+    // daemon-A: a non-gateway client (accept side, no bootstrap).
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::clone(&daemon_a.tun),
+        Arc::clone(&daemon_a.metrics),
+        false, // A is NOT a gateway
+        #[cfg(feature = "admission-trust")]
+        None,
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: the GATEWAY, bootstraps to A.
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("test daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::clone(&daemon_b.tun),
+        Arc::clone(&daemon_b.metrics),
+        true, // B IS a gateway
+        #[cfg(feature = "admission-trust")]
+        None,
+        b_shutdown_rx,
+    ));
+
+    // Wait for the QUIC peering.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if daemon_a.metrics.production_peer_connected_total() >= 1
+            && daemon_b.metrics.production_peer_connected_total() >= 1
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "daemons never peered");
+
+    // A non-member, non-mesh-local destination — i.e. "the internet" (a global
+    // 2606:: address, not inside the mesh fd<GID>::/48). A must forward this to
+    // the gateway (B), which egresses it (writes it to its own TUN for the
+    // kernel to route out an uplink). With the zero-GID bug A would Drop it.
+    let internet = Ipv6Address([
+        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+    ]);
+    let pkt = ipv6_packet(a_ipv6, internet, 0x6E);
+
+    // Retry-inject: A can only resolve the gateway once it has received B's
+    // gateway PeerAdvertisement (emitted on the ~200ms tick).
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut egressed = false;
+    while Instant::now() < deadline {
+        a_tun_control
+            .inject_outbound(pkt.clone())
+            .await
+            .expect("inject internet-bound packet at A");
+        if let Ok(Some(p)) = timeout(Duration::from_millis(400), b_tun_control.recv_inbound()).await
+        {
+            if p.last().copied() == Some(0x6E) {
+                egressed = true;
+                break;
+            }
+        }
+    }
+
+    assert!(
+        egressed,
+        "gateway never egressed the non-member packet — A failed to resolve B as a gateway \
+         (advert/peer_links address mismatch?). A.forwarding_forward={}, A.forwarding_drop={}, \
+         B.gateway_egress={}",
+        daemon_a.metrics.forwarding_forward_total(),
+        daemon_a.metrics.forwarding_drop_total(),
+        daemon_b.metrics.gateway_egress_total(),
+    );
+    assert!(
+        daemon_b.metrics.gateway_egress_total() >= 1,
+        "B should have recorded at least one gateway egress",
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let join_deadline = Duration::from_secs(8);
+    let _ = timeout(join_deadline, a_handle).await;
+    let _ = timeout(join_deadline, b_handle).await;
+}
