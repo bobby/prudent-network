@@ -46,6 +46,7 @@ All 38 items downloaded successfully. No outstanding manual-fetch items.
 | `nostr-nip-77` | Nostr NIP-77 — Negentropy syncing | github.com/nostr-protocol/nips (md) | MESH_ROUTING §6.2 |
 | `cjdns-whitepaper` | cjdns whitepaper (DeLisle) | github.com/cjdelisle/cjdns (md) | MESH_ROUTING §1, §3 |
 | `maybenot-v2` | maybenot-io/maybenot top + crate README | github.com/maybenot-io/maybenot (md) | MESH_ROUTING §9.3 |
+| `haven-manet-ip-mesh-radio` | Haven MANET IP Mesh Radio toolkit (live **git submodule**) | github.com/buildwithparallel/haven-manet-ip-mesh-radio | `hardware/DESIGN.md` |
 
 ## Notes on substitutions / caveats
 
@@ -53,3 +54,4 @@ All 38 items downloaded successfully. No outstanding manual-fetch items.
 - `draft-tls-ecdhe-mlkem-04` is the highest published archive revision; -05 does not exist on the IETF archive at fetch time.
 - `sigstore-rekor-v2` is a composite: the docs.sigstore.dev landing page plus the `rekor-tiles` repo README (which is the v2 implementation spec) — the v2 work has no single canonical IETF/W3C-style document yet.
 - Items marked HTML are captured as rendered HTML, not Markdown; the substantive content is preserved but navigation chrome is included.
+- `haven-manet-ip-mesh-radio` is the **only live `git submodule`** here (every other item is a frozen snapshot). It is a competitor/interop reference rather than a cited spec — it backs the competitive-landscape and ATAK-integration analyses in `dev/hardware-bench/`, not a normative spec section. Update with `git submodule update --remote research/haven-manet-ip-mesh-radio`. Being a submodule, its directory cannot carry our per-item `NOTES.md`; this row is its provenance record.
