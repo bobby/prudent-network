@@ -150,12 +150,41 @@ docs at Stage 4. Then re-pair over the mesh link:
 has Ethernet. (Phone-to-phone across the mesh: see the Layer-2 limitation
 above.)
 
+### Measuring the encapsulation tax (`bench-throughput.sh`)
+
+Once peered + overlay `ping6` works, quantify what the
+IPv6/UDP/QUIC/encapsulated-IPv6 data path costs vs. the bare underlay
+link it rides on:
+
+```bash
+# Over the HaLow underlay (Stage 5); use --iface eth0 for the Ethernet leg.
+./bench-throughput.sh --gid cafebabe11 --iface mesh0 \
+    --node root@<ip-1> --node root@<ip-2> --install
+```
+
+Runs `iperf3` (TCP + UDP) and `ping6` against B's **prdt0 overlay** addr
+(through Prudent) and B's **underlay** addr on `mesh0`/`eth0` (the bare
+link), and prints a side-by-side table with the overlay/underlay ratio.
+Client on A, server on B (both must be mesh members for the overlay leg).
+UDP payload is pinned to 1232 B on both legs so the comparison isolates
+encap cost from datagram size (overlay MTU is 1280, `tun/kernel.rs`).
+
+Expectation: byte overhead alone is ~78 B/packet (≈ WireGuard), so on a
+CPU-unconstrained link the TCP ratio should be >~0.9. On HaLow the radio
+dominates by 100–1000×, so the overlay column should track the underlay
+closely — a much lower ratio points at the userspace datapath / GSO-off
+path. See **`decisions/ADR-0079`** for the analysis of that ceiling and
+whether a kernel-side (WireGuard-style) data path is on the roadmap
+(short version: deferred, measurement-gated, eBPF/XDP is the escape hatch
+— not an in-kernel-QUIC rewrite).
+
 ## Files
 
 ```
 build-image.sh        host zigbuild prudent-meshd → musl, then ImageBuilder
 flash-device.sh       per-device manifest → seed → dd (microSD) / rkdeveloptool (eMMC)
 pair-nodes.sh         post-boot TOFU pairing over SSH (thumbprint exchange)
+bench-throughput.sh   overlay-vs-underlay iperf3/ping6 encap-tax measurement (ADR-0079)
 pins.env              OpenWrt 25.12.2 rockchip + Morse driver pins
 provisioning/
   gen-device-manifest.sh   device.toml (serial, network_gid, mesh/liahona PSK)
