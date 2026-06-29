@@ -75,9 +75,19 @@ read_addr() {
         | cut -d/ -f1 | sort | head -n1"
 }
 
+# A node's prdt0 overlay address (the cot-gateway peer target — distinct from the
+# QUIC peering $IFACE addr above). Stable across daemon restarts (derived from the
+# keyset), so safe to read before the restart below. hardware/DESIGN.md M2.
+read_overlay_addr() {
+    ssh "$1" "ip -6 addr show dev prdt0 scope global 2>/dev/null \
+        | awk '/inet6/ {print \$2}' | cut -d/ -f1 | sort | head -n1"
+}
+
 echo "==> reading identities (gid=$GID, iface=$IFACE)"
 A_THUMB="$(read_thumb "$A")"; A_ADDR="$(read_addr "$A")"
 B_THUMB="$(read_thumb "$B")"; B_ADDR="$(read_addr "$B")"
+A_OVL="$(read_overlay_addr "$A" || true)"
+B_OVL="$(read_overlay_addr "$B" || true)"
 
 echo "    A=$A  thumb=${A_THUMB:0:16}…  $IFACE=$A_ADDR"
 echo "    B=$B  thumb=${B_THUMB:0:16}…  $IFACE=$B_ADDR"
@@ -93,6 +103,19 @@ done
 echo "==> writing bootstrap lists + restarting daemons"
 ssh "$A" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${B_THUMB}@[${B_ADDR}]:${PORT}' && ${RESTART_CMD}"
 ssh "$B" "prudent-meshd gen-bootstrap --out '$PM_DIR/bootstrap.cbor' --network-gid '$GID' --peer '${A_THUMB}@[${A_ADDR}]:${PORT}' && ${RESTART_CMD}"
+
+# ATAK CoT gateway: point each node's gateway at the OTHER's prdt0 overlay address
+# (best-effort; skipped if the gateway isn't installed or prdt0 wasn't readable).
+if [[ -n "$A_OVL" && -n "$B_OVL" ]]; then
+    echo "==> wiring cot-gateway peers (A.prdt0=$A_OVL  B.prdt0=$B_OVL)"
+    cot_set() {  # $1=ssh target  $2=peer overlay addr
+        ssh "$1" "f=/etc/prudent-mesh/cot-gateway.env; [ -f \$f ] || exit 0; \
+            sed -i -E 's|^COT_PEERS=.*|COT_PEERS=\"$2\"|' \$f; \
+            systemctl restart prudent-cot-gateway 2>/dev/null || true"
+    }
+    cot_set "$A" "$B_OVL"
+    cot_set "$B" "$A_OVL"
+fi
 
 echo "==> paired. Verify peering on either node:"
 echo "    ssh $A 'prudent-meshd stats --socket /var/run/prudent-meshd.sock get production_peer_connected_total'"

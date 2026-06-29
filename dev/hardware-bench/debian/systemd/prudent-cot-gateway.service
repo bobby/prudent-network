@@ -1,0 +1,19 @@
+# prudent-cot-gateway.service — ATAK CoT bridge over the Prudent Mesh overlay.
+# Per-node app service (hardware/DESIGN.md M2). Terminates ATAK's local SA + chat
+# multicast on the AP interface and relays CoT as unicast UDP over prdt0 to the
+# peer nodes listed in COT_PEERS; the peer gateway re-injects to its local
+# multicast. ATAK runs unmodified. Idles harmlessly when COT_PEERS is empty.
+[Unit]
+Description=Prudent Mesh ATAK CoT gateway
+After=network.target prudent-meshd.service
+Wants=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/prudent-mesh/cot-gateway.env
+ExecStart=/usr/bin/python3 /usr/local/sbin/prudent-cot-gateway
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

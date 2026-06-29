@@ -105,6 +105,9 @@ for s in "$SCRIPT_DIR"/debian/network/prudent-netmgr.sh \
 	"$SCRIPT_DIR"/debian/nat64/nat64-down.sh; do
 	[[ -f "$s" ]] && cp "$s" "$STAGE/sbin/"
 done
+# ATAK CoT gateway (hardware/DESIGN.md M2) → /usr/local/sbin + /etc/prudent-mesh.
+[[ -f "$SCRIPT_DIR/debian/cot-gateway/cot_gateway.py" ]]  && cp "$SCRIPT_DIR/debian/cot-gateway/cot_gateway.py"  "$STAGE/sbin/cot_gateway.py"
+[[ -f "$SCRIPT_DIR/debian/cot-gateway/cot-gateway.env" ]] && cp "$SCRIPT_DIR/debian/cot-gateway/cot-gateway.env" "$STAGE/wireless/cot-gateway.env"
 
 # Pre-pairing: stage the keyset + the cross-peer bootstrap if given.
 if [[ -n "$KEYS_DIR" ]]; then
@@ -222,6 +225,8 @@ docker run --rm --privileged \
 	[ -f /stage/sbin/prudent-netmgr.sh ] && install -D -m0755 /stage/sbin/prudent-netmgr.sh /mnt/root/usr/local/sbin/prudent-netmgr.sh || true
 	[ -f /stage/sbin/nat64-up.sh ]   && install -D -m0755 /stage/sbin/nat64-up.sh   /mnt/root/usr/local/sbin/prudent-nat64-up.sh || true
 	[ -f /stage/sbin/nat64-down.sh ] && install -D -m0755 /stage/sbin/nat64-down.sh /mnt/root/usr/local/sbin/prudent-nat64-down.sh || true
+		# ATAK CoT gateway script: bare name at /usr/local/sbin for the unit ExecStart.
+		[ -f /stage/sbin/cot_gateway.py ] && install -D -m0755 /stage/sbin/cot_gateway.py /mnt/root/usr/local/sbin/prudent-cot-gateway || true
 	for w in /stage/wireless/*; do [ -f "$w" ] && install -m0600 "$w" /mnt/root/etc/prudent-mesh/ || true; done
 	install -m0644 /stage/systemd/*.service             /mnt/root/etc/systemd/system/
 	compgen -G "/stage/systemd/*.timer" >/dev/null && install -m0644 /stage/systemd/*.timer /mnt/root/etc/systemd/system/ || true
@@ -246,7 +251,7 @@ docker run --rm --privileged \
 	# prudent-dns64 is the exception: it is boot-enabled (ADR-0077), running
 	# per-node so the NAT64 *ingress* board synthesises AAAA even when it is a
 	# non-gateway client — decoupled from the uplink/NAT lifecycle.
-	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync prudent-netmgr prudent-dns64; do
+	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync prudent-netmgr prudent-dns64 prudent-cot-gateway; do
 		[ -f "/mnt/root/etc/systemd/system/${u}.service" ] \
 			&& ln -sf "../${u}.service" "/mnt/root/etc/systemd/system/multi-user.target.wants/${u}.service"
 	done
