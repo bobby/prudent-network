@@ -223,6 +223,17 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "ticks_rejected_total" => m.ticks_rejected_total(),
         "peer_advertisements_emitted_total" => m.peer_advertisements_emitted_total(),
         "peer_advertisements_accepted_total" => m.peer_advertisements_accepted_total(),
+        // Internet gateway (ADR-0077). Exposed on the stats UDS so an
+        // operator can confirm gateway selection / egress / hot-reload from
+        // the box (GitHub #19 — these were format-only before).
+        "gateway_advertised_total" => m.gateway_advertised_total(),
+        "gateway_selected_total" => m.gateway_selected_total(),
+        "gateway_egress_total" => m.gateway_egress_total(),
+        "gateway_no_gateway_known_drop_total" => m.gateway_no_gateway_known_drop_total(),
+        "mesh_no_route_drop_total" => m.mesh_no_route_drop_total(),
+        "hop_limit_exceeded_total" => m.hop_limit_exceeded_total(),
+        "gateway_claim_unauthorized_total" => m.gateway_claim_unauthorized_total(),
+        "gateway_reload_applied_total" => m.gateway_reload_applied_total(),
         // Daemon production runtime (3-D.3a, ADR-0069 §9).
         "production_accept_loop_iterations_total" => m.production_accept_loop_iterations_total(),
         "production_peer_connected_total" => m.production_peer_connected_total(),
@@ -295,6 +306,15 @@ const COUNTER_NAMES: &[&str] = &[
     "ticks_rejected_total",
     "peer_advertisements_emitted_total",
     "peer_advertisements_accepted_total",
+    // Internet gateway (ADR-0077) — see lookup() (GitHub #19).
+    "gateway_advertised_total",
+    "gateway_selected_total",
+    "gateway_egress_total",
+    "gateway_no_gateway_known_drop_total",
+    "mesh_no_route_drop_total",
+    "hop_limit_exceeded_total",
+    "gateway_claim_unauthorized_total",
+    "gateway_reload_applied_total",
     // Daemon production runtime (3-D.3a, ADR-0069 §9).
     "production_accept_loop_iterations_total",
     "production_peer_connected_total",
