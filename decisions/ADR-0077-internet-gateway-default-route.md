@@ -72,3 +72,14 @@ The unconditionally-compiled routing core is VC-free (TOFU trusts the signed fla
 **Negative / deferred.** Cross-gateway relay is v2 (a client whose chosen gateway's uplink dies must re-home, which costs a peer-table refresh interval). The wire change regenerates the five positive peer-advertisement vectors. The Go second implementation does not exist yet, so the new vectors are Rust-only for now (the two-implementation gate inherits this debt, tracked with the rest of the corpus).
 
 **Neutral.** `is_gateway` is a boolean, not a prefix list — a gateway egresses `::/0`, not a chosen subset. Per-gateway prefix advertisement (so two gateways can split the address space) is a possible v2 refinement and is a strict superset of this wire field.
+
+## Follow-up (2026-06-29) — federated-backhaul uplink trigger
+
+Surfaced by the Prudent × Haven merge analysis (`hardware/DESIGN.md §6` + Appendix A.3). That analysis compared this ADR's gateway election against BATMAN-adv's native `batctl gw_mode` and confirmed Prudent's is the strictly stronger mechanism for a merged "robust, secure mesh": BATMAN-adv's election is **unsigned** (rogue-gateway blackhole risk) and **bandwidth-only** (no notion of a federated uplink), whereas this ADR's `is_gateway` is hybrid-signed and `admission-trust`-gated on the `mesh.gateway` capability. In a Prudent-over-Haven deployment, gateway election should therefore be **owned by this overlay mechanism with BATMAN-adv `gw_mode` left off** — one gateway authority, not two fighting across layers.
+
+One enhancement is implied, and it is deliberately recorded here as **host-side only, not a protocol change**:
+
+- **Today:** the host `prudent-netmgr` role-manager raises `gateway = true` (→ signed `is_gateway`) when it has a live **internet** uplink (Ethernet / Wi-Fi STA), and clears it on uplink loss.
+- **Enhancement:** also raise the flag when the node has a live **federated backhaul** — reachability to another Site / the wider Prudent network — so a node that bridges the local mesh to the federation (without a plain internet uplink) advertises as a gateway too. This is a new *trigger condition* inside `prudent-netmgr`'s uplink detection; the wire field (`is_gateway`), the routing (`pick_gateway_next_hop`), the SIGHUP hot-reload path, and the `admission-trust` capability gate are all unchanged and already shipped. The `mesh.gateway` capability already authorizes *whether* a node may be a gateway; this only broadens *when* the role-manager decides it currently is one.
+
+The two prior deferrals remain the relevant v2 work for this area: **cross-gateway failover relay** (a client whose chosen gateway's uplink/backhaul dies re-homes on the peer-table refresh interval rather than via instant relay) and **per-gateway prefix advertisement** (which would let an internet-gateway and a federation-backhaul-gateway advertise distinct destination scopes instead of both claiming `::/0`).
