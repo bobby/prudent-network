@@ -22,12 +22,15 @@ they see each other across the mesh. Whichever node currently holds an uplink �
 connection *or* a live link into a federated peer network — automatically becomes the gateway for
 that destination class, and that role moves dynamically as uplinks come and go.
 
-This is the **merge of Haven MANET's field-proven radio/L2/firmware/ATAK stack with Prudent's one
-differentiated layer**: a post-quantum, federated-admission-governed encrypted overlay. Haven and
-Prudent independently converged on the same architecture and differ at exactly one layer (Haven's
-overlay is Reticulum — Curve25519 + AES-128, static identities, no admission); Prudent replaces
-that layer with PQ + federated admission + revocation. Both are open source (Haven is MIT), so this
-is a real integration, not an analogy. (Full competitive rationale: Appendix B.)
+This takes the architecture Haven MANET proved — a HaLow-SBC mesh with a transparent ATAK CoT
+bridge — and replaces its two weakest layers with Prudent's. Haven routes at L2 with **BATMAN-adv**
+and secures with **Reticulum** (Curve25519 + AES-128, static identities, no admission); Prudent
+routes at L3 with its own **crypto-addressed tree routing** and secures with a **post-quantum,
+federated-admission-governed overlay**. We keep Haven's RF bring-up know-how and its `cot_bridge.py`
+ATAK pattern; we **diverge on routing and trust**. The result is a single authenticated routing
+plane that scales — in exchange for BATMAN's L2 transparency and sub-second mobility (the **Topology
+decision** in §3, full analysis in Appendix A). Both projects are open source (Haven is MIT). (Full
+competitive rationale: Appendix B.)
 
 ---
 
@@ -51,7 +54,8 @@ is a real integration, not an analogy. (Full competitive rationale: Appendix B.)
 
 ### Non-goals
 
-- **Not a Haven competitor.** We adopt Haven's RF/L2/firmware/ATAK bridge; we don't out-engineer it.
+- **Not a Haven competitor.** We reuse Haven's RF bring-up and ATAK-bridge pattern; we diverge on
+  routing (Prudent L3, not BATMAN-adv) and trust (PQ federated admission, not Reticulum).
 - **No large file / video / imagery over the radio mesh.** Pre-stage map tiles and data packages
   off-network (HaLow bandwidth + the field consensus both forbid it).
 - **No phone↔phone IP routing across the mesh in v1.** EUDs reach each other via the per-node
@@ -62,43 +66,59 @@ is a real integration, not an analogy. (Full competitive rationale: Appendix B.)
 
 ## 3. Architecture — the merged stack
 
-One node, bottom to top. The lower layers are **adopted from Haven**; the overlay and app layers
-are **Prudent's contribution**:
+> **Decision (2026-06-29): Topology 2 — 802.11s at L2, Prudent tree routing as the *sole* L3 router.
+> No BATMAN-adv.** The bench already runs this and validates multi-hop overlay forwarding
+> (`forwarding_forward_total` > 22k on a relay node). Rationale below; full comparison in Appendix A.
+
+One node, bottom to top. The lower layers reuse Haven's RF bring-up know-how; routing and up are
+**Prudent's**:
 
 ```
         EUD: ATAK on iPhone / laptop / tablet
-              │  (Wi-Fi AP, per node; default multicast SA)
+              │  (Wi-Fi AP, per node; default multicast SA — stays on the local link)
               ▼
   ┌──────────────────────────────────────────────────────────────┐
   │  MESH NODE  (SBC + MM8108 HaLow + Wi-Fi AP)                   │
   │                                                              │
   │  app      cot-gateway   ATAK SA/Chat multicast ⇄ group ch.   │  ← Prudent (port of Haven cot_bridge.py)
-  │  overlay  prudent-meshd  QUIC + hybrid-PQ TLS + admission;    │  ← Prudent (REPLACES Reticulum)
-  │                          signed is_gateway election; group   │
-  │                          channel (ADR-0078) for SA           │
-  │  L2       BATMAN-adv      bat0 ∈ br-ahwlan (transparent)      │  ← Haven (adopt as-is)
-  │  link     802.11s + WPA3-SAE                                  │  ← Haven
-  │  PHY      HaLow 902–928 MHz (MM8108, up to 26 dBm)           │  ← Haven firmware/RF
+  │  overlay  prudent-meshd  QUIC + hybrid-PQ TLS + admission     │  ← Prudent (REPLACES Reticulum)
+  │  routing  prudent-meshd  tree routing (L3) — SOLE router,     │  ← Prudent (REPLACES BATMAN-adv)
+  │                          multi-hop, crypto-addressed, signed; │
+  │                          signed is_gateway; group ch (ADR-0078)│
+  │  link     802.11s mesh point (single-hop links, mesh_fwding=0)│  ← Haven RF know-how
+  │  PHY      HaLow 902–928 MHz (MM8108, up to 26 dBm)           │  ← Haven RF / firmware know-how
   └──────────────────────────────────────────────────────────────┘
 ```
 
 | Layer | What runs | Source | Why |
 |---|---|---|---|
-| **App / SA** | `cot-gateway` — terminates ATAK multicast, relays CoT over the overlay group channel | Prudent (ports Haven's `cot_bridge.py`) | ATAK unmodified; SA now PQ + admission-gated |
-| **Encrypted overlay** | `prudent-meshd` — QUIC + hybrid-PQ TLS (ML-KEM-768/X25519, ML-DSA/Ed25519); admission or TOFU; signed gateway election; group channel | **Prudent** | the one layer we uniquely own; replaces Reticulum |
-| **Mesh routing (L2)** | BATMAN-adv 2025.4 — transparent L2 bridge, `bat0`∈`br-ahwlan`, DHCP | **Haven** | mature, transparent, mobility-tested; wins at our scale |
-| **Link** | 802.11s + WPA3-SAE | Haven | commodity |
-| **PHY / firmware** | MM8108 HaLow on OpenWrt/Morse (OpenMANET / `openwrt-morse-rpi5`) | **Haven** | they solved the bring-up we fought for weeks |
+| **App / SA** | `cot-gateway` — terminates ATAK multicast locally, relays CoT over the overlay group channel | Prudent (ports Haven's `cot_bridge.py`) | ATAK unmodified; SA now PQ + admission-gated |
+| **Encrypted overlay** | `prudent-meshd` — QUIC + hybrid-PQ TLS (ML-KEM-768/X25519, ML-DSA/Ed25519); admission or TOFU | **Prudent** | replaces Reticulum: PQ + federated admission + revocation |
+| **Routing** | `prudent-meshd` — crypto-addressed **tree routing at L3**, the sole router; multi-hop hop-by-hop over direct-neighbor QUIC links; signed control frames; signed `is_gateway` | **Prudent** | replaces BATMAN-adv: one authenticated routing plane, scales to thousands |
+| **Link** | 802.11s mesh point, single-hop links (`mesh_fwding=0`); WPA3-SAE or open (TOFU is the real gate) | Haven RF know-how | dumb links — Prudent does all multi-hop |
+| **PHY / firmware** | MM8108 HaLow, 902–928 MHz, up to 26 dBm | Haven RF / firmware know-how | the bring-up Haven solved (morse driver, BCF, antenna) |
 
-**Why keep BATMAN-adv at L2 instead of Prudent tree routing?** At our operating point (dozens of
-mobile nodes, transparent L2 so DHCP/mDNS/any app just works) BATMAN-adv is the better router and
-is hardened (Freifunk, DARPA SubT). Prudent tree routing's wins (thousand-node scale,
-crypto-addressing) don't pay off at this scale. The two **compose**: BATMAN-adv yields a flat L2
-segment; the Prudent overlay runs over it exactly as over raw 802.11s. The thing BATMAN-adv
-delegates away — authenticated identity + admission — is precisely what the Prudent overlay
-supplies. (Full BATMAN-adv vs. tree-routing analysis: Appendix A. Prudent-native tree routing over
-802.11s remains the crypto-addressing/scale **research** track — the current bench — not the
-product path.)
+**Why Prudent L3, not BATMAN-adv?** The earlier draft kept BATMAN to *ride on Haven's existing
+stack*. But on our Radxa build BATMAN isn't there — we would be **adding and maintaining it from
+scratch**, getting none of the "reuse Haven's mature stack" benefit, only its costs:
+
+- **It's redundant.** Prudent's tree routing already does multi-hop forwarding at L3 (proven on the
+  bench). A node only needs QUIC links to its *radio-adjacent* neighbors; the overlay forwards
+  `A→C` hop-by-hop through B. 802.11s only has to provide single-hop links — no L2 multi-hop
+  (HWMP or BATMAN) is needed.
+- **Its headline win is moot.** BATMAN's value is a *transparent flat L2 segment* (DHCP/mDNS/any
+  protocol just works mesh-wide). Prudent deliberately rejects that — it is an L3 overlay with no
+  multicast, per-member IIDs, and MLS for groups; the cot-gateway handles ATAK's multicast at the
+  app layer (multicast stays on the local AP link, never the backhaul — §5).
+- **It would cap us and weaken security.** BATMAN bites at ~50 nodes (capping Prudent's
+  thousand-node design) and its OGM routing is *unsigned* — an unauthenticated routing plane
+  *beneath* the authenticated one, which an L2 attacker could poison/blackhole.
+
+So the sole routing plane is Prudent's signed, crypto-addressed L3. **The costs we accept:** peering
+must track radio adjacency (handled by neighbor discovery, §4), and reconvergence is Prudent-speed
+(60 s hysteresis), not BATMAN's sub-second — fine unless the deployment is *highly mobile*, in which
+case revisit Appendix A. Adopting Haven's Pi 5 / OpenWrt-Morse firmware *wholesale* (where BATMAN
+comes free) is the one scenario that flips this back.
 
 ---
 
@@ -122,8 +142,10 @@ A verifier holding a node's VC can derive its expected overlay address without f
 
 1. Flash a node with its credential material (Member VC under admission, or just keys + a bootstrap
    list under TOFU) baked into the image seed.
-2. On boot it derives its identity, brings up HaLow + BATMAN-adv (Haven layer) and `prudent-meshd`
-   (overlay), and auto-peers via the baked bootstrap list (mDNS discovery is a later option).
+2. On boot it derives its identity, brings up HaLow 802.11s and `prudent-meshd`, and peers with its
+   **radio-adjacent neighbors** — via the baked bootstrap list (fixed mesh) or **mDNS neighbor
+   discovery** over the single-hop 802.11s link (3+ nodes / mobility); Prudent tree routing carries
+   everything multi-hop from there.
 3. The mesh self-assembles. No post-boot manual steps — the bench already demonstrates this end to
    end.
 
@@ -191,9 +213,10 @@ public internet **or** a federated peer network. One mechanism, several targets.
 - Under `admission-trust`, a gateway claim from a peer whose Member VC lacks the `mesh.gateway`
   capability is **downgraded to false** — admission says *"you MAY be a gateway,"* the role-manager
   says *"you currently ARE one."* This is the federation gate.
-- **Run this at the overlay; leave BATMAN-adv `gw_mode` off.** BATMAN-adv's native election is
-  unsigned (blackhole risk) and bandwidth-only (no notion of federation). One gateway authority,
-  not two fighting across layers. (Comparison: Appendix A.3.)
+- **Gateway election lives entirely at the overlay** — under Topology 2 there is no L2 router to
+  contend with. For contrast, BATMAN-adv's native `gw_mode` election is unsigned (blackhole risk)
+  and bandwidth-only with no notion of federation (Appendix A.3) — one reason we don't want it under
+  us.
 
 ### 6.2 Several targets: a gateway taxonomy
 
@@ -246,7 +269,7 @@ role-manager learns to treat "I can currently reach federated peer network X" as
    │Internet │  (NAT64/DNS64)                      │ MeshCore peer network│  (CoT/SA federated
    └─────────┘                                     └──────────────────────┘   via Cross-Site Trust)
 
-   All three nodes: HaLow + BATMAN-adv L2 + prudent-meshd overlay (PQ + admission) + cot-gateway.
+   All three nodes: HaLow 802.11s + prudent-meshd (tree routing L3 + PQ/admission overlay) + cot-gateway.
    Gateways are NOT fixed: if A's internet uplink dies and B gains one, B becomes the internet
    gateway automatically (signed is_gateway, SIGHUP hot-reload). Same for the federation gateway.
 ```
@@ -257,9 +280,10 @@ role-manager learns to treat "I can currently reach federated peer network X" as
 
 ### 7.1 Bill of materials (per node)
 
-- **SBC:** Raspberry Pi 5 (Haven 2 pattern) **or** the bench's Radxa ROCK 2A (RK3528). Pi 5 is the
-  recommended path — it runs Haven's `openwrt-morse-rpi5` firmware directly and uses the same
-  MM8108 radio as the bench.
+- **SBC:** Radxa ROCK 2A (RK3528) — the working Topology-2 bench (Armbian/Debian, raw 802.11s, the
+  full overlay + gateway + NAT64 stack validated). Raspberry Pi 5 + `openwrt-morse-rpi5` is an
+  alternative, but its appeal was Haven's bundled BATMAN-adv, which Topology 2 drops — so Radxa is
+  the build platform unless we adopt Haven firmware wholesale.
 - **HaLow radio:** Morse Micro **MM8108** (USB) — GW16167 on the bench; Haven 2's onboard module on
   Pi 5. 902–928 MHz, up to 26 dBm.
 - **Antenna:** 900 MHz S1G antenna with the correct **SMA-male** polarity (W1063M-class — the bench
@@ -298,42 +322,48 @@ elected dynamically (§6). A practical initial assignment:
 
 ## 8. Build plan / phasing
 
-Consolidated from the two prior roadmaps. Each phase is independently demoable.
+Topology-2 milestones (detailed execution plan: `/.claude/plans/…`). Each is independently demoable;
+they build on the **already-working** Prudent-native 802.11s bench, not a Haven re-platform.
 
-1. **Baseline on Haven, unchanged.** Run Haven's stack (OpenMANET / `openwrt-morse-rpi5` +
-   BATMAN-adv + `cot_bridge.py` over Reticulum) on the hardware; prove ATAK SA+Chat between two
-   EUDs. *A working ATAK demo on day one, and the baseline we improve.*
-2. **Prudent overlay over the Haven L2 segment.** Run `prudent-meshd` peering over `br-ahwlan`/`bat0`;
-   prove the overlay composes on hardware (Appendix A.2 claim).
-3. **Stopgap `cot-gateway`.** Port `cot_bridge.py` to relay CoT over a plain overlay unicast fan-out
-   on `prudent-meshd` (no MLS yet) — SA-over-Prudent end to end, reusing Haven's intercept code.
-4. **Group channel (ADR-0078).** Build the MLS-keyed, tree-replicated group channel; replace the
-   fan-out. SA now keyed, scalable, revocable.
-5. **Admission.** Wire Member VC → group membership + key rotation, and the `admission-trust`
-   gateway-capability gate. The federation story becomes real.
-6. **Dynamic gateways.** Confirm internet gateway election (ADR-0077) on the 3-node fleet; extend
-   `prudent-netmgr` with the **federated-backhaul trigger**; stand up a MeshCore (or Yggdrasil)
-   federation gateway via the relevant consumer agent.
-7. **Voice + 3rd node + EUD matrix.** Mumble/Vx PTT; scale to 3 nodes; iPhone + laptop + tablet;
-   run the §7.3 acceptance criteria.
+1. **cot-gateway (stopgap) on the working 802.11s bench.** Port `cot_bridge.py` → unicast CoT over
+   `prdt0` (per-peer fan-out, no MLS) — SA over Prudent end to end, no BATMAN, no daemon change.
+   *(Code complete; pending hardware G2.)*
+2. **Multi-hop peering & neighbor discovery.** mDNS over the single-hop 802.11s link (and/or N-node
+   static bootstrap respecting radio adjacency) so 3+ nodes self-peer with their neighbors; Prudent
+   tree routing carries the rest. *(This is the work that replaces the dropped BATMAN milestone.)*
+3. **Group channel (ADR-0078).** MLS-keyed, tree-replicated unicast; the cot-gateway swaps its
+   fan-out onto it — SA keyed, scalable, revocable.
+4. **Admission.** Stand up the verifier infra (DID/Rekor/STH/status); flip to `admission-trust`;
+   per-role scopes; group-membership capability; revocation eviction e2e.
+5. **Dynamic gateways + federation.** Confirm internet gateway election (ADR-0077) on the 3-node
+   fleet; extend `prudent-netmgr` with the **federated-backhaul trigger**; stand up a MeshCore (or
+   Yggdrasil) federation bridge over `prdt0`.
+6. **Scale + voice + acceptance.** 3rd node; Mumble/Vx PTT; iPhone + laptop + tablet; run the §7.3
+   acceptance criteria cold-flash zero-touch.
 
 ---
 
 ## 9. Open decisions
 
-- **`cot-gateway` language: Python port vs. Rust in-process.** Haven's bridge is Python (`RNS` +
-  sockets). A Python port over a `prudent-meshd` socket is the fastest route and keeps the whole
-  TAK Python ecosystem; a Rust in-process gateway is the tighter long-term integration. *Lean:
-  Python port first.*
-- **MLS now vs. fast-follow.** Stopgap unicast fan-out first (de-risk on hardware), MLS as the
-  immediate fast-follow ADR-0078 specifies. *Lean: stopgap first.*
-- **SBC for the build:** standardize on Pi 5 (Haven 2 firmware path) vs. continue Radxa ROCK 2A
-  (bench investment, hand-built image). *Lean: Pi 5 for the product build; keep Radxa as the
-  research bench.*
+**Resolved (this session, 2026-06-29):**
+
+- **Topology 2 — L2 = 802.11s single-hop links, L3 = Prudent tree routing as the sole router; no
+  BATMAN-adv** (§3). Security (one authenticated routing plane), scale (no ~50-node cap), and
+  cleanliness over BATMAN's L2 transparency/mobility, which is moot for an L3 overlay.
+- **cot-gateway = Python port** of `cot_bridge.py` over `prdt0` (fastest; reuses the TAK Python
+  ecosystem). *(Done — M2.)*
+- **SBC = Radxa ROCK 2A** (the working Topology-2 platform). Pi 5 only if we adopt Haven firmware
+  wholesale (which re-introduces BATMAN — §3).
+- **Admission: wire full `admission-trust` now**, not TOFU-only.
+
+**Still open:**
+
+- **MLS now vs. fast-follow.** Ship the stopgap unicast fan-out (M1/M2) first to de-risk on
+  hardware; MLS group channel (ADR-0078) as the immediate fast-follow. *Lean: stopgap first.*
 - **First federation target:** MeshCore (CoT/SA, dramatic interop story, LoRa-limited) vs.
   Yggdrasil/another Prudent Site (full IP, cleaner) for the §7.3 G4 demo.
-- **Capture the merge thesis + this design as an ADR?** So future sessions don't re-litigate "build
-  a router device vs. layer on Haven." (Recommended.)
+- **Capture this design (incl. the Topology-2 decision) as an ADR** so future sessions don't
+  re-litigate routing-substrate / "layer on Haven vs. Prudent-native." *(Recommended.)*
 
 ---
 
@@ -356,12 +386,16 @@ Consolidated from the two prior roadmaps. Each phase is independently demoable.
 
 ### A.2 The honest read
 
-At our scale (dozens of mobile nodes, transparent L2), BATMAN-adv is the better router and is
-hardened (Freifunk, DARPA SubT); Prudent tree routing's wins don't pay off there. **They compose** —
-BATMAN-adv yields a flat L2 segment, the Prudent overlay runs over it, and the overlay supplies the
-authenticated identity + admission BATMAN-adv structurally lacks. So the product stack **keeps
-BATMAN-adv at L2** with the Prudent overlay on top; Prudent-native tree routing over 802.11s stays
-the crypto-addressing/scale research track.
+At *Haven's* operating point (dozens of mobile nodes, transparent L2) BATMAN-adv is the better
+*general* router — fast reconvergence, true best-throughput paths, hardened (Freifunk, DARPA SubT).
+But for **this** stack it is the wrong choice (§3): Prudent's L3 tree routing already does multi-hop,
+so BATMAN is redundant; BATMAN's transparency win is moot for an L3 overlay that rejects flat-L2;
+and adding it on Radxa caps scale at ~50 nodes and inserts an *unsigned* routing plane beneath the
+signed one. So the product stack uses **Prudent tree routing as the sole router over single-hop
+802.11s links** (Topology 2). The one BATMAN advantage that survives is **sub-second L2
+reconvergence under high mobility** — the trigger to revisit this only if the deployment churns fast.
+(Riding on Haven's *existing* BATMAN — adopting their firmware wholesale — is the other scenario
+where BATMAN returns, for free.)
 
 ### A.3 Gateway election: Prudent ADR-0077 vs. BATMAN-adv `gw_mode`
 
@@ -373,7 +407,8 @@ the crypto-addressing/scale research track.
 | Hot-reload, no teardown | n/a (L2) | ✅ SIGHUP (`Arc<AtomicBool>` + watch + `set_gateway`) |
 | Egress lifecycle | DHCP/L2, gate-owned | ✅ host-owned `::/0 dev prdt0` + NAT64/DNS64 |
 
-→ Own gateway election at the overlay; leave `gw_mode` off.
+→ Under Topology 2 there is no `gw_mode` to disable — gateway election lives solely at the overlay;
+the table shows why Prudent's is the stronger mechanism regardless.
 
 ---
 
@@ -384,15 +419,17 @@ The merged stack's nearest twin is Haven; the other classes are different missio
 | Product | Class | Radio | Routing | Security | Maturity |
 |---|---|---|---|---|---|
 | **Haven MANET** | HaLow SBC | MM6108/MM8108 802.11ah | BATMAN-adv L2 | WPA3-SAE PSK + **Reticulum** (Curve25519+AES, no admission) | shipping, MIT, ~$106 BOM |
-| **Prudent (this design)** | HaLow SBC | MM8108 | BATMAN-adv L2 + Prudent overlay | **hybrid-PQ + federated admission** | bench working (`fe51ad2`) |
+| **Prudent (this design)** | HaLow SBC | MM8108 | **Prudent tree routing (L3)** over 802.11s | **hybrid-PQ + federated admission** | bench working (`fe51ad2`) |
 | goTenna Pro X2 | Narrowband | VHF/UHF | Aspen Grove (~6 hop) | AES + app-layer, closed | shipping, ATAK incumbent |
 | Beartooth MK II+ | Narrowband ISM | license-free ISM | proprietary (~100 dev) | AES-256 E2E | shipping prosumer |
 | Meshtastic / RNode | LoRa | LoRa 900 MHz | flood/managed | PSK / Reticulum | mature OSS, kbps |
 | Silvus / Persistent / TrellisWare | High-end MANET | MIMO SDR | proprietary MANET | NSA-suite | $5k–15k+, military |
 
-**Haven and Prudent converge at every layer but one** (the encrypted overlay), and that one layer —
-federated, cross-org, PQ-aware admission — is shipped by **none** of the six. That is the entire
-differentiation, and §3 shows it slots straight into Haven's stack.
+Haven and Prudent **converge on the RF/PHY and the transparent ATAK-bridge pattern**, and **diverge
+on routing (Prudent L3 vs. BATMAN L2) and trust (PQ federated admission vs. Reticulum)**. That trust
+layer — federated, cross-org, PQ-aware admission — is shipped by **none** of the six; it is the
+differentiation, and §3 shows Prudent supplies it with a *single authenticated routing plane* rather
+than layering over Haven's L2.
 
 ---
 
