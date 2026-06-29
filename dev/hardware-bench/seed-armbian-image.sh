@@ -241,10 +241,12 @@ docker run --rm --privileged \
 
 	# Enable the units offline (systemctl-enable equivalent = WantedBy symlinks).
 	install -d -m0755 /mnt/root/etc/systemd/system/multi-user.target.wants
-	# prudent-netmgr is the only Part B unit enabled at boot; it owns the
-	# lifecycle of liahona-ap/dhcp, wifi-sta, nat64, and dns64 (no boot
-	# symlinks for those — they start/stop on role + uplink changes).
-	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync prudent-netmgr; do
+	# prudent-netmgr owns the lifecycle of liahona-ap/dhcp, wifi-sta, and nat64
+	# (no boot symlinks for those — they start/stop on role + uplink changes).
+	# prudent-dns64 is the exception: it is boot-enabled (ADR-0077), running
+	# per-node so the NAT64 *ingress* board synthesises AAAA even when it is a
+	# non-gateway client — decoupled from the uplink/NAT lifecycle.
+	for u in prudent-firstboot prudent-meshd prudent-halow-mesh prudent-timesync prudent-netmgr prudent-dns64; do
 		[ -f "/mnt/root/etc/systemd/system/${u}.service" ] \
 			&& ln -sf "../${u}.service" "/mnt/root/etc/systemd/system/multi-user.target.wants/${u}.service"
 	done

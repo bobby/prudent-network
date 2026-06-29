@@ -27,6 +27,11 @@ Type=simple
 # user so the lab bench matches the OpenWrt posture 1:1.
 User=root
 ExecStart=/usr/bin/prudent-meshd run --config /etc/prudent-mesh/config.toml
+# ADR-0077 gateway hot-reload: `systemctl reload prudent-meshd` sends SIGHUP,
+# which the daemon's signal loop handles by re-reading config.toml and applying
+# any `gateway` flag change to the RUNNING runtime — no restart, no QUIC
+# teardown. prudent-netmgr uses this (not restart) when an uplink comes/goes.
+ExecReload=/bin/kill -HUP $MAINPID
 # Operator log-level knob (mirrors the OpenWrt init script's RUST_LOG).
 Environment=RUST_LOG=info
 Restart=on-failure

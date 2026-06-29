@@ -182,8 +182,11 @@ start_sta() {
 # --- gateway / NAT / NAT64 / routing ---------------------------------------
 
 # Set `gateway = <bool>` in the daemon config (creating the line if absent)
-# and restart the daemon ONLY when the value actually changes — a blunt but
-# correct reload (a SIGHUP hot-reload is a possible refinement, see ADR-0077).
+# and SIGHUP the daemon ONLY when the value actually changes. ADR-0077 adopted
+# the hot-reload refinement: `systemctl reload` (→ SIGHUP) makes the running
+# daemon re-read config.toml and swap its gateway role in place — no restart, no
+# QUIC teardown, no mesh re-convergence. We fall back to a full restart if
+# reload is somehow unsupported, so the flag still takes effect either way.
 apply_gateway_flag() {
     local want="$1" cur=""
     [ -f "$GW_FILE" ] && cur="$(cat "$GW_FILE")"
@@ -196,15 +199,19 @@ apply_gateway_flag() {
     else
         printf '\n# ADR-0077: set by prudent-netmgr when an uplink is present.\ngateway = %s\n' "$want" >> "$DAEMON_CONF"
     fi
-    log "gateway flag → $want; restarting prudent-meshd"
-    # Persist the new flag to the state file ONLY if the restart succeeded. A
+    log "gateway flag → $want; reloading prudent-meshd (SIGHUP, no restart)"
+    # Persist the new flag to the state file ONLY if the (re)load succeeded. A
     # swallowed failure that still recorded `want` would make cur==want on the
     # next tick and never retry — config.toml would say gateway=true while the
-    # daemon never re-read it and never advertised is_gateway (L11).
-    if systemctl restart prudent-meshd.service 2>/dev/null; then
+    # daemon never re-read it and never advertised is_gateway (L11). Try the
+    # hot reload first; if it fails, fall back to a restart.
+    if systemctl reload prudent-meshd.service 2>/dev/null; then
+        echo "$want" > "$GW_FILE"
+    elif systemctl restart prudent-meshd.service 2>/dev/null; then
+        log "WARN prudent-meshd reload unsupported; fell back to restart for gateway=$want"
         echo "$want" > "$GW_FILE"
     else
-        log "WARN prudent-meshd restart failed (gateway=$want not yet active; retrying next tick)"
+        log "WARN prudent-meshd reload+restart both failed (gateway=$want not yet active; retrying next tick)"
     fi
 }
 
@@ -214,18 +221,22 @@ enable_nat() {
     # nftables ruleset is uplink-parameterised via an include var file.
     printf 'define UPLINK = "%s"\n' "$uplink" > "$PM_DIR/nft-uplink.conf"
     nft -f "$PM_DIR/nftables.conf" 2>/dev/null || log "WARN nft load failed"
-    # NAT64 (IPv6-only mesh → IPv4 internet) + DNS64. Surface a failed start:
-    # nat64-up.sh runs `set -euo pipefail` as ExecStartPre, so a missing tayga
-    # or /dev/net/tun fails the unit silently; without this log the box would
+    # NAT64 translation (IPv6-only mesh → IPv4 internet) is gateway-only — only
+    # the box with the uplink runs tayga. Surface a failed start: nat64-up.sh
+    # runs `set -euo pipefail` as ExecStartPre, so a missing tayga or
+    # /dev/net/tun fails the unit silently; without this log the box would
     # advertise is_gateway while dropping all 64:ff9b::/96 egress with nothing
-    # in the journal to explain it (L11).
+    # in the journal to explain it (L11). DNS64 (unbound) is NOT started here —
+    # it runs per-node, boot-enabled (the NAT64 *ingress* board synthesises even
+    # when it is itself a non-gateway client; see prudent-dns64.service).
     systemctl restart prudent-nat64.service 2>/dev/null || log "WARN prudent-nat64 restart failed (NAT64 egress down)"
-    systemctl restart prudent-dns64.service 2>/dev/null || log "WARN prudent-dns64 restart failed (DNS64 down)"
 }
 
 disable_nat() {
+    # Stop tayga (gateway-only). Leave prudent-dns64 running — it is per-node
+    # (boot-enabled), independent of whether THIS box currently has an uplink;
+    # a non-gateway still needs to synthesise for any phone attached to it.
     systemctl stop prudent-nat64.service 2>/dev/null || true
-    systemctl stop prudent-dns64.service 2>/dev/null || true
     # Delete ONLY the tables this script owns (see nftables.conf) — never
     # `nft flush ruleset`, which would wipe any co-resident host rules (the
     # meshd daemon's, operator-added input/SSH allows) that have nothing to do
