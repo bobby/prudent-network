@@ -1,5 +1,60 @@
 # H1 HaLow bench — field-session handoff
 
+## STATUS 2026-06-29: ✅ ANTENNA RESOLVED — WORKING MESH; gateway hot-reload + IPv4-over-mesh landed
+
+**The antenna blocker is CLOSED.** The corrected SMA-male antenna (W1063M-class,
+resolving the RP-SMA↔SMA polarity mismatch diagnosed 2026-06-24) brings the S1G link
+to working quality — no more ~70–80 dB excess loss / open center conductor. With it
+mated, the **2026-06-28 session proved the full gateway path end-to-end over real
+HaLow**: Mac (client on board A's open "Liahona" AP) → board A → 802.11s HaLow → board B
+(gateway) → iPhone Personal Hotspot → IPv6 internet, `ping6` 6/6 0% loss with real
+`hlim` decrement, and board A's `forwarding_forward_total` climbed past 22k. The mesh
+RF is no longer a blocker; latency is now link-normal, not multi-second. (Frontier
+fiber has NO native IPv6, so the upstream uplink in that run was the iPhone's carrier
+IPv6 — the mesh itself is fine.)
+
+**Root-cause fix that made gateway selection work (2026-06-28, commit `5f5470d`):**
+`emit_peer_advertisement` was deriving the advertised `node_address` with a placeholder
+all-zero GID, so a non-gateway node's `direct_gateway_ipv6()` never matched the
+gateway's real cert-derived address → every gateway was filtered out → internet-bound
+traffic silently dropped. Fixed via `TreeRunner::set_network_gid` from
+`endpoint.network_gid()`. Two-daemon regression test added (`runtime_ping6.rs`).
+
+**New this session (2026-06-29), code-complete + all SW lanes green + reflashed:**
+- **Gateway hot-reload via SIGHUP — no daemon restart.** `prudent-netmgr` now
+  `systemctl reload prudent-meshd` (SIGHUP) instead of `restart` when an uplink
+  comes/goes; the daemon swaps its gateway role on the live `DirectPeersNextHopTable`
+  (`Arc<AtomicBool>`) + re-advertises, with **no QUIC teardown / no mesh re-convergence**.
+  New counter `gateway_reload_applied_total`. ADR-0077 refinement marked adopted.
+- **IPv4-from-iPhone across the IPv6-only mesh** (DNS64 + gateway NAT64 + iOS 464XLAT/
+  CLAT, no IPv4 on the wire). Liahona RDNSS → the board's own DNS64; `prudent-dns64`
+  (unbound) now runs **per-node** (boot-enabled, forwards to public v6 resolvers) so the
+  ingress board synthesises even as a non-gateway; tayga stays gateway-only;
+  `64:ff9b::/96 dev nat64` route already present.
+- **GitHub #19 closed:** the gateway counters (incl. `gateway_reload_applied_total`) are
+  now readable on the stats UDS via `get <name>` (were format-only before).
+
+**This session's reflash + bring-up observations (2026-06-29):**
+- Both cards reflashed from freshly regenerated `seed-pair.sh` images (new musl binary +
+  updated units/configs; `prudent-dns64` boot-enabled; `ExecReload=kill -HUP`).
+- **Board B booted zero-touch correctly:** `prudent-meshd` active (PID 1385), `prdt0` up
+  with the right `fd9c:509b:4592::/48` overlay, `gateway = false`, Ethernet unplugged —
+  exactly the right pre-test state.
+- **GW16167 did NOT enumerate on board B this boot** (LED off; `lsusb` shows only the
+  AIC8800; no morse USB device) despite the PCIe-rail-always-on overlay being active
+  (`user_overlays=rk3528-rock-2a-enable-pcie-alwayson` confirmed). Diagnosed as the
+  **physical loose-pigtail / unseated-M.2 symptom** (jostled during card-swapping), NOT a
+  software regression. **Action: power down board B, reseat the GW16167 M.2 card + its USB
+  pigtail, confirm the GW16167 LED lights, then re-check.** A clean `systemctl reboot`
+  alone did not bring it back (card had no power).
+- **Pending (gated on the GW16167 reseat + board A up):** (1) hot-reload over real
+  hardware — plug Ethernet into B, confirm PID unchanged + `gateway_reload_applied_total`
+  ticks + QUIC link intact; (2) IPv4-from-iPhone — iPhone on A's Liahona loads an
+  IPv4-only site via DNS64/NAT64, `nslookup ipv4only.arpa` → `64:ff9b::…`. The local
+  hot-reload half (no mesh needed) can be validated on board B alone once it's healthy.
+
+---
+
 ## STATUS 2026-06-23 (FINAL+): ✅ ZERO-TOUCH RE-FLASH VALIDATED
 
 The whole stack is now baked into the image/seed pipeline — a fresh re-flash boots
@@ -16,6 +71,15 @@ the image kernel, MM8108 firmware+BCF, wpa_supplicant_s1g+morse_cli, chrony+fake
 country=US, PCIe overlay), the boot services (`prudent-halow-mesh.service`,
 `prudent-timesync.service`), and `seed-pair.sh` (per-node keys + cross-peer bootstrap).
 Remaining = antenna RF quality only (latency), a hardware item.
+
+**ANTENNA ROOT CAUSE CONFIRMED (2026-06-24): RP-SMA↔SMA connector-polarity mismatch.**
+Not impedance/band (MMCX/U.FL/SMA are all 50 Ω broadband). The ~70-80 dB excess loss
+was an OPEN center conductor: the bought antenna is a Pulse **W1063 (RP-SMA)**, but the
+Waveshare M.2 HAT has **standard SMA female** jacks — needs the **W1063M (tilt SMA male)**.
+RP-SMA-male (socket) into SMA-female (socket) = socket-to-socket = open. Fix = W1063M, or
+an RP-SMA-female↔SMA-male adapter as a stopgap on the existing W1063. Mated correctly,
+expect RSSI ~-25…-50 dBm and overlay RTT in ms — no software change. Chain: GW16167 MMCX-F
+→ MMCX-M-to-U.FL pigtail → HAT SMA-F → antenna.
 
 ---
 
