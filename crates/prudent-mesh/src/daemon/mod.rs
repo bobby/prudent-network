@@ -470,6 +470,15 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let runtime_metrics = Arc::clone(&metrics);
     let bootstrap_peers = bootstrap.peers.clone();
 
+    // ADR-0077 gateway hot-reload: the host role-manager flips `gateway`
+    // in the config + SIGHUPs us; the SIGHUP handler re-reads the config
+    // and pushes the new value here so the running runtime swaps its role
+    // (egress vs forward-to-gateway + advertised `is_gateway`) with no
+    // restart. The initial value matches the startup `cfg.gateway` so the
+    // runtime's first read is a no-op. `gateway_rx` is moved into whichever
+    // data-plane arm spawns the runtime (exclusive — both arms may move it).
+    let (gateway_tx, gateway_rx) = tokio::sync::watch::channel::<bool>(cfg.gateway);
+
     let runtime_handle = match cfg.data_plane {
         config::DataPlaneKind::Disabled => {
             tracing::info!(
@@ -485,6 +494,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 tun,
                 runtime_metrics,
                 cfg.gateway,
+                gateway_rx,
                 #[cfg(feature = "admission-trust")]
                 admission_context.clone(),
                 runtime_shutdown_rx,
@@ -499,6 +509,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             gid,
             runtime_metrics,
             cfg.gateway,
+            gateway_rx,
             #[cfg(feature = "admission-trust")]
             admission_context.clone(),
             runtime_shutdown_rx,
@@ -520,12 +531,29 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 // policy is "no inline blocking I/O in async paths."
                 let path_for_reload = config_path.clone();
                 let cfg_for_reload = cfg.clone();
-                if let Err(e) = tokio::task::spawn_blocking(move || {
-                    handle_sighup_reload(&path_for_reload, &cfg_for_reload);
+                match tokio::task::spawn_blocking(move || {
+                    handle_sighup_reload(&path_for_reload, &cfg_for_reload)
                 })
                 .await
                 {
-                    tracing::warn!(error = %e, "reload: spawn_blocking join failed");
+                    // ADR-0077 hot-reload: the reload returns the newly
+                    // parsed `gateway` flag (None if the config re-parse
+                    // failed — in which case we leave the running role
+                    // untouched, same as every other field). On an actual
+                    // change, push it to the running runtime; the runtime
+                    // guards on its live value, so a redundant send is a
+                    // no-op there too.
+                    Ok(Some(new_gateway)) => {
+                        if *gateway_tx.borrow() != new_gateway {
+                            tracing::info!(
+                                gateway = new_gateway,
+                                "reload: gateway flag changed; applying to running runtime (no restart)"
+                            );
+                            let _ = gateway_tx.send(new_gateway);
+                        }
+                    }
+                    Ok(None) => { /* config re-parse failed; running role unchanged */ }
+                    Err(e) => tracing::warn!(error = %e, "reload: spawn_blocking join failed"),
                 }
                 // continue loop — daemon stays up
             }
@@ -581,6 +609,7 @@ fn spawn_kernel_runtime(
     network_gid: prudent_core::address::NetworkGid,
     metrics: Arc<MeshMetrics>,
     gateway: bool,
+    gateway_rx: tokio::sync::watch::Receiver<bool>,
     #[cfg(feature = "admission-trust")] admission: Option<runtime::AdmissionContext>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -613,6 +642,7 @@ fn spawn_kernel_runtime(
         Arc::new(tun),
         metrics,
         gateway,
+        gateway_rx,
         #[cfg(feature = "admission-trust")]
         admission,
         shutdown_rx,
@@ -632,6 +662,8 @@ fn spawn_kernel_runtime(
     _endpoint: PeerEndpoint,
     _network_gid: prudent_core::address::NetworkGid,
     _metrics: Arc<MeshMetrics>,
+    _gateway: bool,
+    _gateway_rx: tokio::sync::watch::Receiver<bool>,
     #[cfg(feature = "admission-trust")] _admission: Option<runtime::AdmissionContext>,
     _shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -661,13 +693,21 @@ fn spawn_kernel_runtime(
 ///
 /// 3-D.3c will extend this to actually swap re-verified trust anchors
 /// into the running `TreeRunner` once that surface exists. Until then
-/// the reload is intentionally read-only.
+/// the only state this reload mutates on the running daemon is the
+/// ADR-0077 `gateway` flag (returned here, applied by [`run_daemon`]);
+/// everything else stays read-only.
+///
+/// Returns `Some(gateway)` with the newly parsed gateway role when the
+/// config re-parse **succeeded**, so the caller can hot-apply a change to
+/// the running runtime (no restart). Returns `None` when the re-parse
+/// failed — the running role is then left untouched, exactly like every
+/// other field.
 ///
 /// All outcomes go to `tracing` — successes at `info!`, failures at
 /// `warn!`. Reload failure is never fatal: the daemon stays up with
 /// its existing (working) state.
 #[cfg(all(unix, not(madsim)))]
-fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
+fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) -> Option<bool> {
     // 1. Re-parse + re-validate the TOML config from disk. Catches:
     //    operator edited config.toml with a typo, added an over-cap
     //    field, added an unknown key, removed a required field, or
@@ -751,6 +791,11 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
             ),
         }
     }
+
+    // ADR-0077: hand the caller the freshly parsed gateway role so it can
+    // hot-apply a change to the running runtime. `None` when the config
+    // re-parse failed — the running role is then left as-is.
+    reloaded_cfg.as_ref().map(|c| c.gateway)
 }
 
 #[cfg(all(unix, not(madsim)))]

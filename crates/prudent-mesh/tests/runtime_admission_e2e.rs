@@ -363,7 +363,8 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -383,7 +384,8 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -590,7 +592,8 @@ async fn wrong_scope_vc_blocked_at_gate() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -609,7 +612,8 @@ async fn wrong_scope_vc_blocked_at_gate() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -756,7 +760,8 @@ async fn revocation_signal_evicts_connected_peer() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(a_ctx),
         a_shutdown_rx,
     ));
@@ -775,7 +780,8 @@ async fn revocation_signal_evicts_connected_peer() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));

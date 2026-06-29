@@ -158,7 +158,8 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_a.endpoint.clone(),
         Arc::clone(&daemon_a.tun),
         Arc::clone(&daemon_a.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         // 3-D.3c.3: TofuOpen test — no admission context.
         #[cfg(feature = "admission-trust")]
         None,
@@ -180,7 +181,8 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         daemon_b.endpoint.clone(),
         Arc::clone(&daemon_b.tun),
         Arc::clone(&daemon_b.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,
@@ -349,7 +351,8 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
         daemon_a.endpoint.clone(),
         Arc::clone(&daemon_a.tun),
         Arc::clone(&daemon_a.metrics),
-        false, // A is NOT a gateway
+        false,                                // A is NOT a gateway
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         #[cfg(feature = "admission-trust")]
         None,
         a_shutdown_rx,
@@ -370,7 +373,8 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
         daemon_b.endpoint.clone(),
         Arc::clone(&daemon_b.tun),
         Arc::clone(&daemon_b.metrics),
-        true, // B IS a gateway
+        true,                                // B IS a gateway
+        tokio::sync::watch::channel(true).1, // no gateway hot-reload here (sender dropped → no-op)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,
@@ -429,6 +433,188 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
     assert!(
         daemon_b.metrics.gateway_egress_total() >= 1,
         "B should have recorded at least one gateway egress",
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let join_deadline = Duration::from_secs(8);
+    let _ = timeout(join_deadline, a_handle).await;
+    let _ = timeout(join_deadline, b_handle).await;
+}
+
+/// ADR-0077 hot-reload: a node promoted to gateway at runtime (the host
+/// role-manager claimed an uplink → flipped `gateway` in the config →
+/// SIGHUP) starts egressing for the mesh **without a daemon restart and
+/// without tearing down its QUIC peerings**. In-process we drive the same
+/// `watch` channel the SIGHUP handler feeds (`run_daemon` re-reads the
+/// config and pushes the new flag), so this exercises the production
+/// hot-reload select-loop in `run_runtime` end-to-end (L12).
+///
+/// Phases: (1) B is NOT a gateway — A's internet-bound packet has no
+/// gateway to resolve, so nothing egresses at B. (2) flip B to gateway
+/// over the channel; once `gateway_reload_applied_total` ticks, A resolves
+/// B (B re-advertises `is_gateway` on its next tick) and B egresses — with
+/// the A↔B QUIC connection count unchanged (no re-handshake).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_hot_reload_promotes_node_without_restart() {
+    let daemon_a = build_daemon(DAEMON_A_SEED, DAEMON_A_TLS_SEED);
+    let daemon_b = build_daemon(DAEMON_B_SEED, DAEMON_B_TLS_SEED);
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_ipv6 = daemon_a.address;
+
+    let a_tun_control = daemon_a.tun_control;
+    let mut b_tun_control = daemon_b.tun_control;
+
+    // daemon-A: a non-gateway client (accept side, no bootstrap).
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        daemon_a.endpoint.clone(),
+        Arc::clone(&daemon_a.tun),
+        Arc::clone(&daemon_a.metrics),
+        false,                                // A is NOT a gateway
+        tokio::sync::watch::channel(false).1, // A never reloads
+        #[cfg(feature = "admission-trust")]
+        None,
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: starts NOT a gateway, but with a LIVE watch sender we keep
+    // so we can hot-promote it mid-run (the SIGHUP-applied flag in prod).
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("test daemon-A".into()),
+    }];
+    let (b_gw_tx, b_gw_rx) = tokio::sync::watch::channel(false);
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        daemon_b.endpoint.clone(),
+        Arc::clone(&daemon_b.tun),
+        Arc::clone(&daemon_b.metrics),
+        false, // B starts as a NON-gateway
+        b_gw_rx,
+        #[cfg(feature = "admission-trust")]
+        None,
+        b_shutdown_rx,
+    ));
+
+    // Wait for the QUIC peering.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if daemon_a.metrics.production_peer_connected_total() >= 1
+            && daemon_b.metrics.production_peer_connected_total() >= 1
+        {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "daemons never peered");
+    // Snapshot the established-connection count: it must NOT change across
+    // the hot-reload (proving no QUIC teardown / re-handshake).
+    let a_conns_before = daemon_a.metrics.production_peer_connected_total();
+    let b_conns_before = daemon_b.metrics.production_peer_connected_total();
+
+    let internet = Ipv6Address([
+        0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+    ]);
+    let pkt = ipv6_packet(a_ipv6, internet, 0x6E);
+
+    // Phase 1: B is not a gateway → A has no gateway to resolve → nothing
+    // egresses at B. Inject a few times over a bounded window and assert B
+    // never egresses.
+    let phase1_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < phase1_deadline {
+        a_tun_control
+            .inject_outbound(pkt.clone())
+            .await
+            .expect("inject internet-bound packet at A (phase 1)");
+        if let Ok(Some(p)) = timeout(Duration::from_millis(300), b_tun_control.recv_inbound()).await
+        {
+            if p.last().copied() == Some(0x6E) {
+                panic!("B egressed while it was NOT a gateway — gateway gate is not honoured");
+            }
+        }
+    }
+    assert_eq!(
+        daemon_b.metrics.gateway_egress_total(),
+        0,
+        "B must not egress before promotion"
+    );
+    assert_eq!(
+        daemon_b.metrics.gateway_reload_applied_total(),
+        0,
+        "no reload applied yet"
+    );
+
+    // Phase 2: hot-promote B to gateway (the SIGHUP-applied flag in prod).
+    b_gw_tx
+        .send(true)
+        .expect("push gateway=true to B's runtime");
+    // Wait for the runtime to apply the reload (its select loop picks up the
+    // watch change and bumps the dedicated counter).
+    let reload_deadline = Instant::now() + Duration::from_secs(3);
+    let mut reloaded = false;
+    while Instant::now() < reload_deadline {
+        if daemon_b.metrics.gateway_reload_applied_total() >= 1 {
+            reloaded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reloaded, "B never applied the gateway hot-reload");
+
+    // Now A should resolve B as a gateway (B re-advertises is_gateway on its
+    // next ~200ms tick) and B egresses the injected packet.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut egressed = false;
+    while Instant::now() < deadline {
+        a_tun_control
+            .inject_outbound(pkt.clone())
+            .await
+            .expect("inject internet-bound packet at A (phase 2)");
+        if let Ok(Some(p)) = timeout(Duration::from_millis(400), b_tun_control.recv_inbound()).await
+        {
+            if p.last().copied() == Some(0x6E) {
+                egressed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        egressed,
+        "B never egressed after hot-promotion — A.forwarding_drop={}, \
+         B.gateway_egress={}, B.gateway_reload_applied={}",
+        daemon_a.metrics.forwarding_drop_total(),
+        daemon_b.metrics.gateway_egress_total(),
+        daemon_b.metrics.gateway_reload_applied_total(),
+    );
+    assert_eq!(
+        daemon_b.metrics.gateway_reload_applied_total(),
+        1,
+        "exactly one gateway hot-reload should have been applied",
+    );
+    // The headline invariant: no QUIC peering was torn down across the flip.
+    assert_eq!(
+        daemon_a.metrics.production_peer_connected_total(),
+        a_conns_before,
+        "A's connection count changed — the QUIC link was re-handshaked across the reload",
+    );
+    assert_eq!(
+        daemon_b.metrics.production_peer_connected_total(),
+        b_conns_before,
+        "B's connection count changed — the QUIC link was re-handshaked across the reload",
     );
 
     let _ = a_shutdown_tx.send(());

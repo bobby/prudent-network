@@ -53,6 +53,7 @@
 #![cfg(all(unix, not(madsim)))]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -482,8 +483,13 @@ pub struct DirectPeersNextHopTable {
     /// the gateway path).
     peer_table: Option<Arc<crate::peer::PeerTable>>,
     /// ADR-0077: whether THIS node is a gateway. An unknown destination
-    /// resolves to `Egress` (hand to local kernel) when set.
-    is_gateway: bool,
+    /// resolves to `Egress` (hand to local kernel) when set. An
+    /// `AtomicBool` rather than a plain `bool` so the SIGHUP hot-reload
+    /// path ([`Self::set_gateway`]) can flip the role on the live table
+    /// — the data-plane forwarder loops hold this `Arc` for their whole
+    /// lifetime, so an uplink appearing/disappearing must mutate in place
+    /// (no reconstruction, no QUIC teardown). `lookup` reads it per call.
+    is_gateway: AtomicBool,
     /// Shared metrics so the gateway drop path bumps its dedicated
     /// counter (L11). `None` in legacy constructions.
     metrics: Option<Arc<MeshMetrics>>,
@@ -507,7 +513,7 @@ impl DirectPeersNextHopTable {
             self_address,
             peer_links,
             peer_table: None,
-            is_gateway: false,
+            is_gateway: AtomicBool::new(false),
             metrics: None,
         }
     }
@@ -527,9 +533,29 @@ impl DirectPeersNextHopTable {
             self_address,
             peer_links,
             peer_table: Some(peer_table),
-            is_gateway,
+            is_gateway: AtomicBool::new(is_gateway),
             metrics: Some(metrics),
         }
+    }
+
+    /// ADR-0077 hot-reload: atomically flip this node's gateway role on
+    /// the *live* table without reconstructing it. Called from the SIGHUP
+    /// config-reload path ([`super::run_daemon`]) when the host role-manager
+    /// reports an uplink appeared/disappeared. The data-plane forwarder
+    /// loops keep forwarding throughout — the only change is that the very
+    /// next `lookup` of a non-member destination resolves to `Egress`
+    /// (now a gateway) or `Forward`-toward-a-peer-gateway / `Drop` (no
+    /// longer one). No QUIC peering is torn down. `Release` pairs with the
+    /// `Acquire` load in `lookup`.
+    pub fn set_gateway(&self, is_gateway: bool) {
+        self.is_gateway.store(is_gateway, Ordering::Release);
+    }
+
+    /// Read the live gateway role. Used by the hot-reload path to guard
+    /// against a no-op transition (so the dedicated reload counter only
+    /// counts real changes) and by tests.
+    pub fn is_gateway(&self) -> bool {
+        self.is_gateway.load(Ordering::Acquire)
     }
 
     /// Borrow the local node's IPv6 — useful for tests + the
@@ -596,7 +622,7 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
         // gateway; otherwise it drops with the dedicated counter (loop
         // guard 1 keeps this loop-free — a gateway never forwards an
         // unknown dest).
-        if self.is_gateway {
+        if self.is_gateway.load(Ordering::Acquire) {
             return NextHopDecision::Egress;
         }
         if let Some(gw) = self.direct_gateway_ipv6() {
@@ -1611,8 +1637,17 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     metrics: Arc<MeshMetrics>,
     // ADR-0077: whether this node advertises `is_gateway = true` and
     // egresses non-member destinations. Host-supplied via the daemon
-    // config (`gateway`); the daemon never probes interfaces (L26).
+    // config (`gateway`); the daemon never probes interfaces (L26). This
+    // is the value at startup; subsequent host-driven changes arrive on
+    // `gateway_rx` (SIGHUP hot-reload) without a process restart.
     gateway: bool,
+    // ADR-0077 hot-reload: the host role-manager flips `gateway` in the
+    // config and SIGHUPs the daemon; `run_daemon` re-reads the config and
+    // pushes the new value here. We apply it to the live next-hop table +
+    // the runner's advertised role with no QUIC teardown. The initial
+    // watch value equals `gateway` above (so a startup-time read is a
+    // no-op); only genuine changes are applied + counted.
+    mut gateway_rx: watch::Receiver<bool>,
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
@@ -1763,14 +1798,19 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // `handle_accepted_connection`. ADR-0077: the gateway-aware table
     // shares the runner's peer table so peer gateway flags are read
     // from the same advert ingest.
+    // Concrete-typed Arc kept here so the SIGHUP hot-reload loop below can
+    // call `set_gateway` on the live table; the same object is shared
+    // (coerced to `dyn NextHopTable`) into every data-plane loop, so a
+    // flip is visible to all forwarders on their next lookup.
+    let next_hop_table = Arc::new(DirectPeersNextHopTable::with_gateway(
+        self_address,
+        Arc::clone(&peer_links),
+        tree_runner.peer_table(),
+        gateway,
+        Arc::clone(&metrics),
+    ));
     let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> =
-        Arc::new(DirectPeersNextHopTable::with_gateway(
-            self_address,
-            Arc::clone(&peer_links),
-            tree_runner.peer_table(),
-            gateway,
-            Arc::clone(&metrics),
-        ));
+        Arc::clone(&next_hop_table) as Arc<dyn crate::data_plane::next_hop::NextHopTable>;
     let inbound_data_plane = InboundDataPlaneDeps {
         tun: Arc::clone(&tun),
         next_hop: Arc::clone(&next_hop_for_inbound),
@@ -1852,8 +1892,36 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         "run_runtime: TreeRunner + accept_loop + bootstrap_loop + outbound_loop spawned"
     );
 
-    // Wait for the external shutdown signal.
-    let _ = external_shutdown_rx.recv().await;
+    // Wait for the external shutdown signal, applying any gateway-role
+    // hot-reloads (ADR-0077) that arrive in the meantime. `biased` so a
+    // pending shutdown always wins over a gateway change.
+    loop {
+        tokio::select! {
+            biased;
+            _ = external_shutdown_rx.recv() => break,
+            changed = gateway_rx.changed() => {
+                if changed.is_err() {
+                    // The sender (`run_daemon`) dropped — it is on its way
+                    // out. Stop watching the gateway channel and wait for
+                    // the shutdown broadcast that always follows.
+                    let _ = external_shutdown_rx.recv().await;
+                    break;
+                }
+                let want = *gateway_rx.borrow_and_update();
+                // Guard on the live value so a no-op reload (same role)
+                // neither re-advertises nor bumps the dedicated counter.
+                if want != next_hop_table.is_gateway() {
+                    next_hop_table.set_gateway(want);
+                    tree_runner.set_gateway(want).await;
+                    metrics.inc_gateway_reload_applied();
+                    tracing::info!(
+                        gateway = want,
+                        "gateway role hot-reloaded via SIGHUP (ADR-0077); no restart, QUIC peerings intact"
+                    );
+                }
+            }
+        }
+    }
     tracing::info!("run_runtime: external shutdown received; draining");
 
     // Fire internal shutdown to accept_loop + bootstrap_loop + the
@@ -2111,6 +2179,45 @@ mod tests {
         assert_eq!(metrics.mesh_no_route_drop_total(), 1);
         // Not counted as "no gateway known" — it never reached that path.
         assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 0);
+    }
+
+    /// ADR-0077 hot-reload: `set_gateway` flips the live table's role in
+    /// place — the same object the data-plane forwarder loops hold — so a
+    /// non-member destination switches `Drop` (client, no gateway known)
+    /// ↔ `Egress` (gateway) with no reconstruction. This is the in-process
+    /// equivalent of the SIGHUP config-reload path; the daemon-level
+    /// end-to-end is `tests/runtime_ping6.rs`.
+    #[test]
+    fn direct_peers_table_set_gateway_flips_egress_in_place() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(), // empty → no gateway known
+            false,                         // start as a client
+            Arc::clone(&metrics),
+        );
+        // Client, no gateway known → Drop.
+        assert!(!table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+
+        // Hot-promote to gateway → the very next lookup egresses.
+        table.set_gateway(true);
+        assert!(table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+
+        // Hot-demote back to client → drops again (uplink went away).
+        table.set_gateway(false);
+        assert!(!table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+        // Self always routes Local regardless of role.
+        assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
     }
 
     // `Forward` branch — directly verifying the `get_by_ipv6` path

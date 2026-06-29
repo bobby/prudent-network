@@ -157,6 +157,13 @@ pub struct MeshMetrics {
     /// `ScopeSet` lacked `mesh.gateway` (admission-trust path). The
     /// peer is NOT disconnected — this is a policy event.
     gateway_claim_unauthorized: AtomicU64,
+    /// Times the running daemon applied a gateway-role change via SIGHUP
+    /// hot-reload (ADR-0077) — the host role-manager flipped `gateway` in
+    /// the config and signalled the daemon, which swapped the live flag
+    /// (next-hop table + advertised `is_gateway`) with NO process restart
+    /// and NO QUIC teardown. Counts only actual transitions (a no-op
+    /// reload to the same value does not increment).
+    gateway_reload_applied: AtomicU64,
 
     // Tick counters.
     /// Every timer-task iteration, regardless of election outcome.
@@ -772,6 +779,9 @@ impl MeshMetrics {
         self.gateway_claim_unauthorized
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_gateway_reload_applied(&self) {
+        self.gateway_reload_applied.fetch_add(1, Ordering::Relaxed);
+    }
 
     // --- ticks --------------------------------------------------------
 
@@ -1007,6 +1017,9 @@ impl MeshMetrics {
     }
     pub fn gateway_claim_unauthorized_total(&self) -> u64 {
         self.gateway_claim_unauthorized.load(Ordering::Relaxed)
+    }
+    pub fn gateway_reload_applied_total(&self) -> u64 {
+        self.gateway_reload_applied.load(Ordering::Relaxed)
     }
     pub fn peer_advertisements_accepted_total(&self) -> u64 {
         self.peer_advertisements_accepted.load(Ordering::Relaxed)

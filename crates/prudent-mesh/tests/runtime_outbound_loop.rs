@@ -124,7 +124,8 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         // 3-D.3c.3: TofuOpen test — no admission context.
         #[cfg(feature = "admission-trust")]
         None,
@@ -148,7 +149,8 @@ async fn run_runtime_outbound_loop_forwards_tun_packets_over_quic() {
         daemon_b.endpoint.clone(),
         Arc::clone(&b_tun),
         Arc::clone(&daemon_b.metrics),
-        false, // ADR-0077: not a gateway in this test
+        false,                                // ADR-0077: not a gateway in this test
+        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,

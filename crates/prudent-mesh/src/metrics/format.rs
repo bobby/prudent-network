@@ -216,6 +216,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Gateway claims downgraded to false because the peer VC lacked the mesh.gateway scope.",
         metrics.gateway_claim_unauthorized_total(),
     );
+    emit(
+        &mut s,
+        "gateway_reload_applied_total",
+        "Gateway-role changes applied to the running daemon via SIGHUP hot-reload (no restart).",
+        metrics.gateway_reload_applied_total(),
+    );
 
     // --- ticks ---
     emit(
