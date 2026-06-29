@@ -244,6 +244,7 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "production_bootstrap_connect_failures_total" => {
             m.production_bootstrap_connect_failures_total()
         }
+        "production_bootstrap_discovered_total" => m.production_bootstrap_discovered_total(),
         "production_vc_negotiation_peer_rejected_total" => {
             m.production_vc_negotiation_peer_rejected_total()
         }
@@ -321,6 +322,7 @@ const COUNTER_NAMES: &[&str] = &[
     "production_peer_disconnected_total",
     "production_bootstrap_connect_attempts_total",
     "production_bootstrap_connect_failures_total",
+    "production_bootstrap_discovered_total",
     "production_vc_negotiation_peer_rejected_total",
     "production_vc_negotiation_peer_vc_invalid_total",
     "production_vc_negotiation_stream_failed_total",

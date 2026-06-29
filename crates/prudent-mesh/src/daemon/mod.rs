@@ -470,6 +470,30 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let runtime_metrics = Arc::clone(&metrics);
     let bootstrap_peers = bootstrap.peers.clone();
 
+    // Topology 2 self-assembly (M1): when mDNS is enabled, advertise this node
+    // and browse for radio-adjacent neighbours on the 802.11s segment, feeding
+    // discovered peers into `bootstrap_loop`. Static bootstrap peers still flow
+    // via `bootstrap_peers`; the manager contributes mDNS candidates only
+    // (`static_list_path = None`). Disabled => `None` (static list only). The
+    // manager task detaches and lives as long as the runtime holds `rx`.
+    let candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>> =
+        if cfg.mdns {
+            let (_mgr_handle, rx) = crate::bootstrap::BootstrapManager::spawn(
+                crate::bootstrap::BootstrapConfig {
+                    static_list_path: None,
+                    mdns_enabled: true,
+                    admission_enabled: false,
+                },
+                gid,
+                self_thumb,
+                cfg.listen.port(),
+            );
+            tracing::info!("mdns discovery enabled; advertising + browsing for neighbours");
+            Some(rx)
+        } else {
+            None
+        };
+
     // ADR-0077 gateway hot-reload: the host role-manager flips `gateway`
     // in the config + SIGHUPs us; the SIGHUP handler re-reads the config
     // and pushes the new value here so the running runtime swaps its role
@@ -490,6 +514,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 self_keyset_bytes,
                 secrets,
                 bootstrap_peers,
+                candidates_rx,
                 runtime_endpoint,
                 tun,
                 runtime_metrics,
@@ -505,6 +530,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             self_keyset_bytes,
             secrets,
             bootstrap_peers,
+            candidates_rx,
             runtime_endpoint,
             gid,
             runtime_metrics,
@@ -605,6 +631,7 @@ fn spawn_kernel_runtime(
     self_keyset: KeySetBytes,
     secrets: SecretKeyBundle,
     bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     endpoint: PeerEndpoint,
     network_gid: prudent_core::address::NetworkGid,
     metrics: Arc<MeshMetrics>,
@@ -638,6 +665,7 @@ fn spawn_kernel_runtime(
         self_keyset,
         secrets,
         bootstrap_peers,
+        candidates_rx,
         endpoint,
         Arc::new(tun),
         metrics,
@@ -659,6 +687,7 @@ fn spawn_kernel_runtime(
     _self_keyset: KeySetBytes,
     _secrets: SecretKeyBundle,
     _bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    _candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     _endpoint: PeerEndpoint,
     _network_gid: prudent_core::address::NetworkGid,
     _metrics: Arc<MeshMetrics>,

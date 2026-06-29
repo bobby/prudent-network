@@ -518,6 +518,13 @@ pub struct MeshMetrics {
     /// a stale bootstrap list or a network-side reachability
     /// problem.
     production_bootstrap_connect_failures: AtomicU64,
+    /// Peers learned at runtime by mDNS neighbor discovery (Topology 2,
+    /// `hardware/DESIGN.md` M1) and merged into `bootstrap_loop`'s
+    /// eligible set. Bumped once per newly-learned peer-or-address
+    /// (not per browse event). L11: lets an operator confirm
+    /// self-assembly is finding neighbors, distinct from how many then
+    /// connect (`production_peer_connected_total`).
+    production_bootstrap_discovered: AtomicU64,
     /// 3-D.3c.3: post-handshake VC negotiation failed because the
     /// **remote peer** rejected our VC presentation
     /// (`TrustError::PeerRejected { reason }`). The remote ran its
@@ -1372,6 +1379,14 @@ impl MeshMetrics {
     pub fn production_bootstrap_connect_failures_total(&self) -> u64 {
         self.production_bootstrap_connect_failures
             .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_bootstrap_discovered(&self) {
+        self.production_bootstrap_discovered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_bootstrap_discovered_total(&self) -> u64 {
+        self.production_bootstrap_discovered.load(Ordering::Relaxed)
     }
 
     pub fn inc_production_vc_negotiation_peer_rejected(&self) {

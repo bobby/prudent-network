@@ -142,6 +142,17 @@ struct DaemonConfigRaw {
     /// interfaces itself (L26).
     #[serde(default)]
     gateway: bool,
+
+    /// Topology 2 (`hardware/DESIGN.md` M1): enable mDNS neighbor
+    /// discovery + advertise over the single-hop 802.11s segment so 3+
+    /// nodes self-peer with their radio-adjacent neighbors (Prudent tree
+    /// routing carries multi-hop from there). Defaults to `false` — the
+    /// static bootstrap list alone still works; deployments that want
+    /// zero-config self-assembly opt in. The mDNS browse is a no-op
+    /// under `madsim` (no real multicast), so this never affects the
+    /// determinism lane.
+    #[serde(default)]
+    mdns: bool,
 }
 
 /// Validated daemon config — every field has a concrete value (defaults
@@ -165,6 +176,9 @@ pub struct DaemonConfig {
     /// The host role-manager owns the value (flips it + restarts the
     /// daemon); the daemon never probes interfaces (L26).
     pub gateway: bool,
+    /// Topology 2 (M1): enable mDNS neighbor discovery + advertise so
+    /// nodes self-peer with their radio-adjacent neighbors. Default false.
+    pub mdns: bool,
 }
 
 impl DaemonConfigRaw {
@@ -194,6 +208,7 @@ impl DaemonConfigRaw {
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,
+            mdns: self.mdns,
         })
     }
 }

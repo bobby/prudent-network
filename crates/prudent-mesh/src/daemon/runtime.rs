@@ -61,7 +61,7 @@ use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
-use crate::bootstrap::BootstrapPeer;
+use crate::bootstrap::{BootstrapCandidate, BootstrapPeer};
 use crate::metrics::MeshMetrics;
 use crate::quic::{accept, connect, PeerConnection, PeerEndpoint, ReceivedFrame};
 use crate::routing::runner::RoutingFrame;
@@ -1261,6 +1261,10 @@ fn translate_received_frame(
 pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     bootstrap_peers: Vec<BootstrapPeer>,
+    // Topology 2 self-assembly (M1): mDNS-discovered neighbors arrive here and
+    // are merged into the eligible set at runtime. `None` when mDNS is disabled
+    // — the loop then dials only the static `bootstrap_peers`.
+    mut candidates_rx: Option<mpsc::Receiver<BootstrapCandidate>>,
     self_thumb: PubkeyThumbprint,
     peer_links: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
@@ -1276,61 +1280,80 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
         ));
     }
 
-    // Skip self in the eligible set so a node listed in its own
-    // bootstrap list (e.g. a single-file shared across the mesh)
-    // doesn't attempt to connect to its own listening port.
-    let eligible: Vec<BootstrapPeer> = bootstrap_peers
+    // Eligible set, keyed by thumbprint so mDNS-discovered candidates can be
+    // merged in at runtime (Topology 2). Seeded from the static list, skipping
+    // self so a node listed in its own bootstrap list (e.g. a single shared
+    // file) doesn't dial its own listening port.
+    let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = bootstrap_peers
         .into_iter()
         .filter(|p| p.thumbprint != self_thumb)
+        .map(|p| (p.thumbprint, p))
         .collect();
 
-    if eligible.is_empty() {
-        tracing::info!("bootstrap_loop: no eligible bootstrap peers; sleeping until shutdown");
-        // Just wait for shutdown — no work to do.
+    // Nothing to dial AND no discovery source → just wait for shutdown. (With
+    // mDNS enabled we proceed even with an empty static list — the loop parks
+    // on the candidate channel until a neighbour is discovered.)
+    if eligible.is_empty() && candidates_rx.is_none() {
+        tracing::info!(
+            "bootstrap_loop: no eligible bootstrap peers and no discovery; sleeping until shutdown"
+        );
         let _ = shutdown_rx.recv().await;
         return Ok(());
     }
 
     loop {
-        // Eligibility per sweep: not currently in peer_links. This
-        // means a peer that disconnected since the last sweep
-        // automatically becomes a retry target without any
-        // PeerDown / runner signalling — peer_links is the single
-        // source of truth for "currently connected".
-        let unconnected: Vec<&BootstrapPeer> = eligible
-            .iter()
-            .filter(|p| peer_links.get(p.thumbprint).is_none())
-            .collect();
-
-        if unconnected.is_empty() {
-            tracing::info!(
-                connected = peer_links.len(),
-                "bootstrap_loop: all bootstrap peers connected; sleeping until next sweep"
-            );
-        } else {
-            tracing::info!(
-                unconnected = unconnected.len(),
-                connected = peer_links.len(),
-                "bootstrap_loop: starting connect sweep"
-            );
-            run_bootstrap_sweep(
-                &endpoint,
-                &unconnected,
-                Arc::clone(&peer_links),
-                mailbox_tx.clone(),
-                Arc::clone(&metrics),
-                data_plane.clone(),
-                #[cfg(feature = "admission-trust")]
-                admission.clone(),
-            )
-            .await;
+        // Drain any pending mDNS-discovered candidates into the eligible set
+        // before computing this sweep (Topology 2 self-assembly).
+        if let Some(rx) = candidates_rx.as_mut() {
+            while let Ok(cand) = rx.try_recv() {
+                if merge_candidate(&mut eligible, cand, self_thumb) {
+                    metrics.inc_production_bootstrap_discovered();
+                }
+            }
         }
 
-        // Sleep with jitter OR exit on shutdown — whichever fires
-        // first. Even when all peers are connected we keep waking
-        // on the retry interval so that a subsequent disconnect
-        // gets noticed within one BOOTSTRAP_RETRY_INTERVAL of the
-        // next iteration.
+        // Eligibility per sweep: not currently in peer_links — the single
+        // source of truth for "currently connected", so a peer that
+        // disconnected since the last sweep becomes a retry target with no
+        // PeerDown / runner signalling. The immutable borrow of `eligible` is
+        // scoped to this block so it ends before the select below (which may
+        // mutate `eligible` via a freshly-arrived candidate).
+        {
+            let unconnected: Vec<&BootstrapPeer> = eligible
+                .values()
+                .filter(|p| peer_links.get(p.thumbprint).is_none())
+                .collect();
+
+            if unconnected.is_empty() {
+                tracing::info!(
+                    connected = peer_links.len(),
+                    eligible = eligible.len(),
+                    "bootstrap_loop: all eligible peers connected; sleeping until next sweep"
+                );
+            } else {
+                tracing::info!(
+                    unconnected = unconnected.len(),
+                    connected = peer_links.len(),
+                    "bootstrap_loop: starting connect sweep"
+                );
+                run_bootstrap_sweep(
+                    &endpoint,
+                    &unconnected,
+                    Arc::clone(&peer_links),
+                    mailbox_tx.clone(),
+                    Arc::clone(&metrics),
+                    data_plane.clone(),
+                    #[cfg(feature = "admission-trust")]
+                    admission.clone(),
+                )
+                .await;
+            }
+        }
+
+        // Sleep with jitter, exit on shutdown, OR wake early when a neighbour
+        // is discovered — whichever fires first. Waking on a fresh candidate
+        // dials it without waiting a full retry interval; the static-peer
+        // retry still happens on the timer.
         let sleep = jittered_retry_interval();
         tokio::select! {
             biased;
@@ -1338,8 +1361,73 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
                 tracing::info!("bootstrap_loop: shutdown signal received; exiting");
                 return Ok(());
             }
+            cand = next_candidate(&mut candidates_rx) => {
+                match cand {
+                    Some(cand) => {
+                        if merge_candidate(&mut eligible, cand, self_thumb) {
+                            metrics.inc_production_bootstrap_discovered();
+                        }
+                    }
+                    // Channel closed (the bootstrap manager exited): stop
+                    // selecting it so the arm doesn't busy-spin on `None`.
+                    None => candidates_rx = None,
+                }
+            }
             _ = tokio::time::sleep(sleep) => {}
         }
+    }
+}
+
+/// Merge a discovery candidate into `bootstrap_loop`'s eligible set. Returns
+/// `true` when it added a new peer or a new address for an existing peer (so
+/// the caller bumps `production_bootstrap_discovered`). Skips self, and
+/// enforces the L7 caps (`MAX_BOOTSTRAP_PEERS` on the growing set,
+/// `MAX_ADDRESSES_PER_PEER` per peer) so a hostile mDNS responder can't grow
+/// the set unboundedly.
+fn merge_candidate(
+    eligible: &mut HashMap<PubkeyThumbprint, BootstrapPeer>,
+    cand: BootstrapCandidate,
+    self_thumb: PubkeyThumbprint,
+) -> bool {
+    if cand.thumbprint == self_thumb {
+        return false;
+    }
+    match eligible.get_mut(&cand.thumbprint) {
+        Some(peer) => {
+            if peer.addresses.contains(&cand.address)
+                || peer.addresses.len() >= crate::bootstrap::MAX_ADDRESSES_PER_PEER
+            {
+                return false;
+            }
+            peer.addresses.push(cand.address);
+            true
+        }
+        None => {
+            if eligible.len() >= crate::bootstrap::MAX_BOOTSTRAP_PEERS {
+                return false;
+            }
+            eligible.insert(
+                cand.thumbprint,
+                BootstrapPeer {
+                    thumbprint: cand.thumbprint,
+                    addresses: vec![cand.address],
+                    comment: None,
+                },
+            );
+            true
+        }
+    }
+}
+
+/// Await the next discovery candidate, or park forever when discovery is
+/// disabled / the channel closed. Lets `bootstrap_loop`'s `select!` treat
+/// "no discovery" uniformly without a separate code path.
+async fn next_candidate(
+    rx: &mut Option<mpsc::Receiver<BootstrapCandidate>>,
+) -> Option<BootstrapCandidate> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1632,6 +1720,9 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     self_keyset: prudent_core::identity::KeySetBytes,
     secrets: SecretKeyBundle,
     bootstrap_peers: Vec<BootstrapPeer>,
+    // Topology 2 self-assembly (M1): mDNS-discovered candidates, forwarded to
+    // `bootstrap_loop`. `None` when mDNS discovery is disabled.
+    candidates_rx: Option<mpsc::Receiver<BootstrapCandidate>>,
     endpoint: PeerEndpoint,
     tun: Arc<T>,
     metrics: Arc<MeshMetrics>,
@@ -1838,6 +1929,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     let bootstrap_handle = tokio::spawn(bootstrap_loop(
         endpoint.clone(),
         bootstrap_peers,
+        candidates_rx,
         self_thumb,
         Arc::clone(&peer_links),
         mailbox_tx,
@@ -2000,6 +2092,72 @@ async fn revocation_sweep_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cand(thumb: u8, addr: &str) -> BootstrapCandidate {
+        BootstrapCandidate {
+            thumbprint: PubkeyThumbprint([thumb; 32]),
+            address: addr.parse().unwrap(),
+            source: crate::bootstrap::BootstrapSource::Mdns,
+        }
+    }
+
+    /// `merge_candidate` (Topology 2 mDNS self-assembly): inserts new peers,
+    /// dedups addresses, skips self, and caps addresses per peer (L7).
+    #[test]
+    fn merge_candidate_dedups_skips_self_and_caps_addresses() {
+        let self_thumb = PubkeyThumbprint([0xaa; 32]);
+        let one = PubkeyThumbprint([0x01; 32]);
+        let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+
+        // New peer => inserted.
+        assert!(merge_candidate(&mut eligible, cand(0x01, "[fd00::1]:16384"), self_thumb));
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[&one].addresses.len(), 1);
+
+        // Same peer + same address => no-op.
+        assert!(!merge_candidate(&mut eligible, cand(0x01, "[fd00::1]:16384"), self_thumb));
+        assert_eq!(eligible[&one].addresses.len(), 1);
+
+        // Same peer + new address => appended.
+        assert!(merge_candidate(&mut eligible, cand(0x01, "[fd00::2]:16384"), self_thumb));
+        assert_eq!(eligible[&one].addresses.len(), 2);
+
+        // Self => skipped.
+        assert!(!merge_candidate(&mut eligible, cand(0xaa, "[fd00::9]:16384"), self_thumb));
+        assert_eq!(eligible.len(), 1);
+
+        // Per-peer address cap (L7).
+        for i in 0..(crate::bootstrap::MAX_ADDRESSES_PER_PEER as u16 + 5) {
+            merge_candidate(&mut eligible, cand(0x01, &format!("[fd00::a{i:x}]:16384")), self_thumb);
+        }
+        assert_eq!(
+            eligible[&one].addresses.len(),
+            crate::bootstrap::MAX_ADDRESSES_PER_PEER
+        );
+    }
+
+    /// `merge_candidate` caps the total eligible-peer count (L7) so a hostile
+    /// mDNS responder can't grow the set unboundedly.
+    #[test]
+    fn merge_candidate_caps_total_peers() {
+        let self_thumb = PubkeyThumbprint([0xff; 32]);
+        let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+        for i in 0..crate::bootstrap::MAX_BOOTSTRAP_PEERS {
+            let mut t = [0u8; 32];
+            t[0] = (i & 0xff) as u8;
+            t[1] = (i >> 8) as u8;
+            let c = BootstrapCandidate {
+                thumbprint: PubkeyThumbprint(t),
+                address: "[fd00::1]:1".parse().unwrap(),
+                source: crate::bootstrap::BootstrapSource::Mdns,
+            };
+            merge_candidate(&mut eligible, c, self_thumb);
+        }
+        assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
+        // A further distinct peer is rejected at the cap.
+        assert!(!merge_candidate(&mut eligible, cand(0x7e, "[fd00::2]:1"), self_thumb));
+        assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
+    }
 
     /// `QuicPeerLinks` register/get/unregister round-trip without
     /// needing a real QUIC connection. Uses an `UnknownPeer`-path
