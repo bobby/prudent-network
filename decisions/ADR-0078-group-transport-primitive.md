@@ -125,15 +125,38 @@ plus a *membership binding* to admission. Each layer is independently testable.
 - **Reuse the inter-peer control-frame path.** Control frames are **1-hop, peer-to-peer link
   state**; group frames are **multi-hop, end-to-end to a logical set** with group-scoped crypto.
   Different addressing and different security scope — wrong primitive to overload. Rejected.
-- **Adopt an existing MLS library (`openmls`) vs. build to Prudent discipline.** Open question
-  (below), not decided here. Likely the same "adopt-with-caveats vs build-from-spec" call made
-  for Negentropy (`NEGENTROPY.md`/`rbsr`): an MLS impl must reconcile with dCBOR/COSE strict-subset
-  discipline, the hybrid PQ ciphersuite, and the determinism rules (caller-supplied RNG/clock).
+- **MLS implementation: `mls-rs` vs. `openmls` vs. build-from-spec — RESOLVED (2026-06-29 source
+  spike) → `mls-rs` (awslabs, Apache-2.0) with a custom `CipherSuiteProvider`.** Build-from-spec is
+  rejected: unlike Negentropy (a small algorithm), MLS is a large security-critical state machine
+  (TreeKEM, key ratchets, Proposal/Commit/Welcome) that two mature crates already implement;
+  re-deriving it would be high-effort and error-prone. `openmls` is rejected on the two axes that
+  gate Prudent:
+  - **Determinism (L18/L26):** `openmls` calls `SystemTime::now()` **internally** in library logic
+    (`key_packages/lifetime.rs:66,88`; `group/mls_group/past_secrets.rs:80,105,234,254`), so the
+    madsim lane would require patching the crate. (Its RNG *is* injectable via `OpenMlsRand`.)
+  - **PQ ciphersuite:** `openmls`'s `Ciphersuite` / `HpkeKemType` / `SignatureScheme` are closed
+    `#[repr(u16)]` enums with `TryFrom<u16>` rejecting unknowns (`traits/src/types.rs`), so Prudent's
+    non-registered hybrid suite would need an enum fork. (It is adding ML-DSA-65/87 + HNDL upstream,
+    but only as specific *registered* suites.)
+
+  `mls-rs` wins both: **all randomness routes through the injectable
+  `CipherSuiteProvider::random_bytes`** (`mls-rs-core/src/crypto.rs:498`) with **no stray
+  `OsRng`/`getrandom` in the core lib**, so a Prudent provider wired to the caller-supplied RNG is
+  deterministic under madsim; and **`CipherSuite(u16)` is an open type** (`From<u16>`,
+  `mls-rs-core/src/crypto/cipher_suite.rs:31`), so the hybrid ML-KEM-768/X25519 + ML-DSA/Ed25519 suite
+  plugs in via a custom `CipherSuiteProvider` with **no fork**. **Caveat carried to implementation:**
+  `mls-rs` convenience APIs default to `MlsTime::now()` (`mls-rs-core/src/time.rs:69`), so the
+  madsim-exercised path must use only the **explicit-time entry points** (`timestamp: Option<MlsTime>`,
+  `*_with_time` — confirmed on key-package generation `client.rs:451–527` and
+  `process_incoming_message_with_time`; verify the `CommitBuilder` path during the build). This is the
+  same discipline as the existing `Clock` trait; the determinism-check lane (ADR-0009) catches a leak.
 
 ## Consequences
 
-- **Pulls RFC 9420 from "deferred" into a planned phase.** Needs an MLS implementation decision
-  (next ADR) and a PQ-MLS ciphersuite codepoint in `PROTOCOLS`.
+- **Pulls RFC 9420 from "deferred" into a planned phase** via `mls-rs` (decision recorded under
+  *Alternatives considered*). Still needs a PQ-MLS ciphersuite codepoint in `PROTOCOLS` (open
+  question 2) for the custom `CipherSuiteProvider`, and an Apache-2.0 dependency add (license-clean
+  per ADR-0001 baseline).
 - **Establishes the group-membership ↔ capability ↔ MLS-leaf binding as load-bearing**, extending
   the L15 identity chain to group identity. Any drift here breaks a verifier's ability to
   cross-bind group membership to VC subject and mesh IID.
@@ -144,9 +167,11 @@ plus a *membership binding* to admission. Each layer is independently testable.
 
 ## Open questions
 
-1. **MLS implementation:** adopt `openmls` (reconciled to dCBOR/COSE + determinism rules) vs.
-   build from RFC 9420 to Prudent discipline (the Negentropy/`rbsr` precedent). → next ADR.
-2. **PQ-MLS ciphersuite codepoint** in the `PROTOCOLS` registry (hybrid signing + KEM).
+1. **MLS implementation — RESOLVED (2026-06-29):** `mls-rs` + a custom `CipherSuiteProvider` (RNG +
+   hybrid PQ ciphersuite + explicit `MlsTime`); see *Alternatives considered* for the spike evidence.
+   Remaining build-time check: confirm the `CommitBuilder` explicit-time entry point.
+2. **PQ-MLS ciphersuite codepoint** in the `PROTOCOLS` registry (hybrid signing + KEM) — defines the
+   `CipherSuite(u16)` value the custom `mls-rs` provider implements.
 3. **Relay privacy:** a tree-replication relay learns the (subtree slice of the) member set via
    `member_set_ref`. Decide whether the member set is relay-visible, or delivery uses
    per-subtree blinded references. Affects the `member_set_ref` wire shape.
