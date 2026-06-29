@@ -1,0 +1,154 @@
+# ADR-0078 — Group-transport primitive: MLS-keyed, tree-replicated group channel over the overlay
+
+**Status:** Proposed
+**Date:** 2026-06-29
+**Deciders:** Bobby Calderwood (Evident Systems)
+**Related:** `MESH_ROUTING.md §4` (no-multicast boundary), `§12` (deferred — names MLS as the primitive); `ADMISSION.md` (group-scoped member messaging, v1.5); `PROTOCOLS.md` (MLS for group messaging; hybrid ciphersuite registry); ADR-0076 (QUIC carrier split: streams vs datagrams); ADR-0047 (per-member IID, no prefix routing); ADR-0075 (mid-session revocation/eviction); lessons **L13** (anti-entropy is push/pull, not flood), **L15** (cross-protocol identity binding), **L7** (size caps), **L18/L26** (determinism), domain-separation discipline; RFC 9420 (`research/rfc-9420-mls/`)
+
+## Context
+
+Prudent Mesh forwards **unicast IPv6 per-member IID** over the overlay and **has no IP
+multicast** by deliberate design (`MESH_ROUTING §4`; CLAUDE.md "what Prudent does not do").
+Group-scoped traffic — admission-layer group-member messaging, and multi-party
+application-layer channels generally — is named across four specs (`MESH_ROUTING §12`,
+`ADMISSION` v1.5, `ROADMAP`, `PROTOCOLS`) as belonging to **MLS (RFC 9420) at the application
+layer**. But the primitive is **deferred and unbuilt**: `grep` of `crates/` returns no MLS or
+group-channel implementation. The references are forward-pointers, not a design.
+
+Concretely, there is today no way for a sender to deliver one logical message to the N members
+of a named group with:
+
+1. **Confidentiality + authenticity scoped to the group** (not the whole mesh, not pairwise);
+2. **Forward secrecy and post-compromise security across membership churn** — a property a
+   static group pre-shared key structurally cannot provide, and which is required for the
+   revocation story admission already promises (ADR-0075);
+3. **Delivery over the existing unicast overlay without reintroducing IP multicast** or
+   downstream-prefix routing (which we do not have — ADR-0047).
+
+Two pieces of recently-landed context shape the wire design:
+
+- **Carrier discipline (ADR-0076).** Control frames ride **reliable QUIC uni streams** (they
+  can be large — PQ signatures push them past the datagram MTU); the data plane rides **lossy
+  datagrams**. The carrier is chosen per message-class, not uniformly.
+- **Tree routing.** The overlay already maintains a spanning tree (root election +
+  RootAnnouncement). That tree is the natural replication fabric for one-to-many delivery
+  without a flood (L13).
+
+This ADR specifies the primitive. It is intentionally **application-agnostic** — it defines the
+keyed group channel and its delivery, not any schema carried on top.
+
+## Decision
+
+Introduce a **group-transport primitive** with two separable layers — *keying* and *delivery* —
+plus a *membership binding* to admission. Each layer is independently testable.
+
+### 1. Keying — MLS (RFC 9420)
+
+- Each group is an MLS group identified by a `group_id` (opaque 32 B). Membership is an MLS
+  **TreeKEM** group; Add / Remove / Update ride MLS **Proposal/Commit**, and joiners enter via
+  **Welcome**. The MLS epoch secret derives the AEAD key for group payloads.
+- **TreeKEM gives FS + PCS across churn** — the property requirement (2) above demands and a
+  static PSK cannot meet. A removed member's eviction is an MLS Commit; subsequent epochs are
+  cryptographically out of reach of the evicted leaf (composes with ADR-0075).
+- **Ciphersuite is hybrid PQ**, per the `PROTOCOLS.md` registry (the same hybrid posture as the
+  rest of Prudent — not classical-only MLS). The exact codepoint is an open question (below);
+  PQ-MLS ciphersuite work is tracked in `PROTOCOLS`.
+- **Identity binding (L15).** The MLS leaf credential binds to the member's
+  `pubkey_thumbprint`. A verifier therefore cross-binds **MLS leaf identity ↔ Member-VC subject
+  ↔ mesh IPv6 IID** — they are one identity. No new identity namespace is introduced.
+
+### 2. Delivery — tree-replicated unicast fan-out
+
+- A group payload is delivered to each **current** group member by **overlay unicast**
+  (greedy/snake to each member IID). To avoid the sender unicasting N copies across its single
+  uplink, replication is **pushed along the spanning tree**: an interior relay receives one copy
+  plus the destination member-set (or a subtree-scoped slice) and re-replicates into its subtree.
+- **v0 fallback = sender-side N-unicast** (correct, simplest, does not scale on a constrained
+  uplink). **Target = tree-replication.** Both produce identical end-to-end semantics; they
+  differ only in where copies are made. This is push/pull replication along the tree, **not a
+  flood** (L13) — relays only forward toward known members, never broadcast.
+
+### 3. Wire shape
+
+- A top-level `GroupFrame` envelope (dCBOR, `v` at key 0, per the wire conventions):
+  `{ v, group_id, epoch, sender_thumbprint, member_set_ref, ciphertext }`, where `ciphertext`
+  is MLS-AEAD over the group payload at `epoch`.
+- **MLS handshake messages** (Commit/Welcome/Proposal) are large and reliability-critical →
+  carried over **QUIC uni streams** (ADR-0076 control-class rules). **Small loss-tolerant group
+  payloads** (e.g., periodic telemetry) MAY use **datagrams**; reliability-wanting payloads use
+  streams. Carrier is per-message-class, identical discipline to ADR-0076.
+- **Domain separation.** Group payloads and MLS transcript bindings each carry a distinct
+  `b"prudent-group-<purpose>-v1\0"` domain tag with length-prefixed fields. The MLS-internal
+  transcript hashing is not a substitute for Prudent's own domain tag on any signing input we
+  add around it (domain-separation discipline; corollary to L15).
+
+### 4. Membership ↔ admission binding
+
+- Group membership is gated by a **capability scope** (e.g., `group.<group_id>.member`) carried
+  in the Member VC under the `admission-trust` data plane. The **TOFU data plane admits on first
+  sight** (consistent with the current bench posture — there is no admission control plane on the
+  H1 bench).
+- **Admission issuance/revocation drives MLS Add/Remove.** Granting the capability → an MLS Add
+  Proposal/Commit; revoking it (ADR-0075) → an MLS Remove. The group's key schedule advances on
+  each, so membership and key state never diverge.
+
+## Constraints honored
+
+- **L7 size caps:** explicit `MAX_*` on group member-set length, `member_set_ref` size, and
+  `ciphertext` size at the decode boundary; cap `Vec<member>` iteration in any `pub fn` that
+  walks a member set (per-field caps, not just body caps).
+- **No multicast / no prefix routing:** pure unicast replication over existing per-member-IID
+  forwarding; introduces no IP multicast and no downstream prefix state (ADR-0047 unaffected).
+- **Determinism (L18/L26):** MLS needs randomness (key generation) and time (key lifetimes).
+  Both are **caller-supplied** per the established patterns — the `NonceMaterial` pattern for
+  randomness, the `Clock` trait for time — never internal `getrandom`/`OsRng`/`SystemTime::now()`.
+- **Constant-time secret comparison** for all group secret material (epoch secrets, AEAD tags).
+- **Anti-entropy, not flood (L13):** replication forwards only toward known members.
+
+## Scope / non-goals
+
+- **In scope (this ADR):** the keyed group channel + its delivery + the membership binding.
+- **Out of scope:** any specific application schema carried inside the channel; **group-level
+  reliable sync** (anti-entropy over a group's message *set* — could later reuse
+  PinSketch/Negentropy per group, but is a separate decision); **large-payload group file
+  distribution** (use point-to-point QUIC streams + a sync layer, not the group channel).
+
+## Alternatives considered
+
+- **Static group PSK.** No FS/PCS; revocation means manually re-keying every member; contradicts
+  admission's revocation model (ADR-0075). Rejected — fails requirement (2).
+- **IP multicast over the overlay (ASM or SSM).** Reintroduces the standing no-multicast
+  boundary, requires per-group multicast routing state (prefix-like complexity we deliberately
+  avoid, ADR-0047), and ASM source-discovery is worse. Rejected.
+- **Sender N-unicast only.** Kept as the v0 fallback, but does not scale on a constrained single
+  uplink (the HaLow case). Tree-replication is the target form, not a separate design.
+- **Reuse the inter-peer control-frame path.** Control frames are **1-hop, peer-to-peer link
+  state**; group frames are **multi-hop, end-to-end to a logical set** with group-scoped crypto.
+  Different addressing and different security scope — wrong primitive to overload. Rejected.
+- **Adopt an existing MLS library (`openmls`) vs. build to Prudent discipline.** Open question
+  (below), not decided here. Likely the same "adopt-with-caveats vs build-from-spec" call made
+  for Negentropy (`NEGENTROPY.md`/`rbsr`): an MLS impl must reconcile with dCBOR/COSE strict-subset
+  discipline, the hybrid PQ ciphersuite, and the determinism rules (caller-supplied RNG/clock).
+
+## Consequences
+
+- **Pulls RFC 9420 from "deferred" into a planned phase.** Needs an MLS implementation decision
+  (next ADR) and a PQ-MLS ciphersuite codepoint in `PROTOCOLS`.
+- **Establishes the group-membership ↔ capability ↔ MLS-leaf binding as load-bearing**, extending
+  the L15 identity chain to group identity. Any drift here breaks a verifier's ability to
+  cross-bind group membership to VC subject and mesh IID.
+- **Enables group-scoped applications over the overlay** without reintroducing multicast — the
+  general capability several specs have been forward-referencing.
+- **The keying layer composes with revocation (ADR-0075)** and the delivery layer composes with
+  the tree (root election / RootAnnouncement) and the carrier split (ADR-0076).
+
+## Open questions
+
+1. **MLS implementation:** adopt `openmls` (reconciled to dCBOR/COSE + determinism rules) vs.
+   build from RFC 9420 to Prudent discipline (the Negentropy/`rbsr` precedent). → next ADR.
+2. **PQ-MLS ciphersuite codepoint** in the `PROTOCOLS` registry (hybrid signing + KEM).
+3. **Relay privacy:** a tree-replication relay learns the (subtree slice of the) member set via
+   `member_set_ref`. Decide whether the member set is relay-visible, or delivery uses
+   per-subtree blinded references. Affects the `member_set_ref` wire shape.
+4. **Reliability/ordering** within a group: best-effort per-message is assumed here; whether a
+   per-group anti-entropy sync layer is in v1 or a follow-up is deferred to the implementation ADR.
