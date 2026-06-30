@@ -172,9 +172,16 @@ are all *group* traffic, and group traffic is where Prudent's design choices bit
 
 - **C1 — ATAK is multicast-native; Prudent has no IP multicast** (`MESH_ROUTING §4`). Resolved by a
   per-node **`cot-gateway`** that terminates ATAK's localhost multicast (both groups) and relays CoT
-  over the overlay's **group channel** (ADR-0078, MLS-keyed, tree-replicated unicast) — re-injecting
-  it as multicast on the far side. ATAK is unmodified. **This is a direct port of Haven's working
-  `cot_bridge.py`, with the encrypted hop swapped from Reticulum to the Prudent group channel.**
+  over the overlay as **unicast** — re-injecting it as multicast on the far side. ATAK is unmodified.
+  **This is a direct port of Haven's working `cot_bridge.py`**, with the encrypted hop swapped from
+  Reticulum to the Prudent overlay. **Key consequence: ATAK never requires IP multicast *in*
+  prudent-mesh** — the multicast lives only on each node's local AP link; only unicast crosses the
+  backhaul. So ATAK support stands on **plain per-peer unicast fan-out over `prdt0`** (the M2
+  stopgap, code-complete). The **group channel (ADR-0078)** — MLS-keyed, tree-replicated — is a
+  *general-purpose, application-agnostic* primitive (admission group-messaging, any group app); ATAK
+  is **one eventual consumer** whose cot-gateway later swaps its fan-out onto it for keying / scale /
+  per-member revocation. **ATAK support is therefore decoupled from, and not blocked on, the group
+  channel** (decoupling recorded 2026-06-30; M3 builds + validates the primitive in-workspace).
 - **C2 — EUDs are phones behind nodes; Prudent routes per-member IID, not prefixes** (ADR-0047).
   Resolved by C1's shape: the gateway runs **on each node**, every EUD talks only **localhost
   multicast to its own node**, and cross-mesh SA is *node↔node* over the group channel — never
@@ -358,8 +365,11 @@ they build on the **already-working** Prudent-native 802.11s bench, not a Haven 
 
 **Still open:**
 
-- **MLS now vs. fast-follow.** Ship the stopgap unicast fan-out (M1/M2) first to de-risk on
-  hardware; MLS group channel (ADR-0078) as the immediate fast-follow. *Lean: stopgap first.*
+- **MLS now vs. fast-follow — clarified 2026-06-30 (decoupled).** ATAK ships on the M2 stopgap
+  unicast fan-out *regardless* of MLS; the group channel (ADR-0078) is a general primitive on its own
+  timeline, not on ATAK's critical path (§5 C1). So "MLS now vs. fast-follow" is no longer an ATAK
+  blocker — M3 proceeds as the standalone primitive, validated in-workspace, and the cot-gateway
+  adopts it later as an integration step.
 - **First federation target:** MeshCore (CoT/SA, dramatic interop story, LoRa-limited) vs.
   Yggdrasil/another Prudent Site (full IP, cleaner) for the §7.3 G4 demo.
 - **Capture this design (incl. the Topology-2 decision) as an ADR** so future sessions don't
