@@ -286,6 +286,19 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send a `GroupFrame` control frame (ADR-0078).
+    ///
+    /// `body` is the dCBOR-encoded
+    /// [`prudent_core::routing::group::GroupFrame`] envelope; the framing
+    /// layer treats it as opaque. Group frames ride **uni streams** (not
+    /// datagrams) because MLS handshake messages can exceed the datagram
+    /// MTU and are reliability-critical (ADR-0076 control-class carrier).
+    pub fn send_group(&self, body: &[u8]) -> Result<(), QuicError> {
+        let framed = prudent_core::routing::framing::encode_group_frame(body)?;
+        self.spawn_control_send(framed, FrameKind::Group);
+        Ok(())
+    }
+
     /// Spawn the async uni-stream send of an already-framed control
     /// frame, one stream per frame.
     ///
@@ -508,6 +521,10 @@ fn received_from_decoded(
             metrics.inc_inter_peer_frame_received(FrameKind::AemNegentropy);
             ReceivedFrame::AemNegentropy(bytes.slice_ref(body))
         }
+        InterPeerDatagram::Group(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::Group);
+            ReceivedFrame::Group(bytes.slice_ref(body))
+        }
     }
 }
 
@@ -531,6 +548,10 @@ pub enum ReceivedFrame {
     /// Phase 3F (ADR-0066): raw Negentropy v1 message bytes. Same
     /// dispatch as `AemPinSketch`.
     AemNegentropy(Bytes),
+    /// ADR-0078: dCBOR-encoded `GroupFrame` envelope. The QUIC receive
+    /// path passes this to the runner's mailbox for group-channel
+    /// dispatch (rides uni streams — group frames can be large).
+    Group(Bytes),
 }
 
 impl ReceivedFrame {
@@ -543,6 +564,7 @@ impl ReceivedFrame {
             Self::RevocationMutation(_) => FrameKind::RevocationMutation,
             Self::AemPinSketch(_) => FrameKind::AemPinSketch,
             Self::AemNegentropy(_) => FrameKind::AemNegentropy,
+            Self::Group(_) => FrameKind::Group,
         }
     }
 
@@ -554,7 +576,8 @@ impl ReceivedFrame {
             | Self::Data(b)
             | Self::RevocationMutation(b)
             | Self::AemPinSketch(b)
-            | Self::AemNegentropy(b) => b,
+            | Self::AemNegentropy(b)
+            | Self::Group(b) => b,
         }
     }
 
@@ -566,7 +589,8 @@ impl ReceivedFrame {
             | Self::Data(b)
             | Self::RevocationMutation(b)
             | Self::AemPinSketch(b)
-            | Self::AemNegentropy(b) => b,
+            | Self::AemNegentropy(b)
+            | Self::Group(b) => b,
         }
     }
 }

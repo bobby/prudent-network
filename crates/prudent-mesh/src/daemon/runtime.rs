@@ -413,6 +413,9 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
             RoutingFrame::AemNegentropy(body) => conn
                 .send_aem_negentropy(&body)
                 .map_err(DeliveryErrorSource::Quic),
+            RoutingFrame::Group(body) => {
+                conn.send_group(&body).map_err(DeliveryErrorSource::Quic)
+            }
         };
 
         send_result.map_err(|src| match src {
@@ -1195,6 +1198,7 @@ fn translate_received_frame(
         ReceivedFrame::RevocationMutation(bytes) => Some(RoutingFrame::RevMut(bytes)),
         ReceivedFrame::AemPinSketch(bytes) => Some(RoutingFrame::AemPinSketch(bytes)),
         ReceivedFrame::AemNegentropy(bytes) => Some(RoutingFrame::AemNegentropy(bytes)),
+        ReceivedFrame::Group(bytes) => Some(RoutingFrame::Group(bytes)),
         ReceivedFrame::Data(_) => {
             // Defense in depth (3-D.3b.3): inbound_loop_for_connection
             // routes Data to its own dispatch and never hands it to
@@ -2406,6 +2410,10 @@ mod tests {
         match translate_received_frame(ReceivedFrame::AemNegentropy(body.clone()), &metrics) {
             Some(RoutingFrame::AemNegentropy(b)) => assert_eq!(b, body),
             other => panic!("expected AemNegentropy, got {other:?}"),
+        }
+        match translate_received_frame(ReceivedFrame::Group(body.clone()), &metrics) {
+            Some(RoutingFrame::Group(b)) => assert_eq!(b, body),
+            other => panic!("expected Group, got {other:?}"),
         }
 
         // Data is dropped in 3-D.3a.2 (forwarder lands in 3-D.3b).

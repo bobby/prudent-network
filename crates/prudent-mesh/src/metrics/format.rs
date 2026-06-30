@@ -331,6 +331,11 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             "aem_negentropy",
             "AEM Negentropy v1 reconciliation frames (0x06, Phase 3F)",
         ),
+        (
+            FrameKind::Group,
+            "group",
+            "MLS-keyed group-channel frames (0x07, ADR-0078)",
+        ),
     ] {
         emit(
             &mut s,

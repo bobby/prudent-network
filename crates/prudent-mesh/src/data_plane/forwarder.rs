@@ -181,7 +181,8 @@ where
             | ReceivedFrame::PeerAdvertisement(_)
             | ReceivedFrame::RevocationMutation(_)
             | ReceivedFrame::AemPinSketch(_)
-            | ReceivedFrame::AemNegentropy(_)) => {
+            | ReceivedFrame::AemNegentropy(_)
+            | ReceivedFrame::Group(_)) => {
                 on_control(control);
             }
         }

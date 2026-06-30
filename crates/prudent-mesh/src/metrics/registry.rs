@@ -45,7 +45,8 @@ pub enum RootAnnouncementRejectionKind {
 /// leading-byte tags in [`prudent_core::routing::framing`]
 /// (ADR-0048): `0x01` RootAnnouncement / `0x02` PeerAdvertisement /
 /// `0x03` Data / `0x04` RevocationMutation (Phase 3B, ADR-0060) /
-/// `0x05` AemPinSketch / `0x06` AemNegentropy (Phase 3F, ADR-0066).
+/// `0x05` AemPinSketch / `0x06` AemNegentropy (Phase 3F, ADR-0066) /
+/// `0x07` Group (ADR-0078).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     RootAnnouncement,
@@ -57,6 +58,8 @@ pub enum FrameKind {
     AemPinSketch,
     /// Phase 3F (ADR-0066): AEM Negentropy v1 reconciliation frame.
     AemNegentropy,
+    /// ADR-0078: MLS-keyed group-channel frame.
+    Group,
 }
 
 /// Operator-metrics registry for `prudent-mesh`.
@@ -275,6 +278,12 @@ pub struct MeshMetrics {
     inter_peer_frame_aem_negentropy_received: AtomicU64,
     /// Outbound AEM Negentropy v1 frames (Phase 3F, ADR-0066).
     inter_peer_frame_aem_negentropy_sent: AtomicU64,
+    /// Inbound `GroupFrame` frames that decoded at the framing layer
+    /// (ADR-0078). The inner dCBOR/MLS decode outcome is counted
+    /// separately by the group-channel module.
+    inter_peer_frame_group_received: AtomicU64,
+    /// Outbound `GroupFrame` frames (ADR-0078).
+    inter_peer_frame_group_sent: AtomicU64,
     /// L11 / L28 (ADR-0070 review followup): per-kind send-failure
     /// counters. Increment exactly once per `PeerDelivery::send_frame`
     /// error return (UnknownPeer / Backpressure / TransportSpecific).
@@ -288,6 +297,7 @@ pub struct MeshMetrics {
     inter_peer_frame_revocation_mutation_send_failed: AtomicU64,
     inter_peer_frame_aem_pinsketch_send_failed: AtomicU64,
     inter_peer_frame_aem_negentropy_send_failed: AtomicU64,
+    inter_peer_frame_group_send_failed: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -876,6 +886,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
+            FrameKind::Group => &self.inter_peer_frame_group_received,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -888,6 +899,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
+            FrameKind::Group => &self.inter_peer_frame_group_sent,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -905,6 +917,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
+            FrameKind::Group => &self.inter_peer_frame_group_send_failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -1140,6 +1153,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
+            FrameKind::Group => &self.inter_peer_frame_group_received,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -1151,6 +1165,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
+            FrameKind::Group => &self.inter_peer_frame_group_sent,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -1162,6 +1177,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
+            FrameKind::Group => &self.inter_peer_frame_group_send_failed,
         };
         counter.load(Ordering::Relaxed)
     }

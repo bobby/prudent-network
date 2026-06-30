@@ -101,6 +101,11 @@ pub enum RoutingFrame {
     /// as opaque by the runner; `crate::aem::NegentropyReconciler`
     /// decodes the inner message.
     AemNegentropy(Bytes),
+    /// ADR-0078: dCBOR-encoded `GroupFrame` envelope bytes. Treated as
+    /// opaque by the runner; the group-channel module decodes the
+    /// envelope + MLS ciphertext. Carried as `Bytes` so per-peer
+    /// fan-out clones a refcount, not the body.
+    Group(Bytes),
 }
 
 impl FrameSize for RoutingFrame {
@@ -117,7 +122,8 @@ impl FrameSize for RoutingFrame {
             }
             RoutingFrame::RevMut(bytes)
             | RoutingFrame::AemPinSketch(bytes)
-            | RoutingFrame::AemNegentropy(bytes) => bytes.len(),
+            | RoutingFrame::AemNegentropy(bytes)
+            | RoutingFrame::Group(bytes) => bytes.len(),
         }
     }
 }
@@ -2410,6 +2416,20 @@ async fn handle_frame(
             } else {
                 execute_aem_output(out, s, now_ms, delivery, snapshot_tx, metrics);
             }
+            Ok(())
+        }
+        RoutingFrame::Group(bytes) => {
+            // ADR-0078 group channel. The transport layer already
+            // counted receipt (`inc_inter_peer_frame_received(Group)` in
+            // `received_from_decoded`), so we do NOT re-bump here — same
+            // convention as the RootAnn/PeerAd/RevMut arms.
+            //
+            // M3.1 (wire plumbing): the `GroupFrame` envelope reaches the
+            // runner as opaque `bytes`. The MLS group engine + local IPC
+            // to the group-payload consumer (the cot-gateway) land in M3.3
+            // (ADR-0078 §1/§2); until then a received group frame is
+            // accepted (visible via the received counter) and dropped.
+            let _ = (bytes, from);
             Ok(())
         }
     }
