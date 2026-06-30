@@ -36,6 +36,8 @@
 //! under the `std` feature. `default-features = false` on the mls-rs crates
 //! compiles `MlsTime::now()` out entirely as a belt-and-suspenders guarantee.
 
+pub mod signer;
+
 /// Prudent's hybrid-PQ MLS ciphersuite codepoint.
 ///
 /// RFC 9420 §17.1 reserves `0xF000..=0xFFFF` for **private use**. `0xF044` is a

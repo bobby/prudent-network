@@ -36,6 +36,12 @@ group = [
     "dep:mls-rs-crypto-traits",
     "dep:mls-rs-crypto-hpke",
     "dep:mls-rs-crypto-rustcrypto",
+    "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:x25519-dalek",
+    "dep:zeroize",
+    "dep:hkdf",
+    "dep:rand_core",
 ]
 # Phase 2E: admission-layer-served bootstrap via DID Document service entry.
 # Pulls in `prudent-admission` + `reqwest` for the HTTP fetch path.
@@ -174,6 +180,10 @@ mls-rs-core              = { version = "0.27", default-features = false, optiona
 mls-rs-crypto-traits     = { version = "0.22", default-features = false, optional = true }
 mls-rs-crypto-hpke       = { version = "0.21", default-features = false, optional = true }
 mls-rs-crypto-rustcrypto = { version = "0.22", default-features = false, optional = true }
+# Hybrid-KEM combiner KDF (HKDF-SHA256 over the concatenated leg secrets) and
+# the caller-injected RNG trait for the group `CipherSuiteProvider`.
+hkdf                     = { workspace = true, optional = true }
+rand_core                = { workspace = true, optional = true }
 
 # Demo-3 daemon (gated behind the `daemon` feature; ADR-0068).
 # PKCS#8 traits are pulled from each algorithm crate's own re-export
