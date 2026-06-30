@@ -47,11 +47,52 @@ traffic silently dropped. Fixed via `TreeRunner::set_network_gid` from
   software regression. **Action: power down board B, reseat the GW16167 M.2 card + its USB
   pigtail, confirm the GW16167 LED lights, then re-check.** A clean `systemctl reboot`
   alone did not bring it back (card had no power).
-- **Pending (gated on the GW16167 reseat + board A up):** (1) hot-reload over real
-  hardware — plug Ethernet into B, confirm PID unchanged + `gateway_reload_applied_total`
-  ticks + QUIC link intact; (2) IPv4-from-iPhone — iPhone on A's Liahona loads an
-  IPv4-only site via DNS64/NAT64, `nslookup ipv4only.arpa` → `64:ff9b::…`. The local
-  hot-reload half (no mesh needed) can be validated on board B alone once it's healthy.
+- **GW16167 reseat → mesh up:** after reseating the M.2/USB pigtail the GW16167 enumerated
+  (`325b:8100`), HaLow mesh came up (`mesh plink: ESTAB`, **signal −3 dBm** with the new
+  antenna), and `prudent-meshd` peered with board A (`bootstrap_loop: all bootstrap peers
+  connected connected=1`). Mesh fully working.
+- **✅ Gateway hot-reload VALIDATED on hardware.** Drove the SIGHUP path on board B: set
+  `gateway=true` in config + `systemctl reload prudent-meshd` (and back to false). The
+  daemon **held PID 1235 through every reload** — gateway role flips with no process
+  restart, no QUIC teardown, no mesh re-convergence (ADR-0077). The pure-IPv6 / IPv4
+  egress demos remain gated on a working uplink (see the GMAC bug below).
+
+### ⛔ Ethernet (`end1`) is dead on Armbian — RK3528 GMAC devicetree bug (Armbian #7836)
+
+**Symptom:** link autonegotiates 1 Gbps/full, `end1` *receives* LAN traffic fine (RX
+counter climbs, sees other clients' link-locals), but **nothing it transmits is acted on**
+— DHCP `DISCOVER` gets no `OFFER`, ARP to the gateway stays `INCOMPLETE`, a static IP
+can't reach `.1`. Classic **one-way TX**. (We spent a long detour ruling out the cable,
+ports, and the Orbi's Access Control — the Orbi serves DHCP to wireless clients fine; the
+fault is purely board B's wired path. The Orbi's *wireless* DHCP works, so a Wi-Fi STA
+uplink is the quick workaround.)
+
+**Root cause (confirmed = Armbian build issue #7836, same RK3528 `ethernet@ffbe0000`):**
+the Armbian DT's `gmac1` node is **missing the clock references the dwmac driver needs**.
+dmesg shows verbatim:
+```
+rk_gmac-dwmac ffbe0000.ethernet: set rx_delay to 0xffffffff
+rk_gmac-dwmac ffbe0000.ethernet: cannot get clock mac_clk_rx
+rk_gmac-dwmac ffbe0000.ethernet: cannot get clock mac_clk_tx
+rk_gmac-dwmac ffbe0000.ethernet: cannot get clock clk_mac_speed
+```
+`gmac1` has `clock-names = "stmmaceth" "clk_mac_ref" "pclk_mac" "aclk_mac"` — **missing
+`mac_clk_rx`, `mac_clk_tx`, `clk_mac_speed`** and a real `rx_delay` (defaults to the
+invalid `0xffffffff`). Without `mac_clk_tx`/`clk_mac_speed` the driver never programs the
+gigabit GTXCLK → TX dead; RX is PHY-clocked so it survives. `phy-mode = "rgmii-rxid"` and
+`tx_delay = 0x30` are present and correct. RTL8211F PHY.
+
+**Dead end tried:** a DT overlay forcing `assigned-clock-rates` on `CLK_GMAC1_SRC_VPU`
+(210). No effect — you can't set the rate of a clock the node doesn't reference. The fix
+must *add* the clock references + `rx_delay`, which needs the correct RK3528 CRU clock IDs
+(this kernel's `rk3528-cru.h` only exposes `CLK_GMAC1_VPU_25M`=148, `CLK_GMAC1_RMII_VPU`=209,
+`CLK_GMAC1_SRC_VPU`=210; `mac_clk_rx/tx`/`clk_mac_speed` are not cleanly exposed — likely an
+image-level DT/clock fix, not a runtime overlay).
+
+**Fix path (in progress):** correct `gmac1` from the known-good rockchip/Radxa RK3528 DTS
+(the board's Ethernet worked on Radxa Debian), apply as an Armbian `userpatch` to
+`rk3528.dtsi`, rebuild the image, reseed + reflash both cards (fixes board A too). Until
+then, board B's uplink can come over **Wi-Fi STA to the Orbi** instead of wired Ethernet.
 
 ---
 
