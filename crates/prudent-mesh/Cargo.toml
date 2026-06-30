@@ -175,7 +175,11 @@ reqwest      = { workspace = true, optional = true }
 # drops `std`/`getrandom-std` so `MlsTime::now()` is compiled out (determinism)
 # and the custom CryptoProvider is the only crypto path. `mls-rs-crypto-rustcrypto`
 # is pulled only for its RNG-free `aead::Aead` / `kdf::Kdf` / `mac::Hash` structs.
-mls-rs                   = { version = "0.55", default-features = false, optional = true }
+# `private_message` gates `encrypt_application_message` (the group payload path).
+# We deliberately do NOT enable `std`/`rfc_compliant` defaults: the explicit-time
+# discipline (commit_time / *_with_time / Some(MlsTime)) is the determinism
+# guarantee, and the madsim determinism-check lane catches any MlsTime::now() leak.
+mls-rs                   = { version = "0.55", default-features = false, features = ["private_message"], optional = true }
 mls-rs-core              = { version = "0.27", default-features = false, optional = true }
 mls-rs-crypto-traits     = { version = "0.22", default-features = false, optional = true }
 mls-rs-crypto-hpke       = { version = "0.21", default-features = false, optional = true }

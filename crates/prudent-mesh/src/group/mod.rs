@@ -39,6 +39,7 @@
 pub mod kem;
 pub mod provider;
 pub mod rng;
+pub mod session;
 pub mod signer;
 
 /// Prudent's hybrid-PQ MLS ciphersuite codepoint.
