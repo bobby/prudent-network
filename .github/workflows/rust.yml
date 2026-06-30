@@ -103,9 +103,18 @@ jobs:
         # Tee to a file so the regression-vector capture step below
         # can grep the failing seed(s). `set -o pipefail` so the step
         # fails when the cargo invocation fails despite the tee.
+        #
+        # `--features prudent-mesh/group` is load-bearing: ADR-0078's group
+        # module asserts it "must compile + run under the madsim determinism
+        # lane" (its RNG/clock determinism is the L18/ADR-0009 guarantee), but
+        # `group` is not in `default` and `--all-features` can't be used here
+        # (it would pull the `cfg(not(madsim))`-only `daemon` feature). Without
+        # this flag the entire group/MLS module — including its determinism
+        # test — is compiled out of the only deterministic lane. Mirror any
+        # other madsim-compatible feature added to the group module here.
         run: |
           set -o pipefail
-          cargo test --workspace --release 2>&1 | tee /tmp/madsim-test-output.log
+          cargo test --workspace --release --features prudent-mesh/group 2>&1 | tee /tmp/madsim-test-output.log
       # ADR-0002 §5 / lesson L18: on failure, the script captures every
       # `FAIL seed=0x<hex>` line into spec/vectors/sim-regressions/seeds.txt
       # alongside one shared output.log. Phase 0.C plumbing — the next

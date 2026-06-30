@@ -88,11 +88,25 @@ impl PrudentGroupCipherSuite {
     /// `rng_seed` (L18/L26 — deterministic under a fixed seed). Returns `None`
     /// only if the reused primitive constructors reject the base suite (they
     /// won't for `CURVE25519_CHACHA`).
+    ///
+    /// This seeds a **fresh** stream at position 0. To share one advancing
+    /// stream across the many per-operation providers `mls-rs` hands out, use
+    /// [`from_rng`](Self::from_rng) with a cloned [`GroupRng`] handle instead —
+    /// which is exactly what [`PrudentGroupCryptoProvider`] does.
     pub fn new(rng_seed: [u8; 32]) -> Option<Self> {
+        Self::from_rng(GroupRng::from_seed(rng_seed))
+    }
+
+    /// Construct a provider over an existing [`GroupRng`]. Cloning the handle
+    /// shares the *same* advancing stream (the `Arc<Mutex<…>>` inside), so the
+    /// provider's `random_bytes`/signature draws and its hybrid KEM keygen all
+    /// consume one keystream — never restarting at offset 0. Returns `None` only
+    /// if the reused primitive constructors reject the base suite (they won't
+    /// for `CURVE25519_CHACHA`).
+    pub fn from_rng(rng: GroupRng) -> Option<Self> {
         let aead = Aead::new(SYMMETRIC_BASE_SUITE)?;
         let kdf = Kdf::new(SYMMETRIC_BASE_SUITE)?;
         let hash = Hash::new(SYMMETRIC_BASE_SUITE).ok()?;
-        let rng = GroupRng::from_seed(rng_seed);
         let kem = HybridKem::new(rng.clone());
         // `Kdf` and `Aead` are `Copy`, so this borrows the algorithm choices
         // into the HPKE engine while the originals stay in the struct.
@@ -295,18 +309,31 @@ impl CipherSuiteProvider for PrudentGroupCipherSuite {
 }
 
 /// The [`CryptoProvider`] that hands out a [`PrudentGroupCipherSuite`] for the
-/// hybrid codepoint. Holds the RNG seed so each `cipher_suite_provider` call
-/// builds a provider over the same deterministic stream (a fresh stream per
-/// call would diverge under madsim — callers that need one shared stream across
-/// providers should clone a single `PrudentGroupCipherSuite` instead).
+/// hybrid codepoint.
+///
+/// `mls-rs` calls [`cipher_suite_provider`](CryptoProvider::cipher_suite_provider)
+/// independently for every operation (signature keygen, leaf-HPKE keygen, key
+/// package generation, join). This provider holds **one live [`GroupRng`]** and
+/// clones the handle into each per-operation provider — cloning shares the same
+/// `Arc<Mutex<…>>` stream, so every key draw advances one keystream and no two
+/// operations re-draw the same bytes. (Holding the raw seed and re-seeding per
+/// call instead would restart every operation at keystream offset 0, producing
+/// byte-identical HPKE leaf/init keypairs across key packages and groups and
+/// correlating the signature seed with the leaf-KEM material — an MLS forward
+/// secrecy / PCS break.) Determinism is preserved: a fixed seed plus the
+/// deterministic `mls-rs` operation order yields one reproducible draw sequence.
 #[derive(Clone)]
 pub struct PrudentGroupCryptoProvider {
-    rng_seed: [u8; 32],
+    rng: GroupRng,
 }
 
 impl PrudentGroupCryptoProvider {
+    /// Seed the single shared stream the handed-out providers all advance.
+    /// Deterministic in `rng_seed` (L18/L26).
     pub fn new(rng_seed: [u8; 32]) -> Self {
-        Self { rng_seed }
+        Self {
+            rng: GroupRng::from_seed(rng_seed),
+        }
     }
 }
 
@@ -324,7 +351,9 @@ impl CryptoProvider for PrudentGroupCryptoProvider {
         if cipher_suite != CipherSuite::from(PRUDENT_HYBRID_MLS_CIPHERSUITE) {
             return None;
         }
-        PrudentGroupCipherSuite::new(self.rng_seed)
+        // Clone the handle, not the seed: every per-operation provider advances
+        // the one shared stream (no keystream reset → no key reuse).
+        PrudentGroupCipherSuite::from_rng(self.rng.clone())
     }
 }
 
@@ -395,5 +424,63 @@ mod tests {
             .cipher_suite_provider(CipherSuite::from(PRUDENT_HYBRID_MLS_CIPHERSUITE))
             .is_some());
         assert!(cp.cipher_suite_provider(CipherSuite::CURVE25519_CHACHA).is_none());
+    }
+
+    /// Regression: `mls-rs` calls `cipher_suite_provider` once per operation,
+    /// so the providers it hands out MUST share one advancing keystream — a
+    /// per-call reseed would restart every provider at offset 0 and re-draw the
+    /// identical bytes (byte-identical HPKE leaf/init keys across key packages
+    /// and groups; signature seed correlated with leaf-KEM material — an MLS
+    /// forward-secrecy / PCS break).
+    #[test]
+    fn handed_out_providers_share_one_advancing_stream() {
+        let cp = PrudentGroupCryptoProvider::new([0x33u8; 32]);
+        let suite = CipherSuite::from(PRUDENT_HYBRID_MLS_CIPHERSUITE);
+
+        // Two providers drawn for two distinct operations.
+        let p1 = cp.cipher_suite_provider(suite).unwrap();
+        let p2 = cp.cipher_suite_provider(suite).unwrap();
+
+        // `random_bytes` off each must NOT collide (the stream advances).
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        p1.random_bytes(&mut a).unwrap();
+        p2.random_bytes(&mut b).unwrap();
+        assert_ne!(a, b, "second provider must not restart the keystream");
+
+        // Distinct HPKE keypairs across the two providers (the leaf/init keys
+        // MLS requires to be independent).
+        let p3 = cp.cipher_suite_provider(suite).unwrap();
+        let p4 = cp.cipher_suite_provider(suite).unwrap();
+        let (sk3, pk3) = p3.kem_generate().unwrap();
+        let (sk4, pk4) = p4.kem_generate().unwrap();
+        assert_ne!(pk3.as_ref(), pk4.as_ref(), "HPKE public keys must differ");
+        assert_ne!(sk3.as_ref(), sk4.as_ref(), "HPKE secret keys must differ");
+
+        // Distinct signature keypairs too.
+        let p5 = cp.cipher_suite_provider(suite).unwrap();
+        let p6 = cp.cipher_suite_provider(suite).unwrap();
+        let (_ssk5, spk5) = p5.signature_key_generate().unwrap();
+        let (_ssk6, spk6) = p6.signature_key_generate().unwrap();
+        assert_ne!(
+            spk5.as_bytes(),
+            spk6.as_bytes(),
+            "signature public keys must differ"
+        );
+    }
+
+    /// The shared stream is still fully deterministic in the seed: two crypto
+    /// providers seeded identically yield the same draw sequence (the property
+    /// the madsim determinism lane relies on).
+    #[test]
+    fn shared_stream_is_deterministic_in_seed() {
+        fn first_kem_pk() -> Vec<u8> {
+            let cp = PrudentGroupCryptoProvider::new([0xA5u8; 32]);
+            let suite = CipherSuite::from(PRUDENT_HYBRID_MLS_CIPHERSUITE);
+            let p = cp.cipher_suite_provider(suite).unwrap();
+            let (_sk, pk) = p.kem_generate().unwrap();
+            pk.as_ref().to_vec()
+        }
+        assert_eq!(first_kem_pk(), first_kem_pk());
     }
 }
