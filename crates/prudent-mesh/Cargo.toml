@@ -22,6 +22,21 @@ required-features = ["daemon"]
 
 [features]
 default = []
+# ADR-0078 (M3): the MLS-keyed group-transport channel. Pulls `mls-rs`
+# (awslabs, RFC 9420) + a custom hybrid-PQ `CipherSuiteProvider` assembled
+# from `mls-rs-crypto-{traits,hpke}`, reusing `mls-rs-crypto-rustcrypto`'s
+# RNG-free symmetric primitives (SHA-256/HKDF/AEAD). `default-features = false`
+# on every mls-rs crate compiles out `MlsTime::now()` so the madsim lane stays
+# deterministic (ADR-0078 Alternatives); the RNG is constructor-injected, never
+# `OsRng`. NOT folded into `daemon` (which is cfg(not(madsim))) — the group
+# channel must compile + run under the madsim determinism lane.
+group = [
+    "dep:mls-rs",
+    "dep:mls-rs-core",
+    "dep:mls-rs-crypto-traits",
+    "dep:mls-rs-crypto-hpke",
+    "dep:mls-rs-crypto-rustcrypto",
+]
 # Phase 2E: admission-layer-served bootstrap via DID Document service entry.
 # Pulls in `prudent-admission` + `reqwest` for the HTTP fetch path.
 admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
@@ -148,6 +163,17 @@ arc-swap     = { version = "1.7", default-features = false }
 # feature is enabled.
 prudent-admission = { path = "../prudent-admission", optional = true }
 reqwest      = { workspace = true, optional = true }
+
+# ADR-0078 group channel (gated behind the `group` feature). Pinned to the
+# versions verified by the 2026-06-30 API spike. `default-features = false`
+# drops `std`/`getrandom-std` so `MlsTime::now()` is compiled out (determinism)
+# and the custom CryptoProvider is the only crypto path. `mls-rs-crypto-rustcrypto`
+# is pulled only for its RNG-free `aead::Aead` / `kdf::Kdf` / `mac::Hash` structs.
+mls-rs                   = { version = "0.55", default-features = false, optional = true }
+mls-rs-core              = { version = "0.27", default-features = false, optional = true }
+mls-rs-crypto-traits     = { version = "0.22", default-features = false, optional = true }
+mls-rs-crypto-hpke       = { version = "0.21", default-features = false, optional = true }
+mls-rs-crypto-rustcrypto = { version = "0.22", default-features = false, optional = true }
 
 # Demo-3 daemon (gated behind the `daemon` feature; ADR-0068).
 # PKCS#8 traits are pulled from each algorithm crate's own re-export

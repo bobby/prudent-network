@@ -58,6 +58,13 @@ pub mod tun;
 #[cfg(feature = "daemon")]
 pub mod daemon;
 
+/// MLS-keyed group-transport channel (ADR-0078). Gated behind the
+/// `group` feature; pulls `mls-rs` + a custom hybrid-PQ
+/// `CipherSuiteProvider`. The `GroupFrame` wire envelope it rides on
+/// lives in `prudent_core::routing::group`.
+#[cfg(feature = "group")]
+pub mod group;
+
 pub use peer::selection::{
     PeerCandidate, PeerTier, RandomReachable, RoundRobin, SelectionFailure, SelectionPolicy,
     SignalStrengthTopK, DEFAULT_REACHABLE_WINDOW_MS, DEFAULT_SIGNAL_STRENGTH_K,
