@@ -57,42 +57,41 @@ traffic silently dropped. Fixed via `TreeRunner::set_network_gid` from
   restart, no QUIC teardown, no mesh re-convergence (ADR-0077). The pure-IPv6 / IPv4
   egress demos remain gated on a working uplink (see the GMAC bug below).
 
-### ⛔ Ethernet (`end1`) is dead on Armbian — RK3528 GMAC devicetree bug (Armbian #7836)
+### ✅ Ethernet (`end1`) RESOLVED 2026-06-30 — it was OUR PCIe overlay starving the GMAC TX clock
 
-**Symptom:** link autonegotiates 1 Gbps/full, `end1` *receives* LAN traffic fine (RX
-counter climbs, sees other clients' link-locals), but **nothing it transmits is acted on**
-— DHCP `DISCOVER` gets no `OFFER`, ARP to the gateway stays `INCOMPLETE`, a static IP
-can't reach `.1`. Classic **one-way TX**. (We spent a long detour ruling out the cable,
-ports, and the Orbi's Access Control — the Orbi serves DHCP to wireless clients fine; the
-fault is purely board B's wired path. The Orbi's *wireless* DHCP works, so a Wi-Fi STA
-uplink is the quick workaround.)
+**Symptom:** link autonegotiates 1 Gbps/full, `end1` *receives* LAN traffic fine, but
+**nothing it transmits is acted on** — DHCP `DISCOVER` gets no `OFFER`, ARP to the gateway
+stays `INCOMPLETE`, a static IP can't reach `.1`. Classic **one-way TX**.
 
-**Root cause (confirmed = Armbian build issue #7836, same RK3528 `ethernet@ffbe0000`):**
-the Armbian DT's `gmac1` node is **missing the clock references the dwmac driver needs**.
-dmesg shows verbatim:
-```
-rk_gmac-dwmac ffbe0000.ethernet: set rx_delay to 0xffffffff
-rk_gmac-dwmac ffbe0000.ethernet: cannot get clock mac_clk_rx
-rk_gmac-dwmac ffbe0000.ethernet: cannot get clock mac_clk_tx
-rk_gmac-dwmac ffbe0000.ethernet: cannot get clock clk_mac_speed
-```
-`gmac1` has `clock-names = "stmmaceth" "clk_mac_ref" "pclk_mac" "aclk_mac"` — **missing
-`mac_clk_rx`, `mac_clk_tx`, `clk_mac_speed`** and a real `rx_delay` (defaults to the
-invalid `0xffffffff`). Without `mac_clk_tx`/`clk_mac_speed` the driver never programs the
-gigabit GTXCLK → TX dead; RX is PHY-clocked so it survives. `phy-mode = "rgmii-rxid"` and
-`tx_delay = 0x30` are present and correct. RTL8211F PHY.
+**Real root cause (NOT a kernel/DT-clock bug — earlier #7836 "missing mac_clk_rx/tx/speed"
+theory was a red herring; those are benign warnings from the generic dwmac):** the
+`rk3528-cru.h` clock `clk_gmac1_125m` (the RGMII GTXCLK, `clock_in_out = "output"`) was
+sitting at **rate 0** while the PCIe controller was up. The board's **PCIe and GMAC1 share
+the PPLL** — and *we* enabled PCIe ourselves. The `rk3528-rock-2a-enable-pcie-alwayson`
+overlay (added so the GW16167 HaLow USB card in the M.2 slot keeps power) also set the PCIe
+**controller** `status = "okay"`. But the slot is in USB mode (the GW16167 is a USB device,
+`morse_usb`), so the PCIe LTSSM never links (`PCIe Link Fail ... failed to initialize
+host`) — and bringing that pointless controller up grabs the PPLL and drives
+`clk_gmac1_125m` to 0, killing TX (RX is PHY-clocked, so it survives). The base
+`rk3528-rock-2a.dts` leaves PCIe disabled by default; only our overlay turned it on.
 
-**Dead end tried:** a DT overlay forcing `assigned-clock-rates` on `CLK_GMAC1_SRC_VPU`
-(210). No effect — you can't set the rate of a clock the node doesn't reference. The fix
-must *add* the clock references + `rx_delay`, which needs the correct RK3528 CRU clock IDs
-(this kernel's `rk3528-cru.h` only exposes `CLK_GMAC1_VPU_25M`=148, `CLK_GMAC1_RMII_VPU`=209,
-`CLK_GMAC1_SRC_VPU`=210; `mac_clk_rx/tx`/`clk_mac_speed` are not cleanly exposed — likely an
-image-level DT/clock fix, not a runtime overlay).
+**Fix (DT-only, no kernel change):** stop enabling the PCIe controller — keep the rail
+always-on + the USB mux for the GW16167, but leave PCIe at its `rk3528.dtsi` default
+(disabled). New overlay **`rk3528-rock-2a-m2-usb-rail.dts`** supersedes the old
+`enable-pcie-alwayson` one (it's the same minus the fatal PCIe-enable fragment). Wired into
+`armbian-build.sh` + `customize-image.sh`.
 
-**Fix path (in progress):** correct `gmac1` from the known-good rockchip/Radxa RK3528 DTS
-(the board's Ethernet worked on Radxa Debian), apply as an Armbian `userpatch` to
-`rk3528.dtsi`, rebuild the image, reseed + reflash both cards (fixes board A too). Until
-then, board B's uplink can come over **Wi-Fi STA to the Orbi** instead of wired Ethernet.
+**Verified live on board B (2026-06-30):** with the new overlay, `clk_gmac1_125m` = **125
+MHz**, `end1` gets a real DHCP lease (`192.168.1.58`), the gateway is `REACHABLE` (ping 2
+ms, 0% loss), the GW16167 HaLow still enumerates on USB, PCIe emits no link-fail, and the
+802.11s mesh still reaches `ESTAB`. Fixes both boards (same image). The diagnostic clue —
+"when PCIe is powered the Ethernet stops" — came from the operator's read of several RK3528
+forum threads.
+
+**Bonus hardening:** the PCIe-disable changed boot timing and tripped a pre-existing
+`halow-mesh-up.sh` race where the morse iface transiently appears as `wlan0` (before the
+AIC8800 settles) and the mesh came up on the wrong iface, then failed. `find_morse_if` now
+skips `wlan0` (the AIC8800 slot) so it only ever picks the MAC-named `wlx<mac>` morse iface.
 
 ---
 

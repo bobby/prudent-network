@@ -156,11 +156,14 @@ systemctl enable chrony      >/dev/null 2>&1 || systemctl enable chronyd >/dev/n
 systemctl enable fake-hwclock >/dev/null 2>&1 || true
 
 # ---------------------------------------------------------------------------
-# 8. PCIe-rail-always-on overlay — required for the GW16167's USB power. Compile
-#    the .dts -> .dtbo into /boot/overlay-user and enable via armbianEnv.
+# 8. M.2 slot USB + rail-always-on overlay — holds vcc3v3_pcie on for the
+#    GW16167's USB power and muxes the slot to USB, but does NOT enable the PCIe
+#    controller (which has no endpoint here, fails to link, and starves GMAC1's
+#    125 MHz TX clock → dead Ethernet). Compile the .dts -> .dtbo into
+#    /boot/overlay-user and enable via armbianEnv. See the overlay header.
 # ---------------------------------------------------------------------------
-log "PCIe-rail-always-on overlay: compile + enable"
-OVL_NAME="rk3528-rock-2a-enable-pcie-alwayson"
+log "M.2 USB + rail overlay (no PCIe controller): compile + enable"
+OVL_NAME="rk3528-rock-2a-m2-usb-rail"
 install -d -m0755 /boot/overlay-user
 dtc -@ -I dts -O dtb -o "/boot/overlay-user/${OVL_NAME}.dtbo" "$OVERLAY/${OVL_NAME}.dts" 2>/dev/null \
 	|| dtc -I dts -O dtb -o "/boot/overlay-user/${OVL_NAME}.dtbo" "$OVERLAY/${OVL_NAME}.dts"

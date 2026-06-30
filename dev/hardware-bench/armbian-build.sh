@@ -55,8 +55,8 @@ OVERLAY_STAGE="${USERPATCHES_SRC}/overlay"
 mkdir -p "${OVERLAY_STAGE}"
 cp "${HERE}/debian/pins.env"                                   "${OVERLAY_STAGE}/pins.env"
 cp "${HERE}/debian/timesync/chrony-prudent.conf"              "${OVERLAY_STAGE}/chrony-prudent.conf"
-cp "${USERPATCHES_SRC}/overlays/rk3528-rock-2a-enable-pcie-alwayson.dts" \
-	"${OVERLAY_STAGE}/rk3528-rock-2a-enable-pcie-alwayson.dts"
+cp "${USERPATCHES_SRC}/overlays/rk3528-rock-2a-m2-usb-rail.dts" \
+	"${OVERLAY_STAGE}/rk3528-rock-2a-m2-usb-rail.dts"
 
 # Mirror our config in as the submodule's userpatches (real dir, gitignored
 # there). --delete so removed files don't linger; exclude the symlink-from-an-

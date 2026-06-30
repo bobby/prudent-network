@@ -25,6 +25,12 @@ MESH_ENV=/etc/prudent-mesh/mesh.env
 find_morse_if() {
 	for n in /sys/class/net/wl*; do
 		[ -e "$n" ] || continue
+		# The AIC8800 owns wlan0; the morse HaLow iface is the MAC-named
+		# wlx<mac>. Skip wlan0 so a boot race where morse transiently grabs
+		# wlan0 (before the AIC8800 driver settles) isn't mistaken for the
+		# HaLow iface — that race brought the S1G mesh up on wlan0 and then the
+		# unit failed (status 255) when the iface was renamed out from under it.
+		[ "$(basename "$n")" = "wlan0" ] && continue
 		d=$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)" 2>/dev/null)
 		case "$d" in morse*) basename "$n"; return 0 ;; esac
 	done
