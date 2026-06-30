@@ -1,6 +1,6 @@
 # ADR-0078 — Group-transport primitive: MLS-keyed, tree-replicated group channel over the overlay
 
-**Status:** Proposed
+**Status:** Accepted (2026-06-30 — implementation underway, M3.1 wire envelope landed)
 **Date:** 2026-06-29
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** `MESH_ROUTING.md §4` (no-multicast boundary), `§12` (deferred — names MLS as the primitive); `ADMISSION.md` (group-scoped member messaging, v1.5); `PROTOCOLS.md` (MLS for group messaging; hybrid ciphersuite registry); ADR-0076 (QUIC carrier split: streams vs datagrams); ADR-0047 (per-member IID, no prefix routing); ADR-0075 (mid-session revocation/eviction); lessons **L13** (anti-entropy is push/pull, not flood), **L15** (cross-protocol identity binding), **L7** (size caps), **L18/L26** (determinism), domain-separation discipline; RFC 9420 (`research/rfc-9420-mls/`)
@@ -147,9 +147,29 @@ plus a *membership binding* to admission. Each layer is independently testable.
   plugs in via a custom `CipherSuiteProvider` with **no fork**. **Caveat carried to implementation:**
   `mls-rs` convenience APIs default to `MlsTime::now()` (`mls-rs-core/src/time.rs:69`), so the
   madsim-exercised path must use only the **explicit-time entry points** (`timestamp: Option<MlsTime>`,
-  `*_with_time` — confirmed on key-package generation `client.rs:451–527` and
-  `process_incoming_message_with_time`; verify the `CommitBuilder` path during the build). This is the
-  same discipline as the existing `Clock` trait; the determinism-check lane (ADR-0009) catches a leak.
+  `*_with_time`). This is the same discipline as the existing `Clock` trait; the determinism-check
+  lane (ADR-0009) catches a leak.
+
+  **Build-time check RESOLVED (2026-06-30 API spike, `mls-rs 0.55.2` / `mls-rs-core 0.27.0`).** Every
+  time-sensitive operation has an explicit-time entry point, and the `CommitBuilder` path — the one
+  open item — is confirmed: `CommitBuilder::commit_time(MlsTime) -> Self` then `.build()`
+  (`mls-rs/src/group/commit.rs`). Likewise `Group::process_incoming_message_with_time(msg, MlsTime)`,
+  `Client::create_group(..., timestamp: Option<MlsTime>)`, `Client::join_group(..., Option<MlsTime>)`,
+  and `Client::generate_key_package_message(..., timestamp: Option<MlsTime>)`. Build `MlsTime` with
+  `MlsTime::from_duration_since_epoch(Duration)` (no clock read). **The footgun confirmed in source:**
+  under the default `std` feature, the *bare* `Group::commit(ad)` (no time param at all) and
+  `Group::process_incoming_message(msg)` fall back to `MlsTime::now()` internally
+  (`commit.rs::commit_internal`, `message_processor.rs::validate_key_package` both `#[cfg(std)] = Some(now())`).
+  Mitigation, enforced in review: **ban the bare `commit()` / `process_incoming_message()` wrappers;
+  always route through `commit_builder().commit_time(t)` and `*_with_time`.** Belt-and-suspenders
+  option for the madsim lane: build `mls-rs` with `default-features = false` (drop `std`), which
+  `#[cfg]`-compiles `MlsTime::now()` out entirely — a compile-time determinism guarantee — then
+  re-enable `rfc_compliant` / `private_message` / `custom_proposal` explicitly and drop `rayon`
+  (parallel tree ops). Randomness is fully under control: `random_bytes` is the **sole** RNG sink in
+  protocol code (no stray `OsRng`/`getrandom` in `mls-rs`/`mls-rs-core` — `OsRng` lives only in the
+  unused `mls-rs-crypto-*` backends, which our custom `CipherSuiteProvider` replaces). In-memory
+  `GroupStateStorage`/`KeyPackageStorage`/`PreSharedKeyStorage` impls ship in
+  `mls_rs::storage_provider::in_memory` for tests.
 
 ## Consequences
 
@@ -167,9 +187,10 @@ plus a *membership binding* to admission. Each layer is independently testable.
 
 ## Open questions
 
-1. **MLS implementation — RESOLVED (2026-06-29):** `mls-rs` + a custom `CipherSuiteProvider` (RNG +
-   hybrid PQ ciphersuite + explicit `MlsTime`); see *Alternatives considered* for the spike evidence.
-   Remaining build-time check: confirm the `CommitBuilder` explicit-time entry point.
+1. **MLS implementation — RESOLVED (2026-06-29; build-time check closed 2026-06-30):** `mls-rs`
+   (`0.55.2`) + a custom `CipherSuiteProvider` (RNG + hybrid PQ ciphersuite + explicit `MlsTime`); see
+   *Alternatives considered* for the spike evidence. The `CommitBuilder::commit_time(MlsTime)` path is
+   confirmed, so no open build-time check remains.
 2. **PQ-MLS ciphersuite codepoint** in the `PROTOCOLS` registry (hybrid signing + KEM) — defines the
    `CipherSuite(u16)` value the custom `mls-rs` provider implements.
 3. **Relay privacy:** a tree-replication relay learns the (subtree slice of the) member set via
