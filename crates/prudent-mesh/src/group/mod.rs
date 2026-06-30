@@ -37,6 +37,7 @@
 //! compiles `MlsTime::now()` out entirely as a belt-and-suspenders guarantee.
 
 pub mod kem;
+pub mod provider;
 pub mod rng;
 pub mod signer;
 
