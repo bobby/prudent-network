@@ -36,6 +36,7 @@
 //! under the `std` feature. `default-features = false` on the mls-rs crates
 //! compiles `MlsTime::now()` out entirely as a belt-and-suspenders guarantee.
 
+pub mod channel;
 pub mod kem;
 pub mod provider;
 pub mod rng;
