@@ -363,6 +363,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
 
     emit(
         &mut s,
+        "inter_peer_frame_group_unhandled_total",
+        "Inbound GroupFrame frames (0x07, ADR-0078) accepted at the framing layer but dropped by the runner without being handed to the group engine (M3.1 wire-plumbing stage; engine + payload IPC land in M3.3). L11/L28 visibility on the receive-path silent drop.",
+        metrics.inter_peer_frame_group_unhandled_total(),
+    );
+    emit(
+        &mut s,
         "quic_endpoint_rebinds_total",
         "Successful local UDP socket rebinds (operator-driven path change; MESH_ROUTING §4.2 connection migration).",
         metrics.quic_endpoint_rebinds_total(),

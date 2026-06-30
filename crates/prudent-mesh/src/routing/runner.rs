@@ -2428,7 +2428,11 @@ async fn handle_frame(
             // runner as opaque `bytes`. The MLS group engine + local IPC
             // to the group-payload consumer (the cot-gateway) land in M3.3
             // (ADR-0078 §1/§2); until then a received group frame is
-            // accepted (visible via the received counter) and dropped.
+            // accepted (visible via the received counter) and dropped. Bump
+            // a dedicated drop counter (L11/L28) so the discard is an
+            // explicit signal, not inferred from `group_received` having no
+            // downstream effect.
+            metrics.inc_inter_peer_frame_group_unhandled();
             let _ = (bytes, from);
             Ok(())
         }

@@ -86,9 +86,16 @@ use super::error::QuicError;
 /// Hybrid (Ed25519 + ML-DSA) `RootAnnouncement` / `PeerAdvertisement`
 /// envelopes run ~2.4–3.3 KB; the AEM (`PinSketch` / `Negentropy`) and
 /// `RevocationMutation` bodies are bounded by their own protocol caps.
-/// 64 KiB is a generous ceiling that still bounds the per-stream
+/// This is a generous ceiling that still bounds the per-stream
 /// allocation a hostile peer can force in `read_to_end`.
-const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+///
+/// A framed control frame is one leading tag byte plus a body of at most
+/// [`prudent_core::routing::framing::MAX_FRAME_BODY_LEN`], so the read cap
+/// MUST be `MAX_FRAME_BODY_LEN + 1`. Setting it to `MAX_FRAME_BODY_LEN`
+/// alone is an off-by-one: a maximum-size frame (e.g. a 64 KiB-body
+/// `GroupFrame`) is sendable by `encode_*_frame` but `read_to_end` rejects
+/// it with `TooLong`, and that error tears down the whole peer inbound loop.
+const MAX_CONTROL_FRAME_BYTES: usize = prudent_core::routing::framing::MAX_FRAME_BODY_LEN + 1;
 
 /// Established inter-peer QUIC connection.
 ///

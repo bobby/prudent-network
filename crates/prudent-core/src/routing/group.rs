@@ -64,16 +64,37 @@ pub const GROUP_ID_LEN: usize = 32;
 /// under this bound.
 pub const MAX_GROUP_FRAME_PAYLOAD: usize = 64 * 1024;
 
-/// L7 cap on the `ciphertext` field (the MLS-AEAD output / handshake message).
-/// Left below [`MAX_GROUP_FRAME_PAYLOAD`] so the rest of the envelope (fixed
-/// fields + `member_set_ref`) always fits inside the frame body cap.
-pub const MAX_GROUP_CIPHERTEXT_LEN: usize = 60 * 1024;
+/// Byte budget reserved inside [`MAX_GROUP_FRAME_PAYLOAD`] for the dCBOR map
+/// structure that wraps the two variable-length fields: the map header, the
+/// seven keys, the fixed `group_id` / `epoch` / `sender_thumbprint` values, and
+/// the two byte-string length prefixes. Worst case is ~163 B; 1 KiB is a
+/// generous round number. The two variable sub-caps below sum to
+/// `MAX_GROUP_FRAME_PAYLOAD - GROUP_FRAME_ENVELOPE_OVERHEAD`, so a frame at the
+/// sub-cap boundary still encodes within (and decodes under)
+/// [`MAX_GROUP_FRAME_PAYLOAD`].
+pub const GROUP_FRAME_ENVELOPE_OVERHEAD: usize = 1024;
 
 /// L7 cap on the `member_set_ref` field. This is a *reference* to (or a
 /// subtree slice of) the member set — a hash/id or a short blinded list, not
 /// the full member roster — so a few KiB is generous (ADR-0078 §4, open
 /// question 3 on relay visibility).
 pub const MAX_MEMBER_SET_REF_LEN: usize = 4 * 1024;
+
+/// L7 cap on the `ciphertext` field (the MLS-AEAD output / handshake message).
+/// Derived so that `ciphertext` + `member_set_ref` + the envelope overhead can
+/// never exceed [`MAX_GROUP_FRAME_PAYLOAD`] — a frame whose two variable fields
+/// are both at their sub-cap still fits the frame body cap (and the AAD/decode
+/// path) rather than failing to encode.
+pub const MAX_GROUP_CIPHERTEXT_LEN: usize =
+    MAX_GROUP_FRAME_PAYLOAD - MAX_MEMBER_SET_REF_LEN - GROUP_FRAME_ENVELOPE_OVERHEAD;
+
+// Compile-time guarantee that the two variable sub-caps plus the reserved
+// envelope overhead exactly fill the per-frame payload cap — keeps the three
+// constants in lockstep if any is later retuned.
+const _: () = assert!(
+    MAX_GROUP_CIPHERTEXT_LEN + MAX_MEMBER_SET_REF_LEN + GROUP_FRAME_ENVELOPE_OVERHEAD
+        == MAX_GROUP_FRAME_PAYLOAD
+);
 
 /// L15 domain-separation tag for the [`GroupFrame`] authenticated-data
 /// binding (ADR-0078 §3). Versioned + NUL-terminated per the project layout.
@@ -267,6 +288,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn sub_cap_boundary_frame_fits_payload_cap() {
+        // A frame whose two variable fields are BOTH at their L7 sub-cap must
+        // still encode within MAX_GROUP_FRAME_PAYLOAD and survive a round-trip
+        // — i.e. the sub-caps leave real headroom for the envelope overhead, so
+        // a legitimately-sized frame is never sendable-but-unreceivable.
+        let mut gf = sample();
+        gf.member_set_ref = vec![0xAB; MAX_MEMBER_SET_REF_LEN];
+        gf.ciphertext = vec![0xCD; MAX_GROUP_CIPHERTEXT_LEN];
+        let bytes = gf.encode();
+        assert!(
+            bytes.len() <= MAX_GROUP_FRAME_PAYLOAD,
+            "sub-cap-boundary frame is {} B, exceeds payload cap {}",
+            bytes.len(),
+            MAX_GROUP_FRAME_PAYLOAD
+        );
+        let decoded = GroupFrame::decode(&bytes).expect("sub-cap-boundary frame must decode");
+        assert_eq!(decoded, gf);
     }
 
     #[test]

@@ -298,6 +298,14 @@ pub struct MeshMetrics {
     inter_peer_frame_aem_pinsketch_send_failed: AtomicU64,
     inter_peer_frame_aem_negentropy_send_failed: AtomicU64,
     inter_peer_frame_group_send_failed: AtomicU64,
+    /// L11 / L28: inbound `GroupFrame` frames that decoded at the framing
+    /// layer (so `inter_peer_frame_group_received` was bumped) but were then
+    /// dropped by the runner without being handed to the group engine —
+    /// currently every inbound group frame, until the MLS group engine +
+    /// payload IPC land in M3.3 (ADR-0078 §1/§2). A dedicated drop counter so
+    /// the discard is visible as a drop rather than inferred from
+    /// `group_received` having no downstream effect.
+    inter_peer_frame_group_unhandled: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -922,6 +930,14 @@ impl MeshMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// L11 / L28: bump once per inbound `GroupFrame` the runner accepts at
+    /// the framing layer but drops without handing to the group engine
+    /// (M3.1 wire-plumbing stage; the engine + payload IPC land in M3.3).
+    pub fn inc_inter_peer_frame_group_unhandled(&self) {
+        self.inter_peer_frame_group_unhandled
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_quic_endpoint_rebind(&self) {
         self.quic_endpoint_rebinds.fetch_add(1, Ordering::Relaxed);
     }
@@ -1180,6 +1196,10 @@ impl MeshMetrics {
             FrameKind::Group => &self.inter_peer_frame_group_send_failed,
         };
         counter.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_group_unhandled_total(&self) -> u64 {
+        self.inter_peer_frame_group_unhandled
+            .load(Ordering::Relaxed)
     }
     pub fn quic_endpoint_rebinds_total(&self) -> u64 {
         self.quic_endpoint_rebinds.load(Ordering::Relaxed)
