@@ -36,6 +36,8 @@
 //! under the `std` feature. `default-features = false` on the mls-rs crates
 //! compiles `MlsTime::now()` out entirely as a belt-and-suspenders guarantee.
 
+pub mod kem;
+pub mod rng;
 pub mod signer;
 
 /// Prudent's hybrid-PQ MLS ciphersuite codepoint.
