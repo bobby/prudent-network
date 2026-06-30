@@ -19,6 +19,8 @@ use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
+use prudent_core::identity::PubkeyThumbprint;
+use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
     RootAnnouncement, TreeCoordinate,
@@ -42,6 +44,7 @@ fn main() {
     write_positive_tree_coordinates(positive_dir);
     write_positive_root_announcements(positive_dir);
     write_positive_peer_advertisements(positive_dir);
+    write_positive_group_frames(positive_dir);
     write_negative_vectors(negative_dir);
 
     println!("\nGenerated routing conformance vectors under spec/vectors/routing/");
@@ -162,6 +165,43 @@ fn write_positive_peer_advertisements(dir: &Path) {
         };
         let bytes = env.encode().expect("encode envelope");
         write_bytes(dir, "peer-advertisement-gateway-001.cbor", &bytes);
+    }
+}
+
+/// ADR-0078 `GroupFrame` positive vectors. Three instances exercising:
+/// (1) empty member_set_ref + small ciphertext, (2) non-empty member_set_ref
+/// + mid-size ciphertext, (3) a `> u32` epoch + a large member_set_ref + an
+/// MLS-message-sized ciphertext. The MLS ciphertext is opaque to the wire
+/// type, so the bytes are deterministic fill — what's frozen is the envelope
+/// framing, not any keyed payload.
+fn write_positive_group_frames(dir: &Path) {
+    let frames = [
+        GroupFrame {
+            group_id: [0x6D; 32],
+            epoch: 0,
+            sender_thumbprint: PubkeyThumbprint([0xA0; 32]),
+            member_set_ref: vec![],
+            ciphertext: vec![0x99; 64],
+        },
+        GroupFrame {
+            group_id: [0x6E; 32],
+            epoch: 7,
+            sender_thumbprint: PubkeyThumbprint([0xA1; 32]),
+            member_set_ref: vec![0xC0, 0xFF, 0xEE],
+            ciphertext: vec![0x42; 512],
+        },
+        GroupFrame {
+            group_id: [0x6F; 32],
+            // 2^32: exercises a `uint` epoch that does not fit in u32.
+            epoch: 4_294_967_296,
+            sender_thumbprint: PubkeyThumbprint([0xA2; 32]),
+            member_set_ref: vec![0x01; 128],
+            ciphertext: vec![0x7F; 1500],
+        },
+    ];
+    for (i, f) in frames.iter().enumerate() {
+        let bytes = f.encode();
+        write_bytes(dir, &format!("group-frame-{:03}.cbor", i + 1), &bytes);
     }
 }
 
@@ -309,6 +349,26 @@ fn write_negative_vectors(dir: &Path) {
             "peer-advertisement-missing-is_gateway-001.cbor",
             &bytes,
         );
+    }
+
+    // ADR-0078: group-frame-wrong-type — a valid GroupFrame payload whose
+    // `type` discriminator is mislabelled. The decoder must reject with
+    // `WrongTypeDiscriminator { expected: "group_frame", .. }`.
+    {
+        let f = GroupFrame {
+            group_id: [0x6D; 32],
+            epoch: 1,
+            sender_thumbprint: PubkeyThumbprint([0xA0; 32]),
+            member_set_ref: vec![],
+            ciphertext: vec![0x99; 32],
+        };
+        let mut map = match CBOR::try_from_data(f.encode()).expect("decode").into_case() {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("not a map"),
+        };
+        map.insert("type", "not_a_group_frame".to_string());
+        let bytes = CBOR::from(map).to_cbor_data();
+        write_bytes(dir, "group-frame-wrong-type-001.cbor", &bytes);
     }
 }
 

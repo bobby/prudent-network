@@ -18,6 +18,7 @@ use prudent_conformance::{harness::assert_bytes_eq, load_vector};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::identity::derive_keyset_from_seed;
+use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
     RootAnnouncement, RoutingWireError, TreeCoordinate,
@@ -52,6 +53,46 @@ const PEER_ADVERTISEMENT_VECTORS: &[(&str, [u8; 32])] = &[
         [0xC0; 32],
     ),
 ];
+
+const GROUP_FRAME_VECTORS: &[&str] = &[
+    "routing/positive/group-frame-001.cbor",
+    "routing/positive/group-frame-002.cbor",
+    "routing/positive/group-frame-003.cbor",
+];
+
+/// ADR-0078 — each frozen `GroupFrame` fixture decodes through the production
+/// API and re-encodes byte-for-byte (L5). These are the Rust side of the
+/// two-implementation byte-equality gate for the group-channel envelope (the
+/// Go side is inherited debt until `reference-impl-go` exists).
+#[test]
+fn positive_group_frame_round_trips() {
+    for vector in GROUP_FRAME_VECTORS {
+        let bytes = load_vector(vector).expect("vector load");
+        let gf = GroupFrame::decode(&bytes).expect("decode GroupFrame");
+        let re = gf.encode();
+        assert_bytes_eq(&re, &bytes, vector);
+    }
+}
+
+/// ADR-0078 — a mislabelled `type` discriminator is rejected with the
+/// discriminated `WrongTypeDiscriminator` (the canonical-CBOR type field is
+/// defense-in-depth, never silently coerced).
+#[test]
+fn negative_group_frame_wrong_type_rejects() {
+    let bytes =
+        load_vector("routing/negative/group-frame-wrong-type-001.cbor").expect("vector load");
+    let err = GroupFrame::decode(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::WrongTypeDiscriminator {
+                expected: "group_frame",
+                ..
+            }
+        ),
+        "wrong discriminator: {err:?}",
+    );
+}
 
 #[test]
 fn positive_tree_coordinate_round_trips() {
