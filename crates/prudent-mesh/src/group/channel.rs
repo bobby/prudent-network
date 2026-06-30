@@ -248,6 +248,65 @@ mod tests {
         ));
     }
 
+    /// Forward secrecy / post-compromise security across churn (the headline
+    /// reason for MLS over a static PSK; composes with revocation, ADR-0075):
+    /// a member removed by a Commit cannot decrypt traffic in the resulting
+    /// epoch. Membership is driven on the raw groups; the final assertion goes
+    /// through `GroupChannel`.
+    #[test]
+    fn removed_member_cannot_decrypt_subsequent_epoch() {
+        let alice = build_client(b"alice-thumbprint-0001", [0x11; 32]).unwrap();
+        let bob = build_client(b"bob-thumbprint-0002", [0x22; 32]).unwrap();
+
+        let mut alice_group = alice
+            .create_group_with_id(
+                vec![0xCD; GROUP_ID_LEN],
+                ExtensionList::default(),
+                Default::default(),
+                Some(at(1000)),
+            )
+            .unwrap();
+        let bob_kp = bob
+            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
+            .unwrap();
+        let add = alice_group
+            .commit_builder()
+            .add_member(bob_kp)
+            .unwrap()
+            .commit_time(at(1001))
+            .build()
+            .unwrap();
+        alice_group.apply_pending_commit().unwrap();
+        let (mut bob_group, _) = bob
+            .join_group(None, &add.welcome_messages[0], Some(at(1001)))
+            .unwrap();
+
+        // Alice removes Bob (leaf index 1: alice created at 0, added bob at 1).
+        let remove = alice_group
+            .commit_builder()
+            .remove_member(1)
+            .unwrap()
+            .commit_time(at(1002))
+            .build()
+            .unwrap();
+        alice_group.apply_pending_commit().unwrap();
+        // Bob processes the commit that evicts him (he learns he's removed; his
+        // group can no longer derive the new epoch's keys).
+        let _ = bob_group.process_incoming_message_with_time(remove.commit_message, at(1002));
+
+        // Alice (now the sole member, advanced epoch) sends a message.
+        let mut alice_ch = GroupChannel::new(alice_group, PubkeyThumbprint([0x01; 32]));
+        let frame = alice_ch.encrypt(b"post-eviction secret", b"").unwrap();
+        assert_eq!(frame.epoch, 2, "epoch advanced past the Add (1) to the Remove (2)");
+
+        // The evicted Bob cannot decrypt it — FS/PCS holds.
+        let mut bob_ch = GroupChannel::new(bob_group, PubkeyThumbprint([0x02; 32]));
+        assert!(
+            bob_ch.decrypt(&frame, 1003).is_err(),
+            "an evicted member must not decrypt post-eviction traffic"
+        );
+    }
+
     #[test]
     fn envelope_carries_group_id_and_epoch() {
         let (mut alice, _bob) = two_member_group();
