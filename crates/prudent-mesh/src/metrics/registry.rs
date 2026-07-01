@@ -233,6 +233,17 @@ pub struct MeshMetrics {
     /// PROTOCOLS revocation budget).
     peer_revocation_evicted: AtomicU64,
 
+    /// M4.2b (L28 / `feedback_dedicated_failure_counters`): the
+    /// `revocation_poll_loop` failed to advance mid-session revocation
+    /// enforcement on a tick — either `RevocationPoller::tick` returned
+    /// an error (an un-fetchable / tamper-failing status bucket), a
+    /// `register_member` call was rejected (poller caps), or the
+    /// `admitted_members` lock was poisoned. Each is a silent-drop path
+    /// that would otherwise halt eviction with no operator signal: a
+    /// persistently-nonzero rate here means connected-but-revoked peers
+    /// are no longer being evicted. A healthy daemon holds this at 0.
+    revocation_poll_failed: AtomicU64,
+
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
     /// cert passed the L15 binding + delegation-signature check AND
@@ -847,6 +858,13 @@ impl MeshMetrics {
         self.peer_revocation_evicted.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// M4.2b (L28): bump once per `revocation_poll_loop` tick that could
+    /// not advance revocation enforcement (tick error, `register_member`
+    /// rejection, or a poisoned `admitted_members` lock).
+    pub fn inc_revocation_poll_failed(&self) {
+        self.revocation_poll_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
     /// `disconnect_peer` calls where no registered
     /// `quinn::Connection` was found for the peer. Sim path bumps
@@ -1130,6 +1148,11 @@ impl MeshMetrics {
     /// (mid-session revocation eviction).
     pub fn peer_revocation_evicted_total(&self) -> u64 {
         self.peer_revocation_evicted.load(Ordering::Relaxed)
+    }
+    /// M4.2b (L28): cumulative `revocation_poll_loop` ticks that failed
+    /// to advance revocation enforcement.
+    pub fn revocation_poll_failed_total(&self) -> u64 {
+        self.revocation_poll_failed.load(Ordering::Relaxed)
     }
     /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls.
     pub fn aem_peer_disconnected_total(&self) -> u64 {

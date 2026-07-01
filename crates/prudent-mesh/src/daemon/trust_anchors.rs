@@ -188,6 +188,31 @@ pub fn build_admission_verifier(
     match snapshot_path {
         Some(path) => {
             let snapshot = load_admission_snapshot(path)?;
+            // Restore the admits-nobody boot canary (deleted when the
+            // fail-closed stub warn moved to the `None` arm): a configured
+            // snapshot with NO seeded STH builds a verifier that fails every
+            // credential at the Rekor-inclusion step, so it admits NOBODY —
+            // exactly the silent failure the operator needs pointed at the
+            // seed file, not left to debug from a mesh that never converges.
+            // (A *stale* STH — observed_at older than the 24h nominal window —
+            // is the same admits-nobody outcome, but detecting it needs a
+            // clock this boot path doesn't take; the seeded `observed_at_ms`
+            // is logged below so an operator can eyeball freshness.)
+            match &snapshot.rekor_sth {
+                None => tracing::warn!(
+                    path = %path.display(),
+                    site_did = %site_root.site_did.as_str(),
+                    "build_admission_verifier: admission_snapshot has NO seeded STH — \
+                     every credential will fail Rekor-inclusion verification and the \
+                     verifier will admit NOBODY. Re-seed the snapshot with a fresh STH \
+                     (ADR-0080)."
+                ),
+                Some(sth) => tracing::info!(
+                    path = %path.display(),
+                    sth_observed_at_ms = sth.observed_at_ms,
+                    "build_admission_verifier: seeded STH loaded (admission active)"
+                ),
+            }
             // M4.2: the verifier's status provider re-reads the snapshot file
             // on every fetch, so an operator's out-of-band revocation (rewrite
             // the file) propagates to the admission gate — a revoked peer can

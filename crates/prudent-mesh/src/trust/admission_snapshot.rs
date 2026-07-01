@@ -151,6 +151,12 @@ pub enum AdmissionSnapshotError {
     #[error("read admission_snapshot file: {0}")]
     Io(#[from] std::io::Error),
 
+    /// The on-disk file exceeded [`MAX_ADMISSION_SNAPSHOT_BYTES`] before any
+    /// bytes were read into memory (L7: bound at the I/O boundary, not after
+    /// the whole file is already allocated).
+    #[error("admission_snapshot file is {got} bytes, exceeds cap {max}")]
+    FileTooLarge { got: u64, max: usize },
+
     /// dCBOR decode failed at the codec layer (oversize, structural, …).
     #[error("dcbor decode: {0}")]
     Codec(String),
@@ -355,9 +361,33 @@ impl AdmissionSnapshot {
     }
 
     /// Read + decode from disk. Bounded I/O (≤
-    /// [`MAX_ADMISSION_SNAPSHOT_BYTES`]); the daemon calls this at startup.
+    /// [`MAX_ADMISSION_SNAPSHOT_BYTES`]); the daemon calls this at startup AND
+    /// on every live-reload fetch/poll tick, so the cap must be enforced
+    /// *before* the whole file is slurped into memory — otherwise an oversized
+    /// file (misconfiguration, tooling bug, or a compromised provisioning
+    /// channel) is fully allocated on each call before `decode` rejects it.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, AdmissionSnapshotError> {
-        let bytes = std::fs::read(path.as_ref())?;
+        let path = path.as_ref();
+        let file = std::fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len > MAX_ADMISSION_SNAPSHOT_BYTES as u64 {
+            return Err(AdmissionSnapshotError::FileTooLarge {
+                got: len,
+                max: MAX_ADMISSION_SNAPSHOT_BYTES,
+            });
+        }
+        // Read at most cap+1 bytes so a file that grows between the metadata
+        // stat and the read (TOCTOU) still can't exceed the cap in memory.
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(len as usize);
+        file.take(MAX_ADMISSION_SNAPSHOT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_ADMISSION_SNAPSHOT_BYTES {
+            return Err(AdmissionSnapshotError::FileTooLarge {
+                got: bytes.len() as u64,
+                max: MAX_ADMISSION_SNAPSHOT_BYTES,
+            });
+        }
         Self::decode(&bytes)
     }
 
@@ -984,5 +1014,21 @@ pub(crate) mod test_support {
         verifier
             .verify(mk_input())
             .expect_err("live file revocation must reject without restart");
+    }
+
+    #[test]
+    fn load_from_file_rejects_oversized_file_without_slurping_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("oversized-snapshot.cbor");
+        // One byte past the cap: the size gate must reject before the whole
+        // file is read into memory (L7 at the I/O boundary).
+        std::fs::write(&path, vec![0u8; MAX_ADMISSION_SNAPSHOT_BYTES + 1]).expect("write");
+        match AdmissionSnapshot::load_from_file(&path) {
+            Err(AdmissionSnapshotError::FileTooLarge { got, max }) => {
+                assert_eq!(got, MAX_ADMISSION_SNAPSHOT_BYTES as u64 + 1);
+                assert_eq!(max, MAX_ADMISSION_SNAPSHOT_BYTES);
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
     }
 }

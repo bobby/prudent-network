@@ -61,15 +61,22 @@ pub fn intended_members<'a, I>(
 where
     I: IntoIterator<Item = (&'a PubkeyThumbprint, &'a ScopeSet)>,
 {
-    let members: BTreeSet<PubkeyThumbprint> = admitted
-        .into_iter()
-        .filter(|(_, caps)| caps.authorizes_group(group_id))
-        .map(|(thumb, _)| *thumb)
-        .collect();
-    if members.len() > MAX_GROUP_MEMBERS {
-        return Err(GroupMembershipError::TooManyMembers {
-            count: members.len(),
-        });
+    // Bound the work at the cap DURING iteration, not after: collecting the
+    // whole filtered iterator first would let an oversized `admitted` input pay
+    // full allocation before `TooManyMembers` fires (the "cap caller-controlled
+    // iteration" rule). We stop as soon as one authorized member past the cap
+    // appears.
+    let mut members: BTreeSet<PubkeyThumbprint> = BTreeSet::new();
+    for (thumb, caps) in admitted {
+        if !caps.authorizes_group(group_id) {
+            continue;
+        }
+        members.insert(*thumb);
+        if members.len() > MAX_GROUP_MEMBERS {
+            return Err(GroupMembershipError::TooManyMembers {
+                count: members.len(),
+            });
+        }
     }
     Ok(members)
 }
