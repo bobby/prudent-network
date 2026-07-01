@@ -66,7 +66,10 @@ use std::sync::Arc;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
 
-use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
+use prudent_admission::transparency::cache::{DISASTER_TTL_SECS, NOMINAL_TTL_SECS};
+use prudent_admission::transparency::{
+    CacheStats, LogId, MemorySTHCache, STHCache, STHError, STHLookup, SignedCheckpoint,
+};
 use prudent_admission::verifier::{
     InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider, StatusBucketProvider,
     StatusError, Verifier,
@@ -420,19 +423,21 @@ impl AdmissionSnapshot {
     /// Build a **functional** admission [`Verifier`] from this snapshot over
     /// the supplied `status_provider`, trusting exactly the one `site_root`.
     ///
-    /// The provider is either [`in_memory_status_provider`](Self::in_memory_status_provider)
-    /// (static) or [`build_file_status_provider`] (live, file-backed). Sharing
-    /// one `Arc<dyn StatusBucketProvider>` between this verifier and the
-    /// RevocationPoller (M4.2) makes them a single source of truth.
+    /// Both the `status_provider` and the `sth_cache` are supplied by the
+    /// caller — either the static in-memory forms
+    /// ([`in_memory_status_provider`](Self::in_memory_status_provider) +
+    /// [`in_memory_sth_cache`](Self::in_memory_sth_cache)) for tests, or the
+    /// live file-backed forms ([`build_file_status_provider`] +
+    /// [`build_file_sth_cache`]) for the daemon. The file-backed forms re-read
+    /// the snapshot file on every access, so an operator refreshing the file
+    /// (new revocations, a fresh STH) propagates to the running verifier
+    /// without a restart.
     ///
     /// **Every bucket is eagerly verified at load** (one `fetch` per bucket
     /// through `status_provider` — the exact L25 domain-separated
     /// `status_list_bucket_signing_input` check the verifier uses at admit
     /// time, reused not re-derived) so a tampered / foreign-signed / missing
-    /// bucket is fatal at boot, not deferred to first admit. The
-    /// [`MemorySTHCache`] is seeded from `rekor_sth` keyed by `log_id`,
-    /// **NOMINAL** — no disaster flip; the seeded STH obeys the 24h staleness
-    /// window.
+    /// bucket is fatal at boot, not deferred to first admit.
     ///
     /// Unlike the fail-closed stub, the returned verifier ADMITS a
     /// legitimately-issued member whose VC references a seeded bucket + STH.
@@ -440,6 +445,7 @@ impl AdmissionSnapshot {
         &self,
         site_root: &SiteRootPubkey,
         status_provider: Arc<dyn StatusBucketProvider>,
+        sth_cache: Arc<dyn STHCache>,
     ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
         // Eager fatal-on-boot verification via the provider. A file-backed
         // provider re-reads the live file here, so a bad seed is caught now.
@@ -452,6 +458,22 @@ impl AdmissionSnapshot {
                 })?;
         }
 
+        Ok(Arc::new(Verifier::new(
+            vec![site_root.to_trusted_root()],
+            status_provider,
+            sth_cache,
+            LogId(self.log_id),
+        )))
+    }
+
+    /// Build the static in-memory STH cache seeded from this snapshot's
+    /// `rekor_sth` (the M4.1 behaviour), keyed by `log_id`, **NOMINAL** (no
+    /// disaster flip; the seeded STH obeys the 24h staleness window). Suitable
+    /// for tests + any boot verifier that only needs the seed state. The daemon
+    /// prefers [`build_file_sth_cache`] (which re-reads the file live so an
+    /// operator's STH refresh resets the staleness window without a restart —
+    /// closing the ~24h admission cliff, #6).
+    pub fn in_memory_sth_cache(&self) -> Result<Arc<dyn STHCache>, AdmissionSnapshotError> {
         let sth_cache = MemorySTHCache::new();
         if let Some(sth) = &self.rekor_sth {
             sth_cache
@@ -467,13 +489,7 @@ impl AdmissionSnapshot {
                 )
                 .map_err(|e| AdmissionSnapshotError::Sth(format!("{e:?}")))?;
         }
-
-        Ok(Arc::new(Verifier::new(
-            vec![site_root.to_trusted_root()],
-            status_provider,
-            Arc::new(sth_cache) as Arc<dyn STHCache>,
-            LogId(self.log_id),
-        )))
+        Ok(Arc::new(sth_cache))
     }
 }
 
@@ -537,6 +553,112 @@ pub fn build_file_status_provider(
     let pinned = pinned_site_key(site_root)?;
     let raw = SnapshotFileStatusSource::new(snapshot_path.to_path_buf());
     Ok(Arc::new(SignedStatusProvider::new(raw, pinned)))
+}
+
+/// A [`STHCache`] that **re-reads the seeded snapshot file's `rekor_sth` on
+/// every lookup**, so an operator refreshing the STH (bumping `observed_at`)
+/// resets the staleness window WITHOUT a daemon restart — closing the ~24h
+/// admission cliff a static seeded STH would otherwise hit once it ages past
+/// the nominal TTL (#6). The symmetric STH counterpart of
+/// [`SnapshotFileStatusSource`].
+///
+/// **Read-only**: the snapshot file is the source of truth; [`advance`] is a
+/// no-op (out-of-band ingestion updates the file, and the verifier only calls
+/// `lookup`). A stale STH surfaces as [`STHLookup::Stale`] (admits nobody until
+/// the operator refreshes the file) rather than a silent accept — the honest
+/// fail-closed behaviour.
+///
+/// [`advance`]: STHCache::advance
+#[derive(Debug)]
+pub struct SnapshotFileSthCache {
+    path: PathBuf,
+    disaster_mode: std::sync::atomic::AtomicBool,
+}
+
+impl SnapshotFileSthCache {
+    /// Point the cache at the on-disk snapshot file.
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            disaster_mode: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn ttl_secs(&self) -> u64 {
+        if self
+            .disaster_mode
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            DISASTER_TTL_SECS
+        } else {
+            NOMINAL_TTL_SECS
+        }
+    }
+}
+
+impl STHCache for SnapshotFileSthCache {
+    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
+        // Re-read the file live so a refreshed STH resets the window.
+        let snapshot = match AdmissionSnapshot::load_from_file(&self.path) {
+            Ok(s) => s,
+            // Unreadable / malformed file → fail-closed (no admission), matching
+            // the empty-cache Missing semantics.
+            Err(_) => return STHLookup::Missing,
+        };
+        if log != &LogId(snapshot.log_id) {
+            return STHLookup::Missing;
+        }
+        let Some(sth) = &snapshot.rekor_sth else {
+            return STHLookup::Missing;
+        };
+        let observed_at = sth.observed_at_ms / 1_000;
+        // Saturating age (clock-skew lenient), mirroring `MemorySTHCache`.
+        let age = now_secs.saturating_sub(observed_at);
+        if age > self.ttl_secs() {
+            STHLookup::Stale
+        } else {
+            STHLookup::Fresh(SignedCheckpoint {
+                origin: "admission-snapshot".to_string(),
+                tree_size: sth.tree_size,
+                root_hash: sth.root_hash,
+                note_bytes: Vec::new(),
+                observed_at,
+            })
+        }
+    }
+
+    fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
+        // Read-only: the file is authoritative. The verifier never calls
+        // advance on the admission path; accept as a no-op so any consumer that
+        // does call it doesn't error.
+        Ok(())
+    }
+
+    fn cache_stats(&self) -> CacheStats {
+        let entries = AdmissionSnapshot::load_from_file(&self.path)
+            .ok()
+            .and_then(|s| s.rekor_sth.map(|_| 1usize))
+            .unwrap_or(0);
+        CacheStats {
+            entries,
+            disaster_mode: self
+                .disaster_mode
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn set_disaster_mode(&self, on: bool) {
+        self.disaster_mode
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Build a **live, file-backed** STH cache from the seeded snapshot at
+/// `snapshot_path` (via [`SnapshotFileSthCache`]). The daemon uses this instead
+/// of a static seeded [`MemorySTHCache`] so an operator's STH refresh resets the
+/// staleness window without a restart (#6).
+pub fn build_file_sth_cache(snapshot_path: &Path) -> Arc<dyn STHCache> {
+    Arc::new(SnapshotFileSthCache::new(snapshot_path.to_path_buf()))
 }
 
 // ------ Local extract helpers (the prudent-core variants are
@@ -853,8 +975,9 @@ pub(crate) mod test_support {
         let provider = snap
             .in_memory_status_provider(&site_root)
             .expect("provider builds");
+        let sth = snap.in_memory_sth_cache().expect("sth cache builds");
         let verifier = snap
-            .build_verifier(&site_root, provider)
+            .build_verifier(&site_root, provider, sth)
             .expect("functional verifier builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -888,7 +1011,10 @@ pub(crate) mod test_support {
         let provider = snap
             .in_memory_status_provider(&site_root)
             .expect("provider builds");
-        let verifier = snap.build_verifier(&site_root, provider).expect("builds");
+        let sth = snap.in_memory_sth_cache().expect("sth cache builds");
+        let verifier = snap
+            .build_verifier(&site_root, provider, sth)
+            .expect("builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
         let env = member_vc(&vc_id, &member, &issuer, caps, 10);
@@ -921,10 +1047,10 @@ pub(crate) mod test_support {
         // (BucketEnvelopeDecode); a valid-COSE-bad-sig tamper at the eager
         // verify inside build_verifier (BucketVerify).
         let site_root = site_root_of(&issuer);
-        let err = match snap
-            .in_memory_status_provider(&site_root)
-            .and_then(|p| snap.build_verifier(&site_root, p))
-        {
+        let err = match snap.in_memory_status_provider(&site_root).and_then(|p| {
+            let sth = snap.in_memory_sth_cache()?;
+            snap.build_verifier(&site_root, p, sth)
+        }) {
             Ok(_) => panic!("tampered bucket must be fatal at boot"),
             Err(e) => e,
         };
@@ -953,10 +1079,10 @@ pub(crate) mod test_support {
         snap.buckets[0].envelope_bytes = signed_bucket_envelope(&attacker, &[]);
 
         let site_root = site_root_of(&issuer);
-        let err = match snap
-            .in_memory_status_provider(&site_root)
-            .and_then(|p| snap.build_verifier(&site_root, p))
-        {
+        let err = match snap.in_memory_status_provider(&site_root).and_then(|p| {
+            let sth = snap.in_memory_sth_cache()?;
+            snap.build_verifier(&site_root, p, sth)
+        }) {
             Ok(_) => panic!("foreign-signed bucket must be rejected"),
             Err(e) => e,
         };
@@ -987,8 +1113,9 @@ pub(crate) mod test_support {
 
         let provider = build_file_status_provider(&path, &site_root).expect("file provider");
         let boot = snapshot_for(&issuer, &vc_id, &[]);
+        let sth = boot.in_memory_sth_cache().expect("sth cache builds");
         let verifier = boot
-            .build_verifier(&site_root, provider)
+            .build_verifier(&site_root, provider, sth)
             .expect("verifier builds over the live file");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -1014,6 +1141,59 @@ pub(crate) mod test_support {
         verifier
             .verify(mk_input())
             .expect_err("live file revocation must reject without restart");
+    }
+
+    /// #6: the file-backed STH cache reflects a LIVE STH refresh. A stale
+    /// seeded STH (observed_at past the nominal 24h window) makes the verifier
+    /// admit nobody — the admission cliff. Rewriting the snapshot file with a
+    /// fresh `observed_at` (operator refresh, no restart) resets the staleness
+    /// window and the SAME verifier admits again.
+    #[test]
+    fn file_sth_cache_reflects_refreshed_sth() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let vc_id = [0xA0u8; 16];
+        let site_root = site_root_of(&issuer);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("admission-snapshot.cbor");
+
+        // Seed a STALE STH: observed_at more than the nominal TTL before NOW_MS.
+        let stale_observed_ms = NOW_MS - (NOMINAL_TTL_SECS * 1_000) - 60_000;
+        let mut stale = snapshot_for(&issuer, &vc_id, &[]);
+        stale.rekor_sth.as_mut().unwrap().observed_at_ms = stale_observed_ms;
+        std::fs::write(&path, stale.encode()).expect("write stale");
+
+        let status = build_file_status_provider(&path, &site_root).expect("status provider");
+        let sth = build_file_sth_cache(&path);
+        let verifier = stale
+            .build_verifier(&site_root, status, sth)
+            .expect("verifier builds over the live file STH");
+
+        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+        let mk_input = || {
+            prudent_admission::verifier::VerifierInput::new(
+                member_vc(&vc_id, &member, &issuer, caps.clone(), 10),
+                Scope::admission("mesh.peer").expect("scope"),
+                NOW_MS,
+            )
+        };
+
+        // Stale STH → the verifier's Rekor-inclusion step fails → admits nobody
+        // (the cliff).
+        verifier
+            .verify(mk_input())
+            .expect_err("stale STH must reject (the admission cliff)");
+
+        // Operator refreshes the STH out-of-band: rewrite the file with a fresh
+        // observed_at (snapshot_for stamps observed_at_ms = NOW_MS). SAME
+        // verifier, NO restart.
+        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[]).encode()).expect("refresh");
+
+        // The live file STH is now fresh → admitted.
+        verifier
+            .verify(mk_input())
+            .expect("refreshed STH admits without a restart");
     }
 
     #[test]

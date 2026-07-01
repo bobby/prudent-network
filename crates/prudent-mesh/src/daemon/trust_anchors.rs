@@ -195,9 +195,11 @@ pub fn build_admission_verifier(
             // exactly the silent failure the operator needs pointed at the
             // seed file, not left to debug from a mesh that never converges.
             // (A *stale* STH — observed_at older than the 24h nominal window —
-            // is the same admits-nobody outcome, but detecting it needs a
-            // clock this boot path doesn't take; the seeded `observed_at_ms`
-            // is logged below so an operator can eyeball freshness.)
+            // is the same admits-nobody outcome, but is no longer a permanent
+            // boot cliff: #6's file-backed STH cache re-reads the file live, so
+            // an operator refreshing the snapshot's STH resets the window
+            // without a restart. The seeded `observed_at_ms` is logged below so
+            // an operator can eyeball freshness at boot.)
             match &snapshot.rekor_sth {
                 None => tracing::warn!(
                     path = %path.display(),
@@ -224,11 +226,17 @@ pub fn build_admission_verifier(
                         path: path.to_path_buf(),
                         source,
                     })?;
+            // #6: a LIVE file-backed STH cache — re-reads the snapshot's
+            // rekor_sth on every lookup, so an operator refreshing the STH
+            // (bumping observed_at) resets the staleness window without a
+            // restart. This is what turns the boot-time "stale STH admits
+            // nobody" cliff into a live, operator-refreshable window.
+            let sth_cache = crate::trust::admission_snapshot::build_file_sth_cache(path);
             // A bucket that fails site-signature verification (or a
             // structurally-broken envelope) is fatal at boot, path-attributed
             // so the operator's journald entry points at the seed file.
             snapshot
-                .build_verifier(site_root, provider)
+                .build_verifier(site_root, provider, sth_cache)
                 .map_err(|source| DaemonError::AdmissionSnapshotLoad {
                     path: path.to_path_buf(),
                     source,

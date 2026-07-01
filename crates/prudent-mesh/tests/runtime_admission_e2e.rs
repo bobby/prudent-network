@@ -69,8 +69,8 @@ use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 use prudent_mesh::trust::{
-    build_file_status_provider, AdmissionSnapshot, SiteRootPubkey, SnapshotBucket, SnapshotSth,
-    TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
+    build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, SiteRootPubkey,
+    SnapshotBucket, SnapshotSth, TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
 };
 use prudent_mesh::tun::NoOpTunDevice;
 use sha2::{Digest, Sha256};
@@ -911,6 +911,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         .build_verifier(
             &site_root,
             build_file_status_provider(&snap_path, &site_root).expect("A file provider"),
+            build_file_sth_cache(&snap_path),
         )
         .expect("A file-backed verifier");
 
