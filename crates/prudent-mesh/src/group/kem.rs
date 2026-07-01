@@ -149,7 +149,10 @@ impl HybridKem {
         h.finalize().to_vec()
     }
 
-    fn split_public<'a>(&self, pk: &'a HpkePublicKey) -> Result<(&'a [u8], &'a [u8]), HybridKemError> {
+    fn split_public<'a>(
+        &self,
+        pk: &'a HpkePublicKey,
+    ) -> Result<(&'a [u8], &'a [u8]), HybridKemError> {
         if pk.len() != PUBLIC_KEY_LEN {
             return Err(HybridKemError::Malformed {
                 what: "public key",
@@ -227,8 +230,7 @@ impl KemType for HybridKem {
         let (enc_m, mut ss_m) = mlkem768_encapsulate_deterministic(&ek, &m);
         debug_assert_eq!(enc_m.len(), MLKEM768_CT_LEN);
 
-        let shared_secret =
-            Self::combine(enc_x.as_bytes(), &*ss_x, pk_x, &enc_m, &ss_m, ek_bytes);
+        let shared_secret = Self::combine(enc_x.as_bytes(), &*ss_x, pk_x, &enc_m, &ss_m, ek_bytes);
         ss_x.zeroize();
         ss_m.zeroize();
 
@@ -278,8 +280,9 @@ impl KemType for HybridKem {
             .try_into()
             .expect("secret key length checked above");
         let dk = DecapsulationKey768::from_seed(mlkem_seed.into());
-        let mut ss_m =
-            Zeroizing::new(mlkem768_decapsulate(&dk, enc_m).map_err(|_| HybridKemError::MlKemDecap)?);
+        let mut ss_m = Zeroizing::new(
+            mlkem768_decapsulate(&dk, enc_m).map_err(|_| HybridKemError::MlKemDecap)?,
+        );
 
         let shared_secret = Self::combine(enc_x, &*ss_x, pk_x, enc_m, &*ss_m, ek_bytes);
         ss_x.zeroize();
@@ -309,7 +312,11 @@ mod tests {
         assert_eq!(res.shared_secret().len(), 32);
 
         let ss2 = k.decap(res.enc(), &sk, &pk).expect("decap");
-        assert_eq!(res.shared_secret(), &ss2[..], "encap/decap shared secrets must match");
+        assert_eq!(
+            res.shared_secret(),
+            &ss2[..],
+            "encap/decap shared secrets must match"
+        );
     }
 
     #[test]
@@ -343,7 +350,8 @@ mod tests {
     fn public_key_validate_accepts_generated_rejects_wrong_length() {
         let k = kem();
         let (_sk, pk) = k.generate().unwrap();
-        k.public_key_validate(&pk).expect("generated pk must validate");
+        k.public_key_validate(&pk)
+            .expect("generated pk must validate");
 
         // ML-KEM `new_from_slice` only checks length + structural decode (an
         // all-zero ek of the right length is a valid FIPS 203 encoding), so
@@ -351,7 +359,10 @@ mod tests {
         let wrong_len = HpkePublicKey::from(vec![0u8; PUBLIC_KEY_LEN - 1]);
         assert!(matches!(
             k.public_key_validate(&wrong_len),
-            Err(HybridKemError::Malformed { what: "public key", .. })
+            Err(HybridKemError::Malformed {
+                what: "public key",
+                ..
+            })
         ));
     }
 
@@ -362,7 +373,10 @@ mod tests {
         let res = k.encap(&pk).unwrap();
         assert!(matches!(
             k.encap(&HpkePublicKey::from(vec![0u8; 10])),
-            Err(HybridKemError::Malformed { what: "public key", .. })
+            Err(HybridKemError::Malformed {
+                what: "public key",
+                ..
+            })
         ));
         assert!(matches!(
             k.decap(&[0u8; 10], &sk, &pk),
@@ -370,7 +384,10 @@ mod tests {
         ));
         assert!(matches!(
             k.decap(res.enc(), &HpkeSecretKey::from(vec![0u8; 10]), &pk),
-            Err(HybridKemError::Malformed { what: "secret key", .. })
+            Err(HybridKemError::Malformed {
+                what: "secret key",
+                ..
+            })
         ));
     }
 }

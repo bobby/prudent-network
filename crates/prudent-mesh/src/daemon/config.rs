@@ -123,6 +123,15 @@ struct DaemonConfigRaw {
     #[serde(deserialize_with = "de_capped_path_vec")]
     member_vc_paths: Vec<PathBuf>,
 
+    /// Optional CBOR file: seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
+    /// (M4.1, ADR-0080). When set AND the `admission-trust` feature is on,
+    /// the daemon builds a **functional** verifier from it (status buckets +
+    /// STH + LogId) instead of the fail-closed stub. Absent → the daemon
+    /// keeps the fail-closed stub + boot warn (admits nobody). Ignored
+    /// entirely in non-`admission-trust` (TOFU) builds.
+    #[serde(default, deserialize_with = "de_capped_path")]
+    admission_snapshot_path: Option<PathBuf>,
+
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
     stats_socket: Option<PathBuf>,
@@ -169,6 +178,10 @@ pub struct DaemonConfig {
     pub site_root_pubkey_path: PathBuf,
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
+    /// Optional seeded admission snapshot (M4.1, ADR-0080) — the daemon's
+    /// functional-verifier provisioning source. Set from the raw config's
+    /// `admission_snapshot_path` TOML key.
+    pub admission_snapshot_path: Option<PathBuf>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
     /// ADR-0077: internet-gateway role — `true` when this node holds a
@@ -205,6 +218,7 @@ impl DaemonConfigRaw {
             site_root_pubkey_path: self.site_root_pubkey_path,
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
+            admission_snapshot_path: self.admission_snapshot_path,
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,

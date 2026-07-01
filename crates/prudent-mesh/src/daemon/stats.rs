@@ -216,9 +216,7 @@ fn lookup(name: &str, m: &MeshMetrics) -> Option<u64> {
         "inter_peer_frame_aem_negentropy_sent_total" => {
             m.inter_peer_frame_sent_total(FrameKind::AemNegentropy)
         }
-        "inter_peer_frame_group_unhandled_total" => {
-            m.inter_peer_frame_group_unhandled_total()
-        }
+        "inter_peer_frame_group_unhandled_total" => m.inter_peer_frame_group_unhandled_total(),
         "inter_peer_frame_decode_failed_total" => m.inter_peer_frame_decode_failed_total(),
         "inter_peer_frame_unknown_tag_total" => m.inter_peer_frame_unknown_tag_total(),
         // Election + AEM internals

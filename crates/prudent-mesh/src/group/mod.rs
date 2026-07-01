@@ -5,7 +5,7 @@
 //! group payloads, carried on the wire by the
 //! [`GroupFrame`](prudent_core::routing::group::GroupFrame) envelope (built in
 //! M3.1). MLS state machinery comes from **`mls-rs`** (awslabs); the crypto is
-//! supplied by a **custom hybrid-PQ [`CipherSuiteProvider`]** so the suite is
+//! supplied by a **custom hybrid-PQ `CipherSuiteProvider`** so the suite is
 //! Prudent's hybrid ML-KEM-768/X25519 + ML-DSA-44/Ed25519, not classical-only
 //! MLS.
 //!
@@ -17,7 +17,7 @@
 //! - **Reused** from `mls-rs-crypto-rustcrypto` (RNG-free, no `OsRng`
 //!   coupling): `aead::Aead` (AEAD), `kdf::Kdf` (HKDF-SHA256), `mac::Hash`
 //!   (SHA-256 + HMAC).
-//! - **Implemented here:** a hybrid [`KemType`] (X25519 + ML-KEM-768, via the
+//! - **Implemented here:** a hybrid `KemType` (X25519 + ML-KEM-768, via the
 //!   `mls-rs-crypto-hpke` `kem_combiner` over `prudent_core`'s ML-KEM
 //!   primitives) and the four signature methods (Ed25519 + ML-DSA-44 over
 //!   `prudent_core::crypto::hybrid`).
@@ -81,7 +81,8 @@ mod tests {
     fn mls_time_is_explicit_no_clock_read() {
         use core::time::Duration;
         let now_ms: u64 = 1_700_000_000_000;
-        let t = mls_rs_core::time::MlsTime::from_duration_since_epoch(Duration::from_millis(now_ms));
+        let t =
+            mls_rs_core::time::MlsTime::from_duration_since_epoch(Duration::from_millis(now_ms));
         assert_eq!(t.seconds_since_epoch(), now_ms / 1000);
     }
 }

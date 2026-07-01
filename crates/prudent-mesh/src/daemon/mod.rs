@@ -181,6 +181,19 @@ pub enum DaemonError {
         #[source]
         source: trust_anchors::MemberVcError,
     },
+    /// M4.1 (ADR-0080): reading/decoding the seeded admission snapshot
+    /// at `cfg.admission_snapshot_path` failed, or one of its status
+    /// buckets failed site-signature verification against the trusted
+    /// Site root. Per ADR-0068 §4 the daemon refuses to start — a
+    /// tampered / stale provisioning file is fatal at boot, not deferred
+    /// to first peer admission.
+    #[cfg(feature = "admission-trust")]
+    #[error("admission_snapshot at {path}: {source}")]
+    AdmissionSnapshotLoad {
+        path: std::path::PathBuf,
+        #[source]
+        source: crate::trust::AdmissionSnapshotError,
+    },
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
     /// [`crate::bootstrap::MAX_BOOTSTRAP_PEERS`]. Per
@@ -418,14 +431,17 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     let metrics = Arc::new(MeshMetrics::new());
 
-    // 3-D.3c.2: trust-mode selection is a Cargo-feature switch, not
-    // a runtime knob. With `admission-trust` ON the daemon publishes
-    // `TrustMode::AdmissionGated` carrying a `Verifier` seeded from
-    // the loaded Site root (verifier admits nothing in production
-    // yet — the in-process status + STH stubs are empty; see
-    // `trust_anchors::build_trust_mode` doc). Without the feature
-    // the daemon publishes `TrustMode::TofuOpen` (phase 1/2 posture).
-    let trust_mode = trust_anchors::build_trust_mode(&site_root);
+    // 3-D.3c.2 / M4.1 (ADR-0080): trust-mode selection is a Cargo-feature
+    // switch, not a runtime knob. With `admission-trust` ON the daemon
+    // publishes `TrustMode::AdmissionGated` carrying a `Verifier`. When
+    // `cfg.admission_snapshot_path` is set the verifier is FUNCTIONAL
+    // (seeded status buckets verified against the Site root + STH + real
+    // LogId → admits legitimately-issued members); absent, it is the
+    // fail-closed stub (admits nobody, with a boot warn). A snapshot that
+    // fails to load or whose bucket signatures don't verify is fatal at
+    // boot (ADR-0068 §4). Without the feature → `TrustMode::TofuOpen`.
+    let trust_mode =
+        trust_anchors::build_trust_mode(&site_root, cfg.admission_snapshot_path.as_deref())?;
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(

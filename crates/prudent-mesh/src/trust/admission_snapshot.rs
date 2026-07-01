@@ -1,0 +1,842 @@
+//! [`AdmissionSnapshot`] — on-disk seeded provisioning for a
+//! **functional** admission verifier (M4.1; ADR-0080).
+//!
+//! # Why this exists
+//!
+//! The in-workspace admission loop (admit / wrong-scope-reject /
+//! revocation-evict) is already proven end-to-end in
+//! `tests/runtime_admission_e2e.rs` — but those tests **inject** a
+//! pre-seeded `Verifier` into `PeerEndpoint::bind`. The daemon's *own*
+//! provisioning path (`trust_anchors::build_trust_mode` →
+//! `build_admission_verifier`) still builds the **fail-closed stub**: an
+//! empty `InMemoryStatusProvider`, an empty [`MemorySTHCache`], and an
+//! all-zero [`LogId`]. On real hardware that verifier admits **nobody**.
+//!
+//! `AdmissionSnapshot` closes that gap. It is the seeded "cold-start /
+//! partition floor" an operator installs at `cfg.admission_snapshot_path`;
+//! the daemon reads it at boot and builds a verifier that actually admits
+//! legitimately-issued members. See `spec/cddl/admission/admission-snapshot.cddl`.
+//!
+//! # Not an inter-node wire type
+//!
+//! This artifact is **node-local operator config** — it never crosses the
+//! network, so it is out of scope for the two-implementation byte-equality
+//! gate (same class as [`SiteRootPubkey`] and the bootstrap list). It gets a
+//! CDDL contract (L1) + round-trip / negative unit tests, but no
+//! cross-implementation `spec/vectors/`.
+//!
+//! # Trust model
+//!
+//! - **Status buckets ARE cryptographically verified** at load against the
+//!   trusted Site root, via the same L25 domain-separated
+//!   [`status_list_bucket_signing_input`](prudent_core::status_list::status_list_bucket_signing_input)
+//!   path the verifier uses at admit time — reused verbatim through
+//!   [`SignedStatusProvider`], never re-derived here (avoiding the
+//!   domain-separation-drift bug class). A tampered / foreign-signed bucket
+//!   is fatal at boot, not silently deferred to first admission.
+//! - **`log_id` + `sth` are trusted as local seed artifacts** (filesystem
+//!   permissions + the out-of-band install channel — the same trust class
+//!   as `site-root.cbor`). Real Rekor checkpoint-signature verification
+//!   against a `did:web`-discovered `RekorV2` log is M4.4.
+//!
+//! The seeded snapshot is the disaster-tolerant **floor**; the **online
+//! freshness layer** (periodic refresh of the STH + revoked set) is the
+//! `RevocationPoller` (M4.2). A seeded STH older than the NOMINAL 24h
+//! staleness window fails-closed by design until the poller refreshes it —
+//! we deliberately do NOT flip [`STHCache::set_disaster_mode`] here.
+//!
+//! # Feature gate
+//!
+//! Gated on `admission-trust` (the module references `prudent-admission`
+//! verifier/transparency types). The daemon's non-admission build publishes
+//! `TrustMode::TofuOpen` and never reads a snapshot.
+//!
+//! # Discipline
+//!
+//! - **L1** — CDDL before types (`admission-snapshot.cddl`).
+//! - **L3** — explicit `ByteString` at every byte-string field.
+//! - **L7** — decode-time caps on the file, the bucket count, each bucket
+//!   URL, and each envelope; every field a discriminated error variant.
+//! - **L15** — the verifier this builds enforces the cross-protocol binding;
+//!   we only provision its inputs.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use dcbor::{ByteString, CBORCase, Map, CBOR};
+
+use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
+use prudent_admission::verifier::{
+    InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider, Verifier,
+};
+use prudent_core::codec::cbor::decode_with_limit;
+use prudent_core::codec::cose_sign1::{CoseSign1Error, Ed25519Envelope};
+
+use super::site_root::SiteRootPubkey;
+
+/// Format version. `decode` rejects any other value hard — dCBOR
+/// strict-subset does not grant serde-style unknown-field tolerance, so
+/// versions are explicit (matches [`SiteRootPubkey`]).
+pub const ADMISSION_SNAPSHOT_VERSION: u8 = 1;
+
+/// The only valid `type` discriminator.
+pub const ADMISSION_SNAPSHOT_TYPE: &str = "admission_snapshot";
+
+/// L7 cap on the whole on-disk encoded snapshot. 64 buckets × ~96 KiB +
+/// framing fits under 8 MiB.
+pub const MAX_ADMISSION_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+/// L7 cap on the number of seeded buckets. A single-Site bench deployment
+/// needs a handful; 64 is generous while bounding the allocator.
+pub const MAX_SNAPSHOT_BUCKETS: usize = 64;
+
+/// L7 cap on each bucket URL (matches / exceeds the VC's
+/// `status_list_ref.url` cap so a legitimate URL always fits).
+pub const MAX_SNAPSHOT_BUCKET_URL_LEN: usize = 512;
+
+/// L7 cap on each embedded `Ed25519Envelope`. The bucket payload is bounded
+/// by `MAX_BUCKET_PAYLOAD` (64 KiB); 96 KiB leaves COSE framing + the
+/// 64-byte signature headroom.
+pub const MAX_BUCKET_ENVELOPE_BYTES: usize = 96 * 1024;
+
+/// One seeded status-list bucket: the URL the member VCs reference, plus the
+/// Site-signed `Ed25519Envelope` (COSE_Sign1) bytes wrapping the bucket.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotBucket {
+    /// Bucket URL — MUST match `status_list_ref.url` in the admitted VCs.
+    pub url: String,
+    /// COSE_Sign1 `Ed25519Envelope` bytes (verified against the Site root
+    /// at [`AdmissionSnapshot::build_verifier`] time).
+    pub envelope_bytes: Vec<u8>,
+}
+
+/// Seeded Rekor Signed Tree Head. `root_hash` + `tree_size` must match the
+/// `sth_ref` inside each admitted VC's `transparency_proof`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotSth {
+    /// Number of leaves in the pinned log at capture time.
+    pub tree_size: u64,
+    /// Merkle root at capture time.
+    pub root_hash: [u8; 32],
+    /// Epoch ms the STH was fetched (drives the NOMINAL 24h window).
+    pub observed_at_ms: u64,
+}
+
+/// On-disk seeded admission snapshot. See module docs + the CDDL contract.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmissionSnapshot {
+    /// Format version (currently [`ADMISSION_SNAPSHOT_VERSION`]).
+    pub version: u8,
+    /// SHA-256 of the pinned Rekor log's public key. Becomes the verifier's
+    /// [`LogId`] — this is what resolves the fail-closed stub's all-zero
+    /// LogId for the seeded path.
+    pub log_id: [u8; 32],
+    /// Epoch ms the snapshot was captured (operator visibility).
+    pub captured_at_ms: u64,
+    /// Seeded status-list buckets (L7-capped at [`MAX_SNAPSHOT_BUCKETS`]).
+    pub buckets: Vec<SnapshotBucket>,
+    /// Seeded Rekor STH. `None` seeds an empty STH cache — the verifier's
+    /// Rekor step then fails-closed on every credential (no admission).
+    pub rekor_sth: Option<SnapshotSth>,
+}
+
+/// Discriminated errors for the [`AdmissionSnapshot`] decode + provisioning
+/// path (L11 — every failure mode is its own variant).
+#[derive(Debug, thiserror::Error)]
+pub enum AdmissionSnapshotError {
+    /// File I/O failure from [`AdmissionSnapshot::load_from_file`].
+    #[error("read admission_snapshot file: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// dCBOR decode failed at the codec layer (oversize, structural, …).
+    #[error("dcbor decode: {0}")]
+    Codec(String),
+
+    /// Decoded CBOR shape didn't match the expected map / field layout.
+    #[error("structural decode error: {0}")]
+    Structural(String),
+
+    /// Format version is not [`ADMISSION_SNAPSHOT_VERSION`].
+    #[error("unsupported version: got {got}, expected {expected}")]
+    UnsupportedVersion { got: u64, expected: u8 },
+
+    /// `type` discriminator was not [`ADMISSION_SNAPSHOT_TYPE`].
+    #[error("type field must be `{ADMISSION_SNAPSHOT_TYPE}`, got `{0}`")]
+    WrongType(String),
+
+    /// A required map field was missing.
+    #[error("missing field `{0}`")]
+    MissingField(&'static str),
+
+    /// A fixed-length byte-string field had the wrong length.
+    #[error("field `{field}` has wrong length: got {got}, expected {expected}")]
+    WrongLength {
+        field: &'static str,
+        got: usize,
+        expected: usize,
+    },
+
+    /// The `buckets` array exceeded [`MAX_SNAPSHOT_BUCKETS`] (L7).
+    #[error("buckets list has {got} entries, exceeds cap {max}")]
+    TooManyBuckets { got: usize, max: usize },
+
+    /// A bucket URL exceeded [`MAX_SNAPSHOT_BUCKET_URL_LEN`] (L7).
+    #[error("bucket url length {got} exceeds cap {max}")]
+    BucketUrlTooLong { got: usize, max: usize },
+
+    /// A bucket envelope exceeded [`MAX_BUCKET_ENVELOPE_BYTES`] (L7).
+    #[error("bucket envelope length {got} exceeds cap {max}")]
+    BucketEnvelopeTooLong { got: usize, max: usize },
+
+    /// The Site root's Ed25519 pubkey bytes were not a valid point.
+    #[error("site root ed25519 key is not a valid verifying key")]
+    SiteRootKeyInvalid,
+
+    /// A bucket's `Ed25519Envelope` bytes failed structural COSE decode.
+    #[error("bucket `{url}` envelope decode: {source}")]
+    BucketEnvelopeDecode { url: String, source: CoseSign1Error },
+
+    /// A bucket failed site-signature verification against the trusted Site
+    /// root (tampered / foreign-signed seed) — fatal at boot.
+    #[error("bucket `{url}` failed site-signature verification: {reason}")]
+    BucketVerify { url: String, reason: String },
+
+    /// Seeding the STH cache failed (non-monotonic advance — cannot happen
+    /// on a freshly-constructed cache, so this is a regression guard).
+    #[error("seed STH cache: {0}")]
+    Sth(String),
+}
+
+impl AdmissionSnapshot {
+    /// Encode to canonical dCBOR bytes (L3 — explicit `ByteString` at every
+    /// byte-string field).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut m = Map::new();
+        m.insert("v", self.version as u64);
+        m.insert("type", ADMISSION_SNAPSHOT_TYPE.to_string());
+        m.insert("captured_at", self.captured_at_ms);
+        m.insert("log_id", ByteString::from(self.log_id.as_slice()));
+
+        let entries: Vec<CBOR> = self
+            .buckets
+            .iter()
+            .map(|b| {
+                let mut em = Map::new();
+                em.insert("url", b.url.clone());
+                em.insert("envelope", ByteString::from(b.envelope_bytes.as_slice()));
+                CBOR::from(em)
+            })
+            .collect();
+        m.insert("buckets", entries);
+
+        if let Some(sth) = &self.rekor_sth {
+            let mut sm = Map::new();
+            sm.insert("tree_size", sth.tree_size);
+            sm.insert("root_hash", ByteString::from(sth.root_hash.as_slice()));
+            sm.insert("observed_at", sth.observed_at_ms);
+            m.insert("sth", CBOR::from(sm));
+        }
+
+        let cbor: CBOR = m.into();
+        cbor.to_cbor_data()
+    }
+
+    /// Decode from dCBOR bytes. Enforces the body cap, the version pin, the
+    /// `type` discriminator, and every per-field L7 cap (L7 at decode time,
+    /// not after).
+    pub fn decode(bytes: &[u8]) -> Result<Self, AdmissionSnapshotError> {
+        let cbor = decode_with_limit(bytes, MAX_ADMISSION_SNAPSHOT_BYTES)
+            .map_err(|e| AdmissionSnapshotError::Codec(e.to_string()))?;
+        let map = match cbor.into_case() {
+            CBORCase::Map(m) => m,
+            _ => {
+                return Err(AdmissionSnapshotError::Structural(
+                    "expected top-level map".into(),
+                ))
+            }
+        };
+
+        let version = extract_u64(&map, "v")?;
+        if version != ADMISSION_SNAPSHOT_VERSION as u64 {
+            return Err(AdmissionSnapshotError::UnsupportedVersion {
+                got: version,
+                expected: ADMISSION_SNAPSHOT_VERSION,
+            });
+        }
+
+        let ty = extract_string(&map, "type")?;
+        if ty != ADMISSION_SNAPSHOT_TYPE {
+            return Err(AdmissionSnapshotError::WrongType(ty));
+        }
+
+        let captured_at_ms = extract_u64(&map, "captured_at")?;
+        let log_id = extract_bytes32(&map, "log_id")?;
+
+        let buckets_cbor = map
+            .get::<&str, CBOR>("buckets")
+            .ok_or(AdmissionSnapshotError::MissingField("buckets"))?;
+        let buckets_arr = match buckets_cbor.into_case() {
+            CBORCase::Array(a) => a,
+            _ => {
+                return Err(AdmissionSnapshotError::Structural(
+                    "buckets field is not an array".into(),
+                ))
+            }
+        };
+        if buckets_arr.len() > MAX_SNAPSHOT_BUCKETS {
+            return Err(AdmissionSnapshotError::TooManyBuckets {
+                got: buckets_arr.len(),
+                max: MAX_SNAPSHOT_BUCKETS,
+            });
+        }
+
+        let mut buckets = Vec::with_capacity(buckets_arr.len());
+        for entry_cbor in buckets_arr {
+            let entry_map = match entry_cbor.into_case() {
+                CBORCase::Map(m) => m,
+                _ => {
+                    return Err(AdmissionSnapshotError::Structural(
+                        "bucket entry is not a map".into(),
+                    ))
+                }
+            };
+            let url = extract_string(&entry_map, "url")?;
+            if url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
+                return Err(AdmissionSnapshotError::BucketUrlTooLong {
+                    got: url.len(),
+                    max: MAX_SNAPSHOT_BUCKET_URL_LEN,
+                });
+            }
+            let envelope_bytes = extract_bytes(&entry_map, "envelope")?;
+            if envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
+                return Err(AdmissionSnapshotError::BucketEnvelopeTooLong {
+                    got: envelope_bytes.len(),
+                    max: MAX_BUCKET_ENVELOPE_BYTES,
+                });
+            }
+            buckets.push(SnapshotBucket {
+                url,
+                envelope_bytes,
+            });
+        }
+
+        let rekor_sth = match map.get::<&str, CBOR>("sth") {
+            None => None,
+            Some(sth_cbor) => {
+                let sth_map = match sth_cbor.into_case() {
+                    CBORCase::Map(m) => m,
+                    _ => {
+                        return Err(AdmissionSnapshotError::Structural(
+                            "sth field is not a map".into(),
+                        ))
+                    }
+                };
+                let tree_size = extract_u64(&sth_map, "tree_size")?;
+                let root_hash = extract_bytes32(&sth_map, "root_hash")?;
+                let observed_at_ms = extract_u64(&sth_map, "observed_at")?;
+                Some(SnapshotSth {
+                    tree_size,
+                    root_hash,
+                    observed_at_ms,
+                })
+            }
+        };
+
+        Ok(Self {
+            version: ADMISSION_SNAPSHOT_VERSION,
+            log_id,
+            captured_at_ms,
+            buckets,
+            rekor_sth,
+        })
+    }
+
+    /// Read + decode from disk. Bounded I/O (≤
+    /// [`MAX_ADMISSION_SNAPSHOT_BYTES`]); the daemon calls this at startup.
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, AdmissionSnapshotError> {
+        let bytes = std::fs::read(path.as_ref())?;
+        Self::decode(&bytes)
+    }
+
+    /// Build a **functional** admission [`Verifier`] from this snapshot,
+    /// trusting exactly the one `site_root`.
+    ///
+    /// Seeding:
+    /// - a [`SignedStatusProvider`] over the embedded bucket envelopes,
+    ///   pinned to the Site root's Ed25519 key. **Every bucket is eagerly
+    ///   verified at load** (one `fetch` per bucket) so a tampered /
+    ///   foreign-signed seed is fatal at boot, not deferred to first admit.
+    /// - a [`MemorySTHCache`] seeded from `rekor_sth`, keyed by `log_id`.
+    ///   **NOMINAL** — no disaster flip; the seeded STH obeys the 24h
+    ///   staleness window and the poller (M4.2) refreshes it online.
+    ///
+    /// Unlike the fail-closed stub, the returned verifier ADMITS a
+    /// legitimately-issued member whose VC references a seeded bucket + STH.
+    pub fn build_verifier(
+        &self,
+        site_root: &SiteRootPubkey,
+    ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
+        let site_key = ed25519_dalek::VerifyingKey::from_bytes(&site_root.root_keyset.ed25519)
+            .map_err(|_| AdmissionSnapshotError::SiteRootKeyInvalid)?;
+        let mut pinned = HashMap::new();
+        pinned.insert(site_root.site_did.clone(), site_key);
+
+        let raw = InMemoryRawStatusProvider::new();
+        for b in &self.buckets {
+            let env = Ed25519Envelope::decode(&b.envelope_bytes).map_err(|source| {
+                AdmissionSnapshotError::BucketEnvelopeDecode {
+                    url: b.url.clone(),
+                    source,
+                }
+            })?;
+            raw.insert(b.url.clone(), env);
+        }
+        let signed = SignedStatusProvider::new(raw, pinned);
+
+        // Eager fatal-on-boot verification. `fetch` runs the exact L25
+        // domain-separated `status_list_bucket_signing_input` check the
+        // verifier uses at admit time — reused, never re-derived.
+        for b in &self.buckets {
+            signed
+                .fetch(&b.url)
+                .map_err(|e| AdmissionSnapshotError::BucketVerify {
+                    url: b.url.clone(),
+                    reason: e.to_string(),
+                })?;
+        }
+
+        let sth_cache = MemorySTHCache::new();
+        if let Some(sth) = &self.rekor_sth {
+            sth_cache
+                .advance(
+                    &LogId(self.log_id),
+                    SignedCheckpoint {
+                        origin: "admission-snapshot".to_string(),
+                        tree_size: sth.tree_size,
+                        root_hash: sth.root_hash,
+                        note_bytes: Vec::new(),
+                        observed_at: sth.observed_at_ms / 1_000,
+                    },
+                )
+                .map_err(|e| AdmissionSnapshotError::Sth(format!("{e:?}")))?;
+        }
+
+        Ok(Arc::new(Verifier::new(
+            vec![site_root.to_trusted_root()],
+            Arc::new(signed) as Arc<dyn StatusBucketProvider>,
+            Arc::new(sth_cache) as Arc<dyn STHCache>,
+            LogId(self.log_id),
+        )))
+    }
+}
+
+// ------ Local extract helpers (the prudent-core variants are
+// `pub(crate)`; site_root.rs sets the precedent of rolling our own). ------
+
+fn extract_u64(map: &Map, key: &'static str) -> Result<u64, AdmissionSnapshotError> {
+    map.extract::<&str, u64>(key)
+        .map_err(|e| match map.get::<&str, CBOR>(key) {
+            None => AdmissionSnapshotError::MissingField(key),
+            Some(_) => AdmissionSnapshotError::Structural(format!("field `{key}`: {e}")),
+        })
+}
+
+fn extract_string(map: &Map, key: &'static str) -> Result<String, AdmissionSnapshotError> {
+    map.extract::<&str, String>(key)
+        .map_err(|e| match map.get::<&str, CBOR>(key) {
+            None => AdmissionSnapshotError::MissingField(key),
+            Some(_) => AdmissionSnapshotError::Structural(format!("field `{key}`: {e}")),
+        })
+}
+
+fn extract_bytes(map: &Map, key: &'static str) -> Result<Vec<u8>, AdmissionSnapshotError> {
+    let bs =
+        map.extract::<&str, ByteString>(key)
+            .map_err(|e| match map.get::<&str, CBOR>(key) {
+                None => AdmissionSnapshotError::MissingField(key),
+                Some(_) => AdmissionSnapshotError::Structural(format!("field `{key}`: {e}")),
+            })?;
+    Ok(bs.data().to_vec())
+}
+
+fn extract_bytes32(map: &Map, key: &'static str) -> Result<[u8; 32], AdmissionSnapshotError> {
+    let bytes = extract_bytes(map, key)?;
+    if bytes.len() != 32 {
+        return Err(AdmissionSnapshotError::WrongLength {
+            field: key,
+            got: bytes.len(),
+            expected: 32,
+        });
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&bytes);
+    Ok(arr)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    use prudent_core::capability::{Scope, ScopeSet};
+    use prudent_core::codec::cose::HybridEnvelope44;
+    use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+    use prudent_core::crypto::hybrid::sign_hybrid_44;
+    use prudent_core::crypto::primitives::sign_ed25519;
+    use prudent_core::identity::{
+        derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle,
+    };
+    use prudent_core::status_list::{status_list_bucket_signing_input, StatusListBucket};
+    use sha2::{Digest, Sha256};
+
+    const LOG_BYTE: u8 = 0xCC;
+    const NOW_MS: u64 = 1_750_000_000_000;
+    const VALID_FROM: u64 = 1_700_000_000_000;
+    const VALID_UNTIL: u64 = 1_900_000_000_000;
+    const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
+
+    // ---- fixture parties (mirror runtime_admission_e2e.rs) ----
+
+    struct Party {
+        did: DidUri,
+        typed: KeySetTyped,
+        secret: SecretKeyBundle,
+        bytes: KeySetBytes,
+    }
+
+    impl Party {
+        fn from_seed(seed: u8, host: &str) -> Self {
+            let (typed, secret) = derive_keyset_from_seed([seed; 32]);
+            let bytes = KeySetBytes::from(&typed);
+            let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
+            Self {
+                did,
+                typed,
+                secret,
+                bytes,
+            }
+        }
+    }
+
+    fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update([0u8]);
+        h.update(data);
+        h.finalize().into()
+    }
+
+    fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
+        let bytes_needed = (size as usize).div_ceil(8);
+        let mut bits = vec![0u8; bytes_needed];
+        for idx in revoked {
+            let byte = (*idx / 8) as usize;
+            let bit = 7 - (*idx % 8) as u8;
+            bits[byte] |= 1 << bit;
+        }
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&bits).expect("encode");
+        enc.finish().expect("gzip finalise")
+    }
+
+    /// A Site-signed status bucket wrapped in the same `Ed25519Envelope`
+    /// the production signer emits — signed over the L25 domain-separated
+    /// `status_list_bucket_signing_input`.
+    fn signed_bucket_envelope(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
+        let bucket = StatusListBucket {
+            bucket: 0,
+            issuer_did: issuer.did.clone(),
+            size: 1024,
+            frozen: false,
+            issued_at: VALID_FROM,
+            bitstring: gzip_bitstring(1024, revoked),
+        };
+        let payload = bucket.encode_payload();
+        let digest = status_list_bucket_signing_input(&payload);
+        let signature = sign_ed25519(&issuer.secret.ed25519, &digest);
+        Ed25519Envelope { payload, signature }
+            .encode()
+            .expect("envelope encode")
+    }
+
+    fn member_vc(
+        vc_id: &[u8; 16],
+        subject: &Party,
+        issuer: &Party,
+        caps: ScopeSet,
+        bucket_index: u32,
+    ) -> HybridEnvelope44 {
+        let leaf = rfc6962_leaf(vc_id);
+        let proof = InclusionProof {
+            log_id: [LOG_BYTE; 32],
+            log_index: 0,
+            merkle_path: vec![],
+            sth_ref: SthRef {
+                tree_size: 1,
+                root_hash: leaf,
+                timestamp: NOW_MS,
+                sig: vec![],
+            },
+        };
+        let vc = MemberVC {
+            vc_id: *vc_id,
+            issuer: issuer.did.clone(),
+            subject_pubkey_thumbprint: subject.typed.thumbprint(),
+            subject_keys: subject.bytes.clone(),
+            capabilities: caps,
+            valid_from: VALID_FROM,
+            valid_until: VALID_UNTIL,
+            status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
+                .expect("URL within cap"),
+            transparency_proof: proof,
+        };
+        let payload = vc.encode_payload();
+        let digest = prudent_core::credentials::member_vc_signing_input(&payload);
+        let signature = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+        HybridEnvelope44 { payload, signature }
+    }
+
+    fn snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> AdmissionSnapshot {
+        AdmissionSnapshot {
+            version: ADMISSION_SNAPSHOT_VERSION,
+            log_id: [LOG_BYTE; 32],
+            captured_at_ms: NOW_MS,
+            buckets: vec![SnapshotBucket {
+                url: BUCKET_URL.to_string(),
+                envelope_bytes: signed_bucket_envelope(issuer, revoked),
+            }],
+            rekor_sth: Some(SnapshotSth {
+                tree_size: 1,
+                root_hash: rfc6962_leaf(vc_id),
+                observed_at_ms: NOW_MS,
+            }),
+        }
+    }
+
+    fn site_root_of(issuer: &Party) -> SiteRootPubkey {
+        SiteRootPubkey::new(issuer.did.clone(), issuer.bytes.clone())
+    }
+
+    /// One-call fixture reused across the crate's test modules
+    /// (`daemon::trust_anchors`, and later M4.2 / M4.3): a seeded snapshot
+    /// with one Site-signed bucket + matching STH, a legitimately-issued
+    /// `mesh.peer`-scoped member VC envelope, the Site root trust anchor,
+    /// and a `now_ms` inside the VC's validity window. The single source of
+    /// truth for "a snapshot that admits this member".
+    pub(crate) fn legit_member_setup() -> (AdmissionSnapshot, HybridEnvelope44, SiteRootPubkey, u64)
+    {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let vc_id = [0xA0u8; 16];
+        let snap = snapshot_for(&issuer, &vc_id, &[]);
+        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+        let env = member_vc(&vc_id, &member, &issuer, caps, 10);
+        (snap, env, site_root_of(&issuer), NOW_MS)
+    }
+
+    // ---- wire round-trip + negative decode ----
+
+    #[test]
+    fn round_trip_encode_decode_is_byte_identical() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        let bytes = snap.encode();
+        let decoded = AdmissionSnapshot::decode(&bytes).expect("decode");
+        assert_eq!(decoded, snap);
+        assert_eq!(
+            decoded.encode(),
+            bytes,
+            "dCBOR re-encode must be stable (L5)"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_wrong_type() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        // Rebuild the map with a mislabelled `type`.
+        let mut m = Map::new();
+        m.insert("v", snap.version as u64);
+        m.insert("type", "not_a_snapshot".to_string());
+        m.insert("captured_at", snap.captured_at_ms);
+        m.insert("log_id", ByteString::from(snap.log_id.as_slice()));
+        m.insert("buckets", Vec::<CBOR>::new());
+        let bytes = CBOR::from(m).to_cbor_data();
+        let err = AdmissionSnapshot::decode(&bytes).expect_err("must reject");
+        assert!(
+            matches!(err, AdmissionSnapshotError::WrongType(_)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_wrong_version() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        // Encode a map identical to the snapshot but with v=2 — decode must
+        // reject the unknown version hard (no serde-style tolerance).
+        let mut m = Map::new();
+        m.insert("v", 2u64);
+        m.insert("type", ADMISSION_SNAPSHOT_TYPE.to_string());
+        m.insert("captured_at", snap.captured_at_ms);
+        m.insert("log_id", ByteString::from(snap.log_id.as_slice()));
+        m.insert("buckets", Vec::<CBOR>::new());
+        let bytes = CBOR::from(m).to_cbor_data();
+        let err = AdmissionSnapshot::decode(&bytes).expect_err("must reject");
+        assert!(
+            matches!(
+                err,
+                AdmissionSnapshotError::UnsupportedVersion {
+                    got: 2,
+                    expected: 1
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_too_many_buckets() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let env = ByteString::from(signed_bucket_envelope(&issuer, &[]).as_slice());
+        let entries: Vec<CBOR> = (0..=MAX_SNAPSHOT_BUCKETS)
+            .map(|i| {
+                let mut em = Map::new();
+                em.insert("url", format!("https://issuer.example/status/{i}.cbor"));
+                em.insert("envelope", env.clone());
+                CBOR::from(em)
+            })
+            .collect();
+        let mut m = Map::new();
+        m.insert("v", 1u64);
+        m.insert("type", ADMISSION_SNAPSHOT_TYPE.to_string());
+        m.insert("captured_at", NOW_MS);
+        m.insert("log_id", ByteString::from([LOG_BYTE; 32].as_slice()));
+        m.insert("buckets", entries);
+        let bytes = CBOR::from(m).to_cbor_data();
+        let err = AdmissionSnapshot::decode(&bytes).expect_err("must reject");
+        assert!(
+            matches!(
+                err,
+                AdmissionSnapshotError::TooManyBuckets {
+                    got,
+                    max: MAX_SNAPSHOT_BUCKETS
+                } if got == MAX_SNAPSHOT_BUCKETS + 1
+            ),
+            "{err:?}"
+        );
+    }
+
+    // ---- the headline: the daemon's OWN provisioning admits ----
+
+    /// A verifier built from a seeded snapshot admits a legitimately-issued,
+    /// properly-scoped member — the gap the fail-closed stub leaves open.
+    #[test]
+    fn build_verifier_admits_legitimate_member() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let vc_id = [0xA0u8; 16];
+
+        let snap = snapshot_for(&issuer, &vc_id, &[]);
+        let verifier = snap
+            .build_verifier(&site_root_of(&issuer))
+            .expect("functional verifier builds");
+
+        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+        let env = member_vc(&vc_id, &member, &issuer, caps, 10);
+        let input = prudent_admission::verifier::VerifierInput::new(
+            env,
+            Scope::admission("mesh.peer").expect("scope"),
+            NOW_MS,
+        );
+        let claim = verifier
+            .verify(input)
+            .expect("legitimate member is admitted");
+        assert_eq!(claim.issuer, issuer.did);
+        assert_eq!(
+            claim.claim.subject_pubkey_thumbprint,
+            member.typed.thumbprint()
+        );
+    }
+
+    /// A revoked member (its bucket index bit set) is rejected — proves the
+    /// seeded status bucket is actually consulted, not bypassed.
+    #[test]
+    fn build_verifier_rejects_revoked_member() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let vc_id = [0xA0u8; 16];
+
+        // Bucket index 10 is the member's slot; mark it revoked.
+        let snap = snapshot_for(&issuer, &vc_id, &[10]);
+        let verifier = snap.build_verifier(&site_root_of(&issuer)).expect("builds");
+
+        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+        let env = member_vc(&vc_id, &member, &issuer, caps, 10);
+        let input = prudent_admission::verifier::VerifierInput::new(
+            env,
+            Scope::admission("mesh.peer").expect("scope"),
+            NOW_MS,
+        );
+        verifier
+            .verify(input)
+            .expect_err("revoked member must be rejected at the status step");
+    }
+
+    /// A tampered bucket envelope is fatal at BOOT (build_verifier), not
+    /// silently deferred to first admission.
+    #[test]
+    fn build_verifier_rejects_tampered_bucket_at_load() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let vc_id = [0xA0u8; 16];
+        let mut snap = snapshot_for(&issuer, &vc_id, &[]);
+
+        // Flip a byte inside the (already COSE-framed) envelope payload
+        // region so the site-signature no longer matches. Target a middle
+        // byte to stay inside the payload, not the CBOR framing.
+        let mid = snap.buckets[0].envelope_bytes.len() / 2;
+        snap.buckets[0].envelope_bytes[mid] ^= 0xFF;
+
+        // `expect_err` would require `Arc<Verifier>: Debug` (it isn't), so
+        // match explicitly.
+        let err = match snap.build_verifier(&site_root_of(&issuer)) {
+            Ok(_) => panic!("tampered bucket must be fatal at boot"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                AdmissionSnapshotError::BucketVerify { .. }
+                    | AdmissionSnapshotError::BucketEnvelopeDecode { .. }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A bucket signed by a DIFFERENT key than the trusted Site root is
+    /// rejected — the pinned-key check, not just integrity.
+    #[test]
+    fn build_verifier_rejects_foreign_signed_bucket() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let attacker = Party::from_seed(0x99, "issuer.snap.example"); // same DID, different keys
+        let vc_id = [0xA0u8; 16];
+
+        // Snapshot's bucket is signed by the attacker; site root is the real
+        // issuer. Same issuer_did in the bucket, but the signature won't
+        // verify under the pinned Site root key.
+        let mut snap = snapshot_for(&issuer, &vc_id, &[]);
+        snap.buckets[0].envelope_bytes = signed_bucket_envelope(&attacker, &[]);
+
+        let err = match snap.build_verifier(&site_root_of(&issuer)) {
+            Ok(_) => panic!("foreign-signed bucket must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, AdmissionSnapshotError::BucketVerify { .. }),
+            "{err:?}"
+        );
+    }
+}

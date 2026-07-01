@@ -413,9 +413,7 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
             RoutingFrame::AemNegentropy(body) => conn
                 .send_aem_negentropy(&body)
                 .map_err(DeliveryErrorSource::Quic),
-            RoutingFrame::Group(body) => {
-                conn.send_group(&body).map_err(DeliveryErrorSource::Quic)
-            }
+            RoutingFrame::Group(body) => conn.send_group(&body).map_err(DeliveryErrorSource::Quic),
         };
 
         send_result.map_err(|src| match src {
@@ -2114,25 +2112,45 @@ mod tests {
         let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
 
         // New peer => inserted.
-        assert!(merge_candidate(&mut eligible, cand(0x01, "[fd00::1]:16384"), self_thumb));
+        assert!(merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::1]:16384"),
+            self_thumb
+        ));
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[&one].addresses.len(), 1);
 
         // Same peer + same address => no-op.
-        assert!(!merge_candidate(&mut eligible, cand(0x01, "[fd00::1]:16384"), self_thumb));
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::1]:16384"),
+            self_thumb
+        ));
         assert_eq!(eligible[&one].addresses.len(), 1);
 
         // Same peer + new address => appended.
-        assert!(merge_candidate(&mut eligible, cand(0x01, "[fd00::2]:16384"), self_thumb));
+        assert!(merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::2]:16384"),
+            self_thumb
+        ));
         assert_eq!(eligible[&one].addresses.len(), 2);
 
         // Self => skipped.
-        assert!(!merge_candidate(&mut eligible, cand(0xaa, "[fd00::9]:16384"), self_thumb));
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0xaa, "[fd00::9]:16384"),
+            self_thumb
+        ));
         assert_eq!(eligible.len(), 1);
 
         // Per-peer address cap (L7).
         for i in 0..(crate::bootstrap::MAX_ADDRESSES_PER_PEER as u16 + 5) {
-            merge_candidate(&mut eligible, cand(0x01, &format!("[fd00::a{i:x}]:16384")), self_thumb);
+            merge_candidate(
+                &mut eligible,
+                cand(0x01, &format!("[fd00::a{i:x}]:16384")),
+                self_thumb,
+            );
         }
         assert_eq!(
             eligible[&one].addresses.len(),
@@ -2159,7 +2177,11 @@ mod tests {
         }
         assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
         // A further distinct peer is rejected at the cap.
-        assert!(!merge_candidate(&mut eligible, cand(0x7e, "[fd00::2]:1"), self_thumb));
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0x7e, "[fd00::2]:1"),
+            self_thumb
+        ));
         assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
     }
 

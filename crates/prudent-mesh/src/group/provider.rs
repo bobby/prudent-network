@@ -9,7 +9,7 @@
 //! (X25519+ML-KEM-768) and the signature scheme is our [`signer`] (Ed25519+
 //! ML-DSA-44); both draw any randomness from the injected [`GroupRng`].
 //! [`cipher_suite`](CipherSuiteProvider::cipher_suite) reports the private-use
-//! codepoint [`PRUDENT_HYBRID_MLS_CIPHERSUITE`](super::PRUDENT_HYBRID_MLS_CIPHERSUITE).
+//! codepoint [`PRUDENT_HYBRID_MLS_CIPHERSUITE`].
 //!
 //! The methods are sync: `mls-rs` is built without `--cfg mls_build_async`, so
 //! `maybe_async` erases the trait's `async fn` to `fn` and the delegated
@@ -378,7 +378,9 @@ mod tests {
         let p = cs();
         let key = vec![0x11u8; p.aead_key_size()];
         let nonce = vec![0x22u8; p.aead_nonce_size()];
-        let ct = p.aead_seal(&key, b"hello group", Some(b"aad"), &nonce).unwrap();
+        let ct = p
+            .aead_seal(&key, b"hello group", Some(b"aad"), &nonce)
+            .unwrap();
         let pt = p.aead_open(&key, &ct, Some(b"aad"), &nonce).unwrap();
         assert_eq!(&pt[..], b"hello group");
         // Wrong AAD must fail.
@@ -389,7 +391,9 @@ mod tests {
     fn hpke_seal_open_round_trips_through_hybrid_kem() {
         let p = cs();
         let (sk, pk) = p.kem_generate().unwrap();
-        let ct = p.hpke_seal(&pk, b"info", Some(b"aad"), b"secret payload").unwrap();
+        let ct = p
+            .hpke_seal(&pk, b"info", Some(b"aad"), b"secret payload")
+            .unwrap();
         let pt = p.hpke_open(&ct, &sk, &pk, b"info", Some(b"aad")).unwrap();
         assert_eq!(&pt[..], b"secret payload");
     }
@@ -401,7 +405,8 @@ mod tests {
         let pk2 = p.signature_key_derive_public(&sk).unwrap();
         assert_eq!(pk.as_bytes(), pk2.as_bytes());
         let sig = p.sign(&sk, b"transcript").unwrap();
-        p.verify(&pk, &sig, b"transcript").expect("valid signature verifies");
+        p.verify(&pk, &sig, b"transcript")
+            .expect("valid signature verifies");
         assert!(p.verify(&pk, &sig, b"different").is_err());
     }
 
@@ -423,7 +428,9 @@ mod tests {
         assert!(cp
             .cipher_suite_provider(CipherSuite::from(PRUDENT_HYBRID_MLS_CIPHERSUITE))
             .is_some());
-        assert!(cp.cipher_suite_provider(CipherSuite::CURVE25519_CHACHA).is_none());
+        assert!(cp
+            .cipher_suite_provider(CipherSuite::CURVE25519_CHACHA)
+            .is_none());
     }
 
     /// Regression: `mls-rs` calls `cipher_suite_provider` once per operation,

@@ -1,5 +1,5 @@
 //! `GroupChannel` — the bridge between an `mls-rs` group and the
-//! [`GroupFrame`](prudent_core::routing::group::GroupFrame) wire envelope
+//! [`GroupFrame`] wire envelope
 //! (ADR-0078, M3.3b).
 //!
 //! This is the stateful send/recv surface the rest of the mesh uses. On

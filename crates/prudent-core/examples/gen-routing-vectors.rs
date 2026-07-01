@@ -18,8 +18,8 @@ use std::path::Path;
 use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_core::identity::PubkeyThumbprint;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,

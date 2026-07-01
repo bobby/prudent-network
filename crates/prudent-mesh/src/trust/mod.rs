@@ -42,6 +42,8 @@ use prudent_core::capability::Scope;
 
 use thiserror::Error;
 
+#[cfg(feature = "admission-trust")]
+pub mod admission_snapshot;
 pub mod disaster;
 pub mod revocation;
 pub mod site_root;
@@ -49,6 +51,12 @@ pub mod vc_present;
 
 pub use site_root::{
     SiteRootError, SiteRootPubkey, MAX_SITE_ROOT_PUBKEY_BYTES, SITE_ROOT_PUBKEY_VERSION,
+};
+
+#[cfg(feature = "admission-trust")]
+pub use admission_snapshot::{
+    AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket, SnapshotSth,
+    ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES, MAX_SNAPSHOT_BUCKETS,
 };
 
 #[cfg(feature = "admission-trust")]

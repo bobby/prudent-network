@@ -32,7 +32,7 @@
 //! (the MLS signing identity carries only the two signing seeds, never the KEM
 //! secrets) and keeps the secret key 65 B instead of multi-KB expanded form.
 
-use ml_dsa::{B32, Keypair, MlDsa44, SigningKey};
+use ml_dsa::{Keypair, MlDsa44, SigningKey, B32};
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 use prudent_core::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44_bytes, HybridSignature44};
 use prudent_core::crypto::{ED25519_SIG_LEN, MLDSA44_SIG_LEN};
@@ -62,7 +62,9 @@ pub const GENERATE_SEED_LEN: usize = SEED_LEN + SEED_LEN;
 pub enum HybridSignerError {
     /// A serialized key / signature had the wrong total length or an
     /// unrecognized format-version byte.
-    #[error("hybrid signer: malformed {what}: expected {expected} bytes (v{FORMAT_V1}), got {actual}")]
+    #[error(
+        "hybrid signer: malformed {what}: expected {expected} bytes (v{FORMAT_V1}), got {actual}"
+    )]
     Malformed {
         what: &'static str,
         expected: usize,
@@ -109,10 +111,7 @@ pub fn derive_public(
 }
 
 /// Hybrid-sign `data`. The output is `0x01 ‖ ed25519_sig ‖ mldsa_sig`.
-pub fn sign(
-    secret_key: &SignatureSecretKey,
-    data: &[u8],
-) -> Result<Vec<u8>, HybridSignerError> {
+pub fn sign(secret_key: &SignatureSecretKey, data: &[u8]) -> Result<Vec<u8>, HybridSignerError> {
     let (ed_sk, ml_sk) = parse_secret_key(secret_key)?;
     let sig: HybridSignature44 = sign_hybrid_44(&ed_sk, &ml_sk, data);
 
@@ -270,7 +269,10 @@ mod tests {
         let bad = SignatureSecretKey::new(vec![0u8; 10]);
         assert!(matches!(
             derive_public(&bad),
-            Err(HybridSignerError::Malformed { what: "secret key", .. })
+            Err(HybridSignerError::Malformed {
+                what: "secret key",
+                ..
+            })
         ));
     }
 
@@ -282,12 +284,18 @@ mod tests {
         let bad_pk = SignaturePublicKey::new(vec![FORMAT_V1; 10]);
         assert!(matches!(
             verify(&bad_pk, &sig, b"x"),
-            Err(HybridSignerError::Malformed { what: "public key", .. })
+            Err(HybridSignerError::Malformed {
+                what: "public key",
+                ..
+            })
         ));
         // wrong-length signature
         assert!(matches!(
             verify(&pk, &[FORMAT_V1; 10], b"x"),
-            Err(HybridSignerError::Malformed { what: "signature", .. })
+            Err(HybridSignerError::Malformed {
+                what: "signature",
+                ..
+            })
         ));
     }
 }

@@ -185,9 +185,8 @@ impl GroupFrame {
         let sender_thumbprint = PubkeyThumbprint(
             extract_bytes32(&map, "sender_thumbprint").map_err(RoutingWireError::Credential)?,
         );
-        let member_set_ref =
-            extract_bytes_capped(&map, "member_set_ref", MAX_MEMBER_SET_REF_LEN)
-                .map_err(RoutingWireError::Credential)?;
+        let member_set_ref = extract_bytes_capped(&map, "member_set_ref", MAX_MEMBER_SET_REF_LEN)
+            .map_err(RoutingWireError::Credential)?;
         let ciphertext = extract_bytes_capped(&map, "ciphertext", MAX_GROUP_CIPHERTEXT_LEN)
             .map_err(RoutingWireError::Credential)?;
 
@@ -346,7 +345,10 @@ mod tests {
         expected.extend_from_slice(&sender.0);
         expected.extend_from_slice(&2u32.to_be_bytes());
         expected.extend_from_slice(&mref);
-        assert_eq!(aad, expected, "AAD layout drifted — a Go port would diverge");
+        assert_eq!(
+            aad, expected,
+            "AAD layout drifted — a Go port would diverge"
+        );
     }
 
     #[test]
@@ -385,8 +387,12 @@ mod tests {
         // Without per-field length prefixes, moving a byte from member_set_ref
         // into the (variable-length) tail of another field could collide.
         // group_id‖"" must differ from a shifted split.
-        let a = group_frame_authenticated_data(&[0x01; 32], 0, &PubkeyThumbprint([0x02; 32]), b"xy");
+        let a =
+            group_frame_authenticated_data(&[0x01; 32], 0, &PubkeyThumbprint([0x02; 32]), b"xy");
         let b = group_frame_authenticated_data(&[0x01; 32], 0, &PubkeyThumbprint([0x02; 32]), b"x");
-        assert_ne!(a, b, "length-prefix must distinguish member_set_ref lengths");
+        assert_ne!(
+            a, b,
+            "length-prefix must distinguish member_set_ref lengths"
+        );
     }
 }
