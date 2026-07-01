@@ -21,10 +21,13 @@
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::error::MlsError;
 use mls_rs::group::ReceivedMessage;
-use mls_rs::{Group, MlsMessage};
+use mls_rs::{Group, MlsMessage, WireFormat};
 use mls_rs_core::time::MlsTime;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_core::routing::group::{group_frame_authenticated_data, GroupFrame, GROUP_ID_LEN};
+use prudent_core::routing::group::{
+    group_frame_authenticated_data, GroupFrame, GROUP_ID_LEN, MAX_GROUP_CIPHERTEXT_LEN,
+    MAX_MEMBER_SET_REF_LEN,
+};
 use thiserror::Error;
 
 /// Errors from the group channel send/recv path (L11 discriminated).
@@ -50,6 +53,26 @@ pub enum GroupChannelError {
     /// or Proposal arrived on the application-payload path).
     #[error("group channel: expected an application message, got a control message")]
     NotApplicationMessage,
+    /// The `member_set_ref` exceeds the L7 sub-cap the receiver's
+    /// [`GroupFrame::decode`] enforces, so the frame would be built-but-
+    /// undeliverable. Rejected on the produce side (L7 producer/consumer parity)
+    /// rather than shipping a frame every receiver silently drops.
+    #[error(
+        "group channel: member_set_ref is {actual} bytes, exceeds cap {MAX_MEMBER_SET_REF_LEN}"
+    )]
+    MemberSetRefTooLong { actual: usize },
+    /// The MLS ciphertext exceeds the L7 sub-cap the receiver's
+    /// [`GroupFrame::decode`] enforces, so the frame would be built-but-
+    /// undeliverable (L7 producer/consumer parity).
+    #[error("group channel: ciphertext is {actual} bytes, exceeds cap {MAX_GROUP_CIPHERTEXT_LEN}")]
+    CiphertextTooLong { actual: usize },
+    /// The frame's cleartext `sender_thumbprint` does not match the identity in
+    /// the MLS-authenticated sender leaf credential (L15). This is the check
+    /// that stops one group member forging another member's identity: the AAD
+    /// binding alone only proves `frame == AAD`, both of which the sender
+    /// chooses — only the sender leaf is MLS-authenticated.
+    #[error("group channel: sender_thumbprint does not match the MLS-authenticated sender leaf")]
+    SenderIdentityMismatch,
 }
 
 impl From<MlsError> for GroupChannelError {
@@ -105,13 +128,31 @@ impl<C: MlsConfig> GroupChannel<C> {
         plaintext: &[u8],
         member_set_ref: &[u8],
     ) -> Result<GroupFrame, GroupChannelError> {
+        // L7 producer/consumer parity: enforce the same sub-caps the receiver's
+        // `GroupFrame::decode` enforces, so we never emit a frame that is
+        // legally-sized as a framing body yet silently dropped by every peer.
+        if member_set_ref.len() > MAX_MEMBER_SET_REF_LEN {
+            return Err(GroupChannelError::MemberSetRefTooLong {
+                actual: member_set_ref.len(),
+            });
+        }
+
         let group_id = self.group_id()?;
         let epoch = self.group.current_epoch();
-        let aad =
-            group_frame_authenticated_data(&group_id, epoch, &self.sender_thumbprint, member_set_ref);
+        let aad = group_frame_authenticated_data(
+            &group_id,
+            epoch,
+            &self.sender_thumbprint,
+            member_set_ref,
+        );
 
         let mls_msg = self.group.encrypt_application_message(plaintext, aad)?;
         let ciphertext = mls_msg.to_bytes()?;
+        if ciphertext.len() > MAX_GROUP_CIPHERTEXT_LEN {
+            return Err(GroupChannelError::CiphertextTooLong {
+                actual: ciphertext.len(),
+            });
+        }
 
         Ok(GroupFrame {
             group_id,
@@ -126,7 +167,8 @@ impl<C: MlsConfig> GroupChannel<C> {
     ///
     /// `now_ms` is the caller-supplied clock for the explicit-time MLS
     /// processor (L18/L26 — never `MlsTime::now()`). Verifies the reconstructed
-    /// AAD matches the MLS-authenticated data before returning the payload.
+    /// AAD matches the MLS-authenticated data **and** that the frame's claimed
+    /// sender is the MLS-authenticated sender leaf before returning the payload.
     pub fn decrypt(
         &mut self,
         frame: &GroupFrame,
@@ -136,6 +178,15 @@ impl<C: MlsConfig> GroupChannel<C> {
         let expected_aad = frame.authenticated_data();
 
         let mls_msg = MlsMessage::from_bytes(&frame.ciphertext)?;
+        // Application payloads are always `PrivateMessage`. Reject anything else
+        // (a Commit / Proposal / Welcome routed to the application path) BEFORE
+        // processing, so the error path is side-effect-free — otherwise a
+        // control message would advance group state (epoch / membership) as a
+        // side effect and only then return `NotApplicationMessage`. Processing
+        // control messages is the runner's dedicated path (M3.3c).
+        if mls_msg.wire_format() != WireFormat::PrivateMessage {
+            return Err(GroupChannelError::NotApplicationMessage);
+        }
         let received = self.group.process_incoming_message_with_time(
             mls_msg,
             MlsTime::from_duration_since_epoch(core::time::Duration::from_millis(now_ms)),
@@ -148,7 +199,25 @@ impl<C: MlsConfig> GroupChannel<C> {
                 if app.authenticated_data != expected_aad {
                     return Err(GroupChannelError::AadMismatch);
                 }
-                Ok(app.data().to_vec())
+                // L15: bind the frame's claimed `sender_thumbprint` to the
+                // MLS-authenticated sender leaf. The AAD check above only proves
+                // `frame.sender_thumbprint == AAD.sender_thumbprint`, both
+                // chosen by whoever sealed the message — so without this, any
+                // member could embed a *peer's* thumbprint in both and forge
+                // that peer's L15 identity. `app.sender_index` is the leaf MLS
+                // actually authenticated; its basic-credential identifier is the
+                // member's `pubkey_thumbprint`.
+                let authenticated_sender =
+                    self.group.member_at_index(app.sender_index).and_then(|m| {
+                        m.signing_identity
+                            .credential
+                            .as_basic()
+                            .map(|b| b.identifier().to_vec())
+                    });
+                match authenticated_sender {
+                    Some(id) if id == frame.sender_thumbprint.0 => Ok(app.data().to_vec()),
+                    _ => Err(GroupChannelError::SenderIdentityMismatch),
+                }
             }
             _ => Err(GroupChannelError::NotApplicationMessage),
         }
@@ -158,66 +227,37 @@ impl<C: MlsConfig> GroupChannel<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::group::session::{build_client, hybrid_cipher_suite};
-    use core::time::Duration;
-    use mls_rs::ExtensionList;
-    use mls_rs_core::time::MlsTime;
+    use crate::group::session::hybrid_cipher_suite;
+    use crate::group::session::test_support::{at, two_party_raw_groups};
+    use mls_rs::group::ReceivedMessage;
 
-    fn at(ms: u64) -> MlsTime {
-        MlsTime::from_duration_since_epoch(Duration::from_millis(ms))
-    }
+    // Leaf-credential identities == the L15 thumbprints the channels are wrapped
+    // with, so the sender-identity binding in `decrypt` resolves. (The raw
+    // MLS-credential bytes and the `PubkeyThumbprint` MUST be the same 32 bytes;
+    // this is exactly the invariant `GroupChannel::new` documents.)
+    const ALICE_THUMB: PubkeyThumbprint = PubkeyThumbprint([0x01; 32]);
+    const BOB_THUMB: PubkeyThumbprint = PubkeyThumbprint([0x02; 32]);
 
     /// Build a 2-member group and return (alice_channel, bob_channel), both
-    /// joined and at the same epoch. Group id is an explicit 32 bytes.
-    fn two_member_group() -> (
-        GroupChannel<impl MlsConfig>,
-        GroupChannel<impl MlsConfig>,
-    ) {
-        let alice = build_client(b"alice-thumbprint-0001", [0x11; 32]).unwrap();
-        let bob = build_client(b"bob-thumbprint-0002", [0x22; 32]).unwrap();
-
-        let group_id = vec![0xABu8; GROUP_ID_LEN];
-        let mut alice_group = alice
-            .create_group_with_id(
-                group_id,
-                ExtensionList::default(),
-                Default::default(),
-                Some(at(1000)),
-            )
-            .unwrap();
-        let bob_kp = bob
-            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
-            .unwrap();
-        let commit = alice_group
-            .commit_builder()
-            .add_member(bob_kp)
-            .unwrap()
-            .commit_time(at(1001))
-            .build()
-            .unwrap();
-        alice_group.apply_pending_commit().unwrap();
-        let (bob_group, _) = bob
-            .join_group(None, &commit.welcome_messages[0], Some(at(1001)))
-            .unwrap();
-
-        let alice_thumb = PubkeyThumbprint([0x01; 32]);
-        let bob_thumb = PubkeyThumbprint([0x02; 32]);
+    /// joined and at the same epoch. Group id is `[0xAB; 32]`.
+    fn two_member_channels() -> (GroupChannel<impl MlsConfig>, GroupChannel<impl MlsConfig>) {
+        let (alice_group, bob_group) = two_party_raw_groups(0xAB, &ALICE_THUMB.0, &BOB_THUMB.0);
         (
-            GroupChannel::new(alice_group, alice_thumb),
-            GroupChannel::new(bob_group, bob_thumb),
+            GroupChannel::new(alice_group, ALICE_THUMB),
+            GroupChannel::new(bob_group, BOB_THUMB),
         )
     }
 
     #[test]
     fn group_frame_round_trips_through_the_wire() {
-        let (mut alice, mut bob) = two_member_group();
+        let (mut alice, mut bob) = two_member_channels();
 
         let frame = alice.encrypt(b"situational awareness", b"").unwrap();
         // Prove the full envelope wire path: encode → decode → decrypt.
         let wire = frame.encode();
         let decoded = GroupFrame::decode(&wire).expect("GroupFrame decodes");
         assert_eq!(decoded.group_id, [0xAB; GROUP_ID_LEN]);
-        assert_eq!(decoded.sender_thumbprint, PubkeyThumbprint([0x01; 32]));
+        assert_eq!(decoded.sender_thumbprint, ALICE_THUMB);
 
         let plaintext = bob.decrypt(&decoded, 1002).unwrap();
         assert_eq!(plaintext, b"situational awareness");
@@ -225,7 +265,7 @@ mod tests {
 
     #[test]
     fn tampered_sender_thumbprint_is_rejected_by_aad_binding() {
-        let (mut alice, mut bob) = two_member_group();
+        let (mut alice, mut bob) = two_member_channels();
         let mut frame = alice.encrypt(b"x", b"").unwrap();
         // A relay rewrites the cleartext sender_thumbprint. The MLS ciphertext
         // is untouched, so it decrypts — but the reconstructed AAD differs from
@@ -239,13 +279,84 @@ mod tests {
 
     #[test]
     fn tampered_member_set_ref_is_rejected() {
-        let (mut alice, mut bob) = two_member_group();
+        let (mut alice, mut bob) = two_member_channels();
         let mut frame = alice.encrypt(b"x", b"orig-ref").unwrap();
         frame.member_set_ref = b"tampered".to_vec();
         assert!(matches!(
             bob.decrypt(&frame, 1002),
             Err(GroupChannelError::AadMismatch)
         ));
+    }
+
+    /// L15: a valid group member cannot forge a *peer's* identity. Bob wraps his
+    /// group but lies, stamping Alice's thumbprint into both the frame and the
+    /// AAD — so the AAD binding (frame == AAD, both attacker-chosen) is
+    /// satisfied. The MLS-authenticated sender leaf is still Bob's, so the
+    /// sender-identity binding rejects the forgery.
+    #[test]
+    fn member_cannot_forge_a_peers_sender_thumbprint() {
+        let (alice_group, bob_group) = two_party_raw_groups(0xAB, &ALICE_THUMB.0, &BOB_THUMB.0);
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+        // Bob wraps his own group under Alice's identity.
+        let mut bob_forging = GroupChannel::new(bob_group, ALICE_THUMB);
+
+        let forged = bob_forging.encrypt(b"i am alice", b"").unwrap();
+        assert_eq!(forged.sender_thumbprint, ALICE_THUMB, "frame claims Alice");
+
+        assert!(
+            matches!(
+                alice_ch.decrypt(&forged, 1002),
+                Err(GroupChannelError::SenderIdentityMismatch)
+            ),
+            "the MLS-authenticated sender leaf is Bob's — the forgery must be rejected"
+        );
+    }
+
+    /// L7 producer/consumer parity: `encrypt` rejects a `member_set_ref` past
+    /// the sub-cap the receiver's `GroupFrame::decode` enforces, rather than
+    /// emitting a frame every peer silently drops.
+    #[test]
+    fn encrypt_rejects_oversize_member_set_ref() {
+        let (mut alice, _bob) = two_member_channels();
+        let oversized = vec![0u8; MAX_MEMBER_SET_REF_LEN + 1];
+        assert!(matches!(
+            alice.encrypt(b"x", &oversized),
+            Err(GroupChannelError::MemberSetRefTooLong { actual })
+                if actual == MAX_MEMBER_SET_REF_LEN + 1
+        ));
+    }
+
+    /// A control message (a public Commit) routed to the application-payload
+    /// `decrypt` path is rejected WITHOUT mutating group state — the error path
+    /// is side-effect-free (the epoch must not advance).
+    #[test]
+    fn control_message_on_app_path_is_rejected_without_side_effects() {
+        let (mut alice_group, bob_group) = two_party_raw_groups(0xAB, &ALICE_THUMB.0, &BOB_THUMB.0);
+        // Alice builds (but does not apply) a Commit and hands its message bytes
+        // to Bob's application-decrypt path inside a GroupFrame.
+        let commit = alice_group
+            .commit_builder()
+            .commit_time(at(1002))
+            .build()
+            .unwrap();
+        let mut bob_ch = GroupChannel::new(bob_group, BOB_THUMB);
+        let epoch_before = bob_ch.epoch();
+        let frame = GroupFrame {
+            group_id: [0xAB; GROUP_ID_LEN],
+            epoch: epoch_before,
+            sender_thumbprint: ALICE_THUMB,
+            member_set_ref: Vec::new(),
+            ciphertext: commit.commit_message.to_bytes().unwrap(),
+        };
+        assert!(matches!(
+            bob_ch.decrypt(&frame, 1003),
+            Err(GroupChannelError::NotApplicationMessage)
+        ));
+        assert_eq!(
+            bob_ch.epoch(),
+            epoch_before,
+            "a control message on the app path must NOT advance Bob's epoch"
+        );
     }
 
     /// Forward secrecy / post-compromise security across churn (the headline
@@ -255,31 +366,8 @@ mod tests {
     /// through `GroupChannel`.
     #[test]
     fn removed_member_cannot_decrypt_subsequent_epoch() {
-        let alice = build_client(b"alice-thumbprint-0001", [0x11; 32]).unwrap();
-        let bob = build_client(b"bob-thumbprint-0002", [0x22; 32]).unwrap();
-
-        let mut alice_group = alice
-            .create_group_with_id(
-                vec![0xCD; GROUP_ID_LEN],
-                ExtensionList::default(),
-                Default::default(),
-                Some(at(1000)),
-            )
-            .unwrap();
-        let bob_kp = bob
-            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
-            .unwrap();
-        let add = alice_group
-            .commit_builder()
-            .add_member(bob_kp)
-            .unwrap()
-            .commit_time(at(1001))
-            .build()
-            .unwrap();
-        alice_group.apply_pending_commit().unwrap();
-        let (mut bob_group, _) = bob
-            .join_group(None, &add.welcome_messages[0], Some(at(1001)))
-            .unwrap();
+        let (mut alice_group, mut bob_group) =
+            two_party_raw_groups(0xCD, &ALICE_THUMB.0, &BOB_THUMB.0);
 
         // Alice removes Bob (leaf index 1: alice created at 0, added bob at 1).
         let remove = alice_group
@@ -290,17 +378,28 @@ mod tests {
             .build()
             .unwrap();
         alice_group.apply_pending_commit().unwrap();
-        // Bob processes the commit that evicts him (he learns he's removed; his
-        // group can no longer derive the new epoch's keys).
-        let _ = bob_group.process_incoming_message_with_time(remove.commit_message, at(1002));
+        // Bob processes the commit that evicts him. Assert it processes cleanly
+        // as a Commit, so the decrypt failure below is provably the eviction
+        // denying him the epoch-2 keys — not a silently-errored commit that left
+        // Bob stuck at epoch 1 (which would fail decrypt for the wrong reason).
+        let evicted = bob_group
+            .process_incoming_message_with_time(remove.commit_message, at(1002))
+            .expect("bob must process the eviction commit");
+        assert!(
+            matches!(evicted, ReceivedMessage::Commit(_)),
+            "bob's eviction must be delivered as a processed Commit, got {evicted:?}"
+        );
 
         // Alice (now the sole member, advanced epoch) sends a message.
-        let mut alice_ch = GroupChannel::new(alice_group, PubkeyThumbprint([0x01; 32]));
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
         let frame = alice_ch.encrypt(b"post-eviction secret", b"").unwrap();
-        assert_eq!(frame.epoch, 2, "epoch advanced past the Add (1) to the Remove (2)");
+        assert_eq!(
+            frame.epoch, 2,
+            "epoch advanced past the Add (1) to the Remove (2)"
+        );
 
         // The evicted Bob cannot decrypt it — FS/PCS holds.
-        let mut bob_ch = GroupChannel::new(bob_group, PubkeyThumbprint([0x02; 32]));
+        let mut bob_ch = GroupChannel::new(bob_group, BOB_THUMB);
         assert!(
             bob_ch.decrypt(&frame, 1003).is_err(),
             "an evicted member must not decrypt post-eviction traffic"
@@ -309,7 +408,7 @@ mod tests {
 
     #[test]
     fn envelope_carries_group_id_and_epoch() {
-        let (mut alice, _bob) = two_member_group();
+        let (mut alice, _bob) = two_member_channels();
         // After one Add commit the epoch is 1.
         assert_eq!(alice.epoch(), 1);
         let frame = alice.encrypt(b"x", b"").unwrap();

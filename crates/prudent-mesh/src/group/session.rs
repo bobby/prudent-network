@@ -60,36 +60,51 @@ pub fn build_client(
         .build())
 }
 
+/// Shared MLS test scaffolding for the whole `group` module (session +
+/// channel), so the two-party create/add/join ceremony and the explicit-time
+/// helper live in exactly one place instead of being copy-pasted per test file.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod test_support {
+    use super::build_client;
     use core::time::Duration;
-    use mls_rs::group::ReceivedMessage;
-    use mls_rs::ExtensionList;
+    use mls_rs::client_builder::MlsConfig;
+    use mls_rs::{ExtensionList, Group};
     use mls_rs_core::time::MlsTime;
+    use prudent_core::routing::group::GROUP_ID_LEN;
 
-    fn at(ms: u64) -> MlsTime {
+    /// Explicit `MlsTime` from a millisecond epoch — never `MlsTime::now()`
+    /// (L18/L26).
+    pub(crate) fn at(ms: u64) -> MlsTime {
         MlsTime::from_duration_since_epoch(Duration::from_millis(ms))
     }
 
-    /// Full two-party flow over the hybrid provider, explicit time throughout.
-    #[test]
-    fn two_party_group_round_trips_with_explicit_time() {
-        let alice = build_client(b"alice-thumbprint-0001", [0x11; 32]).unwrap();
-        let bob = build_client(b"bob-thumbprint-0002", [0x22; 32]).unwrap();
+    /// Build a two-member group (alice creates a group whose 32-byte id is
+    /// filled with `group_id_fill`, bob is added and joins) and return the two
+    /// raw groups at the common post-Add epoch (epoch 1).
+    ///
+    /// `alice_id` / `bob_id` are the members' leaf-credential identities — pass
+    /// each member's 32-byte `pubkey_thumbprint` bytes so the L15 sender-identity
+    /// binding in [`GroupChannel::decrypt`](crate::group::channel::GroupChannel::decrypt)
+    /// resolves against them.
+    pub(crate) fn two_party_raw_groups(
+        group_id_fill: u8,
+        alice_id: &[u8],
+        bob_id: &[u8],
+    ) -> (Group<impl MlsConfig>, Group<impl MlsConfig>) {
+        let alice = build_client(alice_id, [0x11; 32]).unwrap();
+        let bob = build_client(bob_id, [0x22; 32]).unwrap();
 
-        // Alice creates the group (explicit creation time).
         let mut alice_group = alice
-            .create_group(ExtensionList::default(), Default::default(), Some(at(1000)))
+            .create_group_with_id(
+                vec![group_id_fill; GROUP_ID_LEN],
+                ExtensionList::default(),
+                Default::default(),
+                Some(at(1000)),
+            )
             .unwrap();
-
-        // Bob publishes a key package (explicit timestamp, not now()).
         let bob_kp = bob
             .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
             .unwrap();
-
-        // Alice commits Bob's Add via the explicit-time CommitBuilder path
-        // (NOT the bare group.commit(), which would read MlsTime::now()).
         let commit = alice_group
             .commit_builder()
             .add_member(bob_kp)
@@ -98,11 +113,26 @@ mod tests {
             .build()
             .unwrap();
         alice_group.apply_pending_commit().unwrap();
-
-        // Bob joins via the Welcome (explicit time).
-        let (mut bob_group, _info) = bob
+        let (bob_group, _) = bob
             .join_group(None, &commit.welcome_messages[0], Some(at(1001)))
             .unwrap();
+        (alice_group, bob_group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{at, two_party_raw_groups};
+    use super::*;
+    use mls_rs::group::ReceivedMessage;
+    use mls_rs::ExtensionList;
+
+    /// Full two-party flow over the hybrid provider, explicit time throughout
+    /// (the shared helper uses `commit_time` / `*_with_time`, never `now()`).
+    #[test]
+    fn two_party_group_round_trips_with_explicit_time() {
+        let (mut alice_group, mut bob_group) =
+            two_party_raw_groups(0xAB, b"alice-thumbprint-0001", b"bob-thumbprint-0002");
 
         // Alice → Bob application message; the AAD is the GroupFrame-binding seam.
         let aad = b"prudent-group-frame-aad-binding".to_vec();
@@ -141,7 +171,11 @@ mod tests {
                 .create_group(ExtensionList::default(), Default::default(), Some(at(1000)))
                 .unwrap();
             let bob_kp = bob
-                .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
+                .generate_key_package_message(
+                    Default::default(),
+                    Default::default(),
+                    Some(at(1000)),
+                )
                 .unwrap();
             let commit = alice_group
                 .commit_builder()

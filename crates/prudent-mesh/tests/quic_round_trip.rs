@@ -313,9 +313,28 @@ async fn group_frame_round_trip_over_quic_uni_stream() {
         1,
     );
 
-    // L27 negative invariants.
+    // Handshake completed exactly once, no failures — asserted on the path this
+    // test exercises (its own carrier), not left to the sibling datagram test.
+    assert_eq!(client_metrics.quic_handshakes_succeeded_total(), 1);
+    assert_eq!(server_metrics.quic_handshakes_succeeded_total(), 1);
+
+    // L27 negative invariants — every "no problem" path asserted zero, on BOTH
+    // endpoints (a server-side stream-send failure on the group-frame carrier
+    // must not hide behind a client-only check).
+    assert_eq!(client_metrics.quic_handshakes_failed_total(), 0);
+    assert_eq!(server_metrics.quic_handshakes_failed_total(), 0);
+    assert_eq!(client_metrics.inter_peer_frame_unknown_tag_total(), 0);
     assert_eq!(server_metrics.inter_peer_frame_unknown_tag_total(), 0);
+    assert_eq!(client_metrics.inter_peer_frame_decode_failed_total(), 0);
     assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
-    assert_eq!(client_metrics.inter_peer_frame_send_failed_total(FrameKind::Group), 0);
+    assert_eq!(
+        client_metrics.inter_peer_frame_send_failed_total(FrameKind::Group),
+        0
+    );
+    assert_eq!(
+        server_metrics.inter_peer_frame_send_failed_total(FrameKind::Group),
+        0
+    );
     assert_eq!(client_metrics.quic_stream_send_failed_total(), 0);
+    assert_eq!(server_metrics.quic_stream_send_failed_total(), 0);
 }
