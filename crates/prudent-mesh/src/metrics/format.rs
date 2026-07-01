@@ -369,6 +369,42 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "group_payload_delivered_total",
+        "Application payloads decrypted for a hosted group and forwarded to the local consumer seam (cot-gateway IPC). ADR-0078 M3.4c/d.",
+        metrics.group_payload_delivered_total(),
+    );
+    emit(
+        &mut s,
+        "group_membership_applied_total",
+        "Inbound MLS Commits that advanced this node's epoch for a hosted group (ADR-0078 §4 receiver-side convergence).",
+        metrics.group_membership_applied_total(),
+    );
+    emit(
+        &mut s,
+        "group_joined_total",
+        "Inbound MLS Welcomes that admitted this node to a new group (ADR-0078).",
+        metrics.group_joined_total(),
+    );
+    emit(
+        &mut s,
+        "group_inbound_not_member_total",
+        "Inbound GroupFrames targeting a group this node does not host — dropped in the v0 broadcast-to-direct-peers delivery model (tree-replication relay is the deferred scaling form, ADR-0078 §2).",
+        metrics.group_inbound_not_member_total(),
+    );
+    emit(
+        &mut s,
+        "group_route_failed_total",
+        "Inbound GroupFrames whose envelope decode or route_inbound (AAD/sender-identity/MLS) failed. L11/L28 visibility on the receive-path drop; discriminated cause in logs.",
+        metrics.group_route_failed_total(),
+    );
+    emit(
+        &mut s,
+        "group_payload_seam_dropped_total",
+        "Application payloads dropped because the local consumer seam was full (backpressure). Dedicated drop counter so the loss is visible, not inferred (L28).",
+        metrics.group_payload_seam_dropped_total(),
+    );
+    emit(
+        &mut s,
         "quic_endpoint_rebinds_total",
         "Successful local UDP socket rebinds (operator-driven path change; MESH_ROUTING §4.2 connection migration).",
         metrics.quic_endpoint_rebinds_total(),

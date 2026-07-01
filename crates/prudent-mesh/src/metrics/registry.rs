@@ -317,6 +317,30 @@ pub struct MeshMetrics {
     /// the discard is visible as a drop rather than inferred from
     /// `group_received` having no downstream effect.
     inter_peer_frame_group_unhandled: AtomicU64,
+    /// M3.4c/d (ADR-0078 §1/§2): daemon group-engine inbound outcomes. Each
+    /// received `GroupFrame` handed to the group task resolves to exactly one
+    /// of these (L11/L28 — the discard/deliver outcome is an explicit counter,
+    /// never inferred from `group_received` minus the others).
+    ///
+    /// An application payload decrypted for a group this node hosts and
+    /// forwarded to the local consumer seam (the cot-gateway IPC).
+    group_payload_delivered: AtomicU64,
+    /// An inbound Commit advanced this node's epoch for a group it hosts.
+    group_membership_applied: AtomicU64,
+    /// An inbound Welcome admitted this node to a new group.
+    group_joined: AtomicU64,
+    /// An inbound frame targeted a group this node does not host (dropped in the
+    /// v0 broadcast-to-direct-peers delivery model; the tree-replication scaling
+    /// form would relay it — ADR-0078 §2).
+    group_inbound_not_member: AtomicU64,
+    /// `route_inbound` (or the envelope decode preceding it) returned an error —
+    /// a malformed frame, an AAD/sender-identity mismatch, or an MLS processing
+    /// failure. The discriminated cause is in the `tracing::warn!` payload.
+    group_route_failed: AtomicU64,
+    /// An application payload was decrypted but the local consumer seam was full
+    /// (backpressure), so the payload was dropped. A dedicated drop counter so
+    /// the loss is visible rather than inferred (L28).
+    group_payload_seam_dropped: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -956,6 +980,28 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_group_payload_delivered(&self) {
+        self.group_payload_delivered.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_membership_applied(&self) {
+        self.group_membership_applied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_joined(&self) {
+        self.group_joined.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_inbound_not_member(&self) {
+        self.group_inbound_not_member
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_route_failed(&self) {
+        self.group_route_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_payload_seam_dropped(&self) {
+        self.group_payload_seam_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_quic_endpoint_rebind(&self) {
         self.quic_endpoint_rebinds.fetch_add(1, Ordering::Relaxed);
     }
@@ -1223,6 +1269,24 @@ impl MeshMetrics {
     pub fn inter_peer_frame_group_unhandled_total(&self) -> u64 {
         self.inter_peer_frame_group_unhandled
             .load(Ordering::Relaxed)
+    }
+    pub fn group_payload_delivered_total(&self) -> u64 {
+        self.group_payload_delivered.load(Ordering::Relaxed)
+    }
+    pub fn group_membership_applied_total(&self) -> u64 {
+        self.group_membership_applied.load(Ordering::Relaxed)
+    }
+    pub fn group_joined_total(&self) -> u64 {
+        self.group_joined.load(Ordering::Relaxed)
+    }
+    pub fn group_inbound_not_member_total(&self) -> u64 {
+        self.group_inbound_not_member.load(Ordering::Relaxed)
+    }
+    pub fn group_route_failed_total(&self) -> u64 {
+        self.group_route_failed.load(Ordering::Relaxed)
+    }
+    pub fn group_payload_seam_dropped_total(&self) -> u64 {
+        self.group_payload_seam_dropped.load(Ordering::Relaxed)
     }
     pub fn quic_endpoint_rebinds_total(&self) -> u64 {
         self.quic_endpoint_rebinds.load(Ordering::Relaxed)

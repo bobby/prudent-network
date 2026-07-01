@@ -52,6 +52,13 @@ pub mod stats;
 #[cfg(all(unix, not(madsim)))]
 pub mod trust_anchors;
 
+// The daemon-hosted MLS group data path (ADR-0078 M3.4c/d). Requires the
+// `group` feature (pulls `mls-rs` + the hybrid provider) on top of `daemon`;
+// a daemon build without `group` has no group task and inbound `GroupFrame`s
+// fall through to the runner's count-and-drop arm.
+#[cfg(all(unix, not(madsim), feature = "group"))]
+pub mod group;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

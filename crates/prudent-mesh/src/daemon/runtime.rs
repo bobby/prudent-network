@@ -260,6 +260,23 @@ impl QuicPeerLinks {
             .cloned()
     }
 
+    /// Snapshot the thumbprints of all currently-registered peers.
+    ///
+    /// A point-in-time clone (not a live view) — the group task uses it to
+    /// broadcast a `GroupFrame` to every direct peer (ADR-0078 M3.4c v0
+    /// delivery: fan-out to direct peers; tree replication is the scaling
+    /// form). A peer that disconnects between the snapshot and the send
+    /// surfaces as a discriminated `UnknownPeer` send failure, not a panic.
+    pub fn thumbs(&self) -> Vec<PubkeyThumbprint> {
+        self.thumb
+            .read()
+            .expect("quic peer links thumb poisoned")
+            .by_thumb
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Look up the connection for `ipv6` via the data-plane index.
     /// Used by the data-plane forwarder's dispatch.
     pub fn get_by_ipv6(&self, ipv6: prudent_core::address::Ipv6Address) -> Option<PeerConnection> {
