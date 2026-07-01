@@ -40,10 +40,10 @@
 
 #![cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use prudent_core::identity::PubkeyThumbprint;
@@ -57,16 +57,21 @@ use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
 use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
 use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
-use prudent_core::status_list::StatusListBucket;
+use prudent_core::status_list::{status_list_bucket_signing_input, StatusListBucket};
 use prudent_mesh::bootstrap::BootstrapPeer;
-use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext};
+use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext, RevocationSource};
 use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
-use prudent_mesh::trust::{TrustMode, VcPresentation};
+use prudent_mesh::trust::{
+    build_file_status_provider, AdmissionSnapshot, SiteRootPubkey, SnapshotBucket, SnapshotSth,
+    TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
+};
 use prudent_mesh::tun::NoOpTunDevice;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -304,6 +309,10 @@ fn admission_ctx_revocable(
             local_vc: Arc::new(presentation),
             clock: Arc::new(FixedClock::new(NOW_MS)),
             revoked_rx,
+            revoked_tx: revoked_tx.clone(),
+            // These tests fire `revoked_tx` directly; no live poll source.
+            revocation_source: None,
+            admitted_members: Arc::new(Mutex::new(HashMap::new())),
         },
         revoked_tx,
     )
@@ -824,6 +833,192 @@ async fn revocation_signal_evicts_connected_peer() {
     assert!(
         evicted,
         "daemon-A did not evict revoked peer B (peer_revocation_evicted = {})",
+        a_metrics.peer_revocation_evicted_total(),
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
+}
+
+// ---- M4.2b: the RevocationPoller as the production revocation SOURCE ---------
+
+/// A Site-signed status-bucket `Ed25519Envelope` (COSE_Sign1) — the shape the
+/// file-backed status provider verifies. Signs the bucket payload over the L25
+/// domain-separated `status_list_bucket_signing_input`.
+fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
+    let payload = make_bucket(issuer, revoked).encode_payload();
+    let digest = status_list_bucket_signing_input(&payload);
+    let signature = sign_ed25519(&issuer.secret.ed25519, &digest);
+    Ed25519Envelope { payload, signature }
+        .encode()
+        .expect("envelope encode")
+}
+
+/// An on-disk-shaped `AdmissionSnapshot` (one signed bucket + matching STH) for
+/// the file-backed status source. `revoked` sets the given bucket indices.
+fn admission_snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> AdmissionSnapshot {
+    AdmissionSnapshot {
+        version: ADMISSION_SNAPSHOT_VERSION,
+        log_id: [LOG_BYTE; 32],
+        captured_at_ms: NOW_MS,
+        buckets: vec![SnapshotBucket {
+            url: BUCKET_URL.to_string(),
+            envelope_bytes: signed_bucket_envelope_bytes(issuer, revoked),
+        }],
+        rekor_sth: Some(SnapshotSth {
+            tree_size: 1,
+            root_hash: rfc6962_leaf(vc_id),
+            observed_at_ms: NOW_MS,
+        }),
+    }
+}
+
+fn site_root_for(issuer: &Party) -> SiteRootPubkey {
+    SiteRootPubkey::new(issuer.did.clone(), issuer.bytes.clone())
+}
+
+/// M4.2b (ADR-0080 / ADR-0024): the RevocationPoller drives eviction from the
+/// LIVE snapshot file — no test-fired `revoked_tx`. Two daemons admit each
+/// other; daemon-A runs a poll loop over a file-backed status source. When the
+/// operator rewrites the snapshot file to revoke B (out-of-band), A's poll loop
+/// detects it against the live file, publishes the delta to the sweep, and
+/// evicts B (`peer_revocation_evicted`). This is the production replacement for
+/// the dormant `revoked_tx.closed()` holder — the whole point of M4.2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_poll_evicts_via_live_snapshot_file() {
+    const ALICE_SEED: u8 = 0x71;
+    const BOB_SEED: u8 = 0x72;
+    let issuer = Party::from_seed(0x70, "issuer.poll-evict.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.poll-evict.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.poll-evict.example");
+
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let vc_id = [0xB0u8; 16];
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    let site_root = site_root_for(&issuer);
+
+    // daemon-A: FILE-backed verifier + live revocation source. Seed the file
+    // with bob's bucket bit (index 11) CLEAR so A admits B initially.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let snap_path = dir.path().join("admission-snapshot.cbor");
+    let clear_snapshot = admission_snapshot_for(&issuer, &vc_id, &[]);
+    std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
+    let alice_verifier = clear_snapshot
+        .build_verifier(
+            &site_root,
+            build_file_status_provider(&snap_path, &site_root).expect("A file provider"),
+        )
+        .expect("A file-backed verifier");
+
+    // daemon-B: ordinary in-memory verifier (admits A; no revocation source).
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xE2; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xE4; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_metrics = Arc::clone(&daemon_a.metrics);
+
+    // daemon-A AdmissionContext WITH a live poll source pointed at the file, at
+    // a short interval so the test doesn't wait a full 30 s.
+    let (a_revoked_tx, a_revoked_rx) = watch::channel(Arc::new(HashSet::new()));
+    let a_ctx = AdmissionContext {
+        local_vc: Arc::new(VcPresentation {
+            vc_cbor: alice_env.encode().expect("encode"),
+            chain_cbor: vec![],
+            rac_cbor: None,
+        }),
+        clock: Arc::new(FixedClock::new(NOW_MS)),
+        revoked_rx: a_revoked_rx,
+        revoked_tx: a_revoked_tx,
+        revocation_source: Some(RevocationSource {
+            provider: build_file_status_provider(&snap_path, &site_root).expect("poll provider"),
+            poll_interval: Duration::from_millis(200),
+        }),
+        admitted_members: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        None,
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        false,
+        tokio::sync::watch::channel(false).1,
+        Some(a_ctx),
+        a_shutdown_rx,
+    ));
+
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("poll-evict daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        None,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        false,
+        tokio::sync::watch::channel(false).1,
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // Wait until A has admitted B.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if a_metrics.production_peer_connected_total() >= 1 {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(connected, "daemon-A never admitted B before revocation");
+    // Let the PeerUp reach direct_peers AND the poll loop register B (while its
+    // bucket bit is still clear, so B is in the poller's active set).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Operator revokes B out-of-band: rewrite the snapshot file with bob's
+    // bucket index (11) SET. NO manual `revoked_tx` fire — the POLL LOOP must
+    // detect it against the live file and drive the eviction.
+    std::fs::write(
+        &snap_path,
+        admission_snapshot_for(&issuer, &vc_id, &[11]).encode(),
+    )
+    .expect("rewrite snapshot");
+
+    // The poll loop must evict B — the dedicated counter bumps.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut evicted = false;
+    while Instant::now() < deadline {
+        if a_metrics.peer_revocation_evicted_total() >= 1 {
+            evicted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        evicted,
+        "daemon-A poll loop did not evict revoked peer B via the live file \
+         (peer_revocation_evicted = {})",
         a_metrics.peer_revocation_evicted_total(),
     );
 

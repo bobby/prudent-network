@@ -408,11 +408,39 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         // when status polling lands; the eviction loop is already closed.
         let (revoked_tx, revoked_rx) =
             tokio::sync::watch::channel(Arc::new(std::collections::HashSet::new()));
-        // Keep the sender alive exactly as long as the runtime's receiver
-        // lives: `closed()` resolves when every receiver drops (i.e. when
-        // `run_runtime` returns at shutdown), so the holder task exits
-        // cleanly with no leak.
-        tokio::spawn(async move { revoked_tx.closed().await });
+        // Keep a sender clone alive independently so the sweep stays alive even
+        // when no poll source is configured (fail-closed stub). `closed()`
+        // resolves when every receiver drops (i.e. when `run_runtime` returns
+        // at shutdown), so the holder task exits cleanly with no leak. When a
+        // poll source IS configured, the poll loop holds its own clone and
+        // drives this channel (M4.2b).
+        {
+            let holder = revoked_tx.clone();
+            tokio::spawn(async move { holder.closed().await });
+        }
+        // M4.2b: build the live revocation SOURCE when a snapshot is
+        // configured — a file-backed status provider sharing the same snapshot
+        // file the verifier reads (M4.2a), so an operator's out-of-band
+        // revocation propagates to mid-session eviction without a restart.
+        // `None` under the fail-closed stub (no snapshot) leaves the sweep
+        // dormant, exactly as before M4.2.
+        let revocation_source = match &cfg.admission_snapshot_path {
+            Some(path) => {
+                let provider = crate::trust::build_file_status_provider(path, &site_root).map_err(
+                    |source| DaemonError::AdmissionSnapshotLoad {
+                        path: path.clone(),
+                        source,
+                    },
+                )?;
+                Some(runtime::RevocationSource {
+                    provider,
+                    poll_interval: std::time::Duration::from_millis(
+                        runtime::REVOCATION_POLL_INTERVAL_MS,
+                    ),
+                })
+            }
+            None => None,
+        };
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
             // L26: production daemon clock — `SystemClock` is the
@@ -422,6 +450,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // construction here is sound.
             clock: Arc::new(prudent_core::clock::SystemClock),
             revoked_rx,
+            revoked_tx,
+            revocation_source,
+            admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     };
 

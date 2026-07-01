@@ -689,6 +689,38 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 /// Multi-VC selection-by-peer-scope is a deferred follow-up;
 /// `run_daemon` fails-fast at startup if `cfg.member_vc_paths.len() > 1`
 /// rather than silently picking `[0]`.
+/// M4.2b: the live revocation source the daemon's poll loop drives. The
+/// `provider` is a file-backed status provider (shares the snapshot file with
+/// the admission verifier — see [`crate::trust::build_file_status_provider`]),
+/// so out-of-band operator revocations propagate to eviction without a
+/// restart. `poll_interval` is the tick cadence (production
+/// [`REVOCATION_POLL_INTERVAL_MS`]; tests use a short interval + `FixedClock`).
+#[cfg(feature = "admission-trust")]
+#[derive(Clone)]
+pub struct RevocationSource {
+    /// Live status provider the RevocationPoller fetches buckets from.
+    pub provider: std::sync::Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+    /// Poll cadence.
+    pub poll_interval: std::time::Duration,
+}
+
+/// M4.2b: daemon-layer registry of currently-connected VC-admitted peers'
+/// [`MemberView`](prudent_admission::agents::MemberView)s, keyed by
+/// thumbprint. Written at the admission chokepoint
+/// (`handle_accepted_connection`, on a successful `vc_negotiate`) and read by
+/// the RevocationPoller driver (`revocation_poll_loop`) to keep the poller
+/// registry in sync. A stale entry for a since-departed peer is harmless — the
+/// sweep's `disconnect_revoked` filters against the live `direct_peers`, and
+/// the poller drops expired members — so an insert-only registry is safe;
+/// prune-on-disconnect is a bounded-memory follow-up (size is bounded by the
+/// distinct-admitted-peer count).
+#[cfg(feature = "admission-trust")]
+pub type AdmittedMemberRegistry = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<PubkeyThumbprint, prudent_admission::agents::MemberView>,
+    >,
+>;
+
 #[cfg(feature = "admission-trust")]
 #[derive(Clone)]
 pub struct AdmissionContext {
@@ -722,6 +754,19 @@ pub struct AdmissionContext {
     /// but dormant; the loop is the gap #11 named, and it activates the
     /// moment a source drives this channel. Tests drive it directly.
     pub revoked_rx: watch::Receiver<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    /// M4.2b: the poll loop publishes revoked deltas here — this feeds
+    /// `revoked_rx` → `revocation_sweep_loop` → `disconnect_revoked`.
+    /// Separated from `revoked_rx` so the daemon keeps the sender alive
+    /// independently of the poll loop, and tests can fire it directly.
+    pub revoked_tx: watch::Sender<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    /// M4.2b: live status source the RevocationPoller polls. `None` leaves the
+    /// sweep dormant (no snapshot configured / fail-closed stub). `Some`
+    /// spawns the poll loop that reconciles the poller registry with the
+    /// `admitted_members` registry and evicts revoked peers mid-session.
+    pub revocation_source: Option<RevocationSource>,
+    /// M4.2b: registry of currently-connected VC-admitted peers' MemberViews,
+    /// populated at the admission chokepoint and read by the poll loop.
+    pub admitted_members: AdmittedMemberRegistry,
 }
 
 /// Render a [`prudent_core::capability::ScopeSet`] as a
@@ -961,6 +1006,21 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
+                    // M4.2b: retain the admitted peer's MemberView so the
+                    // RevocationPoller can track it against the live status
+                    // source and evict it mid-session if its VC is revoked.
+                    let view = prudent_admission::agents::MemberView {
+                        vc_id: claim.claim.vc_id,
+                        issuer: claim.issuer.clone(),
+                        subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
+                        subject_keys: claim.claim.subject_keys.clone(),
+                        capabilities: claim.effective_capabilities.clone(),
+                        valid_until: claim.claim.valid_until,
+                        status_list_ref: claim.claim.status_list_ref.clone(),
+                    };
+                    if let Ok(mut reg) = admission.admitted_members.lock() {
+                        reg.insert(peer_thumb, view);
+                    }
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);
@@ -1914,6 +1974,21 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // revocation-sweep task can subscribe to it.
     #[cfg(feature = "admission-trust")]
     let revoked_rx = admission.as_ref().map(|a| a.revoked_rx.clone());
+    // M4.2b: capture the poll-loop inputs (source + sender + clock) before
+    // `admission` is moved into the bootstrap loop below. `None` when no
+    // revocation source is configured (stub verifier) — the sweep then stays
+    // dormant, exactly as before M4.2.
+    #[cfg(feature = "admission-trust")]
+    let revocation_poll_inputs = admission.as_ref().and_then(|a| {
+        a.revocation_source.clone().map(|src| {
+            (
+                a.revoked_tx.clone(),
+                a.clock.clone(),
+                src,
+                Arc::clone(&a.admitted_members),
+            )
+        })
+    });
 
     // Spawn the accept loop.
     let accept_handle = tokio::spawn(accept_loop(
@@ -1982,6 +2057,22 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         ))
     });
 
+    // M4.2b: the revocation SOURCE. When a live status source is configured,
+    // drive a RevocationPoller off it — the production replacement for the
+    // dormant `revoked_tx.closed()` holder. It feeds the sweep above.
+    #[cfg(feature = "admission-trust")]
+    let revocation_poll_handle =
+        revocation_poll_inputs.map(|(revoked_tx, clock, src, admitted_members)| {
+            tokio::spawn(revocation_poll_loop(
+                admitted_members,
+                src.provider,
+                revoked_tx,
+                clock,
+                src.poll_interval,
+                runtime_shutdown_tx.subscribe(),
+            ))
+        });
+
     tracing::info!(
         "run_runtime: TreeRunner + accept_loop + bootstrap_loop + outbound_loop spawned"
     );
@@ -2047,6 +2138,11 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         h.abort();
         let _ = h.await;
     }
+    #[cfg(feature = "admission-trust")]
+    if let Some(h) = revocation_poll_handle {
+        h.abort();
+        let _ = h.await;
+    }
     drop(tree_runner);
 
     tracing::info!("run_runtime: drained; returning");
@@ -2085,6 +2181,114 @@ async fn revocation_sweep_loop(
                         evicted,
                         "revocation sweep: disconnected revoked peer(s) (ADR-0075)"
                     );
+                }
+            }
+        }
+    }
+}
+
+/// M4.2b: default RevocationPoller cadence — 30 s, matching the steady-state
+/// anti-entropy interval. A revoked member is evicted within one poll period
+/// of the operator updating the snapshot file (plus the sweep latency).
+pub const REVOCATION_POLL_INTERVAL_MS: u64 = 30_000;
+
+/// M4.2b (ADR-0080 / ADR-0024): the production revocation **source**. Replaces
+/// the dormant `revoked_tx.closed()` holder with a real
+/// [`RevocationPoller`](prudent_admission::agents::RevocationPoller) driven off
+/// the live status source (a file-backed provider that re-reads the snapshot
+/// each fetch — M4.2a). On each tick it:
+///
+/// 1. reconciles the poller registry with the [`AdmittedMemberRegistry`] the
+///    admission chokepoint populates — register new, unregister gone;
+/// 2. polls the status source ([`RevocationPoller::tick`]), which fetches each
+///    referenced bucket, drops expired members, and computes the newly-revoked
+///    **delta**;
+/// 3. publishes any non-empty delta on `revoked_tx`, which feeds
+///    `revocation_sweep_loop` → `disconnect_revoked` (the eviction sink).
+///
+/// Determinism (L18/L26): the tick cadence uses `tokio::time::interval` (the
+/// madsim cfg-split virtual clock under the determinism lane — though this
+/// module is `#[cfg(not(madsim))]` today) and `now_ms` comes from the
+/// caller-supplied [`Clock`](prudent_core::clock::Clock), never
+/// `SystemTime::now()`.
+#[cfg(feature = "admission-trust")]
+async fn revocation_poll_loop(
+    admitted_members: AdmittedMemberRegistry,
+    provider: Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+    revoked_tx: watch::Sender<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    clock: Arc<dyn prudent_core::clock::Clock>,
+    poll_interval: Duration,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) {
+    use prudent_admission::agents::{PollerConfig, RevocationPoller};
+
+    let (poller, _initial) = RevocationPoller::new(
+        provider,
+        PollerConfig {
+            interval: poll_interval,
+            ..Default::default()
+        },
+        Arc::clone(&clock),
+    );
+
+    // Thumbprints currently registered with the poller — so we know which to
+    // unregister when a peer leaves the live direct-peer set.
+    let mut registered: std::collections::HashSet<PubkeyThumbprint> =
+        std::collections::HashSet::new();
+
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return,
+            _ = ticker.tick() => {
+                let now_ms = clock.now_ms();
+
+                // Reconcile the poller registry with the admitted-member set.
+                let views: Vec<prudent_admission::agents::MemberView> =
+                    match admitted_members.lock() {
+                        Ok(reg) => reg.values().cloned().collect(),
+                        Err(_) => Vec::new(),
+                    };
+                let current: std::collections::HashSet<PubkeyThumbprint> =
+                    views.iter().map(|v| v.subject_pubkey_thumbprint).collect();
+                for view in views {
+                    let thumb = view.subject_pubkey_thumbprint;
+                    // Idempotent — re-registering also picks up a rotated VC.
+                    match poller.register_member(view) {
+                        Ok(()) => {
+                            registered.insert(thumb);
+                        }
+                        Err(e) => {
+                            tracing::warn!(?e, "revocation poll: register_member failed");
+                        }
+                    }
+                }
+                let gone: Vec<PubkeyThumbprint> =
+                    registered.difference(&current).copied().collect();
+                for thumb in gone {
+                    poller.unregister_member(&thumb);
+                    registered.remove(&thumb);
+                }
+
+                // Poll the live status source for the newly-revoked delta.
+                match poller.tick(now_ms) {
+                    Ok(state) => {
+                        if !state.revoked_thumbprints.is_empty() {
+                            tracing::info!(
+                                count = state.revoked_thumbprints.len(),
+                                "revocation poll: publishing newly-revoked delta to the sweep"
+                            );
+                            // Feed the sweep. An `Err` means every receiver
+                            // dropped (runtime shutting down) — stop.
+                            if revoked_tx.send(Arc::clone(&state.revoked_thumbprints)).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => tracing::warn!(?e, "revocation poll: tick failed"),
                 }
             }
         }
