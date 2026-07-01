@@ -18,6 +18,8 @@
 //! Delivery (tree-replicated fan-out across `direct_peers`) and the runner
 //! `handle_frame` wiring are M3.3c; this module is the keyed transform.
 
+use std::collections::BTreeMap;
+
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::error::MlsError;
 use mls_rs::group::ReceivedMessage;
@@ -29,6 +31,8 @@ use prudent_core::routing::group::{
     MAX_MEMBER_SET_REF_LEN,
 };
 use thiserror::Error;
+
+use super::membership::MembershipDelta;
 
 /// Errors from the group channel send/recv path (L11 discriminated).
 #[derive(Debug, Error)]
@@ -73,6 +77,18 @@ pub enum GroupChannelError {
     /// chooses — only the sender leaf is MLS-authenticated.
     #[error("group channel: sender_thumbprint does not match the MLS-authenticated sender leaf")]
     SenderIdentityMismatch,
+    /// A [`MembershipDelta::to_add`] thumbprint had no KeyPackage in the
+    /// supplied map — the committer cannot Add a member without its published
+    /// MLS leaf (KeyPackage). The caller (the group session manager) collects
+    /// KeyPackages before computing the Add.
+    #[error("group channel: no KeyPackage for to-add member {0:?}")]
+    MissingKeyPackage(PubkeyThumbprint),
+    /// A [`MembershipDelta::to_remove`] thumbprint was not found in the current
+    /// MLS roster — it is not (or is no longer) a member, so there is no leaf to
+    /// Remove. Benign under convergence (a prior tick already removed it); the
+    /// caller may treat it as a no-op.
+    #[error("group channel: to-remove member {0:?} is not in the MLS roster")]
+    NotAMember(PubkeyThumbprint),
 }
 
 impl From<MlsError> for GroupChannelError {
@@ -222,6 +238,93 @@ impl<C: MlsConfig> GroupChannel<C> {
             _ => Err(GroupChannelError::NotApplicationMessage),
         }
     }
+
+    /// Apply a [`MembershipDelta`] (ADR-0078 §4 — "admission issuance/revocation
+    /// drives MLS Add/Remove") to the live group: **Add** each `to_add` member
+    /// (each must supply its published KeyPackage in `key_packages`) and
+    /// **Remove** each `to_remove` member, folded into a **single** TreeKEM
+    /// Commit so membership and the key schedule advance together (never
+    /// diverge — the FS/PCS property MLS buys over a static PSK). The pending
+    /// commit is applied locally before returning.
+    ///
+    /// This is the mechanism M4.3's policy feeds: the group session manager
+    /// computes the delta from admission state (the holders of
+    /// `group.<id>.member`) and calls this to converge the MLS roster, then
+    /// delivers the returned [`MembershipCommit`] — the `commit` to existing
+    /// members, each `welcome` to the newly-added members — over `GroupFrame`s.
+    ///
+    /// `now_ms` is the caller-supplied commit time (L18/L26 — explicit, never
+    /// `MlsTime::now()`). An empty delta produces an empty (epoch-advancing)
+    /// commit; callers should check [`MembershipDelta::is_empty`] first to avoid
+    /// pointless churn.
+    pub fn apply_membership_delta(
+        &mut self,
+        delta: &MembershipDelta,
+        key_packages: &BTreeMap<PubkeyThumbprint, MlsMessage>,
+        now_ms: u64,
+    ) -> Result<MembershipCommit, GroupChannelError> {
+        // thumbprint → leaf index over the CURRENT roster, for removals. The
+        // basic-credential identifier is the member's L15 thumbprint (the leaf
+        // identity `session::build_client` installs).
+        let leaf_of: BTreeMap<Vec<u8>, u32> = self
+            .group
+            .roster()
+            .members()
+            .into_iter()
+            .filter_map(|m| {
+                m.signing_identity
+                    .credential
+                    .as_basic()
+                    .map(|b| (b.identifier().to_vec(), m.index))
+            })
+            .collect();
+
+        let mut builder = self.group.commit_builder();
+        for thumb in &delta.to_add {
+            let kp = key_packages
+                .get(thumb)
+                .ok_or(GroupChannelError::MissingKeyPackage(*thumb))?;
+            builder = builder.add_member(kp.clone())?;
+        }
+        for thumb in &delta.to_remove {
+            let leaf = *leaf_of
+                .get(thumb.0.as_slice())
+                .ok_or(GroupChannelError::NotAMember(*thumb))?;
+            builder = builder.remove_member(leaf)?;
+        }
+        let output = builder
+            .commit_time(MlsTime::from_duration_since_epoch(
+                core::time::Duration::from_millis(now_ms),
+            ))
+            .build()?;
+        self.group.apply_pending_commit()?;
+
+        Ok(MembershipCommit {
+            commit: output.commit_message.to_bytes()?,
+            welcomes: output
+                .welcome_messages
+                .iter()
+                .map(|w| w.to_bytes())
+                .collect::<Result<Vec<_>, _>>()?,
+            epoch: self.group.current_epoch(),
+        })
+    }
+}
+
+/// The result of [`GroupChannel::apply_membership_delta`]: the raw MLS message
+/// bytes to distribute over `GroupFrame`s. The `commit` goes to every existing
+/// group member (who processes it to advance the epoch); each `welcome` goes to
+/// the newly-added members (who `join_group` with it). Both ride a
+/// `GroupFrame.ciphertext` opaquely — the wrapping + tree-replicated delivery is
+/// the next M3.4 increment.
+#[derive(Clone, Debug)]
+pub struct MembershipCommit {
+    /// Serialized Commit `MlsMessage` — broadcast to existing members.
+    pub commit: Vec<u8>,
+    /// Serialized Welcome `MlsMessage`(s) — delivered to the added members.
+    pub welcomes: Vec<Vec<u8>>,
+    /// The group epoch AFTER applying this commit.
+    pub epoch: u64,
 }
 
 #[cfg(test)]
@@ -419,5 +522,126 @@ mod tests {
             u16::from(hybrid_cipher_suite()),
             super::super::PRUDENT_HYBRID_MLS_CIPHERSUITE
         );
+    }
+
+    // ---- M3.4a: apply_membership_delta drives MLS Add/Remove ----
+
+    /// A `to_add` delta (with the joiner's KeyPackage) produces an Add Commit +
+    /// Welcome; the new member joins via the Welcome and exchanges application
+    /// traffic. This is M4.3's `membership_delta` actually driving MLS Add.
+    #[test]
+    fn apply_membership_delta_add_admits_new_member() {
+        use crate::group::session::build_client;
+        use mls_rs::ExtensionList;
+
+        let alice = build_client(&ALICE_THUMB.0, [0x11; 32]).unwrap();
+        let bob = build_client(&BOB_THUMB.0, [0x22; 32]).unwrap();
+        let alice_group = alice
+            .create_group_with_id(
+                vec![0xAB; GROUP_ID_LEN],
+                ExtensionList::default(),
+                Default::default(),
+                Some(at(1000)),
+            )
+            .unwrap();
+        let bob_kp = bob
+            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
+            .unwrap();
+
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+        let delta = MembershipDelta {
+            to_add: std::collections::BTreeSet::from([BOB_THUMB]),
+            to_remove: std::collections::BTreeSet::new(),
+        };
+        let kps = BTreeMap::from([(BOB_THUMB, bob_kp)]);
+        let commit = alice_ch.apply_membership_delta(&delta, &kps, 1001).unwrap();
+        assert_eq!(commit.epoch, 1, "the Add advances to epoch 1");
+        assert!(
+            !commit.welcomes.is_empty(),
+            "an Add produces a Welcome for the joiner"
+        );
+
+        // Bob joins via the Welcome and can exchange application traffic.
+        let welcome = MlsMessage::from_bytes(&commit.welcomes[0]).unwrap();
+        let (bob_group, _) = bob.join_group(None, &welcome, Some(at(1001))).unwrap();
+        let mut bob_ch = GroupChannel::new(bob_group, BOB_THUMB);
+        let frame = alice_ch.encrypt(b"welcome to the group", b"").unwrap();
+        assert_eq!(
+            bob_ch.decrypt(&frame, 1002).unwrap(),
+            b"welcome to the group"
+        );
+    }
+
+    /// A `to_remove` delta produces a Remove Commit; the evicted member cannot
+    /// decrypt the resulting epoch (FS/PCS), driven by `membership_delta` — the
+    /// SA-group half of revocation (ADR-0078 §4 ↔ ADR-0075).
+    #[test]
+    fn apply_membership_delta_remove_evicts_member() {
+        let (alice_group, mut bob_group) = two_party_raw_groups(0xCD, &ALICE_THUMB.0, &BOB_THUMB.0);
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+
+        let delta = MembershipDelta {
+            to_add: std::collections::BTreeSet::new(),
+            to_remove: std::collections::BTreeSet::from([BOB_THUMB]),
+        };
+        let commit = alice_ch
+            .apply_membership_delta(&delta, &BTreeMap::new(), 1002)
+            .unwrap();
+        assert_eq!(
+            commit.epoch, 2,
+            "the Remove advances past the Add (1) to epoch 2"
+        );
+
+        // Bob processes the eviction Commit (a clean Commit, not a stuck epoch),
+        // then cannot decrypt Alice's post-eviction traffic.
+        let evicted = bob_group
+            .process_incoming_message_with_time(
+                MlsMessage::from_bytes(&commit.commit).unwrap(),
+                at(1002),
+            )
+            .expect("bob processes the eviction commit");
+        assert!(matches!(evicted, ReceivedMessage::Commit(_)));
+
+        let frame = alice_ch.encrypt(b"post-eviction secret", b"").unwrap();
+        let mut bob_ch = GroupChannel::new(bob_group, BOB_THUMB);
+        assert!(
+            bob_ch.decrypt(&frame, 1003).is_err(),
+            "an evicted member must not decrypt post-eviction traffic (FS/PCS)"
+        );
+    }
+
+    /// A `to_add` thumbprint with no supplied KeyPackage is a discriminated
+    /// error, not a silent skip — the committer cannot Add a member without its
+    /// published leaf.
+    #[test]
+    fn apply_membership_delta_missing_key_package_errors() {
+        let (alice_group, _bob) = two_party_raw_groups(0xAB, &ALICE_THUMB.0, &BOB_THUMB.0);
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+        let stranger = PubkeyThumbprint([0x03; 32]);
+        let delta = MembershipDelta {
+            to_add: std::collections::BTreeSet::from([stranger]),
+            to_remove: std::collections::BTreeSet::new(),
+        };
+        assert!(matches!(
+            alice_ch.apply_membership_delta(&delta, &BTreeMap::new(), 1002),
+            Err(GroupChannelError::MissingKeyPackage(t)) if t == stranger
+        ));
+    }
+
+    /// Removing a thumbprint absent from the roster is a discriminated
+    /// `NotAMember`, not a silent no-op.
+    #[test]
+    fn apply_membership_delta_remove_non_member_errors() {
+        let (alice_group, _bob) = two_party_raw_groups(0xAB, &ALICE_THUMB.0, &BOB_THUMB.0);
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+        let stranger = PubkeyThumbprint([0x09; 32]);
+        let delta = MembershipDelta {
+            to_add: std::collections::BTreeSet::new(),
+            to_remove: std::collections::BTreeSet::from([stranger]),
+        };
+        assert!(matches!(
+            alice_ch.apply_membership_delta(&delta, &BTreeMap::new(), 1002),
+            Err(GroupChannelError::NotAMember(t)) if t == stranger
+        ));
     }
 }
