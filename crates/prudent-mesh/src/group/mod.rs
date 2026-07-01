@@ -42,7 +42,11 @@ pub mod membership;
 pub mod provider;
 pub mod rng;
 pub mod session;
+pub mod sessions;
 pub mod signer;
+
+pub use channel::{ControlOutcome, GroupChannel, GroupChannelError, MembershipCommit};
+pub use sessions::{GroupInbound, GroupSessions, GroupSessionsError};
 
 /// Prudent's hybrid-PQ MLS ciphersuite codepoint.
 ///

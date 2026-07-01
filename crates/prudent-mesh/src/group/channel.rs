@@ -34,6 +34,14 @@ use thiserror::Error;
 
 use super::membership::{MembershipDelta, MAX_GROUP_MEMBERS};
 
+/// Explicit `MlsTime` from a caller-supplied millisecond epoch (L18/L26 — the
+/// group path never calls `MlsTime::now()`). One helper so `decrypt`,
+/// `process_control`, `apply_membership_delta`, and the sibling
+/// [`sessions`](super::sessions) manager build the timestamp identically.
+pub(super) fn mls_time(now_ms: u64) -> MlsTime {
+    MlsTime::from_duration_since_epoch(core::time::Duration::from_millis(now_ms))
+}
+
 /// Errors from the group channel send/recv path (L11 discriminated).
 #[derive(Debug, Error)]
 pub enum GroupChannelError {
@@ -57,6 +65,13 @@ pub enum GroupChannelError {
     /// or Proposal arrived on the application-payload path).
     #[error("group channel: expected an application message, got a control message")]
     NotApplicationMessage,
+    /// An application `PrivateMessage` arrived on the control-processing path
+    /// ([`GroupChannel::process_control`]) — the mirror of
+    /// [`GroupChannelError::NotApplicationMessage`]. Its dedicated path is
+    /// [`GroupChannel::decrypt`]; routing it here would let a payload advance no
+    /// group state yet be silently accepted.
+    #[error("group channel: expected a control message, got an application message")]
+    NotAControlMessage,
     /// The `member_set_ref` exceeds the L7 sub-cap the receiver's
     /// [`GroupFrame::decode`] enforces, so the frame would be built-but-
     /// undeliverable. Rejected on the produce side (L7 producer/consumer parity)
@@ -214,10 +229,9 @@ impl<C: MlsConfig> GroupChannel<C> {
         if mls_msg.wire_format() != WireFormat::PrivateMessage {
             return Err(GroupChannelError::NotApplicationMessage);
         }
-        let received = self.group.process_incoming_message_with_time(
-            mls_msg,
-            MlsTime::from_duration_since_epoch(core::time::Duration::from_millis(now_ms)),
-        )?;
+        let received = self
+            .group
+            .process_incoming_message_with_time(mls_msg, mls_time(now_ms))?;
 
         match received {
             ReceivedMessage::ApplicationMessage(app) => {
@@ -248,6 +262,50 @@ impl<C: MlsConfig> GroupChannel<C> {
             }
             _ => Err(GroupChannelError::NotApplicationMessage),
         }
+    }
+
+    /// Process a received MLS **control** (handshake) message — a Commit or
+    /// Proposal — advancing this group's state (epoch / roster). The mirror of
+    /// [`decrypt`](Self::decrypt): `decrypt` is the application-payload path and
+    /// rejects control messages; this is the control path and rejects
+    /// application messages.
+    ///
+    /// A Commit built by another member's [`apply_membership_delta`](Self::apply_membership_delta)
+    /// rides a [`GroupFrame`] to every existing member, who calls this to catch
+    /// their local group state up to the committer's new epoch — the receiver
+    /// half that makes an Add/Remove converge across the mesh (M3.4b).
+    ///
+    /// Unlike an application payload, a handshake message is **self-authenticating**
+    /// (MLS signs it under the committer's leaf), so there is no envelope-AAD
+    /// equality check here — the envelope metadata is a transport hint and the
+    /// MLS signature is the authority. `now_ms` is the caller-supplied explicit
+    /// time (L18/L26 — never `MlsTime::now()`).
+    ///
+    /// Returns a [`ControlOutcome`] discriminating a membership-advancing Commit
+    /// (with the resulting epoch) from a bare Proposal / other control message
+    /// we accept into MLS state but do not otherwise act on.
+    pub fn process_control(
+        &mut self,
+        frame: &GroupFrame,
+        now_ms: u64,
+    ) -> Result<ControlOutcome, GroupChannelError> {
+        let mls_msg = MlsMessage::from_bytes(&frame.ciphertext)?;
+        // Reject an application payload routed to the control path (mirror of the
+        // `decrypt` guard). Our handshake messages are `PublicMessage`; an
+        // application message is `PrivateMessage` and belongs in `decrypt`.
+        if mls_msg.wire_format() == WireFormat::PrivateMessage {
+            return Err(GroupChannelError::NotAControlMessage);
+        }
+        let received = self
+            .group
+            .process_incoming_message_with_time(mls_msg, mls_time(now_ms))?;
+        Ok(match received {
+            ReceivedMessage::Commit(_) => ControlOutcome::Committed {
+                epoch: self.group.current_epoch(),
+            },
+            ReceivedMessage::Proposal(_) => ControlOutcome::Proposal,
+            _ => ControlOutcome::Other,
+        })
     }
 
     /// Apply a [`MembershipDelta`] (ADR-0078 §4 — "admission issuance/revocation
@@ -325,11 +383,7 @@ impl<C: MlsConfig> GroupChannel<C> {
                 .ok_or(GroupChannelError::NotAMember(*thumb))?;
             builder = builder.remove_member(leaf)?;
         }
-        let output = builder
-            .commit_time(MlsTime::from_duration_since_epoch(
-                core::time::Duration::from_millis(now_ms),
-            ))
-            .build()?;
+        let output = builder.commit_time(mls_time(now_ms)).build()?;
         self.group.apply_pending_commit()?;
 
         Ok(MembershipCommit {
@@ -358,6 +412,26 @@ pub struct MembershipCommit {
     pub welcomes: Vec<Vec<u8>>,
     /// The group epoch AFTER applying this commit.
     pub epoch: u64,
+}
+
+/// The outcome of processing a received MLS control message via
+/// [`GroupChannel::process_control`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlOutcome {
+    /// A Commit was applied; the group advanced to `epoch`. Membership and/or
+    /// the key schedule changed.
+    Committed {
+        /// The group epoch after applying the Commit.
+        epoch: u64,
+    },
+    /// A bare Proposal was received and staged in MLS state, but no Commit has
+    /// yet folded it in — no epoch change. We never originate bare Proposals
+    /// (`apply_membership_delta` always builds a full Commit), so this is
+    /// unusual but not an error.
+    Proposal,
+    /// Some other control message (e.g. a GroupInfo) was accepted by MLS but is
+    /// not a membership change we act on.
+    Other,
 }
 
 #[cfg(test)]
@@ -676,5 +750,110 @@ mod tests {
             alice_ch.apply_membership_delta(&delta, &BTreeMap::new(), 1002),
             Err(GroupChannelError::NotAMember(t)) if t == stranger
         ));
+    }
+
+    // ---- M3.4b: process_control — the receiver half of a membership Commit ----
+
+    /// A Remove Commit produced by one member's `apply_membership_delta` is
+    /// caught up by another member via `process_control`, advancing that
+    /// member's epoch to the committer's — the receiver half that makes an
+    /// eviction converge across the mesh (not just on the committer).
+    #[test]
+    fn process_control_applies_a_membership_commit() {
+        // 3-party group so a Remove leaves a member who must catch up: alice
+        // creates, adds bob then carol; alice removes bob; carol (still a member)
+        // processes the eviction Commit via process_control.
+        use crate::group::session::build_client;
+        use mls_rs::ExtensionList;
+
+        let carol_thumb = PubkeyThumbprint([0x03; 32]);
+        let alice = build_client(&ALICE_THUMB.0, [0x11; 32]).unwrap();
+        let bob = build_client(&BOB_THUMB.0, [0x22; 32]).unwrap();
+        let carol = build_client(&carol_thumb.0, [0x33; 32]).unwrap();
+
+        let alice_group = alice
+            .create_group_with_id(
+                vec![0xAB; GROUP_ID_LEN],
+                ExtensionList::default(),
+                Default::default(),
+                Some(at(1000)),
+            )
+            .unwrap();
+        let mut alice_ch = GroupChannel::new(alice_group, ALICE_THUMB);
+
+        // Add bob + carol in one commit; both join via the Welcome.
+        let bob_kp = bob
+            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
+            .unwrap();
+        let carol_kp = carol
+            .generate_key_package_message(Default::default(), Default::default(), Some(at(1000)))
+            .unwrap();
+        let add = alice_ch
+            .apply_membership_delta(
+                &MembershipDelta {
+                    to_add: std::collections::BTreeSet::from([BOB_THUMB, carol_thumb]),
+                    to_remove: std::collections::BTreeSet::new(),
+                },
+                &BTreeMap::from([(BOB_THUMB, bob_kp), (carol_thumb, carol_kp)]),
+                1001,
+            )
+            .unwrap();
+        assert_eq!(add.epoch, 1);
+        let welcome = MlsMessage::from_bytes(&add.welcomes[0]).unwrap();
+        let (carol_group, _) = carol.join_group(None, &welcome, Some(at(1001))).unwrap();
+        let mut carol_ch = GroupChannel::new(carol_group, carol_thumb);
+        assert_eq!(carol_ch.epoch(), 1);
+
+        // Alice removes bob → a Remove Commit at epoch 2.
+        let remove = alice_ch
+            .apply_membership_delta(
+                &MembershipDelta {
+                    to_add: std::collections::BTreeSet::new(),
+                    to_remove: std::collections::BTreeSet::from([BOB_THUMB]),
+                },
+                &BTreeMap::new(),
+                1002,
+            )
+            .unwrap();
+        assert_eq!(remove.epoch, 2);
+
+        // Carol catches up via process_control on the wrapped Commit frame.
+        let commit_frame = GroupFrame {
+            group_id: [0xAB; GROUP_ID_LEN],
+            epoch: remove.epoch,
+            sender_thumbprint: ALICE_THUMB,
+            member_set_ref: Vec::new(),
+            ciphertext: remove.commit.clone(),
+        };
+        let outcome = carol_ch.process_control(&commit_frame, 1003).unwrap();
+        assert_eq!(
+            outcome,
+            ControlOutcome::Committed { epoch: 2 },
+            "carol must advance to the committer's epoch"
+        );
+        assert_eq!(carol_ch.epoch(), 2, "carol's group state advanced");
+
+        // And carol, now at epoch 2, exchanges traffic with alice — proving her
+        // caught-up key schedule matches the committer's.
+        let frame = alice_ch.encrypt(b"post-eviction", b"").unwrap();
+        assert_eq!(carol_ch.decrypt(&frame, 1004).unwrap(), b"post-eviction");
+    }
+
+    /// An application `PrivateMessage` routed to the control path is rejected
+    /// WITHOUT advancing group state — the mirror of the `decrypt` guard.
+    #[test]
+    fn process_control_rejects_application_message_without_side_effects() {
+        let (mut alice, mut bob) = two_member_channels();
+        let app = alice.encrypt(b"payload", b"").unwrap();
+        let epoch_before = bob.epoch();
+        assert!(matches!(
+            bob.process_control(&app, 1002),
+            Err(GroupChannelError::NotAControlMessage)
+        ));
+        assert_eq!(
+            bob.epoch(),
+            epoch_before,
+            "an application message on the control path must not advance the epoch"
+        );
     }
 }
