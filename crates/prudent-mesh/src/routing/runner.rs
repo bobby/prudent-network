@@ -1713,10 +1713,8 @@ impl TreeRunner {
         // ingest path consults this set to downgrade an unauthorized
         // `is_gateway` claim (L15: the signed flag is authentic to the
         // keyset, but authorization is a VC-scoped property).
-        let gateway_scope = prudent_core::capability::Scope::Admission("mesh.gateway".into());
-        let authorized = verified_claim
-            .effective_capabilities
-            .contains(&gateway_scope);
+        let authorized =
+            crate::trust::vc_authorizes_gateway(&verified_claim.effective_capabilities);
         {
             let mut s = self.state.lock().await;
             s.vc_gateway_authorization.insert(peer_thumb, authorized);

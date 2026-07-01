@@ -68,6 +68,25 @@ use self::disaster::CachedSnapshot;
 #[cfg(feature = "admission-trust")]
 pub use vc_present::{negotiate_vc, VcPresentation, VcResult};
 
+/// The admission scope a Member-VC must carry to be authorized to advertise
+/// itself as an internet gateway (ADR-0077). Single source of truth for both
+/// the runner admit path ([`crate::routing::runner`]) and the daemon
+/// `vc_negotiate` chokepoint ([`crate::daemon::runtime`]) — keeping the string
+/// in one place stops the two admission paths from silently diverging on the
+/// scope name.
+#[cfg(feature = "admission-trust")]
+pub const GATEWAY_SCOPE_NAME: &str = "mesh.gateway";
+
+/// Whether a VC's `effective_capabilities` authorize it to act as an internet
+/// gateway (the [`GATEWAY_SCOPE_NAME`] admission scope, ADR-0077). L15: a peer's
+/// signed `is_gateway` advert flag is authentic to its keyset, but the
+/// *authorization* is this VC-scoped property — so the advert-ingest path
+/// downgrades an unauthorized `is_gateway` claim using this predicate.
+#[cfg(feature = "admission-trust")]
+pub fn vc_authorizes_gateway(caps: &prudent_core::capability::ScopeSet) -> bool {
+    caps.contains(&Scope::Admission(GATEWAY_SCOPE_NAME.into()))
+}
+
 /// Trust mode for a [`crate::quic::endpoint::PeerEndpoint`] /
 /// [`crate::quic::transport::PeerConnection`].
 ///

@@ -32,7 +32,7 @@ use prudent_core::routing::group::{
 };
 use thiserror::Error;
 
-use super::membership::MembershipDelta;
+use super::membership::{MembershipDelta, MAX_GROUP_MEMBERS};
 
 /// Errors from the group channel send/recv path (L11 discriminated).
 #[derive(Debug, Error)]
@@ -89,6 +89,17 @@ pub enum GroupChannelError {
     /// caller may treat it as a no-op.
     #[error("group channel: to-remove member {0:?} is not in the MLS roster")]
     NotAMember(PubkeyThumbprint),
+    /// A [`MembershipDelta`]'s `to_add` or `to_remove` set exceeded
+    /// [`MAX_GROUP_MEMBERS`] (L7 — cap caller-controlled set iteration). A
+    /// single membership tick cannot legitimately add or remove more members
+    /// than the group's hard cap; an over-cap delta is a buggy or hostile
+    /// caller, rejected before it can fold an unbounded set into one oversized
+    /// TreeKEM Commit.
+    #[error(
+        "group channel: membership delta {which} set has {count} entries, exceeds cap {max}",
+        max = MAX_GROUP_MEMBERS
+    )]
+    MembershipDeltaTooLarge { which: &'static str, count: usize },
 }
 
 impl From<MlsError> for GroupChannelError {
@@ -263,21 +274,43 @@ impl<C: MlsConfig> GroupChannel<C> {
         key_packages: &BTreeMap<PubkeyThumbprint, MlsMessage>,
         now_ms: u64,
     ) -> Result<MembershipCommit, GroupChannelError> {
+        // L7: cap the caller-controlled Add/Remove sets before iterating them
+        // into the commit. A single tick can't legitimately touch more members
+        // than the group's hard cap; an over-cap delta is rejected before it
+        // folds an unbounded set into one oversized TreeKEM Commit.
+        if delta.to_add.len() > MAX_GROUP_MEMBERS {
+            return Err(GroupChannelError::MembershipDeltaTooLarge {
+                which: "to_add",
+                count: delta.to_add.len(),
+            });
+        }
+        if delta.to_remove.len() > MAX_GROUP_MEMBERS {
+            return Err(GroupChannelError::MembershipDeltaTooLarge {
+                which: "to_remove",
+                count: delta.to_remove.len(),
+            });
+        }
+
         // thumbprint → leaf index over the CURRENT roster, for removals. The
         // basic-credential identifier is the member's L15 thumbprint (the leaf
-        // identity `session::build_client` installs).
-        let leaf_of: BTreeMap<Vec<u8>, u32> = self
-            .group
-            .roster()
-            .members()
-            .into_iter()
-            .filter_map(|m| {
-                m.signing_identity
-                    .credential
-                    .as_basic()
-                    .map(|b| (b.identifier().to_vec(), m.index))
-            })
-            .collect();
+        // identity `session::build_client` installs). Built only when there are
+        // removals — the common add-only tick never consults it, so scanning
+        // the full roster there is O(N) wasted allocation per membership tick.
+        let leaf_of: BTreeMap<Vec<u8>, u32> = if delta.to_remove.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.group
+                .roster()
+                .members()
+                .into_iter()
+                .filter_map(|m| {
+                    m.signing_identity
+                        .credential
+                        .as_basic()
+                        .map(|b| (b.identifier().to_vec(), m.index))
+                })
+                .collect()
+        };
 
         let mut builder = self.group.commit_builder();
         for thumb in &delta.to_add {

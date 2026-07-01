@@ -1033,9 +1033,8 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                     // daemon path (unlike the runner's `admit_quic_peer_with_vc`)
                     // left `vc_gateway_authorization` unpopulated, trusting an
                     // unauthorized peer's self-signed `is_gateway` flag.
-                    let gateway_scope =
-                        prudent_core::capability::Scope::Admission("mesh.gateway".into());
-                    let authorized = claim.effective_capabilities.contains(&gateway_scope);
+                    let authorized =
+                        crate::trust::vc_authorizes_gateway(&claim.effective_capabilities);
                     if let Err(e) = mailbox_tx
                         .send(TransportEvent::VcGatewayAuthorization {
                             thumb: peer_thumb,

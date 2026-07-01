@@ -602,8 +602,23 @@ impl STHCache for SnapshotFileSthCache {
         let snapshot = match AdmissionSnapshot::load_from_file(&self.path) {
             Ok(s) => s,
             // Unreadable / malformed file → fail-closed (no admission), matching
-            // the empty-cache Missing semantics.
-            Err(_) => return STHLookup::Missing,
+            // the empty-cache Missing semantics. But a corrupt/truncated live
+            // snapshot is NOT the same operational condition as a never-fetched
+            // STH: the verifier can only surface `Missing` as `NoCachedSTH`,
+            // which points the operator at the wrong cause. Log loudly with the
+            // path + concrete error so the real failure is visible (L11/L28) —
+            // this restores the path-attributed signal the old fatal boot-time
+            // seed produced before the live re-read moved the load here.
+            Err(e) => {
+                tracing::error!(
+                    path = %self.path.display(),
+                    error = %e,
+                    "admission STH cache: live snapshot unreadable/malformed — \
+                     failing closed as Missing (admits nobody until repaired); \
+                     this is a corrupt-file condition, not a never-fetched STH",
+                );
+                return STHLookup::Missing;
+            }
         };
         if log != &LogId(snapshot.log_id) {
             return STHLookup::Missing;
