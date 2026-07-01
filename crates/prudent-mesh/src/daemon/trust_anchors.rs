@@ -188,15 +188,26 @@ pub fn build_admission_verifier(
     match snapshot_path {
         Some(path) => {
             let snapshot = load_admission_snapshot(path)?;
+            // M4.2: the verifier's status provider re-reads the snapshot file
+            // on every fetch, so an operator's out-of-band revocation (rewrite
+            // the file) propagates to the admission gate — a revoked peer can
+            // no longer re-connect — without a daemon restart. The same
+            // provider Arc is what the RevocationPoller (M4.2b) will share.
+            let provider =
+                crate::trust::admission_snapshot::build_file_status_provider(path, site_root)
+                    .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
             // A bucket that fails site-signature verification (or a
             // structurally-broken envelope) is fatal at boot, path-attributed
             // so the operator's journald entry points at the seed file.
-            snapshot.build_verifier(site_root).map_err(|source| {
-                DaemonError::AdmissionSnapshotLoad {
+            snapshot
+                .build_verifier(site_root, provider)
+                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
                     path: path.to_path_buf(),
                     source,
-                }
-            })
+                })
         }
         None => Ok(build_stub_verifier(site_root)),
     }

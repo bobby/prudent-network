@@ -55,8 +55,9 @@ pub use site_root::{
 
 #[cfg(feature = "admission-trust")]
 pub use admission_snapshot::{
-    AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket, SnapshotSth,
-    ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES, MAX_SNAPSHOT_BUCKETS,
+    build_file_status_provider, AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket,
+    SnapshotFileStatusSource, SnapshotSth, ADMISSION_SNAPSHOT_VERSION,
+    MAX_ADMISSION_SNAPSHOT_BYTES, MAX_SNAPSHOT_BUCKETS,
 };
 
 #[cfg(feature = "admission-trust")]

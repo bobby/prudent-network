@@ -61,17 +61,19 @@
 //!   we only provision its inputs.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 use prudent_admission::verifier::{
-    InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider, Verifier,
+    InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider, StatusBucketProvider,
+    StatusError, Verifier,
 };
 use prudent_core::codec::cbor::decode_with_limit;
 use prudent_core::codec::cose_sign1::{CoseSign1Error, Ed25519Envelope};
+use prudent_core::credentials::DidUri;
 
 use super::site_root::SiteRootPubkey;
 
@@ -359,29 +361,19 @@ impl AdmissionSnapshot {
         Self::decode(&bytes)
     }
 
-    /// Build a **functional** admission [`Verifier`] from this snapshot,
-    /// trusting exactly the one `site_root`.
+    /// Build the **static in-memory** status provider from this snapshot's
+    /// embedded bucket envelopes, pinned to the Site root's Ed25519 key.
     ///
-    /// Seeding:
-    /// - a [`SignedStatusProvider`] over the embedded bucket envelopes,
-    ///   pinned to the Site root's Ed25519 key. **Every bucket is eagerly
-    ///   verified at load** (one `fetch` per bucket) so a tampered /
-    ///   foreign-signed seed is fatal at boot, not deferred to first admit.
-    /// - a [`MemorySTHCache`] seeded from `rekor_sth`, keyed by `log_id`.
-    ///   **NOMINAL** — no disaster flip; the seeded STH obeys the 24h
-    ///   staleness window and the poller (M4.2) refreshes it online.
-    ///
-    /// Unlike the fail-closed stub, the returned verifier ADMITS a
-    /// legitimately-issued member whose VC references a seeded bucket + STH.
-    pub fn build_verifier(
+    /// The buckets are fixed at the moment the snapshot was decoded — this
+    /// provider never re-reads. Suitable for unit tests and any boot verifier
+    /// that only needs the seed state. The daemon prefers
+    /// [`build_file_status_provider`] (which re-reads the file live, so
+    /// operator revocations propagate without a restart — M4.2).
+    pub fn in_memory_status_provider(
         &self,
         site_root: &SiteRootPubkey,
-    ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
-        let site_key = ed25519_dalek::VerifyingKey::from_bytes(&site_root.root_keyset.ed25519)
-            .map_err(|_| AdmissionSnapshotError::SiteRootKeyInvalid)?;
-        let mut pinned = HashMap::new();
-        pinned.insert(site_root.site_did.clone(), site_key);
-
+    ) -> Result<Arc<dyn StatusBucketProvider>, AdmissionSnapshotError> {
+        let pinned = pinned_site_key(site_root)?;
         let raw = InMemoryRawStatusProvider::new();
         for b in &self.buckets {
             let env = Ed25519Envelope::decode(&b.envelope_bytes).map_err(|source| {
@@ -392,13 +384,37 @@ impl AdmissionSnapshot {
             })?;
             raw.insert(b.url.clone(), env);
         }
-        let signed = SignedStatusProvider::new(raw, pinned);
+        Ok(Arc::new(SignedStatusProvider::new(raw, pinned)))
+    }
 
-        // Eager fatal-on-boot verification. `fetch` runs the exact L25
-        // domain-separated `status_list_bucket_signing_input` check the
-        // verifier uses at admit time — reused, never re-derived.
+    /// Build a **functional** admission [`Verifier`] from this snapshot over
+    /// the supplied `status_provider`, trusting exactly the one `site_root`.
+    ///
+    /// The provider is either [`in_memory_status_provider`](Self::in_memory_status_provider)
+    /// (static) or [`build_file_status_provider`] (live, file-backed). Sharing
+    /// one `Arc<dyn StatusBucketProvider>` between this verifier and the
+    /// RevocationPoller (M4.2) makes them a single source of truth.
+    ///
+    /// **Every bucket is eagerly verified at load** (one `fetch` per bucket
+    /// through `status_provider` — the exact L25 domain-separated
+    /// `status_list_bucket_signing_input` check the verifier uses at admit
+    /// time, reused not re-derived) so a tampered / foreign-signed / missing
+    /// bucket is fatal at boot, not deferred to first admit. The
+    /// [`MemorySTHCache`] is seeded from `rekor_sth` keyed by `log_id`,
+    /// **NOMINAL** — no disaster flip; the seeded STH obeys the 24h staleness
+    /// window.
+    ///
+    /// Unlike the fail-closed stub, the returned verifier ADMITS a
+    /// legitimately-issued member whose VC references a seeded bucket + STH.
+    pub fn build_verifier(
+        &self,
+        site_root: &SiteRootPubkey,
+        status_provider: Arc<dyn StatusBucketProvider>,
+    ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
+        // Eager fatal-on-boot verification via the provider. A file-backed
+        // provider re-reads the live file here, so a bad seed is caught now.
         for b in &self.buckets {
-            signed
+            status_provider
                 .fetch(&b.url)
                 .map_err(|e| AdmissionSnapshotError::BucketVerify {
                     url: b.url.clone(),
@@ -424,11 +440,73 @@ impl AdmissionSnapshot {
 
         Ok(Arc::new(Verifier::new(
             vec![site_root.to_trusted_root()],
-            Arc::new(signed) as Arc<dyn StatusBucketProvider>,
+            status_provider,
             Arc::new(sth_cache) as Arc<dyn STHCache>,
             LogId(self.log_id),
         )))
     }
+}
+
+/// Build the pinned `{issuer_did → Ed25519 verifying key}` map for a Site
+/// root — the input `SignedStatusProvider` uses to authenticate buckets.
+fn pinned_site_key(
+    site_root: &SiteRootPubkey,
+) -> Result<HashMap<DidUri, ed25519_dalek::VerifyingKey>, AdmissionSnapshotError> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&site_root.root_keyset.ed25519)
+        .map_err(|_| AdmissionSnapshotError::SiteRootKeyInvalid)?;
+    let mut pinned = HashMap::new();
+    pinned.insert(site_root.site_did.clone(), key);
+    Ok(pinned)
+}
+
+/// A [`RawStatusBucketProvider`] that **re-reads the seeded snapshot file on
+/// every fetch**, so an operator who atomically replaces
+/// `cfg.admission_snapshot_path` with an updated bucket (out-of-band
+/// revocation) has it reflected at the next admission check AND the next
+/// RevocationPoller tick (M4.2) — no daemon restart. This is the offline
+/// "freshness" source that turns the M4.1 static floor into a live status
+/// plane. Each fetch is bounded by [`MAX_ADMISSION_SNAPSHOT_BYTES`] via
+/// [`AdmissionSnapshot::load_from_file`].
+#[derive(Clone, Debug)]
+pub struct SnapshotFileStatusSource {
+    path: PathBuf,
+}
+
+impl SnapshotFileStatusSource {
+    /// Point the source at the on-disk snapshot file.
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl RawStatusBucketProvider for SnapshotFileStatusSource {
+    fn fetch_envelope(&self, bucket_url: &str) -> Result<Ed25519Envelope, StatusError> {
+        let snapshot = AdmissionSnapshot::load_from_file(&self.path)
+            .map_err(|e| StatusError::Transport(format!("reload admission snapshot: {e}")))?;
+        let bucket = snapshot
+            .buckets
+            .iter()
+            .find(|b| b.url == bucket_url)
+            .ok_or_else(|| StatusError::NotFound(bucket_url.to_string()))?;
+        Ed25519Envelope::decode(&bucket.envelope_bytes)
+            .map_err(|e| StatusError::Transport(format!("bucket envelope decode: {e}")))
+    }
+}
+
+/// Build a **live, file-backed** status provider from the seeded snapshot at
+/// `snapshot_path`, pinned to `site_root`. Unlike
+/// [`AdmissionSnapshot::in_memory_status_provider`], it re-reads the file on
+/// every `fetch` (via [`SnapshotFileStatusSource`]), so out-of-band
+/// revocations propagate live to both the admission gate and the
+/// RevocationPoller (M4.2) without a restart. The `SignedStatusProvider`
+/// wrapper verifies every fetched bucket against `site_root`.
+pub fn build_file_status_provider(
+    snapshot_path: &Path,
+    site_root: &SiteRootPubkey,
+) -> Result<Arc<dyn StatusBucketProvider>, AdmissionSnapshotError> {
+    let pinned = pinned_site_key(site_root)?;
+    let raw = SnapshotFileStatusSource::new(snapshot_path.to_path_buf());
+    Ok(Arc::new(SignedStatusProvider::new(raw, pinned)))
 }
 
 // ------ Local extract helpers (the prudent-core variants are
@@ -741,8 +819,12 @@ pub(crate) mod test_support {
         let vc_id = [0xA0u8; 16];
 
         let snap = snapshot_for(&issuer, &vc_id, &[]);
+        let site_root = site_root_of(&issuer);
+        let provider = snap
+            .in_memory_status_provider(&site_root)
+            .expect("provider builds");
         let verifier = snap
-            .build_verifier(&site_root_of(&issuer))
+            .build_verifier(&site_root, provider)
             .expect("functional verifier builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -772,7 +854,11 @@ pub(crate) mod test_support {
 
         // Bucket index 10 is the member's slot; mark it revoked.
         let snap = snapshot_for(&issuer, &vc_id, &[10]);
-        let verifier = snap.build_verifier(&site_root_of(&issuer)).expect("builds");
+        let site_root = site_root_of(&issuer);
+        let provider = snap
+            .in_memory_status_provider(&site_root)
+            .expect("provider builds");
+        let verifier = snap.build_verifier(&site_root, provider).expect("builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
         let env = member_vc(&vc_id, &member, &issuer, caps, 10);
@@ -801,8 +887,14 @@ pub(crate) mod test_support {
         snap.buckets[0].envelope_bytes[mid] ^= 0xFF;
 
         // `expect_err` would require `Arc<Verifier>: Debug` (it isn't), so
-        // match explicitly.
-        let err = match snap.build_verifier(&site_root_of(&issuer)) {
+        // match explicitly. A broken-COSE tamper surfaces at provider build
+        // (BucketEnvelopeDecode); a valid-COSE-bad-sig tamper at the eager
+        // verify inside build_verifier (BucketVerify).
+        let site_root = site_root_of(&issuer);
+        let err = match snap
+            .in_memory_status_provider(&site_root)
+            .and_then(|p| snap.build_verifier(&site_root, p))
+        {
             Ok(_) => panic!("tampered bucket must be fatal at boot"),
             Err(e) => e,
         };
@@ -830,7 +922,11 @@ pub(crate) mod test_support {
         let mut snap = snapshot_for(&issuer, &vc_id, &[]);
         snap.buckets[0].envelope_bytes = signed_bucket_envelope(&attacker, &[]);
 
-        let err = match snap.build_verifier(&site_root_of(&issuer)) {
+        let site_root = site_root_of(&issuer);
+        let err = match snap
+            .in_memory_status_provider(&site_root)
+            .and_then(|p| snap.build_verifier(&site_root, p))
+        {
             Ok(_) => panic!("foreign-signed bucket must be rejected"),
             Err(e) => e,
         };
@@ -838,5 +934,55 @@ pub(crate) mod test_support {
             matches!(err, AdmissionSnapshotError::BucketVerify { .. }),
             "{err:?}"
         );
+    }
+
+    /// M4.2a: the file-backed provider reflects LIVE edits to the snapshot
+    /// file. An operator revoking a member out-of-band (atomically rewriting
+    /// the file with the member's bucket bit set) is honoured by the SAME
+    /// running verifier — no restart. This is the "static floor → live plane"
+    /// upgrade the RevocationPoller (M4.2b) builds on: admission itself now
+    /// rejects a revoked peer's re-connection.
+    #[test]
+    fn file_status_source_reflects_live_file_edits() {
+        let issuer = Party::from_seed(0x40, "issuer.snap.example");
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let vc_id = [0xA0u8; 16];
+        let site_root = site_root_of(&issuer);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("admission-snapshot.cbor");
+
+        // Seed the file with the member's bucket bit CLEAR.
+        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[]).encode()).expect("write");
+
+        let provider = build_file_status_provider(&path, &site_root).expect("file provider");
+        let boot = snapshot_for(&issuer, &vc_id, &[]);
+        let verifier = boot
+            .build_verifier(&site_root, provider)
+            .expect("verifier builds over the live file");
+
+        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+        let mk_input = || {
+            prudent_admission::verifier::VerifierInput::new(
+                member_vc(&vc_id, &member, &issuer, caps.clone(), 10),
+                Scope::admission("mesh.peer").expect("scope"),
+                NOW_MS,
+            )
+        };
+
+        // Clear file → admitted.
+        verifier
+            .verify(mk_input())
+            .expect("admitted while the file bucket bit is clear");
+
+        // Operator revokes out-of-band: rewrite the file with the member's
+        // bucket index (10) set. NO new verifier, NO restart.
+        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[10]).encode()).expect("rewrite");
+
+        // The SAME verifier now rejects — the file-backed provider re-read the
+        // updated bucket on this fetch.
+        verifier
+            .verify(mk_input())
+            .expect_err("live file revocation must reject without restart");
     }
 }
