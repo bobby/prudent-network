@@ -168,10 +168,10 @@ fn write_positive_peer_advertisements(dir: &Path) {
     }
 }
 
-/// ADR-0078 `GroupFrame` positive vectors. Three instances exercising:
-/// (1) empty member_set_ref + small ciphertext, (2) non-empty member_set_ref
-/// + mid-size ciphertext, (3) a `> u32` epoch + a large member_set_ref + an
-/// MLS-message-sized ciphertext. The MLS ciphertext is opaque to the wire
+/// ADR-0078 `GroupFrame` positive vectors — three instances exercising an
+/// empty member_set_ref with small ciphertext, a non-empty member_set_ref with
+/// mid-size ciphertext, and a beyond-u32 epoch with a large member_set_ref plus
+/// an MLS-message-sized ciphertext. The MLS ciphertext is opaque to the wire
 /// type, so the bytes are deterministic fill — what's frozen is the envelope
 /// framing, not any keyed payload.
 fn write_positive_group_frames(dir: &Path) {
