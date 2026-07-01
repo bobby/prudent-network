@@ -1027,3 +1027,106 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     let _ = timeout(Duration::from_secs(8), a_handle).await;
     let _ = timeout(Duration::from_secs(8), b_handle).await;
 }
+
+/// ADR-0077 gateway-authorization gate, wired end-to-end through the DAEMON
+/// admission path (#1 fix). daemon-B advertises `is_gateway = true` but its
+/// Member-VC grants only `mesh.peer` (no `mesh.gateway`). daemon-A admits B via
+/// `handle_accepted_connection`, which now emits `TransportEvent::VcGatewayAuthorization
+/// { thumb: B, authorized: false }` into the runner — so when B's advert
+/// arrives, A downgrades the unauthorized `is_gateway` claim
+/// (`gateway_claim_unauthorized`).
+///
+/// This closes the bypass where the daemon path left `vc_gateway_authorization`
+/// unpopulated (it was only set by the runner's unused `admit_quic_peer_with_vc`),
+/// so an unauthorized peer's self-signed gateway flag was trusted. A single
+/// negative assertion suffices: if the event were not emitted the map entry
+/// would be absent (no downgrade → fail), and if `authorized` were inverted the
+/// entry would be `true` (no downgrade → fail).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthorized_gateway_advert_downgraded() {
+    const ALICE_SEED: u8 = 0x81;
+    const BOB_SEED: u8 = 0x82;
+    let issuer = Party::from_seed(0x80, "issuer.gw-downgrade.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.gw-downgrade.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.gw-downgrade.example");
+
+    // Both hold ONLY mesh.peer — crucially, bob has NO mesh.gateway, yet bob
+    // will advertise is_gateway = true (gateway flag below).
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let vc_id = [0xC0u8; 16];
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xF2; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xF4; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_metrics = Arc::clone(&daemon_a.metrics);
+
+    // daemon-A: inbound only, not a gateway.
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        None,
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        false,
+        tokio::sync::watch::channel(false).1,
+        Some(admission_ctx(&alice_env)),
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: bootstraps to A and ADVERTISES is_gateway = true (gateway flag
+    // + matching startup watch value) despite its VC lacking mesh.gateway.
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("gw-downgrade daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        None,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        true,                                // B advertises is_gateway = true
+        tokio::sync::watch::channel(true).1, // startup watch value matches
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // A must downgrade B's unauthorized is_gateway advert.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut downgraded = false;
+    while Instant::now() < deadline {
+        if a_metrics.gateway_claim_unauthorized_total() >= 1 {
+            downgraded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        downgraded,
+        "daemon-A did not downgrade B's unauthorized is_gateway advert \
+         (gateway_claim_unauthorized = {}); the ADR-0077 gate is unwired on the \
+         daemon admission path",
+        a_metrics.gateway_claim_unauthorized_total(),
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
+}

@@ -1024,6 +1024,31 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                     if let Ok(mut reg) = admission.admitted_members.lock() {
                         reg.insert(peer_thumb, view);
                     }
+                    // ADR-0077 (#1): carry the peer's gateway-role
+                    // authorization into runner state, keyed on the
+                    // AUTHENTICATED thumbprint, so the advert-downgrade gate
+                    // enforces it. Emitted here — before `register` + the
+                    // `PeerUp` below — so the runner records it ahead of any
+                    // advert the peer can send. Closes the bypass where the
+                    // daemon path (unlike the runner's `admit_quic_peer_with_vc`)
+                    // left `vc_gateway_authorization` unpopulated, trusting an
+                    // unauthorized peer's self-signed `is_gateway` flag.
+                    let gateway_scope =
+                        prudent_core::capability::Scope::Admission("mesh.gateway".into());
+                    let authorized = claim.effective_capabilities.contains(&gateway_scope);
+                    if let Err(e) = mailbox_tx
+                        .send(TransportEvent::VcGatewayAuthorization {
+                            thumb: peer_thumb,
+                            authorized,
+                        })
+                        .await
+                    {
+                        // Mailbox closed — runner exited. Nothing registered
+                        // yet, so just bail (mirrors the PeerUp-send path).
+                        return Err(DaemonError::MailboxClosed(format!(
+                            "VcGatewayAuthorization send: {e}"
+                        )));
+                    }
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);

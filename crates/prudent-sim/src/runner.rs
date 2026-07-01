@@ -458,6 +458,11 @@ impl TreeRunnerLike for StubTreeRunner {
                                             }
                                         }
                                     }
+                                    // ADR-0077 gateway authorization is an
+                                    // admission-trust / production-daemon
+                                    // concern; the actor-sim stub runner has no
+                                    // gateway roles, so it ignores this event.
+                                    TransportEvent::VcGatewayAuthorization { .. } => {}
                                 }
                                 let snap = s.snapshot();
                                 // We don't care whether anyone is
