@@ -89,11 +89,18 @@ Use a dual-stack / IPv6 test site (`test-ipv6.com`, `ipv6.google.com`).
 ## Federation (M5 — scoped federation adverts)
 
 A **federated backhaul** is a link to a *peer network* — another Prudent
-Site's `fd<gid'>::/48`, a Yggdrasil `0200::/7`, any routed IPv6 domain that is
-**not** the internet. It gets its own role, separate from `gateway`, because
-the daemon's advert is scoped: a federation-only node attracts exactly the
-federated traffic it can carry, while `is_gateway` attracts `::/0`. The two
-roles are orthogonal — a node can hold both, either, or neither.
+Site's `fd<gid'>::/48`, any routed IPv6 **ULA** domain that is **not** the
+internet. It gets its own role, separate from `gateway`, because the daemon's
+advert is scoped: a federation-only node attracts exactly the federated
+traffic it can carry, while `is_gateway` attracts `::/0`. The two roles are
+orthogonal — a node can hold both, either, or neither.
+
+**ADR-0082 bound:** federation routing covers exactly RFC 4193 ULA space
+(`fc00::/7`). `FED_PREFIXES` entries must be ULA (`check-config` rejects
+anything else — a non-ULA prefix would be advertised but never matched), and
+a ULA destination with no federated route **drops** at the first hop
+(`ula_no_route_drop`) rather than leaking toward the internet uplink.
+Non-ULA federation (e.g. Yggdrasil's `0200::/7`) is out of v1 scope.
 
 `netmgr.env` knobs (all default off):
 
@@ -101,7 +108,7 @@ roles are orthogonal — a node can hold both, either, or neither.
 |------|---------|
 | `FED_IFACE` | Interface facing the peer network (`""` disables federation). |
 | `FED_ADDR` | Optional address/CIDR to hold on `FED_IFACE` (e.g. `fd99:aabb::2/64`) so the peer network can route replies back to this node. |
-| `FED_PREFIXES` | Space-separated peer prefixes this node can reach, e.g. `"fd99:aabb::/32"`. Written into the daemon's `federated_prefixes` when the backhaul is live. ≤ 16 entries, canonical (host bits zero) — the daemon's `check-config` validates. |
+| `FED_PREFIXES` | Space-separated peer prefixes this node can reach, e.g. `"fd99:aabb::/32"`. Written into the daemon's `federated_prefixes` when the backhaul is live. ≤ 16 entries, canonical (host bits zero), **ULA-space only** (ADR-0082) — the daemon's `check-config` validates all three. |
 | `FED_NEXTHOP` | Optional next-hop router on `FED_IFACE` (default: prefixes are on-link). |
 | `FED_PROBE_ADDR` | Optional peer-network address to `ping6` each tick; an unanswered probe **withdraws** the advert (carrier-up with a dead peer router does not attract traffic it can't deliver). |
 | `FED_REMOTE_PREFIXES` | Prefixes **other** nodes carry, steered into the mesh (`route → prdt0`). Needed only on a node that is itself an internet gateway — its uplink default route would otherwise swallow (and leak) peer-network ULAs. Non-gateway nodes already send them into the mesh via `::/0 dev prdt0`. |

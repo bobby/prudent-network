@@ -190,6 +190,16 @@ pub struct MeshMetrics {
     /// never falls back to the internet gateway (a peer-network ULA is
     /// not internet-routable and must not leak toward the uplink).
     federation_no_carrier_drop: AtomicU64,
+    /// ADR-0082: ULA-space (`fc00::/7`) packets dropped because NO
+    /// federated prefix — self's or any peer's — covers them at all.
+    /// Distinct from `federation_no_carrier_drop` (a covering carrier
+    /// is advertised but its link is down) and from
+    /// `mesh_no_route_drop` (this mesh's own `fd[GID]::/48`). A ULA is
+    /// never internet-routable, so these MUST drop rather than egress
+    /// toward the uplink; the typical source is a
+    /// `FED_REMOTE_PREFIXES`-steered destination whose carrier
+    /// withdrew its advert.
+    ula_no_route_drop: AtomicU64,
     /// `federated_prefixes` claims cleared because the peer's VC
     /// `ScopeSet` lacked `mesh.federation` (admission-trust path). The
     /// peer is NOT disconnected — this is a policy event.
@@ -916,6 +926,9 @@ impl MeshMetrics {
         self.federation_no_carrier_drop
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_ula_no_route_drop(&self) {
+        self.ula_no_route_drop.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_federation_claim_unauthorized(&self) {
         self.federation_claim_unauthorized
             .fetch_add(1, Ordering::Relaxed);
@@ -1224,6 +1237,9 @@ impl MeshMetrics {
     }
     pub fn federation_no_carrier_drop_total(&self) -> u64 {
         self.federation_no_carrier_drop.load(Ordering::Relaxed)
+    }
+    pub fn ula_no_route_drop_total(&self) -> u64 {
+        self.ula_no_route_drop.load(Ordering::Relaxed)
     }
     pub fn federation_claim_unauthorized_total(&self) -> u64 {
         self.federation_claim_unauthorized.load(Ordering::Relaxed)

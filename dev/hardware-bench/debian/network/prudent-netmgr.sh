@@ -58,7 +58,8 @@ STA_SSID=""                          # configured Wi-Fi to join when no Ethernet
 TICK_SECS=20                         # safety re-eval cadence
 # --- federation (M5, scoped federation adverts) ----------------------------
 # A *federated backhaul* is a link to a PEER network (another Prudent Site's
-# ULA, a Yggdrasil range, …) — NOT the internet. When it is live, this node
+# ULA — federation is ULA-only in v1, ADR-0082) — NOT the internet. When live,
+# this node
 # advertises the peer network's prefixes via the daemon's `federated_prefixes`
 # (SIGHUP hot-reload, mirror of the `gateway` flag) so the mesh routes exactly
 # that federated traffic toward it — without claiming the internet `is_gateway`

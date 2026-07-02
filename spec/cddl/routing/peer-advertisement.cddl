@@ -28,8 +28,12 @@ tree_coordinate = {
 ;
 ; `federated_prefixes` (M5, scoped federation adverts): the peer-network
 ; prefixes this node can reach across a federation boundary (a peer Site's
-; fd<gid'>::/48 ULA, a Yggdrasil 0200::/7 range, etc.). A member whose
-; destination falls in one routes toward this node — a SCOPED egress claim,
+; fd<gid'>::/48 ULA, etc.). The WIRE accepts any canonical prefix, but v1
+; consumers only ever ROUTE ULA-space (fc00::/7) prefixes — ADR-0082 bounds
+; federation routing to ULA space so no advert (however broad; ::/0 is
+; wire-valid) can capture internet egress; a non-ULA entry is inert. A member
+; whose destination falls in one routes toward this node — a SCOPED egress
+; claim,
 ; distinct from `is_gateway` (the unscoped internet ::/0 egress), so a
 ; federation-only node (no internet uplink) attracts only the federated
 ; traffic it can serve without blackholing ::/0. Required (empty array =

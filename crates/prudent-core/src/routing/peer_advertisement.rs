@@ -81,7 +81,10 @@ pub struct PeerAdvertisement {
     pub is_gateway: bool,
     /// M5 (scoped federation adverts): peer-network prefixes this node can
     /// reach across a federation boundary (e.g. a peer Site's `fd<gid'>::/48`
-    /// ULA, or a Yggdrasil `0200::/7` range). A member whose destination falls
+    /// ULA). The wire accepts any canonical prefix; v1 consumers only ever
+    /// *route* ULA-space (`fc00::/7`) prefixes — ADR-0082 bounds federation
+    /// routing to ULA space so no advert can capture internet egress; a
+    /// non-ULA entry is inert. A member whose destination falls
     /// in one of these routes toward this node — a **scoped** egress claim,
     /// distinct from [`is_gateway`](Self::is_gateway) (the unscoped internet
     /// `::/0` egress). This lets a federation-only node (peer-reachable, no

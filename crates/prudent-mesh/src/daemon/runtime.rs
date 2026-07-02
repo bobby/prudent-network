@@ -636,43 +636,45 @@ impl DirectPeersNextHopTable {
             .min()
     }
 
-    /// M5: federation routing for a non-member destination. Returns
-    /// `None` when no federated prefix — self's or any peer's — covers
-    /// `dest` (the destination is not federated; the caller falls
-    /// through to the internet-gateway path — longest-prefix-match
-    /// semantics, since every federated prefix is more specific than
-    /// the implicit `::/0`). `Some(_)` is final: a federated
-    /// destination never falls back to the internet gateway (a
-    /// peer-network address is not internet-routable and must not leak
-    /// toward the uplink) — if the only advertising carriers are not
-    /// live direct peers, the packet drops with its dedicated counter.
+    /// M5 / ADR-0082: federation routing, **total over ULA space**.
+    ///
+    /// Returns `None` exactly when `dest` is not an RFC 4193 ULA
+    /// (`fc00::/7`) — a globally-routable destination that belongs to
+    /// the internet-gateway path. For a ULA destination the decision is
+    /// FINAL (`Some(_)` always): routed federated, or dropped — a ULA
+    /// is by construction not internet-routable, so handing it to the
+    /// gateway path would leak it toward the uplink AND silently fail
+    /// to deliver. Two dedicated drop counters keep the failure modes
+    /// distinct (L28): `federation_no_carrier_drop` (a covering carrier
+    /// is advertised but not a live link) vs `ula_no_route_drop` (no
+    /// coverage at all — typically a `FED_REMOTE_PREFIXES`-steered
+    /// destination whose carrier's advert has been withdrawn, or a
+    /// foreign ULA the mesh never carried).
+    ///
+    /// The ULA bound is also the breadth bound: advert ingest
+    /// count-caps `federated_prefixes` but never bounds their
+    /// *breadth*, so without it a single broad advert (e.g. `::/0`)
+    /// from any peer would capture — or, once its link drops,
+    /// blackhole — the whole mesh's internet egress. It also returns
+    /// before the peer-table scan + Vec allocation, so the common
+    /// internet-forwarding case pays one O(1) byte test.
     ///
     /// Carrier choice is deterministic: longest matching prefix (most
     /// specific claim), then lex-min address — mirroring
     /// [`Self::direct_gateway_ipv6`]. Loop-free by the ADR-0077
     /// construction: a carrier whose own prefix covers `dest` egresses
-    /// locally and never forwards.
+    /// locally and never forwards. The routing-core mirror is
+    /// `crate::routing::forward::route_to_federation` — same semantics
+    /// (ULA-bounded, LPM-first, never falls back to the internet path);
+    /// only the final tie key differs by layer-available data (tree
+    /// distance there, lex-min address here — the same split as the
+    /// gateway pair, ADR-0082).
     fn federation_lookup(
         &self,
         dest: prudent_core::address::Ipv6Address,
     ) -> Option<crate::data_plane::next_hop::NextHopDecision> {
         use crate::data_plane::next_hop::NextHopDecision;
-        // Federation only ever routes RFC 4193 ULA (`fc00::/7`)
-        // peer-network destinations — the address space every Prudent
-        // mesh (own and federated peer networks) draws from. A non-ULA
-        // (globally-routable) destination belongs to the
-        // internet-gateway path and MUST NOT be captured here: advert
-        // ingest count-caps `federated_prefixes` but never bounds their
-        // *breadth*, so without this gate a single broad advert (e.g.
-        // `::/0`) from any peer would override the gateway Egress branch
-        // below and hijack — or, once that peer's link drops, blackhole
-        // (`federation_no_carrier_drop`) — the whole mesh's internet
-        // egress. Bounding federation to ULA space closes that hole
-        // (a peer network legitimately lives there; the internet does
-        // not) and, as a bonus, returns before the peer-table scan +
-        // Vec allocation on the internet forwarding hot path — the
-        // common no-federation case pays only this O(1) byte test.
-        if !Self::is_ula(dest) {
+        if !dest.is_unique_local() {
             return None;
         }
         if self
@@ -684,10 +686,17 @@ impl DirectPeersNextHopTable {
         {
             return Some(NextHopDecision::FederationEgress);
         }
-        let table = self.peer_table.as_ref()?;
-        let carriers = table.federation_carrier_addresses(dest);
+        let carriers = self
+            .peer_table
+            .as_ref()
+            .map(|t| t.federation_carrier_addresses(dest))
+            .unwrap_or_default();
         if carriers.is_empty() {
-            return None;
+            // ADR-0082: no coverage anywhere — drop, never egress.
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_ula_no_route_drop();
+            }
+            return Some(NextHopDecision::Drop);
         }
         let live = carriers
             .into_iter()
@@ -724,17 +733,6 @@ impl DirectPeersNextHopTable {
         let gid = self.peer_links.network_gid();
         let bytes = dest.as_bytes();
         bytes[0] == RFC4193_PREFIX_BYTE && bytes[1..1 + NETWORK_GID_LEN_BYTES] == *gid.as_bytes()
-    }
-
-    /// True when `dest` is an RFC 4193 Unique-Local Address (`fc00::/7`)
-    /// — the address space every Prudent mesh (this node's own
-    /// `fd[GID]::/48` and every federated peer network) draws from, and
-    /// which is by construction not internet-routable. Federation
-    /// routing ([`Self::federation_lookup`]) is bounded to this space so
-    /// a broad advertised `federated_prefixes` entry can never capture a
-    /// globally-routable (internet) destination.
-    fn is_ula(dest: prudent_core::address::Ipv6Address) -> bool {
-        (dest.as_bytes()[0] & 0xfe) == 0xfc
     }
 }
 
@@ -787,11 +785,13 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
             }
             return NextHopDecision::Drop;
         }
-        // M5: federation first — a non-member destination inside a
-        // federated prefix (self's → FederationEgress; a live peer
-        // carrier's → Forward toward it) is a more specific route than
-        // the internet's implicit `::/0`, and once matched it never
-        // falls back to the internet gateway (see `federation_lookup`).
+        // M5 / ADR-0082: federation owns ULA space — a non-member ULA
+        // destination is routed federated (self's prefix →
+        // FederationEgress; a live peer carrier's → Forward toward it)
+        // or DROPPED, and never reaches the internet-gateway path below
+        // (a ULA is not internet-routable; egressing it would leak it
+        // toward the uplink and silently fail). `federation_lookup`
+        // returns `None` only for a globally-routable destination.
         if let Some(decision) = self.federation_lookup(dest) {
             return decision;
         }
@@ -3007,13 +3007,16 @@ mod tests {
         }
     }
 
-    /// M5: a destination inside one of THIS node's own federated
-    /// prefixes resolves to `FederationEgress` — taking precedence over
-    /// the internet-gateway `Egress` (LPM: the prefix is more specific
-    /// than ::/0) — and `set_federated_prefixes` hot-swaps the live
-    /// table in place, mirroring `set_gateway`.
+    /// M5 / ADR-0082: federation owns ULA space. A ULA destination
+    /// inside one of THIS node's own federated prefixes resolves to
+    /// `FederationEgress`; a ULA with NO coverage anywhere DROPS with
+    /// the dedicated `ula_no_route_drop` counter — it never reaches the
+    /// internet-gateway `Egress`, even on a gateway node (a ULA is not
+    /// internet-routable; egressing it would leak it toward the uplink
+    /// and silently fail to deliver). `set_federated_prefixes`
+    /// hot-swaps the live table in place, mirroring `set_gateway`.
     #[test]
-    fn direct_peers_table_federation_egress_for_self_prefix_precedes_gateway() {
+    fn direct_peers_table_self_prefix_federation_egresses_and_unrouted_ula_drops() {
         use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
         let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
         let fed_dest = prudent_core::address::Ipv6Address([
@@ -3027,23 +3030,32 @@ mod tests {
         let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
             [0; 5],
         )));
+        let metrics = MeshMetrics::arc();
         let table = DirectPeersNextHopTable::with_gateway(
             self_addr,
             links,
             crate::peer::PeerTable::arc(),
-            true, // internet gateway too — federation must still win
-            MeshMetrics::arc(),
+            true, // internet gateway too — ULA space is still off-limits
+            Arc::clone(&metrics),
         );
-        // No prefixes yet → the gateway path egresses it.
-        assert_eq!(table.lookup(fed_dest), NextHopDecision::Egress);
+        // No coverage anywhere → the foreign ULA DROPS (never Egress),
+        // with the dedicated counter (ADR-0082).
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.ula_no_route_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
         // Hot-supply the federation prefix → the very next lookup
         // federation-egresses instead.
         table.set_federated_prefixes(vec![fed_pfx]);
         assert_eq!(table.federated_prefixes(), vec![fed_pfx]);
         assert_eq!(table.lookup(fed_dest), NextHopDecision::FederationEgress);
-        // Hot-remove → back to the internet-gateway behaviour.
+        // Hot-remove → back to the unrouted-ULA drop (still never Egress).
         table.set_federated_prefixes(Vec::new());
-        assert_eq!(table.lookup(fed_dest), NextHopDecision::Egress);
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.ula_no_route_drop_total(), 2);
+        // A genuine (global-unicast) internet destination still egresses
+        // throughout — the ULA bound is per-destination, not a mode.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
     }
 
     /// M5 leak guard: a destination covered by a KNOWN carrier's

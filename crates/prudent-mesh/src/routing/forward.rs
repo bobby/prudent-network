@@ -207,26 +207,27 @@ fn route_to_gateway(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
     }
 }
 
-/// M5 (scoped federation adverts): route a non-member destination that
-/// falls inside a federated prefix toward its carrier. Returns `None`
-/// when no prefix — self's or any candidate's — contains the
-/// destination (or the caller supplied no `dest_address`), in which
-/// case the destination is not federated and falls through to the
-/// unscoped internet-gateway path. Federation-before-gateway is
-/// longest-prefix-match semantics: every federated prefix is more
-/// specific than the internet's implicit `::/0`.
+/// M5 / ADR-0082 (scoped federation adverts): federation routing,
+/// **total over ULA space**.
 ///
-/// `Some(_)` means the destination **is** federated, and the decision
-/// is final — a federated destination never falls back to the internet
-/// gateway. A peer-network address (typically a foreign ULA) is not
-/// internet-routable; handing it to the uplink would leak it toward
-/// the internet and silently fail to deliver. If the only known
-/// carriers are unreachable, the packet drops
-/// ([`ForwardingDecision::Drop`]).
+/// Returns `None` exactly when the caller supplied no `dest_address`
+/// or the destination is not an RFC 4193 ULA (`fc00::/7`) — a
+/// globally-routable destination belongs to the internet-gateway path,
+/// and the ULA bound guarantees no advertised federated prefix
+/// (however broad — `::/0` is a valid canonical prefix) can capture
+/// internet egress. For a ULA destination the decision is FINAL
+/// (`Some(_)` always): routed federated, or dropped — a ULA is by
+/// construction not internet-routable, so falling back to the gateway
+/// path would leak it toward the uplink and silently fail to deliver.
 ///
 /// Carrier choice is deterministic (L18): longest matching prefix
 /// first (most specific claim), then nearest by tree distance from
-/// self, then lex-min thumbprint.
+/// self, then lex-min thumbprint. The production data-plane mirror is
+/// `daemon::runtime::DirectPeersNextHopTable::federation_lookup` —
+/// same semantics (ULA-bounded, LPM-first, never falls back); only the
+/// final tie key differs by layer-available data (tree distance here,
+/// lex-min address there — the same split as [`route_to_gateway`] vs
+/// `direct_gateway_ipv6`, recorded in ADR-0082).
 ///
 /// Loop-free by the same construction as [`route_to_gateway`]: a node
 /// whose own prefix covers the destination egresses locally
@@ -234,6 +235,10 @@ fn route_to_gateway(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
 /// two carriers of the same prefix cannot ping-pong a packet.
 fn route_to_federation(inputs: &ForwardingInputs<'_>) -> Option<ForwardingDecision> {
     let dest = inputs.dest_address?;
+    // ADR-0082 ULA bound: federation owns fc00::/7 and nothing else.
+    if !dest.is_unique_local() {
+        return None;
+    }
     // Federation mirror of ADR-0077 loop guard 1: self covers the
     // destination → egress locally, never forward.
     if inputs
@@ -265,7 +270,11 @@ fn route_to_federation(inputs: &ForwardingInputs<'_>) -> Option<ForwardingDecisi
                 .then(da.cmp(&db))
                 .then_with(|| a.thumb.cmp(&b.thumb))
         });
-    let (carrier, _len) = chosen?;
+    // ADR-0082: a ULA with no coverage anywhere DROPS — it never falls
+    // through to the internet-gateway path.
+    let Some((carrier, _len)) = chosen else {
+        return Some(ForwardingDecision::Drop);
+    };
     // Recurse ordinary member-routing toward the carrier's thumbprint
     // (same shape as `route_to_gateway`).
     let toward = ForwardingInputs {
@@ -1060,6 +1069,69 @@ mod tests {
         );
         let gw = gw_cand([0x33; 32], coord(r, vec![2]));
         let cs = [carrier, gw.clone()];
+        let internet_dest = Ipv6Address([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let inputs = ForwardingInputs {
+            self_thumb: PubkeyThumbprint([0x11; 32]),
+            self_coord: &self_c,
+            dest_thumb: PubkeyThumbprint([0; 32]),
+            dest_coord: None,
+            candidates: &cs,
+            dest_is_member: false,
+            self_is_gateway: false,
+            dest_address: Some(internet_dest),
+            self_federated_prefixes: &[],
+        };
+        assert_eq!(
+            pick_next_hop(&inputs),
+            ForwardingDecision::ToGateway(gw.thumb)
+        );
+    }
+
+    /// ADR-0082: a ULA destination with NO federated coverage anywhere
+    /// drops — it never routes toward the internet gateway (neither
+    /// `ToGateway` toward a peer gateway nor `Egress` on a gateway
+    /// self), because a ULA is not internet-routable and would leak.
+    #[test]
+    fn unrouted_ula_dest_drops_never_routes_to_gateway() {
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let gw = gw_cand([0x33; 32], coord(r, vec![1]));
+        let cs = [gw];
+        for self_is_gateway in [false, true] {
+            let inputs = ForwardingInputs {
+                self_thumb: PubkeyThumbprint([0x11; 32]),
+                self_coord: &self_c,
+                dest_thumb: PubkeyThumbprint([0; 32]),
+                dest_coord: None,
+                candidates: &cs,
+                dest_is_member: false,
+                self_is_gateway,
+                dest_address: Some(fed_dest()), // ULA, nobody covers it
+                self_federated_prefixes: &[],
+            };
+            assert_eq!(
+                pick_next_hop(&inputs),
+                ForwardingDecision::Drop,
+                "self_is_gateway={self_is_gateway}"
+            );
+        }
+    }
+
+    /// ADR-0082 breadth bound (the routing-core mirror of the daemon
+    /// regression test): a candidate advertising `::/0` — a valid
+    /// canonical prefix — must NOT capture a globally-routable
+    /// destination; federation is bounded to ULA space, so the internet
+    /// destination takes the ordinary gateway path.
+    #[test]
+    fn broad_federated_advert_cannot_capture_global_dest() {
+        let r = [0xAA; 32];
+        let self_c = coord(r, vec![]);
+        let default_route = pfx([0u8; 16], 0); // ::/0
+        let hijacker = fed_cand([0x22; 32], coord(r, vec![1]), vec![default_route]);
+        let gw = gw_cand([0x33; 32], coord(r, vec![2]));
+        let cs = [hijacker, gw.clone()];
         let internet_dest = Ipv6Address([
             0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
         ]);

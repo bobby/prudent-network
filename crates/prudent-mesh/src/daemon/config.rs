@@ -110,6 +110,17 @@ pub enum ConfigError {
         entry: String,
         source: prudent_core::address::AddressError,
     },
+    /// ADR-0082: a `federated_prefixes` entry lies outside RFC 4193 ULA
+    /// space (`fc00::/7`). Federation routing is bounded to ULA space —
+    /// a non-ULA prefix would be advertised but never matched by any
+    /// node, a silent no-op the operator should hear about at
+    /// config-check time (L11). Non-ULA federation (e.g. Yggdrasil's
+    /// `0200::/7`) is out of v1 scope per ADR-0082.
+    #[error(
+        "federated_prefixes entry {index} ({entry:?}): outside ULA space (fc00::/7) — \
+         federation routing is ULA-bounded (ADR-0082), this prefix would never match"
+    )]
+    FederatedPrefixNotUla { index: usize, entry: String },
 }
 
 /// Raw TOML-deserialized config. Validated → [`DaemonConfig`] via
@@ -187,14 +198,16 @@ struct DaemonConfigRaw {
 
     /// M5 (scoped federation adverts): the peer-network prefixes this
     /// node can reach across a federation boundary, as
-    /// `"<ipv6-address>/<prefix-len>"` strings (e.g. `"fd99:aabb::/32"`,
-    /// `"0200::/7"`). Defaults to empty — no federated reach. Same
-    /// ownership as `gateway`: the host role-manager writes the value
-    /// and SIGHUPs the daemon; the daemon never probes interfaces
-    /// (L26). Parsed strictly-canonically at validate time (host bits
-    /// below the prefix length are rejected, not masked — L2) and
-    /// capped at `MAX_FEDERATED_PREFIXES` (L7, matching the advert
-    /// decode cap).
+    /// `"<ipv6-address>/<prefix-len>"` strings (e.g. `"fd99:aabb::/32"`).
+    /// Defaults to empty — no federated reach. Same ownership as
+    /// `gateway`: the host role-manager writes the value and SIGHUPs
+    /// the daemon; the daemon never probes interfaces (L26). Parsed
+    /// strictly-canonically at validate time (host bits below the
+    /// prefix length are rejected, not masked — L2), capped at
+    /// `MAX_FEDERATED_PREFIXES` (L7, matching the advert decode cap),
+    /// and bounded to RFC 4193 ULA space (`fc00::/7`) per ADR-0082 —
+    /// federation routing only ever matches ULA destinations, so a
+    /// non-ULA entry would be a silently-inert advert.
     #[serde(default, deserialize_with = "de_capped_federated_prefixes")]
     federated_prefixes: Vec<String>,
 }
@@ -294,13 +307,26 @@ fn parse_federated_prefix(
     let (addr_str, len_str) = entry.split_once('/').ok_or_else(syntax_err)?;
     let addr: std::net::Ipv6Addr = addr_str.parse().map_err(|_| syntax_err())?;
     let len: u8 = len_str.parse().map_err(|_| syntax_err())?;
-    prudent_core::address::Ipv6Prefix::new(addr.octets(), len).map_err(|source| {
+    let prefix = prudent_core::address::Ipv6Prefix::new(addr.octets(), len).map_err(|source| {
         ConfigError::FederatedPrefix {
             index,
             entry: entry.to_string(),
             source,
         }
-    })
+    })?;
+    // ADR-0082: federation routing is bounded to ULA space (fc00::/7).
+    // The whole prefix must sit inside it: len ≥ 7 AND the base address
+    // is ULA. (A shorter prefix — e.g. ::/0 — spans non-ULA space and
+    // would still only ever match ULA destinations; rejecting it keeps
+    // the config an honest statement of what the node can carry.)
+    if len < 7 || !prudent_core::address::Ipv6Address::new(*prefix.prefix_bytes()).is_unique_local()
+    {
+        return Err(ConfigError::FederatedPrefixNotUla {
+            index,
+            entry: entry.to_string(),
+        });
+    }
+    Ok(prefix)
 }
 
 // ----- L7-capped deserializers -------------------------------------------
@@ -595,21 +621,52 @@ mod tests {
 
     #[test]
     fn federated_prefixes_parse_canonical_entries() {
+        // Both ULA halves (fd.. locally-assigned, fc.. reserved) parse;
+        // fc00::/7 itself — the widest legal claim (ADR-0082) — parses.
         let s = r#"
             site_root_pubkey_path = "/x/site.cbor"
             bootstrap_list_path   = "/x/bootstrap.cbor"
             member_vc_paths       = ["/x/v.cbor"]
-            federated_prefixes    = ["fd99:aabb::/32", "0200::/7"]
+            federated_prefixes    = ["fd99:aabb::/32", "fc12::/16", "fc00::/7"]
         "#;
         let cfg = parse_config_str(s).expect("parse");
-        assert_eq!(cfg.federated_prefixes.len(), 2);
+        assert_eq!(cfg.federated_prefixes.len(), 3);
         assert_eq!(cfg.federated_prefixes[0].prefix_len(), 32);
         assert_eq!(
             &cfg.federated_prefixes[0].prefix_bytes()[..4],
             &[0xfd, 0x99, 0xaa, 0xbb]
         );
-        assert_eq!(cfg.federated_prefixes[1].prefix_len(), 7);
-        assert_eq!(cfg.federated_prefixes[1].prefix_bytes()[0], 0x02);
+        assert_eq!(cfg.federated_prefixes[1].prefix_len(), 16);
+        assert_eq!(cfg.federated_prefixes[1].prefix_bytes()[0], 0xfc);
+        assert_eq!(cfg.federated_prefixes[2].prefix_len(), 7);
+    }
+
+    /// ADR-0082: a non-ULA `federated_prefixes` entry is rejected at
+    /// config time — federation routing is ULA-bounded, so a non-ULA
+    /// prefix would be advertised but never matched (a silent no-op the
+    /// operator must hear about, L11).
+    #[test]
+    fn federated_prefix_outside_ula_space_is_rejected() {
+        for bad in [
+            "0200::/7",      // Yggdrasil — out of v1 scope per ADR-0082
+            "2001:db8::/32", // global unicast
+            "::/0",          // spans everything — not an honest ULA claim
+            "64:ff9b::/96",  // the NAT64 well-known prefix
+        ] {
+            let s = format!(
+                r#"
+                    site_root_pubkey_path = "/x/site.cbor"
+                    bootstrap_list_path   = "/x/bootstrap.cbor"
+                    member_vc_paths       = ["/x/v.cbor"]
+                    federated_prefixes    = ["{bad}"]
+                "#
+            );
+            let err = parse_config_str(&s).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::FederatedPrefixNotUla { index: 0, .. }),
+                "entry {bad:?}: got {err:?}"
+            );
+        }
     }
 
     #[test]

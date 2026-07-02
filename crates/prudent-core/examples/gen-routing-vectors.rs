@@ -173,7 +173,10 @@ fn write_positive_peer_advertisements(dir: &Path) {
     }
 
     // M5: a positive vector carrying scoped `federated_prefixes` (a peer-Site
-    // /48 ULA + the Yggdrasil 0200::/7 range) with is_gateway = false — the
+    // /48 ULA + the Yggdrasil 0200::/7 range; the latter is wire-valid but
+    // routing-inert in v1, which is exactly why it belongs in a wire vector —
+    // decoders must accept it even though ADR-0082 bounds routing to
+    // fc00::/7) with is_gateway = false — the
     // federation-only node shape. Exercises decode + canonical-prefix + hybrid
     // signature verify of a federation advert.
     {

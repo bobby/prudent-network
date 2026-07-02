@@ -50,8 +50,9 @@ Known footguns (all cost real time before):
    ```
 
    Sanity: a config with `federated_prefixes = ["fd99:aabb::/32"]` must pass
-   `prudent-meshd check-config`, and one with `["fd99:aabb::1/32"]`
-   (non-canonical) must FAIL naming entry 0.
+   `prudent-meshd check-config`; one with `["fd99:aabb::1/32"]`
+   (non-canonical) and one with `["2001:db8::/32"]` (non-ULA, ADR-0082) must
+   each FAIL naming entry 0.
 
 2. **Deploy to all three nodes** (per `debian/README.md`; the third board gets
    the same treatment as the first two):
@@ -245,12 +246,14 @@ are disjoint and traffic classifies per-prefix.
    advertisement interval (~30 s):
    - C's config returns to `federated_prefixes = []`,
      `federation_reload_applied_total` → 2, still no restart;
-   - B's pings to `fd99:aabb::1` stop being federation-routed. (Expected
-     failure mode after withdrawal: the destination no longer matches any
-     federated prefix, so it falls to the internet-gateway path and dies at
-     the uplink — a ULA is unroutable there. `federation_no_carrier_drop`
-     moves only in the transient window where B still holds C's stale
-     prefix advert but C's link is gone.)
+   - B's pings to `fd99:aabb::1` now **drop at the first hop** (ADR-0082: a
+     ULA never falls back to the internet gateway — that would leak it toward
+     the uplink). Watch the counters tell the story: during the stale-advert
+     window (B still holds C's old prefix advert but C's link is gone) drops
+     count as `federation_no_carrier_drop`; once C's withdrawn advert
+     refreshes B's peer table (~30 s tick) they count as
+     `ula_no_route_drop`. `gateway_egress_total` on A must NOT move for
+     these packets at any point.
    - Replug: everything returns without touching any daemon.
 
 **M5 closes** when 4 + 5 pass. (Governance note: the bench runs TOFU, so the
@@ -280,7 +283,7 @@ for c in production_peer_connected_total forwarding_forward_total \
          gateway_egress_total gateway_selected_total gateway_reload_applied_total \
          federation_advertised_total federation_selected_total \
          federation_egress_total federation_no_carrier_drop_total \
-         federation_reload_applied_total; do
+         ula_no_route_drop_total federation_reload_applied_total; do
   echo -n "$c "; prudent-meshd stats --socket /var/run/prudent-meshd.sock get "$c"
 done
 ```

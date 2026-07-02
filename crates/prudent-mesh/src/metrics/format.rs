@@ -250,6 +250,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "ula_no_route_drop_total",
+        "ULA-space (fc00::/7) packets dropped because no federated prefix covers them at all (ADR-0082: a ULA never egresses toward the internet uplink).",
+        metrics.ula_no_route_drop_total(),
+    );
+    emit(
+        &mut s,
         "federation_claim_unauthorized_total",
         "federated_prefixes claims cleared because the peer VC lacked the mesh.federation scope.",
         metrics.federation_claim_unauthorized_total(),
