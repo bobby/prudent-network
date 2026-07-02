@@ -376,6 +376,15 @@ struct RunnerState {
     /// Only present under `admission-trust`.
     #[cfg(feature = "admission-trust")]
     vc_gateway_authorization: std::collections::BTreeMap<PubkeyThumbprint, bool>,
+    /// M5 (scoped federation adverts): per-VC-admitted-peer federation
+    /// authorization — the `mesh.federation` mirror of
+    /// `vc_gateway_authorization` above (same population sites, same
+    /// keying on the authenticated thumbprint, same TOFU semantics for
+    /// absent keys, same `PeerDown` cleanup). Consulted at advert
+    /// ingest to clear an unauthorized `federated_prefixes` claim.
+    /// Only present under `admission-trust`.
+    #[cfg(feature = "admission-trust")]
+    vc_federation_authorization: std::collections::BTreeMap<PubkeyThumbprint, bool>,
     /// Phase 3E (ADR-0063): shared handle to the QUIC
     /// [`crate::quic::endpoint::PeerEndpoint`]'s [`crate::trust::TrustMode`].
     /// `None` = no endpoint attached (mesh-routing-only deployments or unit
@@ -436,6 +445,15 @@ struct RunnerState {
     /// role-manager (set via [`TreeRunner::set_gateway`] before
     /// `start()`); the daemon never probes interfaces (L26).
     is_gateway: bool,
+    /// M5 (scoped federation adverts): the peer-network prefixes this
+    /// node advertises it can reach across a federation boundary.
+    /// Owned by the host role-manager (set via
+    /// [`TreeRunner::set_federated_prefixes`], same provenance as
+    /// `is_gateway` — the daemon never probes interfaces, L26).
+    /// Empty = no federated reach; bounded by
+    /// `MAX_FEDERATED_PREFIXES` at the setter (L7, matching the
+    /// advert decode cap).
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
     /// Network GID used to derive THIS node's mesh IPv6 in
     /// [`emit_peer_advertisement`]. MUST match the GID the daemon uses
     /// to register peers in `QuicPeerLinks` (the cert-derived address),
@@ -579,6 +597,8 @@ impl TreeRunner {
             #[cfg(feature = "admission-trust")]
             vc_gateway_authorization: std::collections::BTreeMap::new(),
             #[cfg(feature = "admission-trust")]
+            vc_federation_authorization: std::collections::BTreeMap::new(),
+            #[cfg(feature = "admission-trust")]
             endpoint_trust_mode: None,
             #[cfg(feature = "admission-trust")]
             pre_disaster_trust_mode: None,
@@ -595,6 +615,9 @@ impl TreeRunner {
             // `TreeRunner::set_gateway` before `start()` when the host
             // role-manager reports a live uplink + `gateway = true`.
             is_gateway: false,
+            // M5: default no federated reach; the daemon supplies the
+            // host-configured prefixes via `set_federated_prefixes`.
+            federated_prefixes: Vec::new(),
             // Placeholder GID; the daemon overrides via set_network_gid
             // before start() so advertised addresses match the real
             // overlay/peer-links addresses (load-bearing for ADR-0077).
@@ -707,6 +730,16 @@ impl TreeRunner {
                             TransportEvent::VcGatewayAuthorization { thumb, authorized } => {
                                 #[cfg(feature = "admission-trust")]
                                 s.vc_gateway_authorization.insert(thumb, authorized);
+                                #[cfg(not(feature = "admission-trust"))]
+                                {
+                                    let _ = (&mut s, thumb, authorized);
+                                }
+                            }
+                            // M5: same mechanism as the gateway variant
+                            // above, for the `mesh.federation` scope.
+                            TransportEvent::VcFederationAuthorization { thumb, authorized } => {
+                                #[cfg(feature = "admission-trust")]
+                                s.vc_federation_authorization.insert(thumb, authorized);
                                 #[cfg(not(feature = "admission-trust"))]
                                 {
                                     let _ = (&mut s, thumb, authorized);
@@ -1002,6 +1035,7 @@ impl TreeRunner {
                     signal_strength: e.signal_strength,
                     last_seen_ms: e.last_seen_ms,
                     is_gateway: e.is_gateway,
+                    federated_prefixes: e.federated_prefixes,
                 },
                 None => crate::peer::selection::PeerCandidate {
                     thumb: *t,
@@ -1015,6 +1049,8 @@ impl TreeRunner {
                     last_seen_ms: 0,
                     // No advert yet → unknown gateway status → false.
                     is_gateway: false,
+                    // Likewise: no advert → no federated-reach claim.
+                    federated_prefixes: Vec::new(),
                 },
             })
             .collect();
@@ -1025,10 +1061,13 @@ impl TreeRunner {
             dest_coord: dest_coord.as_ref(),
             candidates: &candidates,
             // This thumbprint-keyed API only ever routes toward known
-            // members; the non-member (gateway) path is reached through
-            // the data-plane surface (`DirectPeersNextHopTable`).
+            // members; the non-member (gateway / federation) path is
+            // reached through the data-plane surface
+            // (`DirectPeersNextHopTable`).
             dest_is_member: true,
             self_is_gateway: false,
+            dest_address: None,
+            self_federated_prefixes: &[],
         };
         // Phase 2B.3 (ADR-0044): when a policy is configured,
         // tiebreak greedy/snake equivalents via the policy. `None`
@@ -1066,16 +1105,24 @@ impl TreeRunner {
                     self.metrics.inc_forwarding_snake_fallback();
                 }
             }
-            // ADR-0077: the gateway variants are unreachable through
-            // this member-only API (dest_is_member is always true), but
-            // the match stays exhaustive + counts them correctly should
-            // a future caller route a non-member destination here.
+            // ADR-0077 / M5: the gateway + federation variants are
+            // unreachable through this member-only API (dest_is_member
+            // is always true), but the match stays exhaustive + counts
+            // them correctly should a future caller route a non-member
+            // destination here.
             ForwardingDecision::ToGateway(_) => {
                 self.metrics.inc_forwarding(ForwardingOutcome::Forward);
                 self.metrics.inc_gateway_selected();
             }
             ForwardingDecision::Egress => {
                 self.metrics.inc_gateway_egress();
+            }
+            ForwardingDecision::ToFederation(_) => {
+                self.metrics.inc_forwarding(ForwardingOutcome::Forward);
+                self.metrics.inc_federation_selected();
+            }
+            ForwardingDecision::FederationEgress => {
+                self.metrics.inc_federation_egress();
             }
             ForwardingDecision::Drop => {
                 self.metrics.inc_forwarding(ForwardingOutcome::Drop);
@@ -1108,6 +1155,34 @@ impl TreeRunner {
     pub async fn set_gateway(&self, is_gateway: bool) {
         let mut s = self.state.lock().await;
         s.is_gateway = is_gateway;
+    }
+
+    /// M5 (scoped federation adverts): set the peer-network prefixes
+    /// this node advertises it can reach across a federation boundary.
+    /// Same ownership contract as [`TreeRunner::set_gateway`]: the host
+    /// role-manager decides, the daemon relays before `start()` (or on
+    /// a config hot-reload), the runner never probes anything (L26).
+    ///
+    /// Rejects more than
+    /// [`prudent_core::routing::MAX_FEDERATED_PREFIXES`] entries with
+    /// the same discriminated error the advert decoder uses (L7 parity
+    /// on the produce side): a config that would emit an advert every
+    /// peer rejects must fail loudly here, not on the wire.
+    pub async fn set_federated_prefixes(
+        &self,
+        prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    ) -> Result<(), prudent_core::routing::RoutingWireError> {
+        if prefixes.len() > prudent_core::routing::MAX_FEDERATED_PREFIXES {
+            return Err(
+                prudent_core::routing::RoutingWireError::FederatedPrefixesTooLong {
+                    actual: prefixes.len(),
+                    max: prudent_core::routing::MAX_FEDERATED_PREFIXES,
+                },
+            );
+        }
+        let mut s = self.state.lock().await;
+        s.federated_prefixes = prefixes;
+        Ok(())
     }
 
     /// Set the network GID used to derive this node's advertised mesh
@@ -1715,9 +1790,16 @@ impl TreeRunner {
         // keyset, but authorization is a VC-scoped property).
         let authorized =
             crate::trust::vc_authorizes_gateway(&verified_claim.effective_capabilities);
+        // M5: same recording for the federation-carrier role (the
+        // `mesh.federation` scope); the advert-ingest path clears an
+        // unauthorized `federated_prefixes` claim.
+        let federation_authorized =
+            crate::trust::vc_authorizes_federation(&verified_claim.effective_capabilities);
         {
             let mut s = self.state.lock().await;
             s.vc_gateway_authorization.insert(peer_thumb, authorized);
+            s.vc_federation_authorization
+                .insert(peer_thumb, federation_authorized);
         }
         // Phase 3F (ADR-0066) sub-batch 3F.3: atomic admit + QUIC
         // registration via `admit_direct_peer_with_quic` — both inserts
@@ -2280,6 +2362,18 @@ async fn handle_frame(
                     adv.is_gateway = false;
                     metrics.inc_gateway_claim_unauthorized();
                 }
+                // M5: same gate for the federation-carrier role. A
+                // VC-admitted peer whose VC lacks `mesh.federation` has
+                // its `federated_prefixes` claim cleared before the
+                // peer-table ingest — the forwarder never routes
+                // federated traffic toward an unauthorized carrier.
+                // Same authenticated-`from` keying as above (L15 / L8).
+                if !adv.federated_prefixes.is_empty()
+                    && s.vc_federation_authorization.get(&from) == Some(&false)
+                {
+                    adv.federated_prefixes.clear();
+                    metrics.inc_federation_claim_unauthorized();
+                }
                 adv
             };
             let witness = new_verified_peer_advertisement(&adv);
@@ -2632,13 +2726,17 @@ async fn emit_peer_advertisement(
         uptime_ms: 0,
         advertised_at: now_ms,
         is_gateway: s.is_gateway,
-        // M5.1a: the wire field exists; the host-supplied federation source
-        // (a `set_federated_prefixes` setter + route ingest) lands in M5.1b.
-        // Until then the node advertises no federated prefixes.
-        federated_prefixes: Vec::new(),
+        // M5: host-supplied via `TreeRunner::set_federated_prefixes`
+        // (bounded there by MAX_FEDERATED_PREFIXES, L7). Inside the
+        // signing input, so the claim is covered by this node's hybrid
+        // signature (L25).
+        federated_prefixes: s.federated_prefixes.clone(),
     };
     if adv.is_gateway {
         metrics.inc_gateway_advertised();
+    }
+    if !adv.federated_prefixes.is_empty() {
+        metrics.inc_federation_advertised();
     }
     let payload = adv.encode_payload();
     let digest = peer_advertisement_signing_input(&payload);
@@ -2901,6 +2999,9 @@ fn cleanup_after_peer_down(s: &mut RunnerState, peer: PubkeyThumbprint) {
     // record so the map stays bounded by the live direct-peer set.
     #[cfg(feature = "admission-trust")]
     s.vc_gateway_authorization.remove(&peer);
+    // M5: same hygiene for the federation-authorization mirror map.
+    #[cfg(feature = "admission-trust")]
+    s.vc_federation_authorization.remove(&peer);
 }
 
 /// Phase 3F (ADR-0066) sub-batch 3F.3: insert `peer_thumb` into

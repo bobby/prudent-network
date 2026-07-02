@@ -223,6 +223,38 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.gateway_reload_applied_total(),
     );
 
+    // --- federation (M5, scoped federation adverts) ---
+    emit(
+        &mut s,
+        "federation_advertised_total",
+        "PeerAdvertisements this node emitted with a non-empty federated_prefixes.",
+        metrics.federation_advertised_total(),
+    );
+    emit(
+        &mut s,
+        "federation_selected_total",
+        "Forwarding decisions that routed a federated (prefix-matched) destination toward a peer carrier.",
+        metrics.federation_selected_total(),
+    );
+    emit(
+        &mut s,
+        "federation_egress_total",
+        "Federated packets handed to the local kernel for the federated interface (this node is a carrier).",
+        metrics.federation_egress_total(),
+    );
+    emit(
+        &mut s,
+        "federation_no_carrier_drop_total",
+        "Federated packets dropped because no advertising carrier is reachable (never sent to the internet gateway).",
+        metrics.federation_no_carrier_drop_total(),
+    );
+    emit(
+        &mut s,
+        "federation_claim_unauthorized_total",
+        "federated_prefixes claims cleared because the peer VC lacked the mesh.federation scope.",
+        metrics.federation_claim_unauthorized_total(),
+    );
+
     // --- ticks ---
     emit(
         &mut s,

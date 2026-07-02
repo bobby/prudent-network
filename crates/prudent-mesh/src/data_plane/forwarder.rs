@@ -296,7 +296,7 @@ where
                 }
             }
         }
-        NextHopDecision::Egress => {
+        decision @ (NextHopDecision::Egress | NextHopDecision::FederationEgress) => {
             // ADR-0077: this node is a gateway and the destination is a
             // non-member (internet) address. Write the packet back to
             // the local TUN; the host kernel — whose real default route
@@ -311,6 +311,12 @@ where
             // not a router, so the packet egresses unchanged. Loop guard
             // 1: a gateway returns Egress, never Forward, for a non-member
             // destination.
+            //
+            // M5: FederationEgress is mechanically identical — the packet
+            // terminates at the local TUN and the kernel's route toward
+            // the federated interface carries it across the boundary.
+            // Only the success counter differs (internet vs federation
+            // egress are separately counted, L28).
             let egressed: std::borrow::Cow<'_, [u8]> = if is_relay {
                 match crate::tun::packet::decrement_hop_limit(packet) {
                     Some(buf) => std::borrow::Cow::Owned(buf),
@@ -325,7 +331,11 @@ where
             };
             match tun.write_packet(egressed.as_ref()).await {
                 Ok(()) => {
-                    metrics.inc_gateway_egress();
+                    if matches!(decision, NextHopDecision::Egress) {
+                        metrics.inc_gateway_egress();
+                    } else {
+                        metrics.inc_federation_egress();
+                    }
                 }
                 Err(_e) => {
                     // Same transient-TUN-write posture as Local (F2).

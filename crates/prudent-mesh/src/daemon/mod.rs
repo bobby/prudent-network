@@ -123,6 +123,12 @@ pub enum DaemonError {
     /// keyfile I/O failure so the exit message reads correctly.
     #[error("keyset already present in {dir} (use --force to overwrite)")]
     KeysetPresent { dir: std::path::PathBuf },
+    /// M5 (scoped federation adverts): the host-supplied federated-prefix
+    /// set exceeded `MAX_FEDERATED_PREFIXES` (L7 produce-side parity with
+    /// the advert decode cap). A startup config error — fail loudly
+    /// rather than emit an advert every peer rejects.
+    #[error("federated prefixes: {0}")]
+    FederatedPrefixes(prudent_core::routing::RoutingWireError),
     /// Subcommand not supported on the current build target (used by
     /// the non-unix / madsim stubs of `run` / `stats`).
     #[error("subcommand not supported on this build: {0}")]
@@ -574,6 +580,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 runtime_metrics,
                 cfg.gateway,
                 gateway_rx,
+                // M5.1c: the config-file federated-prefix source; until it
+                // lands the daemon advertises no federated reach.
+                Vec::new(),
                 #[cfg(feature = "admission-trust")]
                 admission_context.clone(),
                 runtime_shutdown_rx,
@@ -725,6 +734,9 @@ fn spawn_kernel_runtime(
         metrics,
         gateway,
         gateway_rx,
+        // M5.1c: the config-file federated-prefix source; until it lands
+        // the daemon advertises no federated reach.
+        Vec::new(),
         #[cfg(feature = "admission-trust")]
         admission,
         shutdown_rx,

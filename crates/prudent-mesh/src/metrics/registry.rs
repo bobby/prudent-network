@@ -168,6 +168,33 @@ pub struct MeshMetrics {
     /// reload to the same value does not increment).
     gateway_reload_applied: AtomicU64,
 
+    // Federation counters (M5, scoped federation adverts). Mirror of
+    // the internet-gateway set above, per decision / failure mode
+    // (L11 / L28).
+    /// `PeerAdvertisement`s this node emitted carrying a non-empty
+    /// `federated_prefixes`. Lets an operator confirm the host
+    /// role-manager actually supplied the federation prefixes.
+    federation_advertised: AtomicU64,
+    /// Forwarding decisions that routed a federated (prefix-matched)
+    /// destination toward a peer carrier — this node is a client of
+    /// someone else's federation link.
+    federation_selected: AtomicU64,
+    /// Federated packets this node (a carrier) handed to its own
+    /// kernel for the federated interface
+    /// (`NextHopDecision::FederationEgress`). Distinct from
+    /// `gateway_egress` (internet NAT egress).
+    federation_egress: AtomicU64,
+    /// Federated (prefix-matched) packets dropped because no
+    /// advertising carrier is reachable over a live link. Distinct
+    /// from `gateway_no_gateway_known_drop`: a federated destination
+    /// never falls back to the internet gateway (a peer-network ULA is
+    /// not internet-routable and must not leak toward the uplink).
+    federation_no_carrier_drop: AtomicU64,
+    /// `federated_prefixes` claims cleared because the peer's VC
+    /// `ScopeSet` lacked `mesh.federation` (admission-trust path). The
+    /// peer is NOT disconnected — this is a policy event.
+    federation_claim_unauthorized: AtomicU64,
+
     // Tick counters.
     /// Every timer-task iteration, regardless of election outcome.
     /// The canonical "election fired" counter is
@@ -866,6 +893,26 @@ impl MeshMetrics {
         self.gateway_reload_applied.fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- federation (M5, scoped federation adverts) -------------------
+
+    pub fn inc_federation_advertised(&self) {
+        self.federation_advertised.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_selected(&self) {
+        self.federation_selected.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_egress(&self) {
+        self.federation_egress.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_no_carrier_drop(&self) {
+        self.federation_no_carrier_drop
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_claim_unauthorized(&self) {
+        self.federation_claim_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- ticks --------------------------------------------------------
 
     pub fn inc_tick_elapsed(&self) {
@@ -1153,6 +1200,21 @@ impl MeshMetrics {
     }
     pub fn gateway_reload_applied_total(&self) -> u64 {
         self.gateway_reload_applied.load(Ordering::Relaxed)
+    }
+    pub fn federation_advertised_total(&self) -> u64 {
+        self.federation_advertised.load(Ordering::Relaxed)
+    }
+    pub fn federation_selected_total(&self) -> u64 {
+        self.federation_selected.load(Ordering::Relaxed)
+    }
+    pub fn federation_egress_total(&self) -> u64 {
+        self.federation_egress.load(Ordering::Relaxed)
+    }
+    pub fn federation_no_carrier_drop_total(&self) -> u64 {
+        self.federation_no_carrier_drop.load(Ordering::Relaxed)
+    }
+    pub fn federation_claim_unauthorized_total(&self) -> u64 {
+        self.federation_claim_unauthorized.load(Ordering::Relaxed)
     }
     pub fn peer_advertisements_accepted_total(&self) -> u64 {
         self.peer_advertisements_accepted.load(Ordering::Relaxed)

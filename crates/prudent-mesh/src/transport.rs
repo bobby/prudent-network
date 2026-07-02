@@ -84,6 +84,24 @@ pub enum TransportEvent<F> {
         /// Whether the VC's `effective_capabilities` include `mesh.gateway`.
         authorized: bool,
     },
+    /// A VC-admitted peer's federation-carrier authorization (M5, scoped
+    /// federation adverts). Carries whether the peer's Member-VC grants the
+    /// `mesh.federation` scope, so the runner can enforce the advert-ingest
+    /// gate: an unauthorized peer's self-signed `federated_prefixes` claim
+    /// is cleared to empty.
+    ///
+    /// SECURITY: identical construction to [`Self::VcGatewayAuthorization`]
+    /// (see its doc for the keying + ordering rationale) — keyed on the
+    /// **authenticated** thumbprint from `vc_negotiate`, emitted before the
+    /// matching `PeerUp`, absent for TOFU-admitted peers (whose signed claim
+    /// is trusted as-is). Always present as a variant so cross-crate matchers
+    /// stay exhaustive; only the runner's map write is `admission-trust`-gated.
+    VcFederationAuthorization {
+        /// The peer's authenticated L15 thumbprint (from `vc_negotiate`).
+        thumb: PubkeyThumbprint,
+        /// Whether the VC's `effective_capabilities` include `mesh.federation`.
+        authorized: bool,
+    },
 }
 
 // ===== Errors ============================================================

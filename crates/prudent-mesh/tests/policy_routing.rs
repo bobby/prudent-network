@@ -242,6 +242,7 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         signal_strength: None,
         last_seen_ms: 1_000_000,
         is_gateway: false,
+        federated_prefixes: Vec::new(),
     };
     let candidates = [only_hop.clone()];
     let inputs = ForwardingInputs {
@@ -252,6 +253,8 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         candidates: &candidates,
         dest_is_member: true,
         self_is_gateway: false,
+        dest_address: None,
+        self_federated_prefixes: &[],
     };
 
     let no_policy_decision = pick_next_hop(&inputs);

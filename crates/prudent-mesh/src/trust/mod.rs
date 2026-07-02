@@ -87,6 +87,32 @@ pub fn vc_authorizes_gateway(caps: &prudent_core::capability::ScopeSet) -> bool 
     caps.contains(&Scope::Admission(GATEWAY_SCOPE_NAME.into()))
 }
 
+/// The admission scope a Member-VC must carry to be authorized to advertise
+/// `federated_prefixes` (M5, scoped federation adverts) — i.e. to act as a
+/// federation carrier toward a peer network. Distinct from
+/// [`GATEWAY_SCOPE_NAME`]: the internet-gateway role and the federation-carrier
+/// role are separately granted (a federation-only node holds `mesh.federation`
+/// without `mesh.gateway`, and vice versa). Single source of truth for the
+/// runner ingest gate and the daemon `vc_negotiate` chokepoint, mirroring the
+/// gateway scope above.
+///
+/// The scope gates the *role* (may this node advertise federated reach at
+/// all), not the individual prefixes: which peer networks a carrier may bridge
+/// is governed by the Cross-Site Trust policy at the federation bridge, where
+/// the cross-Site chain is actually walked — not at advert ingest.
+#[cfg(feature = "admission-trust")]
+pub const FEDERATION_SCOPE_NAME: &str = "mesh.federation";
+
+/// Whether a VC's `effective_capabilities` authorize it to advertise
+/// federated-prefix reach (the [`FEDERATION_SCOPE_NAME`] admission scope, M5).
+/// L15: a peer's signed `federated_prefixes` advert field is authentic to its
+/// keyset, but the *authorization* is this VC-scoped property — the
+/// advert-ingest path clears an unauthorized claim using this predicate.
+#[cfg(feature = "admission-trust")]
+pub fn vc_authorizes_federation(caps: &prudent_core::capability::ScopeSet) -> bool {
+    caps.contains(&Scope::Admission(FEDERATION_SCOPE_NAME.into()))
+}
+
 /// Trust mode for a [`crate::quic::endpoint::PeerEndpoint`] /
 /// [`crate::quic::transport::PeerConnection`].
 ///

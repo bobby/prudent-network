@@ -161,6 +161,7 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         Arc::clone(&daemon_a.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         // 3-D.3c.3: TofuOpen test — no admission context.
         #[cfg(feature = "admission-trust")]
         None,
@@ -185,6 +186,7 @@ async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
         Arc::clone(&daemon_b.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,
@@ -356,6 +358,7 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
         Arc::clone(&daemon_a.metrics),
         false,                                // A is NOT a gateway
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         a_shutdown_rx,
@@ -379,6 +382,7 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
         Arc::clone(&daemon_b.metrics),
         true,                                // B IS a gateway
         tokio::sync::watch::channel(true).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                          // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,
@@ -484,6 +488,7 @@ async fn gateway_hot_reload_promotes_node_without_restart() {
         Arc::clone(&daemon_a.metrics),
         false,                                // A is NOT a gateway
         tokio::sync::watch::channel(false).1, // A never reloads
+        Vec::new(),                           // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         a_shutdown_rx,
@@ -509,6 +514,7 @@ async fn gateway_hot_reload_promotes_node_without_restart() {
         Arc::clone(&daemon_b.metrics),
         false, // B starts as a NON-gateway
         b_gw_rx,
+        Vec::new(), // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,

@@ -91,6 +91,7 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         Arc::clone(&daemon_a.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         // 3-D.3c.3: TofuOpen test — admission context is None
         // (this fixture builds PeerEndpoint with
         // TrustMode::TofuOpen, so requires_vc_exchange()==false
@@ -118,6 +119,7 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         Arc::clone(&daemon_b.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,

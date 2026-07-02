@@ -375,6 +375,7 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         Arc::clone(&daemon_a.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -397,6 +398,7 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         Arc::clone(&daemon_b.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -606,6 +608,7 @@ async fn wrong_scope_vc_blocked_at_gate() {
         Arc::clone(&daemon_a.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -627,6 +630,7 @@ async fn wrong_scope_vc_blocked_at_gate() {
         Arc::clone(&daemon_b.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -776,6 +780,7 @@ async fn revocation_signal_evicts_connected_peer() {
         Arc::clone(&daemon_a.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(a_ctx),
         a_shutdown_rx,
     ));
@@ -797,6 +802,7 @@ async fn revocation_signal_evicts_connected_peer() {
         Arc::clone(&daemon_b.metrics),
         false,                                // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
+        Vec::new(),                           // no federated prefixes (M5)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -957,6 +963,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
+        Vec::new(), // no federated prefixes (M5)
         Some(a_ctx),
         a_shutdown_rx,
     ));
@@ -978,6 +985,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         Arc::clone(&daemon_b.metrics),
         false,
         tokio::sync::watch::channel(false).1,
+        Vec::new(), // no federated prefixes (M5)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -1081,6 +1089,7 @@ async fn unauthorized_gateway_advert_downgraded() {
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
+        Vec::new(), // no federated prefixes (M5)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -1104,6 +1113,7 @@ async fn unauthorized_gateway_advert_downgraded() {
         Arc::clone(&daemon_b.metrics),
         true,                                // B advertises is_gateway = true
         tokio::sync::watch::channel(true).1, // startup watch value matches
+        Vec::new(),                          // no federated prefixes (M5)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -1124,6 +1134,112 @@ async fn unauthorized_gateway_advert_downgraded() {
          (gateway_claim_unauthorized = {}); the ADR-0077 gate is unwired on the \
          daemon admission path",
         a_metrics.gateway_claim_unauthorized_total(),
+    );
+
+    let _ = a_shutdown_tx.send(());
+    let _ = b_shutdown_tx.send(());
+    let _ = timeout(Duration::from_secs(8), a_handle).await;
+    let _ = timeout(Duration::from_secs(8), b_handle).await;
+}
+
+/// M5 federation-authorization gate, wired end-to-end through the daemon
+/// admission path — the `mesh.federation` mirror of
+/// `unauthorized_gateway_advert_downgraded` above. daemon-B advertises a
+/// federated prefix but its Member-VC grants only `mesh.peer` (no
+/// `mesh.federation`). daemon-A admits B via `handle_accepted_connection`,
+/// which emits `TransportEvent::VcFederationAuthorization { thumb: B,
+/// authorized: false }` into the runner — so when B's advert arrives, A
+/// clears the unauthorized `federated_prefixes` claim
+/// (`federation_claim_unauthorized`) and the forwarder never routes
+/// federated traffic toward B.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthorized_federation_advert_cleared() {
+    const ALICE_SEED: u8 = 0x85;
+    const BOB_SEED: u8 = 0x86;
+    let issuer = Party::from_seed(0x84, "issuer.fed-clear.example");
+    let alice = Party::from_seed(ALICE_SEED, "alice.fed-clear.example");
+    let bob = Party::from_seed(BOB_SEED, "bob.fed-clear.example");
+
+    // Both hold ONLY mesh.peer — crucially, bob has NO mesh.federation,
+    // yet bob will advertise a federated prefix (run_runtime arg below).
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
+    let vc_id = [0xC4u8; 16];
+    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+
+    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let daemon_a = build_daemon([ALICE_SEED; 32], [0xF6; 32], alice_verifier);
+    let daemon_b = build_daemon([BOB_SEED; 32], [0xF8; 32], bob_verifier);
+
+    let a_addr = daemon_a.endpoint.local_addr().unwrap();
+    let a_thumb = daemon_a.thumb;
+    let b_thumb = daemon_b.thumb;
+    let a_metrics = Arc::clone(&daemon_a.metrics);
+
+    // daemon-A: inbound only, no federation claim of its own.
+    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
+    let a_handle = tokio::spawn(run_runtime(
+        a_thumb,
+        daemon_a.self_keyset.clone(),
+        daemon_a.secrets,
+        Vec::new(),
+        None,
+        daemon_a.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_a.metrics),
+        false,
+        tokio::sync::watch::channel(false).1,
+        Vec::new(), // no federated prefixes (M5)
+        Some(admission_ctx(&alice_env)),
+        a_shutdown_rx,
+    ));
+
+    // daemon-B: bootstraps to A and ADVERTISES a federated prefix despite
+    // its VC lacking mesh.federation.
+    let bob_prefix = prudent_core::address::Ipv6Prefix::new(
+        [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        32,
+    )
+    .expect("canonical prefix");
+    let bootstrap_for_b = vec![BootstrapPeer {
+        thumbprint: a_thumb,
+        addresses: vec![a_addr],
+        comment: Some("fed-clear daemon-A".into()),
+    }];
+    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
+    let b_handle = tokio::spawn(run_runtime(
+        b_thumb,
+        daemon_b.self_keyset.clone(),
+        daemon_b.secrets,
+        bootstrap_for_b,
+        None,
+        daemon_b.endpoint.clone(),
+        Arc::new(NoOpTunDevice::new()),
+        Arc::clone(&daemon_b.metrics),
+        false, // not an internet gateway — the federation-only shape
+        tokio::sync::watch::channel(false).1,
+        vec![bob_prefix], // B's unauthorized federation claim
+        Some(admission_ctx(&bob_env)),
+        b_shutdown_rx,
+    ));
+
+    // A must clear B's unauthorized federated_prefixes claim.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        if a_metrics.federation_claim_unauthorized_total() >= 1 {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cleared,
+        "daemon-A did not clear B's unauthorized federated_prefixes advert \
+         (federation_claim_unauthorized = {}); the M5 gate is unwired on the \
+         daemon admission path",
+        a_metrics.federation_claim_unauthorized_total(),
     );
 
     let _ = a_shutdown_tx.send(());

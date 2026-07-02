@@ -517,6 +517,15 @@ pub struct DirectPeersNextHopTable {
     /// lifetime, so an uplink appearing/disappearing must mutate in place
     /// (no reconstruction, no QUIC teardown). `lookup` reads it per call.
     is_gateway: AtomicBool,
+    /// M5 (scoped federation adverts): **this node's own** federated
+    /// prefixes (host-supplied, same provenance as `is_gateway`). A
+    /// non-member destination inside one resolves to
+    /// `FederationEgress`. Behind an `RwLock` for the same reason
+    /// `is_gateway` is atomic: the SIGHUP hot-reload path must be able
+    /// to swap the live set without reconstructing the table the
+    /// forwarder loops hold. Bounded by `MAX_FEDERATED_PREFIXES`
+    /// upstream (the runner setter / advert decode cap, L7).
+    self_federated_prefixes: std::sync::RwLock<Vec<prudent_core::address::Ipv6Prefix>>,
     /// Shared metrics so the gateway drop path bumps its dedicated
     /// counter (L11). `None` in legacy constructions.
     metrics: Option<Arc<MeshMetrics>>,
@@ -541,6 +550,7 @@ impl DirectPeersNextHopTable {
             peer_links,
             peer_table: None,
             is_gateway: AtomicBool::new(false),
+            self_federated_prefixes: std::sync::RwLock::new(Vec::new()),
             metrics: None,
         }
     }
@@ -561,6 +571,7 @@ impl DirectPeersNextHopTable {
             peer_links,
             peer_table: Some(peer_table),
             is_gateway: AtomicBool::new(is_gateway),
+            self_federated_prefixes: std::sync::RwLock::new(Vec::new()),
             metrics: Some(metrics),
         }
     }
@@ -585,6 +596,27 @@ impl DirectPeersNextHopTable {
         self.is_gateway.load(Ordering::Acquire)
     }
 
+    /// M5: swap this node's own federated prefixes on the *live* table —
+    /// the federation analogue of [`Self::set_gateway`], same hot-reload
+    /// contract (no reconstruction, no QUIC teardown; the very next
+    /// `lookup` sees the new set). The caller (the runner setter / the
+    /// daemon config path) enforces the `MAX_FEDERATED_PREFIXES` cap.
+    pub fn set_federated_prefixes(&self, prefixes: Vec<prudent_core::address::Ipv6Prefix>) {
+        *self
+            .self_federated_prefixes
+            .write()
+            .expect("federated prefixes rwlock poisoned") = prefixes;
+    }
+
+    /// Read the live federated-prefix set (hot-reload no-op guard +
+    /// tests), mirroring [`Self::is_gateway`].
+    pub fn federated_prefixes(&self) -> Vec<prudent_core::address::Ipv6Prefix> {
+        self.self_federated_prefixes
+            .read()
+            .expect("federated prefixes rwlock poisoned")
+            .clone()
+    }
+
     /// Borrow the local node's IPv6 — useful for tests + the
     /// runtime's diagnostic logging.
     pub fn self_address(&self) -> prudent_core::address::Ipv6Address {
@@ -602,6 +634,65 @@ impl DirectPeersNextHopTable {
             .into_iter()
             .filter(|addr| self.peer_links.get_by_ipv6(*addr).is_some())
             .min()
+    }
+
+    /// M5: federation routing for a non-member destination. Returns
+    /// `None` when no federated prefix — self's or any peer's — covers
+    /// `dest` (the destination is not federated; the caller falls
+    /// through to the internet-gateway path — longest-prefix-match
+    /// semantics, since every federated prefix is more specific than
+    /// the implicit `::/0`). `Some(_)` is final: a federated
+    /// destination never falls back to the internet gateway (a
+    /// peer-network address is not internet-routable and must not leak
+    /// toward the uplink) — if the only advertising carriers are not
+    /// live direct peers, the packet drops with its dedicated counter.
+    ///
+    /// Carrier choice is deterministic: longest matching prefix (most
+    /// specific claim), then lex-min address — mirroring
+    /// [`Self::direct_gateway_ipv6`]. Loop-free by the ADR-0077
+    /// construction: a carrier whose own prefix covers `dest` egresses
+    /// locally and never forwards.
+    fn federation_lookup(
+        &self,
+        dest: prudent_core::address::Ipv6Address,
+    ) -> Option<crate::data_plane::next_hop::NextHopDecision> {
+        use crate::data_plane::next_hop::NextHopDecision;
+        if self
+            .self_federated_prefixes
+            .read()
+            .expect("federated prefixes rwlock poisoned")
+            .iter()
+            .any(|p| p.contains(&dest))
+        {
+            return Some(NextHopDecision::FederationEgress);
+        }
+        let table = self.peer_table.as_ref()?;
+        let carriers = table.federation_carrier_addresses(dest);
+        if carriers.is_empty() {
+            return None;
+        }
+        let live = carriers
+            .into_iter()
+            .filter(|(addr, _)| self.peer_links.get_by_ipv6(*addr).is_some())
+            // Longest prefix first, then lex-min address. `min_by` with
+            // reversed length ordering keeps it a single pass.
+            .min_by(|(a_addr, a_len), (b_addr, b_len)| {
+                b_len.cmp(a_len).then_with(|| a_addr.cmp(b_addr))
+            });
+        Some(match live {
+            Some((addr, _len)) => {
+                if let Some(m) = self.metrics.as_ref() {
+                    m.inc_federation_selected();
+                }
+                NextHopDecision::Forward(addr)
+            }
+            None => {
+                if let Some(m) = self.metrics.as_ref() {
+                    m.inc_federation_no_carrier_drop();
+                }
+                NextHopDecision::Drop
+            }
+        })
     }
 
     /// ADR-0077: true when `dest` falls inside this mesh's own
@@ -643,6 +734,14 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
                 m.inc_mesh_no_route_drop();
             }
             return NextHopDecision::Drop;
+        }
+        // M5: federation first — a non-member destination inside a
+        // federated prefix (self's → FederationEgress; a live peer
+        // carrier's → Forward toward it) is a more specific route than
+        // the internet's implicit `::/0`, and once matched it never
+        // falls back to the internet gateway (see `federation_lookup`).
+        if let Some(decision) = self.federation_lookup(dest) {
+            return decision;
         }
         // Non-member (internet) destination. A gateway egresses it
         // locally; a client forwards it toward a known direct-peer
@@ -1072,6 +1171,23 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         // yet, so just bail (mirrors the PeerUp-send path).
                         return Err(DaemonError::MailboxClosed(format!(
                             "VcGatewayAuthorization send: {e}"
+                        )));
+                    }
+                    // M5: same recording for the federation-carrier role
+                    // (`mesh.federation`), same ordering guarantee — before
+                    // `register` + `PeerUp`, so the runner's advert-ingest
+                    // gate sees the authorization ahead of any advert.
+                    let federation_authorized =
+                        crate::trust::vc_authorizes_federation(&claim.effective_capabilities);
+                    if let Err(e) = mailbox_tx
+                        .send(TransportEvent::VcFederationAuthorization {
+                            thumb: peer_thumb,
+                            authorized: federation_authorized,
+                        })
+                        .await
+                    {
+                        return Err(DaemonError::MailboxClosed(format!(
+                            "VcFederationAuthorization send: {e}"
                         )));
                     }
                 }
@@ -1880,6 +1996,14 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // watch value equals `gateway` above (so a startup-time read is a
     // no-op); only genuine changes are applied + counted.
     mut gateway_rx: watch::Receiver<bool>,
+    // M5 (scoped federation adverts): the peer-network prefixes this node
+    // can reach across a federation boundary — host-supplied, same
+    // provenance + L26 posture as `gateway`. Applied to the runner (so
+    // adverts carry the claim) and the next-hop table (so matching
+    // destinations FederationEgress) before the first advertisement
+    // tick. Startup value only; the config-file source + SIGHUP
+    // hot-reload land in M5.1c.
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
@@ -2017,6 +2141,12 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // first advertisement tick, so the very first PeerAdvertisement
     // already carries the correct `is_gateway` claim.
     tree_runner.set_gateway(gateway).await;
+    // M5: same before-first-tick contract for the federation claim. The
+    // cap violation is a startup config error — fail loudly (L11).
+    tree_runner
+        .set_federated_prefixes(federated_prefixes.clone())
+        .await
+        .map_err(DaemonError::FederatedPrefixes)?;
     // Critical: give the runner the REAL network GID so its advertised
     // `node_address` matches the cert-derived address registered in
     // QuicPeerLinks. Otherwise gateway selection (which matches the
@@ -2041,6 +2171,9 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         gateway,
         Arc::clone(&metrics),
     ));
+    // M5: seed the table's own-federated-prefix set (already validated
+    // against the cap by the runner setter above).
+    next_hop_table.set_federated_prefixes(federated_prefixes);
     let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> =
         Arc::clone(&next_hop_table) as Arc<dyn crate::data_plane::next_hop::NextHopTable>;
     let inbound_data_plane = InboundDataPlaneDeps {
@@ -2747,13 +2880,126 @@ mod tests {
         assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
     }
 
+    /// M5: build a carrier `PeerAdvertisement` for the federation
+    /// tests (mirrors the peer-table test helper; the daemon table
+    /// reads carriers from the shared `PeerTable`).
+    #[cfg(test)]
+    fn carrier_advert(
+        seed: u8,
+        prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    ) -> prudent_core::routing::PeerAdvertisement {
+        let (ks, _) = prudent_core::identity::derive_keyset_from_seed([seed; 32]);
+        let kb: prudent_core::identity::KeySetBytes = (&ks).into();
+        let mut addr = [0u8; 16];
+        addr[0] = 0xFD;
+        addr[15] = seed;
+        prudent_core::routing::PeerAdvertisement {
+            node_pubkey_thumbprint: ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: prudent_core::address::Ipv6Address::new(addr),
+            tree_coord: prudent_core::routing::TreeCoordinate {
+                root_pubkey_thumbprint: [0xAA; 32],
+                root_sequence: 1,
+                path: vec![1],
+            },
+            neighbor_count: 1,
+            uptime_ms: 0,
+            advertised_at: 1_000,
+            is_gateway: false,
+            federated_prefixes: prefixes,
+        }
+    }
+
+    /// M5: a destination inside one of THIS node's own federated
+    /// prefixes resolves to `FederationEgress` — taking precedence over
+    /// the internet-gateway `Egress` (LPM: the prefix is more specific
+    /// than ::/0) — and `set_federated_prefixes` hot-swaps the live
+    /// table in place, mirroring `set_gateway`.
+    #[test]
+    fn direct_peers_table_federation_egress_for_self_prefix_precedes_gateway() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let fed_dest = prudent_core::address::Ipv6Address([
+            0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let fed_pfx = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // internet gateway too — federation must still win
+            MeshMetrics::arc(),
+        );
+        // No prefixes yet → the gateway path egresses it.
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Egress);
+        // Hot-supply the federation prefix → the very next lookup
+        // federation-egresses instead.
+        table.set_federated_prefixes(vec![fed_pfx]);
+        assert_eq!(table.federated_prefixes(), vec![fed_pfx]);
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::FederationEgress);
+        // Hot-remove → back to the internet-gateway behaviour.
+        table.set_federated_prefixes(Vec::new());
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Egress);
+    }
+
+    /// M5 leak guard: a destination covered by a KNOWN carrier's
+    /// federated prefix whose link is not live MUST drop with the
+    /// dedicated counter — never fall back to the internet gateway
+    /// (`Egress`), even on a gateway node. A peer-network ULA is not
+    /// internet-routable; egressing it would leak it toward the uplink
+    /// and silently fail to deliver.
+    #[test]
+    fn direct_peers_table_federated_dest_without_live_carrier_drops_never_egresses() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let fed_dest = prudent_core::address::Ipv6Address([
+            0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let fed_pfx = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let peer_table = crate::peer::PeerTable::arc();
+        // The carrier advertised the covering prefix but holds no live
+        // link (nothing registered in `links`).
+        let _ = peer_table.update_from_advert(&carrier_advert(0x42, vec![fed_pfx]), 1_000);
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            peer_table,
+            true, // gateway — would Egress a genuine internet dest
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.federation_no_carrier_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
+        // A genuine internet dest still egresses (the federation match
+        // is per-destination, not a global mode switch).
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
     // `Forward` branch — directly verifying the `get_by_ipv6` path
     // against a registered peer needs a real `PeerConnection`, which
     // lives in `tests/runtime_accept_loop.rs` post-3-D.3b.0 where the
     // dual-index assertions also live. This unit test just confirms
     // the lookup matches the construction parameters; the live
     // `Forward(dest)` semantic is exercised end-to-end by the ping6
-    // test landing in 3-D.3b.4.
+    // test landing in 3-D.3b.4. The same posture applies to the M5
+    // federation `Forward`-toward-a-live-carrier branch (the
+    // no-live-carrier Drop above exercises the live-link filter).
 
     /// `translate_received_frame` routes each opaque-Bytes variant
     /// straight through without re-decoding, and drops `Data` for
