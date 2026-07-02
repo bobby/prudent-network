@@ -327,20 +327,43 @@ pub struct MeshMetrics {
     group_payload_delivered: AtomicU64,
     /// An inbound Commit advanced this node's epoch for a group it hosts.
     group_membership_applied: AtomicU64,
+    /// An inbound Commit **removed this node** from a group it hosted; the
+    /// session was discarded (ADR-0078 §4 receiver-side eviction). Distinct
+    /// from `group_membership_applied` (a roster change this node survives) so
+    /// self-eviction is visible and not conflated with routine churn.
+    group_evicted: AtomicU64,
     /// An inbound Welcome admitted this node to a new group.
     group_joined: AtomicU64,
     /// An inbound frame targeted a group this node does not host (dropped in the
     /// v0 broadcast-to-direct-peers delivery model; the tree-replication scaling
-    /// form would relay it — ADR-0078 §2).
+    /// form would relay it — ADR-0078 §2). Also covers a broadcast Welcome not
+    /// addressed to this node (benign fan-out churn), so it is not miscounted as
+    /// a route failure.
     group_inbound_not_member: AtomicU64,
+    /// An inbound control frame MLS accepted but with no membership effect this
+    /// node acts on — a duplicate Welcome for a group already joined, a bare
+    /// Proposal, or a GroupInfo. Accept-and-ignore, counted so the outcome is
+    /// explicit (the "exactly one counter per outcome" invariant, L11/L28)
+    /// rather than an invisible trace-only path.
+    group_ignored: AtomicU64,
     /// `route_inbound` (or the envelope decode preceding it) returned an error —
     /// a malformed frame, an AAD/sender-identity mismatch, or an MLS processing
     /// failure. The discriminated cause is in the `tracing::warn!` payload.
+    /// Benign broadcast churn (a Welcome not for us, post-eviction traffic to a
+    /// dropped session) is NOT counted here — it resolves to
+    /// `group_inbound_not_member` — so this counter stays an attack/corruption
+    /// signal (L28).
     group_route_failed: AtomicU64,
     /// An application payload was decrypted but the local consumer seam was full
     /// (backpressure), so the payload was dropped. A dedicated drop counter so
     /// the loss is visible rather than inferred (L28).
     group_payload_seam_dropped: AtomicU64,
+    /// An application payload was decrypted but the local consumer seam was
+    /// **closed** (the consumer — the cot-gateway IPC — is gone), so the payload
+    /// was dropped. Distinct from `group_payload_seam_dropped` (transient
+    /// backpressure) so a permanent consumer-loss condition is not misread as
+    /// backpressure (L11/L28).
+    group_payload_seam_closed: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -987,6 +1010,9 @@ impl MeshMetrics {
         self.group_membership_applied
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_group_evicted(&self) {
+        self.group_evicted.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_group_joined(&self) {
         self.group_joined.fetch_add(1, Ordering::Relaxed);
     }
@@ -994,11 +1020,18 @@ impl MeshMetrics {
         self.group_inbound_not_member
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_group_ignored(&self) {
+        self.group_ignored.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn inc_group_route_failed(&self) {
         self.group_route_failed.fetch_add(1, Ordering::Relaxed);
     }
     pub fn inc_group_payload_seam_dropped(&self) {
         self.group_payload_seam_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_payload_seam_closed(&self) {
+        self.group_payload_seam_closed
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1276,17 +1309,26 @@ impl MeshMetrics {
     pub fn group_membership_applied_total(&self) -> u64 {
         self.group_membership_applied.load(Ordering::Relaxed)
     }
+    pub fn group_evicted_total(&self) -> u64 {
+        self.group_evicted.load(Ordering::Relaxed)
+    }
     pub fn group_joined_total(&self) -> u64 {
         self.group_joined.load(Ordering::Relaxed)
     }
     pub fn group_inbound_not_member_total(&self) -> u64 {
         self.group_inbound_not_member.load(Ordering::Relaxed)
     }
+    pub fn group_ignored_total(&self) -> u64 {
+        self.group_ignored.load(Ordering::Relaxed)
+    }
     pub fn group_route_failed_total(&self) -> u64 {
         self.group_route_failed.load(Ordering::Relaxed)
     }
     pub fn group_payload_seam_dropped_total(&self) -> u64 {
         self.group_payload_seam_dropped.load(Ordering::Relaxed)
+    }
+    pub fn group_payload_seam_closed_total(&self) -> u64 {
+        self.group_payload_seam_closed.load(Ordering::Relaxed)
     }
     pub fn quic_endpoint_rebinds_total(&self) -> u64 {
         self.quic_endpoint_rebinds.load(Ordering::Relaxed)

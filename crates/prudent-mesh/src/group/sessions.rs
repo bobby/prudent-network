@@ -102,11 +102,24 @@ pub enum GroupInbound {
         /// The decrypted application payload.
         payload: Vec<u8>,
     },
-    /// A Commit advanced this node's state for a group it belongs to.
+    /// A Commit advanced this node's state for a group it belongs to, without
+    /// removing this node.
     MembershipChanged {
         /// The group whose epoch advanced.
         group_id: [u8; GROUP_ID_LEN],
         /// The group epoch after applying the Commit.
+        epoch: u64,
+    },
+    /// A Commit **removed this node** from a group it held; the session was
+    /// discarded. Post-eviction traffic for `group_id` now resolves to
+    /// [`NotAMember`](Self::NotAMember), and a later re-admission Welcome
+    /// re-joins cleanly (ADR-0078 §4 revoke→reinstate) — the session is no
+    /// longer a tombstone that swallows the re-Add.
+    Evicted {
+        /// The group this node was removed from.
+        group_id: [u8; GROUP_ID_LEN],
+        /// The last group epoch this node held (a removed member does not
+        /// advance to the post-removal epoch).
         epoch: u64,
     },
     /// A Welcome admitted this node to a new group; a session was created.
@@ -319,8 +332,22 @@ impl<C: MlsConfig> GroupSessions<C> {
                     return Ok(GroupInbound::Ignored { group_id: gid });
                 }
                 let (group, _info) =
-                    self.client
-                        .join_group(None, &mls_msg, Some(mls_time(now_ms)))?;
+                    match self
+                        .client
+                        .join_group(None, &mls_msg, Some(mls_time(now_ms)))
+                    {
+                        Ok(joined) => joined,
+                        // A broadcast Welcome not addressed to this node (its
+                        // KeyPackage is not in the Welcome) is benign fan-out churn
+                        // in the v0 broadcast delivery model — report NotAMember, not
+                        // a route failure, so the adversarial `group_route_failed`
+                        // signal is not flooded on every membership change (ADR-0078
+                        // §2). Every other `join_group` error is a real failure.
+                        Err(MlsError::WelcomeKeyPackageNotFound) => {
+                            return Ok(GroupInbound::NotAMember { group_id: gid })
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                 let real_gid: [u8; GROUP_ID_LEN] = group
                     .group_id()
                     .try_into()
@@ -356,6 +383,17 @@ impl<C: MlsConfig> GroupSessions<C> {
                         group_id: gid,
                         epoch,
                     }),
+                    // A Commit that removed this node ends its membership: drop
+                    // the session so post-eviction traffic reads as NotAMember
+                    // and a later re-admission Welcome re-joins cleanly instead
+                    // of being swallowed by the Welcome dedup above (ADR-0078 §4).
+                    ControlOutcome::Evicted { epoch } => {
+                        self.groups.remove(&gid);
+                        Ok(GroupInbound::Evicted {
+                            group_id: gid,
+                            epoch,
+                        })
+                    }
                     ControlOutcome::Proposal | ControlOutcome::Other => {
                         Ok(GroupInbound::Ignored { group_id: gid })
                     }
@@ -520,15 +558,114 @@ mod tests {
                 payload: b"post-eviction".to_vec(),
             }
         );
-        // Bob processed the eviction Commit too (he's still holding the session
-        // until he applies it); after applying it he cannot decrypt (FS/PCS).
-        let _ = bob.route_inbound(&remove[0], 1003);
-        assert!(
-            matches!(
-                bob.route_inbound(&secret, 1004),
-                Err(GroupSessionsError::Channel(_))
-            ),
-            "the evicted member cannot decrypt post-eviction traffic"
+        // Bob applies the eviction Commit that removes HIM: the outcome is
+        // Evicted and his session is torn down (not a tombstone) — FS/PCS. The
+        // reported epoch is the last one bob held (1); a removed member does not
+        // advance to the survivors' post-removal epoch (2).
+        assert_eq!(
+            bob.route_inbound(&remove[0], 1003).unwrap(),
+            GroupInbound::Evicted {
+                group_id: GID,
+                epoch: 1
+            }
+        );
+        assert!(!bob.is_member(&GID), "the evicted member drops the session");
+        // Post-eviction traffic is out of bob's reach; with the session gone it
+        // resolves to a benign NotAMember, not a decrypt error miscounted as an
+        // adversarial route failure.
+        assert_eq!(
+            bob.route_inbound(&secret, 1004).unwrap(),
+            GroupInbound::NotAMember { group_id: GID }
+        );
+    }
+
+    /// Revoke → reinstate: after an eviction Commit removes this node, a later
+    /// re-admission Welcome must re-join the group (not be swallowed by the
+    /// Welcome dedup as a "duplicate" for a session that was never torn down).
+    /// This is the ADR-0078 §4 admission-driven Add/Remove/re-Add convergence.
+    #[test]
+    fn re_add_after_eviction_rejoins() {
+        let mut alice = sessions_for(ALICE_THUMB, [0x11; 32]);
+        let mut bob = sessions_for(BOB_THUMB, [0x22; 32]);
+
+        alice.create_group(GID, 1000).unwrap();
+
+        // Add bob, bob joins.
+        let bob_kp = MlsMessage::from_bytes(&bob.key_package(1000).unwrap()).unwrap();
+        let add = alice
+            .apply_membership(
+                &GID,
+                &MembershipDelta {
+                    to_add: BTreeSet::from([BOB_THUMB]),
+                    to_remove: BTreeSet::new(),
+                },
+                &BTreeMap::from([(BOB_THUMB, bob_kp)]),
+                1001,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.route_inbound(&add[1], 1001).unwrap(),
+            GroupInbound::Joined {
+                group_id: GID,
+                epoch: 1
+            }
+        );
+
+        // Alice evicts bob; bob applies it and drops the session.
+        let remove = alice
+            .apply_membership(
+                &GID,
+                &MembershipDelta {
+                    to_add: BTreeSet::new(),
+                    to_remove: BTreeSet::from([BOB_THUMB]),
+                },
+                &BTreeMap::new(),
+                1002,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.route_inbound(&remove[0], 1002).unwrap(),
+            GroupInbound::Evicted {
+                group_id: GID,
+                epoch: 1
+            }
+        );
+        assert!(!bob.is_member(&GID));
+
+        // Bob is reinstated: he publishes a fresh KeyPackage, alice re-Adds him,
+        // and the re-admission Welcome RE-JOINS him (previously swallowed as a
+        // duplicate because the tombstone session was never removed).
+        let bob_kp2 = MlsMessage::from_bytes(&bob.key_package(1003).unwrap()).unwrap();
+        let re_add = alice
+            .apply_membership(
+                &GID,
+                &MembershipDelta {
+                    to_add: BTreeSet::from([BOB_THUMB]),
+                    to_remove: BTreeSet::new(),
+                },
+                &BTreeMap::from([(BOB_THUMB, bob_kp2)]),
+                1004,
+            )
+            .unwrap();
+        assert_eq!(
+            bob.route_inbound(&re_add[1], 1004).unwrap(),
+            GroupInbound::Joined {
+                group_id: GID,
+                epoch: 3
+            },
+            "a reinstated member must re-join, not be ignored as a duplicate"
+        );
+        assert!(bob.is_member(&GID));
+
+        // And bob can decrypt group traffic again at the new epoch.
+        let msg = alice.encrypt(&GID, b"welcome back", b"").unwrap();
+        assert_eq!(
+            bob.route_inbound(&msg, 1005).unwrap(),
+            GroupInbound::Application {
+                group_id: GID,
+                sender: ALICE_THUMB,
+                payload: b"welcome back".to_vec(),
+            }
         );
     }
 

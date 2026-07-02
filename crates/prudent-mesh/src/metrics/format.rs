@@ -376,8 +376,14 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "group_membership_applied_total",
-        "Inbound MLS Commits that advanced this node's epoch for a hosted group (ADR-0078 §4 receiver-side convergence).",
+        "Inbound MLS Commits that advanced this node's epoch for a hosted group without removing this node (ADR-0078 §4 receiver-side convergence).",
         metrics.group_membership_applied_total(),
+    );
+    emit(
+        &mut s,
+        "group_evicted_total",
+        "Inbound MLS Commits that removed this node from a hosted group; the session was discarded (ADR-0078 §4 receiver-side eviction). Distinct from group_membership_applied_total so self-eviction is not conflated with routine roster churn.",
+        metrics.group_evicted_total(),
     );
     emit(
         &mut s,
@@ -388,20 +394,32 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "group_inbound_not_member_total",
-        "Inbound GroupFrames targeting a group this node does not host — dropped in the v0 broadcast-to-direct-peers delivery model (tree-replication relay is the deferred scaling form, ADR-0078 §2).",
+        "Inbound GroupFrames targeting a group this node does not host, or a broadcast Welcome not addressed to this node — dropped in the v0 broadcast-to-direct-peers delivery model (tree-replication relay is the deferred scaling form, ADR-0078 §2). Benign fan-out churn, kept distinct from group_route_failed_total.",
         metrics.group_inbound_not_member_total(),
     );
     emit(
         &mut s,
+        "group_ignored_total",
+        "Inbound control frames MLS accepted but with no membership effect this node acts on — a duplicate Welcome for an already-joined group, a bare Proposal, or a GroupInfo. Accept-and-ignore, counted so every inbound outcome maps to exactly one counter (L11/L28).",
+        metrics.group_ignored_total(),
+    );
+    emit(
+        &mut s,
         "group_route_failed_total",
-        "Inbound GroupFrames whose envelope decode or route_inbound (AAD/sender-identity/MLS) failed. L11/L28 visibility on the receive-path drop; discriminated cause in logs.",
+        "Inbound GroupFrames whose envelope decode or route_inbound (AAD/sender-identity/MLS) failed — malformed or adversarial frames. Benign broadcast churn (a Welcome not for us, post-eviction traffic) is excluded (it counts as group_inbound_not_member_total), keeping this an attack/corruption signal. L11/L28; discriminated cause in logs.",
         metrics.group_route_failed_total(),
     );
     emit(
         &mut s,
         "group_payload_seam_dropped_total",
-        "Application payloads dropped because the local consumer seam was full (backpressure). Dedicated drop counter so the loss is visible, not inferred (L28).",
+        "Application payloads dropped because the local consumer seam was full (transient backpressure). Dedicated drop counter so the loss is visible, not inferred (L28).",
         metrics.group_payload_seam_dropped_total(),
+    );
+    emit(
+        &mut s,
+        "group_payload_seam_closed_total",
+        "Application payloads dropped because the local consumer seam was closed (the consumer is gone). Distinct from group_payload_seam_dropped_total so a permanent consumer-loss condition is not misread as transient backpressure (L11/L28).",
+        metrics.group_payload_seam_closed_total(),
     );
     emit(
         &mut s,

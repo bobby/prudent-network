@@ -52,16 +52,19 @@ use prudent_core::routing::group::{GroupFrame, GROUP_ID_LEN};
 
 use crate::group::membership::MembershipDelta;
 use crate::group::{GroupInbound, GroupSessions, GroupSessionsError};
-use crate::metrics::MeshMetrics;
+use crate::metrics::{FrameKind, MeshMetrics};
 use crate::routing::runner::RoutingFrame;
 use crate::transport::PeerDelivery;
 
-use super::runtime::{QuicDelivery, QuicPeerLinks};
+use super::runtime::QuicDelivery;
 
 /// Bounded capacity of the inbound `(from, GroupFrame-bytes)` channel from the
-/// per-peer inbound tasks into the group task. Backpressure past this drops the
-/// oldest — an over-cap inbound rate is either a flood or a stalled task; a
-/// bounded channel keeps the memory footprint fixed (L7 posture).
+/// per-peer inbound tasks into the group task. A tokio bounded `mpsc` does not
+/// drop under pressure: `send().await` applies backpressure (parks the producer)
+/// and `try_send` returns `Full`. The bound keeps the memory footprint fixed
+/// (L7 posture) at the cost of head-of-line backpressure into the producer when
+/// the group task lags — the per-peer interception task must decide how to shed
+/// (and count) load if it cannot afford to block; it must not silently drop.
 const GROUP_INBOUND_CAP: usize = 512;
 /// Bounded capacity of the command channel (operator/admission-driven group
 /// mutations). Small: commands are infrequent relative to frames.
@@ -202,12 +205,13 @@ impl GroupHandle {
 /// non-generic [`GroupHandle`]; the caller drains `payload_seam` for decrypted
 /// inbound application payloads.
 ///
-/// `delivery` + `peers` are the daemon's shared QUIC handles (broadcast +
-/// direct-peer enumeration); `clock` is the L18/L26 time source.
+/// `delivery` is the daemon's shared QUIC handle; the broadcast fan-out
+/// enumerates peers via [`QuicDelivery::peers`] — the same registry
+/// `send_frame` resolves against, so the enumeration and the send can never
+/// diverge onto two different peer sets. `clock` is the L18/L26 time source.
 pub fn spawn_group_task<C>(
     sessions: GroupSessions<C>,
     delivery: Arc<QuicDelivery>,
-    peers: Arc<QuicPeerLinks>,
     clock: Arc<dyn Clock>,
     metrics: Arc<MeshMetrics>,
     payload_seam: mpsc::Sender<GroupInboundPayload>,
@@ -220,7 +224,6 @@ where
     tokio::spawn(group_loop(
         sessions,
         delivery,
-        peers,
         clock,
         metrics,
         payload_seam,
@@ -234,7 +237,6 @@ where
 async fn group_loop<C>(
     mut sessions: GroupSessions<C>,
     delivery: Arc<QuicDelivery>,
-    peers: Arc<QuicPeerLinks>,
     clock: Arc<dyn Clock>,
     metrics: Arc<MeshMetrics>,
     payload_seam: mpsc::Sender<GroupInboundPayload>,
@@ -243,16 +245,26 @@ async fn group_loop<C>(
 ) where
     C: MlsConfig + Send + 'static,
 {
-    loop {
+    // Exit only when BOTH sides are gone: the command side (all `GroupHandle`s
+    // dropped) AND the inbound side (all per-peer `inbound_sender` clones
+    // dropped). A closed `cmd_rx` while inbound clones live must NOT stop
+    // routing received frames, and vice versa — otherwise group messaging dies
+    // silently the instant the last handle is dropped even though peers are
+    // still delivering frames.
+    let mut cmd_open = true;
+    let mut inbound_open = true;
+    while cmd_open || inbound_open {
         tokio::select! {
-            maybe = inbound_rx.recv() => {
-                let Some((from, bytes)) = maybe else { break };
-                handle_inbound(&mut sessions, &clock, &metrics, &payload_seam, from, &bytes);
-            }
-            maybe = cmd_rx.recv() => {
-                let Some(cmd) = maybe else { break };
-                handle_command(&mut sessions, &delivery, &peers, &clock, cmd);
-            }
+            maybe = inbound_rx.recv(), if inbound_open => match maybe {
+                Some((from, bytes)) => {
+                    handle_inbound(&mut sessions, &clock, &metrics, &payload_seam, from, &bytes);
+                }
+                None => inbound_open = false,
+            },
+            maybe = cmd_rx.recv(), if cmd_open => match maybe {
+                Some(cmd) => handle_command(&mut sessions, &delivery, &clock, cmd),
+                None => cmd_open = false,
+            },
         }
     }
     tracing::info!("group task: all senders dropped; group task exiting");
@@ -295,6 +307,7 @@ fn handle_inbound<C>(
             match payload_seam.try_send(out) {
                 Ok(()) => metrics.inc_group_payload_delivered(),
                 Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Transient backpressure — a slow-but-present consumer.
                     metrics.inc_group_payload_seam_dropped();
                     tracing::warn!(
                         group = %hex::encode(group_id),
@@ -302,8 +315,13 @@ fn handle_inbound<C>(
                     );
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    metrics.inc_group_payload_seam_dropped();
-                    tracing::warn!(
+                    // Permanent: the consumer is gone. Counted separately (not as
+                    // backpressure) and logged at debug — a live-traffic group
+                    // with a dead consumer would otherwise emit one warn per
+                    // frame (log-volume amplification); the dedicated counter is
+                    // the operator signal for the standing condition.
+                    metrics.inc_group_payload_seam_closed();
+                    tracing::debug!(
                         group = %hex::encode(group_id),
                         "group task: consumer seam closed; dropping decrypted payload"
                     );
@@ -314,17 +332,30 @@ fn handle_inbound<C>(
             metrics.inc_group_membership_applied();
             tracing::debug!(group = %hex::encode(group_id), epoch, "group task: applied inbound membership commit");
         }
+        Ok(GroupInbound::Evicted { group_id, epoch }) => {
+            // A Commit removed this node from the group; the session was torn
+            // down. Distinct counter so self-eviction is not conflated with
+            // routine roster churn (ADR-0078 §4).
+            metrics.inc_group_evicted();
+            tracing::info!(group = %hex::encode(group_id), epoch, "group task: evicted from group by inbound commit; session dropped");
+        }
         Ok(GroupInbound::Joined { group_id, epoch }) => {
             metrics.inc_group_joined();
             tracing::info!(group = %hex::encode(group_id), epoch, "group task: joined group via inbound Welcome");
         }
         Ok(GroupInbound::NotAMember { group_id }) => {
             // v0 delivery: no relay. The tree-replication scaling form would
-            // forward this toward the group's members (ADR-0078 §2).
+            // forward this toward the group's members (ADR-0078 §2). Also covers
+            // a broadcast Welcome not addressed to this node — benign fan-out
+            // churn, not a route failure.
             metrics.inc_group_inbound_not_member();
             tracing::trace!(group = %hex::encode(group_id), "group task: inbound frame for a non-hosted group; dropped (v0 no relay)");
         }
         Ok(GroupInbound::Ignored { group_id }) => {
+            // Accept-and-ignore (duplicate Welcome / bare Proposal / GroupInfo).
+            // Counted so every inbound outcome maps to exactly one counter
+            // (L11/L28) rather than being invisible on a trace-only path.
+            metrics.inc_group_ignored();
             tracing::trace!(group = %hex::encode(group_id), "group task: inbound control frame accepted, no membership change");
         }
         Err(e) => {
@@ -337,7 +368,6 @@ fn handle_inbound<C>(
 fn handle_command<C>(
     sessions: &mut GroupSessions<C>,
     delivery: &QuicDelivery,
-    peers: &QuicPeerLinks,
     clock: &Arc<dyn Clock>,
     cmd: GroupCommand,
 ) where
@@ -365,7 +395,6 @@ fn handle_command<C>(
             let res = apply_membership_and_broadcast(
                 sessions,
                 delivery,
-                peers,
                 clock.now_ms(),
                 group_id,
                 &delta,
@@ -380,7 +409,7 @@ fn handle_command<C>(
         } => {
             let res = match sessions.encrypt(&group_id, &payload, b"") {
                 Ok(frame) => {
-                    broadcast_frame(delivery, peers, &frame);
+                    broadcast_frame(delivery, &frame);
                     Ok(())
                 }
                 Err(e) => Err(GroupTaskError::from(e)),
@@ -395,7 +424,6 @@ fn handle_command<C>(
 fn apply_membership_and_broadcast<C>(
     sessions: &mut GroupSessions<C>,
     delivery: &QuicDelivery,
-    peers: &QuicPeerLinks,
     now_ms: u64,
     group_id: [u8; GROUP_ID_LEN],
     delta: &MembershipDelta,
@@ -415,21 +443,32 @@ where
         .epoch(&group_id)
         .expect("group exists after a successful apply_membership");
     for frame in &frames {
-        broadcast_frame(delivery, peers, frame);
+        broadcast_frame(delivery, frame);
     }
     Ok(epoch)
 }
 
-/// Broadcast one `GroupFrame` to every direct peer (v0 delivery). Per-peer send
-/// success/failure counters are bumped inside [`QuicDelivery::send_frame`]
-/// (`inter_peer_frame_group_sent` / `_send_failed`), so a disconnected peer is
-/// visible without a panic.
-fn broadcast_frame(delivery: &QuicDelivery, peers: &QuicPeerLinks, frame: &GroupFrame) {
+/// Broadcast one `GroupFrame` to every direct peer (v0 delivery). Peers are
+/// enumerated from `delivery`'s own registry — the same set `send_frame`
+/// resolves against — so a snapshot/lookup divergence is impossible.
+///
+/// The async uni-stream send bumps `inter_peer_frame_group_sent` on success and
+/// the dedicated `_send_failed` counter on a transport error inside the spawned
+/// task. But the **synchronous** `send_frame` returns `UnknownPeer` *before*
+/// spawning when a peer disconnected between snapshot and send — that Err path
+/// bumps nothing, so we count it here rather than dropping it silently (L28 /
+/// no-silent-drop-at-send-call-sites). A failed peer is dropped from this one
+/// broadcast; the counter makes the loss visible.
+fn broadcast_frame(delivery: &QuicDelivery, frame: &GroupFrame) {
     let body = Bytes::from(frame.encode());
-    for thumb in peers.thumbs() {
-        // Ignore the per-send Result: QuicDelivery already bumps the dedicated
-        // per-kind send-failed counter + logs on error (L28). Nothing actionable
-        // here beyond that — a failed peer is dropped from this broadcast.
-        let _ = delivery.send_frame(thumb, RoutingFrame::Group(body.clone()));
+    for thumb in delivery.peers().thumbs() {
+        if delivery
+            .send_frame(thumb, RoutingFrame::Group(body.clone()))
+            .is_err()
+        {
+            delivery
+                .metrics()
+                .inc_inter_peer_frame_send_failed(FrameKind::Group);
+        }
     }
 }

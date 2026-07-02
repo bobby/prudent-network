@@ -12,10 +12,13 @@
 //!    Commit + Welcome; bob's task joins over the wire (`group_joined_total`).
 //! 2. **application payload**: alice sends a group payload; bob's task decrypts
 //!    it and surfaces it on the consumer seam (the future cot-gateway IPC).
-//! 3. **eviction (FS/PCS)**: alice Removes bob; bob applies the eviction Commit;
-//!    a subsequent payload is cryptographically out of bob's reach (his task
-//!    fails to decrypt — `group_route_failed_total` — and nothing reaches the
-//!    seam). This is the SA-group half of revocation (ADR-0078 §4 ↔ ADR-0075).
+//! 3. **eviction (FS/PCS)**: alice Removes bob; bob applies the eviction Commit,
+//!    which removes HIM, so his task reports eviction (`group_evicted_total`) and
+//!    tears down the session; a subsequent payload is cryptographically out of
+//!    bob's reach and resolves to a benign not-member drop
+//!    (`group_inbound_not_member_total`, NOT `group_route_failed_total`), with
+//!    nothing reaching the seam. This is the SA-group half of revocation
+//!    (ADR-0078 §4 ↔ ADR-0075).
 //!
 //! The inbound pump here is a hand-rolled stand-in for the daemon's
 //! `peer_inbound_task` interception: it reads `ReceivedFrame::Group` off the
@@ -110,14 +113,7 @@ fn wire_node(
     let sessions = GroupSessions::new(build_client(&self_thumb.0, mls_seed).unwrap(), self_thumb);
     let (seam_tx, seam_rx) = tokio::sync::mpsc::channel(64);
     let clock = Arc::new(SystemClock);
-    let handle = spawn_group_task(
-        sessions,
-        delivery,
-        links,
-        clock,
-        Arc::clone(&metrics),
-        seam_tx,
-    );
+    let handle = spawn_group_task(sessions, delivery, clock, Arc::clone(&metrics), seam_tx);
 
     // Inbound pump: read Group frames off the connection (uni-stream carrier)
     // and hand them to the group task — exactly what the daemon's
@@ -248,6 +244,7 @@ async fn group_forms_delivers_and_evicts_over_quic() {
 
     // --- 3. eviction: remove bob, prove FS/PCS on the wire ---
     let route_failed_before = bob.metrics.group_route_failed_total();
+    let not_member_before = bob.metrics.group_inbound_not_member_total();
     let evict_epoch = alice
         .handle
         .apply_membership(
@@ -262,15 +259,18 @@ async fn group_forms_delivers_and_evicts_over_quic() {
         .expect("apply remove-membership");
     assert_eq!(evict_epoch, 2, "the Remove advances alice to epoch 2");
 
-    // Bob applies the eviction Commit off the wire.
+    // Bob applies the eviction Commit off the wire: it removes HIM, so his task
+    // reports Evicted and tears down the session (not a routine roster change).
     let bob_metrics = Arc::clone(&bob.metrics);
-    wait_until("bob applies the eviction commit", || {
-        bob_metrics.group_membership_applied_total() == 1
+    wait_until("bob is evicted by the commit", || {
+        bob_metrics.group_evicted_total() == 1
     })
     .await;
 
-    // A post-eviction payload is out of bob's reach: his task cannot decrypt it,
-    // so nothing reaches the seam and the route-failure counter climbs.
+    // A post-eviction payload is out of bob's reach — and with the session torn
+    // down it resolves to a benign not-member drop, NOT a route failure (which
+    // would flood the adversarial-frame counter on every eviction). FS/PCS holds:
+    // nothing reaches the seam.
     alice
         .handle
         .send_payload(GID, b"post-eviction secret".to_vec())
@@ -278,10 +278,17 @@ async fn group_forms_delivers_and_evicts_over_quic() {
         .expect("send post-eviction payload");
 
     let bob_metrics = Arc::clone(&bob.metrics);
-    wait_until("bob's decrypt of post-eviction traffic fails", || {
-        bob_metrics.group_route_failed_total() > route_failed_before
+    wait_until("bob drops post-eviction traffic as not-a-member", || {
+        bob_metrics.group_inbound_not_member_total() > not_member_before
     })
     .await;
+    // The route-failure counter (attack/corruption signal) did NOT move on the
+    // benign post-eviction traffic.
+    assert_eq!(
+        bob.metrics.group_route_failed_total(),
+        route_failed_before,
+        "benign post-eviction traffic must not count as a route failure"
+    );
     // And the seam received nothing further (still exactly the one pre-eviction
     // payload).
     assert!(

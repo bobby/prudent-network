@@ -42,7 +42,7 @@ tree_coordinate = {
 
 federated_prefix = {
   "prefix":     bstr .size 16,
-  "prefix_len": uint .size 1     ; 0..=128
+  "prefix_len": 0..128           ; enforced by the decoder; > 128 rejected
 }
 
 peer_advertisement = {

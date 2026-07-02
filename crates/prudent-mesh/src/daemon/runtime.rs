@@ -392,6 +392,15 @@ impl QuicDelivery {
     pub fn peers(&self) -> &Arc<QuicPeerLinks> {
         &self.peers
     }
+
+    /// Borrow the shared metrics handle — used by broadcast call sites
+    /// (e.g. the group task's fan-out) to bump the per-kind
+    /// `_send_failed` counter on the synchronous `UnknownPeer` path,
+    /// which returns before `send_frame` reaches the async send that
+    /// would otherwise count it (L28).
+    pub fn metrics(&self) -> &Arc<MeshMetrics> {
+        &self.metrics
+    }
 }
 
 impl PeerDelivery<RoutingFrame> for QuicDelivery {

@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 
 use mls_rs::client_builder::MlsConfig;
 use mls_rs::error::MlsError;
-use mls_rs::group::ReceivedMessage;
+use mls_rs::group::{CommitEffect, ReceivedMessage};
 use mls_rs::{Group, MlsMessage, WireFormat};
 use mls_rs_core::time::MlsTime;
 use prudent_core::identity::PubkeyThumbprint;
@@ -300,6 +300,18 @@ impl<C: MlsConfig> GroupChannel<C> {
             .group
             .process_incoming_message_with_time(mls_msg, mls_time(now_ms))?;
         Ok(match received {
+            // A Commit whose effect removed THIS node ends its membership: the
+            // group is no longer usable (FS/PCS — post-eviction traffic is out
+            // of reach) and the session must be discarded by the caller, else a
+            // later re-admission Welcome is swallowed as a "duplicate" for a
+            // group we appear to still hold (ADR-0078 §4 revoke→reinstate).
+            ReceivedMessage::Commit(desc)
+                if matches!(desc.effect, CommitEffect::Removed { .. }) =>
+            {
+                ControlOutcome::Evicted {
+                    epoch: self.group.current_epoch(),
+                }
+            }
             ReceivedMessage::Commit(_) => ControlOutcome::Committed {
                 epoch: self.group.current_epoch(),
             },
@@ -419,9 +431,22 @@ pub struct MembershipCommit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlOutcome {
     /// A Commit was applied; the group advanced to `epoch`. Membership and/or
-    /// the key schedule changed.
+    /// the key schedule changed, and this node remains a member.
     Committed {
         /// The group epoch after applying the Commit.
+        epoch: u64,
+    },
+    /// A Commit was applied whose effect **removed this node** from the group
+    /// ([`CommitEffect::Removed`]). This node is no longer a member; the caller
+    /// MUST discard the session (it can neither decrypt nor send post-removal —
+    /// FS/PCS). `epoch` is the last epoch this node held: a removed member does
+    /// not derive the post-removal epoch's key schedule, so `current_epoch`
+    /// stays at the epoch it was last a member of. Distinct from
+    /// [`Committed`](Self::Committed) so the manager tears the session down
+    /// instead of leaving a tombstone that swallows a later re-admission.
+    Evicted {
+        /// The last group epoch this node held (it does not advance to the
+        /// post-removal epoch).
         epoch: u64,
     },
     /// A bare Proposal was received and staged in MLS state, but no Commit has

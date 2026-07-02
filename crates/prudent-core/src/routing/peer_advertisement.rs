@@ -20,7 +20,7 @@ use dcbor::{CBORCase, Map, CBOR};
 use super::error::RoutingWireError;
 use super::root_announcement::{decode_keyset_field_named, keyset_to_map};
 use super::tree_coordinate::TreeCoordinate;
-use crate::address::{Ipv6Address, Ipv6Prefix};
+use crate::address::{AddressError, Ipv6Address, Ipv6Prefix};
 use crate::codec::cose::HybridEnvelope44;
 use crate::codec::domain_separated_digest;
 use crate::credentials::{
@@ -41,8 +41,10 @@ pub const PEER_ADVERTISEMENT_DOMAIN_TAG: &[u8] = b"prudent-peer-advertisement-v1
 
 /// L7 cap on `federated_prefixes` (M5, scoped federation adverts). A node
 /// federates to a handful of peer networks at most; a longer list is an
-/// adversarial signal, bounded at decode time. Each entry is a fixed 17-byte
-/// prefix (16 address bytes + 1 length byte), so the field is tightly bounded.
+/// adversarial signal, bounded at decode time. Each entry carries 17 bytes of
+/// content (a 16-byte address + a 1-byte length) encoded as a canonical CBOR map
+/// `{"prefix": bstr .size 16, "prefix_len": uint}` (~37 wire bytes), so 16
+/// entries stay well inside [`MAX_PEER_ADVERTISEMENT_PAYLOAD`].
 pub const MAX_FEDERATED_PREFIXES: usize = 16;
 
 /// Compute the canonical 32-byte SHA-256 digest the node's hybrid key
@@ -224,6 +226,18 @@ impl PeerAdvertisement {
         map.insert("advertised_at", self.advertised_at);
         map.insert("is_gateway", self.is_gateway);
         // M5: federated_prefixes as an array of `{prefix, prefix_len}` maps.
+        // Produce-side L7 parity (mirrors the decoder's `FederatedPrefixesTooLong`
+        // and the sibling `wrap_handshake` / `MemberSetRefTooLong` cap): an advert
+        // with more than `MAX_FEDERATED_PREFIXES` entries would be signed +
+        // broadcast only to be rejected by every receiver, silently advertising
+        // none. The M5.1b `set_federated_prefixes` source must enforce the cap;
+        // this assert catches a construction-site regression in dev/test.
+        debug_assert!(
+            self.federated_prefixes.len() <= MAX_FEDERATED_PREFIXES,
+            "federated_prefixes ({}) exceeds MAX_FEDERATED_PREFIXES ({MAX_FEDERATED_PREFIXES}); \
+             receivers will reject this advert",
+            self.federated_prefixes.len(),
+        );
         let prefixes: Vec<CBOR> = self
             .federated_prefixes
             .iter()
@@ -264,10 +278,23 @@ fn decode_federated_prefix(cbor: CBOR) -> Result<Ipv6Prefix, RoutingWireError> {
             reason: "exceeds u8 range",
         })
     })?;
-    Ipv6Prefix::new(prefix, prefix_len).map_err(|_| {
+    // Preserve the discriminated cause (L11): an out-of-range length and a
+    // non-canonical prefix (host bits set) are distinct rejections, so an
+    // operator debugging a federation-advert rejection keeps the information the
+    // `AddressError` variants already carry rather than a single flattened reason.
+    Ipv6Prefix::new(prefix, prefix_len).map_err(|e| {
+        let reason = match e {
+            AddressError::InvalidPrefixLen { .. } => "IPv6 prefix_len exceeds 128",
+            AddressError::NonCanonicalPrefix { .. } => {
+                "non-canonical IPv6 prefix: host bits set below prefix_len"
+            }
+            // `Ipv6Prefix::new` only returns the two variants above; any other
+            // is a construction-invariant change, surfaced generically.
+            _ => "invalid IPv6 prefix",
+        };
         RoutingWireError::Credential(CredentialError::WrongField {
             field: "prefix_len",
-            reason: "non-canonical or out-of-range IPv6 prefix",
+            reason,
         })
     })
 }
@@ -431,11 +458,21 @@ mod tests {
 
     #[test]
     fn rejects_overlong_federated_prefixes() {
-        let mut pa = sample();
+        // Hand-build the over-cap array in raw CBOR rather than via `to_map`:
+        // the encoder's produce-side `debug_assert` (L7 producer/consumer parity)
+        // would trip on an over-cap `PeerAdvertisement`, so we bypass it to prove
+        // the DECODER independently rejects an over-cap array on the wire.
+        let pa = sample();
+        let mut map = pa.to_map();
         let mut p = [0u8; 16];
         p[0] = 0xfd;
-        pa.federated_prefixes = vec![Ipv6Prefix::new(p, 8).unwrap(); MAX_FEDERATED_PREFIXES + 1];
-        let bytes = pa.encode_payload();
+        let canonical = Ipv6Prefix::new(p, 8).unwrap();
+        let over_cap: Vec<CBOR> = (0..=MAX_FEDERATED_PREFIXES)
+            .map(|_| CBOR::from(federated_prefix_to_map(&canonical)))
+            .collect();
+        assert_eq!(over_cap.len(), MAX_FEDERATED_PREFIXES + 1);
+        map.insert("federated_prefixes", over_cap);
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
         let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject over-cap");
         assert!(matches!(
             err,
@@ -464,6 +501,30 @@ mod tests {
             RoutingWireError::Credential(CredentialError::WrongField {
                 field: "prefix_len",
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_out_of_range_prefix_len_on_decode() {
+        // A prefix_len in u8 range but > 128 fails Ipv6Prefix::new with the
+        // InvalidPrefixLen cause (distinct from the non-canonical host-bits
+        // rejection). Hand-build so we can carry the out-of-range length past the
+        // encoder (L11: the discriminated cause survives to the decode reason).
+        let pa = sample();
+        let mut map = pa.to_map();
+        let mut bad = Map::new();
+        insert_bytes(&mut bad, "prefix", &[0u8; 16]);
+        bad.insert("prefix_len", 200u64); // in u8 range, > 128
+        map.insert("federated_prefixes", vec![CBOR::from(bad)]);
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
+        let err =
+            PeerAdvertisement::decode_payload(&bytes).expect_err("must reject out-of-range len");
+        assert!(matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::WrongField {
+                field: "prefix_len",
+                reason: "IPv6 prefix_len exceeds 128",
             })
         ));
     }
