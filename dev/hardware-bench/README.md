@@ -178,13 +178,61 @@ whether a kernel-side (WireGuard-style) data path is on the roadmap
 (short version: deferred, measurement-gated, eBPF/XDP is the escape hatch
 — not an in-kernel-QUIC rewrite).
 
+### batman-adv head-to-head (`bench-batman.sh`)
+
+Capture real numbers for the **prudent-mesh ⇄ batman-adv** comparison on
+the *same* radio. batman-adv is a stock L2 kernel-module mesh, so it runs
+on these boards over the same physical iface prudent's QUIC underlay
+rides on:
+
+```bash
+# batman-adv over the same HaLow radio, then compare to the prudent run.
+./bench-batman.sh --iface mesh0 \
+    --node root@<ip-1> --node root@<ip-2> --install
+```
+
+It brings up `bat0` on both nodes, waits for the OGM path, then runs the
+**identical** iperf3/ping6 legs (`bench-lib.sh`) against B's `bat0` and B's
+bare underlay. Output is a `underlay | batman | ratio` table.
+
+**How to read the head-to-head.** The **underlay column is the common
+denominator** — both scripts measure it with byte-identical code. So run
+both on the same link and compare each protocol's *overlay/underlay
+ratio*: `bench-throughput.sh` gives prudent's ratio, `bench-batman.sh`
+gives batman's. Compare the ratios, not the raw Mbit/s across runs (radio
+conditions drift).
+
+Scope + caveats (don't over-claim from these numbers):
+
+- **Single-hop datapath A/B** (2 nodes). It measures per-packet datapath
+  cost + constant control overhead — **not** the multi-hop routing-protocol
+  differences (batman OGM broadcast O(N) vs prudent tree-routing +
+  PinSketch/Negentropy anti-entropy, path selection under churn). Those
+  need a 3+ node topology; future work.
+- **L2 vs L3.** batman-adv is L2; the prudent overlay is L3. Both ride the
+  same underlay here, so the per-hop datapath is the honest comparison. On
+  `--iface mesh0` batman rides *on top of* the 802.11s L2 (mesh-on-mesh); a
+  "batman owns routing" test would need the radio in IBSS/ad-hoc mode.
+- **prudent-meshd is stopped** on both nodes for the batman leg (unless
+  `--no-stop-prudent`) so the stacks don't share the radio; restarted on
+  teardown. Teardown always runs (`trap`); `--keep` leaves `bat0` up.
+- **Requires** `batctl` + a kernel with `CONFIG_BATMAN_ADV=m` on both
+  nodes. The custom Armbian mesh kernel (built for `CONFIG_MAC80211_MESH`)
+  must also enable `CONFIG_BATMAN_ADV` — check `modprobe batman-adv` before
+  the bench, and add it to the kernel config if missing.
+- **Safety:** the script refuses to enslave the interface the SSH session
+  itself rides on (that would drop your control channel); override with
+  `--force` only if you're certain management is on a different iface.
+
 ## Files
 
 ```
 build-image.sh        host zigbuild prudent-meshd → musl, then ImageBuilder
 flash-device.sh       per-device manifest → seed → dd (microSD) / rkdeveloptool (eMMC)
 pair-nodes.sh         post-boot TOFU pairing over SSH (thumbprint exchange)
-bench-throughput.sh   overlay-vs-underlay iperf3/ping6 encap-tax measurement (ADR-0079)
+bench-throughput.sh   prudent overlay-vs-underlay iperf3/ping6 encap-tax (ADR-0079)
+bench-batman.sh       batman-adv-vs-underlay iperf3/ping6 (head-to-head A/B)
+bench-lib.sh          shared measurement core, sourced by both bench scripts
 pins.env              OpenWrt 25.12.2 rockchip + Morse driver pins
 provisioning/
   gen-device-manifest.sh   device.toml (serial, network_gid, mesh/liahona PSK)

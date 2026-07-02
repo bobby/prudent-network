@@ -77,15 +77,14 @@ B="${NODES[1]}"
 KEYS_DIR="/etc/prudent-mesh/keys"
 STATS_SOCK="/var/run/prudent-meshd.sock"
 
+# Shared measurement core (read_underlay_addr / ensure_tool / run_leg /
+# norm_mbits / udp_loss_jitter / start_server / ratio) — identical code
+# for the prudent and batman scripts so the A/B is apples-to-apples.
+# shellcheck source=bench-lib.sh
+source "$(dirname "$0")/bench-lib.sh"
+
 # --- address discovery (same selectors as pair-nodes.sh) ------------------
 
-# B's stable scope-global IPv6 on the underlay iface (the QUIC endpoint's
-# reachable address — what we measure the bare link against).
-read_addr() {
-    ssh "$1" "ip -6 addr show dev '$IFACE' scope global 2>/dev/null \
-        | awk '/inet6/ && \$0 !~ /(temporary|deprecated)/ {print \$2}' \
-        | cut -d/ -f1 | sort | head -n1"
-}
 # B's prdt0 overlay address (the mesh L3 address — what we measure the
 # encapsulated path against).
 read_overlay_addr() {
@@ -94,7 +93,7 @@ read_overlay_addr() {
 }
 
 echo "==> discovering addresses (gid=$GID, underlay iface=$IFACE)"
-B_UL="$(read_addr "$B")"
+B_UL="$(read_underlay_addr "$B")"
 B_OVL="$(read_overlay_addr "$B")"
 echo "    B underlay ($IFACE) = ${B_UL:-<none>}"
 echo "    B overlay  (prdt0)  = ${B_OVL:-<none>}"
@@ -114,103 +113,18 @@ if [[ "${PEERED:-0}" -lt 1 ]]; then
 fi
 echo "    peering: production_peer_connected_total=$PEERED on A — OK"
 
-ensure_iperf3() {
-    if ssh "$1" "command -v iperf3 >/dev/null 2>&1"; then return 0; fi
-    if [[ "$DO_INSTALL" -eq 1 ]]; then
-        echo "==> installing iperf3 on $1"
-        ssh "$1" "apt-get update -qq && apt-get install -y -qq iperf3" >/dev/null
-    else
-        echo "ERROR: iperf3 missing on $1. Install it (Debian/Armbian): 'apt-get install -y iperf3', or re-run with --install." >&2
-        exit 1
-    fi
-}
-ensure_iperf3 "$A"
-ensure_iperf3 "$B"
-
-# --- parsing helpers (no jq/python dependency on the target) --------------
-
-# Normalize the iperf3 summary throughput on a captured-output file to
-# Mbits/sec. $1=file, $2=keyword line to match (sender|receiver).
-norm_mbits() {
-    awk -v kw="$2" '
-        $0 ~ kw {
-            for (i = 1; i <= NF; i++) {
-                if ($i ~ /bits\/sec$/) {
-                    v = $(i-1); u = $i;
-                    if (u ~ /^G/)      v *= 1000;
-                    else if (u ~ /^K/) v /= 1000;
-                    else if (u ~ /^b/) v /= 1000000;   # plain bits/sec
-                    printf "%.1f", v; exit;
-                }
-            }
-        }' "$1"
-}
-# UDP receiver line jitter(ms) + loss% from a captured-output file.
-udp_loss_jitter() {
-    awk '
-        /receiver/ {
-            jit = ""; loss = "";
-            for (i = 1; i <= NF; i++) {
-                if ($i == "ms")               jit  = $(i-1);
-                if ($i ~ /^\([0-9.]+%\)$/)   { g = $i; gsub(/[()%]/, "", g); loss = g }
-            }
-            print (jit == "" ? "?" : jit), (loss == "" ? "?" : loss); exit;
-        }' "$1"
-}
-
-# Start a one-shot iperf3 server bound to $2 on node $1, detached so the
-# ssh channel returns. `-1` makes it exit after a single client, so it
-# self-cleans between legs.
-start_server() {
-    ssh "$1" "pkill -f 'iperf3 -s' 2>/dev/null; \
-        ( iperf3 -s -1 -B '$2' -p '$PORT' >/tmp/iperf3-srv.log 2>&1 & ) ; sleep 0.3"
-}
+ensure_tool "$A" iperf3
+ensure_tool "$B" iperf3
 
 # Kept (not auto-deleted) so the full iperf3 transcripts survive for
 # attaching to a bench writeup / HALOW-MESH-HANDOFF.md.
 WORK="$(mktemp -d -t prudent-bench-XXXX)"
-
-# Run one full leg (TCP + UDP + RTT) against target addr $2, labelled $1.
-# Emits four lines to stdout: "tcp_mbits", "udp_mbits", "udp_lossjit", "rtt_ms".
-run_leg() {
-    local label="$1" addr="$2"
-    echo "==> [$label] target=[$addr]" >&2
-
-    # TCP
-    start_server "$B" "$addr"
-    ssh "$A" "iperf3 -c '$addr' -p '$PORT' -t '$SECS' -P 1" \
-        > "$WORK/$label.tcp" 2>&1 || true
-    local tcp; tcp="$(norm_mbits "$WORK/$label.tcp" receiver)"
-
-    # UDP (offered rate $UDP_RATE, payload sized to the overlay MTU)
-    start_server "$B" "$addr"
-    ssh "$A" "iperf3 -c '$addr' -p '$PORT' -u -b '$UDP_RATE' -l '$UDP_LEN' -t '$SECS'" \
-        > "$WORK/$label.udp" 2>&1 || true
-    local udp; udp="$(norm_mbits "$WORK/$label.udp" receiver)"
-    local lj;  lj="$(udp_loss_jitter "$WORK/$label.udp")"
-
-    # RTT
-    local rtt
-    rtt="$(ssh "$A" "ping6 -c 20 -q '$addr' 2>/dev/null" \
-        | awk -F'[/ ]' '/min\/avg\/max/ {for(i=1;i<=NF;i++) if($i ~ /^[0-9.]+$/){print $(i+1); exit}}')"
-    [[ -z "$tcp" ]] && tcp="FAIL"
-    [[ -z "$udp" ]] && udp="FAIL"
-    [[ -z "$rtt" ]] && rtt="?"
-
-    echo "$tcp"; echo "$udp"; echo "$lj"; echo "$rtt"
-}
 
 mapfile -t UL  < <(run_leg underlay "$B_UL")
 mapfile -t OVL < <(run_leg overlay  "$B_OVL")
 
 UL_TCP="${UL[0]}";  UL_UDP="${UL[1]}";  UL_LJ="${UL[2]}";  UL_RTT="${UL[3]}"
 OVL_TCP="${OVL[0]}"; OVL_UDP="${OVL[1]}"; OVL_LJ="${OVL[2]}"; OVL_RTT="${OVL[3]}"
-
-ratio() {  # $1=overlay $2=underlay -> overlay/underlay, or "-"
-    awk -v o="$1" -v u="$2" 'BEGIN{
-        if (o ~ /^[0-9.]+$/ && u ~ /^[0-9.]+$/ && u+0 > 0) printf "%.2f×", o/u; else printf "-";
-    }'
-}
 
 echo
 echo "================ prudent-mesh encapsulation tax ================"
