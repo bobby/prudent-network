@@ -85,7 +85,10 @@ divergent" finding by *retention*, not deletion:
   `DirectPeersNextHopTable::federation_lookup`): ULA-bounded; own-prefix
   egress precedes carrier forwarding (loop guard); longest-prefix-match
   first; deterministic total order; a matched-or-ULA destination never falls
-  back to the internet path. The **final tie key deliberately differs by
+  back to the internet path. The contract is presently
+  documentation-enforced; making it executable (a differential test running
+  both implementations over the same scenarios) is tracked as
+  [issue #20](https://github.com/bobby/prudent-network/issues/20). The **final tie key deliberately differs by
   layer-available data** — tree distance then lex-min *thumbprint* in the
   routing core (which has coordinates), lex-min *address* in the data-plane
   table (which has addresses) — exactly the split ADR-0077 already ships
@@ -104,6 +107,19 @@ default would otherwise swallow ULA traffic at a layer this ADR cannot reach.
 - No advert can affect non-ULA routing: internet egress is structurally out
   of federation's reach (regression-tested with a `::/0` advert at both
   layers).
+- **Migration note — uplinks that legitimately route ULAs.** RFC 4193 bars
+  *global* routability, but a private upstream (e.g. a corporate LAN using
+  `fd00::` space internally as the gateway's "uplink") can and does route
+  ULAs within its own domain. Such a deployment previously reached those
+  hosts implicitly via the ADR-0077 Egress + NAT66; under this ADR that
+  traffic drops (`ula_no_route_drop`) unless declared. The supported path is
+  to declare the upstream's ULA prefixes explicitly: `FED_PREFIXES` on the
+  gateway node (self-coverage → `FederationEgress`, which hands the packet
+  to the kernel exactly as `Egress` did, and the `oifname`-keyed uplink
+  masquerade still applies) plus `FED_REMOTE_PREFIXES` on any *other*
+  gateway nodes whose kernel default would otherwise swallow the traffic.
+  This converts an implicit default into an explicit, advertised, revocable
+  claim — the same posture as every other federated prefix.
 - Withdrawal behaviour changes observably: after a carrier withdraws its
   prefixes, traffic to the peer network **drops at the first hop** with
   `ula_no_route_drop` (or `federation_no_carrier_drop` during the stale-
