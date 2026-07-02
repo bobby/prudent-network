@@ -668,7 +668,10 @@ impl DirectPeersNextHopTable {
     /// (ULA-bounded, LPM-first, never falls back to the internet path);
     /// only the final tie key differs by layer-available data (tree
     /// distance there, lex-min address here — the same split as the
-    /// gateway pair, ADR-0082).
+    /// gateway pair, ADR-0082). The contract is EXECUTABLE:
+    /// `tests/federation_parity.rs` sweeps both implementations over
+    /// shared scenarios — if you change semantics here, that test is
+    /// where drift surfaces (issue #20).
     fn federation_lookup(
         &self,
         dest: prudent_core::address::Ipv6Address,

@@ -227,7 +227,10 @@ fn route_to_gateway(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
 /// same semantics (ULA-bounded, LPM-first, never falls back); only the
 /// final tie key differs by layer-available data (tree distance here,
 /// lex-min address there — the same split as [`route_to_gateway`] vs
-/// `direct_gateway_ipv6`, recorded in ADR-0082).
+/// `direct_gateway_ipv6`, recorded in ADR-0082). The contract is
+/// EXECUTABLE: `tests/federation_parity.rs` sweeps both
+/// implementations over shared scenarios — if you change semantics
+/// here, that test is where drift surfaces (issue #20).
 ///
 /// Loop-free by the same construction as [`route_to_gateway`]: a node
 /// whose own prefix covers the destination egresses locally
