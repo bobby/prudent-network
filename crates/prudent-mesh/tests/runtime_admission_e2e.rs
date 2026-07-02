@@ -373,9 +373,10 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -396,9 +397,10 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -606,9 +608,10 @@ async fn wrong_scope_vc_blocked_at_gate() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -628,9 +631,10 @@ async fn wrong_scope_vc_blocked_at_gate() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -778,9 +782,10 @@ async fn revocation_signal_evicts_connected_peer() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(a_ctx),
         a_shutdown_rx,
     ));
@@ -800,9 +805,10 @@ async fn revocation_signal_evicts_connected_peer() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -963,7 +969,8 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
-        Vec::new(), // no federated prefixes (M5)
+        Vec::new(),                                // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(a_ctx),
         a_shutdown_rx,
     ));
@@ -985,7 +992,8 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         Arc::clone(&daemon_b.metrics),
         false,
         tokio::sync::watch::channel(false).1,
-        Vec::new(), // no federated prefixes (M5)
+        Vec::new(),                                // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -1089,7 +1097,8 @@ async fn unauthorized_gateway_advert_downgraded() {
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
-        Vec::new(), // no federated prefixes (M5)
+        Vec::new(),                                // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -1111,9 +1120,10 @@ async fn unauthorized_gateway_advert_downgraded() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        true,                                // B advertises is_gateway = true
-        tokio::sync::watch::channel(true).1, // startup watch value matches
-        Vec::new(),                          // no federated prefixes (M5)
+        true,                                      // B advertises is_gateway = true
+        tokio::sync::watch::channel(true).1,       // startup watch value matches
+        Vec::new(),                                // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));
@@ -1190,7 +1200,8 @@ async fn unauthorized_federation_advert_cleared() {
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
-        Vec::new(), // no federated prefixes (M5)
+        Vec::new(),                                // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         Some(admission_ctx(&alice_env)),
         a_shutdown_rx,
     ));
@@ -1220,6 +1231,7 @@ async fn unauthorized_federation_advert_cleared() {
         false, // not an internet gateway — the federation-only shape
         tokio::sync::watch::channel(false).1,
         vec![bob_prefix], // B's unauthorized federation claim
+        tokio::sync::watch::channel(vec![bob_prefix]).1, // no hot-reload (M5.1c)
         Some(admission_ctx(&bob_env)),
         b_shutdown_rx,
     ));

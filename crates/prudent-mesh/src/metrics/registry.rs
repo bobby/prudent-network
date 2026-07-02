@@ -194,6 +194,14 @@ pub struct MeshMetrics {
     /// `ScopeSet` lacked `mesh.federation` (admission-trust path). The
     /// peer is NOT disconnected — this is a policy event.
     federation_claim_unauthorized: AtomicU64,
+    /// Times the running daemon applied a federated-prefix change via
+    /// SIGHUP hot-reload (M5.1c) — the federation mirror of
+    /// `gateway_reload_applied`: the host role-manager edited
+    /// `federated_prefixes` in the config and signalled the daemon,
+    /// which swapped the live set (next-hop table + advertised claim)
+    /// with NO process restart and NO QUIC teardown. Counts only actual
+    /// changes (a no-op reload to the same set does not increment).
+    federation_reload_applied: AtomicU64,
 
     // Tick counters.
     /// Every timer-task iteration, regardless of election outcome.
@@ -912,6 +920,10 @@ impl MeshMetrics {
         self.federation_claim_unauthorized
             .fetch_add(1, Ordering::Relaxed);
     }
+    pub fn inc_federation_reload_applied(&self) {
+        self.federation_reload_applied
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     // --- ticks --------------------------------------------------------
 
@@ -1215,6 +1227,9 @@ impl MeshMetrics {
     }
     pub fn federation_claim_unauthorized_total(&self) -> u64 {
         self.federation_claim_unauthorized.load(Ordering::Relaxed)
+    }
+    pub fn federation_reload_applied_total(&self) -> u64 {
+        self.federation_reload_applied.load(Ordering::Relaxed)
     }
     pub fn peer_advertisements_accepted_total(&self) -> u64 {
         self.peer_advertisements_accepted.load(Ordering::Relaxed)

@@ -89,9 +89,10 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_a.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_a.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         // 3-D.3c.3: TofuOpen test — admission context is None
         // (this fixture builds PeerEndpoint with
         // TrustMode::TofuOpen, so requires_vc_exchange()==false
@@ -117,9 +118,10 @@ async fn two_daemons_in_process_observe_each_other_via_run_runtime() {
         daemon_b.endpoint.clone(),
         Arc::new(NoOpTunDevice::new()),
         Arc::clone(&daemon_b.metrics),
-        false,                                // ADR-0077: not a gateway in this test
+        false,                                     // ADR-0077: not a gateway in this test
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
+        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
         #[cfg(feature = "admission-trust")]
         None,
         b_shutdown_rx,

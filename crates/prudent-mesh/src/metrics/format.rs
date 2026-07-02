@@ -254,6 +254,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "federated_prefixes claims cleared because the peer VC lacked the mesh.federation scope.",
         metrics.federation_claim_unauthorized_total(),
     );
+    emit(
+        &mut s,
+        "federation_reload_applied_total",
+        "Federated-prefix changes applied to the running daemon via SIGHUP hot-reload (no restart).",
+        metrics.federation_reload_applied_total(),
+    );
 
     // --- ticks ---
     emit(

@@ -562,6 +562,12 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // runtime's first read is a no-op. `gateway_rx` is moved into whichever
     // data-plane arm spawns the runtime (exclusive — both arms may move it).
     let (gateway_tx, gateway_rx) = tokio::sync::watch::channel::<bool>(cfg.gateway);
+    // M5.1c federated-prefix hot-reload: same contract as the gateway
+    // channel above — SIGHUP re-reads the config and pushes the new set;
+    // initial value matches startup so the runtime's first read is a no-op.
+    let (federated_tx, federated_rx) = tokio::sync::watch::channel::<
+        Vec<prudent_core::address::Ipv6Prefix>,
+    >(cfg.federated_prefixes.clone());
 
     let runtime_handle = match cfg.data_plane {
         config::DataPlaneKind::Disabled => {
@@ -580,9 +586,8 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 runtime_metrics,
                 cfg.gateway,
                 gateway_rx,
-                // M5.1c: the config-file federated-prefix source; until it
-                // lands the daemon advertises no federated reach.
-                Vec::new(),
+                cfg.federated_prefixes.clone(),
+                federated_rx,
                 #[cfg(feature = "admission-trust")]
                 admission_context.clone(),
                 runtime_shutdown_rx,
@@ -599,6 +604,8 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             runtime_metrics,
             cfg.gateway,
             gateway_rx,
+            cfg.federated_prefixes.clone(),
+            federated_rx,
             #[cfg(feature = "admission-trust")]
             admission_context.clone(),
             runtime_shutdown_rx,
@@ -625,14 +632,14 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 })
                 .await
                 {
-                    // ADR-0077 hot-reload: the reload returns the newly
-                    // parsed `gateway` flag (None if the config re-parse
-                    // failed — in which case we leave the running role
-                    // untouched, same as every other field). On an actual
-                    // change, push it to the running runtime; the runtime
-                    // guards on its live value, so a redundant send is a
-                    // no-op there too.
-                    Ok(Some(new_gateway)) => {
+                    // ADR-0077 / M5.1c hot-reload: the reload returns the
+                    // newly parsed `gateway` flag + `federated_prefixes`
+                    // set (None if the config re-parse failed — in which
+                    // case we leave the running roles untouched, same as
+                    // every other field). On an actual change, push it to
+                    // the running runtime; the runtime guards on its live
+                    // value, so a redundant send is a no-op there too.
+                    Ok(Some((new_gateway, new_prefixes))) => {
                         if *gateway_tx.borrow() != new_gateway {
                             tracing::info!(
                                 gateway = new_gateway,
@@ -640,8 +647,15 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                             );
                             let _ = gateway_tx.send(new_gateway);
                         }
+                        if *federated_tx.borrow() != new_prefixes {
+                            tracing::info!(
+                                prefixes = new_prefixes.len(),
+                                "reload: federated_prefixes changed; applying to running runtime (no restart)"
+                            );
+                            let _ = federated_tx.send(new_prefixes);
+                        }
                     }
-                    Ok(None) => { /* config re-parse failed; running role unchanged */ }
+                    Ok(None) => { /* config re-parse failed; running roles unchanged */ }
                     Err(e) => tracing::warn!(error = %e, "reload: spawn_blocking join failed"),
                 }
                 // continue loop — daemon stays up
@@ -700,6 +714,8 @@ fn spawn_kernel_runtime(
     metrics: Arc<MeshMetrics>,
     gateway: bool,
     gateway_rx: tokio::sync::watch::Receiver<bool>,
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    federated_prefixes_rx: tokio::sync::watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] admission: Option<runtime::AdmissionContext>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -734,9 +750,8 @@ fn spawn_kernel_runtime(
         metrics,
         gateway,
         gateway_rx,
-        // M5.1c: the config-file federated-prefix source; until it lands
-        // the daemon advertises no federated reach.
-        Vec::new(),
+        federated_prefixes,
+        federated_prefixes_rx,
         #[cfg(feature = "admission-trust")]
         admission,
         shutdown_rx,
@@ -759,6 +774,8 @@ fn spawn_kernel_runtime(
     _metrics: Arc<MeshMetrics>,
     _gateway: bool,
     _gateway_rx: tokio::sync::watch::Receiver<bool>,
+    _federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    _federated_prefixes_rx: tokio::sync::watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] _admission: Option<runtime::AdmissionContext>,
     _shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -789,20 +806,23 @@ fn spawn_kernel_runtime(
 /// 3-D.3c will extend this to actually swap re-verified trust anchors
 /// into the running `TreeRunner` once that surface exists. Until then
 /// the only state this reload mutates on the running daemon is the
-/// ADR-0077 `gateway` flag (returned here, applied by [`run_daemon`]);
-/// everything else stays read-only.
+/// ADR-0077 `gateway` flag + the M5 `federated_prefixes` set (returned
+/// here, applied by [`run_daemon`]); everything else stays read-only.
 ///
-/// Returns `Some(gateway)` with the newly parsed gateway role when the
-/// config re-parse **succeeded**, so the caller can hot-apply a change to
-/// the running runtime (no restart). Returns `None` when the re-parse
-/// failed — the running role is then left untouched, exactly like every
-/// other field.
+/// Returns `Some((gateway, federated_prefixes))` with the newly parsed
+/// hot-reloadable roles when the config re-parse **succeeded**, so the
+/// caller can hot-apply a change to the running runtime (no restart).
+/// Returns `None` when the re-parse failed — the running roles are then
+/// left untouched, exactly like every other field.
 ///
 /// All outcomes go to `tracing` — successes at `info!`, failures at
 /// `warn!`. Reload failure is never fatal: the daemon stays up with
 /// its existing (working) state.
 #[cfg(all(unix, not(madsim)))]
-fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) -> Option<bool> {
+fn handle_sighup_reload(
+    config_path: &Path,
+    in_memory_cfg: &DaemonConfig,
+) -> Option<(bool, Vec<prudent_core::address::Ipv6Prefix>)> {
     // 1. Re-parse + re-validate the TOML config from disk. Catches:
     //    operator edited config.toml with a typo, added an over-cap
     //    field, added an unknown key, removed a required field, or
@@ -887,10 +907,13 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) -> Opt
         }
     }
 
-    // ADR-0077: hand the caller the freshly parsed gateway role so it can
-    // hot-apply a change to the running runtime. `None` when the config
-    // re-parse failed — the running role is then left as-is.
-    reloaded_cfg.as_ref().map(|c| c.gateway)
+    // ADR-0077 / M5.1c: hand the caller the freshly parsed hot-reloadable
+    // roles (gateway flag + federated-prefix set) so it can hot-apply a
+    // change to the running runtime. `None` when the config re-parse
+    // failed — the running roles are then left as-is.
+    reloaded_cfg
+        .as_ref()
+        .map(|c| (c.gateway, c.federated_prefixes.clone()))
 }
 
 #[cfg(all(unix, not(madsim)))]

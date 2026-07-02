@@ -2001,9 +2001,17 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // provenance + L26 posture as `gateway`. Applied to the runner (so
     // adverts carry the claim) and the next-hop table (so matching
     // destinations FederationEgress) before the first advertisement
-    // tick. Startup value only; the config-file source + SIGHUP
-    // hot-reload land in M5.1c.
+    // tick. Startup value; subsequent host-driven changes arrive on
+    // `federated_prefixes_rx` (SIGHUP hot-reload, M5.1c).
     federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    // M5.1c hot-reload: the federation mirror of `gateway_rx` — the host
+    // role-manager edits `federated_prefixes` in the config and SIGHUPs
+    // the daemon; `run_daemon` re-reads the config and pushes the new set
+    // here. Applied to the live next-hop table + the runner's advertised
+    // claim with no QUIC teardown. The initial watch value equals
+    // `federated_prefixes` above (startup read is a no-op); only genuine
+    // changes are applied + counted.
+    mut federated_prefixes_rx: watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
@@ -2291,19 +2299,24 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     );
 
     // Wait for the external shutdown signal, applying any gateway-role
-    // hot-reloads (ADR-0077) that arrive in the meantime. `biased` so a
-    // pending shutdown always wins over a gateway change.
+    // (ADR-0077) or federated-prefix (M5.1c) hot-reloads that arrive in
+    // the meantime. `biased` so a pending shutdown always wins over a
+    // role change. A dropped watch SENDER disables only that channel's
+    // arm — the other channel (and the shutdown wait) keeps running;
+    // callers legitimately drop one sender while keeping the other live
+    // (a role that can never change at runtime).
+    let mut gateway_watch_live = true;
+    let mut federated_watch_live = true;
     loop {
         tokio::select! {
             biased;
             _ = external_shutdown_rx.recv() => break,
-            changed = gateway_rx.changed() => {
+            changed = gateway_rx.changed(), if gateway_watch_live => {
                 if changed.is_err() {
-                    // The sender (`run_daemon`) dropped — it is on its way
-                    // out. Stop watching the gateway channel and wait for
-                    // the shutdown broadcast that always follows.
-                    let _ = external_shutdown_rx.recv().await;
-                    break;
+                    // Sender dropped — this role can no longer change.
+                    // Stop polling the channel; keep serving the rest.
+                    gateway_watch_live = false;
+                    continue;
                 }
                 let want = *gateway_rx.borrow_and_update();
                 // Guard on the live value so a no-op reload (same role)
@@ -2316,6 +2329,36 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                         gateway = want,
                         "gateway role hot-reloaded via SIGHUP (ADR-0077); no restart, QUIC peerings intact"
                     );
+                }
+            }
+            changed = federated_prefixes_rx.changed(), if federated_watch_live => {
+                if changed.is_err() {
+                    federated_watch_live = false;
+                    continue;
+                }
+                let want = federated_prefixes_rx.borrow_and_update().clone();
+                // Guard on the live table value: a no-op reload (same
+                // set) neither re-applies nor bumps the counter.
+                if want != next_hop_table.federated_prefixes() {
+                    // Runner first: the config parse already enforced the
+                    // cap, so this cannot fail; if it ever does
+                    // (invariant broken), apply NOTHING — table + runner
+                    // stay consistent on the old set — and say so loudly
+                    // (L11).
+                    match tree_runner.set_federated_prefixes(want.clone()).await {
+                        Ok(()) => {
+                            next_hop_table.set_federated_prefixes(want.clone());
+                            metrics.inc_federation_reload_applied();
+                            tracing::info!(
+                                prefixes = want.len(),
+                                "federated prefixes hot-reloaded via SIGHUP (M5); no restart, QUIC peerings intact"
+                            );
+                        }
+                        Err(e) => tracing::error!(
+                            error = %e,
+                            "federated-prefix hot-reload rejected by runner — config-validation invariant broken; live set unchanged"
+                        ),
+                    }
                 }
             }
         }
