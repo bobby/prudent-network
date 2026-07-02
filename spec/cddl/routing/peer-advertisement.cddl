@@ -25,6 +25,25 @@ tree_coordinate = {
 ; two encodings of "not a gateway" (absent vs false). The field is inside
 ; the signing input, so the claim is covered by the node's hybrid
 ; signature and cannot be stripped or forged off a legitimate advert.
+;
+; `federated_prefixes` (M5, scoped federation adverts): the peer-network
+; prefixes this node can reach across a federation boundary (a peer Site's
+; fd<gid'>::/48 ULA, a Yggdrasil 0200::/7 range, etc.). A member whose
+; destination falls in one routes toward this node — a SCOPED egress claim,
+; distinct from `is_gateway` (the unscoped internet ::/0 egress), so a
+; federation-only node (no internet uplink) attracts only the federated
+; traffic it can serve without blackholing ::/0. Required (empty array =
+; "no federation") for the same one-canonical-encoding reason as
+; `is_gateway`; ≤ MAX_FEDERATED_PREFIXES entries (L7). Each `prefix` is
+; canonical: bits below `prefix_len` MUST be zero (one spelling per route).
+; Inside the signing input, so a claim cannot be stripped or forged; the
+; verifier still gates each prefix against the node's federation
+; authorization on ingest, never trusting the advert alone.
+
+federated_prefix = {
+  "prefix":     bstr .size 16,
+  "prefix_len": uint .size 1     ; 0..=128
+}
 
 peer_advertisement = {
   "v":                      1,
@@ -36,5 +55,6 @@ peer_advertisement = {
   "neighbor_count":         uint .size 4,
   "uptime_ms":              uint .size 8,
   "advertised_at":          uint .size 8,
-  "is_gateway":             bool
+  "is_gateway":             bool,
+  "federated_prefixes":     [*16 federated_prefix]
 }

@@ -20,12 +20,12 @@ use dcbor::{CBORCase, Map, CBOR};
 use super::error::RoutingWireError;
 use super::root_announcement::{decode_keyset_field_named, keyset_to_map};
 use super::tree_coordinate::TreeCoordinate;
-use crate::address::Ipv6Address;
+use crate::address::{Ipv6Address, Ipv6Prefix};
 use crate::codec::cose::HybridEnvelope44;
 use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bool, extract_bytes16, extract_bytes32, extract_protocol_version,
-    extract_string_capped, extract_u64, insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
+    extract_string_capped, extract_u64, insert_bytes, CredentialError, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::KeySetBytes;
@@ -38,6 +38,12 @@ pub const MAX_PEER_ADVERTISEMENT_PAYLOAD: usize = 32 * 1024;
 
 /// L25 domain-separation tag for [`PeerAdvertisement`] signing (ADR-0041).
 pub const PEER_ADVERTISEMENT_DOMAIN_TAG: &[u8] = b"prudent-peer-advertisement-v1\0";
+
+/// L7 cap on `federated_prefixes` (M5, scoped federation adverts). A node
+/// federates to a handful of peer networks at most; a longer list is an
+/// adversarial signal, bounded at decode time. Each entry is a fixed 17-byte
+/// prefix (16 address bytes + 1 length byte), so the field is tightly bounded.
+pub const MAX_FEDERATED_PREFIXES: usize = 16;
 
 /// Compute the canonical 32-byte SHA-256 digest the node's hybrid key
 /// signs for a [`PeerAdvertisement`] per ADR-0041.
@@ -71,6 +77,22 @@ pub struct PeerAdvertisement {
     /// legitimately-signed advert). The host role-manager owns the
     /// value; the daemon never probes interfaces (L26).
     pub is_gateway: bool,
+    /// M5 (scoped federation adverts): peer-network prefixes this node can
+    /// reach across a federation boundary (e.g. a peer Site's `fd<gid'>::/48`
+    /// ULA, or a Yggdrasil `0200::/7` range). A member whose destination falls
+    /// in one of these routes toward this node — a **scoped** egress claim,
+    /// distinct from [`is_gateway`](Self::is_gateway) (the unscoped internet
+    /// `::/0` egress). This lets a federation-only node (peer-reachable, no
+    /// internet) attract exactly the federated traffic it can serve without
+    /// blackholing `::/0`. Empty = "I federate no prefixes" (the common case);
+    /// a required field (not optional) so there is one canonical encoding of
+    /// "no federation" (empty array), mirroring the [`is_gateway`](Self::is_gateway)
+    /// required-bool rationale. Inside the signing input, so the claim is
+    /// covered by the hybrid signature and cannot be stripped or forged; the
+    /// verifier still gates each claimed prefix against the node's federation
+    /// authorization on ingest (M5 routing side), never trusting the advert
+    /// alone.
+    pub federated_prefixes: Vec<Ipv6Prefix>,
 }
 
 impl PeerAdvertisement {
@@ -140,8 +162,37 @@ impl PeerAdvertisement {
             extract_u64(&map, "advertised_at").map_err(RoutingWireError::Credential)?;
         // ADR-0077: required field. Absent → discriminated MissingField
         // (L11); a decoder never silently defaults a stripped gateway
-        // claim to false.
+        // claim to false. Extracted BEFORE `federated_prefixes` so a
+        // pre-M5 advert missing both fields still fails on `is_gateway`
+        // first (the older negative vector's expected error).
         let is_gateway = extract_bool(&map, "is_gateway").map_err(RoutingWireError::Credential)?;
+
+        // M5: federated_prefixes — required array (empty = no federation),
+        // L7-capped and per-entry canonical-validated.
+        let prefixes_cbor =
+            map.get::<&str, CBOR>("federated_prefixes")
+                .ok_or(RoutingWireError::Credential(CredentialError::MissingField(
+                    "federated_prefixes",
+                )))?;
+        let prefix_items = match prefixes_cbor.into_case() {
+            CBORCase::Array(items) => items,
+            _ => {
+                return Err(RoutingWireError::Credential(CredentialError::WrongField {
+                    field: "federated_prefixes",
+                    reason: "not an array",
+                }))
+            }
+        };
+        if prefix_items.len() > MAX_FEDERATED_PREFIXES {
+            return Err(RoutingWireError::FederatedPrefixesTooLong {
+                actual: prefix_items.len(),
+                max: MAX_FEDERATED_PREFIXES,
+            });
+        }
+        let mut federated_prefixes = Vec::with_capacity(prefix_items.len());
+        for item in prefix_items {
+            federated_prefixes.push(decode_federated_prefix(item)?);
+        }
 
         Ok(Self {
             node_pubkey_thumbprint,
@@ -152,6 +203,7 @@ impl PeerAdvertisement {
             uptime_ms,
             advertised_at,
             is_gateway,
+            federated_prefixes,
         })
     }
 
@@ -171,8 +223,53 @@ impl PeerAdvertisement {
         map.insert("uptime_ms", self.uptime_ms);
         map.insert("advertised_at", self.advertised_at);
         map.insert("is_gateway", self.is_gateway);
+        // M5: federated_prefixes as an array of `{prefix, prefix_len}` maps.
+        let prefixes: Vec<CBOR> = self
+            .federated_prefixes
+            .iter()
+            .map(|p| CBOR::from(federated_prefix_to_map(p)))
+            .collect();
+        map.insert("federated_prefixes", prefixes);
         map
     }
+}
+
+/// Canonical CBOR sub-map for one federated prefix:
+/// `{"prefix": bstr .size 16, "prefix_len": uint .size 1}`.
+fn federated_prefix_to_map(p: &Ipv6Prefix) -> Map {
+    let mut m = Map::new();
+    insert_bytes(&mut m, "prefix", p.prefix_bytes());
+    m.insert("prefix_len", p.prefix_len() as u64);
+    m
+}
+
+/// Decode + L2-canonical-validate one federated-prefix sub-map. The
+/// [`Ipv6Prefix::new`] constructor rejects a non-canonical prefix (host bits
+/// set) and an out-of-range length, so a peer cannot smuggle two spellings of
+/// one federated route or an absurd length past the decoder.
+fn decode_federated_prefix(cbor: CBOR) -> Result<Ipv6Prefix, RoutingWireError> {
+    let m = match cbor.into_case() {
+        CBORCase::Map(m) => m,
+        _ => {
+            return Err(RoutingWireError::Credential(CredentialError::NotAMap(
+                "federated_prefixes entry not a map",
+            )))
+        }
+    };
+    let prefix = extract_bytes16(&m, "prefix").map_err(RoutingWireError::Credential)?;
+    let len_u64 = extract_u64(&m, "prefix_len").map_err(RoutingWireError::Credential)?;
+    let prefix_len: u8 = len_u64.try_into().map_err(|_| {
+        RoutingWireError::Credential(CredentialError::WrongField {
+            field: "prefix_len",
+            reason: "exceeds u8 range",
+        })
+    })?;
+    Ipv6Prefix::new(prefix, prefix_len).map_err(|_| {
+        RoutingWireError::Credential(CredentialError::WrongField {
+            field: "prefix_len",
+            reason: "non-canonical or out-of-range IPv6 prefix",
+        })
+    })
 }
 
 #[cfg(test)]
@@ -199,7 +296,20 @@ mod tests {
             uptime_ms: 3_600_000,
             advertised_at: 1_700_000_000_000,
             is_gateway: false,
+            federated_prefixes: Vec::new(),
         }
+    }
+
+    // A canonical /48 peer-Site prefix + the Yggdrasil 0200::/7 range.
+    fn sample_prefixes() -> Vec<Ipv6Prefix> {
+        let mut site = [0u8; 16];
+        site[..6].copy_from_slice(&[0xfd, 0xAB, 0xCD, 0xEF, 0x00, 0x01]);
+        let mut ygg = [0u8; 16];
+        ygg[0] = 0x02;
+        vec![
+            Ipv6Prefix::new(site, 48).unwrap(),
+            Ipv6Prefix::new(ygg, 7).unwrap(),
+        ]
     }
 
     #[test]
@@ -265,6 +375,110 @@ mod tests {
         let d_off = peer_advertisement_signing_input(&off.encode_payload());
         let d_on = peer_advertisement_signing_input(&on.encode_payload());
         assert_ne!(d_off, d_on);
+    }
+
+    // ---- M5: scoped federation adverts (federated_prefixes) ----
+
+    #[test]
+    fn federated_prefixes_round_trip() {
+        let mut pa = sample();
+        pa.federated_prefixes = sample_prefixes();
+        let bytes = pa.encode_payload();
+        let decoded = PeerAdvertisement::decode_payload(&bytes).expect("decode");
+        assert_eq!(decoded.federated_prefixes, sample_prefixes());
+        assert_eq!(decoded, pa);
+    }
+
+    #[test]
+    fn empty_federated_prefixes_round_trips() {
+        // The common case (no federation) is the empty array, not an absent
+        // field — one canonical encoding of "no federation".
+        let pa = sample();
+        assert!(pa.federated_prefixes.is_empty());
+        let decoded = PeerAdvertisement::decode_payload(&pa.encode_payload()).expect("decode");
+        assert!(decoded.federated_prefixes.is_empty());
+    }
+
+    #[test]
+    fn rejects_missing_federated_prefixes() {
+        // Required field (mirrors is_gateway): a pre-M5 advert carrying
+        // is_gateway but not federated_prefixes is rejected, not defaulted.
+        // Build the canonical map omitting only `federated_prefixes`.
+        let pa = sample();
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert("type", "peer_advertisement".to_string());
+        insert_bytes(
+            &mut map,
+            "node_pubkey_thumbprint",
+            &pa.node_pubkey_thumbprint,
+        );
+        map.insert("node_keyset", keyset_to_map(&pa.node_keyset));
+        insert_bytes(&mut map, "node_address", pa.node_address.as_bytes());
+        map.insert("tree_coord", pa.tree_coord.to_map());
+        map.insert("neighbor_count", pa.neighbor_count as u64);
+        map.insert("uptime_ms", pa.uptime_ms);
+        map.insert("advertised_at", pa.advertised_at);
+        map.insert("is_gateway", pa.is_gateway);
+        // deliberately NO federated_prefixes
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
+        let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+        assert!(matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::MissingField("federated_prefixes"))
+        ));
+    }
+
+    #[test]
+    fn rejects_overlong_federated_prefixes() {
+        let mut pa = sample();
+        let mut p = [0u8; 16];
+        p[0] = 0xfd;
+        pa.federated_prefixes = vec![Ipv6Prefix::new(p, 8).unwrap(); MAX_FEDERATED_PREFIXES + 1];
+        let bytes = pa.encode_payload();
+        let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject over-cap");
+        assert!(matches!(
+            err,
+            RoutingWireError::FederatedPrefixesTooLong { max, .. } if max == MAX_FEDERATED_PREFIXES
+        ));
+    }
+
+    #[test]
+    fn rejects_non_canonical_prefix_on_decode() {
+        // Hand-build an advert whose federated_prefixes entry has host bits set
+        // (non-canonical). Ipv6Prefix::new would reject it, so we bypass it and
+        // build the raw CBOR to prove the DECODER rejects it (L2 at the wire).
+        let pa = sample();
+        let mut map = pa.to_map();
+        let mut bad = Map::new();
+        let mut bytes16 = [0u8; 16];
+        bytes16[0] = 0xfd;
+        bytes16[1] = 0x01; // host bit set for a /8
+        insert_bytes(&mut bad, "prefix", &bytes16);
+        bad.insert("prefix_len", 8u64);
+        map.insert("federated_prefixes", vec![CBOR::from(bad)]);
+        let bytes: Vec<u8> = CBOR::from(map).to_cbor_data();
+        let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject non-canonical");
+        assert!(matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::WrongField {
+                field: "prefix_len",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn federated_prefixes_change_signing_digest() {
+        // L25: the prefixes are inside the signing input, so a federation claim
+        // cannot be stripped or forged off a legitimately-signed advert.
+        let mut without = sample();
+        without.federated_prefixes = Vec::new();
+        let mut with = sample();
+        with.federated_prefixes = sample_prefixes();
+        let d0 = peer_advertisement_signing_input(&without.encode_payload());
+        let d1 = peer_advertisement_signing_input(&with.encode_payload());
+        assert_ne!(d0, d1);
     }
 
     #[test]

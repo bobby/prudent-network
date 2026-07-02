@@ -52,6 +52,12 @@ const PEER_ADVERTISEMENT_VECTORS: &[(&str, [u8; 32])] = &[
         "routing/positive/peer-advertisement-gateway-001.cbor",
         [0xC0; 32],
     ),
+    // M5: positive federation advert (scoped federated_prefixes, is_gateway =
+    // false), reuses the seed-0xC1 keyset.
+    (
+        "routing/positive/peer-advertisement-federated-001.cbor",
+        [0xC1; 32],
+    ),
 ];
 
 const GROUP_FRAME_VECTORS: &[&str] = &[
@@ -185,6 +191,25 @@ fn negative_peer_advertisement_missing_is_gateway_rejects() {
         matches!(
             err,
             RoutingWireError::Credential(CredentialError::MissingField("is_gateway"))
+        ),
+        "wrong discriminator: {err:?}",
+    );
+}
+
+/// M5 — a `peer_advertisement` carrying `is_gateway` but missing the required
+/// `federated_prefixes` array is rejected with `MissingField("federated_prefixes")`
+/// — the field is required, never defaulted to "no federation" (L11).
+#[test]
+fn negative_peer_advertisement_missing_federated_prefixes_rejects() {
+    use prudent_core::credentials::CredentialError;
+    let bytes =
+        load_vector("routing/negative/peer-advertisement-missing-federated_prefixes-001.cbor")
+            .expect("vector load");
+    let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::MissingField("federated_prefixes"))
         ),
         "wrong discriminator: {err:?}",
     );

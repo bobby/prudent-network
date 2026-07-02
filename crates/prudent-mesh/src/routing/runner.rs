@@ -2632,6 +2632,10 @@ async fn emit_peer_advertisement(
         uptime_ms: 0,
         advertised_at: now_ms,
         is_gateway: s.is_gateway,
+        // M5.1a: the wire field exists; the host-supplied federation source
+        // (a `set_federated_prefixes` setter + route ingest) lands in M5.1b.
+        // Until then the node advertises no federated prefixes.
+        federated_prefixes: Vec::new(),
     };
     if adv.is_gateway {
         metrics.inc_gateway_advertised();

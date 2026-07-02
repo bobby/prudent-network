@@ -50,8 +50,8 @@ pub use group::{
     MAX_GROUP_CIPHERTEXT_LEN, MAX_GROUP_FRAME_PAYLOAD, MAX_MEMBER_SET_REF_LEN,
 };
 pub use peer_advertisement::{
-    peer_advertisement_signing_input, PeerAdvertisement, MAX_PEER_ADVERTISEMENT_PAYLOAD,
-    PEER_ADVERTISEMENT_DOMAIN_TAG,
+    peer_advertisement_signing_input, PeerAdvertisement, MAX_FEDERATED_PREFIXES,
+    MAX_PEER_ADVERTISEMENT_PAYLOAD, PEER_ADVERTISEMENT_DOMAIN_TAG,
 };
 pub use root_announcement::{
     root_announcement_signing_input, RootAnnouncement, MAX_ROOT_ANNOUNCEMENT_PAYLOAD,

@@ -24,6 +24,12 @@ pub enum RoutingWireError {
     #[error("tree path depth {actual} exceeds MAX_TREE_DEPTH={max}")]
     TreePathTooDeep { actual: usize, max: usize },
 
+    /// The decoded `federated_prefixes` list exceeds
+    /// [`super::MAX_FEDERATED_PREFIXES`] (L7, M5). A node federating to more
+    /// peer networks than the cap is an adversarial signal, bounded at decode.
+    #[error("federated_prefixes length {actual} exceeds MAX_FEDERATED_PREFIXES={max}")]
+    FederatedPrefixesTooLong { actual: usize, max: usize },
+
     /// One entry in the `path` exceeds `u16::MAX`. Routing port
     /// numbers must fit in u16 (a node with > 65535 peers would
     /// saturate the selection-policy memory).

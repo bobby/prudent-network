@@ -309,6 +309,7 @@ mod tests {
             uptime_ms: 0,
             advertised_at: ms,
             is_gateway: false,
+            federated_prefixes: Vec::new(),
         }
     }
 
@@ -479,6 +480,7 @@ mod tests {
                 uptime_ms: 0,
                 advertised_at: 1_100,
                 is_gateway: false,
+                federated_prefixes: Vec::new(),
             };
             let _ = t.update_from_advert(&a, 1_100);
         }
@@ -508,6 +510,7 @@ mod tests {
                 uptime_ms: 0,
                 advertised_at: 1_000_000,
                 is_gateway: false,
+                federated_prefixes: Vec::new(),
             };
             match t.update_from_advert(&a, 1_000_000) {
                 UpdateOutcome::FullRefusedNew { .. } => refused += 1,

@@ -15,6 +15,7 @@
 use std::fs;
 use std::path::Path;
 
+use prudent_core::address::Ipv6Prefix;
 use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
@@ -119,6 +120,9 @@ fn write_positive_peer_advertisements(dir: &Path) {
             // non-gateway; the gateway=true positive lives in the
             // dedicated `peer-advertisement-gateway-001` vector below.
             is_gateway: false,
+            // M5: baseline positives federate no prefixes (empty array).
+            // The federation positive lives in `peer-advertisement-federated-001`.
+            federated_prefixes: Vec::new(),
         };
         let payload = pa.encode_payload();
         let digest = peer_advertisement_signing_input(&payload);
@@ -155,6 +159,7 @@ fn write_positive_peer_advertisements(dir: &Path) {
             uptime_ms: 60_000,
             advertised_at: T0,
             is_gateway: true,
+            federated_prefixes: Vec::new(),
         };
         let payload = pa.encode_payload();
         let digest = peer_advertisement_signing_input(&payload);
@@ -165,6 +170,47 @@ fn write_positive_peer_advertisements(dir: &Path) {
         };
         let bytes = env.encode().expect("encode envelope");
         write_bytes(dir, "peer-advertisement-gateway-001.cbor", &bytes);
+    }
+
+    // M5: a positive vector carrying scoped `federated_prefixes` (a peer-Site
+    // /48 ULA + the Yggdrasil 0200::/7 range) with is_gateway = false — the
+    // federation-only node shape. Exercises decode + canonical-prefix + hybrid
+    // signature verify of a federation advert.
+    {
+        let (node_ks, node_sks) = derive_keyset_from_seed(PEER_SEEDS[1]);
+        let kb: KeySetBytes = (&node_ks).into();
+        let addr = derive_address_rfc4193(gid, &kb).expect("derive");
+        let mut site = [0u8; 16];
+        site[..6].copy_from_slice(&[0xfd, 0xAB, 0xCD, 0xEF, 0x00, 0x02]);
+        let mut ygg = [0u8; 16];
+        ygg[0] = 0x02;
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: node_ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: addr,
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: root_thumb,
+                root_sequence: 1,
+                path: vec![2],
+            },
+            neighbor_count: 4,
+            uptime_ms: 120_000,
+            advertised_at: T0,
+            is_gateway: false,
+            federated_prefixes: vec![
+                Ipv6Prefix::new(site, 48).expect("canonical /48"),
+                Ipv6Prefix::new(ygg, 7).expect("canonical /7"),
+            ],
+        };
+        let payload = pa.encode_payload();
+        let digest = peer_advertisement_signing_input(&payload);
+        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+        let env = HybridEnvelope44 {
+            payload,
+            signature: sig,
+        };
+        let bytes = env.encode().expect("encode envelope");
+        write_bytes(dir, "peer-advertisement-federated-001.cbor", &bytes);
     }
 }
 
@@ -320,6 +366,7 @@ fn write_negative_vectors(dir: &Path) {
             uptime_ms: 60_000,
             advertised_at: T0,
             is_gateway: true,
+            federated_prefixes: Vec::new(),
         };
         let src = match CBOR::try_from_data(pa.encode_payload())
             .expect("decode")
@@ -328,6 +375,9 @@ fn write_negative_vectors(dir: &Path) {
             dcbor::CBORCase::Map(m) => m,
             _ => panic!("not a map"),
         };
+        // Copy every field EXCEPT is_gateway (and federated_prefixes too, so the
+        // vector predates both required fields); the decoder extracts is_gateway
+        // first, so it must still fail on `MissingField("is_gateway")`.
         let mut out = Map::new();
         for key in [
             "v",
@@ -347,6 +397,63 @@ fn write_negative_vectors(dir: &Path) {
         write_bytes(
             dir,
             "peer-advertisement-missing-is_gateway-001.cbor",
+            &bytes,
+        );
+    }
+
+    // M5: peer_advertisement-missing-federated_prefixes — a valid advert with
+    // is_gateway PRESENT but the required `federated_prefixes` array removed.
+    // The decoder must reject with `MissingField("federated_prefixes")` (L11) —
+    // proving the M5 field is required, never defaulted to "no federation".
+    {
+        let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+        let (node_ks, _) = derive_keyset_from_seed(PEER_SEEDS[0]);
+        let kb: KeySetBytes = (&node_ks).into();
+        let addr = derive_address_rfc4193(gid, &kb).expect("derive");
+        let pa = PeerAdvertisement {
+            node_pubkey_thumbprint: node_ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: addr,
+            tree_coord: TreeCoordinate {
+                root_pubkey_thumbprint: [0xB0; 32],
+                root_sequence: 1,
+                path: vec![1],
+            },
+            neighbor_count: 3,
+            uptime_ms: 60_000,
+            advertised_at: T0,
+            is_gateway: false,
+            federated_prefixes: Vec::new(),
+        };
+        let src = match CBOR::try_from_data(pa.encode_payload())
+            .expect("decode")
+            .into_case()
+        {
+            dcbor::CBORCase::Map(m) => m,
+            _ => panic!("not a map"),
+        };
+        // Copy every field EXCEPT federated_prefixes (is_gateway IS present, so
+        // the decoder gets past it and fails on federated_prefixes).
+        let mut out = Map::new();
+        for key in [
+            "v",
+            "type",
+            "node_pubkey_thumbprint",
+            "node_keyset",
+            "node_address",
+            "tree_coord",
+            "neighbor_count",
+            "uptime_ms",
+            "advertised_at",
+            "is_gateway",
+        ] {
+            let v = src.get::<&str, CBOR>(key).expect("field present");
+            out.insert(key.to_string(), v);
+        }
+        let bytes = CBOR::from(out).to_cbor_data();
+        write_bytes(
+            dir,
+            "peer-advertisement-missing-federated_prefixes-001.cbor",
             &bytes,
         );
     }
