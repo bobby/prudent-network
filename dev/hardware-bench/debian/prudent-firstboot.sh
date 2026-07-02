@@ -144,6 +144,16 @@ ETH_IFACE=${ETH_IFACE}
 WLAN_IFACE=wlan0
 MESH_IFACE=mesh0
 TUN_IFACE=prdt0
+# --- M5 federation (scoped federation adverts; see network/README.md) ------
+# Uncomment on a federation CARRIER (a node with a link to a peer network):
+#FED_IFACE="enx..."               # iface facing the peer network
+#FED_ADDR="fd99:aabb::2/64"       # this node's address in the peer network
+#FED_PREFIXES="fd99:aabb::/32"    # peer prefixes to advertise (space-separated)
+#FED_PROBE_ADDR="fd99:aabb::1"    # optional liveness probe; unanswered = withdraw
+#FED_NEXTHOP=""                   # optional next-hop router (default: on-link)
+# On a node that is itself an INTERNET gateway, steer peer prefixes carried by
+# OTHER nodes into the mesh (its uplink default would otherwise swallow them):
+#FED_REMOTE_PREFIXES=""
 EOF
 # Emit STA_SSID shell-quoted: an SSID may contain spaces or shell metacharacters
 # (e.g. "My Network"), and prudent-netmgr.sh sources this file — an unquoted

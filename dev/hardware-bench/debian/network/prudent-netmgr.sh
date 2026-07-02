@@ -43,6 +43,7 @@ ROLE_FILE="$STATE_DIR/role"          # last applied wlan0 role: ap | sta
 GW_FILE="$STATE_DIR/gateway"         # last applied gateway flag: true | false
 UPLINK_FILE="$STATE_DIR/uplink"      # last applied uplink iface (or "none")
 ETH_CARRIER_FILE="$STATE_DIR/eth_carrier"  # last Ethernet carrier: 1 | 0
+FED_FILE="$STATE_DIR/federated"      # last applied federated_prefixes list (or "none")
 
 # --- defaults (overridable via netmgr.env) ---------------------------------
 ETH_IFACE="end1"                     # RK3528 GMAC (Radxa BSP)
@@ -55,6 +56,21 @@ LIAHONA6_PREFIX="fd74:9900::/64"     # the Liahona IPv6 prefix (for NAT66 + RA)
 NAT64_PREFIX="64:ff9b::/96"          # well-known NAT64 prefix (RFC 6052)
 STA_SSID=""                          # configured Wi-Fi to join when no Ethernet
 TICK_SECS=20                         # safety re-eval cadence
+# --- federation (M5, scoped federation adverts) ----------------------------
+# A *federated backhaul* is a link to a PEER network (another Prudent Site's
+# ULA, a Yggdrasil range, …) — NOT the internet. When it is live, this node
+# advertises the peer network's prefixes via the daemon's `federated_prefixes`
+# (SIGHUP hot-reload, mirror of the `gateway` flag) so the mesh routes exactly
+# that federated traffic toward it — without claiming the internet `is_gateway`
+# role (which would blackhole ::/0 on a federation-only node).
+FED_IFACE=""                         # iface facing the peer network ("" = federation off)
+FED_ADDR=""                          # optional addr/CIDR to hold on FED_IFACE (e.g. fd99:aabb::2/64)
+FED_PREFIXES=""                      # space-separated peer prefixes, e.g. "fd99:aabb::/32"
+FED_NEXTHOP=""                       # optional next-hop router on FED_IFACE (default: on-link)
+FED_PROBE_ADDR=""                    # optional peer-network addr to ping6 before advertising
+FED_REMOTE_PREFIXES=""               # prefixes OTHER nodes carry — steered into the mesh
+                                     # (needed on a node that is itself an internet gateway,
+                                     # whose uplink default would otherwise swallow them)
 # Per-deployment overrides:
 # shellcheck source=/dev/null
 [ -r "$NETMGR_ENV" ] && . "$NETMGR_ENV"
@@ -215,6 +231,104 @@ apply_gateway_flag() {
     fi
 }
 
+# --- federation (M5) ---------------------------------------------------------
+
+# Set `federated_prefixes = [...]` in the daemon config and SIGHUP — the M5
+# mirror of apply_gateway_flag. `$1` is the space-separated prefix list ("" =
+# no federated reach → `[]`). Same L11 posture: the state file records the new
+# value ONLY after a successful reload/restart, so a failed reload retries on
+# the next tick instead of silently diverging (config says one thing, the
+# running daemon another).
+apply_federated_prefixes() {
+    local want="$1" cur="none"
+    [ -f "$FED_FILE" ] && cur="$(cat "$FED_FILE")"
+    [ "$cur" = "$want" ] && return 0
+    # Build the TOML array from the space-separated list.
+    local toml="[]" p sep=""
+    if [ -n "$want" ]; then
+        toml="["
+        for p in $want; do toml="${toml}${sep}\"${p}\""; sep=", "; done
+        toml="${toml}]"
+    fi
+    if grep -qE '^[[:space:]]*federated_prefixes[[:space:]]*=' "$DAEMON_CONF" 2>/dev/null; then
+        sed -i -E "s|^[[:space:]]*federated_prefixes[[:space:]]*=.*|federated_prefixes = ${toml}|" "$DAEMON_CONF"
+    elif [ -n "$want" ]; then
+        printf '\n# M5: set by prudent-netmgr when a federated backhaul is present.\nfederated_prefixes = %s\n' "$toml" >> "$DAEMON_CONF"
+    else
+        # No existing line and nothing to advertise: the config default is
+        # already [] — record the state without rewriting config.toml.
+        echo "$want" > "$FED_FILE"
+        return 0
+    fi
+    log "federated_prefixes → ${toml}; reloading prudent-meshd (SIGHUP, no restart)"
+    if systemctl reload prudent-meshd.service 2>/dev/null; then
+        echo "$want" > "$FED_FILE"
+    elif systemctl restart prudent-meshd.service 2>/dev/null; then
+        log "WARN prudent-meshd reload unsupported; fell back to restart for federated_prefixes=${toml}"
+        echo "$want" > "$FED_FILE"
+    else
+        log "WARN prudent-meshd reload+restart both failed (federated_prefixes not yet active; retrying next tick)"
+    fi
+}
+
+# Install the CARRIER-side plumbing: forwarding + the kernel routes toward the
+# peer network out FED_IFACE (the daemon's FederationEgress hands a matched
+# packet to the kernel; these routes are what carry it across the boundary).
+# Idempotent (`route replace`), so safe to re-run every tick while the link is
+# up. NB: the peer network needs a RETURN route to this mesh's fd<gid>::/48 via
+# this node's FED_IFACE address — that half lives on the peer-side router.
+enable_federation() {
+    sysctl -wq net.ipv6.conf.all.forwarding=1 2>/dev/null || true
+    ip link set "$FED_IFACE" up 2>/dev/null || true
+    [ -n "$FED_ADDR" ] && ip -6 addr replace "$FED_ADDR" dev "$FED_IFACE" 2>/dev/null
+    local p
+    for p in $FED_PREFIXES; do
+        if [ -n "$FED_NEXTHOP" ]; then
+            ip -6 route replace "$p" via "$FED_NEXTHOP" dev "$FED_IFACE" 2>/dev/null \
+                || log "WARN could not install federated route $p via $FED_NEXTHOP"
+        else
+            ip -6 route replace "$p" dev "$FED_IFACE" 2>/dev/null \
+                || log "WARN could not install federated route $p dev $FED_IFACE"
+        fi
+    done
+}
+
+disable_federation() {
+    local p
+    for p in $FED_PREFIXES; do
+        ip -6 route del "$p" 2>/dev/null || true
+    done
+}
+
+# CLIENT-side steering for prefixes OTHER nodes carry. A non-gateway node's
+# `::/0 dev prdt0` already covers them; a node that IS an internet gateway
+# keeps its uplink default, which would swallow federated-prefix traffic (a
+# peer-network ULA is not internet-routable — it would leak toward the uplink
+# and die). Explicit /32-etc routes into the overlay are more specific than
+# both defaults, so they are safe to install unconditionally on every role.
+ensure_federated_remote_routes() {
+    local p
+    for p in $FED_REMOTE_PREFIXES; do
+        ip -6 route replace "$p" dev "$TUN_IFACE" 2>/dev/null \
+            || log "WARN could not steer remote federated prefix $p into $TUN_IFACE"
+    done
+}
+
+# The federated backhaul is usable when the iface has carrier and (when a probe
+# address is configured) a peer-network host actually answers. The probe runs
+# AFTER enable_federation installed the routes, so it exercises the real
+# forwarding path, and it keeps the advert honest: carrier-up with a dead peer
+# router withdraws the claim on the next tick.
+fed_link_up() {
+    [ -n "$FED_IFACE" ] && [ -n "$FED_PREFIXES" ] || return 1
+    has_carrier "$FED_IFACE"
+}
+
+fed_probe_ok() {
+    [ -n "$FED_PROBE_ADDR" ] || return 0
+    ping -6 -c 1 -W 2 "$FED_PROBE_ADDR" >/dev/null 2>&1
+}
+
 enable_nat() {
     local uplink="$1"
     sysctl -wq net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 2>/dev/null || true
@@ -335,6 +449,24 @@ evaluate() {
     if [ "$uplink" != "$cur_uplink" ]; then
         echo "$uplink" > "$UPLINK_FILE"
         log "role=$role uplink=$uplink"
+    fi
+
+    # --- federation (M5) — orthogonal to the internet-gateway role above.
+    # A live federated backhaul advertises the peer network's prefixes
+    # (scoped adverts) whether or not this node also has an internet uplink;
+    # losing the backhaul withdraws the claim the same way.
+    ensure_federated_remote_routes
+    if fed_link_up; then
+        enable_federation
+        if fed_probe_ok; then
+            apply_federated_prefixes "$FED_PREFIXES"
+        else
+            log "federated backhaul $FED_IFACE up but probe $FED_PROBE_ADDR unanswered; withdrawing advert"
+            apply_federated_prefixes ""
+        fi
+    else
+        apply_federated_prefixes ""
+        [ -n "$FED_IFACE" ] && disable_federation
     fi
 }
 

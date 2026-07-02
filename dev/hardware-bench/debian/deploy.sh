@@ -8,9 +8,16 @@
 # Pushes: the static aarch64-musl binary, config.toml (reused verbatim
 # from ../openwrt/files/etc/prudent-mesh/), the per-device device.toml
 # (from ../provisioning/gen-device-manifest.sh), the systemd units, the
-# first-boot provisioning script, and — when present — the HaLow/Liahona
-# radio configs. Then enables the units. First boot of prudent-firstboot
-# generates keys/site-root/bootstrap; pair-nodes.sh pairs post-boot.
+# first-boot provisioning script, the FULL host networking layer
+# (prudent-netmgr + nftables + NAT64/DNS64 + Liahona/STA configs — ADR-0077
+# Part B + the M5 federation arm), the ATAK cot-gateway (M2), and — when
+# present — the HaLow radio configs. Then enables the units. First boot of
+# prudent-firstboot generates keys/site-root/bootstrap; pair-nodes.sh pairs
+# post-boot (and wires COT_PEERS).
+#
+# Idempotent re-deploy: run it again after a git pull to refresh the
+# binary + every script/config it owns. Operator-owned state is preserved:
+# netmgr.env / cot-gateway.env are installed only when absent.
 #
 # Usage:
 #   ./deploy.sh --target radxa@192.168.1.50 \
@@ -75,6 +82,20 @@ echo "==> staging files to $TARGET:/tmp/prudent-deploy"
 for cfg in "$SCRIPT_DIR"/wireless/wpa_supplicant_s1g-mesh.conf "$SCRIPT_DIR"/wireless/hostapd-liahona.conf; do
     [[ -f "$cfg" ]] && "${SCP[@]}" "$cfg" "$TARGET:/tmp/prudent-deploy/etc/"
 done
+# Host networking layer (ADR-0077 Part B + M5 federation): the netmgr role
+# state machine + the nftables ruleset + NAT64/DNS64 + Liahona DHCP + STA
+# supplicant config. These pair with the systemd units pushed above.
+"${SCP[@]}" "$SCRIPT_DIR/network/prudent-netmgr.sh"                   "$TARGET:/tmp/prudent-deploy/sbin/prudent-netmgr.sh"
+"${SCP[@]}" "$SCRIPT_DIR/firewall/nftables.conf"                      "$TARGET:/tmp/prudent-deploy/etc/nftables.conf"
+"${SCP[@]}" "$SCRIPT_DIR/nat64/nat64-up.sh"                           "$TARGET:/tmp/prudent-deploy/sbin/prudent-nat64-up.sh"
+"${SCP[@]}" "$SCRIPT_DIR/nat64/nat64-down.sh"                         "$TARGET:/tmp/prudent-deploy/sbin/prudent-nat64-down.sh"
+"${SCP[@]}" "$SCRIPT_DIR/nat64/tayga.conf"                            "$TARGET:/tmp/prudent-deploy/etc/tayga.conf"
+"${SCP[@]}" "$SCRIPT_DIR/nat64/unbound-dns64.conf"                    "$TARGET:/tmp/prudent-deploy/etc/unbound-dns64.conf"
+"${SCP[@]}" "$SCRIPT_DIR/wireless/dnsmasq-liahona.conf"               "$TARGET:/tmp/prudent-deploy/etc/dnsmasq-liahona.conf"
+"${SCP[@]}" "$SCRIPT_DIR/wireless/wpa_supplicant-sta.conf"            "$TARGET:/tmp/prudent-deploy/etc/wpa_supplicant-sta.conf"
+# ATAK cot-gateway (M2): the Python bridge + its env template.
+"${SCP[@]}" "$SCRIPT_DIR/cot-gateway/cot_gateway.py"                  "$TARGET:/tmp/prudent-deploy/sbin/prudent-cot-gateway"
+"${SCP[@]}" "$SCRIPT_DIR/cot-gateway/cot-gateway.env"                 "$TARGET:/tmp/prudent-deploy/etc/cot-gateway.env"
 
 echo "==> installing on $TARGET"
 "${SSH[@]}" "$SUDO sh -eu -c '
@@ -86,9 +107,25 @@ echo "==> installing on $TARGET"
     [ -f /tmp/prudent-deploy/sbin/halow-mesh-up.sh ] && install -m0755 /tmp/prudent-deploy/sbin/halow-mesh-up.sh /usr/local/sbin/halow-mesh-up.sh || true
     [ -f /tmp/prudent-deploy/etc/wpa_supplicant_s1g-mesh.conf ] && install -m0600 /tmp/prudent-deploy/etc/wpa_supplicant_s1g-mesh.conf /etc/prudent-mesh/ || true
     [ -f /tmp/prudent-deploy/etc/hostapd-liahona.conf ]        && install -m0600 /tmp/prudent-deploy/etc/hostapd-liahona.conf        /etc/prudent-mesh/ || true
+    # Host networking layer (ADR-0077 Part B + M5 federation).
+    install -m0755 /tmp/prudent-deploy/sbin/prudent-netmgr.sh     /usr/local/sbin/prudent-netmgr.sh
+    install -m0755 /tmp/prudent-deploy/sbin/prudent-nat64-up.sh   /usr/local/sbin/prudent-nat64-up.sh
+    install -m0755 /tmp/prudent-deploy/sbin/prudent-nat64-down.sh /usr/local/sbin/prudent-nat64-down.sh
+    install -m0644 /tmp/prudent-deploy/etc/nftables.conf          /etc/prudent-mesh/nftables.conf
+    install -m0644 /tmp/prudent-deploy/etc/tayga.conf             /etc/prudent-mesh/tayga.conf
+    install -m0644 /tmp/prudent-deploy/etc/unbound-dns64.conf     /etc/prudent-mesh/unbound-dns64.conf
+    install -m0644 /tmp/prudent-deploy/etc/dnsmasq-liahona.conf   /etc/prudent-mesh/dnsmasq-liahona.conf
+    [ -f /etc/prudent-mesh/wpa_supplicant-sta.conf ] || install -m0600 /tmp/prudent-deploy/etc/wpa_supplicant-sta.conf /etc/prudent-mesh/wpa_supplicant-sta.conf
+    # ATAK cot-gateway (M2). The env file is operator state (COT_PEERS is
+    # written by pair-nodes.sh) — install only when absent.
+    install -m0755 /tmp/prudent-deploy/sbin/prudent-cot-gateway   /usr/local/sbin/prudent-cot-gateway
+    [ -f /etc/prudent-mesh/cot-gateway.env ] || install -m0644 /tmp/prudent-deploy/etc/cot-gateway.env /etc/prudent-mesh/cot-gateway.env
     install -m0644 /tmp/prudent-deploy/sysd/*.service /etc/systemd/system/
     systemctl daemon-reload
-    systemctl enable prudent-firstboot.service prudent-meshd.service
+    # Boot-enabled: firstboot + daemon + the netmgr loop + per-node DNS64 +
+    # the cot-gateway (idles until COT_PEERS is set). The AP/STA/NAT64 units
+    # are netmgr-managed — no boot symlinks (see network/README.md).
+    systemctl enable prudent-firstboot.service prudent-meshd.service prudent-netmgr.service prudent-dns64.service prudent-cot-gateway.service
     rm -rf /tmp/prudent-deploy
 '"
 

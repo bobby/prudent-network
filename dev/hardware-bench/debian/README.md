@@ -63,16 +63,23 @@ Lab-only posture (open key + NOPASSWD sudo), mirroring the OpenWrt bench.
 
 `deploy.sh` pushes the static aarch64-musl binary + reused `config.toml` +
 per-device `device.toml` (via `../provisioning/gen-device-manifest.sh`) +
-the systemd units over SSH:
+the systemd units + the **full host networking layer** (`prudent-netmgr.sh`
+with the ADR-0077 gateway + M5 federation arms, `nftables.conf`, NAT64/DNS64,
+Liahona DHCP, the STA supplicant config) + the **ATAK cot-gateway** over SSH,
+and boot-enables `prudent-{firstboot,meshd,netmgr,dns64,cot-gateway}`:
 ```bash
 ./deploy.sh --target radxa@<ip> --serial PM-HW-0001 \
     --network-gid <hex10> --mesh-psk-file ../mesh.psk
 ```
+Re-running it after a git pull refreshes everything it owns; operator state
+(`netmgr.env`, `cot-gateway.env`) is preserved.
 First boot runs `prudent-firstboot.service` (`prudent-firstboot.sh`):
 keys, stub site-root, empty bootstrap, hostname, and the per-node mesh ULA
 (recorded to `/etc/prudent-mesh/mesh.env`). `prudent-meshd.service` then
 opens `prdt0` at the `/48` (MTU 1280). Pair over the HaLow mesh with
-`../pair-nodes.sh --iface mesh0 --restart-cmd 'systemctl restart prudent-meshd'`.
+`../pair-nodes.sh --iface mesh0 --topology full|chain
+--restart-cmd 'systemctl restart prudent-meshd'` (N nodes; `chain` is the
+M1 multi-hop shape — see `../BENCH-M1-M2-M5.md`).
 
 ## Phase 1 — `morse_driver` build ✅ (validated on board B, 2026-06-09)
 
