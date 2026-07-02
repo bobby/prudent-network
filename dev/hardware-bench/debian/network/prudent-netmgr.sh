@@ -243,6 +243,16 @@ apply_federated_prefixes() {
     local want="$1" cur="none"
     [ -f "$FED_FILE" ] && cur="$(cat "$FED_FILE")"
     [ "$cur" = "$want" ] && return 0
+
+    local has_line=0
+    grep -qE '^[[:space:]]*federated_prefixes[[:space:]]*=' "$DAEMON_CONF" 2>/dev/null && has_line=1
+    # No existing line and nothing to advertise: the config default is
+    # already [] — record the state without rewriting config.toml.
+    if [ -z "$want" ] && [ "$has_line" -eq 0 ]; then
+        echo "$want" > "$FED_FILE"
+        return 0
+    fi
+
     # Build the TOML array from the space-separated list.
     local toml="[]" p sep=""
     if [ -n "$want" ]; then
@@ -250,16 +260,47 @@ apply_federated_prefixes() {
         for p in $want; do toml="${toml}${sep}\"${p}\""; sep=", "; done
         toml="${toml}]"
     fi
-    if grep -qE '^[[:space:]]*federated_prefixes[[:space:]]*=' "$DAEMON_CONF" 2>/dev/null; then
-        sed -i -E "s|^[[:space:]]*federated_prefixes[[:space:]]*=.*|federated_prefixes = ${toml}|" "$DAEMON_CONF"
-    elif [ -n "$want" ]; then
-        printf '\n# M5: set by prudent-netmgr when a federated backhaul is present.\nfederated_prefixes = %s\n' "$toml" >> "$DAEMON_CONF"
-    else
-        # No existing line and nothing to advertise: the config default is
-        # already [] — record the state without rewriting config.toml.
-        echo "$want" > "$FED_FILE"
-        return 0
+
+    # Rewrite in a TEMP copy and VALIDATE it before swapping it in, for
+    # two reasons:
+    #   1. `systemctl reload` (ExecReload = `kill -HUP`) exits 0 the
+    #      instant the signal is delivered — even when the daemon then
+    #      REJECTS the new config — so keying $FED_FILE off the reload
+    #      exit code would silently record a rejected prefix (e.g. a
+    #      non-canonical `fd99:aabb::1/32`) as "applied" and never retry.
+    #      `check-config` runs the exact same parse the SIGHUP handler
+    #      will, so its success is a real accept signal.
+    #   2. The removal is multi-line aware: a hand-written multi-line TOML
+    #      array is dropped whole. A line-oriented `sed s/.../` rewrote
+    #      only the key's first line, leaving the continuation lines as
+    #      invalid TOML (breaking both the SIGHUP reload and any later
+    #      restart). The awk below strips the whole key (single- OR
+    #      multi-line array) plus our own marker comment, then appends the
+    #      canonical single-line form.
+    local tmp
+    if ! tmp="$(mktemp "${DAEMON_CONF}.XXXXXX" 2>/dev/null)"; then
+        log "WARN federated_prefixes: mktemp failed; skipping (retry next tick)"
+        return 1
     fi
+    awk '
+        skip { if ($0 ~ /\]/) skip=0; next }
+        /^[[:space:]]*federated_prefixes[[:space:]]*=/ {
+            if ($0 ~ /\]/) next   # single-line array: drop just this line
+            skip=1; next          # multi-line: drop through the closing ]
+        }
+        /^# M5: set by prudent-netmgr/ { next }
+        { print }
+    ' "$DAEMON_CONF" > "$tmp"
+    printf '# M5: set by prudent-netmgr when a federated backhaul is present.\nfederated_prefixes = %s\n' "$toml" >> "$tmp"
+
+    if ! /usr/bin/prudent-meshd check-config "$tmp" >/dev/null 2>&1; then
+        log "WARN federated_prefixes=${toml} rejected by check-config; NOT applying (config unchanged, retry next tick)"
+        rm -f "$tmp"
+        return 1
+    fi
+    chmod --reference="$DAEMON_CONF" "$tmp" 2>/dev/null || true
+    mv "$tmp" "$DAEMON_CONF"
+
     log "federated_prefixes → ${toml}; reloading prudent-meshd (SIGHUP, no restart)"
     if systemctl reload prudent-meshd.service 2>/dev/null; then
         echo "$want" > "$FED_FILE"

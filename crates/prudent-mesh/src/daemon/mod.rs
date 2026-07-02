@@ -647,7 +647,13 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                             );
                             let _ = gateway_tx.send(new_gateway);
                         }
-                        if *federated_tx.borrow() != new_prefixes {
+                        // Set-compare (order-insensitive): a reorder-only
+                        // config edit is a no-op — routing is
+                        // longest-prefix-match, so element order carries no
+                        // meaning, and the runtime guard applies the same
+                        // rule (see `federated_prefix_sets_eq`).
+                        if !runtime::federated_prefix_sets_eq(&federated_tx.borrow(), &new_prefixes)
+                        {
                             tracing::info!(
                                 prefixes = new_prefixes.len(),
                                 "reload: federated_prefixes changed; applying to running runtime (no restart)"

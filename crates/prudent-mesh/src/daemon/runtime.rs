@@ -657,6 +657,24 @@ impl DirectPeersNextHopTable {
         dest: prudent_core::address::Ipv6Address,
     ) -> Option<crate::data_plane::next_hop::NextHopDecision> {
         use crate::data_plane::next_hop::NextHopDecision;
+        // Federation only ever routes RFC 4193 ULA (`fc00::/7`)
+        // peer-network destinations — the address space every Prudent
+        // mesh (own and federated peer networks) draws from. A non-ULA
+        // (globally-routable) destination belongs to the
+        // internet-gateway path and MUST NOT be captured here: advert
+        // ingest count-caps `federated_prefixes` but never bounds their
+        // *breadth*, so without this gate a single broad advert (e.g.
+        // `::/0`) from any peer would override the gateway Egress branch
+        // below and hijack — or, once that peer's link drops, blackhole
+        // (`federation_no_carrier_drop`) — the whole mesh's internet
+        // egress. Bounding federation to ULA space closes that hole
+        // (a peer network legitimately lives there; the internet does
+        // not) and, as a bonus, returns before the peer-table scan +
+        // Vec allocation on the internet forwarding hot path — the
+        // common no-federation case pays only this O(1) byte test.
+        if !Self::is_ula(dest) {
+            return None;
+        }
         if self
             .self_federated_prefixes
             .read()
@@ -707,6 +725,40 @@ impl DirectPeersNextHopTable {
         let bytes = dest.as_bytes();
         bytes[0] == RFC4193_PREFIX_BYTE && bytes[1..1 + NETWORK_GID_LEN_BYTES] == *gid.as_bytes()
     }
+
+    /// True when `dest` is an RFC 4193 Unique-Local Address (`fc00::/7`)
+    /// — the address space every Prudent mesh (this node's own
+    /// `fd[GID]::/48` and every federated peer network) draws from, and
+    /// which is by construction not internet-routable. Federation
+    /// routing ([`Self::federation_lookup`]) is bounded to this space so
+    /// a broad advertised `federated_prefixes` entry can never capture a
+    /// globally-routable (internet) destination.
+    fn is_ula(dest: prudent_core::address::Ipv6Address) -> bool {
+        (dest.as_bytes()[0] & 0xfe) == 0xfc
+    }
+}
+
+/// Order-insensitive equality of two `federated_prefixes` lists. Both
+/// the SIGHUP hot-reload guard here and the daemon-side watch guard
+/// (`daemon/mod.rs`) treat the prefix list as a SET: routing is
+/// longest-prefix-match, so element order is irrelevant. A reorder-only
+/// config edit is therefore a genuine no-op — it must neither re-apply
+/// the set nor bump `federation_reload_applied` (whose metric doc
+/// promises "a no-op reload to the same set does not increment"). A
+/// plain `Vec` `!=` would treat `[A, B]` and `[B, A]` as a change,
+/// contradicting that contract.
+pub(crate) fn federated_prefix_sets_eq(
+    a: &[prudent_core::address::Ipv6Prefix],
+    b: &[prudent_core::address::Ipv6Prefix],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
 }
 
 impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
@@ -2338,8 +2390,10 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                 }
                 let want = federated_prefixes_rx.borrow_and_update().clone();
                 // Guard on the live table value: a no-op reload (same
-                // set) neither re-applies nor bumps the counter.
-                if want != next_hop_table.federated_prefixes() {
+                // SET — order-insensitive, matching the documented
+                // `federation_reload_applied` semantics) neither
+                // re-applies nor bumps the counter.
+                if !federated_prefix_sets_eq(&want, &next_hop_table.federated_prefixes()) {
                     // Runner first: the config parse already enforced the
                     // cap, so this cannot fail; if it ever does
                     // (invariant broken), apply NOTHING — table + runner
@@ -3032,6 +3086,67 @@ mod tests {
         // is per-destination, not a global mode switch).
         let internet = prudent_core::address::Ipv6Address([0x20; 16]);
         assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
+    /// M5.1c: the hot-reload no-op guard is SET-semantic — a
+    /// reorder-only edit of `federated_prefixes` is not a change (so it
+    /// neither re-applies nor bumps `federation_reload_applied`, per the
+    /// metric doc), while an added/removed prefix is.
+    #[test]
+    fn federated_prefix_sets_eq_is_order_insensitive() {
+        let a = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let b = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        // Same set, different order → equal (no-op reload).
+        assert!(federated_prefix_sets_eq(&[a, b], &[b, a]));
+        assert!(federated_prefix_sets_eq(&[], &[]));
+        // Different membership / cardinality → not equal (real change).
+        assert!(!federated_prefix_sets_eq(&[a], &[a, b]));
+        assert!(!federated_prefix_sets_eq(&[a], &[b]));
+    }
+
+    /// M5 security guard: a broad federated advert (`::/0`) from a peer
+    /// must NOT capture a globally-routable internet destination.
+    /// Federation is bounded to ULA space (`fc00::/7`), so an internet
+    /// dest bypasses `federation_lookup` entirely and a gateway still
+    /// egresses it — a single advert cannot hijack (nor, once the
+    /// carrier link drops, blackhole) the whole mesh's internet egress.
+    #[test]
+    fn direct_peers_table_broad_federated_advert_never_captures_internet_egress() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        // The whole address space, advertised as a federated prefix.
+        let default_route =
+            prudent_core::address::Ipv6Prefix::new([0u8; 16], 0).expect("::/0 is a valid prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let peer_table = crate::peer::PeerTable::arc();
+        let _ = peer_table.update_from_advert(&carrier_advert(0x42, vec![default_route]), 1_000);
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            peer_table,
+            true, // internet gateway
+            Arc::clone(&metrics),
+        );
+        // A genuine (global-unicast) internet destination still egresses
+        // locally — the broad advert did not capture it.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+        // Federation neither routed toward the advertiser nor
+        // no-carrier-dropped it: the internet dest never entered the
+        // federation path at all.
+        assert_eq!(metrics.federation_selected_total(), 0);
+        assert_eq!(metrics.federation_no_carrier_drop_total(), 0);
     }
 
     // `Forward` branch — directly verifying the `get_by_ipv6` path

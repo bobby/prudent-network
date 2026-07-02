@@ -42,6 +42,14 @@
 
 set -euo pipefail
 
+# Shared with the throughput benches: read_underlay_addr (the stable
+# scope-global-IPv6-on-$IFACE selector this script uses for the QUIC peer
+# reach address). Sourcing it here keeps the address-selection logic in
+# ONE place — a future fix (e.g. a new address flag to skip) then lands
+# for the pairing tool and the benches together.
+# shellcheck source=bench-lib.sh
+source "$(dirname "$0")/bench-lib.sh"
+
 GID=""
 IFACE="eth0"
 PORT="16384"
@@ -76,17 +84,8 @@ read_thumb() {
     ssh "$1" "prudent-meshd node-info --keys-dir '$KEYS_DIR' --network-gid '$GID'" \
         | sed -n 's/^thumbprint=//p'
 }
-read_addr() {
-    # A STABLE global-scope IPv6 on the interface (ULA from ip6assign or a
-    # GUA). We must avoid SLAAC privacy/temporary addresses (which rotate
-    # and aren't a durable QUIC endpoint) and deprecated ones, and the pick
-    # must be deterministic regardless of the kernel's listing order — so
-    # skip `temporary`/`deprecated` inet6 lines and `sort` the survivors
-    # before taking the first. Falls back to nothing if the link isn't up.
-    ssh "$1" "ip -6 addr show dev '$IFACE' scope global 2>/dev/null \
-        | awk '/inet6/ && \$0 !~ /(temporary|deprecated)/ {print \$2}' \
-        | cut -d/ -f1 | sort | head -n1"
-}
+# The stable scope-global-IPv6-on-$IFACE selector is `read_underlay_addr`,
+# sourced from bench-lib.sh above (see the call site below).
 
 # A node's prdt0 overlay address (the cot-gateway peer target — distinct from the
 # QUIC peering $IFACE addr above). Stable across daemon restarts (derived from the
@@ -101,7 +100,7 @@ THUMBS=(); ADDRS=(); OVLS=()
 for i in $(seq 0 $((N - 1))); do
     node="${NODES[$i]}"
     THUMBS+=("$(read_thumb "$node")")
-    ADDRS+=("$(read_addr "$node")")
+    ADDRS+=("$(read_underlay_addr "$node")")
     OVLS+=("$(read_overlay_addr "$node" || true)")
     echo "    [$i] $node  thumb=${THUMBS[$i]:0:16}…  $IFACE=${ADDRS[$i]}  prdt0=${OVLS[$i]:-<none>}"
     if [[ -z "${THUMBS[$i]}" || -z "${ADDRS[$i]}" ]]; then
