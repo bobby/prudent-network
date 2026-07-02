@@ -81,13 +81,17 @@ divergent" finding by *retention*, not deletion:
   wired into a dynamic `NextHopTable` (the planned 3-D.3b follow-up).
   Deleting the federation half while keeping the gateway half would be
   incoherent; deleting both abandons that integration path.
-- **Parity contract** (must hold between `route_to_federation` and
-  `DirectPeersNextHopTable::federation_lookup`): ULA-bounded; own-prefix
-  egress precedes carrier forwarding (loop guard); longest-prefix-match
-  first; deterministic total order; a matched-or-ULA destination never falls
-  back to the internet path. The contract is presently
-  documentation-enforced; making it executable (a differential test running
-  both implementations over the same scenarios) is tracked as
+- **Parity contract** (must hold between the routing-core non-member path
+  reached through `pick_next_hop` and the data-plane
+  `DirectPeersNextHopTable::lookup`): the own `fd[GID]::/48` mesh-local drop
+  precedes federation (an in-mesh ULA with no route drops, never federates or
+  egresses); ULA-bounded; own-prefix egress precedes carrier forwarding (loop
+  guard); longest-prefix-match first; deterministic total order; a
+  matched-or-ULA destination never falls back to the internet path. The
+  contract is **executable** as of `crates/prudent-mesh/tests/federation_parity.rs`
+  (a differential test running both implementations over the same scenarios —
+  the differential oracle is the other implementation, plus the ADR-0082
+  absolute invariants), which resolved
   [issue #20](https://github.com/bobby/prudent-network/issues/20). The **final tie key deliberately differs by
   layer-available data** — tree distance then lex-min *thumbprint* in the
   routing core (which has coordinates), lex-min *address* in the data-plane

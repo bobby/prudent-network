@@ -146,6 +146,19 @@ pub struct ForwardingInputs<'a> {
     /// [`ForwardingDecision::FederationEgress`] — never a forward (the
     /// federation mirror of loop guard 1).
     pub self_federated_prefixes: &'a [Ipv6Prefix],
+    /// ADR-0077 mesh-local guard: this node's own mesh `fd[GID]::/48`.
+    /// A non-member destination inside it is an in-mesh member we hold
+    /// no route to (a multi-hop or currently-unreachable member) — it
+    /// MUST [`ForwardingDecision::Drop`], never federate or egress,
+    /// otherwise the in-mesh ULA leaks toward a federated/uplink
+    /// interface and silently fails to deliver. This mirrors the
+    /// data-plane `DirectPeersNextHopTable::lookup`'s `is_mesh_local`
+    /// short-circuit (which bumps `mesh_no_route_drop`); the executable
+    /// parity contract (`tests/federation_parity.rs`) asserts the two
+    /// agree, so the guard must live here too. `None` disables it — the
+    /// member-only thumbprint-keyed callers (the runner) never reach the
+    /// non-member branch, so they pass `None`.
+    pub self_mesh_prefix: Option<Ipv6Prefix>,
 }
 
 /// True when `self_coord` is the runner's non-root bootstrap
@@ -198,6 +211,7 @@ fn route_to_gateway(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
         self_is_gateway: false,
         dest_address: None,
         self_federated_prefixes: &[],
+        self_mesh_prefix: None,
     };
     match pick_next_hop(&toward) {
         ForwardingDecision::Forward(t) => ForwardingDecision::ToGateway(t),
@@ -290,6 +304,7 @@ fn route_to_federation(inputs: &ForwardingInputs<'_>) -> Option<ForwardingDecisi
         self_is_gateway: false,
         dest_address: None,
         self_federated_prefixes: &[],
+        self_mesh_prefix: None,
     };
     Some(match pick_next_hop(&toward) {
         ForwardingDecision::Forward(t) => ForwardingDecision::ToFederation(t),
@@ -308,6 +323,20 @@ pub fn pick_next_hop(inputs: &ForwardingInputs<'_>) -> ForwardingDecision {
     // prefix is always more specific than the internet's implicit
     // `::/0`), then the unscoped internet-gateway path.
     if !inputs.dest_is_member {
+        // ADR-0077 mesh-local guard, ahead of both federation and the
+        // gateway path — the parity mirror of the data-plane
+        // `is_mesh_local` short-circuit in `DirectPeersNextHopTable::
+        // lookup`. A non-member destination inside this mesh's own
+        // `fd[GID]::/48` is an in-mesh member we hold no route to; it
+        // must Drop, never federate or egress (a config-legal broad self
+        // prefix such as `fc00::/7` would otherwise capture it into
+        // FederationEgress here while the data plane drops it). Without
+        // this the two implementations diverge on an in-mesh ULA.
+        if let (Some(prefix), Some(dest)) = (inputs.self_mesh_prefix, inputs.dest_address) {
+            if prefix.contains(&dest) {
+                return ForwardingDecision::Drop;
+            }
+        }
         if let Some(decision) = route_to_federation(inputs) {
             return decision;
         }
@@ -563,6 +592,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Local);
     }
@@ -586,6 +616,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -607,6 +638,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Drop);
     }
@@ -637,6 +669,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Forward(a.thumb));
     }
@@ -660,6 +693,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // Snake: dest_thumb 0xC1, peers 0x50 and 0xC0. XOR(0xC1, 0xC0)=0x01, XOR(0xC1, 0x50)=0x91 — pick p2.
         assert_eq!(
@@ -685,6 +719,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // XOR(0x90, 0x91)=0x01, XOR(0x90, 0x10)=0x80 — near wins.
         assert_eq!(
@@ -711,6 +746,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // Greedy fails (different root → tree_distance None);
         // snake delivers to the only peer.
@@ -739,6 +775,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -778,6 +815,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         let decision = pick_next_hop(&inputs);
         assert_ne!(
@@ -823,6 +861,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // Snake picks `b` (XOR(0x99, 0x98)=0x01 < XOR(0x99, 0xAA)=0x33).
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Forward(b.thumb));
@@ -854,6 +893,7 @@ mod tests {
             self_is_gateway: true,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Egress);
     }
@@ -876,6 +916,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -899,6 +940,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Drop);
     }
@@ -924,6 +966,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -984,6 +1027,7 @@ mod tests {
             self_is_gateway: true, // internet gateway too — federation still wins
             dest_address: Some(fed_dest()),
             self_federated_prefixes: &self_pfx,
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::FederationEgress);
     }
@@ -1009,6 +1053,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: Some(fed_dest()),
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -1046,6 +1091,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: Some(fed_dest()),
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // Both are direct neighbours; the /32 carrier wins despite the
         // larger tree distance.
@@ -1085,6 +1131,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: Some(internet_dest),
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -1113,6 +1160,7 @@ mod tests {
                 self_is_gateway,
                 dest_address: Some(fed_dest()), // ULA, nobody covers it
                 self_federated_prefixes: &[],
+                self_mesh_prefix: None,
             };
             assert_eq!(
                 pick_next_hop(&inputs),
@@ -1148,6 +1196,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: Some(internet_dest),
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             pick_next_hop(&inputs),
@@ -1172,6 +1221,7 @@ mod tests {
             self_is_gateway: true,
             dest_address: None, // no address — self prefixes can't match
             self_federated_prefixes: &self_pfx,
+            self_mesh_prefix: None,
         };
         assert_eq!(pick_next_hop(&inputs), ForwardingDecision::Egress);
     }
@@ -1195,6 +1245,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: Some(fed_dest()),
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         let policy = crate::peer::selection::SignalStrengthTopK::new(1);
         assert_eq!(
@@ -1234,6 +1285,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         let policy = SignalStrengthTopK::new(1);
         assert_eq!(run_with(&inputs, &policy), ForwardingDecision::Local);
@@ -1248,6 +1300,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         assert_eq!(
             run_with(&inputs, &policy),
@@ -1348,6 +1401,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // self_d = 3; all three peers at distance (1-1)+(3-1) = 2 → tie.
         // Without policy: (XOR to 0xCC, then lex-min thumb).
@@ -1387,6 +1441,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         let policy = SignalStrengthTopK::new(1);
         // AllFiltered → fallback to lex-min thumb in the tie set
@@ -1434,6 +1489,7 @@ mod tests {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         let clock = std::sync::Arc::new(prudent_core::clock::FixedClock::new(1_000));
         let policy_1 = RandomReachable::from_seed([0x42; 32], clock.clone(), u64::MAX);

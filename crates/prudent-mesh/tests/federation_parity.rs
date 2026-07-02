@@ -61,8 +61,11 @@ use prudent_mesh::quic::{accept, connect, PeerConnection, PeerEndpoint};
 use prudent_mesh::routing::forward::{pick_next_hop, ForwardingDecision, ForwardingInputs};
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams, TrustMode};
 
-/// Mesh GID — every scenario destination lies OUTSIDE fd[GID]::/48 so
-/// the table's `is_mesh_local` short-circuit never preempts federation.
+/// Mesh GID — the grid + structural federation cases keep their
+/// destinations OUTSIDE fd[GID]::/48 so the table's `is_mesh_local`
+/// short-circuit never preempts federation; the dedicated mesh-local
+/// guard case (`in_mesh_dest`) deliberately lands INSIDE it to assert
+/// both sides drop ahead of federation.
 const TEST_GID: NetworkGid = NetworkGid([0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
 
 const SELF_THUMB: [u8; 32] = [0x11; 32];
@@ -70,6 +73,26 @@ const SELF_THUMB: [u8; 32] = [0x11; 32];
 fn self_mesh_addr() -> Ipv6Address {
     Ipv6Address([
         0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    ])
+}
+
+/// This mesh's own `fd[GID]::/48` — the mesh-local guard boundary. A
+/// non-member destination inside it must drop on BOTH sides (the table's
+/// `is_mesh_local`, the core's `self_mesh_prefix` guard), never federate.
+fn self_mesh_prefix() -> Ipv6Prefix {
+    pfx(
+        [
+            0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        48,
+    )
+}
+
+/// A destination INSIDE this mesh's own `fd[GID]::/48` — an in-mesh
+/// member address the node holds no route to. Distinct from `self_mesh_addr`.
+fn in_mesh_dest() -> Ipv6Address {
+    Ipv6Address([
+        0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99,
     ])
 }
 
@@ -230,6 +253,11 @@ fn run_core(s: &Scenario) -> Class {
         self_is_gateway: s.self_is_gateway,
         dest_address: Some(s.dest),
         self_federated_prefixes: &s.self_prefixes,
+        // ADR-0077 mesh-local guard: the core mirror of the table's
+        // `is_mesh_local` short-circuit. Feed it this mesh's own /48 so a
+        // destination inside `fd[GID]::/48` drops on the core side exactly
+        // as the table drops it (bumping `mesh_no_route_drop`).
+        self_mesh_prefix: Some(self_mesh_prefix()),
     };
     match pick_next_hop(&inputs) {
         ForwardingDecision::FederationEgress => Class::FederationEgress,
@@ -566,6 +594,26 @@ async fn federation_routing_parity_core_vs_data_plane() {
             },
         ],
         dest: ula_dest(),
+    });
+
+    // ADR-0077 mesh-local guard: a non-member destination INSIDE this
+    // mesh's own fd[GID]::/48 must DROP on both sides, ahead of federation,
+    // even when a config-legal broad self prefix (fc00::/7) AND a live
+    // covering carrier would otherwise capture it. This is the case the
+    // rest of the sweep deliberately cannot reach (every other dest lies
+    // outside fd[GID]::/48); without the core `self_mesh_prefix` guard the
+    // core would FederationEgress while the table drops (mesh_no_route_drop).
+    scenarios.push(Scenario {
+        name: "mesh-local dest under fc00::/7 self + live carrier → Drop".into(),
+        self_is_gateway: false,
+        self_prefixes: vec![pfx([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7)],
+        peers: vec![peer(
+            0,
+            vec![pfx([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7)],
+            false,
+            true,
+        )],
+        dest: in_mesh_dest(),
     });
 
     for s in &scenarios {

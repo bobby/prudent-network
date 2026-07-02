@@ -255,6 +255,7 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         self_is_gateway: false,
         dest_address: None,
         self_federated_prefixes: &[],
+        self_mesh_prefix: None,
     };
 
     let no_policy_decision = pick_next_hop(&inputs);

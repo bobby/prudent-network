@@ -1068,6 +1068,7 @@ impl TreeRunner {
             self_is_gateway: false,
             dest_address: None,
             self_federated_prefixes: &[],
+            self_mesh_prefix: None,
         };
         // Phase 2B.3 (ADR-0044): when a policy is configured,
         // tiebreak greedy/snake equivalents via the policy. `None`
