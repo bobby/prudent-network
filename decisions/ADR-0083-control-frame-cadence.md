@@ -85,12 +85,24 @@ neighbor_count, is_gateway, federated_prefixes)`.
   including it would cascade every root refresh into a mesh-wide advert
   burst at 3× the spec rate. The sequence still rides the advert whenever
   one is emitted — it just doesn't *trigger* one.
-- Changes within one tick coalesce (ADR-0055 posture); worst-case
-  sustained-churn emission equals today's steady-state rate, so expedited
-  emission cannot exceed the old behaviour.
+- Changes within one tick coalesce (ADR-0055 posture).
+- **Expedited emission is floored at `MIN_EXPEDITED_ADVERT_INTERVAL_MS`
+  (1 s)** between consecutive expedited emissions (review finding [0]).
+  The first content change after a quiet period always fires within ~one
+  tick (hot-reload stays fast); the floor only bounds a *storm* — a
+  flapping host role-manager toggling `is_gateway`, or a lossy link
+  oscillating `neighbor_count` — from driving an unbounded flood of ~KB
+  hybrid-signed adverts at the 200 ms tick rate, which is exactly the
+  burst this ADR removes. Without the floor, sustained per-tick flapping
+  re-admits the old behaviour. A suppressed expedite is not lost: the
+  content still differs, so the next tick past the floor (or the
+  steady-state deadline, whichever is first) emits it. The steady-state
+  deadline path is never throttled by the floor.
 - Observability: `peer_advertisement_expedited_total` counts
-  change-triggered emissions (the periodic ones are the existing
-  `peer_advertisements_emitted_total` minus these).
+  change-triggered emissions (periodic ones are
+  `peer_advertisements_emitted_total` minus these);
+  `peer_advertisement_expedited_rate_limited_total` (L11) counts
+  floor-suppressed changes so a flapping input is visible, not silent.
 
 **3. Self-root refresh: `RunnerConfig::root_refresh_interval` (production
 10 s), deadline-gated in the same tick task.** 10 s = `ROOT_TIMEOUT_MS`/3:
@@ -108,10 +120,22 @@ announcement) resets the deadline and caches the signed envelope (see 4).
 accepted-or-self-minted `RootAnnouncement` **envelope** (signed, verbatim)
 plus its `announced_at`. When a *new* direct peer registers (`PeerUp`),
 the runner replays the cached envelope to that peer only, gated on
-envelope age ≤ `ROOT_ANNOUNCEMENT_MAX_AGE_MS` (60 s — past that the
-receiver would reject it anyway, and a cache that stale coincides with
-this node's own freshness timeout).
+envelope age ≤ `ROOT_TIMEOUT_MS` (30 s — the **receiver's** freshness
+window, review finding [1]). The wider acceptance bound
+`ROOT_ANNOUNCEMENT_MAX_AGE_MS` (60 s) would be wrong here: a 30–60 s-old
+cached announcement is still *accepted* by the receiver, but the root it
+names may already be dead, and replaying it arms a fresh 30 s freshness
+timer on the joiner pointing at that dead root — delaying, not
+accelerating, convergence to the live root. A stale replay is worse than
+no replay, so the gate matches the freshness window, not the acceptance
+bound.
 
+- The replay fires on **any** non-cap-dropped `PeerUp`, not only when the
+  peer was newly inserted into `direct_peers` (review finding [2]): a
+  reconnect racing its own not-yet-processed `PeerDown` would see
+  `insert()` return false and skip the replay — the exact case the
+  mechanism exists for. `insert` stays idempotent; the replay is
+  unconditional on admit.
 - **Trust posture: unchanged.** Peers already forward accepted
   announcements verbatim (flood); replay-to-one-peer is the same signed
   artifact over the same channel, verified by the receiver identically.
@@ -119,9 +143,12 @@ this node's own freshness timeout).
 - This is what keeps join convergence and partition-merge at ~one tick:
   the joiner hears the real root in ~1 RTT instead of waiting ≤ 10 s for
   the next refresh flood.
-- Observability (L11): `root_announcement_replayed_total` on success;
-  `root_announcement_replay_skipped_total` when the cache is empty (normal
-  at boot) or stale, with a traced reason.
+- Observability (L11/L28): `root_announcement_replayed_total` on success;
+  and two *dedicated* skip counters so benign boot noise never masks a
+  degraded condition — `root_announcement_replay_skipped_no_cache_total`
+  (empty cache, normal at boot) vs
+  `root_announcement_replay_skipped_stale_total` (cache older than the
+  gate — a real signal the local root view has gone stale).
 
 **5. Explicit QUIC keepalive.** `PeerEndpoint::bind` sets a shared
 transport config on both directions: `keep_alive_interval = 5 s`,

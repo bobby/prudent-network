@@ -237,7 +237,11 @@ async fn advert_and_root_refresh_follow_their_intervals_and_changes_expedite() {
         WINDOW_TICKS,
     );
 
-    // --- behaviour 2: content changes expedite ---
+    // --- behaviour 2: the first content change after a quiet period
+    // expedites within a tick or two. The steady-state window above was
+    // change-free and (60 ticks = 1200 ms) longer than the 1 s
+    // MIN_EXPEDITED_ADVERT_INTERVAL_MS floor, so this first change is
+    // never floored. ---
     let pre_expedited = root_node.metrics.peer_advertisements_expedited_total();
     root_node.actor.runner().set_gateway(true).await;
     run_ticks(&clock, 3).await;
@@ -246,7 +250,15 @@ async fn advert_and_root_refresh_follow_their_intervals_and_changes_expedite() {
         "set_gateway(true) must emit an expedited advert within a tick or two",
     );
 
+    // --- behaviour 2b (ADR-0083 review finding [0]): a SECOND content
+    // change inside the 1 s expedited floor is rate-limited, not
+    // emitted — a flapping input cannot drive a signed-advert flood.
+    // The set_gateway expedite above was ~3 ticks (60 ms) ago, well
+    // inside the 1 s floor. ---
     let pre_expedited = root_node.metrics.peer_advertisements_expedited_total();
+    let pre_ratelimited = root_node
+        .metrics
+        .peer_advertisement_expedited_rate_limited_total();
     let mut fed_bytes = [0u8; 16];
     fed_bytes[0] = 0xfd;
     fed_bytes[1] = 0x99;
@@ -261,12 +273,47 @@ async fn advert_and_root_refresh_follow_their_intervals_and_changes_expedite() {
         .await
         .expect("under MAX_FEDERATED_PREFIXES");
     run_ticks(&clock, 3).await;
+    assert_eq!(
+        root_node.metrics.peer_advertisements_expedited_total(),
+        pre_expedited,
+        "a content change within the 1s floor must NOT expedite (finding [0])",
+    );
     assert!(
-        root_node.metrics.peer_advertisements_expedited_total() > pre_expedited,
-        "set_federated_prefixes must emit an expedited advert within a tick or two",
+        root_node
+            .metrics
+            .peer_advertisement_expedited_rate_limited_total()
+            > pre_ratelimited,
+        "the floored change must be counted as rate-limited, not silently dropped (L11)",
     );
 
-    // An unchanged follow-up window emits no further expedited adverts.
+    // --- behaviour 2c: the pending (still-differing) change is not
+    // lost. In this config the steady-state advert_interval (400 ms) is
+    // shorter than the 1 s floor, so the change is carried by the next
+    // *periodic* emit rather than a later expedited one — either way it
+    // reaches the wire and the content diff clears. Proof: after a
+    // window spanning both the deadline and the floor, the rate-limited
+    // counter stops growing (the diff is gone, so no tick re-suppresses
+    // it) and the advert count advanced. ---
+    let pre_emitted = root_node.metrics.peer_advertisements_emitted_total();
+    run_ticks(&clock, 55).await; // 55 * 20ms = 1100ms > both 400ms deadline and 1s floor
+    let ratelimited_after_carry = root_node
+        .metrics
+        .peer_advertisement_expedited_rate_limited_total();
+    assert!(
+        root_node.metrics.peer_advertisements_emitted_total() > pre_emitted,
+        "the pending change must reach the wire (periodic or expedited)",
+    );
+    run_ticks(&clock, 10).await;
+    assert_eq!(
+        root_node
+            .metrics
+            .peer_advertisement_expedited_rate_limited_total(),
+        ratelimited_after_carry,
+        "once carried, the diff clears — no further rate-limited suppression",
+    );
+
+    // --- behaviour 2d: an unchanged follow-up window emits no further
+    // expedited adverts. ---
     let settled_expedited: u64 = [&a, &b]
         .iter()
         .map(|n| n.metrics.peer_advertisements_expedited_total())
