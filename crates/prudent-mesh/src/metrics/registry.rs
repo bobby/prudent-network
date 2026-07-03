@@ -128,6 +128,26 @@ pub struct MeshMetrics {
     /// root and is not refreshing). Kept separate from the no-cache boot
     /// case so an operator can alert on it directly.
     root_announcement_replay_skipped_stale: AtomicU64,
+    /// ADR-0083 (issue #22): cached PeerAdvertisement envelopes replayed
+    /// (targeted) to a newly-registered direct peer so the joiner's
+    /// peer-table / greedy-routing entry for this node is populated
+    /// immediately, rather than waiting out the next `advert_interval`
+    /// deadline on a same-tick reconnect that nets an unchanged
+    /// `neighbor_count` (and so triggers no expedited emit).
+    peer_advertisements_replayed: AtomicU64,
+    /// ADR-0083 (issue #22, L11/L28): PeerAdvertisement join-replays
+    /// skipped because no advert envelope was cached yet — normal at boot
+    /// (this node has not emitted its first advert). Disjoint from the
+    /// stale case so benign boot noise never masks the degraded signal.
+    peer_advertisement_replay_skipped_no_cache: AtomicU64,
+    /// ADR-0083 (issue #22, L11/L28): PeerAdvertisement join-replays
+    /// skipped because the cached envelope was past [`STALE_PEER_AGE_MS`]
+    /// (the peer-table freshness contract). Steady state this stays flat;
+    /// sustained growth means this node's advert cadence has stalled (the
+    /// tick loop is not refreshing the cache), a real degraded condition.
+    ///
+    /// [`STALE_PEER_AGE_MS`]: crate::peer::table::STALE_PEER_AGE_MS
+    peer_advertisement_replay_skipped_stale: AtomicU64,
     peer_advertisements_accepted: AtomicU64,
     peer_table_inserted: AtomicU64,
     peer_table_refreshed: AtomicU64,
@@ -902,6 +922,27 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// ADR-0083 (issue #22): cached PeerAdvertisement replayed to a
+    /// joining peer.
+    pub fn inc_peer_advertisement_replayed(&self) {
+        self.peer_advertisements_replayed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (issue #22, L11/L28): advert join-replay skipped — no
+    /// envelope cached yet (normal at boot).
+    pub fn inc_peer_advertisement_replay_skipped_no_cache(&self) {
+        self.peer_advertisement_replay_skipped_no_cache
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (issue #22, L11/L28): advert join-replay skipped — cached
+    /// envelope past STALE_PEER_AGE_MS (advert cadence stalled).
+    pub fn inc_peer_advertisement_replay_skipped_stale(&self) {
+        self.peer_advertisement_replay_skipped_stale
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_peer_advertisement_accepted(&self) {
         self.peer_advertisements_accepted
             .fetch_add(1, Ordering::Relaxed);
@@ -1330,6 +1371,17 @@ impl MeshMetrics {
     }
     pub fn root_announcement_replay_skipped_stale_total(&self) -> u64 {
         self.root_announcement_replay_skipped_stale
+            .load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisements_replayed_total(&self) -> u64 {
+        self.peer_advertisements_replayed.load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisement_replay_skipped_no_cache_total(&self) -> u64 {
+        self.peer_advertisement_replay_skipped_no_cache
+            .load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisement_replay_skipped_stale_total(&self) -> u64 {
+        self.peer_advertisement_replay_skipped_stale
             .load(Ordering::Relaxed)
     }
     pub fn peer_table_full_refused_total(&self) -> u64 {
