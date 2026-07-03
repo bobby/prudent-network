@@ -156,6 +156,16 @@ jobs:
   test-no-default-features:
     name: cargo test (no-default-features)
     runs-on: ubuntu-24.04
+    # Run the tests optimized (like the tokio lane), which keeps the
+    # heavy simulation suites (100/200-node convergence, flood) well
+    # inside their internal wall-clock budgets on a constrained runner —
+    # in debug they are 10-50x slower and time out. `debug-assertions=on`
+    # preserves `debug_assert!` coverage that a plain --release build
+    # would drop. (Feature-unification bugs — this lane's L22 purpose —
+    # are caught by the `cargo check --no-default-features` step below,
+    # which is independent of the test build mode.)
+    env:
+      RUSTFLAGS: "-C debug-assertions=on"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -169,12 +179,14 @@ jobs:
         with:
           tool: nextest
       # Bounded-concurrency nextest `ci` profile (issue #24) — same
-      # oversubscription fix as the tokio lane.
+      # oversubscription fix as the tokio lane. `--release` (+ the
+      # debug-assertions RUSTFLAGS above) so the heavy sim tests run at
+      # the same speed as the tokio lane rather than 10-50x slower.
       - name: cargo nextest (no-default-features, bounded concurrency)
-        run: cargo nextest run --workspace --no-default-features --profile ci
+        run: cargo nextest run --workspace --no-default-features --release --profile ci
       # nextest does NOT run doctests — keep them covered explicitly.
       - name: cargo test --doc (no-default-features)
-        run: cargo test --doc --workspace --no-default-features
+        run: cargo test --doc --workspace --no-default-features --release
       # The embedded target: no_std + alloc + crypto, no std. ADR-0008.
       - name: cargo check (prudent-core no_std + alloc + crypto)
         run: cargo check -p prudent-core --no-default-features --features crypto

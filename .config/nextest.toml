@@ -41,10 +41,14 @@ test-threads = 2
 retries = { backoff = "fixed", count = 2, delay = "1s" }
 # Collect the full failure picture in one run instead of stopping early.
 fail-fast = false
-# Kill a truly hung test (deadlock / never-converges) instead of
-# stalling the lane. 60s is ~100× the real work but well under any lane
-# timeout; terminate-after = 2 SIGKILLs after two slow periods.
-slow-timeout = { period = "60s", terminate-after = 2 }
+# Mark long tests SLOW for visibility, and SIGKILL only a genuinely
+# hung one (deadlock / never-converges). The threshold is deliberately
+# generous: the heavy simulation suites (100/200-node convergence,
+# flood) legitimately run for a minute-plus on a constrained runner, so
+# 90s × terminate-after 3 = a 270s hard ceiling that catches true hangs
+# without killing real work. (The lanes also build with optimizations,
+# which keeps these well clear of the ceiling.)
+slow-timeout = { period = "90s", terminate-after = 3 }
 # Surface flaky (passed-on-retry) tests in the summary so real
 # offenders can be fed back into issue #24 instead of hidden.
 final-status-level = "flaky"
