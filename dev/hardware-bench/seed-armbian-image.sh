@@ -37,7 +37,7 @@ IMAGE=""; OUTPUT=""; SERIAL=""; NETWORK_GID=""
 MESH_PSK_FILE=""; LIAHONA_PSK_FILE=""; MESH_ID=""
 BIN="$REPO_ROOT/target/aarch64-unknown-linux-musl/release/prudent-meshd"
 ROOT_PW="rock2a"   # lab-only serial-login password (isolated bench; see README)
-WIFI_SSID=""; WIFI_PSK_FILE=""; SSH_PUBKEY=""
+WIFI_SSID=""; WIFI_PSK_FILE=""; SSH_PUBKEY=""; PASSWORD_ONLY=0
 # Optional pre-pairing: bake a pre-generated keyset + a bootstrap.cbor that
 # already points at the peer, so two flashed cards boot ALREADY paired (no
 # post-boot pair-nodes.sh). Driven by seed-pair.sh. firstboot is idempotent, so
@@ -63,6 +63,11 @@ while [[ $# -gt 0 ]]; do
 		--wifi-ssid) WIFI_SSID="$2"; shift 2 ;;
 		--wifi-psk-file) WIFI_PSK_FILE="$2"; shift 2 ;;
 		--ssh-pubkey) SSH_PUBKEY="$2"; shift 2 ;;
+		# Explicit opt-out for serial-console-only workflows: seed with NO
+		# authorized_keys and rely on root/$ROOT_PW over serial. Without this
+		# flag, a missing SSH pubkey is a HARD ERROR (the July-2 bench lost a
+		# session to a silently-wrong key; silent password fallback is a trap).
+		--password-only) PASSWORD_ONLY=1; shift ;;
 		*) echo "seed-armbian-image.sh: unknown arg $1" >&2; exit 1 ;;
 	esac
 done
@@ -165,16 +170,53 @@ fi
 # regardless of whether the management-WiFi substrate is configured. (H1 bench:
 # without --wifi-ssid the boards had NO authorized_keys and we had to fall back
 # to password auth over serial.) Prefer the Mac's pubkey (passwordless).
+#
+# July-2 bench post-mortem: an earlier seed's `head -1` silently picked an
+# id_ed25519.pub that had since been removed from the Mac, and the resulting
+# key-auth failure was misdiagnosed as "seeding broken". So: (a) missing key is
+# now a HARD ERROR unless --password-only; (b) the chosen key's path +
+# fingerprint are printed loudly and stamped into /etc/prudent-mesh/seed-info;
+# (c) multiple candidates emit a warning naming the one picked.
 mkdir -p "$STAGE/ssh"
-[[ -z "$SSH_PUBKEY" ]] && SSH_PUBKEY="$(ls "$HOME"/.ssh/id_*.pub 2>/dev/null | grep -v -- '-cert' | head -1 || true)"
-if [[ -n "$SSH_PUBKEY" && -f "$SSH_PUBKEY" ]]; then
-	cp "$SSH_PUBKEY" "$STAGE/ssh/authorized_keys"
-	echo "seed: SSH key auth via $(basename "$SSH_PUBKEY")"
+SSH_KEY_FPR="(none — password only)"
+if [[ "$PASSWORD_ONLY" -eq 1 ]]; then
+	echo "seed: --password-only → NO authorized_keys baked; serial/password login (root/${ROOT_PW})"
 else
-	echo "seed: WARN no SSH pubkey found — root will use PASSWORD auth (root/${ROOT_PW})" >&2
+	if [[ -z "$SSH_PUBKEY" ]]; then
+		mapfile -t _pubkeys < <(ls "$HOME"/.ssh/id_*.pub 2>/dev/null | grep -v -- '-cert' || true)
+		if [[ ${#_pubkeys[@]} -gt 1 ]]; then
+			echo "seed: WARN multiple pubkeys in ~/.ssh (${_pubkeys[*]##*/}) — picking ${_pubkeys[0]##*/}; pass --ssh-pubkey to choose" >&2
+		fi
+		[[ ${#_pubkeys[@]} -ge 1 ]] && SSH_PUBKEY="${_pubkeys[0]}"
+	fi
+	if [[ -n "$SSH_PUBKEY" && -f "$SSH_PUBKEY" ]]; then
+		cp "$SSH_PUBKEY" "$STAGE/ssh/authorized_keys"
+		SSH_KEY_FPR="$(ssh-keygen -lf "$SSH_PUBKEY" 2>/dev/null || echo "(fingerprint unavailable)")"
+		echo "seed: SSH key auth via $SSH_PUBKEY"
+		echo "seed:   fingerprint: $SSH_KEY_FPR"
+	else
+		echo "seed: ERROR no SSH pubkey found (looked at \$HOME/.ssh/id_*.pub)." >&2
+		echo "      Pass --ssh-pubkey <file>, or --password-only to deliberately seed a" >&2
+		echo "      serial-console-only image (root/${ROOT_PW})." >&2
+		exit 1
+	fi
 fi
 # Belt-and-suspenders sshd policy (default already PermitRootLogin yes).
 printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > "$STAGE/ssh/99-prudent.conf"
+
+# Provenance stamp → /etc/prudent-mesh/seed-info. `cat` it on a board (or in a
+# loop-mounted image) to see exactly WHICH seed produced the rootfs — the
+# July-2 bench flashed a stale main-checkout image and burned an hour proving
+# it; this makes that a one-command diagnosis.
+{
+	echo "seeded_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	echo "seeded_from=$SCRIPT_DIR"
+	echo "git_commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)$(git -C "$REPO_ROOT" diff --quiet 2>/dev/null || echo '-dirty')"
+	echo "serial=${SERIAL:-common}"
+	echo "daemon_sha256=$(shasum -a 256 "$BIN" | awk '{print $1}')"
+	echo "ssh_key=$SSH_KEY_FPR"
+	[[ -f "$STAGE/sbin/prudent-netmgr.sh" ]] && echo "netmgr_sha256=$(shasum -a 256 "$STAGE/sbin/prudent-netmgr.sh" | awk '{print $1}')"
+} > "$STAGE/seed-info"
 
 # Per-node manifest (optional: omit --serial to seed a common image and drop
 # device.toml over the serial console later).
@@ -287,10 +329,31 @@ docker run --rm --privileged \
 	hash=$(mkpasswd -m sha-512 "$ROOT_PW")
 	sed -i "s|^root:[^:]*:|root:${hash}:|" /mnt/root/etc/shadow
 
+	# Provenance stamp (host-side generated; see seed-info block above).
+	install -m0644 /stage/seed-info /mnt/root/etc/prudent-mesh/seed-info
+
+	# --- VERIFY (July-2 bench post-mortem): byte-compare the load-bearing
+	# files back out of the mounted rootfs before declaring success. A seed
+	# that exits 0 must mean the image really carries what was staged.
+	verify() { # verify <staged> <installed>
+		cmp -s "$1" "$2" || { echo "VERIFY FAILED: $2 does not match staged $1" >&2; exit 1; }
+	}
+	verify /stage/prudent-meshd /mnt/root/usr/bin/prudent-meshd
+	verify /stage/seed-info     /mnt/root/etc/prudent-mesh/seed-info
+	[ -f /stage/ssh/authorized_keys ] && verify /stage/ssh/authorized_keys /mnt/root/root/.ssh/authorized_keys
+	[ -f /stage/sbin/prudent-netmgr.sh ] && verify /stage/sbin/prudent-netmgr.sh /mnt/root/usr/local/sbin/prudent-netmgr.sh
+	[ -f /stage/bootstrap.cbor ] && verify /stage/bootstrap.cbor /mnt/root/etc/prudent-mesh/bootstrap.cbor
+	[ -f /stage/device.toml ] && verify /stage/device.toml /mnt/root/etc/prudent-mesh/device.toml
+	echo "verify: daemon, seed-info, ssh key, netmgr, bootstrap, device.toml all match staged bytes"
+
 	echo "seeded: $(ls -1 /mnt/root/etc/prudent-mesh/ | tr "\n" " ")"
+	echo "--- seed-info:"; cat /mnt/root/etc/prudent-mesh/seed-info
 	ls -l /mnt/root/etc/systemd/system/multi-user.target.wants/
 '
 
 echo "==> seeded image ready: $OUTPUT"
-echo "    flash it:  $SCRIPT_DIR/flash-image.sh --device /dev/diskN --image $OUTPUT --verify"
+echo "    ssh key baked:       $SSH_KEY_FPR"
+echo "    flash EXACTLY this path (worktree vs main-checkout copies differ!):"
+echo "      $SCRIPT_DIR/flash-image.sh --device /dev/diskN --image $OUTPUT --verify"
 echo "    serial login after boot: root / ${ROOT_PW}   (lab-only; isolated bench)"
+echo "    on-board provenance:  cat /etc/prudent-mesh/seed-info"

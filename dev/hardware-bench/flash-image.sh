@@ -49,6 +49,22 @@ IMG_BYTES=$(wc -c < "$IMAGE" | tr -d ' ')
 OS_KIND="$(uname -s)"
 echo "==> image:  $IMAGE  ($(( IMG_BYTES / 1024 / 1024 )) MB)"
 
+# Staleness guard (July-2 bench post-mortem: a 2-day-old main-checkout copy of
+# a paired image was flashed instead of the freshly-seeded worktree one — old
+# SSH key, pre-M5 netmgr, an hour of misdiagnosis). Print the image's mtime and
+# warn loudly when it is old; the operator confirms below either way.
+if [[ "$OS_KIND" == "Darwin" ]]; then
+	img_mtime_epoch=$(stat -f %m "$IMAGE"); img_mtime_str=$(stat -f "%Sm" "$IMAGE")
+else
+	img_mtime_epoch=$(stat -c %Y "$IMAGE"); img_mtime_str=$(stat -c %y "$IMAGE")
+fi
+img_age_h=$(( ($(date +%s) - img_mtime_epoch) / 3600 ))
+echo "    seeded/built: $img_mtime_str  (${img_age_h}h ago)"
+if [[ "$img_age_h" -ge 24 ]]; then
+	echo "    !!! WARNING: this image is ${img_age_h}h old. If you just reseeded, you are" >&2
+	echo "    !!! probably flashing a STALE copy (check worktree vs main-checkout paths)." >&2
+fi
+
 # --- Resolve + safety-check the target device -------------------------------
 WRITE_DEV="$DEVICE"
 if [[ "$OS_KIND" == "Darwin" ]]; then
