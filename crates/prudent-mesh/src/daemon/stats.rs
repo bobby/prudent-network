@@ -325,7 +325,7 @@ mod tests {
     /// `list` / `get <known>` / `get <unknown>` over an actual
     /// `UnixStream`, and check responses + the socket file's mode bits.
     /// Exercises `spawn_stats_listener` + `handle_connection` +
-    /// the umask path, which the dispatch-only tests skip.
+    /// the atomic-rename publish path, which the dispatch-only tests skip.
     #[tokio::test(flavor = "current_thread")]
     async fn listener_round_trips_list_get_and_enforces_0600() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -339,8 +339,9 @@ mod tests {
         let handle =
             spawn_stats_listener(&socket_path, Arc::clone(&metrics)).expect("spawn listener");
 
-        // Socket file mode must be 0o600 — closes the bind/chmod TOCTOU
-        // window the umask manipulation was added to fix.
+        // Socket file mode must be 0o600 — the advertised path is published
+        // via atomic rename of an already-chmod'd inode, so it is never
+        // observable at a looser mode (closes the bind/chmod TOCTOU window).
         let mode = std::fs::metadata(&socket_path)
             .expect("socket metadata")
             .permissions()
