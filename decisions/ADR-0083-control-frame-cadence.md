@@ -7,6 +7,10 @@
   coalescing posture).
 - **Context:** [issue #21](https://github.com/bobby/prudent-network/issues/21);
   found on the 2026-07-02 two-node hardware bench (2× ROCK 2A over 802.11ah).
+- **Amended:** 2026-07-03 — added decision point 6 (on-join targeted
+  `PeerAdvertisement` replay) resolving
+  [issue #22](https://github.com/bobby/prudent-network/issues/22), the
+  same-tick-reconnect peer-table gap deferred from the original review.
 
 ## Context
 
@@ -157,6 +161,39 @@ inheriting it silently). QUIC PING frames are padding-sized — negligible
 against the ~25 KB/s of hybrid-signed control traffic this ADR removes —
 and 5 s also holds typical NAT UDP bindings open. Idle-link liveness is
 now a transport property, not an accident of control-plane chatter.
+
+**6. On-join targeted advert replay (amendment 2026-07-03, issue #22).**
+Symmetric to point 4: the runner caches its last emitted `PeerAdvertisement`
+**envelope** (signed, verbatim) plus its `advertised_at`, and replays it to
+a newly-registered direct peer on the **same** any-non-cap-dropped `PeerUp`
+condition. This closes a gap the original ADR left: a same-tick
+`PeerDown`+`PeerUp` that nets an unchanged `neighbor_count` produces no
+`AdvertContent` change, so `maybe_emit_peer_advertisement` emits nothing to
+the rejoiner, leaving it without a peer-table entry for this node until the
+next `advert_interval` (~30 s). Snake fallback preserves *reachability*
+throughout; only greedy-routing efficiency degrades — so this was filed low
+severity (#22) and fixed as an ADR amendment, not an inline review patch,
+because it adds a mechanism.
+
+- **Age gate differs deliberately from point 4.** RootAnnouncement replay
+  gates at the tight `ROOT_TIMEOUT_MS` because a stale cached announcement
+  can name a *dead* root — actively misleading. A `PeerAdvertisement` is
+  about *self*, which is demonstrably alive (a peer just connected to it),
+  and the receiver stamps `last_seen_ms` at receipt
+  (`PeerTable::update_from_advert`), so a within-window replay yields a
+  *fresh* entry regardless of the cached `advertised_at`. Its content is
+  current by construction — any change to the advertised fields already
+  refreshes the cache via the expedited path. The only thing left to guard
+  is a *stalled advert cadence*, so the gate is `STALE_PEER_AGE_MS` (the
+  peer-table's own freshness horizon), not a liveness window.
+- **Trust posture: unchanged**, identical to point 4 — same signed
+  artifact, same channel, receiver re-verifies (L4 + L25). No new wire
+  format, no new signing input.
+- Observability (L11/L28), mirroring point 4:
+  `peer_advertisements_replayed_total` on success, plus dedicated disjoint
+  skip counters `peer_advertisement_replay_skipped_no_cache_total` (empty
+  cache, normal at boot) and `peer_advertisement_replay_skipped_stale_total`
+  (cache past `STALE_PEER_AGE_MS` — advert cadence stalled).
 
 ## Consequences
 

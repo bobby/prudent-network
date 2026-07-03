@@ -17,6 +17,11 @@
 //! 4. A newly-joining peer receives a targeted replay of the cached
 //!    root announcement (join sync), so it converges on the real
 //!    root without waiting out `root_refresh_interval`.
+//! 5. (issue #22) Symmetrically, a newly-joining peer receives a
+//!    targeted replay of the cached `PeerAdvertisement`, so its
+//!    peer-table / greedy-routing entry for this node is populated
+//!    immediately instead of waiting out `advert_interval` — the fix
+//!    for the same-tick-reconnect gap.
 //!
 //! Counts are asserted as ranges, not exact values: the sim clock is
 //! advanced manually but tokio's tick timers run on wall time, so
@@ -398,6 +403,104 @@ async fn joining_peer_receives_targeted_root_replay() {
     assert!(
         replays >= 1,
         "PeerUp must trigger a targeted root-announcement replay",
+    );
+
+    a.actor.shutdown().await;
+    b.actor.shutdown().await;
+    drop(aggregator_tx);
+    let _ = drain.await;
+}
+
+/// ADR-0083 behaviour 5 (issue #22): join sync for PeerAdvertisement.
+/// With the steady-state advert deadline pushed far into the future, a
+/// later-joining peer still gets a peer-table entry for this node
+/// promptly — because every node replays its cached signed
+/// `PeerAdvertisement` on `PeerUp`, symmetric to the RootAnnouncement
+/// replay. Without the replay the joiner would have no entry until the
+/// next `advert_interval` (here 3600 s away), which is exactly the
+/// same-tick-reconnect gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joining_peer_receives_targeted_advert_replay() {
+    // Advert interval so slow it never fires again during the test: the
+    // ONLY advert the joiner can receive is the targeted join replay of
+    // the envelope each node cached from its first (tick-0) emission.
+    let advert_interval = Duration::from_secs(3600);
+    let root_refresh = Duration::from_secs(3600);
+    let clock = FixedClock::new(1_700_000_000_000);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xAD22)));
+    let (aggregator_tx, mut aggregator_rx) = mpsc::channel(1024);
+    let drain = tokio::spawn(async move { while aggregator_rx.recv().await.is_some() {} });
+
+    let a = spawn_node(
+        0,
+        &clock,
+        nonce_rng.clone(),
+        advert_interval,
+        root_refresh,
+        aggregator_tx.clone(),
+    );
+    let b = spawn_node(
+        1,
+        &clock,
+        nonce_rng.clone(),
+        advert_interval,
+        root_refresh,
+        aggregator_tx.clone(),
+    );
+
+    // Bootstrap in isolation: each node emits its first advert on the
+    // 0-initialised deadline (with no peers yet, so nothing is received)
+    // and caches that signed envelope. The next periodic advert is now
+    // 3600 s away.
+    run_ticks(&clock, 5).await;
+
+    // Before the join neither node has received any advert (they were
+    // isolated), so the peer-table-populating ingest count is zero.
+    for n in [&a, &b] {
+        assert_eq!(
+            n.metrics.peer_advertisements_accepted_total(),
+            0,
+            "node {} should have ingested no adverts before the join",
+            n.thumb.short_hex(),
+        );
+    }
+
+    // Join: wiring emits PeerUp on both sides → each replays its cached
+    // PeerAdvertisement to the other. With the periodic deadline 3600 s
+    // out, the replay is the ONLY advert either node can receive.
+    wire_pair(&a, &b).await;
+    run_ticks(&clock, 10).await;
+
+    // Each node replayed its cached advert to the joiner at least once.
+    let replays: u64 = [&a, &b]
+        .iter()
+        .map(|n| n.metrics.peer_advertisements_replayed_total())
+        .sum();
+    assert!(
+        replays >= 1,
+        "PeerUp must trigger a targeted PeerAdvertisement replay (got {replays})",
+    );
+    // And it landed: each node ingested the peer's replayed advert, so
+    // its peer-table now holds an entry for the other — the gap the fix
+    // closes. Absent the replay this would still be 0 (next advert 3600 s
+    // away).
+    for n in [&a, &b] {
+        assert!(
+            n.metrics.peer_advertisements_accepted_total() >= 1,
+            "node {} must have a peer-table entry from the join replay, \
+             not wait out advert_interval (accepted={})",
+            n.thumb.short_hex(),
+            n.metrics.peer_advertisements_accepted_total(),
+        );
+    }
+    // The replays came from a fresh cache — no stale skips.
+    let stale_skips: u64 = [&a, &b]
+        .iter()
+        .map(|n| n.metrics.peer_advertisement_replay_skipped_stale_total())
+        .sum();
+    assert_eq!(
+        stale_skips, 0,
+        "a just-cached advert must not be skipped as stale",
     );
 
     a.actor.shutdown().await;

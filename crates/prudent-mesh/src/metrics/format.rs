@@ -136,6 +136,24 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "peer_advertisements_replayed_total",
+        "Cached PeerAdvertisement envelopes replayed (targeted) to a newly-registered direct peer (ADR-0083 / issue #22 join sync) so a same-tick reconnect populates the joiner's peer-table entry immediately instead of waiting out the advert_interval.",
+        metrics.peer_advertisements_replayed_total(),
+    );
+    emit(
+        &mut s,
+        "peer_advertisement_replay_skipped_no_cache_total",
+        "PeerAdvertisement join-replays skipped because no advert was cached yet — normal at boot (ADR-0083 / issue #22, L11/L28). Disjoint from the stale counter so boot noise never masks a stalled advert cadence.",
+        metrics.peer_advertisement_replay_skipped_no_cache_total(),
+    );
+    emit(
+        &mut s,
+        "peer_advertisement_replay_skipped_stale_total",
+        "PeerAdvertisement join-replays skipped because the cached advert was past STALE_PEER_AGE_MS, the peer-table freshness contract (ADR-0083 / issue #22, L11/L28). Sustained growth means this node's advert cadence has stalled — alert on this directly.",
+        metrics.peer_advertisement_replay_skipped_stale_total(),
+    );
+    emit(
+        &mut s,
         "peer_advertisements_accepted_total",
         "PeerAdvertisements this node has hybrid-verified and ingested.",
         metrics.peer_advertisements_accepted_total(),
