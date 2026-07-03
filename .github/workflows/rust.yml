@@ -60,8 +60,22 @@ jobs:
       # no lane at all. Mirror any feature added to the test step here.
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace --release --all-features
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # nextest with the bounded-concurrency `ci` profile (issue #24):
+      # `cargo test` runs binaries × per-binary threads in parallel, so
+      # the workspace's many multi_thread-tokio integration tests
+      # oversubscribe the runner and starve the tick/accept tasks that
+      # wall-clock-convergence tests poll on. The `ci` profile caps
+      # global concurrency (test-threads = 2) + retries. See
+      # `.config/nextest.toml`.
+      - name: cargo nextest (bounded concurrency)
+        run: cargo nextest run --workspace --release --all-features --profile ci
+      # nextest does NOT run doctests — keep them covered explicitly.
+      - name: cargo test --doc
+        run: cargo test --doc --workspace --release --all-features
 
   # Lane 2: deterministic-runtime simulation via madsim. Lesson L18.
   #
@@ -150,8 +164,17 @@ jobs:
           key: nodefaults
       - name: cargo check (no-default-features)
         run: cargo check --workspace --no-default-features
-      - name: cargo test (no-default-features)
-        run: cargo test --workspace --no-default-features
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # Bounded-concurrency nextest `ci` profile (issue #24) — same
+      # oversubscription fix as the tokio lane.
+      - name: cargo nextest (no-default-features, bounded concurrency)
+        run: cargo nextest run --workspace --no-default-features --profile ci
+      # nextest does NOT run doctests — keep them covered explicitly.
+      - name: cargo test --doc (no-default-features)
+        run: cargo test --doc --workspace --no-default-features
       # The embedded target: no_std + alloc + crypto, no std. ADR-0008.
       - name: cargo check (prudent-core no_std + alloc + crypto)
         run: cargo check -p prudent-core --no-default-features --features crypto

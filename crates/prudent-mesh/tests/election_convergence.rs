@@ -374,23 +374,16 @@ async fn root_death_triggers_reelection() {
     // test invariant is therefore "all survivors converge to ONE
     // root that isn't the dead one + IS one of the survivors".
     //
-    // Wall-clock budget: the stuck-node tail is real-time-scheduling
-    // bound, not sim-time bound. One survivor must (a) time out the
-    // dead root's freshness, then (b) accept the *larger*-thumbprint
-    // replacement — a two-step recovery gated on that node's event +
-    // tick tasks getting scheduled. Under the `cargo test --workspace`
-    // lane (many test binaries × multi-thread runtimes on a small CI
-    // runner) those tasks can be starved for tens of seconds; the
-    // no-default-features lane observed 3/4 survivors converged with
-    // one stuck on the dead root at 32s (tokio + madsim lanes pass the
-    // same test at the same SHA — it's load, not logic). 90s is pure
-    // slack (the actual work is <1s unstarved) and there is no enforced
-    // per-test timeout on this job. The deterministic fix — drive the
-    // election Tick off the FixedClock instead of a real
-    // `tokio::time::interval`, or gate this assertion madsim-only — is
-    // tracked as issue #23.
+    // Generous wall-clock budget: the stuck-node tail is real-time
+    // scheduling bound (one survivor must time out the dead root, then
+    // accept the larger-thumbprint replacement — both gated on its
+    // event/tick tasks being scheduled). Oversubscription of the CI
+    // test runner is now bounded by the nextest `ci` profile
+    // (`test-threads = 2` + retries, issue #24), so 30s is ample; the
+    // madsim multi-seed lane remains the deterministic gate for this
+    // convergence behaviour (issue #23).
     let new_root =
-        await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(90)).await;
+        await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(30)).await;
     assert!(
         new_root.is_some(),
         "re-election to a surviving root failed \
