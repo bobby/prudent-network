@@ -224,6 +224,7 @@ mod tests {
         // the M5 federation set (both caught missing on the bench).
         for name in [
             "production_peer_connected_total",
+            "production_bootstrap_discovered_total",
             "gateway_egress_total",
             "group_joined_total",
             "federation_advertised_total",

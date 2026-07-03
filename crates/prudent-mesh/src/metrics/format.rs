@@ -706,6 +706,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "production_bootstrap_discovered_total",
+        "Bootstrap discovery candidates that merged a new peer or a new address for an existing peer into daemon::runtime's eligible set (merge_candidate returned true). Bumped once per newly discovered peer/address, after L7 caps.",
+        metrics.production_bootstrap_discovered_total(),
+    );
+    emit(
+        &mut s,
         "production_vc_negotiation_peer_rejected_total",
         "Post-handshake VC negotiation: remote peer rejected our VC (TrustError::PeerRejected). Operator response: check our credential's expiry, revocation, scope, or whether our cached status list is stale. Per-variant counter (L28).",
         metrics.production_vc_negotiation_peer_rejected_total(),
