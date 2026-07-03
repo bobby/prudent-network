@@ -2144,7 +2144,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                 // path.
                 use crate::routing::election::NonceMaterial;
                 let mut epoch_id = [0u8; 16];
-                let mut jitter_buf = [0u8; 4];
+                let mut jitter_buf = [0u8; 8];
                 if let Err(e) =
                     getrandom::fill(&mut epoch_id).and_then(|()| getrandom::fill(&mut jitter_buf))
                 {
@@ -2155,9 +2155,21 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                     );
                     std::process::abort();
                 }
+                // Draw both jitters WITHIN their documented ranges
+                // (the L26 contract: "caller picks within the spec
+                // range"). The consumers clamp as belt-and-braces, but
+                // the AEM tick task also `debug_assert!`s the range —
+                // a raw u32 here only ever escaped that assert because
+                // the 30 s AEM tick outlives short debug-mode e2e
+                // runs. Modulo bias is irrelevant for herd-avoidance
+                // jitter.
+                let aem_raw = u32::from_le_bytes(jitter_buf[..4].try_into().expect("4 bytes"));
+                let advert_raw = u32::from_le_bytes(jitter_buf[4..].try_into().expect("4 bytes"));
                 NonceMaterial {
                     epoch_id,
-                    aem_jitter_ms: u32::from_le_bytes(jitter_buf),
+                    aem_jitter_ms: aem_raw % (crate::aem::BASELINE_JITTER_MAX_MS + 1),
+                    advert_jitter_ms: advert_raw
+                        % (crate::routing::election::ADVERT_JITTER_MAX_MS as u32 + 1),
                 }
             }
         }),
@@ -2166,6 +2178,14 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         election_mode: crate::routing::election::ElectionMode::V1LowestThumbprint,
         initial_authorized_roots: Vec::new(),
         aem_tick_interval: Duration::from_secs(30),
+        // ADR-0083 (issue #21): steady-state advert cadence per
+        // MESH_ROUTING §3.3 (30 s + 0..=5 s jitter). Hot-reload /
+        // topology changes still propagate in ~one 200 ms tick via
+        // the expedited content-change path.
+        advert_interval: Duration::from_secs(30),
+        // ADR-0083: ROOT_TIMEOUT_MS / 3 — two consecutive refresh
+        // losses still leave the 30 s freshness window intact.
+        root_refresh_interval: Duration::from_secs(10),
     };
 
     // Spawn the TreeRunner. Holds the run-loop on its own internal

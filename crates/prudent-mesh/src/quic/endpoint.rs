@@ -107,7 +107,26 @@ impl PeerEndpoint {
         )?;
         let quic_server = QuicServerConfig::try_from(rustls_server)
             .map_err(|_| QuicError::NoInitialCipherSuite)?;
-        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
+
+        // ADR-0083: explicit link liveness. Before the control-frame
+        // cadence fix (issue #21) the ~200 ms election-tick chatter was
+        // the only thing keeping quiet links inside quinn's default
+        // 30 s idle timeout; at the spec advert cadence (30 s + jitter)
+        // quiet links would flap. PING keepalives are padding-sized —
+        // negligible against the hybrid-signed traffic the cadence fix
+        // removes — and 5 s also holds typical NAT UDP bindings open.
+        // The idle timeout pins quinn's default explicitly rather than
+        // inheriting it silently (the *effective* timeout is the min of
+        // both sides' values, so both directions set the same config).
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+        transport.max_idle_timeout(Some(
+            quinn::IdleTimeout::try_from(std::time::Duration::from_secs(30))
+                .expect("30s fits in VarInt"),
+        ));
+        let transport = Arc::new(transport);
+        server_cfg.transport_config(Arc::clone(&transport));
 
         let mut endpoint = Endpoint::server(server_cfg, bind_addr)?;
 
@@ -120,7 +139,11 @@ impl PeerEndpoint {
         )?;
         let quic_client = QuicClientConfig::try_from(Arc::new(rustls_client))
             .map_err(|_| QuicError::NoInitialCipherSuite)?;
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+        let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_client));
+        // Same keepalive + idle-timeout config on the initiator side
+        // (ADR-0083; see the server-side comment above).
+        client_cfg.transport_config(transport);
+        endpoint.set_default_client_config(client_cfg);
 
         Ok(Self {
             endpoint,

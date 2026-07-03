@@ -101,6 +101,21 @@ pub struct MeshMetrics {
 
     // PeerAdvertisement + peer-table counters.
     peer_advertisements_emitted: AtomicU64,
+    /// ADR-0083: the subset of `peer_advertisements_emitted` triggered
+    /// by a content change (gateway flag, federated prefixes, tree
+    /// position, neighbor count, GID) rather than the steady-state
+    /// `advert_interval` deadline. Steady state this stays near-flat;
+    /// sustained growth means churn (or a flapping host role-manager).
+    peer_advertisements_expedited: AtomicU64,
+    /// ADR-0083: cached RootAnnouncement envelopes replayed (targeted)
+    /// to a newly-registered direct peer so join convergence does not
+    /// wait out `root_refresh_interval`.
+    root_announcements_replayed: AtomicU64,
+    /// ADR-0083 (L11): join-replays skipped because no envelope was
+    /// cached yet (normal at boot) or the cache exceeded
+    /// ROOT_ANNOUNCEMENT_MAX_AGE_MS (coincides with this node's own
+    /// freshness timeout).
+    root_announcement_replay_skipped: AtomicU64,
     peer_advertisements_accepted: AtomicU64,
     peer_table_inserted: AtomicU64,
     peer_table_refreshed: AtomicU64,
@@ -841,6 +856,24 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// ADR-0083: content-change-triggered (expedited) advert emission.
+    pub fn inc_peer_advertisement_expedited(&self) {
+        self.peer_advertisements_expedited
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083: cached RootAnnouncement replayed to a joining peer.
+    pub fn inc_root_announcement_replayed(&self) {
+        self.root_announcements_replayed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (L11): join-replay skipped (empty or stale cache).
+    pub fn inc_root_announcement_replay_skipped(&self) {
+        self.root_announcement_replay_skipped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_peer_advertisement_accepted(&self) {
         self.peer_advertisements_accepted
             .fetch_add(1, Ordering::Relaxed);
@@ -1252,6 +1285,16 @@ impl MeshMetrics {
     }
     pub fn peer_advertisements_emitted_total(&self) -> u64 {
         self.peer_advertisements_emitted.load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisements_expedited_total(&self) -> u64 {
+        self.peer_advertisements_expedited.load(Ordering::Relaxed)
+    }
+    pub fn root_announcements_replayed_total(&self) -> u64 {
+        self.root_announcements_replayed.load(Ordering::Relaxed)
+    }
+    pub fn root_announcement_replay_skipped_total(&self) -> u64 {
+        self.root_announcement_replay_skipped
+            .load(Ordering::Relaxed)
     }
     pub fn peer_table_full_refused_total(&self) -> u64 {
         self.peer_table_full_refused.load(Ordering::Relaxed)

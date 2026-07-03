@@ -194,6 +194,31 @@ pub struct RunnerConfig {
     /// value (~50 ms) so multi-tick convergence completes inside the
     /// test budget. Production uses the 30s default.
     pub aem_tick_interval: Duration,
+    /// ADR-0083 (issue #21): steady-state PeerAdvertisement cadence.
+    /// Production uses 30 s per `MESH_ROUTING §3.3`, plus additive
+    /// per-emission jitter from [`NonceMaterial::advert_jitter_ms`]
+    /// (clamped to [`crate::routing::election::ADVERT_JITTER_MAX_MS`]).
+    /// Emission is deadline-gated inside the election tick task, so the
+    /// effective granularity is `tick_interval`. A *content change*
+    /// (gateway flag, federated prefixes, tree position, neighbor
+    /// count, network GID) bypasses the deadline and emits on the next
+    /// tick — hot-reload propagation stays at ~one tick regardless of
+    /// this interval. Tests that predate the decoupling set this equal
+    /// to `tick_interval` to keep their historical per-tick cadence.
+    pub advert_interval: Duration,
+    /// ADR-0083 (issue #21): steady-state cadence at which the elected
+    /// root re-mints + floods its own RootAnnouncement so peers'
+    /// freshness windows stay reset. Production uses 10 s =
+    /// [`crate::routing::election::ROOT_TIMEOUT_MS`]/3: two consecutive
+    /// refresh losses still leave the 30 s freshness window intact, and
+    /// 6 accepts/min sits under the per-root flood rate limit
+    /// ([`MAX_ROOT_ANNOUNCEMENTS_PER_WINDOW`] per
+    /// [`ROOT_ANNOUNCEMENT_RATE_WINDOW_MS`]) so multi-hop refresh
+    /// forwarding is not rate-suppressed. Election *events*
+    /// (re-election, bootstrap, takeover) emit immediately regardless.
+    /// Tests that predate the decoupling set this equal to
+    /// `tick_interval`.
+    pub root_refresh_interval: Duration,
 }
 
 /// Snapshot the runner publishes via `watch::Sender`. Implements
@@ -463,6 +488,52 @@ struct RunnerState {
     /// resolve. Defaults to the all-zero placeholder; the daemon sets
     /// the real GID via [`TreeRunner::set_network_gid`] before `start()`.
     network_gid: prudent_core::address::NetworkGid,
+    /// ADR-0083: clock-ms deadline for the next steady-state
+    /// PeerAdvertisement. Initialised to 0 so the very first tick
+    /// emits immediately (startup adverts are load-bearing for
+    /// ADR-0077 gateway selection). Reset to
+    /// `now + advert_interval + jitter` after every emission —
+    /// including expedited (content-change) ones, since those refresh
+    /// peers just the same.
+    next_advert_deadline_ms: u64,
+    /// ADR-0083: the routing-relevant content of the last emitted
+    /// PeerAdvertisement. A tick whose current content differs emits
+    /// immediately (expedited) instead of waiting for the deadline —
+    /// this is what keeps `set_gateway` / `set_federated_prefixes`
+    /// hot-reload propagation at ~one tick. `None` until first emit.
+    last_advert_content: Option<AdvertContent>,
+    /// ADR-0083: clock-ms deadline for the next steady-state self-root
+    /// RootAnnouncement refresh (only consulted while this node is the
+    /// elected root). Initialised to 0; reset after every self-mint
+    /// (bootstrap, takeover, re-election, refresh).
+    next_root_refresh_ms: u64,
+    /// ADR-0083: the last accepted-or-self-minted RootAnnouncement
+    /// envelope (signed, verbatim) + its `announced_at`, cached for
+    /// targeted replay to a newly-registered direct peer so join /
+    /// partition-merge convergence does not wait out
+    /// `root_refresh_interval`. Replay is age-gated at
+    /// [`crate::routing::election::ROOT_ANNOUNCEMENT_MAX_AGE_MS`];
+    /// trust posture is identical to the existing verbatim
+    /// accept-and-flood forwarding (the receiver re-verifies).
+    last_root_ann: Option<(HybridEnvelope44, u64)>,
+}
+
+/// ADR-0083: the fields of a PeerAdvertisement whose change warrants
+/// an expedited (off-deadline) emission. Deliberately EXCLUDES
+/// `tree_coord.root_sequence`: the root's periodic refresh bumps every
+/// node's stored sequence, and including it would cascade each refresh
+/// into a mesh-wide advert burst at 3× the spec cadence. The sequence
+/// still rides whatever advert is emitted — it just never triggers one.
+/// (`advertised_at` and `uptime_ms` are likewise emission metadata,
+/// not content.)
+#[derive(Clone, PartialEq, Eq)]
+struct AdvertContent {
+    network_gid: prudent_core::address::NetworkGid,
+    coord_root: [u8; 32],
+    coord_path: Vec<u16>,
+    neighbor_count: u32,
+    is_gateway: bool,
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
 }
 
 /// Production root-election runner. Implements
@@ -622,6 +693,12 @@ impl TreeRunner {
             // before start() so advertised addresses match the real
             // overlay/peer-links addresses (load-bearing for ADR-0077).
             network_gid: prudent_core::address::NetworkGid::new([0u8; 5]),
+            // ADR-0083: 0-deadlines → the first tick emits an advert
+            // and (if self-root) a refresh immediately.
+            next_advert_deadline_ms: 0,
+            last_advert_content: None,
+            next_root_refresh_ms: 0,
+            last_root_ann: None,
         }));
 
         let (snapshot_tx, snapshot_rx) = watch::channel(RunnerSnapshot {
@@ -642,12 +719,13 @@ impl TreeRunner {
             let snapshot_tx2 = snapshot_tx.clone();
             let delivery2 = Arc::clone(&delivery);
             let bootstrap_metrics = metrics.clone();
+            let bootstrap_refresh_ms = config.root_refresh_interval.as_millis() as u64;
             // Spawn the bootstrap step as a one-shot so the event
             // + tick loops don't race against it.
             tokio::spawn(async move {
                 let mut s = state2.lock().await;
                 let now = bootstrap_clock.now_ms();
-                mint_and_flood_self_root(
+                if mint_and_flood_self_root(
                     &mut s,
                     bootstrap_nonce.epoch_id,
                     now,
@@ -655,7 +733,12 @@ impl TreeRunner {
                     &delivery2,
                     &bootstrap_metrics,
                 )
-                .await;
+                .await
+                {
+                    // ADR-0083: the bootstrap announcement counts as a
+                    // refresh — don't double-mint on the first tick.
+                    s.next_root_refresh_ms = now.saturating_add(bootstrap_refresh_ms);
+                }
             });
         }
 
@@ -711,8 +794,25 @@ impl TreeRunner {
                                         "tree runner: dropping PeerUp — direct-peer cap reached",
                                     );
                                     event_metrics.inc_direct_peer_cap_dropped();
-                                } else {
-                                    s.direct_peers.insert(p);
+                                } else if s.direct_peers.insert(p) {
+                                    // ADR-0083: with the self-root
+                                    // refresh gated at
+                                    // `root_refresh_interval`, a joiner
+                                    // would otherwise believe itself
+                                    // root (wrong tree coordinate,
+                                    // degraded forwarding) until the
+                                    // next refresh flood. Replay the
+                                    // cached signed announcement to the
+                                    // new peer only — verbatim, so the
+                                    // trust posture equals the existing
+                                    // accept-and-flood forwarding.
+                                    replay_root_announcement_to_new_peer(
+                                        &s,
+                                        p,
+                                        now,
+                                        &event_delivery,
+                                        &event_metrics,
+                                    );
                                 }
                             }
                             TransportEvent::PeerDown(p) => {
@@ -780,6 +880,10 @@ impl TreeRunner {
         let tick_delivery = Arc::clone(&delivery);
         let tick_metrics = metrics.clone();
         let tick_interval = config.tick_interval;
+        // ADR-0083: cadences for the deadline-gated steady-state
+        // emissions inside this task (granularity = tick_interval).
+        let advert_interval_ms = config.advert_interval.as_millis() as u64;
+        let root_refresh_interval_ms = config.root_refresh_interval.as_millis() as u64;
         let tick_task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(tick_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -821,14 +925,19 @@ impl TreeRunner {
                             );
                             tick_metrics.inc_root_grinding_alert();
                         }
-                        emit_root_announcement_for_current_root(
+                        if emit_root_announcement_for_current_root(
                             &mut s,
                             epoch_id,
                             now,
                             &tick_delivery,
                             &tick_metrics,
                         )
-                        .await;
+                        .await
+                        {
+                            // ADR-0083: an election event counts as a
+                            // refresh — push the steady-state deadline out.
+                            s.next_root_refresh_ms = now.saturating_add(root_refresh_interval_ms);
+                        }
                     }
                     ElectionOutput::NoChange => {
                         // If we ARE the current root, periodically
@@ -844,14 +953,20 @@ impl TreeRunner {
                             .unwrap_or(false);
                         let v2_authorized = !s.election.mode().is_v2()
                             || s.election.is_authorized_root(s.self_thumb);
-                        if is_self_root && v2_authorized {
+                        // ADR-0083 (issue #21): the steady-state refresh
+                        // is deadline-gated at `root_refresh_interval`
+                        // (production 10 s = ROOT_TIMEOUT_MS/3), not
+                        // per-tick — per-tick re-minting flooded a ~2.5 KB
+                        // hybrid-signed announcement 5×/s mesh-wide and
+                        // kept the per-root flood limiter saturated.
+                        if is_self_root && v2_authorized && now >= s.next_root_refresh_ms {
                             // Bump our sequence and re-emit.
                             let epoch_id = s
                                 .election
                                 .current_root()
                                 .map(|r| r.epoch_id)
                                 .unwrap_or([0u8; 16]);
-                            mint_and_flood_self_root(
+                            if mint_and_flood_self_root(
                                 &mut s,
                                 epoch_id,
                                 now,
@@ -859,7 +974,11 @@ impl TreeRunner {
                                 &tick_delivery,
                                 &tick_metrics,
                             )
-                            .await;
+                            .await
+                            {
+                                s.next_root_refresh_ms =
+                                    now.saturating_add(root_refresh_interval_ms);
+                            }
                         }
                     }
                     // L11: every drop path is visible. `handle_tick`
@@ -883,13 +1002,26 @@ impl TreeRunner {
                     }
                 }
 
-                // Phase 2B.2: every tick also emits a
+                // Phase 2B.2 / ADR-0083: each tick *considers* a
                 // PeerAdvertisement so direct peers' peer tables
                 // (and indirectly, multi-hop peers via flood
-                // gossip) stay populated. The advertisement
-                // carries our current `self_tree_coord` snapshot
-                // + signed via the L25 domain-tagged digest.
-                emit_peer_advertisement(&mut s, now, &tick_delivery, &tick_metrics).await;
+                // gossip) stay populated. Steady-state emission is
+                // deadline-gated at `advert_interval` + jitter
+                // (`MESH_ROUTING §3.3`, issue #21); a content change
+                // (gateway flag, federated prefixes, tree position,
+                // neighbor count, GID) emits expedited on this tick.
+                // The advertisement carries our current
+                // `self_tree_coord` snapshot + signed via the L25
+                // domain-tagged digest.
+                maybe_emit_peer_advertisement(
+                    &mut s,
+                    now,
+                    advert_interval_ms,
+                    nonce.advert_jitter_ms,
+                    &tick_delivery,
+                    &tick_metrics,
+                )
+                .await;
 
                 // Phase 2B.2 follow-up: actually invoke
                 // `prune_stale`. Without this, the peer table grows
@@ -2185,6 +2317,11 @@ async fn handle_frame(
                 }
             }
             if matches!(out, ElectionOutput::Accepted { .. }) {
+                // ADR-0083: cache the accepted signed envelope
+                // (verbatim) for targeted replay to future joining
+                // peers — same trust posture as the flood-forward
+                // below (the receiver re-verifies).
+                s.last_root_ann = Some((env.clone(), ann.announced_at));
                 // Phase 2B.2: refresh `self_tree_coord` so the
                 // forwarding API has an up-to-date view of which
                 // tree this node is positioned in. The path is the
@@ -2549,6 +2686,9 @@ async fn handle_frame(
     }
 }
 
+/// Returns `true` iff an announcement was actually minted + flooded
+/// (ADR-0083: callers use this to reset the steady-state refresh
+/// deadline only on real emissions).
 async fn mint_and_flood_self_root(
     s: &mut RunnerState,
     epoch_id: [u8; 16],
@@ -2556,7 +2696,7 @@ async fn mint_and_flood_self_root(
     snapshot_tx: &watch::Sender<RunnerSnapshot>,
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
-) {
+) -> bool {
     // Bootstrap suboptimality fix: if a *worse* peer's
     // RootAnnouncement arrived before the bootstrap task ran, we
     // still want to announce ourselves so the fleet converges on
@@ -2574,7 +2714,7 @@ async fn mint_and_flood_self_root(
     };
     if !want_self_root {
         publish_snapshot(s, snapshot_tx);
-        return;
+        return false;
     }
 
     // Phase 3C (ADR-0061): in V2 mode, suppress self-root announcement
@@ -2584,7 +2724,7 @@ async fn mint_and_flood_self_root(
     // candidate — closing the Sybil root-grinding attack vector.
     if s.election.mode().is_v2() && !s.election.is_authorized_root(s.self_thumb) {
         publish_snapshot(s, snapshot_tx);
-        return;
+        return false;
     }
 
     let next_seq = s
@@ -2614,6 +2754,8 @@ async fn mint_and_flood_self_root(
         payload,
         signature: sig,
     };
+    // ADR-0083: cache for targeted replay to future joining peers.
+    s.last_root_ann = Some((env.clone(), ann.announced_at));
     let frame = RoutingFrame::RootAnn(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
@@ -2628,21 +2770,24 @@ async fn mint_and_flood_self_root(
         }
     }
     publish_snapshot(s, snapshot_tx);
+    true
 }
 
+/// Returns `true` iff an announcement was emitted (ADR-0083: callers
+/// reset the steady-state refresh deadline only on real emissions).
 async fn emit_root_announcement_for_current_root(
     s: &mut RunnerState,
     epoch_id: [u8; 16],
     now_ms: u64,
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
-) {
+) -> bool {
     let (thumb, seq) = match s.election.current_root() {
         Some(r) => (r.root_pubkey_thumbprint, r.root_sequence),
-        None => return,
+        None => return false,
     };
     if thumb != s.self_thumb {
-        return;
+        return false;
     }
     // Phase 3C (ADR-0061): defence-in-depth — do not broadcast
     // a self-root announcement in V2 mode if self is not authorized.
@@ -2650,7 +2795,7 @@ async fn emit_root_announcement_for_current_root(
     // case; this guard catches any future code path that calls this
     // function directly without going through handle_tick.
     if s.election.mode().is_v2() && !s.election.is_authorized_root(s.self_thumb) {
-        return;
+        return false;
     }
     let ann = RootAnnouncement {
         root_pubkey_thumbprint: s.self_thumb.0,
@@ -2666,6 +2811,8 @@ async fn emit_root_announcement_for_current_root(
         payload,
         signature: sig,
     };
+    // ADR-0083: cache for targeted replay to future joining peers.
+    s.last_root_ann = Some((env.clone(), ann.announced_at));
     let frame = RoutingFrame::RootAnn(env);
     let peers: Vec<PubkeyThumbprint> = s.direct_peers.iter().copied().collect();
     for p in peers {
@@ -2679,18 +2826,139 @@ async fn emit_root_announcement_for_current_root(
             metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::RootAnnouncement);
         }
     }
+    true
+}
+
+/// ADR-0083: targeted replay of the cached signed [`RootAnnouncement`]
+/// envelope to a newly-registered direct peer, so join /
+/// partition-merge convergence does not wait out
+/// `root_refresh_interval` (the joiner would believe itself root —
+/// wrong tree coordinate, degraded forwarding — until the next
+/// refresh flood).
+///
+/// Age-gated at [`ROOT_ANNOUNCEMENT_MAX_AGE_MS`]: past that the
+/// receiver would reject the envelope anyway, and a cache that stale
+/// coincides with this node's own `ROOT_TIMEOUT_MS` firing. Trust
+/// posture is identical to accept-and-flood forwarding — the envelope
+/// travels verbatim and the receiver re-verifies (L4 + L25).
+///
+/// L11: both skip reasons (no cache yet — normal at boot — and stale
+/// cache) land on `root_announcement_replay_skipped_total` + a traced
+/// reason; successful replays on `root_announcement_replayed_total`.
+fn replay_root_announcement_to_new_peer(
+    s: &RunnerState,
+    peer: PubkeyThumbprint,
+    now_ms: u64,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    use crate::routing::election::ROOT_ANNOUNCEMENT_MAX_AGE_MS;
+    let (env, announced_at) = match &s.last_root_ann {
+        Some(cached) => (&cached.0, cached.1),
+        None => {
+            tracing::trace!(
+                thumb = %s.self_thumb.short_hex(),
+                peer = %peer.short_hex(),
+                "tree runner: no cached RootAnnouncement to replay to joining peer (normal at boot)",
+            );
+            metrics.inc_root_announcement_replay_skipped();
+            return;
+        }
+    };
+    if now_ms.saturating_sub(announced_at) > ROOT_ANNOUNCEMENT_MAX_AGE_MS {
+        tracing::debug!(
+            thumb = %s.self_thumb.short_hex(),
+            peer = %peer.short_hex(),
+            age_ms = now_ms.saturating_sub(announced_at),
+            max_ms = ROOT_ANNOUNCEMENT_MAX_AGE_MS,
+            "tree runner: cached RootAnnouncement too stale to replay to joining peer",
+        );
+        metrics.inc_root_announcement_replay_skipped();
+        return;
+    }
+    if let Err(send_err) = delivery.send_frame(peer, RoutingFrame::RootAnn(env.clone())) {
+        tracing::warn!(
+            thumb = %s.self_thumb.short_hex(),
+            peer = %peer.short_hex(),
+            error = ?send_err,
+            "tree runner: dropped RootAnnouncement join-replay frame",
+        );
+        metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::RootAnnouncement);
+        return;
+    }
+    metrics.inc_root_announcement_replayed();
+}
+
+/// ADR-0083 (issue #21): decide whether this tick emits a
+/// [`PeerAdvertisement`], and emit if so.
+///
+/// Emits when either
+/// - the routing-relevant content ([`AdvertContent`]) differs from the
+///   last emitted advert (**expedited** — this is the path that keeps
+///   `set_gateway` / `set_federated_prefixes` hot-reload propagation
+///   at ~one tick), or
+/// - the steady-state deadline has passed (`advert_interval` +
+///   `advert_jitter_ms`, the latter clamped to
+///   [`crate::routing::election::ADVERT_JITTER_MAX_MS`] per the L26
+///   caller-supplied-jitter contract).
+///
+/// Every emission — expedited or periodic — resets the deadline: an
+/// expedited advert refreshes peers just the same.
+async fn maybe_emit_peer_advertisement(
+    s: &mut RunnerState,
+    now_ms: u64,
+    advert_interval_ms: u64,
+    advert_jitter_ms: u32,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    let content = AdvertContent {
+        network_gid: s.network_gid,
+        coord_root: s.self_tree_coord.root_pubkey_thumbprint,
+        coord_path: s.self_tree_coord.path.clone(),
+        neighbor_count: s.direct_peers.len() as u32,
+        is_gateway: s.is_gateway,
+        federated_prefixes: s.federated_prefixes.clone(),
+    };
+    let expedited = match &s.last_advert_content {
+        // First-ever emission rides the 0-initialised deadline, not
+        // the expedited path.
+        None => false,
+        Some(last) => *last != content,
+    };
+    let due = now_ms >= s.next_advert_deadline_ms;
+    if !expedited && !due {
+        return;
+    }
+    if !emit_peer_advertisement(s, now_ms, delivery, metrics).await {
+        // Emission failed (address derivation — already logged inside);
+        // leave deadline + content untouched so the next tick retries.
+        return;
+    }
+    if expedited {
+        metrics.inc_peer_advertisement_expedited();
+    }
+    let jitter = (advert_jitter_ms as u64).min(crate::routing::election::ADVERT_JITTER_MAX_MS);
+    s.next_advert_deadline_ms = now_ms
+        .saturating_add(advert_interval_ms)
+        .saturating_add(jitter);
+    s.last_advert_content = Some(content);
 }
 
 /// Phase 2B.2: emit a hybrid-signed [`PeerAdvertisement`] to every
 /// direct peer. Carries this node's current [`TreeCoordinate`] +
 /// the L25-domain-separated signature so receivers can populate
 /// their [`PeerTable`] entries for this node.
+///
+/// Returns `false` iff emission was skipped because address
+/// derivation failed (ADR-0083: the caller then leaves its cadence
+/// state untouched so the next tick retries).
 async fn emit_peer_advertisement(
     s: &mut RunnerState,
     now_ms: u64,
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
-) {
+) -> bool {
     // Derive this node's mesh IPv6 address from its keyset (L15
     // mesh-side cross-binding via `prudent_core::address`). The
     // RFC-4193 form is the default v1 mode.
@@ -2714,7 +2982,7 @@ async fn emit_peer_advertisement(
                 error = ?e,
                 "tree runner: PeerAdvertisement emission skipped — address derivation failed",
             );
-            return;
+            return false;
         }
     };
 
@@ -2760,6 +3028,7 @@ async fn emit_peer_advertisement(
             metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::PeerAdvertisement);
         }
     }
+    true
 }
 
 fn publish_snapshot(s: &RunnerState, tx: &watch::Sender<RunnerSnapshot>) {

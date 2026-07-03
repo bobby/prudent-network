@@ -56,6 +56,7 @@ fn nonce_factory(
         NonceMaterial {
             epoch_id,
             aem_jitter_ms: 0,
+            advert_jitter_ms: 0,
         }
     })
 }
@@ -80,6 +81,10 @@ fn spawn_node(
         // Long tick interval — no background traffic should muddy the
         // counter assertions.
         tick_interval: Duration::from_millis(30_000),
+        // ADR-0083: this test predates the cadence decoupling —
+        // keep its historical per-tick advert + root-refresh cadence.
+        advert_interval: Duration::from_millis(30_000),
+        root_refresh_interval: Duration::from_millis(30_000),
         clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,

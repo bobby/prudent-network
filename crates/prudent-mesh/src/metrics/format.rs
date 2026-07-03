@@ -106,6 +106,24 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "peer_advertisements_expedited_total",
+        "Subset of emitted PeerAdvertisements triggered by a content change rather than the steady-state advert_interval deadline (ADR-0083).",
+        metrics.peer_advertisements_expedited_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcements_replayed_total",
+        "Cached RootAnnouncement envelopes replayed (targeted) to a newly-registered direct peer (ADR-0083 join sync).",
+        metrics.root_announcements_replayed_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcement_replay_skipped_total",
+        "Join-replays skipped because the RootAnnouncement cache was empty (normal at boot) or stale (ADR-0083, L11).",
+        metrics.root_announcement_replay_skipped_total(),
+    );
+    emit(
+        &mut s,
         "peer_advertisements_accepted_total",
         "PeerAdvertisements this node has hybrid-verified and ingested.",
         metrics.peer_advertisements_accepted_total(),
