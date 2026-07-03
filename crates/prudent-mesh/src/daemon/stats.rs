@@ -53,6 +53,12 @@ pub enum StatsError {
         #[source]
         source: std::io::Error,
     },
+    #[error("UDS publish (rename) to {path}: {source}")]
+    Publish {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// Spawn the stats UDS listener. Returns a `JoinHandle` so the
@@ -66,41 +72,60 @@ pub fn spawn_stats_listener(
     path: &Path,
     metrics: Arc<MeshMetrics>,
 ) -> Result<JoinHandle<()>, StatsError> {
-    // Best-effort unlink — ignore "not found" so first-boot still
-    // works. Any other error surfaces via the subsequent bind() call.
+    // Best-effort unlink of a stale socket at the advertised path —
+    // ignore "not found" so first-boot still works. Any other error
+    // surfaces via the rename() below.
     let _ = std::fs::remove_file(path);
 
-    // Close the TOCTOU window: the kernel creates the socket inode at
-    // bind() time with permissions `~umask & 0o666`. Force umask 0o177
-    // briefly so the inode is created mode 0600 atomically. Without
-    // this, the socket exists with default-umask perms (typically
-    // mode 0755) between bind() and the explicit chmod, giving local
-    // users a window to connect.
+    // Create the socket born mode 0600 at the advertised `path` WITHOUT a
+    // process-global umask. The kernel sets a socket inode's mode to
+    // `~umask & 0o666` at bind() time, so the natural way to make it
+    // born-0600 (closing the bind→chmod TOCTOU window) is to force umask
+    // 0o177 around bind(). But umask is process-GLOBAL: any other thread
+    // creating a filesystem object during that window inherits the mask —
+    // e.g. a concurrent `tempfile::tempdir()` is born without its
+    // owner-execute bit and becomes untraversable/unwritable. That is
+    // benign in the production daemon (single-threaded at startup, no
+    // concurrent file creation) but races the multi-threaded test harness
+    // (#26), where it non-deterministically fails unrelated tests.
     //
-    // process-global umask: only safe because no other thread in this
-    // daemon is creating filesystem objects at this moment (the QUIC
-    // endpoint was bound before this call; tokio workers are servicing
-    // network IO, not file creation). Restored before the early-return
-    // path of the `?` on `bind_result`.
-    let restrictive = rustix::fs::Mode::from_bits_truncate(0o177);
-    let prev_umask = rustix::process::umask(restrictive);
-    let bind_result = UnixListener::bind(path);
-    rustix::process::umask(prev_umask);
-    let listener = bind_result.map_err(|e| StatsError::Bind {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-
-    // Belt-and-suspenders: defensively re-apply 0o600 in case some
-    // exotic kernel / fs combination didn't honor the umask (e.g., a
-    // network filesystem mounted with mode-overriding mount opts). This
-    // is a no-op on the umask path that already produced 0o600.
+    // Instead, publish atomically: bind at a sibling temp path, restrict
+    // THAT inode to 0600, then `rename` it onto `path`. rename is atomic
+    // within the directory, so a client connecting to the advertised
+    // `path` only ever observes an already-0600 inode — the same "no
+    // window at the advertised path" property the umask gave, with no
+    // global side effect. (Residual: the non-advertised temp path is
+    // mode-loose for the microseconds between its bind() and chmod; the
+    // advertised name that clients actually connect to never is.)
     use std::os::unix::fs::PermissionsExt as _;
-    let perms = std::fs::Permissions::from_mode(0o600);
-    std::fs::set_permissions(path, perms).map_err(|e| StatsError::Chmod {
-        path: path.to_path_buf(),
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_os);
+    // A temp socket may linger from a previously-crashed bind; clear it so
+    // our bind() below does not hit EADDRINUSE.
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let listener = UnixListener::bind(&tmp_path).map_err(|e| StatsError::Bind {
+        path: tmp_path.clone(),
         source: e,
     })?;
+    // Restrict the inode before it is published under the advertised name.
+    if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
+        // Don't leave a mode-loose socket lying around on the failure path.
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StatsError::Chmod {
+            path: tmp_path,
+            source: e,
+        });
+    }
+    // Atomic publish: the advertised path appears already at mode 0600.
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StatsError::Publish {
+            path: path.to_path_buf(),
+            source: e,
+        });
+    }
 
     let path_for_log = path.to_path_buf();
     let handle = tokio::spawn(async move {
@@ -300,7 +325,7 @@ mod tests {
     /// `list` / `get <known>` / `get <unknown>` over an actual
     /// `UnixStream`, and check responses + the socket file's mode bits.
     /// Exercises `spawn_stats_listener` + `handle_connection` +
-    /// the umask path, which the dispatch-only tests skip.
+    /// the atomic-rename publish path, which the dispatch-only tests skip.
     #[tokio::test(flavor = "current_thread")]
     async fn listener_round_trips_list_get_and_enforces_0600() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -314,8 +339,9 @@ mod tests {
         let handle =
             spawn_stats_listener(&socket_path, Arc::clone(&metrics)).expect("spawn listener");
 
-        // Socket file mode must be 0o600 — closes the bind/chmod TOCTOU
-        // window the umask manipulation was added to fix.
+        // Socket file mode must be 0o600 — the advertised path is published
+        // via atomic rename of an already-chmod'd inode, so it is never
+        // observable at a looser mode (closes the bind/chmod TOCTOU window).
         let mode = std::fs::metadata(&socket_path)
             .expect("socket metadata")
             .permissions()
