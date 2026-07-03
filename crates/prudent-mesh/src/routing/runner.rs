@@ -2930,50 +2930,17 @@ fn replay_root_announcement_to_new_peer(
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
-    use crate::routing::election::ROOT_TIMEOUT_MS;
-    let (env, announced_at) = match &s.last_root_ann {
-        Some(cached) => (&cached.0, cached.1),
-        None => {
-            tracing::trace!(
-                thumb = %s.self_thumb.short_hex(),
-                peer = %peer.short_hex(),
-                "tree runner: no cached RootAnnouncement to replay to joining peer (normal at boot)",
-            );
-            metrics.inc_root_announcement_replay_skipped_no_cache();
-            return;
-        }
-    };
-    // Gate at ROOT_TIMEOUT_MS (30 s), NOT ROOT_ANNOUNCEMENT_MAX_AGE_MS
-    // (60 s): the receiver *accepts* an announcement up to 60 s old, but
-    // its liveness/freshness window is only ROOT_TIMEOUT_MS. A cache
-    // older than that names a root that may already be dead; replaying it
-    // would arm a fresh 30 s freshness timer on the joiner pointing at a
-    // (possibly-dead) root, delaying its convergence to the live root by
-    // up to ROOT_TIMEOUT_MS. Only replay announcements still inside our
-    // own freshness window — a stale cache is worse than no replay (the
-    // joiner then falls back to live flood traffic).
-    if now_ms.saturating_sub(announced_at) > ROOT_TIMEOUT_MS {
-        tracing::debug!(
-            thumb = %s.self_thumb.short_hex(),
-            peer = %peer.short_hex(),
-            age_ms = now_ms.saturating_sub(announced_at),
-            max_ms = ROOT_TIMEOUT_MS,
-            "tree runner: cached RootAnnouncement too stale to replay to joining peer",
-        );
-        metrics.inc_root_announcement_replay_skipped_stale();
-        return;
-    }
-    if let Err(send_err) = delivery.send_frame(peer, RoutingFrame::RootAnn(env.clone())) {
-        tracing::warn!(
-            thumb = %s.self_thumb.short_hex(),
-            peer = %peer.short_hex(),
-            error = ?send_err,
-            "tree runner: dropped RootAnnouncement join-replay frame",
-        );
-        metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::RootAnnouncement);
-        return;
-    }
-    metrics.inc_root_announcement_replayed();
+    // Shared body; the RootAnnouncement gate (ROOT_TIMEOUT_MS) and cache
+    // (`last_root_ann`) are selected by the `kind` — see the doc-comment
+    // above for why the gate is the tight ROOT_TIMEOUT_MS.
+    replay_cached_control_frame(
+        s,
+        peer,
+        now_ms,
+        JoinReplayKind::RootAnnouncement,
+        delivery,
+        metrics,
+    );
 }
 
 /// ADR-0083 (issue #22): targeted replay of the cached signed
@@ -3017,47 +2984,166 @@ fn replay_peer_advertisement_to_new_peer(
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
-    use crate::peer::table::STALE_PEER_AGE_MS;
-    let (env, advertised_at) = match &s.last_signed_advert {
-        Some(cached) => (&cached.0, cached.1),
+    // Shared body; the PeerAdvertisement gate (STALE_PEER_AGE_MS) and
+    // cache (`last_signed_advert`) are selected by the `kind` — see the
+    // doc-comment above for why the gate is the wider STALE_PEER_AGE_MS
+    // rather than the tight ROOT_TIMEOUT_MS.
+    replay_cached_control_frame(
+        s,
+        peer,
+        now_ms,
+        JoinReplayKind::PeerAdvertisement,
+        delivery,
+        metrics,
+    );
+}
+
+/// Which cached, hybrid-signed control frame an on-`PeerUp` join-replay
+/// carries. Selects the cache field, the age gate, the frame constructor,
+/// the send-failure [`crate::metrics::FrameKind`], and the three L11/L28
+/// join-replay counters, so [`replay_root_announcement_to_new_peer`] and
+/// [`replay_peer_advertisement_to_new_peer`] share one body
+/// ([`replay_cached_control_frame`]) and cannot drift on the
+/// send / age-gate / counter discipline. The one deliberate difference
+/// between the two — the age-gate constant — lives in [`Self::max_age_ms`]
+/// so both divergent constants sit side-by-side in a single `match`.
+#[derive(Clone, Copy)]
+enum JoinReplayKind {
+    RootAnnouncement,
+    PeerAdvertisement,
+}
+
+impl JoinReplayKind {
+    /// Human-readable label for the trace/debug/warn lines.
+    fn label(self) -> &'static str {
+        match self {
+            JoinReplayKind::RootAnnouncement => "RootAnnouncement",
+            JoinReplayKind::PeerAdvertisement => "PeerAdvertisement",
+        }
+    }
+
+    /// The cached `(envelope, cached_at_ms)` this kind replays.
+    fn cached(self, s: &RunnerState) -> Option<&(HybridEnvelope44, u64)> {
+        match self {
+            JoinReplayKind::RootAnnouncement => s.last_root_ann.as_ref(),
+            JoinReplayKind::PeerAdvertisement => s.last_signed_advert.as_ref(),
+        }
+    }
+
+    /// The freshness gate this kind applies to its cache — the one
+    /// deliberate difference between the two replays (see each caller's
+    /// doc-comment for the rationale).
+    fn max_age_ms(self) -> u64 {
+        match self {
+            JoinReplayKind::RootAnnouncement => crate::routing::election::ROOT_TIMEOUT_MS,
+            JoinReplayKind::PeerAdvertisement => crate::peer::table::STALE_PEER_AGE_MS,
+        }
+    }
+
+    /// Wrap the cached envelope in its routing frame.
+    fn frame(self, env: HybridEnvelope44) -> RoutingFrame {
+        match self {
+            JoinReplayKind::RootAnnouncement => RoutingFrame::RootAnn(env),
+            JoinReplayKind::PeerAdvertisement => RoutingFrame::PeerAd(env),
+        }
+    }
+
+    /// The send-failure `FrameKind` for the L11/L28 send counter.
+    fn frame_kind(self) -> crate::metrics::FrameKind {
+        match self {
+            JoinReplayKind::RootAnnouncement => crate::metrics::FrameKind::RootAnnouncement,
+            JoinReplayKind::PeerAdvertisement => crate::metrics::FrameKind::PeerAdvertisement,
+        }
+    }
+
+    /// Skip counter: no envelope cached yet (normal at boot).
+    fn inc_skipped_no_cache(self, m: &crate::metrics::MeshMetrics) {
+        match self {
+            JoinReplayKind::RootAnnouncement => m.inc_root_announcement_replay_skipped_no_cache(),
+            JoinReplayKind::PeerAdvertisement => m.inc_peer_advertisement_replay_skipped_no_cache(),
+        }
+    }
+
+    /// Skip counter: cache past the age gate (a stalled cadence).
+    fn inc_skipped_stale(self, m: &crate::metrics::MeshMetrics) {
+        match self {
+            JoinReplayKind::RootAnnouncement => m.inc_root_announcement_replay_skipped_stale(),
+            JoinReplayKind::PeerAdvertisement => m.inc_peer_advertisement_replay_skipped_stale(),
+        }
+    }
+
+    /// Success counter: envelope replayed to the joining peer.
+    fn inc_replayed(self, m: &crate::metrics::MeshMetrics) {
+        match self {
+            JoinReplayKind::RootAnnouncement => m.inc_root_announcement_replayed(),
+            JoinReplayKind::PeerAdvertisement => m.inc_peer_advertisement_replayed(),
+        }
+    }
+}
+
+/// Shared body of the two on-`PeerUp` join replays
+/// ([`replay_root_announcement_to_new_peer`] and
+/// [`replay_peer_advertisement_to_new_peer`]): replay a cached signed
+/// control envelope to a newly-registered direct peer, or account for why
+/// it was skipped. Extracting this keeps the two symmetric replays (which
+/// ADR-0083 requires to stay in lockstep) from drifting on the send path,
+/// the `saturating_sub` age math, or the L11/L28 skip-counter discipline.
+///
+/// The cache field and freshness gate are selected from `kind`
+/// ([`JoinReplayKind::cached`] / [`JoinReplayKind::max_age_ms`]) — the
+/// gate is deliberately different between the two callers (`ROOT_TIMEOUT_MS`
+/// for the root path, the wider `STALE_PEER_AGE_MS` for the advert path;
+/// see each caller's rationale). The gate compares the cache's local-clock
+/// age against that bound: a fresher cache replays verbatim (the receiver
+/// re-verifies the hybrid signature — L4 + L25), a staler one is skipped
+/// and counted. L11/L28: the no-cache and stale skips land on disjoint
+/// counters selected by `kind`; a successful replay lands on the success
+/// counter.
+fn replay_cached_control_frame(
+    s: &RunnerState,
+    peer: PubkeyThumbprint,
+    now_ms: u64,
+    kind: JoinReplayKind,
+    delivery: &dyn PeerDelivery<RoutingFrame>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    let (env, cached_at) = match kind.cached(s) {
+        Some((env, cached_at)) => (env, *cached_at),
         None => {
             tracing::trace!(
                 thumb = %s.self_thumb.short_hex(),
                 peer = %peer.short_hex(),
-                "tree runner: no cached PeerAdvertisement to replay to joining peer (normal at boot)",
+                kind = kind.label(),
+                "tree runner: no cached control frame to replay to joining peer (normal at boot)",
             );
-            metrics.inc_peer_advertisement_replay_skipped_no_cache();
+            kind.inc_skipped_no_cache(metrics);
             return;
         }
     };
-    // Gate at the peer-table freshness contract (STALE_PEER_AGE_MS). A
-    // cache within that window is no staler than an entry the joiner could
-    // legitimately hold from normal advert traffic; older means our own
-    // advert cadence has stalled (the tick loop is not refreshing), so
-    // replaying a coordinate that may itself be stale is worse than
-    // letting the imminent periodic/expedited advert carry the truth.
-    if now_ms.saturating_sub(advertised_at) > STALE_PEER_AGE_MS {
+    if now_ms.saturating_sub(cached_at) > kind.max_age_ms() {
         tracing::debug!(
             thumb = %s.self_thumb.short_hex(),
             peer = %peer.short_hex(),
-            age_ms = now_ms.saturating_sub(advertised_at),
-            max_ms = STALE_PEER_AGE_MS,
-            "tree runner: cached PeerAdvertisement too stale to replay to joining peer",
+            kind = kind.label(),
+            age_ms = now_ms.saturating_sub(cached_at),
+            max_ms = kind.max_age_ms(),
+            "tree runner: cached control frame too stale to replay to joining peer",
         );
-        metrics.inc_peer_advertisement_replay_skipped_stale();
+        kind.inc_skipped_stale(metrics);
         return;
     }
-    if let Err(send_err) = delivery.send_frame(peer, RoutingFrame::PeerAd(env.clone())) {
+    if let Err(send_err) = delivery.send_frame(peer, kind.frame(env.clone())) {
         tracing::warn!(
             thumb = %s.self_thumb.short_hex(),
             peer = %peer.short_hex(),
+            kind = kind.label(),
             error = ?send_err,
-            "tree runner: dropped PeerAdvertisement join-replay frame",
+            "tree runner: dropped control-frame join-replay",
         );
-        metrics.inc_inter_peer_frame_send_failed(crate::metrics::FrameKind::PeerAdvertisement);
+        metrics.inc_inter_peer_frame_send_failed(kind.frame_kind());
         return;
     }
-    metrics.inc_peer_advertisement_replayed();
+    kind.inc_replayed(metrics);
 }
 
 /// ADR-0083 (issue #21): decide whether this tick emits a

@@ -17,11 +17,12 @@
 //! 4. A newly-joining peer receives a targeted replay of the cached
 //!    root announcement (join sync), so it converges on the real
 //!    root without waiting out `root_refresh_interval`.
-//! 5. (issue #22) Symmetrically, a newly-joining peer receives a
-//!    targeted replay of the cached `PeerAdvertisement`, so its
-//!    peer-table / greedy-routing entry for this node is populated
-//!    immediately instead of waiting out `advert_interval` — the fix
-//!    for the same-tick-reconnect gap.
+//! 5. (issue #22) Symmetrically, an already-present peer that emits a
+//!    fresh `PeerUp` (the same-tick-reconnect case: an unchanged
+//!    `neighbor_count`, so no expedited emit) receives a targeted replay
+//!    of the cached `PeerAdvertisement`, refreshing its peer-table /
+//!    greedy-routing entry for this node *without any advert being
+//!    emitted* — the exact gap the fix closes.
 //!
 //! Counts are asserted as ranges, not exact values: the sim clock is
 //! advanced manually but tokio's tick timers run on wall time, so
@@ -38,6 +39,7 @@ use prudent_mesh::routing::runner::{AdapterConfig, RunnerConfig, TreeRunner};
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
 use prudent_sim::link::LinkKind;
+use prudent_sim::peer::TransportEvent;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 use tokio::sync::mpsc;
@@ -411,19 +413,30 @@ async fn joining_peer_receives_targeted_root_replay() {
     let _ = drain.await;
 }
 
-/// ADR-0083 behaviour 5 (issue #22): join sync for PeerAdvertisement.
-/// With the steady-state advert deadline pushed far into the future, a
-/// later-joining peer still gets a peer-table entry for this node
-/// promptly — because every node replays its cached signed
-/// `PeerAdvertisement` on `PeerUp`, symmetric to the RootAnnouncement
-/// replay. Without the replay the joiner would have no entry until the
-/// next `advert_interval` (here 3600 s away), which is exactly the
-/// same-tick-reconnect gap.
+/// ADR-0083 behaviour 5 (issue #22): join sync for PeerAdvertisement,
+/// exercising the *actual* same-tick-reconnect gap the replay closes.
+///
+/// The gap only manifests when the `PeerUp` does NOT change
+/// `neighbor_count` — a reconnect whose stale `PeerDown` has not yet been
+/// processed leaves the peer still in `direct_peers` (`insert` → false).
+/// That produces no `AdvertContent` diff, so `maybe_emit_peer_advertisement`
+/// emits *nothing*, and the ONLY path that can refresh the rejoiner's
+/// peer-table entry is the targeted replay. A *fresh* join
+/// (`neighbor_count` 0→1) would fire an expedited advert on its own and so
+/// could not isolate the replay — an earlier version of this test made
+/// exactly that mistake and its `accepted >= 1` check was satisfied by the
+/// join-driven expedited advert regardless of whether the replay worked.
+///
+/// So this test first settles a real link (the 0→1 expedited advert fires
+/// and is baselined out), then delivers a *duplicate* `PeerUp` for the
+/// already-present peer and asserts the peer-table entry is refreshed
+/// **while no advert is emitted or expedited** — pinning the acceptance on
+/// the replay alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joining_peer_receives_targeted_advert_replay() {
-    // Advert interval so slow it never fires again during the test: the
-    // ONLY advert the joiner can receive is the targeted join replay of
-    // the envelope each node cached from its first (tick-0) emission.
+    // Periodic advert 3600 s out so it never fires: the only adverts in
+    // play are the warm-up `neighbor_count` 0→1 expedited emit and the
+    // replay under test.
     let advert_interval = Duration::from_secs(3600);
     let root_refresh = Duration::from_secs(3600);
     let clock = FixedClock::new(1_700_000_000_000);
@@ -448,49 +461,101 @@ async fn joining_peer_receives_targeted_advert_replay() {
         aggregator_tx.clone(),
     );
 
-    // Bootstrap in isolation: each node emits its first advert on the
-    // 0-initialised deadline (with no peers yet, so nothing is received)
-    // and caches that signed envelope. The next periodic advert is now
-    // 3600 s away.
+    // Warm up a real link: each node caches its signed advert, exchanges
+    // the `neighbor_count` 0→1 expedited advert, and both peer-tables end
+    // up with an entry. The advert cache and `last_advert_content` now
+    // both reflect `neighbor_count = 1`.
     run_ticks(&clock, 5).await;
+    wire_pair(&a, &b).await;
+    run_ticks(&clock, 15).await;
 
-    // Before the join neither node has received any advert (they were
-    // isolated), so the peer-table-populating ingest count is zero.
+    // Gate: the join must have fully settled before the probe, otherwise
+    // the isolation below is meaningless. Each node having ingested the
+    // peer's advert (accepted >= 1) implies the other node emitted it, so
+    // both expedited emits are done and `last_advert_content` is stable at
+    // `neighbor_count = 1` — no late expedited can leak past the baseline.
     for n in [&a, &b] {
-        assert_eq!(
-            n.metrics.peer_advertisements_accepted_total(),
-            0,
-            "node {} should have ingested no adverts before the join",
+        assert!(
+            n.metrics.peer_advertisements_accepted_total() >= 1,
+            "join advert must be exchanged before the reconnect probe (node {})",
             n.thumb.short_hex(),
         );
     }
 
-    // Join: wiring emits PeerUp on both sides → each replays its cached
-    // PeerAdvertisement to the other. With the periodic deadline 3600 s
-    // out, the replay is the ONLY advert either node can receive.
-    wire_pair(&a, &b).await;
-    run_ticks(&clock, 10).await;
-
-    // Each node replayed its cached advert to the joiner at least once.
-    let replays: u64 = [&a, &b]
+    // Baseline once the join has settled. From here the periodic deadline
+    // is 3600 s out and `neighbor_count` is a stable 1, so — absent a
+    // replay — NOTHING new can reach either peer-table or emit.
+    let base_accepted: Vec<u64> = [&a, &b]
+        .iter()
+        .map(|n| n.metrics.peer_advertisements_accepted_total())
+        .collect();
+    let base_emitted: Vec<u64> = [&a, &b]
+        .iter()
+        .map(|n| n.metrics.peer_advertisements_emitted_total())
+        .collect();
+    let base_expedited: Vec<u64> = [&a, &b]
+        .iter()
+        .map(|n| n.metrics.peer_advertisements_expedited_total())
+        .collect();
+    let base_replayed: Vec<u64> = [&a, &b]
         .iter()
         .map(|n| n.metrics.peer_advertisements_replayed_total())
-        .sum();
-    assert!(
-        replays >= 1,
-        "PeerUp must trigger a targeted PeerAdvertisement replay (got {replays})",
-    );
-    // And it landed: each node ingested the peer's replayed advert, so
-    // its peer-table now holds an entry for the other — the gap the fix
-    // closes. Absent the replay this would still be 0 (next advert 3600 s
-    // away).
-    for n in [&a, &b] {
+        .collect();
+
+    // Reproduce the same-tick-reconnect gap directly: deliver a second
+    // `PeerUp` for the already-present peer. `direct_peers.insert` returns
+    // false, so `neighbor_count` is UNCHANGED — no `AdvertContent` diff,
+    // hence no expedited emit. The replay fires on ANY non-cap-dropped
+    // PeerUp, so it is now the ONLY path that can refresh the peer-table
+    // entry — exactly the production reconnect the fix targets.
+    a.actor
+        .mailbox_tx()
+        .send(TransportEvent::PeerUp(b.thumb))
+        .await
+        .expect("a mailbox open");
+    b.actor
+        .mailbox_tx()
+        .send(TransportEvent::PeerUp(a.thumb))
+        .await
+        .expect("b mailbox open");
+    run_ticks(&clock, 10).await;
+
+    for (i, n) in [&a, &b].iter().enumerate() {
+        // The duplicate PeerUp fired a replay...
         assert!(
-            n.metrics.peer_advertisements_accepted_total() >= 1,
-            "node {} must have a peer-table entry from the join replay, \
-             not wait out advert_interval (accepted={})",
+            n.metrics.peer_advertisements_replayed_total() > base_replayed[i],
+            "duplicate PeerUp must trigger a targeted PeerAdvertisement replay \
+             (node {}, replayed={} base={})",
+            n.thumb.short_hex(),
+            n.metrics.peer_advertisements_replayed_total(),
+            base_replayed[i],
+        );
+        // ...and — crucially — emitted NOTHING fresh: the periodic
+        // deadline is 3600 s out and the unchanged `neighbor_count`
+        // produced no expedited emit. This isolation is what makes the
+        // acceptance below attributable to the replay and not to an
+        // incidental advert (the masking flaw the earlier test had).
+        assert_eq!(
+            n.metrics.peer_advertisements_emitted_total(),
+            base_emitted[i],
+            "no advert may be emitted across an unchanged-neighbor_count PeerUp (node {})",
+            n.thumb.short_hex(),
+        );
+        assert_eq!(
+            n.metrics.peer_advertisements_expedited_total(),
+            base_expedited[i],
+            "an unchanged-neighbor_count PeerUp must NOT expedite (node {})",
+            n.thumb.short_hex(),
+        );
+        // ...yet the replay LANDED: the peer ingested the replayed advert,
+        // refreshing its peer-table entry via a path no emit covered.
+        assert!(
+            n.metrics.peer_advertisements_accepted_total() > base_accepted[i],
+            "the replayed advert must reach the peer-table with no emit in play \
+             (node {}, accepted={} base={})",
             n.thumb.short_hex(),
             n.metrics.peer_advertisements_accepted_total(),
+            base_accepted[i],
         );
     }
     // The replays came from a fresh cache — no stale skips.
