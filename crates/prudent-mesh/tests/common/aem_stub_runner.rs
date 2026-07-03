@@ -340,6 +340,12 @@ async fn handle_event(
             s.remove_member(peer);
             // No engine input for PeerDown today.
         }
+        // The AEM stub models anti-entropy only; VC role
+        // authorization is a TreeRunner concern (ADR-0077 / M5).
+        // Explicit no-op arms (not `_`) so a future TransportEvent
+        // variant still forces a decision here.
+        TransportEvent::VcGatewayAuthorization { .. }
+        | TransportEvent::VcFederationAuthorization { .. } => {}
         TransportEvent::Frame { from, frame } => {
             match frame {
                 AemFrame::PinSketch(bytes) => {
