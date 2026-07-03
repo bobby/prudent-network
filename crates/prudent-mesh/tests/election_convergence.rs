@@ -373,13 +373,24 @@ async fn root_death_triggers_reelection() {
     // and the rest accept it (they're no longer timed out). The
     // test invariant is therefore "all survivors converge to ONE
     // root that isn't the dead one + IS one of the survivors".
-    // Generous timeout: the workspace `cargo test --release` lane
-    // runs many test files in parallel; the tokio interval task that
-    // drives the runner's ticks can stall under worker contention.
-    // 30s wall-clock for this test is still well under the
-    // workspace-test lane's per-test budget (~60s).
+    //
+    // Wall-clock budget: the stuck-node tail is real-time-scheduling
+    // bound, not sim-time bound. One survivor must (a) time out the
+    // dead root's freshness, then (b) accept the *larger*-thumbprint
+    // replacement — a two-step recovery gated on that node's event +
+    // tick tasks getting scheduled. Under the `cargo test --workspace`
+    // lane (many test binaries × multi-thread runtimes on a small CI
+    // runner) those tasks can be starved for tens of seconds; the
+    // no-default-features lane observed 3/4 survivors converged with
+    // one stuck on the dead root at 32s (tokio + madsim lanes pass the
+    // same test at the same SHA — it's load, not logic). 90s is pure
+    // slack (the actual work is <1s unstarved) and there is no enforced
+    // per-test timeout on this job. The deterministic fix — drive the
+    // election Tick off the FixedClock instead of a real
+    // `tokio::time::interval`, or gate this assertion madsim-only — is
+    // tracked as issue #23.
     let new_root =
-        await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(30)).await;
+        await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(90)).await;
     assert!(
         new_root.is_some(),
         "re-election to a surviving root failed \
