@@ -1,0 +1,15 @@
+# prudent-nat64.service — userspace NAT64 (tayga) for a Prudent Mesh gateway.
+# Gateway-only: prudent-netmgr starts this when an uplink is present and stops
+# it when the uplink goes away. Brings up the `nat64` TUN + routes, then runs
+# tayga in the foreground. The matching DNS64 instance is prudent-dns64.service.
+[Unit]
+Description=Prudent Mesh NAT64 (tayga)
+After=prudent-netmgr.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/prudent-nat64-up.sh
+ExecStart=/usr/sbin/tayga -d --config /etc/prudent-mesh/tayga.conf
+ExecStopPost=/usr/local/sbin/prudent-nat64-down.sh
+Restart=on-failure
+RestartSec=3

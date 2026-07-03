@@ -60,8 +60,22 @@ jobs:
       # no lane at all. Mirror any feature added to the test step here.
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace --release --all-features
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # nextest with the bounded-concurrency `ci` profile (issue #24):
+      # `cargo test` runs binaries × per-binary threads in parallel, so
+      # the workspace's many multi_thread-tokio integration tests
+      # oversubscribe the runner and starve the tick/accept tasks that
+      # wall-clock-convergence tests poll on. The `ci` profile caps
+      # global concurrency (test-threads = 2) + retries. See
+      # `.config/nextest.toml`.
+      - name: cargo nextest (bounded concurrency)
+        run: cargo nextest run --workspace --release --all-features --profile ci
+      # nextest does NOT run doctests — keep them covered explicitly.
+      - name: cargo test --doc
+        run: cargo test --doc --workspace --release --all-features
 
   # Lane 2: deterministic-runtime simulation via madsim. Lesson L18.
   #
@@ -103,9 +117,18 @@ jobs:
         # Tee to a file so the regression-vector capture step below
         # can grep the failing seed(s). `set -o pipefail` so the step
         # fails when the cargo invocation fails despite the tee.
+        #
+        # `--features prudent-mesh/group` is load-bearing: ADR-0078's group
+        # module asserts it "must compile + run under the madsim determinism
+        # lane" (its RNG/clock determinism is the L18/ADR-0009 guarantee), but
+        # `group` is not in `default` and `--all-features` can't be used here
+        # (it would pull the `cfg(not(madsim))`-only `daemon` feature). Without
+        # this flag the entire group/MLS module — including its determinism
+        # test — is compiled out of the only deterministic lane. Mirror any
+        # other madsim-compatible feature added to the group module here.
         run: |
           set -o pipefail
-          cargo test --workspace --release 2>&1 | tee /tmp/madsim-test-output.log
+          cargo test --workspace --release --features prudent-mesh/group 2>&1 | tee /tmp/madsim-test-output.log
       # ADR-0002 §5 / lesson L18: on failure, the script captures every
       # `FAIL seed=0x<hex>` line into spec/vectors/sim-regressions/seeds.txt
       # alongside one shared output.log. Phase 0.C plumbing — the next
@@ -133,6 +156,16 @@ jobs:
   test-no-default-features:
     name: cargo test (no-default-features)
     runs-on: ubuntu-24.04
+    # Run the tests optimized (like the tokio lane), which keeps the
+    # heavy simulation suites (100/200-node convergence, flood) well
+    # inside their internal wall-clock budgets on a constrained runner —
+    # in debug they are 10-50x slower and time out. `debug-assertions=on`
+    # preserves `debug_assert!` coverage that a plain --release build
+    # would drop. (Feature-unification bugs — this lane's L22 purpose —
+    # are caught by the `cargo check --no-default-features` step below,
+    # which is independent of the test build mode.)
+    env:
+      RUSTFLAGS: "-C debug-assertions=on"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -141,8 +174,19 @@ jobs:
           key: nodefaults
       - name: cargo check (no-default-features)
         run: cargo check --workspace --no-default-features
-      - name: cargo test (no-default-features)
-        run: cargo test --workspace --no-default-features
+      - name: install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      # Bounded-concurrency nextest `ci` profile (issue #24) — same
+      # oversubscription fix as the tokio lane. `--release` (+ the
+      # debug-assertions RUSTFLAGS above) so the heavy sim tests run at
+      # the same speed as the tokio lane rather than 10-50x slower.
+      - name: cargo nextest (no-default-features, bounded concurrency)
+        run: cargo nextest run --workspace --no-default-features --release --profile ci
+      # nextest does NOT run doctests — keep them covered explicitly.
+      - name: cargo test --doc (no-default-features)
+        run: cargo test --doc --workspace --no-default-features --release
       # The embedded target: no_std + alloc + crypto, no std. ADR-0008.
       - name: cargo check (prudent-core no_std + alloc + crypto)
         run: cargo check -p prudent-core --no-default-features --features crypto

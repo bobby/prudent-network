@@ -40,6 +40,21 @@ pub enum NextHopDecision {
     Local,
     /// Forward via the named peer (peer's IPv6 address).
     Forward(Ipv6Address),
+    /// ADR-0077: the destination is a non-member (internet) address and
+    /// **this node is a gateway** — write the packet back to the TUN so
+    /// the host kernel routes it out the uplink (with NAT/NAT64). Distinct
+    /// from `Local` only so the forwarder can count egress separately;
+    /// both terminate the mesh path at the local TUN.
+    Egress,
+    /// M5 (scoped federation adverts): the destination is a non-member
+    /// address inside one of **this node's own** federated prefixes —
+    /// write the packet back to the TUN so the host kernel routes it
+    /// toward the federated interface (a peer Site's link, a Yggdrasil
+    /// tun, …). Same TUN mechanics as [`Self::Egress`]; the distinct
+    /// variant keeps internet and federation egress separately counted
+    /// (L28) and never lets a federation carrier forward a destination
+    /// it covers (the federation mirror of ADR-0077 loop guard 1).
+    FederationEgress,
     /// No route — drop.
     Drop,
 }

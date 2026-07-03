@@ -1,0 +1,54 @@
+# cargo-nextest configuration — https://nexte.st
+#
+# Adopted (issue #24) to stop the workspace test lanes from
+# oversubscribing resource-constrained CI runners. With plain
+# `cargo test --workspace`, cargo runs every test *binary* in parallel
+# AND every test *within* a binary in parallel; since each async
+# integration test spins its own `#[tokio::test(flavor = "multi_thread",
+# worker_threads = 4)]` runtime, a 4-vCPU runner ends up with roughly
+# (binaries × 4) live worker threads. That starves the runtime tick /
+# QUIC accept tasks that wall-clock-convergence tests poll on, producing
+# timing flakes (root_death_triggers_reelection, runtime_accept_loop, …)
+# that pass deterministically under the madsim lane and locally.
+#
+# nextest uses one global scheduler, so `test-threads` bounds *total*
+# concurrent tests across the whole workspace (not per-binary as cargo
+# does). The `ci` profile is passed only by CI (`--profile ci`); local
+# `cargo nextest run` uses `default` (num-cpus) and is unaffected.
+#
+# The madsim lane deliberately stays on `cargo test`: it runs under
+# deterministic virtual time (no oversubscription flake), and its
+# regression-vector capture greps a teed log that nextest's output
+# format would break. nextest also does not run doctests, so the CI
+# lanes keep an explicit `cargo test --doc` step alongside nextest.
+
+[profile.default]
+# Local dev: unbounded (num-cpus), retries off so a real failure
+# surfaces immediately.
+retries = 0
+
+[profile.ci]
+# The core fix (issue #24): bound global concurrency so total live
+# tokio worker threads stay near the runner's vCPU count instead of
+# (binaries × 4). Two wall-clock integration tests at once ≈ 8 tokio
+# threads on a 4-vCPU box (~2×), which tokio time-slices fairly — vs
+# the ~40× of `cargo test`.
+test-threads = 2
+# Backstop for residual scheduling jitter: a timing test that still
+# loses a scheduling race is retried rather than failing the lane. The
+# convergence work is <1s when unstarved, so a genuine hang/regression
+# still fails all attempts (and deterministically under the madsim lane).
+retries = { backoff = "fixed", count = 2, delay = "1s" }
+# Collect the full failure picture in one run instead of stopping early.
+fail-fast = false
+# Mark long tests SLOW for visibility, and SIGKILL only a genuinely
+# hung one (deadlock / never-converges). The threshold is deliberately
+# generous: the heavy simulation suites (100/200-node convergence,
+# flood) legitimately run for a minute-plus on a constrained runner, so
+# 90s × terminate-after 3 = a 270s hard ceiling that catches true hangs
+# without killing real work. (The lanes also build with optimizations,
+# which keeps these well clear of the ceiling.)
+slow-timeout = { period = "90s", terminate-after = 3 }
+# Surface flaky (passed-on-retry) tests in the summary so real
+# offenders can be fed back into issue #24 instead of hidden.
+final-status-level = "flaky"

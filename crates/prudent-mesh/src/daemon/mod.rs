@@ -52,6 +52,13 @@ pub mod stats;
 #[cfg(all(unix, not(madsim)))]
 pub mod trust_anchors;
 
+// The daemon-hosted MLS group data path (ADR-0078 M3.4c/d). Requires the
+// `group` feature (pulls `mls-rs` + the hybrid provider) on top of `daemon`;
+// a daemon build without `group` has no group task and inbound `GroupFrame`s
+// fall through to the runner's count-and-drop arm.
+#[cfg(all(unix, not(madsim), feature = "group"))]
+pub mod group;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -116,6 +123,12 @@ pub enum DaemonError {
     /// keyfile I/O failure so the exit message reads correctly.
     #[error("keyset already present in {dir} (use --force to overwrite)")]
     KeysetPresent { dir: std::path::PathBuf },
+    /// M5 (scoped federation adverts): the host-supplied federated-prefix
+    /// set exceeded `MAX_FEDERATED_PREFIXES` (L7 produce-side parity with
+    /// the advert decode cap). A startup config error — fail loudly
+    /// rather than emit an advert every peer rejects.
+    #[error("federated prefixes: {0}")]
+    FederatedPrefixes(prudent_core::routing::RoutingWireError),
     /// Subcommand not supported on the current build target (used by
     /// the non-unix / madsim stubs of `run` / `stats`).
     #[error("subcommand not supported on this build: {0}")]
@@ -180,6 +193,19 @@ pub enum DaemonError {
         path: std::path::PathBuf,
         #[source]
         source: trust_anchors::MemberVcError,
+    },
+    /// M4.1 (ADR-0080): reading/decoding the seeded admission snapshot
+    /// at `cfg.admission_snapshot_path` failed, or one of its status
+    /// buckets failed site-signature verification against the trusted
+    /// Site root. Per ADR-0068 §4 the daemon refuses to start — a
+    /// tampered / stale provisioning file is fatal at boot, not deferred
+    /// to first peer admission.
+    #[cfg(feature = "admission-trust")]
+    #[error("admission_snapshot at {path}: {source}")]
+    AdmissionSnapshotLoad {
+        path: std::path::PathBuf,
+        #[source]
+        source: crate::trust::AdmissionSnapshotError,
     },
     /// 3-D.3a.3 (review followup): `bootstrap_loop` was handed a
     /// bootstrap-peer list larger than
@@ -395,11 +421,39 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         // when status polling lands; the eviction loop is already closed.
         let (revoked_tx, revoked_rx) =
             tokio::sync::watch::channel(Arc::new(std::collections::HashSet::new()));
-        // Keep the sender alive exactly as long as the runtime's receiver
-        // lives: `closed()` resolves when every receiver drops (i.e. when
-        // `run_runtime` returns at shutdown), so the holder task exits
-        // cleanly with no leak.
-        tokio::spawn(async move { revoked_tx.closed().await });
+        // Keep a sender clone alive independently so the sweep stays alive even
+        // when no poll source is configured (fail-closed stub). `closed()`
+        // resolves when every receiver drops (i.e. when `run_runtime` returns
+        // at shutdown), so the holder task exits cleanly with no leak. When a
+        // poll source IS configured, the poll loop holds its own clone and
+        // drives this channel (M4.2b).
+        {
+            let holder = revoked_tx.clone();
+            tokio::spawn(async move { holder.closed().await });
+        }
+        // M4.2b: build the live revocation SOURCE when a snapshot is
+        // configured — a file-backed status provider sharing the same snapshot
+        // file the verifier reads (M4.2a), so an operator's out-of-band
+        // revocation propagates to mid-session eviction without a restart.
+        // `None` under the fail-closed stub (no snapshot) leaves the sweep
+        // dormant, exactly as before M4.2.
+        let revocation_source = match &cfg.admission_snapshot_path {
+            Some(path) => {
+                let provider = crate::trust::build_file_status_provider(path, &site_root).map_err(
+                    |source| DaemonError::AdmissionSnapshotLoad {
+                        path: path.clone(),
+                        source,
+                    },
+                )?;
+                Some(runtime::RevocationSource {
+                    provider,
+                    poll_interval: std::time::Duration::from_millis(
+                        runtime::REVOCATION_POLL_INTERVAL_MS,
+                    ),
+                })
+            }
+            None => None,
+        };
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
             // L26: production daemon clock — `SystemClock` is the
@@ -409,6 +463,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // construction here is sound.
             clock: Arc::new(prudent_core::clock::SystemClock),
             revoked_rx,
+            revoked_tx,
+            revocation_source,
+            admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     };
 
@@ -418,14 +475,17 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     let metrics = Arc::new(MeshMetrics::new());
 
-    // 3-D.3c.2: trust-mode selection is a Cargo-feature switch, not
-    // a runtime knob. With `admission-trust` ON the daemon publishes
-    // `TrustMode::AdmissionGated` carrying a `Verifier` seeded from
-    // the loaded Site root (verifier admits nothing in production
-    // yet — the in-process status + STH stubs are empty; see
-    // `trust_anchors::build_trust_mode` doc). Without the feature
-    // the daemon publishes `TrustMode::TofuOpen` (phase 1/2 posture).
-    let trust_mode = trust_anchors::build_trust_mode(&site_root);
+    // 3-D.3c.2 / M4.1 (ADR-0080): trust-mode selection is a Cargo-feature
+    // switch, not a runtime knob. With `admission-trust` ON the daemon
+    // publishes `TrustMode::AdmissionGated` carrying a `Verifier`. When
+    // `cfg.admission_snapshot_path` is set the verifier is FUNCTIONAL
+    // (seeded status buckets verified against the Site root + STH + real
+    // LogId → admits legitimately-issued members); absent, it is the
+    // fail-closed stub (admits nobody, with a boot warn). A snapshot that
+    // fails to load or whose bucket signatures don't verify is fatal at
+    // boot (ADR-0068 §4). Without the feature → `TrustMode::TofuOpen`.
+    let trust_mode =
+        trust_anchors::build_trust_mode(&site_root, cfg.admission_snapshot_path.as_deref())?;
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(
@@ -470,6 +530,45 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let runtime_metrics = Arc::clone(&metrics);
     let bootstrap_peers = bootstrap.peers.clone();
 
+    // Topology 2 self-assembly (M1): when mDNS is enabled, advertise this node
+    // and browse for radio-adjacent neighbours on the 802.11s segment, feeding
+    // discovered peers into `bootstrap_loop`. Static bootstrap peers still flow
+    // via `bootstrap_peers`; the manager contributes mDNS candidates only
+    // (`static_list_path = None`). Disabled => `None` (static list only). The
+    // manager task detaches and lives as long as the runtime holds `rx`.
+    let candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>> =
+        if cfg.mdns {
+            let (_mgr_handle, rx) = crate::bootstrap::BootstrapManager::spawn(
+                crate::bootstrap::BootstrapConfig {
+                    static_list_path: None,
+                    mdns_enabled: true,
+                    admission_enabled: false,
+                },
+                gid,
+                self_thumb,
+                cfg.listen.port(),
+            );
+            tracing::info!("mdns discovery enabled; advertising + browsing for neighbours");
+            Some(rx)
+        } else {
+            None
+        };
+
+    // ADR-0077 gateway hot-reload: the host role-manager flips `gateway`
+    // in the config + SIGHUPs us; the SIGHUP handler re-reads the config
+    // and pushes the new value here so the running runtime swaps its role
+    // (egress vs forward-to-gateway + advertised `is_gateway`) with no
+    // restart. The initial value matches the startup `cfg.gateway` so the
+    // runtime's first read is a no-op. `gateway_rx` is moved into whichever
+    // data-plane arm spawns the runtime (exclusive — both arms may move it).
+    let (gateway_tx, gateway_rx) = tokio::sync::watch::channel::<bool>(cfg.gateway);
+    // M5.1c federated-prefix hot-reload: same contract as the gateway
+    // channel above — SIGHUP re-reads the config and pushes the new set;
+    // initial value matches startup so the runtime's first read is a no-op.
+    let (federated_tx, federated_rx) = tokio::sync::watch::channel::<
+        Vec<prudent_core::address::Ipv6Prefix>,
+    >(cfg.federated_prefixes.clone());
+
     let runtime_handle = match cfg.data_plane {
         config::DataPlaneKind::Disabled => {
             tracing::info!(
@@ -481,9 +580,14 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 self_keyset_bytes,
                 secrets,
                 bootstrap_peers,
+                candidates_rx,
                 runtime_endpoint,
                 tun,
                 runtime_metrics,
+                cfg.gateway,
+                gateway_rx,
+                cfg.federated_prefixes.clone(),
+                federated_rx,
                 #[cfg(feature = "admission-trust")]
                 admission_context.clone(),
                 runtime_shutdown_rx,
@@ -494,9 +598,14 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             self_keyset_bytes,
             secrets,
             bootstrap_peers,
+            candidates_rx,
             runtime_endpoint,
             gid,
             runtime_metrics,
+            cfg.gateway,
+            gateway_rx,
+            cfg.federated_prefixes.clone(),
+            federated_rx,
             #[cfg(feature = "admission-trust")]
             admission_context.clone(),
             runtime_shutdown_rx,
@@ -518,12 +627,42 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 // policy is "no inline blocking I/O in async paths."
                 let path_for_reload = config_path.clone();
                 let cfg_for_reload = cfg.clone();
-                if let Err(e) = tokio::task::spawn_blocking(move || {
-                    handle_sighup_reload(&path_for_reload, &cfg_for_reload);
+                match tokio::task::spawn_blocking(move || {
+                    handle_sighup_reload(&path_for_reload, &cfg_for_reload)
                 })
                 .await
                 {
-                    tracing::warn!(error = %e, "reload: spawn_blocking join failed");
+                    // ADR-0077 / M5.1c hot-reload: the reload returns the
+                    // newly parsed `gateway` flag + `federated_prefixes`
+                    // set (None if the config re-parse failed — in which
+                    // case we leave the running roles untouched, same as
+                    // every other field). On an actual change, push it to
+                    // the running runtime; the runtime guards on its live
+                    // value, so a redundant send is a no-op there too.
+                    Ok(Some((new_gateway, new_prefixes))) => {
+                        if *gateway_tx.borrow() != new_gateway {
+                            tracing::info!(
+                                gateway = new_gateway,
+                                "reload: gateway flag changed; applying to running runtime (no restart)"
+                            );
+                            let _ = gateway_tx.send(new_gateway);
+                        }
+                        // Set-compare (order-insensitive): a reorder-only
+                        // config edit is a no-op — routing is
+                        // longest-prefix-match, so element order carries no
+                        // meaning, and the runtime guard applies the same
+                        // rule (see `federated_prefix_sets_eq`).
+                        if !runtime::federated_prefix_sets_eq(&federated_tx.borrow(), &new_prefixes)
+                        {
+                            tracing::info!(
+                                prefixes = new_prefixes.len(),
+                                "reload: federated_prefixes changed; applying to running runtime (no restart)"
+                            );
+                            let _ = federated_tx.send(new_prefixes);
+                        }
+                    }
+                    Ok(None) => { /* config re-parse failed; running roles unchanged */ }
+                    Err(e) => tracing::warn!(error = %e, "reload: spawn_blocking join failed"),
                 }
                 // continue loop — daemon stays up
             }
@@ -575,9 +714,14 @@ fn spawn_kernel_runtime(
     self_keyset: KeySetBytes,
     secrets: SecretKeyBundle,
     bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     endpoint: PeerEndpoint,
     network_gid: prudent_core::address::NetworkGid,
     metrics: Arc<MeshMetrics>,
+    gateway: bool,
+    gateway_rx: tokio::sync::watch::Receiver<bool>,
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    federated_prefixes_rx: tokio::sync::watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] admission: Option<runtime::AdmissionContext>,
     shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -606,9 +750,14 @@ fn spawn_kernel_runtime(
         self_keyset,
         secrets,
         bootstrap_peers,
+        candidates_rx,
         endpoint,
         Arc::new(tun),
         metrics,
+        gateway,
+        gateway_rx,
+        federated_prefixes,
+        federated_prefixes_rx,
         #[cfg(feature = "admission-trust")]
         admission,
         shutdown_rx,
@@ -625,9 +774,14 @@ fn spawn_kernel_runtime(
     _self_keyset: KeySetBytes,
     _secrets: SecretKeyBundle,
     _bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    _candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     _endpoint: PeerEndpoint,
     _network_gid: prudent_core::address::NetworkGid,
     _metrics: Arc<MeshMetrics>,
+    _gateway: bool,
+    _gateway_rx: tokio::sync::watch::Receiver<bool>,
+    _federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    _federated_prefixes_rx: tokio::sync::watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] _admission: Option<runtime::AdmissionContext>,
     _shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<tokio::task::JoinHandle<Result<(), DaemonError>>, DaemonError> {
@@ -657,13 +811,24 @@ fn spawn_kernel_runtime(
 ///
 /// 3-D.3c will extend this to actually swap re-verified trust anchors
 /// into the running `TreeRunner` once that surface exists. Until then
-/// the reload is intentionally read-only.
+/// the only state this reload mutates on the running daemon is the
+/// ADR-0077 `gateway` flag + the M5 `federated_prefixes` set (returned
+/// here, applied by [`run_daemon`]); everything else stays read-only.
+///
+/// Returns `Some((gateway, federated_prefixes))` with the newly parsed
+/// hot-reloadable roles when the config re-parse **succeeded**, so the
+/// caller can hot-apply a change to the running runtime (no restart).
+/// Returns `None` when the re-parse failed — the running roles are then
+/// left untouched, exactly like every other field.
 ///
 /// All outcomes go to `tracing` — successes at `info!`, failures at
 /// `warn!`. Reload failure is never fatal: the daemon stays up with
 /// its existing (working) state.
 #[cfg(all(unix, not(madsim)))]
-fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
+fn handle_sighup_reload(
+    config_path: &Path,
+    in_memory_cfg: &DaemonConfig,
+) -> Option<(bool, Vec<prudent_core::address::Ipv6Prefix>)> {
     // 1. Re-parse + re-validate the TOML config from disk. Catches:
     //    operator edited config.toml with a typo, added an over-cap
     //    field, added an unknown key, removed a required field, or
@@ -747,6 +912,14 @@ fn handle_sighup_reload(config_path: &Path, in_memory_cfg: &DaemonConfig) {
             ),
         }
     }
+
+    // ADR-0077 / M5.1c: hand the caller the freshly parsed hot-reloadable
+    // roles (gateway flag + federated-prefix set) so it can hot-apply a
+    // change to the running runtime. `None` when the config re-parse
+    // failed — the running roles are then left as-is.
+    reloaded_cfg
+        .as_ref()
+        .map(|c| (c.gateway, c.federated_prefixes.clone()))
 }
 
 #[cfg(all(unix, not(madsim)))]

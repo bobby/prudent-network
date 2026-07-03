@@ -1,0 +1,20 @@
+# prudent-dns64.service — DNS64 resolver (unbound) for a Prudent Mesh node.
+# Per-node (boot-enabled), NOT gateway-only: the board a phone attaches to does
+# the AAAA synthesis even when it is itself a non-gateway client — the
+# synthesised 64:ff9b:: dest then routes over the mesh to a gateway's tayga.
+# Runs a dedicated unbound instance on loopback:5353 (see unbound-dns64.conf);
+# dnsmasq (Liahona) forwards to it. Forwards upstream to a public IPv6 resolver
+# reachable over the mesh, so it works before/without a local uplink.
+[Unit]
+Description=Prudent Mesh DNS64 (unbound)
+After=network.target prudent-meshd.service
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/unbound -d -c /etc/prudent-mesh/unbound-dns64.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

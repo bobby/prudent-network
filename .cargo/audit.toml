@@ -20,4 +20,11 @@ ignore = [
     "RUSTSEC-2025-0134",  # rustls-pemfile
     "RUSTSEC-2025-0141",  # bincode
     "RUSTSEC-2026-0002",  # lru IterMut (we don't call IterMut)
+    # pqcrypto-* PQClean FFI unmaintained (PQClean archived, 2026-07).
+    # Conformance byte-equality oracle only (prudent-conformance), not
+    # the production ML-DSA/ML-KEM path. Rationale in deny.toml.
+    "RUSTSEC-2026-0161",  # pqcrypto-mlkem
+    "RUSTSEC-2026-0162",  # pqcrypto-traits
+    "RUSTSEC-2026-0163",  # pqcrypto-internals
+    "RUSTSEC-2026-0166",  # pqcrypto-mldsa
 ]

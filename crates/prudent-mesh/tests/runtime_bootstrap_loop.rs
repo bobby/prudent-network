@@ -125,6 +125,7 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
     let b_bootstrap_handle = tokio::spawn(bootstrap_loop(
         daemon_b.endpoint.clone(),
         bootstrap_list,
+        None,
         b_thumb,
         Arc::clone(&b_peers),
         b_mailbox_tx,
@@ -205,6 +206,7 @@ async fn bootstrap_loop_bumps_failure_counter_on_unreachable_peer() {
     let handle = tokio::spawn(bootstrap_loop(
         daemon_b.endpoint.clone(),
         bootstrap_list,
+        None,
         daemon_b.thumb,
         Arc::clone(&peers),
         mailbox_tx,
@@ -282,6 +284,7 @@ async fn bootstrap_loop_rejects_oversized_peer_list() {
     let result = bootstrap_loop(
         daemon.endpoint.clone(),
         peers,
+        None,
         PubkeyThumbprint([0xFF; 32]),
         Arc::clone(&peer_links),
         mailbox_tx,
@@ -350,6 +353,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
     let b_bootstrap_handle = tokio::spawn(bootstrap_loop(
         daemon_b.endpoint.clone(),
         bootstrap_list,
+        None,
         daemon_b.thumb,
         Arc::clone(&b_peers),
         b_mailbox_tx,
@@ -447,6 +451,7 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
     let b_bootstrap_handle = tokio::spawn(bootstrap_loop(
         daemon_b.endpoint.clone(),
         bootstrap_list,
+        None,
         daemon_b.thumb,
         Arc::clone(&b_peers),
         b_mailbox_tx,
@@ -528,6 +533,7 @@ async fn bootstrap_loop_skips_self_thumbprint_in_eligible_set() {
     let handle = tokio::spawn(bootstrap_loop(
         daemon_b.endpoint.clone(),
         bootstrap_list,
+        None,
         self_thumb,
         Arc::clone(&peers),
         mailbox_tx,

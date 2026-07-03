@@ -38,6 +38,11 @@ pub const MAX_LISTEN_BYTES: usize = 128;
 /// deployment we want to support without an explicit ADR.
 pub const MAX_MEMBER_VC_PATHS: usize = 64;
 
+/// L7 cap on one `federated_prefixes` entry string. The longest legal
+/// value is a full uncompressed IPv6 address (39 chars) + "/128" (4) =
+/// 43 bytes; 64 leaves headroom without admitting runaway strings.
+pub const MAX_FEDERATED_PREFIX_STR_BYTES: usize = 64;
+
 /// Which TUN backend the daemon should open at startup
 /// (3-D.3b.4). Per ADR-0069 §5: TUN open is the data-plane anchor
 /// — failing silently to a no-op TUN would let the daemon claim to
@@ -88,6 +93,34 @@ pub enum ConfigError {
     ListenAddr(#[from] std::net::AddrParseError),
     #[error("member_vc_paths exceeds cap: {len} > {}", MAX_MEMBER_VC_PATHS)]
     TooManyVcPaths { len: usize },
+    /// M5.1c: a `federated_prefixes` entry is not `<ipv6-address>/<len>`
+    /// (missing slash, unparseable address, or unparseable length).
+    #[error(
+        "federated_prefixes entry {index} ({entry:?}): expected \"<ipv6-address>/<prefix-len>\""
+    )]
+    FederatedPrefixSyntax { index: usize, entry: String },
+    /// M5.1c: a `federated_prefixes` entry parsed but is not a valid
+    /// canonical prefix — length > 128, or host bits set below the
+    /// prefix length. Non-canonical input is REJECTED, not silently
+    /// masked (L2: one spelling per route; `fd99::1/32` is an operator
+    /// error, not an alias for `fd99::/32`).
+    #[error("federated_prefixes entry {index} ({entry:?}): {source}")]
+    FederatedPrefix {
+        index: usize,
+        entry: String,
+        source: prudent_core::address::AddressError,
+    },
+    /// ADR-0082: a `federated_prefixes` entry lies outside RFC 4193 ULA
+    /// space (`fc00::/7`). Federation routing is bounded to ULA space —
+    /// a non-ULA prefix would be advertised but never matched by any
+    /// node, a silent no-op the operator should hear about at
+    /// config-check time (L11). Non-ULA federation (e.g. Yggdrasil's
+    /// `0200::/7`) is out of v1 scope per ADR-0082.
+    #[error(
+        "federated_prefixes entry {index} ({entry:?}): outside ULA space (fc00::/7) — \
+         federation routing is ULA-bounded (ADR-0082), this prefix would never match"
+    )]
+    FederatedPrefixNotUla { index: usize, entry: String },
 }
 
 /// Raw TOML-deserialized config. Validated → [`DaemonConfig`] via
@@ -123,6 +156,15 @@ struct DaemonConfigRaw {
     #[serde(deserialize_with = "de_capped_path_vec")]
     member_vc_paths: Vec<PathBuf>,
 
+    /// Optional CBOR file: seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
+    /// (M4.1, ADR-0080). When set AND the `admission-trust` feature is on,
+    /// the daemon builds a **functional** verifier from it (status buckets +
+    /// STH + LogId) instead of the fail-closed stub. Absent → the daemon
+    /// keeps the fail-closed stub + boot warn (admits nobody). Ignored
+    /// entirely in non-`admission-trust` (TOFU) builds.
+    #[serde(default, deserialize_with = "de_capped_path")]
+    admission_snapshot_path: Option<PathBuf>,
+
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
     stats_socket: Option<PathBuf>,
@@ -133,6 +175,41 @@ struct DaemonConfigRaw {
     /// deployments set `data_plane = "disabled"`.
     #[serde(default)]
     data_plane: DataPlaneKind,
+
+    /// ADR-0077: whether this node is an internet gateway — it holds a
+    /// live uplink and will egress non-member destinations on the
+    /// mesh's behalf. Defaults to `false`. The host role-manager
+    /// (`prudent-netmgr`) owns this value: it flips the flag + restarts
+    /// the daemon when the uplink comes/goes. The daemon never probes
+    /// interfaces itself (L26).
+    #[serde(default)]
+    gateway: bool,
+
+    /// Topology 2 (`hardware/DESIGN.md` M1): enable mDNS neighbor
+    /// discovery + advertise over the single-hop 802.11s segment so 3+
+    /// nodes self-peer with their radio-adjacent neighbors (Prudent tree
+    /// routing carries multi-hop from there). Defaults to `false` — the
+    /// static bootstrap list alone still works; deployments that want
+    /// zero-config self-assembly opt in. The mDNS browse is a no-op
+    /// under `madsim` (no real multicast), so this never affects the
+    /// determinism lane.
+    #[serde(default)]
+    mdns: bool,
+
+    /// M5 (scoped federation adverts): the peer-network prefixes this
+    /// node can reach across a federation boundary, as
+    /// `"<ipv6-address>/<prefix-len>"` strings (e.g. `"fd99:aabb::/32"`).
+    /// Defaults to empty — no federated reach. Same ownership as
+    /// `gateway`: the host role-manager writes the value and SIGHUPs
+    /// the daemon; the daemon never probes interfaces (L26). Parsed
+    /// strictly-canonically at validate time (host bits below the
+    /// prefix length are rejected, not masked — L2), capped at
+    /// `MAX_FEDERATED_PREFIXES` (L7, matching the advert decode cap),
+    /// and bounded to RFC 4193 ULA space (`fc00::/7`) per ADR-0082 —
+    /// federation routing only ever matches ULA destinations, so a
+    /// non-ULA entry would be a silently-inert advert.
+    #[serde(default, deserialize_with = "de_capped_federated_prefixes")]
+    federated_prefixes: Vec<String>,
 }
 
 /// Validated daemon config — every field has a concrete value (defaults
@@ -149,8 +226,26 @@ pub struct DaemonConfig {
     pub site_root_pubkey_path: PathBuf,
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
+    /// Optional seeded admission snapshot (M4.1, ADR-0080) — the daemon's
+    /// functional-verifier provisioning source. Set from the raw config's
+    /// `admission_snapshot_path` TOML key.
+    pub admission_snapshot_path: Option<PathBuf>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
+    /// ADR-0077: internet-gateway role — `true` when this node holds a
+    /// live uplink and egresses non-member destinations for the mesh.
+    /// The host role-manager owns the value (flips it + restarts the
+    /// daemon); the daemon never probes interfaces (L26).
+    pub gateway: bool,
+    /// Topology 2 (M1): enable mDNS neighbor discovery + advertise so
+    /// nodes self-peer with their radio-adjacent neighbors. Default false.
+    pub mdns: bool,
+    /// M5: the peer-network prefixes this node advertises it can reach
+    /// across a federation boundary — parsed, canonical, and within
+    /// the `MAX_FEDERATED_PREFIXES` cap. Empty = no federated reach.
+    /// The host role-manager owns the value (edits the config +
+    /// SIGHUPs), same as `gateway`.
+    pub federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
 }
 
 impl DaemonConfigRaw {
@@ -171,16 +266,67 @@ impl DaemonConfigRaw {
             .stats_socket
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STATS_SOCKET));
 
+        // M5.1c: parse each federated-prefix string strictly. The vec
+        // cap fired at the serde boundary; per-entry syntax + canonical
+        // validation happens here so `check-config` reports the exact
+        // offending entry.
+        let mut federated_prefixes = Vec::with_capacity(self.federated_prefixes.len());
+        for (index, entry) in self.federated_prefixes.iter().enumerate() {
+            federated_prefixes.push(parse_federated_prefix(index, entry)?);
+        }
+
         Ok(DaemonConfig {
             listen,
             keys_dir,
             site_root_pubkey_path: self.site_root_pubkey_path,
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
+            admission_snapshot_path: self.admission_snapshot_path,
             stats_socket,
             data_plane: self.data_plane,
+            gateway: self.gateway,
+            mdns: self.mdns,
+            federated_prefixes,
         })
     }
+}
+
+/// M5.1c: parse one `"<ipv6-address>/<prefix-len>"` config entry into a
+/// canonical [`prudent_core::address::Ipv6Prefix`]. Strict on both
+/// halves: the address must parse as IPv6, the length must be a base-10
+/// integer ≤ 128, and host bits below the length must be zero
+/// (rejected, never masked — L2 one-spelling-per-route).
+fn parse_federated_prefix(
+    index: usize,
+    entry: &str,
+) -> Result<prudent_core::address::Ipv6Prefix, ConfigError> {
+    let syntax_err = || ConfigError::FederatedPrefixSyntax {
+        index,
+        entry: entry.to_string(),
+    };
+    let (addr_str, len_str) = entry.split_once('/').ok_or_else(syntax_err)?;
+    let addr: std::net::Ipv6Addr = addr_str.parse().map_err(|_| syntax_err())?;
+    let len: u8 = len_str.parse().map_err(|_| syntax_err())?;
+    let prefix = prudent_core::address::Ipv6Prefix::new(addr.octets(), len).map_err(|source| {
+        ConfigError::FederatedPrefix {
+            index,
+            entry: entry.to_string(),
+            source,
+        }
+    })?;
+    // ADR-0082: federation routing is bounded to ULA space (fc00::/7).
+    // The whole prefix must sit inside it: len ≥ 7 AND the base address
+    // is ULA. (A shorter prefix — e.g. ::/0 — spans non-ULA space and
+    // would still only ever match ULA destinations; rejecting it keeps
+    // the config an honest statement of what the node can carry.)
+    if len < 7 || !prudent_core::address::Ipv6Address::new(*prefix.prefix_bytes()).is_unique_local()
+    {
+        return Err(ConfigError::FederatedPrefixNotUla {
+            index,
+            entry: entry.to_string(),
+        });
+    }
+    Ok(prefix)
 }
 
 // ----- L7-capped deserializers -------------------------------------------
@@ -253,6 +399,36 @@ where
         out.push(PathBuf::from(s));
     }
     Ok(out)
+}
+
+/// M5.1c: L7-capped deserializer for the `federated_prefixes` string
+/// array — array length capped at the same
+/// [`prudent_core::routing::MAX_FEDERATED_PREFIXES`] the advert decoder
+/// enforces (produce-side parity), each entry capped at
+/// [`MAX_FEDERATED_PREFIX_STR_BYTES`]. Semantic parsing (syntax +
+/// canonical form) happens in `validate` so errors carry the entry
+/// index.
+fn de_capped_federated_prefixes<'de, D>(de: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use prudent_core::routing::MAX_FEDERATED_PREFIXES;
+    let v: Vec<String> = Vec::deserialize(de)?;
+    if v.len() > MAX_FEDERATED_PREFIXES {
+        return Err(serde::de::Error::custom(format!(
+            "federated_prefixes vec exceeds cap: {} > {MAX_FEDERATED_PREFIXES}",
+            v.len()
+        )));
+    }
+    for s in &v {
+        if s.len() > MAX_FEDERATED_PREFIX_STR_BYTES {
+            return Err(serde::de::Error::custom(format!(
+                "federated_prefixes entry exceeds cap: {} > {MAX_FEDERATED_PREFIX_STR_BYTES}",
+                s.len()
+            )));
+        }
+    }
+    Ok(v)
 }
 
 // ----- Public API --------------------------------------------------------
@@ -433,6 +609,147 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    // --- federated_prefixes (M5.1c) -----------------------------------
+
+    #[test]
+    fn federated_prefixes_default_empty() {
+        let cfg = parse_config_str(MINIMAL).expect("parse minimal");
+        assert!(cfg.federated_prefixes.is_empty());
+    }
+
+    #[test]
+    fn federated_prefixes_parse_canonical_entries() {
+        // Both ULA halves (fd.. locally-assigned, fc.. reserved) parse;
+        // fc00::/7 itself — the widest legal claim (ADR-0082) — parses.
+        let s = r#"
+            site_root_pubkey_path = "/x/site.cbor"
+            bootstrap_list_path   = "/x/bootstrap.cbor"
+            member_vc_paths       = ["/x/v.cbor"]
+            federated_prefixes    = ["fd99:aabb::/32", "fc12::/16", "fc00::/7"]
+        "#;
+        let cfg = parse_config_str(s).expect("parse");
+        assert_eq!(cfg.federated_prefixes.len(), 3);
+        assert_eq!(cfg.federated_prefixes[0].prefix_len(), 32);
+        assert_eq!(
+            &cfg.federated_prefixes[0].prefix_bytes()[..4],
+            &[0xfd, 0x99, 0xaa, 0xbb]
+        );
+        assert_eq!(cfg.federated_prefixes[1].prefix_len(), 16);
+        assert_eq!(cfg.federated_prefixes[1].prefix_bytes()[0], 0xfc);
+        assert_eq!(cfg.federated_prefixes[2].prefix_len(), 7);
+    }
+
+    /// ADR-0082: a non-ULA `federated_prefixes` entry is rejected at
+    /// config time — federation routing is ULA-bounded, so a non-ULA
+    /// prefix would be advertised but never matched (a silent no-op the
+    /// operator must hear about, L11).
+    #[test]
+    fn federated_prefix_outside_ula_space_is_rejected() {
+        for bad in [
+            "0200::/7",      // Yggdrasil — out of v1 scope per ADR-0082
+            "2001:db8::/32", // global unicast
+            "::/0",          // spans everything — not an honest ULA claim
+            "64:ff9b::/96",  // the NAT64 well-known prefix
+        ] {
+            let s = format!(
+                r#"
+                    site_root_pubkey_path = "/x/site.cbor"
+                    bootstrap_list_path   = "/x/bootstrap.cbor"
+                    member_vc_paths       = ["/x/v.cbor"]
+                    federated_prefixes    = ["{bad}"]
+                "#
+            );
+            let err = parse_config_str(&s).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::FederatedPrefixNotUla { index: 0, .. }),
+                "entry {bad:?}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn federated_prefix_non_canonical_is_rejected_not_masked() {
+        // L2: host bits below the prefix length are an operator error,
+        // not an alias — `fd99:aabb::1/32` must fail, loudly, with the
+        // offending entry named.
+        let s = r#"
+            site_root_pubkey_path = "/x/site.cbor"
+            bootstrap_list_path   = "/x/bootstrap.cbor"
+            member_vc_paths       = ["/x/v.cbor"]
+            federated_prefixes    = ["fd99:aabb::1/32"]
+        "#;
+        let err = parse_config_str(s).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::FederatedPrefix { index: 0, .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn federated_prefix_bad_syntax_is_rejected() {
+        for bad in [
+            "fd99:aabb::",     // missing /len
+            "fd99:aabb::/",    // empty len
+            "fd99:aabb::/32x", // trailing junk in len
+            "not-an-addr/32",  // unparseable address
+            "fd99:aabb::/129", // len > 128 (parses as u8 → InvalidPrefixLen)
+        ] {
+            let s = format!(
+                r#"
+                    site_root_pubkey_path = "/x/site.cbor"
+                    bootstrap_list_path   = "/x/bootstrap.cbor"
+                    member_vc_paths       = ["/x/v.cbor"]
+                    federated_prefixes    = ["{bad}"]
+                "#
+            );
+            let err = parse_config_str(&s).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::FederatedPrefixSyntax { .. } | ConfigError::FederatedPrefix { .. }
+                ),
+                "entry {bad:?}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn federated_prefixes_cap_enforced() {
+        use prudent_core::routing::MAX_FEDERATED_PREFIXES;
+        let mut entries = Vec::with_capacity(MAX_FEDERATED_PREFIXES + 1);
+        for i in 0..=MAX_FEDERATED_PREFIXES {
+            // Distinct canonical /32 prefixes.
+            entries.push(format!("\"fd99:{i:x}::/32\""));
+        }
+        let s = format!(
+            r#"
+                site_root_pubkey_path = "/x/site.cbor"
+                bootstrap_list_path   = "/x/bootstrap.cbor"
+                member_vc_paths       = ["/x/v.cbor"]
+                federated_prefixes    = [{}]
+            "#,
+            entries.join(",")
+        );
+        let err = parse_config_str(&s).unwrap_err();
+        // The serde-boundary cap fires during decode → Toml wrapper.
+        assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn federated_prefix_entry_string_cap_enforced() {
+        let runaway = "a".repeat(MAX_FEDERATED_PREFIX_STR_BYTES + 1);
+        let s = format!(
+            r#"
+                site_root_pubkey_path = "/x/site.cbor"
+                bootstrap_list_path   = "/x/bootstrap.cbor"
+                member_vc_paths       = ["/x/v.cbor"]
+                federated_prefixes    = ["{runaway}"]
+            "#
+        );
+        let err = parse_config_str(&s).unwrap_err();
+        assert!(matches!(err, ConfigError::Toml(_)), "got {err:?}");
     }
 
     #[test]

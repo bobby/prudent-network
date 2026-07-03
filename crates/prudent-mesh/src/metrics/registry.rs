@@ -45,7 +45,8 @@ pub enum RootAnnouncementRejectionKind {
 /// leading-byte tags in [`prudent_core::routing::framing`]
 /// (ADR-0048): `0x01` RootAnnouncement / `0x02` PeerAdvertisement /
 /// `0x03` Data / `0x04` RevocationMutation (Phase 3B, ADR-0060) /
-/// `0x05` AemPinSketch / `0x06` AemNegentropy (Phase 3F, ADR-0066).
+/// `0x05` AemPinSketch / `0x06` AemNegentropy (Phase 3F, ADR-0066) /
+/// `0x07` Group (ADR-0078).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     RootAnnouncement,
@@ -57,6 +58,8 @@ pub enum FrameKind {
     AemPinSketch,
     /// Phase 3F (ADR-0066): AEM Negentropy v1 reconciliation frame.
     AemNegentropy,
+    /// ADR-0078: MLS-keyed group-channel frame.
+    Group,
 }
 
 /// Operator-metrics registry for `prudent-mesh`.
@@ -98,6 +101,33 @@ pub struct MeshMetrics {
 
     // PeerAdvertisement + peer-table counters.
     peer_advertisements_emitted: AtomicU64,
+    /// ADR-0083: the subset of `peer_advertisements_emitted` triggered
+    /// by a content change (gateway flag, federated prefixes, tree
+    /// position, neighbor count, GID) rather than the steady-state
+    /// `advert_interval` deadline. Steady state this stays near-flat;
+    /// sustained growth means churn (or a flapping host role-manager).
+    peer_advertisements_expedited: AtomicU64,
+    /// ADR-0083 (L11): expedited (content-change) PeerAdvertisement
+    /// emissions suppressed by the `MIN_EXPEDITED_ADVERT_INTERVAL_MS`
+    /// floor. Steady state this stays flat; sustained growth means a
+    /// flapping input (host role-manager toggling `is_gateway`, a lossy
+    /// link oscillating `neighbor_count`) that the floor is bounding.
+    peer_advertisement_expedited_rate_limited: AtomicU64,
+    /// ADR-0083: cached RootAnnouncement envelopes replayed (targeted)
+    /// to a newly-registered direct peer so join convergence does not
+    /// wait out `root_refresh_interval`.
+    root_announcements_replayed: AtomicU64,
+    /// ADR-0083 (L11/L28): join-replays skipped because no envelope was
+    /// cached yet — normal at boot. Dedicated counter (disjoint from the
+    /// stale case) so this benign boot noise never masks the degraded
+    /// `root_announcement_replay_skipped_stale` signal.
+    root_announcement_replay_skipped_no_cache: AtomicU64,
+    /// ADR-0083 (L11/L28): join-replays skipped because the cached
+    /// envelope was past ROOT_TIMEOUT_MS (this node's freshness window)
+    /// — a real degraded condition (the cache names a possibly-dead
+    /// root and is not refreshing). Kept separate from the no-cache boot
+    /// case so an operator can alert on it directly.
+    root_announcement_replay_skipped_stale: AtomicU64,
     peer_advertisements_accepted: AtomicU64,
     peer_table_inserted: AtomicU64,
     peer_table_refreshed: AtomicU64,
@@ -122,6 +152,93 @@ pub struct MeshMetrics {
     /// should suspect spanning-tree health (placeholder
     /// `self_tree_coord`, churn, or partition).
     forwarding_snake_fallback: AtomicU64,
+
+    // Internet-gateway counters (ADR-0077). Each decision / failure
+    // mode gets its own dedicated counter (L11 / L28) — no differential
+    // or absence-of-increment signals.
+    /// `PeerAdvertisement`s this node emitted carrying `is_gateway =
+    /// true`. Lets an operator confirm the host role-manager actually
+    /// flipped the gateway flag when it claimed an uplink.
+    gateway_advertised: AtomicU64,
+    /// Forwarding decisions that selected a gateway next-hop for a
+    /// non-member (internet) destination — i.e. this node is a client
+    /// routing toward someone else's uplink.
+    gateway_selected: AtomicU64,
+    /// Non-member packets this node (a gateway) handed to its own
+    /// kernel for NAT egress (`NextHopDecision::Egress`).
+    gateway_egress: AtomicU64,
+    /// Non-member packets dropped because no gateway is known and this
+    /// node is not itself a gateway. Distinct from the generic
+    /// `forwarding_drop` so operators can tell "no route to a member"
+    /// from "no gateway for the internet".
+    gateway_no_gateway_known_drop: AtomicU64,
+    /// Packets dropped because their destination is inside this mesh's
+    /// own `fd[GID]::/48` ULA but we hold no route to it (a multi-hop or
+    /// currently-unreachable member). Distinct from the gateway drops:
+    /// these are in-mesh destinations that MUST NOT be egressed toward
+    /// the internet uplink (ADR-0077; would otherwise leak the ULA and
+    /// silently mis-deliver).
+    mesh_no_route_drop: AtomicU64,
+    /// Packets dropped because their IPv6 hop limit reached 0/1 on a
+    /// Forward decision — the universal routing-loop backstop (ADR-0077
+    /// loop guard 2).
+    hop_limit_exceeded: AtomicU64,
+    /// Gateway claims downgraded to `false` because the peer's VC
+    /// `ScopeSet` lacked `mesh.gateway` (admission-trust path). The
+    /// peer is NOT disconnected — this is a policy event.
+    gateway_claim_unauthorized: AtomicU64,
+    /// Times the running daemon applied a gateway-role change via SIGHUP
+    /// hot-reload (ADR-0077) — the host role-manager flipped `gateway` in
+    /// the config and signalled the daemon, which swapped the live flag
+    /// (next-hop table + advertised `is_gateway`) with NO process restart
+    /// and NO QUIC teardown. Counts only actual transitions (a no-op
+    /// reload to the same value does not increment).
+    gateway_reload_applied: AtomicU64,
+
+    // Federation counters (M5, scoped federation adverts). Mirror of
+    // the internet-gateway set above, per decision / failure mode
+    // (L11 / L28).
+    /// `PeerAdvertisement`s this node emitted carrying a non-empty
+    /// `federated_prefixes`. Lets an operator confirm the host
+    /// role-manager actually supplied the federation prefixes.
+    federation_advertised: AtomicU64,
+    /// Forwarding decisions that routed a federated (prefix-matched)
+    /// destination toward a peer carrier — this node is a client of
+    /// someone else's federation link.
+    federation_selected: AtomicU64,
+    /// Federated packets this node (a carrier) handed to its own
+    /// kernel for the federated interface
+    /// (`NextHopDecision::FederationEgress`). Distinct from
+    /// `gateway_egress` (internet NAT egress).
+    federation_egress: AtomicU64,
+    /// Federated (prefix-matched) packets dropped because no
+    /// advertising carrier is reachable over a live link. Distinct
+    /// from `gateway_no_gateway_known_drop`: a federated destination
+    /// never falls back to the internet gateway (a peer-network ULA is
+    /// not internet-routable and must not leak toward the uplink).
+    federation_no_carrier_drop: AtomicU64,
+    /// ADR-0082: ULA-space (`fc00::/7`) packets dropped because NO
+    /// federated prefix — self's or any peer's — covers them at all.
+    /// Distinct from `federation_no_carrier_drop` (a covering carrier
+    /// is advertised but its link is down) and from
+    /// `mesh_no_route_drop` (this mesh's own `fd[GID]::/48`). A ULA is
+    /// never internet-routable, so these MUST drop rather than egress
+    /// toward the uplink; the typical source is a
+    /// `FED_REMOTE_PREFIXES`-steered destination whose carrier
+    /// withdrew its advert.
+    ula_no_route_drop: AtomicU64,
+    /// `federated_prefixes` claims cleared because the peer's VC
+    /// `ScopeSet` lacked `mesh.federation` (admission-trust path). The
+    /// peer is NOT disconnected — this is a policy event.
+    federation_claim_unauthorized: AtomicU64,
+    /// Times the running daemon applied a federated-prefix change via
+    /// SIGHUP hot-reload (M5.1c) — the federation mirror of
+    /// `gateway_reload_applied`: the host role-manager edited
+    /// `federated_prefixes` in the config and signalled the daemon,
+    /// which swapped the live set (next-hop table + advertised claim)
+    /// with NO process restart and NO QUIC teardown. Counts only actual
+    /// changes (a no-op reload to the same set does not increment).
+    federation_reload_applied: AtomicU64,
 
     // Tick counters.
     /// Every timer-task iteration, regardless of election outcome.
@@ -188,6 +305,17 @@ pub struct MeshMetrics {
     /// PROTOCOLS revocation budget).
     peer_revocation_evicted: AtomicU64,
 
+    /// M4.2b (L28 / `feedback_dedicated_failure_counters`): the
+    /// `revocation_poll_loop` failed to advance mid-session revocation
+    /// enforcement on a tick — either `RevocationPoller::tick` returned
+    /// an error (an un-fetchable / tamper-failing status bucket), a
+    /// `register_member` call was rejected (poller caps), or the
+    /// `admitted_members` lock was poisoned. Each is a silent-drop path
+    /// that would otherwise halt eviction with no operator signal: a
+    /// persistently-nonzero rate here means connected-but-revoked peers
+    /// are no longer being evicted. A healthy daemon holds this at 0.
+    revocation_poll_failed: AtomicU64,
+
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
     /// cert passed the L15 binding + delegation-signature check AND
@@ -233,6 +361,12 @@ pub struct MeshMetrics {
     inter_peer_frame_aem_negentropy_received: AtomicU64,
     /// Outbound AEM Negentropy v1 frames (Phase 3F, ADR-0066).
     inter_peer_frame_aem_negentropy_sent: AtomicU64,
+    /// Inbound `GroupFrame` frames that decoded at the framing layer
+    /// (ADR-0078). The inner dCBOR/MLS decode outcome is counted
+    /// separately by the group-channel module.
+    inter_peer_frame_group_received: AtomicU64,
+    /// Outbound `GroupFrame` frames (ADR-0078).
+    inter_peer_frame_group_sent: AtomicU64,
     /// L11 / L28 (ADR-0070 review followup): per-kind send-failure
     /// counters. Increment exactly once per `PeerDelivery::send_frame`
     /// error return (UnknownPeer / Backpressure / TransportSpecific).
@@ -246,6 +380,62 @@ pub struct MeshMetrics {
     inter_peer_frame_revocation_mutation_send_failed: AtomicU64,
     inter_peer_frame_aem_pinsketch_send_failed: AtomicU64,
     inter_peer_frame_aem_negentropy_send_failed: AtomicU64,
+    inter_peer_frame_group_send_failed: AtomicU64,
+    /// L11 / L28: inbound `GroupFrame` frames that decoded at the framing
+    /// layer (so `inter_peer_frame_group_received` was bumped) but were then
+    /// dropped by the runner without being handed to the group engine —
+    /// currently every inbound group frame, until the MLS group engine +
+    /// payload IPC land in M3.3 (ADR-0078 §1/§2). A dedicated drop counter so
+    /// the discard is visible as a drop rather than inferred from
+    /// `group_received` having no downstream effect.
+    inter_peer_frame_group_unhandled: AtomicU64,
+    /// M3.4c/d (ADR-0078 §1/§2): daemon group-engine inbound outcomes. Each
+    /// received `GroupFrame` handed to the group task resolves to exactly one
+    /// of these (L11/L28 — the discard/deliver outcome is an explicit counter,
+    /// never inferred from `group_received` minus the others).
+    ///
+    /// An application payload decrypted for a group this node hosts and
+    /// forwarded to the local consumer seam (the cot-gateway IPC).
+    group_payload_delivered: AtomicU64,
+    /// An inbound Commit advanced this node's epoch for a group it hosts.
+    group_membership_applied: AtomicU64,
+    /// An inbound Commit **removed this node** from a group it hosted; the
+    /// session was discarded (ADR-0078 §4 receiver-side eviction). Distinct
+    /// from `group_membership_applied` (a roster change this node survives) so
+    /// self-eviction is visible and not conflated with routine churn.
+    group_evicted: AtomicU64,
+    /// An inbound Welcome admitted this node to a new group.
+    group_joined: AtomicU64,
+    /// An inbound frame targeted a group this node does not host (dropped in the
+    /// v0 broadcast-to-direct-peers delivery model; the tree-replication scaling
+    /// form would relay it — ADR-0078 §2). Also covers a broadcast Welcome not
+    /// addressed to this node (benign fan-out churn), so it is not miscounted as
+    /// a route failure.
+    group_inbound_not_member: AtomicU64,
+    /// An inbound control frame MLS accepted but with no membership effect this
+    /// node acts on — a duplicate Welcome for a group already joined, a bare
+    /// Proposal, or a GroupInfo. Accept-and-ignore, counted so the outcome is
+    /// explicit (the "exactly one counter per outcome" invariant, L11/L28)
+    /// rather than an invisible trace-only path.
+    group_ignored: AtomicU64,
+    /// `route_inbound` (or the envelope decode preceding it) returned an error —
+    /// a malformed frame, an AAD/sender-identity mismatch, or an MLS processing
+    /// failure. The discriminated cause is in the `tracing::warn!` payload.
+    /// Benign broadcast churn (a Welcome not for us, post-eviction traffic to a
+    /// dropped session) is NOT counted here — it resolves to
+    /// `group_inbound_not_member` — so this counter stays an attack/corruption
+    /// signal (L28).
+    group_route_failed: AtomicU64,
+    /// An application payload was decrypted but the local consumer seam was full
+    /// (backpressure), so the payload was dropped. A dedicated drop counter so
+    /// the loss is visible rather than inferred (L28).
+    group_payload_seam_dropped: AtomicU64,
+    /// An application payload was decrypted but the local consumer seam was
+    /// **closed** (the consumer — the cot-gateway IPC — is gone), so the payload
+    /// was dropped. Distinct from `group_payload_seam_dropped` (transient
+    /// backpressure) so a permanent consumer-loss condition is not misread as
+    /// backpressure (L11/L28).
+    group_payload_seam_closed: AtomicU64,
     /// Inbound datagrams that failed `decode_frame` for a reason
     /// OTHER than `UnknownTag` (Empty, BodyTooLarge,
     /// DataFrameTooShort). One bucket because the three are equally
@@ -476,6 +666,13 @@ pub struct MeshMetrics {
     /// a stale bootstrap list or a network-side reachability
     /// problem.
     production_bootstrap_connect_failures: AtomicU64,
+    /// Peers learned at runtime by mDNS neighbor discovery (Topology 2,
+    /// `hardware/DESIGN.md` M1) and merged into `bootstrap_loop`'s
+    /// eligible set. Bumped once per newly-learned peer-or-address
+    /// (not per browse event). L11: lets an operator confirm
+    /// self-assembly is finding neighbors, distinct from how many then
+    /// connect (`production_peer_connected_total`).
+    production_bootstrap_discovered: AtomicU64,
     /// 3-D.3c.3: post-handshake VC negotiation failed because the
     /// **remote peer** rejected our VC presentation
     /// (`TrustError::PeerRejected { reason }`). The remote ran its
@@ -671,6 +868,40 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// ADR-0083: content-change-triggered (expedited) advert emission.
+    pub fn inc_peer_advertisement_expedited(&self) {
+        self.peer_advertisements_expedited
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (L11): expedited advert suppressed by the
+    /// `MIN_EXPEDITED_ADVERT_INTERVAL_MS` flood floor.
+    pub fn inc_peer_advertisement_expedited_rate_limited(&self) {
+        self.peer_advertisement_expedited_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083: cached RootAnnouncement replayed to a joining peer.
+    pub fn inc_root_announcement_replayed(&self) {
+        self.root_announcements_replayed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (L11/L28): join-replay skipped — no envelope cached yet
+    /// (normal at boot).
+    pub fn inc_root_announcement_replay_skipped_no_cache(&self) {
+        self.root_announcement_replay_skipped_no_cache
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (L11/L28): join-replay skipped — cached envelope past
+    /// ROOT_TIMEOUT_MS (degraded: possibly-dead root, cache not
+    /// refreshing).
+    pub fn inc_root_announcement_replay_skipped_stale(&self) {
+        self.root_announcement_replay_skipped_stale
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_peer_advertisement_accepted(&self) {
         self.peer_advertisements_accepted
             .fetch_add(1, Ordering::Relaxed);
@@ -712,6 +943,62 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    // --- internet gateway (ADR-0077) ---------------------------------
+
+    pub fn inc_gateway_advertised(&self) {
+        self.gateway_advertised.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_selected(&self) {
+        self.gateway_selected.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_egress(&self) {
+        self.gateway_egress.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_no_gateway_known_drop(&self) {
+        self.gateway_no_gateway_known_drop
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_mesh_no_route_drop(&self) {
+        self.mesh_no_route_drop.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_hop_limit_exceeded(&self) {
+        self.hop_limit_exceeded.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_claim_unauthorized(&self) {
+        self.gateway_claim_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_gateway_reload_applied(&self) {
+        self.gateway_reload_applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    // --- federation (M5, scoped federation adverts) -------------------
+
+    pub fn inc_federation_advertised(&self) {
+        self.federation_advertised.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_selected(&self) {
+        self.federation_selected.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_egress(&self) {
+        self.federation_egress.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_no_carrier_drop(&self) {
+        self.federation_no_carrier_drop
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_ula_no_route_drop(&self) {
+        self.ula_no_route_drop.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_claim_unauthorized(&self) {
+        self.federation_claim_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_federation_reload_applied(&self) {
+        self.federation_reload_applied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     // --- ticks --------------------------------------------------------
 
     pub fn inc_tick_elapsed(&self) {
@@ -749,6 +1036,13 @@ impl MeshMetrics {
     /// eviction).
     pub fn inc_peer_revocation_evicted(&self) {
         self.peer_revocation_evicted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// M4.2b (L28): bump once per `revocation_poll_loop` tick that could
+    /// not advance revocation enforcement (tick error, `register_member`
+    /// rejection, or a poisoned `admitted_members` lock).
+    pub fn inc_revocation_poll_failed(&self) {
+        self.revocation_poll_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
@@ -798,6 +1092,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
+            FrameKind::Group => &self.inter_peer_frame_group_received,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -810,6 +1105,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
+            FrameKind::Group => &self.inter_peer_frame_group_sent,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -827,8 +1123,49 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
+            FrameKind::Group => &self.inter_peer_frame_group_send_failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// L11 / L28: bump once per inbound `GroupFrame` the runner accepts at
+    /// the framing layer but drops without handing to the group engine
+    /// (M3.1 wire-plumbing stage; the engine + payload IPC land in M3.3).
+    pub fn inc_inter_peer_frame_group_unhandled(&self) {
+        self.inter_peer_frame_group_unhandled
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_group_payload_delivered(&self) {
+        self.group_payload_delivered.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_membership_applied(&self) {
+        self.group_membership_applied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_evicted(&self) {
+        self.group_evicted.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_joined(&self) {
+        self.group_joined.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_inbound_not_member(&self) {
+        self.group_inbound_not_member
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_ignored(&self) {
+        self.group_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_route_failed(&self) {
+        self.group_route_failed.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_payload_seam_dropped(&self) {
+        self.group_payload_seam_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_group_payload_seam_closed(&self) {
+        self.group_payload_seam_closed
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_quic_endpoint_rebind(&self) {
@@ -926,11 +1263,74 @@ impl MeshMetrics {
     pub fn forwarding_snake_fallback_total(&self) -> u64 {
         self.forwarding_snake_fallback.load(Ordering::Relaxed)
     }
+    pub fn gateway_advertised_total(&self) -> u64 {
+        self.gateway_advertised.load(Ordering::Relaxed)
+    }
+    pub fn gateway_selected_total(&self) -> u64 {
+        self.gateway_selected.load(Ordering::Relaxed)
+    }
+    pub fn gateway_egress_total(&self) -> u64 {
+        self.gateway_egress.load(Ordering::Relaxed)
+    }
+    pub fn gateway_no_gateway_known_drop_total(&self) -> u64 {
+        self.gateway_no_gateway_known_drop.load(Ordering::Relaxed)
+    }
+    pub fn mesh_no_route_drop_total(&self) -> u64 {
+        self.mesh_no_route_drop.load(Ordering::Relaxed)
+    }
+    pub fn hop_limit_exceeded_total(&self) -> u64 {
+        self.hop_limit_exceeded.load(Ordering::Relaxed)
+    }
+    pub fn gateway_claim_unauthorized_total(&self) -> u64 {
+        self.gateway_claim_unauthorized.load(Ordering::Relaxed)
+    }
+    pub fn gateway_reload_applied_total(&self) -> u64 {
+        self.gateway_reload_applied.load(Ordering::Relaxed)
+    }
+    pub fn federation_advertised_total(&self) -> u64 {
+        self.federation_advertised.load(Ordering::Relaxed)
+    }
+    pub fn federation_selected_total(&self) -> u64 {
+        self.federation_selected.load(Ordering::Relaxed)
+    }
+    pub fn federation_egress_total(&self) -> u64 {
+        self.federation_egress.load(Ordering::Relaxed)
+    }
+    pub fn federation_no_carrier_drop_total(&self) -> u64 {
+        self.federation_no_carrier_drop.load(Ordering::Relaxed)
+    }
+    pub fn ula_no_route_drop_total(&self) -> u64 {
+        self.ula_no_route_drop.load(Ordering::Relaxed)
+    }
+    pub fn federation_claim_unauthorized_total(&self) -> u64 {
+        self.federation_claim_unauthorized.load(Ordering::Relaxed)
+    }
+    pub fn federation_reload_applied_total(&self) -> u64 {
+        self.federation_reload_applied.load(Ordering::Relaxed)
+    }
     pub fn peer_advertisements_accepted_total(&self) -> u64 {
         self.peer_advertisements_accepted.load(Ordering::Relaxed)
     }
     pub fn peer_advertisements_emitted_total(&self) -> u64 {
         self.peer_advertisements_emitted.load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisements_expedited_total(&self) -> u64 {
+        self.peer_advertisements_expedited.load(Ordering::Relaxed)
+    }
+    pub fn peer_advertisement_expedited_rate_limited_total(&self) -> u64 {
+        self.peer_advertisement_expedited_rate_limited
+            .load(Ordering::Relaxed)
+    }
+    pub fn root_announcements_replayed_total(&self) -> u64 {
+        self.root_announcements_replayed.load(Ordering::Relaxed)
+    }
+    pub fn root_announcement_replay_skipped_no_cache_total(&self) -> u64 {
+        self.root_announcement_replay_skipped_no_cache
+            .load(Ordering::Relaxed)
+    }
+    pub fn root_announcement_replay_skipped_stale_total(&self) -> u64 {
+        self.root_announcement_replay_skipped_stale
+            .load(Ordering::Relaxed)
     }
     pub fn peer_table_full_refused_total(&self) -> u64 {
         self.peer_table_full_refused.load(Ordering::Relaxed)
@@ -1000,6 +1400,11 @@ impl MeshMetrics {
     pub fn peer_revocation_evicted_total(&self) -> u64 {
         self.peer_revocation_evicted.load(Ordering::Relaxed)
     }
+    /// M4.2b (L28): cumulative `revocation_poll_loop` ticks that failed
+    /// to advance revocation enforcement.
+    pub fn revocation_poll_failed_total(&self) -> u64 {
+        self.revocation_poll_failed.load(Ordering::Relaxed)
+    }
     /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls.
     pub fn aem_peer_disconnected_total(&self) -> u64 {
         self.aem_peer_disconnected.load(Ordering::Relaxed)
@@ -1038,6 +1443,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_received,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_received,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_received,
+            FrameKind::Group => &self.inter_peer_frame_group_received,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -1049,6 +1455,7 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_sent,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_sent,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_sent,
+            FrameKind::Group => &self.inter_peer_frame_group_sent,
         };
         counter.load(Ordering::Relaxed)
     }
@@ -1060,8 +1467,40 @@ impl MeshMetrics {
             FrameKind::RevocationMutation => &self.inter_peer_frame_revocation_mutation_send_failed,
             FrameKind::AemPinSketch => &self.inter_peer_frame_aem_pinsketch_send_failed,
             FrameKind::AemNegentropy => &self.inter_peer_frame_aem_negentropy_send_failed,
+            FrameKind::Group => &self.inter_peer_frame_group_send_failed,
         };
         counter.load(Ordering::Relaxed)
+    }
+    pub fn inter_peer_frame_group_unhandled_total(&self) -> u64 {
+        self.inter_peer_frame_group_unhandled
+            .load(Ordering::Relaxed)
+    }
+    pub fn group_payload_delivered_total(&self) -> u64 {
+        self.group_payload_delivered.load(Ordering::Relaxed)
+    }
+    pub fn group_membership_applied_total(&self) -> u64 {
+        self.group_membership_applied.load(Ordering::Relaxed)
+    }
+    pub fn group_evicted_total(&self) -> u64 {
+        self.group_evicted.load(Ordering::Relaxed)
+    }
+    pub fn group_joined_total(&self) -> u64 {
+        self.group_joined.load(Ordering::Relaxed)
+    }
+    pub fn group_inbound_not_member_total(&self) -> u64 {
+        self.group_inbound_not_member.load(Ordering::Relaxed)
+    }
+    pub fn group_ignored_total(&self) -> u64 {
+        self.group_ignored.load(Ordering::Relaxed)
+    }
+    pub fn group_route_failed_total(&self) -> u64 {
+        self.group_route_failed.load(Ordering::Relaxed)
+    }
+    pub fn group_payload_seam_dropped_total(&self) -> u64 {
+        self.group_payload_seam_dropped.load(Ordering::Relaxed)
+    }
+    pub fn group_payload_seam_closed_total(&self) -> u64 {
+        self.group_payload_seam_closed.load(Ordering::Relaxed)
     }
     pub fn quic_endpoint_rebinds_total(&self) -> u64 {
         self.quic_endpoint_rebinds.load(Ordering::Relaxed)
@@ -1277,6 +1716,14 @@ impl MeshMetrics {
     pub fn production_bootstrap_connect_failures_total(&self) -> u64 {
         self.production_bootstrap_connect_failures
             .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_production_bootstrap_discovered(&self) {
+        self.production_bootstrap_discovered
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_bootstrap_discovered_total(&self) -> u64 {
+        self.production_bootstrap_discovered.load(Ordering::Relaxed)
     }
 
     pub fn inc_production_vc_negotiation_peer_rejected(&self) {

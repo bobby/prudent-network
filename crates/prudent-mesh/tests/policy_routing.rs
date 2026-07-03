@@ -57,6 +57,7 @@ fn nonce_factory(
         NonceMaterial {
             epoch_id,
             aem_jitter_ms: 0,
+            advert_jitter_ms: 0,
         }
     })
 }
@@ -78,6 +79,10 @@ fn spawn_node(
     let keyset_bytes: KeySetBytes = (&typed).into();
     let runner_cfg = RunnerConfig {
         tick_interval: Duration::from_millis(20),
+        // ADR-0083: this test predates the cadence decoupling —
+        // keep its historical per-tick advert + root-refresh cadence.
+        advert_interval: Duration::from_millis(20),
+        root_refresh_interval: Duration::from_millis(20),
         clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
         mint_nonce: nonce_factory(nonce_rng),
         policy,
@@ -241,6 +246,8 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         tier: PeerTier::Single,
         signal_strength: None,
         last_seen_ms: 1_000_000,
+        is_gateway: false,
+        federated_prefixes: Vec::new(),
     };
     let candidates = [only_hop.clone()];
     let inputs = ForwardingInputs {
@@ -249,6 +256,11 @@ fn runner_without_policy_matches_runner_with_default_policy_on_unambiguous_input
         dest_thumb,
         dest_coord: Some(&dest_coord),
         candidates: &candidates,
+        dest_is_member: true,
+        self_is_gateway: false,
+        dest_address: None,
+        self_federated_prefixes: &[],
+        self_mesh_prefix: None,
     };
 
     let no_policy_decision = pick_next_hop(&inputs);

@@ -18,6 +18,7 @@ use prudent_conformance::{harness::assert_bytes_eq, load_vector};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::identity::derive_keyset_from_seed;
+use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
     peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
     RootAnnouncement, RoutingWireError, TreeCoordinate,
@@ -45,7 +46,59 @@ const PEER_ADVERTISEMENT_VECTORS: &[(&str, [u8; 32])] = &[
     ("routing/positive/peer-advertisement-003.cbor", [0xC2; 32]),
     ("routing/positive/peer-advertisement-004.cbor", [0xC3; 32]),
     ("routing/positive/peer-advertisement-005.cbor", [0xC4; 32]),
+    // ADR-0077: positive gateway advert (is_gateway = true), reuses
+    // the seed-0xC0 keyset.
+    (
+        "routing/positive/peer-advertisement-gateway-001.cbor",
+        [0xC0; 32],
+    ),
+    // M5: positive federation advert (scoped federated_prefixes, is_gateway =
+    // false), reuses the seed-0xC1 keyset.
+    (
+        "routing/positive/peer-advertisement-federated-001.cbor",
+        [0xC1; 32],
+    ),
 ];
+
+const GROUP_FRAME_VECTORS: &[&str] = &[
+    "routing/positive/group-frame-001.cbor",
+    "routing/positive/group-frame-002.cbor",
+    "routing/positive/group-frame-003.cbor",
+];
+
+/// ADR-0078 — each frozen `GroupFrame` fixture decodes through the production
+/// API and re-encodes byte-for-byte (L5). These are the Rust side of the
+/// two-implementation byte-equality gate for the group-channel envelope (the
+/// Go side is inherited debt until `reference-impl-go` exists).
+#[test]
+fn positive_group_frame_round_trips() {
+    for vector in GROUP_FRAME_VECTORS {
+        let bytes = load_vector(vector).expect("vector load");
+        let gf = GroupFrame::decode(&bytes).expect("decode GroupFrame");
+        let re = gf.encode();
+        assert_bytes_eq(&re, &bytes, vector);
+    }
+}
+
+/// ADR-0078 — a mislabelled `type` discriminator is rejected with the
+/// discriminated `WrongTypeDiscriminator` (the canonical-CBOR type field is
+/// defense-in-depth, never silently coerced).
+#[test]
+fn negative_group_frame_wrong_type_rejects() {
+    let bytes =
+        load_vector("routing/negative/group-frame-wrong-type-001.cbor").expect("vector load");
+    let err = GroupFrame::decode(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::WrongTypeDiscriminator {
+                expected: "group_frame",
+                ..
+            }
+        ),
+        "wrong discriminator: {err:?}",
+    );
+}
 
 #[test]
 fn positive_tree_coordinate_round_trips() {
@@ -101,6 +154,65 @@ fn positive_peer_advertisement_round_trips_and_verifies() {
         )
         .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
+}
+
+/// ADR-0077: the gateway positive vector decodes with `is_gateway =
+/// true`, and the five baseline vectors decode as non-gateway.
+#[test]
+fn peer_advertisement_gateway_flag_decodes() {
+    let bytes =
+        load_vector("routing/positive/peer-advertisement-gateway-001.cbor").expect("vector load");
+    let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
+    let pa = PeerAdvertisement::decode_from_envelope(&env).expect("decode PA");
+    assert!(
+        pa.is_gateway,
+        "gateway vector must decode is_gateway = true"
+    );
+
+    let bytes = load_vector("routing/positive/peer-advertisement-001.cbor").expect("vector load");
+    let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
+    let pa = PeerAdvertisement::decode_from_envelope(&env).expect("decode PA");
+    assert!(
+        !pa.is_gateway,
+        "baseline vector must decode is_gateway = false"
+    );
+}
+
+/// ADR-0077: a peer_advertisement payload missing the required
+/// `is_gateway` field is rejected with the discriminated
+/// `MissingField("is_gateway")` — never silently defaulted (L11).
+#[test]
+fn negative_peer_advertisement_missing_is_gateway_rejects() {
+    use prudent_core::credentials::CredentialError;
+    let bytes = load_vector("routing/negative/peer-advertisement-missing-is_gateway-001.cbor")
+        .expect("vector load");
+    let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::MissingField("is_gateway"))
+        ),
+        "wrong discriminator: {err:?}",
+    );
+}
+
+/// M5 — a `peer_advertisement` carrying `is_gateway` but missing the required
+/// `federated_prefixes` array is rejected with `MissingField("federated_prefixes")`
+/// — the field is required, never defaulted to "no federation" (L11).
+#[test]
+fn negative_peer_advertisement_missing_federated_prefixes_rejects() {
+    use prudent_core::credentials::CredentialError;
+    let bytes =
+        load_vector("routing/negative/peer-advertisement-missing-federated_prefixes-001.cbor")
+            .expect("vector load");
+    let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
+    assert!(
+        matches!(
+            err,
+            RoutingWireError::Credential(CredentialError::MissingField("federated_prefixes"))
+        ),
+        "wrong discriminator: {err:?}",
+    );
 }
 
 #[test]

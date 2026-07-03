@@ -1,0 +1,17 @@
+# prudent-halow-watchdog.service — revive the HaLow S1G mesh if its
+# wpa_supplicant_s1g process dies. prudent-halow-mesh is a oneshot (it sets the
+# morse iface to mesh-point, assigns the ULA, then backgrounds
+# wpa_supplicant_s1g with -B), so if that daemon exits, nothing restarts it and
+# the mesh silently drops. (H1 bench: wpa_supplicant_s1g died mid-session and
+# took the whole mesh down until a manual restart.) This watchdog, fired by
+# prudent-halow-watchdog.timer, restarts the bring-up when the daemon is absent.
+[Unit]
+Description=Prudent HaLow mesh watchdog (restart S1G mesh if wpa_supplicant_s1g died)
+After=prudent-halow-mesh.service
+
+[Service]
+Type=oneshot
+# Only act once the mesh has been brought up at least once (the bring-up unit
+# completed) — avoids racing first boot.
+ExecCondition=/bin/sh -c 'systemctl is-active --quiet prudent-halow-mesh || systemctl show -p Result --value prudent-halow-mesh | grep -q success'
+ExecStart=/bin/sh -c 'pgrep -f wpa_supplicant_s1g >/dev/null 2>&1 || { echo "wpa_supplicant_s1g not running — restarting prudent-halow-mesh" | systemd-cat -t prudent-halow-watchdog; systemctl restart prudent-halow-mesh; }'

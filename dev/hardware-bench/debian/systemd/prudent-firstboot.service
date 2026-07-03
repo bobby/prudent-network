@@ -1,0 +1,21 @@
+# prudent-firstboot — one-shot provisioning (Debian/BSP bench).
+#
+# Debian/systemd analogue of the OpenWrt uci-defaults hook
+# (../../openwrt/files/etc/uci-defaults/99-prudent-firstboot). Runs ONCE
+# (gated by the .provisioned sentinel), generates the on-device keyset +
+# TOFU trust artifacts + empty bootstrap, sets the hostname, and templates
+# the per-node mesh ULA + radio PSKs. Idempotent: re-running is a no-op
+# once the sentinel exists.
+[Unit]
+Description=Prudent Mesh first-boot provisioning
+After=local-fs.target
+Before=prudent-meshd.service
+ConditionPathExists=!/etc/prudent-mesh/.provisioned
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/prudent-firstboot.sh
+
+[Install]
+WantedBy=multi-user.target

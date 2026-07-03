@@ -56,6 +56,52 @@ pub enum TransportEvent<F> {
     /// or a hostile peer could spoof another node's thumbprint and
     /// poison the runner's root election.
     Frame { from: PubkeyThumbprint, frame: F },
+    /// A VC-admitted peer's internet-gateway authorization (ADR-0077).
+    /// Carries whether the peer's Member-VC grants the `mesh.gateway`
+    /// scope, so the runner can enforce the advert-downgrade gate: an
+    /// unauthorized peer's self-signed `is_gateway = true` advert is
+    /// forced to `false`.
+    ///
+    /// SECURITY: this closes the ADR-0077 authorization bypass. The
+    /// gateway gate keys on `thumb` — the peer's **authenticated**
+    /// hybrid-TLS identity from `vc_negotiate`, NOT the self-declared
+    /// advert `node_pubkey_thumbprint` — so a peer cannot self-assert
+    /// authorization for another identity (L15 / L8). The daemon's
+    /// admission chokepoint emits this **before** the matching `PeerUp`,
+    /// so `vc_gateway_authorization` is set before any advert from the
+    /// peer can be ingested. Absent this event a peer is TOFU-admitted
+    /// (no VC) and its signed flag is trusted as-is.
+    ///
+    /// Always present (the variant carries only `PubkeyThumbprint` + `bool`,
+    /// no admission-trust types) so cross-crate matchers — `prudent-sim`'s
+    /// runner — stay exhaustive without a passthrough feature; only the
+    /// runner's *handling* of it (writing the `admission-trust`-gated
+    /// `vc_gateway_authorization` map) is feature-gated. Only the daemon's
+    /// admission path constructs it, and only under `admission-trust`.
+    VcGatewayAuthorization {
+        /// The peer's authenticated L15 thumbprint (from `vc_negotiate`).
+        thumb: PubkeyThumbprint,
+        /// Whether the VC's `effective_capabilities` include `mesh.gateway`.
+        authorized: bool,
+    },
+    /// A VC-admitted peer's federation-carrier authorization (M5, scoped
+    /// federation adverts). Carries whether the peer's Member-VC grants the
+    /// `mesh.federation` scope, so the runner can enforce the advert-ingest
+    /// gate: an unauthorized peer's self-signed `federated_prefixes` claim
+    /// is cleared to empty.
+    ///
+    /// SECURITY: identical construction to [`Self::VcGatewayAuthorization`]
+    /// (see its doc for the keying + ordering rationale) — keyed on the
+    /// **authenticated** thumbprint from `vc_negotiate`, emitted before the
+    /// matching `PeerUp`, absent for TOFU-admitted peers (whose signed claim
+    /// is trusted as-is). Always present as a variant so cross-crate matchers
+    /// stay exhaustive; only the runner's map write is `admission-trust`-gated.
+    VcFederationAuthorization {
+        /// The peer's authenticated L15 thumbprint (from `vc_negotiate`).
+        thumb: PubkeyThumbprint,
+        /// Whether the VC's `effective_capabilities` include `mesh.federation`.
+        authorized: bool,
+    },
 }
 
 // ===== Errors ============================================================

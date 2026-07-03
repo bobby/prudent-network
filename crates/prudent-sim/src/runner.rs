@@ -458,6 +458,13 @@ impl TreeRunnerLike for StubTreeRunner {
                                             }
                                         }
                                     }
+                                    // ADR-0077 gateway / M5 federation
+                                    // authorization are admission-trust /
+                                    // production-daemon concerns; the actor-sim
+                                    // stub runner has no gateway or federation
+                                    // roles, so it ignores these events.
+                                    TransportEvent::VcGatewayAuthorization { .. } => {}
+                                    TransportEvent::VcFederationAuthorization { .. } => {}
                                 }
                                 let snap = s.snapshot();
                                 // We don't care whether anyone is

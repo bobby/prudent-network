@@ -69,6 +69,19 @@ ignore = [
                           # call IterMut on the LRU caches.
     # minisketch-rs build-dependency chain removed in Phase 2D.1
     # (pure-Rust port eliminates bindgen + C++ wrapper entirely).
+    # pqcrypto-* PQClean FFI: upstream PQClean is being archived, so
+    # RustSec flagged the whole family unmaintained (2026-07). These
+    # crates are NOT the production PQ path — production ML-DSA / ML-KEM
+    # is the pure-Rust RustCrypto `ml-dsa` / `ml-kem`. pqcrypto-* is
+    # pulled ONLY by `prudent-conformance` as the second-implementation
+    # byte-equality oracle (crates/prudent-conformance/Cargo.toml), a
+    # test/dev dependency. The archived-upstream risk on a conformance
+    # oracle is acceptable; if the oracle bitrots we swap it for the Go
+    # impl's vectors (the intended long-term second implementation).
+    "RUSTSEC-2026-0161",  # pqcrypto-mlkem unmaintained (conformance oracle)
+    "RUSTSEC-2026-0162",  # pqcrypto-traits unmaintained (conformance oracle)
+    "RUSTSEC-2026-0163",  # pqcrypto-internals unmaintained (conformance oracle)
+    "RUSTSEC-2026-0166",  # pqcrypto-mldsa unmaintained (conformance oracle)
 ]
 
 [bans]

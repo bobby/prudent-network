@@ -1,0 +1,14 @@
+# prudent-wifi-sta.service — wpa_supplicant STA on wlan0 (configured Wi-Fi).
+# Started/stopped by prudent-netmgr when no Ethernet is present and a
+# configured Wi-Fi (STA_SSID) should be the uplink. Standard nl80211
+# wpa_supplicant (NOT the s1g fork — this is ordinary Wi-Fi). The DHCP lease on
+# wlan0 is driven by prudent-netmgr (dhcpcd), not here.
+[Unit]
+Description=Prudent configured-Wi-Fi STA (wpa_supplicant on wlan0)
+After=prudent-netmgr.service
+
+[Service]
+Type=simple
+ExecStart=/sbin/wpa_supplicant -i wlan0 -c /etc/prudent-mesh/wpa_supplicant-sta.conf
+Restart=on-failure
+RestartSec=3

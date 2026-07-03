@@ -410,6 +410,17 @@ async fn three_node_linear_relay_to_c() {
         Arc::clone(&node_c.metrics),
     );
 
+    // ADR-0077 loop guard 2: B is an intermediate router, so it
+    // decrements the IPv6 hop limit by one when relaying. The packet
+    // delivered at the far end therefore differs from the injected one
+    // only in byte 7 (hop limit 64 → 63). A is the source host (no
+    // decrement on origination) and C delivers locally (no decrement),
+    // so exactly one decrement — B's relay — is observed.
+    let decremented = |mut p: Vec<u8>| {
+        p[7] -= 1;
+        p
+    };
+
     // A → C (relayed via B).
     let payload_ac = b"ping6 from A to C, relayed by B";
     let packet_ac = ipv6_packet(addr_a, addr_c, payload_ac);
@@ -418,7 +429,12 @@ async fn three_node_linear_relay_to_c() {
         .inject_outbound(packet_ac.clone())
         .await
         .unwrap();
-    expect_tun_inbound(&mut node_c.tun_control, &packet_ac, Duration::from_secs(5)).await;
+    expect_tun_inbound(
+        &mut node_c.tun_control,
+        &decremented(packet_ac.clone()),
+        Duration::from_secs(5),
+    )
+    .await;
 
     // C → A (return path, also relayed via B).
     let payload_ca = b"pong6 reply from C, via B";
@@ -428,7 +444,12 @@ async fn three_node_linear_relay_to_c() {
         .inject_outbound(packet_ca.clone())
         .await
         .unwrap();
-    expect_tun_inbound(&mut node_a.tun_control, &packet_ca, Duration::from_secs(5)).await;
+    expect_tun_inbound(
+        &mut node_a.tun_control,
+        &decremented(packet_ca.clone()),
+        Duration::from_secs(5),
+    )
+    .await;
 
     // Sanity: B's forward counter saw both directions; A and C
     // mostly recorded Local + (one sent per direction). The Local-path

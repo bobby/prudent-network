@@ -171,14 +171,118 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
 /// Feature-gated on `admission-trust` because `Verifier` lives in
 /// `prudent-admission` and the daemon's default build doesn't link
 /// it.
+///
+/// **M4.1 (ADR-0080): functional-or-stub.** When `snapshot_path` names a
+/// seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot), the
+/// verifier is built from it — status buckets verified against the Site
+/// root, STH cache seeded, real `LogId` — and admits legitimately-issued
+/// members. When `None`, the daemon keeps the historical **fail-closed
+/// stub** (empty providers + all-zero `LogId`) and emits a loud boot warn:
+/// it admits nobody. A production deployment MUST set
+/// `cfg.admission_snapshot_path`.
 #[cfg(feature = "admission-trust")]
 pub fn build_admission_verifier(
     site_root: &SiteRootPubkey,
-    rekor_log_id: prudent_admission::transparency::LogId,
+    snapshot_path: Option<&Path>,
+) -> Result<std::sync::Arc<prudent_admission::verifier::Verifier>, DaemonError> {
+    match snapshot_path {
+        Some(path) => {
+            let snapshot = load_admission_snapshot(path)?;
+            // Restore the admits-nobody boot canary (deleted when the
+            // fail-closed stub warn moved to the `None` arm): a configured
+            // snapshot with NO seeded STH builds a verifier that fails every
+            // credential at the Rekor-inclusion step, so it admits NOBODY —
+            // exactly the silent failure the operator needs pointed at the
+            // seed file, not left to debug from a mesh that never converges.
+            // (A *stale* STH — observed_at older than the 24h nominal window —
+            // is the same admits-nobody outcome, but is no longer a permanent
+            // boot cliff: #6's file-backed STH cache re-reads the file live, so
+            // an operator refreshing the snapshot's STH resets the window
+            // without a restart. The seeded `observed_at_ms` is logged below so
+            // an operator can eyeball freshness at boot.)
+            match &snapshot.rekor_sth {
+                None => tracing::warn!(
+                    path = %path.display(),
+                    site_did = %site_root.site_did.as_str(),
+                    "build_admission_verifier: admission_snapshot has NO seeded STH — \
+                     every credential will fail Rekor-inclusion verification and the \
+                     verifier will admit NOBODY. Re-seed the snapshot with a fresh STH \
+                     (ADR-0080)."
+                ),
+                Some(sth) => tracing::info!(
+                    path = %path.display(),
+                    sth_observed_at_ms = sth.observed_at_ms,
+                    "build_admission_verifier: seeded STH loaded (admission active)"
+                ),
+            }
+            // M4.2: the verifier's status provider re-reads the snapshot file
+            // on every fetch, so an operator's out-of-band revocation (rewrite
+            // the file) propagates to the admission gate — a revoked peer can
+            // no longer re-connect — without a daemon restart. The same
+            // provider Arc is what the RevocationPoller (M4.2b) will share.
+            let provider =
+                crate::trust::admission_snapshot::build_file_status_provider(path, site_root)
+                    .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+            // #6: a LIVE file-backed STH cache — re-reads the snapshot's
+            // rekor_sth on every lookup, so an operator refreshing the STH
+            // (bumping observed_at) resets the staleness window without a
+            // restart. This is what turns the boot-time "stale STH admits
+            // nobody" cliff into a live, operator-refreshable window.
+            let sth_cache = crate::trust::admission_snapshot::build_file_sth_cache(path);
+            // A bucket that fails site-signature verification (or a
+            // structurally-broken envelope) is fatal at boot, path-attributed
+            // so the operator's journald entry points at the seed file.
+            snapshot
+                .build_verifier(site_root, provider, sth_cache)
+                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                    path: path.to_path_buf(),
+                    source,
+                })
+        }
+        None => Ok(build_stub_verifier(site_root)),
+    }
+}
+
+/// Load + decode the seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
+/// at `path`, wrapping any failure in the path-bearing
+/// [`DaemonError::AdmissionSnapshotLoad`] for journald visibility. Bounded
+/// I/O (≤ [`crate::trust::MAX_ADMISSION_SNAPSHOT_BYTES`]).
+#[cfg(feature = "admission-trust")]
+pub fn load_admission_snapshot(
+    path: &Path,
+) -> Result<crate::trust::AdmissionSnapshot, DaemonError> {
+    crate::trust::AdmissionSnapshot::load_from_file(path).map_err(|source| {
+        DaemonError::AdmissionSnapshotLoad {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+/// The historical fail-closed stub: a real `Verifier` seeded with an empty
+/// status provider, an empty STH cache, and an all-zero `LogId`. It admits
+/// nothing (fails at the status-list / Rekor step on every credential). Used
+/// when no `admission_snapshot_path` is configured. See ADR-0080 for why
+/// this is retained (backward-compatible TOFU-adjacent boots) rather than
+/// made a hard error.
+#[cfg(feature = "admission-trust")]
+fn build_stub_verifier(
+    site_root: &SiteRootPubkey,
 ) -> std::sync::Arc<prudent_admission::verifier::Verifier> {
-    use prudent_admission::transparency::{MemorySTHCache, STHCache};
+    use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
     use prudent_admission::verifier::{InMemoryStatusProvider, StatusBucketProvider, Verifier};
     use std::sync::Arc;
+
+    tracing::warn!(
+        site_did = %site_root.site_did.as_str(),
+        "build_admission_verifier: no admission_snapshot_path configured — \
+         verifier uses the fail-closed stub (empty status/STH + all-zero LogId) \
+         and will admit NOBODY. Seed cfg.admission_snapshot_path (ADR-0080) to \
+         enable admission."
+    );
 
     let trusted_roots = vec![site_root.to_trusted_root()];
     let status_provider: Arc<dyn StatusBucketProvider> = Arc::new(InMemoryStatusProvider::new());
@@ -187,7 +291,7 @@ pub fn build_admission_verifier(
         trusted_roots,
         status_provider,
         sth_cache,
-        rekor_log_id,
+        LogId::new([0u8; 32]),
     ))
 }
 
@@ -217,51 +321,40 @@ pub fn build_admission_verifier(
 ///   builds + by operator deployments that haven't yet provisioned
 ///   trust anchors.
 ///
-/// **`rekor_log_id` placeholder.** Until the daemon resolves the
-/// issuer Site's `did:web` `RekorV2` service entry — a deferred
-/// follow-up — the verifier is constructed with `LogId::new([0u8;
-/// 32])`. This is **not** a security shortcut: the in-process
-/// `MemorySTHCache` stub is empty, so the verifier's Rekor-inclusion
-/// step fails-closed on every credential it sees, log-id mismatch
-/// or no. The structural plumbing lands here; 3-D.3c.4's
-/// admission-trust e2e pre-seeds the STH cache + status provider +
-/// LogId explicitly to drive admission end-to-end.
-pub fn build_trust_mode(site_root: &SiteRootPubkey) -> TrustMode {
+/// **M4.1 (ADR-0080): `admission_snapshot_path`.** When set (and
+/// `admission-trust` is on), the verifier is built from the seeded
+/// [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot) — real status
+/// buckets (verified against the Site root), a seeded STH, and the
+/// snapshot's real `LogId` — and admits legitimately-issued members. When
+/// `None`, [`build_admission_verifier`] falls back to the fail-closed stub
+/// (empty providers + all-zero `LogId`) and emits a loud boot warn: the
+/// daemon admits nobody. Real `did:web`-resolved `RekorV2` `LogId`
+/// discovery (replacing the seeded `LogId` with an online-resolved one) is
+/// the deferred M4.4 follow-up; it does not gate this seeded floor.
+///
+/// Returns [`DaemonError::AdmissionSnapshotLoad`] (path-attributed) if the
+/// snapshot fails to load or a seeded bucket fails site-signature
+/// verification — fatal at boot per ADR-0068 §4.
+pub fn build_trust_mode(
+    site_root: &SiteRootPubkey,
+    admission_snapshot_path: Option<&Path>,
+) -> Result<TrustMode, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
-        use prudent_admission::transparency::LogId;
         use prudent_core::capability::Scope;
 
-        // 3-D.3c.3 (review followup): warn loudly that the stub
-        // all-zero `LogId` is in effect. This is NOT a security
-        // shortcut today — the in-process `MemorySTHCache` is empty,
-        // so the verifier's Rekor-inclusion step fails-closed on
-        // every credential regardless of log-id match. The risk is
-        // sequencing: when the STH-cache wiring lands and a real
-        // STH is pre-seeded, the all-zero `LogId` becomes the gate
-        // that silently rejects every credential. The boot warn is
-        // the operator's "this build does not yet talk to a real
-        // Rekor log" canary; remove the log line in the commit that
-        // wires real `did:web`-resolved `RekorV2` log-id discovery.
-        tracing::warn!(
-            site_did = %site_root.site_did.as_str(),
-            "build_trust_mode: admission verifier built with stub rekor_log_id = [0u8; 32]. \
-             Every credential will fail Rekor-inclusion verification until real did:web \
-             RekorV2 log-id discovery ships (deferred follow-up after 3-D.3c)."
-        );
-
-        let verifier = build_admission_verifier(site_root, LogId::new([0u8; 32]));
+        let verifier = build_admission_verifier(site_root, admission_snapshot_path)?;
         let required_scope = Scope::admission("mesh.peer")
             .expect("mesh.peer is a valid admission scope (compile-time string)");
-        TrustMode::AdmissionGated {
+        Ok(TrustMode::AdmissionGated {
             verifier,
             required_scope,
-        }
+        })
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = site_root;
-        TrustMode::TofuOpen
+        let _ = (site_root, admission_snapshot_path);
+        Ok(TrustMode::TofuOpen)
     }
 }
 
@@ -481,13 +574,13 @@ mod tests {
     /// admission flow.
     #[cfg(feature = "admission-trust")]
     #[test]
-    fn build_admission_verifier_carries_the_loaded_site_root() {
-        use prudent_admission::transparency::LogId;
-
+    fn build_admission_verifier_stub_carries_the_loaded_site_root() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let verifier = build_admission_verifier(&site_root, LogId::new([0u8; 32]));
+        // `None` snapshot path → fail-closed stub, but the loaded Site root
+        // is still the sole trusted root.
+        let verifier = build_admission_verifier(&site_root, None).expect("stub builds");
         let roots = verifier.trusted_roots();
         assert_eq!(roots.len(), 1, "single Site root deployment");
         assert_eq!(roots[0].site, site_root.site_did);
@@ -506,7 +599,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root);
+        // `None` snapshot → fail-closed stub, but still AdmissionGated with
+        // the loaded Site root + mesh.peer required scope.
+        let mode = build_trust_mode(&site_root, None).expect("build_trust_mode");
         match &mode {
             TrustMode::AdmissionGated {
                 verifier,
@@ -526,6 +621,67 @@ mod tests {
         assert_eq!(trust_mode_label(&mode), "AdmissionGated");
     }
 
+    /// M4.1 (ADR-0080) headline: the daemon's OWN provisioning path admits.
+    /// Writing a seeded snapshot to disk and building the trust mode through
+    /// `build_trust_mode(Some(path))` yields a FUNCTIONAL verifier — one that
+    /// admits a legitimately-issued member — not the fail-closed stub. This
+    /// closes the gap `runtime_admission_e2e.rs` leaves open (it INJECTS a
+    /// pre-seeded verifier); here the verifier is built by the daemon from
+    /// its own on-disk provisioning.
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn build_trust_mode_with_seeded_snapshot_admits_member() {
+        use prudent_core::capability::Scope;
+
+        let (snapshot, member_env, site_root, now_ms) =
+            crate::trust::admission_snapshot::test_support::legit_member_setup();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("admission-snapshot.cbor");
+        std::fs::write(&path, snapshot.encode()).expect("write snapshot");
+
+        let mode = build_trust_mode(&site_root, Some(&path)).expect("functional trust mode builds");
+        let verifier = match mode {
+            TrustMode::AdmissionGated { verifier, .. } => verifier,
+            _ => panic!("expected AdmissionGated with a seeded snapshot"),
+        };
+        let input = prudent_admission::verifier::VerifierInput::new(
+            member_env,
+            Scope::admission("mesh.peer").expect("scope"),
+            now_ms,
+        );
+        verifier
+            .verify(input)
+            .expect("daemon-provisioned verifier admits the legitimate member");
+    }
+
+    /// A corrupt snapshot file is fatal at boot (ADR-0068 §4): the daemon
+    /// refuses to start with a path-attributed error rather than silently
+    /// falling back to the fail-closed stub.
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn build_trust_mode_with_corrupt_snapshot_is_fatal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sr_path = write_valid_site_root(dir.path());
+        let site_root = load_site_root_pubkey(&sr_path).expect("load");
+
+        let snap_path = dir.path().join("admission-snapshot.cbor");
+        std::fs::write(&snap_path, b"\x00 not a valid snapshot").expect("write garbage");
+
+        // `expect_err` would require `TrustMode: Debug` (it isn't), so match.
+        let err = match build_trust_mode(&site_root, Some(&snap_path)) {
+            Ok(_) => panic!("corrupt snapshot must be fatal at boot"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                err,
+                DaemonError::AdmissionSnapshotLoad { ref path, .. } if path == &snap_path
+            ),
+            "expected path-attributed AdmissionSnapshotLoad, got {err:?}"
+        );
+    }
+
     /// Without the `admission-trust` feature, `build_trust_mode`
     /// must return `TofuOpen`. The negative invariant is enforced
     /// at the type level (the `AdmissionGated` variant doesn't
@@ -537,7 +693,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root);
+        let mode = build_trust_mode(&site_root, None).expect("build_trust_mode");
         assert!(matches!(mode, TrustMode::TofuOpen));
         assert_eq!(trust_mode_label(&mode), "TofuOpen");
     }

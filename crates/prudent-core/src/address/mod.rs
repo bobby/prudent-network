@@ -41,6 +41,7 @@ pub mod error;
 pub mod iid;
 pub mod mode;
 pub mod orchidv2;
+pub mod prefix;
 
 pub use cga::{verify_cga_sec, CgaCounter, CgaSec, CGA_HASH2_PREFIX_BITS_PER_SEC, CGA_SEC_MAX};
 pub use error::AddressError;
@@ -54,3 +55,4 @@ pub use orchidv2::{
     derive_address_orchidv2, OrchidContextId, ORCHIDV2_HASH_LEN_BITS, ORCHIDV2_PREFIX_BITS,
     ORCHIDV2_PREFIX_BYTES,
 };
+pub use prefix::Ipv6Prefix;

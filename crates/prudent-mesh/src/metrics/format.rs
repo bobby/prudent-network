@@ -106,6 +106,36 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "peer_advertisements_expedited_total",
+        "Subset of emitted PeerAdvertisements triggered by a content change rather than the steady-state advert_interval deadline (ADR-0083).",
+        metrics.peer_advertisements_expedited_total(),
+    );
+    emit(
+        &mut s,
+        "peer_advertisement_expedited_rate_limited_total",
+        "Expedited (content-change) PeerAdvertisements suppressed by the MIN_EXPEDITED_ADVERT_INTERVAL_MS flood floor (ADR-0083, L11). Sustained growth indicates a flapping input (host role-manager toggling is_gateway, a lossy link oscillating neighbor_count).",
+        metrics.peer_advertisement_expedited_rate_limited_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcements_replayed_total",
+        "Cached RootAnnouncement envelopes replayed (targeted) to a newly-registered direct peer (ADR-0083 join sync).",
+        metrics.root_announcements_replayed_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcement_replay_skipped_no_cache_total",
+        "Join-replays skipped because no RootAnnouncement was cached yet — normal at boot (ADR-0083, L11/L28). Disjoint from the stale counter so boot noise never masks a real degraded cache.",
+        metrics.root_announcement_replay_skipped_no_cache_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcement_replay_skipped_stale_total",
+        "Join-replays skipped because the cached RootAnnouncement was past ROOT_TIMEOUT_MS, this node's freshness window (ADR-0083, L11/L28). A real degraded condition: the cache names a possibly-dead root and is not refreshing — alert on this directly.",
+        metrics.root_announcement_replay_skipped_stale_total(),
+    );
+    emit(
+        &mut s,
         "peer_advertisements_accepted_total",
         "PeerAdvertisements this node has hybrid-verified and ingested.",
         metrics.peer_advertisements_accepted_total(),
@@ -171,6 +201,100 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "forwarding_snake_fallback_total",
         "Forwards resolved via snake (XOR-distance) rather than greedy (tree-distance).",
         metrics.forwarding_snake_fallback_total(),
+    );
+
+    // --- internet gateway (ADR-0077) ---
+    emit(
+        &mut s,
+        "gateway_advertised_total",
+        "PeerAdvertisements this node emitted with is_gateway=true.",
+        metrics.gateway_advertised_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_selected_total",
+        "Forwarding decisions that selected a gateway next-hop for a non-member destination.",
+        metrics.gateway_selected_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_egress_total",
+        "Non-member packets handed to the local kernel for NAT egress (this node is a gateway).",
+        metrics.gateway_egress_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_no_gateway_known_drop_total",
+        "Non-member packets dropped because no gateway is known and this node is not a gateway.",
+        metrics.gateway_no_gateway_known_drop_total(),
+    );
+    emit(
+        &mut s,
+        "mesh_no_route_drop_total",
+        "Packets dropped: destination is an in-mesh ULA with no route (never egressed to the uplink).",
+        metrics.mesh_no_route_drop_total(),
+    );
+    emit(
+        &mut s,
+        "hop_limit_exceeded_total",
+        "Packets dropped because the IPv6 hop limit reached 0/1 on a Forward (routing-loop backstop).",
+        metrics.hop_limit_exceeded_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_claim_unauthorized_total",
+        "Gateway claims downgraded to false because the peer VC lacked the mesh.gateway scope.",
+        metrics.gateway_claim_unauthorized_total(),
+    );
+    emit(
+        &mut s,
+        "gateway_reload_applied_total",
+        "Gateway-role changes applied to the running daemon via SIGHUP hot-reload (no restart).",
+        metrics.gateway_reload_applied_total(),
+    );
+
+    // --- federation (M5, scoped federation adverts) ---
+    emit(
+        &mut s,
+        "federation_advertised_total",
+        "PeerAdvertisements this node emitted with a non-empty federated_prefixes.",
+        metrics.federation_advertised_total(),
+    );
+    emit(
+        &mut s,
+        "federation_selected_total",
+        "Forwarding decisions that routed a federated (prefix-matched) destination toward a peer carrier.",
+        metrics.federation_selected_total(),
+    );
+    emit(
+        &mut s,
+        "federation_egress_total",
+        "Federated packets handed to the local kernel for the federated interface (this node is a carrier).",
+        metrics.federation_egress_total(),
+    );
+    emit(
+        &mut s,
+        "federation_no_carrier_drop_total",
+        "Federated packets dropped because no advertising carrier is reachable (never sent to the internet gateway).",
+        metrics.federation_no_carrier_drop_total(),
+    );
+    emit(
+        &mut s,
+        "ula_no_route_drop_total",
+        "ULA-space (fc00::/7) packets dropped because no federated prefix covers them at all (ADR-0082: a ULA never egresses toward the internet uplink).",
+        metrics.ula_no_route_drop_total(),
+    );
+    emit(
+        &mut s,
+        "federation_claim_unauthorized_total",
+        "federated_prefixes claims cleared because the peer VC lacked the mesh.federation scope.",
+        metrics.federation_claim_unauthorized_total(),
+    );
+    emit(
+        &mut s,
+        "federation_reload_applied_total",
+        "Federated-prefix changes applied to the running daemon via SIGHUP hot-reload (no restart).",
+        metrics.federation_reload_applied_total(),
     );
 
     // --- ticks ---
@@ -281,6 +405,11 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
             "aem_negentropy",
             "AEM Negentropy v1 reconciliation frames (0x06, Phase 3F)",
         ),
+        (
+            FrameKind::Group,
+            "group",
+            "MLS-keyed group-channel frames (0x07, ADR-0078)",
+        ),
     ] {
         emit(
             &mut s,
@@ -306,6 +435,66 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         );
     }
 
+    emit(
+        &mut s,
+        "inter_peer_frame_group_unhandled_total",
+        "Inbound GroupFrame frames (0x07, ADR-0078) accepted at the framing layer but dropped by the runner without being handed to the group engine (M3.1 wire-plumbing stage; engine + payload IPC land in M3.3). L11/L28 visibility on the receive-path silent drop.",
+        metrics.inter_peer_frame_group_unhandled_total(),
+    );
+    emit(
+        &mut s,
+        "group_payload_delivered_total",
+        "Application payloads decrypted for a hosted group and forwarded to the local consumer seam (cot-gateway IPC). ADR-0078 M3.4c/d.",
+        metrics.group_payload_delivered_total(),
+    );
+    emit(
+        &mut s,
+        "group_membership_applied_total",
+        "Inbound MLS Commits that advanced this node's epoch for a hosted group without removing this node (ADR-0078 §4 receiver-side convergence).",
+        metrics.group_membership_applied_total(),
+    );
+    emit(
+        &mut s,
+        "group_evicted_total",
+        "Inbound MLS Commits that removed this node from a hosted group; the session was discarded (ADR-0078 §4 receiver-side eviction). Distinct from group_membership_applied_total so self-eviction is not conflated with routine roster churn.",
+        metrics.group_evicted_total(),
+    );
+    emit(
+        &mut s,
+        "group_joined_total",
+        "Inbound MLS Welcomes that admitted this node to a new group (ADR-0078).",
+        metrics.group_joined_total(),
+    );
+    emit(
+        &mut s,
+        "group_inbound_not_member_total",
+        "Inbound GroupFrames targeting a group this node does not host, or a broadcast Welcome not addressed to this node — dropped in the v0 broadcast-to-direct-peers delivery model (tree-replication relay is the deferred scaling form, ADR-0078 §2). Benign fan-out churn, kept distinct from group_route_failed_total.",
+        metrics.group_inbound_not_member_total(),
+    );
+    emit(
+        &mut s,
+        "group_ignored_total",
+        "Inbound control frames MLS accepted but with no membership effect this node acts on — a duplicate Welcome for an already-joined group, a bare Proposal, or a GroupInfo. Accept-and-ignore, counted so every inbound outcome maps to exactly one counter (L11/L28).",
+        metrics.group_ignored_total(),
+    );
+    emit(
+        &mut s,
+        "group_route_failed_total",
+        "Inbound GroupFrames whose envelope decode or route_inbound (AAD/sender-identity/MLS) failed — malformed or adversarial frames. Benign broadcast churn (a Welcome not for us, post-eviction traffic) is excluded (it counts as group_inbound_not_member_total), keeping this an attack/corruption signal. L11/L28; discriminated cause in logs.",
+        metrics.group_route_failed_total(),
+    );
+    emit(
+        &mut s,
+        "group_payload_seam_dropped_total",
+        "Application payloads dropped because the local consumer seam was full (transient backpressure). Dedicated drop counter so the loss is visible, not inferred (L28).",
+        metrics.group_payload_seam_dropped_total(),
+    );
+    emit(
+        &mut s,
+        "group_payload_seam_closed_total",
+        "Application payloads dropped because the local consumer seam was closed (the consumer is gone). Distinct from group_payload_seam_dropped_total so a permanent consumer-loss condition is not misread as transient backpressure (L11/L28).",
+        metrics.group_payload_seam_closed_total(),
+    );
     emit(
         &mut s,
         "quic_endpoint_rebinds_total",
@@ -544,6 +733,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "production_bootstrap_connect_failures_total",
         "Bootstrap connect attempts that returned an error (timeout, peer unreachable, TLS rejection). L11: operator must alert on this directly, not infer from (attempts - peer_connected).",
         metrics.production_bootstrap_connect_failures_total(),
+    );
+    emit(
+        &mut s,
+        "production_bootstrap_discovered_total",
+        "Bootstrap discovery candidates that merged a new peer or a new address for an existing peer into daemon::runtime's eligible set (merge_candidate returned true). Bumped once per newly discovered peer/address, after L7 caps.",
+        metrics.production_bootstrap_discovered_total(),
     );
     emit(
         &mut s,

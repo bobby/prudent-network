@@ -80,6 +80,18 @@ pub struct PeerCandidate {
     /// Consumed by the future `RandomReachable` policy + by the
     /// election state machine's staleness checks.
     pub last_seen_ms: u64,
+    /// ADR-0077: the peer advertises it can egress non-member
+    /// (internet) destinations. Read by `pick_gateway_next_hop` when
+    /// routing a packet whose destination is not a mesh member.
+    pub is_gateway: bool,
+    /// M5 (scoped federation adverts): the peer-network prefixes this
+    /// peer advertises it can reach across a federation boundary.
+    /// Empty = no federated reach. Read by `route_to_federation` when
+    /// a non-member destination falls inside one of the prefixes —
+    /// a scoped egress claim, distinct from the unscoped internet
+    /// `is_gateway`. Bounded by the advert decode cap
+    /// (`MAX_FEDERATED_PREFIXES`, L7).
+    pub federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
 }
 
 /// Discriminated reason a [`SelectionPolicy`] returned no peer (L11).
@@ -329,6 +341,8 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: None,
             last_seen_ms: 0,
+            is_gateway: false,
+            federated_prefixes: Vec::new(),
         }
     }
 
@@ -384,6 +398,8 @@ mod tests {
             tier: PeerTier::Single,
             signal_strength: signal,
             last_seen_ms: last_seen,
+            is_gateway: false,
+            federated_prefixes: Vec::new(),
         }
     }
 

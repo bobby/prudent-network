@@ -12,6 +12,7 @@
 //! | `0x04` | dCBOR-encoded `RevocationMutation` body | Control (Phase 3B) |
 //! | `0x05` | raw PinSketch sketch bytes (anti-entropy) | Control (Phase 3F) |
 //! | `0x06` | raw Negentropy v1 message bytes (anti-entropy) | Control (Phase 3F) |
+//! | `0x07` | dCBOR-encoded `GroupFrame` envelope | Control (ADR-0078) |
 //!
 //! Other leading-byte values are RESERVED and MUST be dropped on
 //! receipt with an L11-visible counter (`mesh_inter_peer_frame_unknown_tag_total`).
@@ -57,6 +58,19 @@ pub const TAG_AEM_PINSKETCH: u8 = 0x05;
 /// `prudent_mesh::aem::negentropy_reconciler`.
 pub const TAG_AEM_NEGENTROPY: u8 = 0x06;
 
+/// Tag for an inter-peer `GroupFrame` control frame (ADR-0078).
+///
+/// Body is the dCBOR-encoded [`crate::routing::group::GroupFrame`]
+/// envelope `{ v, group_id, epoch, sender_thumbprint, member_set_ref,
+/// ciphertext }`, where `ciphertext` is MLS-AEAD over the group payload.
+/// The framing layer treats the body as opaque bytes; the structured
+/// decoder lives in `crate::routing::group`.
+///
+/// MLS handshake messages (Commit/Welcome/Proposal) are large and
+/// reliability-critical, so group frames ride QUIC **uni streams**, not
+/// datagrams (ADR-0076 control-class carrier; ADR-0078 §3).
+pub const TAG_GROUP: u8 = 0x07;
+
 /// IPv6 header minimum size (RFC 8200 §3) — any data frame whose
 /// body is shorter than this is malformed.
 pub const IPV6_HEADER_MIN_LEN: usize = 40;
@@ -88,6 +102,8 @@ pub enum InterPeerDatagram<'a> {
     AemPinSketch(&'a [u8]),
     /// Control: raw Negentropy v1 message bytes (Phase 3F, ADR-0066).
     AemNegentropy(&'a [u8]),
+    /// Control: a dCBOR-encoded `GroupFrame` envelope (ADR-0078).
+    Group(&'a [u8]),
 }
 
 /// Errors returned by [`decode_frame`] (L11).
@@ -100,7 +116,7 @@ pub enum FramingError {
     Empty,
 
     /// The leading tag byte is in the RESERVED range
-    /// (`0x00`, `0x07..=0xFF`). Receivers MUST drop and bump the
+    /// (`0x00`, `0x08..=0xFF`). Receivers MUST drop and bump the
     /// `unknown_tag` counter per `MESH_ROUTING §4.1`.
     #[error(
         "unknown inter-peer datagram tag 0x{tag:02x} — RESERVED for future protocol additions"
@@ -165,6 +181,17 @@ pub fn encode_aem_negentropy_frame(body: &[u8]) -> Result<Vec<u8>, FramingError>
     encode_tagged_frame(TAG_AEM_NEGENTROPY, body)
 }
 
+/// Encode a control frame containing a dCBOR-encoded `GroupFrame`
+/// envelope (ADR-0078).
+///
+/// The body is the canonical dCBOR encoding produced by
+/// [`crate::routing::group::GroupFrame::encode`]. The framing layer
+/// treats it as opaque bytes; the structured decoder is
+/// [`crate::routing::group::GroupFrame::decode`].
+pub fn encode_group_frame(body: &[u8]) -> Result<Vec<u8>, FramingError> {
+    encode_tagged_frame(TAG_GROUP, body)
+}
+
 /// Encode a data frame containing an encapsulated IPv6 datagram.
 ///
 /// Rejects payloads below the IPv6 header floor (40 bytes) and above
@@ -220,6 +247,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InterPeerDatagram<'_>, FramingError>
         TAG_REVOCATION_MUTATION => Ok(InterPeerDatagram::RevocationMutation(body)),
         TAG_AEM_PINSKETCH => Ok(InterPeerDatagram::AemPinSketch(body)),
         TAG_AEM_NEGENTROPY => Ok(InterPeerDatagram::AemNegentropy(body)),
+        TAG_GROUP => Ok(InterPeerDatagram::Group(body)),
         unknown => Err(FramingError::UnknownTag { tag: unknown }),
     }
 }
@@ -282,10 +310,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_tag_above_aem_negentropy_rejected() {
-        // 3F.0 / ADR-0066 added 0x05 + 0x06; the RESERVED range is now
-        // 0x00 + 0x07..=0xFF.
-        for tag in [0x00u8, 0x07, 0x10, 0x42, 0xFE, 0xFF] {
+    fn unknown_tag_above_group_rejected() {
+        // 3F.0 / ADR-0066 added 0x05 + 0x06; ADR-0078 added 0x07
+        // (Group). The RESERVED range is now 0x00 + 0x08..=0xFF.
+        for tag in [0x00u8, 0x08, 0x10, 0x42, 0xFE, 0xFF] {
             let bytes = [tag];
             assert_eq!(
                 decode_frame(&bytes),
@@ -323,6 +351,28 @@ mod tests {
         assert_eq!(&bytes[1..], &body[..]);
         let decoded = decode_frame(&bytes).unwrap();
         assert_eq!(decoded, InterPeerDatagram::AemNegentropy(&body));
+    }
+
+    #[test]
+    fn group_frame_round_trips() {
+        let body = vec![0x77; 512];
+        let bytes = encode_group_frame(&body).unwrap();
+        assert_eq!(bytes[0], TAG_GROUP);
+        assert_eq!(&bytes[1..], &body[..]);
+        let decoded = decode_frame(&bytes).unwrap();
+        assert_eq!(decoded, InterPeerDatagram::Group(&body));
+    }
+
+    #[test]
+    fn group_frame_body_too_large_rejected_on_encode() {
+        let too_big = vec![0u8; MAX_FRAME_BODY_LEN + 1];
+        assert_eq!(
+            encode_group_frame(&too_big),
+            Err(FramingError::BodyTooLarge {
+                size: MAX_FRAME_BODY_LEN + 1,
+                max: MAX_FRAME_BODY_LEN,
+            }),
+        );
     }
 
     #[test]

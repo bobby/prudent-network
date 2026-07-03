@@ -87,6 +87,18 @@ impl Ipv6Address {
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
+
+    /// True when this address is an RFC 4193 Unique-Local Address
+    /// (`fc00::/7`) — the space every Prudent mesh (a network's own
+    /// `fd[GID]::/48` and every federated peer network's ULA) draws
+    /// from, and which is by construction **not internet-routable**
+    /// (RFC 4193 §4.3). Federation routing is bounded to this space
+    /// (ADR-0082): a ULA destination is either routed federated or
+    /// dropped — never handed to the internet gateway — and a non-ULA
+    /// destination can never be captured by a federated-prefix advert.
+    pub const fn is_unique_local(&self) -> bool {
+        (self.0[0] & 0xfe) == 0xfc
+    }
 }
 
 /// Compute the HKDF salt for a network's IID derivation:
@@ -142,6 +154,27 @@ pub fn derive_address_rfc4193(
 mod tests {
     use super::*;
     use crate::identity::derive_keyset_from_seed;
+
+    #[test]
+    fn is_unique_local_covers_exactly_fc00_slash_7() {
+        // fc00::/7 = first byte 0xfc or 0xfd.
+        let mut b = [0u8; 16];
+        for (first, expect) in [
+            (0xfdu8, true),  // the RFC 4193 locally-assigned half (all meshes)
+            (0xfcu8, true),  // the reserved half — still ULA space
+            (0xfeu8, false), // link-local neighbourhood
+            (0x20u8, false), // global unicast (internet)
+            (0x00u8, false), // includes ::/0 + the NAT64 64:ff9b::/96 well-known prefix
+            (0xffu8, false), // multicast
+        ] {
+            b[0] = first;
+            assert_eq!(
+                Ipv6Address::new(b).is_unique_local(),
+                expect,
+                "first byte {first:#04x}"
+            );
+        }
+    }
 
     #[test]
     fn iid_is_deterministic_for_same_gid_and_keyset() {

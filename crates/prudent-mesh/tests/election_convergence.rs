@@ -62,6 +62,7 @@ fn nonce_factory(
         NonceMaterial {
             epoch_id,
             aem_jitter_ms: 0,
+            advert_jitter_ms: 0,
         }
     })
 }
@@ -85,6 +86,10 @@ fn spawn_node(
 
     let runner_cfg = RunnerConfig {
         tick_interval: Duration::from_millis(20),
+        // ADR-0083: this test predates the cadence decoupling —
+        // keep its historical per-tick advert + root-refresh cadence.
+        advert_interval: Duration::from_millis(20),
+        root_refresh_interval: Duration::from_millis(20),
         clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,
@@ -368,11 +373,15 @@ async fn root_death_triggers_reelection() {
     // and the rest accept it (they're no longer timed out). The
     // test invariant is therefore "all survivors converge to ONE
     // root that isn't the dead one + IS one of the survivors".
-    // Generous timeout: the workspace `cargo test --release` lane
-    // runs many test files in parallel; the tokio interval task that
-    // drives the runner's ticks can stall under worker contention.
-    // 30s wall-clock for this test is still well under the
-    // workspace-test lane's per-test budget (~60s).
+    //
+    // Generous wall-clock budget: the stuck-node tail is real-time
+    // scheduling bound (one survivor must time out the dead root, then
+    // accept the larger-thumbprint replacement — both gated on its
+    // event/tick tasks being scheduled). Oversubscription of the CI
+    // test runner is now bounded by the nextest `ci` profile
+    // (`test-threads = 2` + retries, issue #24), so 30s is ample; the
+    // madsim multi-seed lane remains the deterministic gate for this
+    // convergence behaviour (issue #23).
     let new_root =
         await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(30)).await;
     assert!(

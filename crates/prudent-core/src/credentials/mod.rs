@@ -359,6 +359,24 @@ pub(crate) fn extract_u64(map: &Map, key: &'static str) -> Result<u64, Credentia
         })
 }
 
+/// Extract a `bool` field from a credential map. dCBOR encodes
+/// booleans as the major-7 simple values `true` / `false`; anything
+/// else (including a `0`/`1` integer) is a discriminated `WrongField`
+/// (L11) so a permissive decoder can't smuggle a non-canonical bool.
+pub(crate) fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {
+    let val: CBOR = map
+        .get::<&str, CBOR>(key)
+        .ok_or(CredentialError::MissingField(key))?;
+    match val.into_case() {
+        CBORCase::Simple(dcbor::Simple::True) => Ok(true),
+        CBORCase::Simple(dcbor::Simple::False) => Ok(false),
+        _ => Err(CredentialError::WrongField {
+            field: key,
+            reason: "expected boolean",
+        }),
+    }
+}
+
 /// Extract a UTF-8 string field bounded by a per-field byte cap (L7).
 ///
 /// Every call site MUST pass a meaningful `max_len` — the dcbor decoder

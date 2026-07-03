@@ -1,0 +1,6 @@
+[submodule "dev/hardware-bench/armbian"]
+	path = dev/hardware-bench/armbian
+	url = https://github.com/armbian/build.git
+[submodule "research/haven-manet-ip-mesh-radio"]
+	path = research/haven-manet-ip-mesh-radio
+	url = https://github.com/buildwithparallel/haven-manet-ip-mesh-radio.git

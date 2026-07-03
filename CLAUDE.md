@@ -227,6 +227,9 @@ When in doubt, walk the security-review checklist before pushing: `/Users/bobby/
 - **Status list bucket size:** 2¹⁷ = 131,072 entries per bucket (recommended).
 - **Status list cache validity:** 24 hours nominal, 30 days under Disaster Mode.
 - **Anti-entropy interval:** 30 s ± 5 s jitter per peer (steady state).
+- **PeerAdvertisement interval:** 30 s + 0–5 s jitter steady state; content changes (gateway flag, federated prefixes, tree position, neighbor count) emit expedited within one 200 ms election tick, floored at 1 s between consecutive expedited emissions so a flapping input can't flood (ADR-0083).
+- **Self-root RootAnnouncement refresh:** 10 s (= ROOT_TIMEOUT/3); joining peers get a targeted replay of the cached signed announcement, age-gated at ROOT_TIMEOUT (30 s, the receiver's freshness window) (ADR-0083).
+- **QUIC keepalive / idle timeout:** 5 s PING / 30 s idle, set explicitly on both directions (ADR-0083).
 - **PinSketch initial capacity:** 128 elements; hard cap 1,024.
 - **Cuckoo filter target FPR:** 1%, 8 hash entries per bucket.
 - **QUIC handshake rate limit:** 10 / minute per source IP.

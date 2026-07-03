@@ -168,6 +168,13 @@ impl TreeRunnerLike for BootstrapStubRunner {
                                     TransportEvent::Frame { .. } => {
                                         // bootstrap doesn't process frames
                                     }
+                                    // VC role authorization is a
+                                    // TreeRunner concern (ADR-0077 /
+                                    // M5); explicit no-op arms so a
+                                    // future variant still forces a
+                                    // decision here.
+                                    TransportEvent::VcGatewayAuthorization { .. }
+                                    | TransportEvent::VcFederationAuthorization { .. } => {}
                                 }
                                 let snap = s.snapshot();
                                 let _ = event_snapshot_tx.send(snap);

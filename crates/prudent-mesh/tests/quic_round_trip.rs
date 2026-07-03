@@ -237,3 +237,104 @@ async fn data_frame_round_trip_preserves_payload_bytes() {
         other => panic!("expected Data, got {other:?}"),
     }
 }
+
+/// ADR-0078 M3.3c — a `GroupFrame` rides the production framing → QUIC
+/// uni-stream → receive path and decodes back to the same envelope.
+///
+/// The group channel carries MLS handshake/ciphertext that can exceed the
+/// datagram MTU, so `send_group` uses a reliable uni stream (ADR-0076
+/// control-class carrier). This exercises the wire plumbing end to end —
+/// `GroupFrame::encode` → `encode_group_frame` (tag 0x07) → uni stream →
+/// `decode_frame` → `ReceivedFrame::Group` → `GroupFrame::decode` — with no
+/// MLS or `group` feature required (the wire layer is always-on).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_frame_round_trip_over_quic_uni_stream() {
+    use prudent_core::identity::PubkeyThumbprint;
+    use prudent_core::routing::group::GroupFrame;
+
+    let (server_endpoint, server_metrics, _) = build_endpoint([0x42; 32], [0x33; 32]);
+    let (client_endpoint, client_metrics, _) = build_endpoint([0x43; 32], [0x34; 32]);
+    let server_addr = server_endpoint.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = accept(&server_endpoint).await.unwrap().unwrap();
+        // GroupFrame rides a uni stream (ADR-0076), not a datagram.
+        let mut stream = conn
+            .accept_control_stream()
+            .await
+            .unwrap()
+            .expect("control stream present");
+        conn.read_control_frame(&mut stream).await.unwrap()
+    });
+
+    let client_conn = connect(&client_endpoint, server_addr, "peer.prudent-mesh.local")
+        .await
+        .unwrap();
+
+    // A representative envelope: 600-byte ciphertext (MLS-message-sized, well
+    // over the datagram MTU), non-empty member_set_ref.
+    let frame = GroupFrame {
+        group_id: [0x6D; 32],
+        epoch: 7,
+        sender_thumbprint: PubkeyThumbprint([0xA1; 32]),
+        member_set_ref: vec![0xC0, 0xFF, 0xEE],
+        ciphertext: vec![0x99; 600],
+    };
+    let body = frame.encode();
+    client_conn.send_group(&body).expect("send_group ok");
+
+    let received = tokio::time::timeout(Duration::from_secs(5), server_task)
+        .await
+        .expect("server task didn't time out")
+        .expect("server task didn't panic");
+
+    match received {
+        ReceivedFrame::Group(bytes) => {
+            assert_eq!(bytes.as_ref(), &body[..], "wire body preserved");
+            let decoded = GroupFrame::decode(&bytes).expect("GroupFrame decodes off the wire");
+            assert_eq!(decoded, frame, "envelope survives the full wire round-trip");
+        }
+        other => panic!("expected Group, got {other:?}"),
+    }
+
+    // Control-frame sends are spawned (ADR-0076); poll for the async counter.
+    for _ in 0..200 {
+        if client_metrics.inter_peer_frame_sent_total(FrameKind::Group) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        client_metrics.inter_peer_frame_sent_total(FrameKind::Group),
+        1,
+    );
+    assert_eq!(
+        server_metrics.inter_peer_frame_received_total(FrameKind::Group),
+        1,
+    );
+
+    // Handshake completed exactly once, no failures — asserted on the path this
+    // test exercises (its own carrier), not left to the sibling datagram test.
+    assert_eq!(client_metrics.quic_handshakes_succeeded_total(), 1);
+    assert_eq!(server_metrics.quic_handshakes_succeeded_total(), 1);
+
+    // L27 negative invariants — every "no problem" path asserted zero, on BOTH
+    // endpoints (a server-side stream-send failure on the group-frame carrier
+    // must not hide behind a client-only check).
+    assert_eq!(client_metrics.quic_handshakes_failed_total(), 0);
+    assert_eq!(server_metrics.quic_handshakes_failed_total(), 0);
+    assert_eq!(client_metrics.inter_peer_frame_unknown_tag_total(), 0);
+    assert_eq!(server_metrics.inter_peer_frame_unknown_tag_total(), 0);
+    assert_eq!(client_metrics.inter_peer_frame_decode_failed_total(), 0);
+    assert_eq!(server_metrics.inter_peer_frame_decode_failed_total(), 0);
+    assert_eq!(
+        client_metrics.inter_peer_frame_send_failed_total(FrameKind::Group),
+        0
+    );
+    assert_eq!(
+        server_metrics.inter_peer_frame_send_failed_total(FrameKind::Group),
+        0
+    );
+    assert_eq!(client_metrics.quic_stream_send_failed_total(), 0);
+    assert_eq!(server_metrics.quic_stream_send_failed_total(), 0);
+}

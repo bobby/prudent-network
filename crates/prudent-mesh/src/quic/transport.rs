@@ -86,9 +86,16 @@ use super::error::QuicError;
 /// Hybrid (Ed25519 + ML-DSA) `RootAnnouncement` / `PeerAdvertisement`
 /// envelopes run ~2.4–3.3 KB; the AEM (`PinSketch` / `Negentropy`) and
 /// `RevocationMutation` bodies are bounded by their own protocol caps.
-/// 64 KiB is a generous ceiling that still bounds the per-stream
+/// This is a generous ceiling that still bounds the per-stream
 /// allocation a hostile peer can force in `read_to_end`.
-const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+///
+/// A framed control frame is one leading tag byte plus a body of at most
+/// [`prudent_core::routing::framing::MAX_FRAME_BODY_LEN`], so the read cap
+/// MUST be `MAX_FRAME_BODY_LEN + 1`. Setting it to `MAX_FRAME_BODY_LEN`
+/// alone is an off-by-one: a maximum-size frame (e.g. a 64 KiB-body
+/// `GroupFrame`) is sendable by `encode_*_frame` but `read_to_end` rejects
+/// it with `TooLong`, and that error tears down the whole peer inbound loop.
+const MAX_CONTROL_FRAME_BYTES: usize = prudent_core::routing::framing::MAX_FRAME_BODY_LEN + 1;
 
 /// Established inter-peer QUIC connection.
 ///
@@ -286,6 +293,19 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Send a `GroupFrame` control frame (ADR-0078).
+    ///
+    /// `body` is the dCBOR-encoded
+    /// [`prudent_core::routing::group::GroupFrame`] envelope; the framing
+    /// layer treats it as opaque. Group frames ride **uni streams** (not
+    /// datagrams) because MLS handshake messages can exceed the datagram
+    /// MTU and are reliability-critical (ADR-0076 control-class carrier).
+    pub fn send_group(&self, body: &[u8]) -> Result<(), QuicError> {
+        let framed = prudent_core::routing::framing::encode_group_frame(body)?;
+        self.spawn_control_send(framed, FrameKind::Group);
+        Ok(())
+    }
+
     /// Spawn the async uni-stream send of an already-framed control
     /// frame, one stream per frame.
     ///
@@ -332,7 +352,7 @@ impl PeerConnection {
 
     /// Read + decode one control frame from an accepted uni stream.
     ///
-    /// Reads to end (capped at [`MAX_CONTROL_FRAME_BYTES`], L7) and
+    /// Reads to end (capped at `MAX_CONTROL_FRAME_BYTES`, L7) and
     /// decodes the same leading-tag framing as [`Self::recv_frame`].
     /// Call this AFTER [`Self::accept_control_stream`] resolves, outside
     /// any `select!` arm, so the read can't be cancelled mid-frame.
@@ -508,6 +528,10 @@ fn received_from_decoded(
             metrics.inc_inter_peer_frame_received(FrameKind::AemNegentropy);
             ReceivedFrame::AemNegentropy(bytes.slice_ref(body))
         }
+        InterPeerDatagram::Group(body) => {
+            metrics.inc_inter_peer_frame_received(FrameKind::Group);
+            ReceivedFrame::Group(bytes.slice_ref(body))
+        }
     }
 }
 
@@ -531,6 +555,10 @@ pub enum ReceivedFrame {
     /// Phase 3F (ADR-0066): raw Negentropy v1 message bytes. Same
     /// dispatch as `AemPinSketch`.
     AemNegentropy(Bytes),
+    /// ADR-0078: dCBOR-encoded `GroupFrame` envelope. The QUIC receive
+    /// path passes this to the runner's mailbox for group-channel
+    /// dispatch (rides uni streams — group frames can be large).
+    Group(Bytes),
 }
 
 impl ReceivedFrame {
@@ -543,6 +571,7 @@ impl ReceivedFrame {
             Self::RevocationMutation(_) => FrameKind::RevocationMutation,
             Self::AemPinSketch(_) => FrameKind::AemPinSketch,
             Self::AemNegentropy(_) => FrameKind::AemNegentropy,
+            Self::Group(_) => FrameKind::Group,
         }
     }
 
@@ -554,7 +583,8 @@ impl ReceivedFrame {
             | Self::Data(b)
             | Self::RevocationMutation(b)
             | Self::AemPinSketch(b)
-            | Self::AemNegentropy(b) => b,
+            | Self::AemNegentropy(b)
+            | Self::Group(b) => b,
         }
     }
 
@@ -566,7 +596,8 @@ impl ReceivedFrame {
             | Self::Data(b)
             | Self::RevocationMutation(b)
             | Self::AemPinSketch(b)
-            | Self::AemNegentropy(b) => b,
+            | Self::AemNegentropy(b)
+            | Self::Group(b) => b,
         }
     }
 }

@@ -28,6 +28,17 @@ pub enum AddressError {
     /// bits of `SHA-1(counter ‖ ikm)` were NOT all zero.
     #[error("CGA Sec PoW failed: leftmost {expected_zero_bits} bits of Hash2 were not zero")]
     CgaPowFailed { expected_zero_bits: usize },
+
+    /// An [`super::Ipv6Prefix`] declared a prefix length above 128 bits.
+    #[error("invalid IPv6 prefix length: {len} (max 128)")]
+    InvalidPrefixLen { len: u8 },
+
+    /// An [`super::Ipv6Prefix`] carried non-zero host bits (bits at or below
+    /// the prefix length were set). Rejected so a prefix has exactly one
+    /// canonical byte encoding (L2 strict-subset discipline) — otherwise
+    /// `fd00::/8` and `fd00:1::/8` would both name the same prefix.
+    #[error("non-canonical IPv6 prefix: host bits set beyond /{prefix_len}")]
+    NonCanonicalPrefix { prefix_len: u8 },
 }
 
 impl From<ThumbprintError> for AddressError {

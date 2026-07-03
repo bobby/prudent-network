@@ -53,6 +53,7 @@
 #![cfg(all(unix, not(madsim)))]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -60,7 +61,7 @@ use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
 
-use crate::bootstrap::BootstrapPeer;
+use crate::bootstrap::{BootstrapCandidate, BootstrapPeer};
 use crate::metrics::MeshMetrics;
 use crate::quic::{accept, connect, PeerConnection, PeerEndpoint, ReceivedFrame};
 use crate::routing::runner::RoutingFrame;
@@ -259,6 +260,23 @@ impl QuicPeerLinks {
             .cloned()
     }
 
+    /// Snapshot the thumbprints of all currently-registered peers.
+    ///
+    /// A point-in-time clone (not a live view) — the group task uses it to
+    /// broadcast a `GroupFrame` to every direct peer (ADR-0078 M3.4c v0
+    /// delivery: fan-out to direct peers; tree replication is the scaling
+    /// form). A peer that disconnects between the snapshot and the send
+    /// surfaces as a discriminated `UnknownPeer` send failure, not a panic.
+    pub fn thumbs(&self) -> Vec<PubkeyThumbprint> {
+        self.thumb
+            .read()
+            .expect("quic peer links thumb poisoned")
+            .by_thumb
+            .keys()
+            .copied()
+            .collect()
+    }
+
     /// Look up the connection for `ipv6` via the data-plane index.
     /// Used by the data-plane forwarder's dispatch.
     pub fn get_by_ipv6(&self, ipv6: prudent_core::address::Ipv6Address) -> Option<PeerConnection> {
@@ -374,6 +392,15 @@ impl QuicDelivery {
     pub fn peers(&self) -> &Arc<QuicPeerLinks> {
         &self.peers
     }
+
+    /// Borrow the shared metrics handle — used by broadcast call sites
+    /// (e.g. the group task's fan-out) to bump the per-kind
+    /// `_send_failed` counter on the synchronous `UnknownPeer` path,
+    /// which returns before `send_frame` reaches the async send that
+    /// would otherwise count it (L28).
+    pub fn metrics(&self) -> &Arc<MeshMetrics> {
+        &self.metrics
+    }
 }
 
 impl PeerDelivery<RoutingFrame> for QuicDelivery {
@@ -412,6 +439,7 @@ impl PeerDelivery<RoutingFrame> for QuicDelivery {
             RoutingFrame::AemNegentropy(body) => conn
                 .send_aem_negentropy(&body)
                 .map_err(DeliveryErrorSource::Quic),
+            RoutingFrame::Group(body) => conn.send_group(&body).map_err(DeliveryErrorSource::Quic),
         };
 
         send_result.map_err(|src| match src {
@@ -476,6 +504,31 @@ enum DeliveryErrorSource {
 pub struct DirectPeersNextHopTable {
     self_address: prudent_core::address::Ipv6Address,
     peer_links: Arc<QuicPeerLinks>,
+    /// ADR-0077: shared peer table, consulted on an unknown destination
+    /// to find a direct-peer gateway. `None` keeps the pre-ADR-0077
+    /// "Drop unknown destinations" behaviour (tests that don't exercise
+    /// the gateway path).
+    peer_table: Option<Arc<crate::peer::PeerTable>>,
+    /// ADR-0077: whether THIS node is a gateway. An unknown destination
+    /// resolves to `Egress` (hand to local kernel) when set. An
+    /// `AtomicBool` rather than a plain `bool` so the SIGHUP hot-reload
+    /// path ([`Self::set_gateway`]) can flip the role on the live table
+    /// — the data-plane forwarder loops hold this `Arc` for their whole
+    /// lifetime, so an uplink appearing/disappearing must mutate in place
+    /// (no reconstruction, no QUIC teardown). `lookup` reads it per call.
+    is_gateway: AtomicBool,
+    /// M5 (scoped federation adverts): **this node's own** federated
+    /// prefixes (host-supplied, same provenance as `is_gateway`). A
+    /// non-member destination inside one resolves to
+    /// `FederationEgress`. Behind an `RwLock` for the same reason
+    /// `is_gateway` is atomic: the SIGHUP hot-reload path must be able
+    /// to swap the live set without reconstructing the table the
+    /// forwarder loops hold. Bounded by `MAX_FEDERATED_PREFIXES`
+    /// upstream (the runner setter / advert decode cap, L7).
+    self_federated_prefixes: std::sync::RwLock<Vec<prudent_core::address::Ipv6Prefix>>,
+    /// Shared metrics so the gateway drop path bumps its dedicated
+    /// counter (L11). `None` in legacy constructions.
+    metrics: Option<Arc<MeshMetrics>>,
 }
 
 impl DirectPeersNextHopTable {
@@ -484,6 +537,10 @@ impl DirectPeersNextHopTable {
     /// (compute once at runtime startup via
     /// [`prudent_core::address::derive_address_rfc4193`] against
     /// the node's own keyset + network GID).
+    ///
+    /// This legacy constructor has no gateway support — unknown
+    /// destinations always `Drop`. Use [`Self::with_gateway`] to wire
+    /// the ADR-0077 default-route / egress path.
     pub fn new(
         self_address: prudent_core::address::Ipv6Address,
         peer_links: Arc<QuicPeerLinks>,
@@ -491,7 +548,73 @@ impl DirectPeersNextHopTable {
         Self {
             self_address,
             peer_links,
+            peer_table: None,
+            is_gateway: AtomicBool::new(false),
+            self_federated_prefixes: std::sync::RwLock::new(Vec::new()),
+            metrics: None,
         }
+    }
+
+    /// ADR-0077 gateway-aware constructor. `peer_table` is the runner's
+    /// shared table (so gateway flags are read from the same advert
+    /// ingest); `is_gateway` is this node's own role (host-supplied via
+    /// the daemon config); `metrics` carries the dedicated counters.
+    pub fn with_gateway(
+        self_address: prudent_core::address::Ipv6Address,
+        peer_links: Arc<QuicPeerLinks>,
+        peer_table: Arc<crate::peer::PeerTable>,
+        is_gateway: bool,
+        metrics: Arc<MeshMetrics>,
+    ) -> Self {
+        Self {
+            self_address,
+            peer_links,
+            peer_table: Some(peer_table),
+            is_gateway: AtomicBool::new(is_gateway),
+            self_federated_prefixes: std::sync::RwLock::new(Vec::new()),
+            metrics: Some(metrics),
+        }
+    }
+
+    /// ADR-0077 hot-reload: atomically flip this node's gateway role on
+    /// the *live* table without reconstructing it. Called from the SIGHUP
+    /// config-reload path ([`super::run_daemon`]) when the host role-manager
+    /// reports an uplink appeared/disappeared. The data-plane forwarder
+    /// loops keep forwarding throughout — the only change is that the very
+    /// next `lookup` of a non-member destination resolves to `Egress`
+    /// (now a gateway) or `Forward`-toward-a-peer-gateway / `Drop` (no
+    /// longer one). No QUIC peering is torn down. `Release` pairs with the
+    /// `Acquire` load in `lookup`.
+    pub fn set_gateway(&self, is_gateway: bool) {
+        self.is_gateway.store(is_gateway, Ordering::Release);
+    }
+
+    /// Read the live gateway role. Used by the hot-reload path to guard
+    /// against a no-op transition (so the dedicated reload counter only
+    /// counts real changes) and by tests.
+    pub fn is_gateway(&self) -> bool {
+        self.is_gateway.load(Ordering::Acquire)
+    }
+
+    /// M5: swap this node's own federated prefixes on the *live* table —
+    /// the federation analogue of [`Self::set_gateway`], same hot-reload
+    /// contract (no reconstruction, no QUIC teardown; the very next
+    /// `lookup` sees the new set). The caller (the runner setter / the
+    /// daemon config path) enforces the `MAX_FEDERATED_PREFIXES` cap.
+    pub fn set_federated_prefixes(&self, prefixes: Vec<prudent_core::address::Ipv6Prefix>) {
+        *self
+            .self_federated_prefixes
+            .write()
+            .expect("federated prefixes rwlock poisoned") = prefixes;
+    }
+
+    /// Read the live federated-prefix set (hot-reload no-op guard +
+    /// tests), mirroring [`Self::is_gateway`].
+    pub fn federated_prefixes(&self) -> Vec<prudent_core::address::Ipv6Prefix> {
+        self.self_federated_prefixes
+            .read()
+            .expect("federated prefixes rwlock poisoned")
+            .clone()
     }
 
     /// Borrow the local node's IPv6 — useful for tests + the
@@ -499,6 +622,144 @@ impl DirectPeersNextHopTable {
     pub fn self_address(&self) -> prudent_core::address::Ipv6Address {
         self.self_address
     }
+
+    /// ADR-0077: pick a direct-peer gateway's IPv6 to forward an
+    /// unknown (non-member) destination toward. Deterministic:
+    /// lex-min gateway address among direct-peer gateways. Returns
+    /// `None` when no direct-peer gateway is currently linked.
+    fn direct_gateway_ipv6(&self) -> Option<prudent_core::address::Ipv6Address> {
+        let table = self.peer_table.as_ref()?;
+        table
+            .gateway_addresses()
+            .into_iter()
+            .filter(|addr| self.peer_links.get_by_ipv6(*addr).is_some())
+            .min()
+    }
+
+    /// M5 / ADR-0082: federation routing, **total over ULA space**.
+    ///
+    /// Returns `None` exactly when `dest` is not an RFC 4193 ULA
+    /// (`fc00::/7`) — a globally-routable destination that belongs to
+    /// the internet-gateway path. For a ULA destination the decision is
+    /// FINAL (`Some(_)` always): routed federated, or dropped — a ULA
+    /// is by construction not internet-routable, so handing it to the
+    /// gateway path would leak it toward the uplink AND silently fail
+    /// to deliver. Two dedicated drop counters keep the failure modes
+    /// distinct (L28): `federation_no_carrier_drop` (a covering carrier
+    /// is advertised but not a live link) vs `ula_no_route_drop` (no
+    /// coverage at all — typically a `FED_REMOTE_PREFIXES`-steered
+    /// destination whose carrier's advert has been withdrawn, or a
+    /// foreign ULA the mesh never carried).
+    ///
+    /// The ULA bound is also the breadth bound: advert ingest
+    /// count-caps `federated_prefixes` but never bounds their
+    /// *breadth*, so without it a single broad advert (e.g. `::/0`)
+    /// from any peer would capture — or, once its link drops,
+    /// blackhole — the whole mesh's internet egress. It also returns
+    /// before the peer-table scan + Vec allocation, so the common
+    /// internet-forwarding case pays one O(1) byte test.
+    ///
+    /// Carrier choice is deterministic: longest matching prefix (most
+    /// specific claim), then lex-min address — mirroring
+    /// [`Self::direct_gateway_ipv6`]. Loop-free by the ADR-0077
+    /// construction: a carrier whose own prefix covers `dest` egresses
+    /// locally and never forwards. The routing-core mirror is
+    /// `crate::routing::forward::route_to_federation` — same semantics
+    /// (ULA-bounded, LPM-first, never falls back to the internet path);
+    /// only the final tie key differs by layer-available data (tree
+    /// distance there, lex-min address here — the same split as the
+    /// gateway pair, ADR-0082). The contract is EXECUTABLE:
+    /// `tests/federation_parity.rs` sweeps both implementations over
+    /// shared scenarios — if you change semantics here, that test is
+    /// where drift surfaces (issue #20).
+    fn federation_lookup(
+        &self,
+        dest: prudent_core::address::Ipv6Address,
+    ) -> Option<crate::data_plane::next_hop::NextHopDecision> {
+        use crate::data_plane::next_hop::NextHopDecision;
+        if !dest.is_unique_local() {
+            return None;
+        }
+        if self
+            .self_federated_prefixes
+            .read()
+            .expect("federated prefixes rwlock poisoned")
+            .iter()
+            .any(|p| p.contains(&dest))
+        {
+            return Some(NextHopDecision::FederationEgress);
+        }
+        let carriers = self
+            .peer_table
+            .as_ref()
+            .map(|t| t.federation_carrier_addresses(dest))
+            .unwrap_or_default();
+        if carriers.is_empty() {
+            // ADR-0082: no coverage anywhere — drop, never egress.
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_ula_no_route_drop();
+            }
+            return Some(NextHopDecision::Drop);
+        }
+        let live = carriers
+            .into_iter()
+            .filter(|(addr, _)| self.peer_links.get_by_ipv6(*addr).is_some())
+            // Longest prefix first, then lex-min address. `min_by` with
+            // reversed length ordering keeps it a single pass.
+            .min_by(|(a_addr, a_len), (b_addr, b_len)| {
+                b_len.cmp(a_len).then_with(|| a_addr.cmp(b_addr))
+            });
+        Some(match live {
+            Some((addr, _len)) => {
+                if let Some(m) = self.metrics.as_ref() {
+                    m.inc_federation_selected();
+                }
+                NextHopDecision::Forward(addr)
+            }
+            None => {
+                if let Some(m) = self.metrics.as_ref() {
+                    m.inc_federation_no_carrier_drop();
+                }
+                NextHopDecision::Drop
+            }
+        })
+    }
+
+    /// ADR-0077: true when `dest` falls inside this mesh's own
+    /// `fd[GID]::/48` ULA (RFC 4193 prefix byte ‖ the 40-bit network
+    /// GID). Such an address names a mesh member; a non-matching address
+    /// is a non-member (internet) destination. The gateway/egress path
+    /// is reserved for non-members — an in-mesh ULA we have no route to
+    /// must be dropped, never egressed toward the uplink.
+    fn is_mesh_local(&self, dest: prudent_core::address::Ipv6Address) -> bool {
+        use prudent_core::address::{NETWORK_GID_LEN_BYTES, RFC4193_PREFIX_BYTE};
+        let gid = self.peer_links.network_gid();
+        let bytes = dest.as_bytes();
+        bytes[0] == RFC4193_PREFIX_BYTE && bytes[1..1 + NETWORK_GID_LEN_BYTES] == *gid.as_bytes()
+    }
+}
+
+/// Order-insensitive equality of two `federated_prefixes` lists. Both
+/// the SIGHUP hot-reload guard here and the daemon-side watch guard
+/// (`daemon/mod.rs`) treat the prefix list as a SET: routing is
+/// longest-prefix-match, so element order is irrelevant. A reorder-only
+/// config edit is therefore a genuine no-op — it must neither re-apply
+/// the set nor bump `federation_reload_applied` (whose metric doc
+/// promises "a no-op reload to the same set does not increment"). A
+/// plain `Vec` `!=` would treat `[A, B]` and `[B, A]` as a change,
+/// contradicting that contract.
+pub(crate) fn federated_prefix_sets_eq(
+    a: &[prudent_core::address::Ipv6Prefix],
+    b: &[prudent_core::address::Ipv6Prefix],
+) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut a = a.to_vec();
+    let mut b = b.to_vec();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
 }
 
 impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
@@ -508,12 +769,57 @@ impl crate::data_plane::next_hop::NextHopTable for DirectPeersNextHopTable {
     ) -> crate::data_plane::next_hop::NextHopDecision {
         use crate::data_plane::next_hop::NextHopDecision;
         if dest == self.self_address {
-            NextHopDecision::Local
-        } else if self.peer_links.get_by_ipv6(dest).is_some() {
-            NextHopDecision::Forward(dest)
-        } else {
-            NextHopDecision::Drop
+            return NextHopDecision::Local;
         }
+        if self.peer_links.get_by_ipv6(dest).is_some() {
+            return NextHopDecision::Forward(dest);
+        }
+        // ADR-0077: a destination inside this mesh's own `fd[GID]::/48`
+        // ULA is a mesh member we hold no direct link to (a multi-hop
+        // member, or one currently unreachable). It MUST NOT be treated
+        // as an internet destination: egressing/forwarding it toward a
+        // gateway would both leak the in-mesh ULA toward the uplink and
+        // silently fail to deliver. Drop it locally (the pre-ADR-0077
+        // behavior for an unroutable member dest). Only a destination
+        // OUTSIDE the mesh /48 is a genuine non-member (internet) address.
+        if self.is_mesh_local(dest) {
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_mesh_no_route_drop();
+            }
+            return NextHopDecision::Drop;
+        }
+        // M5 / ADR-0082: federation owns ULA space — a non-member ULA
+        // destination is routed federated (self's prefix →
+        // FederationEgress; a live peer carrier's → Forward toward it)
+        // or DROPPED, and never reaches the internet-gateway path below
+        // (a ULA is not internet-routable; egressing it would leak it
+        // toward the uplink and silently fail). `federation_lookup`
+        // returns `None` only for a globally-routable destination.
+        if let Some(decision) = self.federation_lookup(dest) {
+            return decision;
+        }
+        // Non-member (internet) destination. A gateway egresses it
+        // locally; a client forwards it toward a known direct-peer
+        // gateway; otherwise it drops with the dedicated counter (loop
+        // guard 1 keeps this loop-free — a gateway never forwards an
+        // unknown dest).
+        if self.is_gateway.load(Ordering::Acquire) {
+            return NextHopDecision::Egress;
+        }
+        if let Some(gw) = self.direct_gateway_ipv6() {
+            // This node is a client routing toward someone else's uplink.
+            // Bump the dedicated counter here (the data-plane Forward arm
+            // counts it as an ordinary forward, so this is the only place
+            // gateway_selected_total becomes live in production).
+            if let Some(m) = self.metrics.as_ref() {
+                m.inc_gateway_selected();
+            }
+            return NextHopDecision::Forward(gw);
+        }
+        if let Some(m) = self.metrics.as_ref() {
+            m.inc_gateway_no_gateway_known_drop();
+        }
+        NextHopDecision::Drop
     }
 }
 
@@ -563,6 +869,41 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 /// Multi-VC selection-by-peer-scope is a deferred follow-up;
 /// `run_daemon` fails-fast at startup if `cfg.member_vc_paths.len() > 1`
 /// rather than silently picking `[0]`.
+/// M4.2b: the live revocation source the daemon's poll loop drives. The
+/// `provider` is a file-backed status provider (shares the snapshot file with
+/// the admission verifier — see [`crate::trust::build_file_status_provider`]),
+/// so out-of-band operator revocations propagate to eviction without a
+/// restart. `poll_interval` is the tick cadence (production
+/// [`REVOCATION_POLL_INTERVAL_MS`]; tests use a short interval + `FixedClock`).
+#[cfg(feature = "admission-trust")]
+#[derive(Clone)]
+pub struct RevocationSource {
+    /// Live status provider the RevocationPoller fetches buckets from.
+    pub provider: std::sync::Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+    /// Poll cadence.
+    pub poll_interval: std::time::Duration,
+}
+
+/// M4.2b: daemon-layer registry of currently-connected VC-admitted peers'
+/// [`MemberView`](prudent_admission::agents::MemberView)s, keyed by
+/// thumbprint. Written at the admission chokepoint
+/// (`handle_accepted_connection`, on a successful `vc_negotiate`) and read by
+/// the RevocationPoller driver (`revocation_poll_loop`) to keep the poller
+/// registry in sync. Pruned on peer disconnect (`peer_inbound_task` cleanup)
+/// so it tracks only currently-connected admitted peers: an insert-only
+/// registry would grow unboundedly and — once departed peers' stale entries
+/// pushed the poller past its issuer/member caps — would make newly-admitted
+/// peers fail to register and become un-evictable. A transiently-stale entry
+/// (between disconnect and prune) is harmless — the sweep's
+/// `disconnect_revoked` filters against the live `direct_peers` and the poller
+/// drops expired members.
+#[cfg(feature = "admission-trust")]
+pub type AdmittedMemberRegistry = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<PubkeyThumbprint, prudent_admission::agents::MemberView>,
+    >,
+>;
+
 #[cfg(feature = "admission-trust")]
 #[derive(Clone)]
 pub struct AdmissionContext {
@@ -596,6 +937,19 @@ pub struct AdmissionContext {
     /// but dormant; the loop is the gap #11 named, and it activates the
     /// moment a source drives this channel. Tests drive it directly.
     pub revoked_rx: watch::Receiver<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    /// M4.2b: the poll loop publishes revoked deltas here — this feeds
+    /// `revoked_rx` → `revocation_sweep_loop` → `disconnect_revoked`.
+    /// Separated from `revoked_rx` so the daemon keeps the sender alive
+    /// independently of the poll loop, and tests can fire it directly.
+    pub revoked_tx: watch::Sender<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    /// M4.2b: live status source the RevocationPoller polls. `None` leaves the
+    /// sweep dormant (no snapshot configured / fail-closed stub). `Some`
+    /// spawns the poll loop that reconciles the poller registry with the
+    /// `admitted_members` registry and evicts revoked peers mid-session.
+    pub revocation_source: Option<RevocationSource>,
+    /// M4.2b: registry of currently-connected VC-admitted peers' MemberViews,
+    /// populated at the admission chokepoint and read by the poll loop.
+    pub admitted_members: AdmittedMemberRegistry,
 }
 
 /// Render a [`prudent_core::capability::ScopeSet`] as a
@@ -835,6 +1189,62 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
+                    // M4.2b: retain the admitted peer's MemberView so the
+                    // RevocationPoller can track it against the live status
+                    // source and evict it mid-session if its VC is revoked.
+                    let view = prudent_admission::agents::MemberView {
+                        vc_id: claim.claim.vc_id,
+                        issuer: claim.issuer.clone(),
+                        subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
+                        subject_keys: claim.claim.subject_keys.clone(),
+                        capabilities: claim.effective_capabilities.clone(),
+                        valid_until: claim.claim.valid_until,
+                        status_list_ref: claim.claim.status_list_ref.clone(),
+                    };
+                    if let Ok(mut reg) = admission.admitted_members.lock() {
+                        reg.insert(peer_thumb, view);
+                    }
+                    // ADR-0077 (#1): carry the peer's gateway-role
+                    // authorization into runner state, keyed on the
+                    // AUTHENTICATED thumbprint, so the advert-downgrade gate
+                    // enforces it. Emitted here — before `register` + the
+                    // `PeerUp` below — so the runner records it ahead of any
+                    // advert the peer can send. Closes the bypass where the
+                    // daemon path (unlike the runner's `admit_quic_peer_with_vc`)
+                    // left `vc_gateway_authorization` unpopulated, trusting an
+                    // unauthorized peer's self-signed `is_gateway` flag.
+                    let authorized =
+                        crate::trust::vc_authorizes_gateway(&claim.effective_capabilities);
+                    if let Err(e) = mailbox_tx
+                        .send(TransportEvent::VcGatewayAuthorization {
+                            thumb: peer_thumb,
+                            authorized,
+                        })
+                        .await
+                    {
+                        // Mailbox closed — runner exited. Nothing registered
+                        // yet, so just bail (mirrors the PeerUp-send path).
+                        return Err(DaemonError::MailboxClosed(format!(
+                            "VcGatewayAuthorization send: {e}"
+                        )));
+                    }
+                    // M5: same recording for the federation-carrier role
+                    // (`mesh.federation`), same ordering guarantee — before
+                    // `register` + `PeerUp`, so the runner's advert-ingest
+                    // gate sees the authorization ahead of any advert.
+                    let federation_authorized =
+                        crate::trust::vc_authorizes_federation(&claim.effective_capabilities);
+                    if let Err(e) = mailbox_tx
+                        .send(TransportEvent::VcFederationAuthorization {
+                            thumb: peer_thumb,
+                            authorized: federation_authorized,
+                        })
+                        .await
+                    {
+                        return Err(DaemonError::MailboxClosed(format!(
+                            "VcFederationAuthorization send: {e}"
+                        )));
+                    }
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);
@@ -880,8 +1290,23 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         return Err(DaemonError::MailboxClosed(format!("PeerUp send: {e}")));
     }
 
+    // M4.2b: hand the per-peer task a handle to the admitted-member registry
+    // so it can prune this peer's MemberView on disconnect. Without this the
+    // registry is insert-only and grows unboundedly; worse, once a departed
+    // peer's stale entry pushes the RevocationPoller past its issuer/member
+    // caps, newly-admitted peers fail to register and become un-evictable.
+    #[cfg(feature = "admission-trust")]
+    let admitted_members = admission.as_ref().map(|a| Arc::clone(&a.admitted_members));
+
     tokio::spawn(peer_inbound_task(
-        conn, peer_thumb, peers, mailbox_tx, metrics, data_plane,
+        conn,
+        peer_thumb,
+        peers,
+        mailbox_tx,
+        metrics,
+        data_plane,
+        #[cfg(feature = "admission-trust")]
+        admitted_members,
     ));
 
     Ok(())
@@ -932,6 +1357,7 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
     data_plane: InboundDataPlaneDeps<T>,
+    #[cfg(feature = "admission-trust")] admitted_members: Option<AdmittedMemberRegistry>,
 ) {
     let callback_metrics = Arc::clone(&metrics);
     let callback_mailbox = mailbox_tx.clone();
@@ -1000,6 +1426,16 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     //  3. bump the disconnected counter so operator dashboards
     //     reflect the disconnect.
     peers.unregister(peer_thumb);
+    // M4.2b: prune the admitted-member registry so it tracks only
+    // currently-connected peers. A poisoned lock is a bug elsewhere; skip the
+    // prune (the poll loop's reconciliation tolerates a stale entry) rather
+    // than panic in the disconnect path.
+    #[cfg(feature = "admission-trust")]
+    if let Some(reg) = &admitted_members {
+        if let Ok(mut reg) = reg.lock() {
+            reg.remove(&peer_thumb);
+        }
+    }
     if mailbox_tx
         .send(TransportEvent::PeerDown(peer_thumb))
         .await
@@ -1070,6 +1506,7 @@ fn translate_received_frame(
         ReceivedFrame::RevocationMutation(bytes) => Some(RoutingFrame::RevMut(bytes)),
         ReceivedFrame::AemPinSketch(bytes) => Some(RoutingFrame::AemPinSketch(bytes)),
         ReceivedFrame::AemNegentropy(bytes) => Some(RoutingFrame::AemNegentropy(bytes)),
+        ReceivedFrame::Group(bytes) => Some(RoutingFrame::Group(bytes)),
         ReceivedFrame::Data(_) => {
             // Defense in depth (3-D.3b.3): inbound_loop_for_connection
             // routes Data to its own dispatch and never hands it to
@@ -1136,6 +1573,10 @@ fn translate_received_frame(
 pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
     bootstrap_peers: Vec<BootstrapPeer>,
+    // Topology 2 self-assembly (M1): mDNS-discovered neighbors arrive here and
+    // are merged into the eligible set at runtime. `None` when mDNS is disabled
+    // — the loop then dials only the static `bootstrap_peers`.
+    mut candidates_rx: Option<mpsc::Receiver<BootstrapCandidate>>,
     self_thumb: PubkeyThumbprint,
     peer_links: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
@@ -1151,61 +1592,80 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
         ));
     }
 
-    // Skip self in the eligible set so a node listed in its own
-    // bootstrap list (e.g. a single-file shared across the mesh)
-    // doesn't attempt to connect to its own listening port.
-    let eligible: Vec<BootstrapPeer> = bootstrap_peers
+    // Eligible set, keyed by thumbprint so mDNS-discovered candidates can be
+    // merged in at runtime (Topology 2). Seeded from the static list, skipping
+    // self so a node listed in its own bootstrap list (e.g. a single shared
+    // file) doesn't dial its own listening port.
+    let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = bootstrap_peers
         .into_iter()
         .filter(|p| p.thumbprint != self_thumb)
+        .map(|p| (p.thumbprint, p))
         .collect();
 
-    if eligible.is_empty() {
-        tracing::info!("bootstrap_loop: no eligible bootstrap peers; sleeping until shutdown");
-        // Just wait for shutdown — no work to do.
+    // Nothing to dial AND no discovery source → just wait for shutdown. (With
+    // mDNS enabled we proceed even with an empty static list — the loop parks
+    // on the candidate channel until a neighbour is discovered.)
+    if eligible.is_empty() && candidates_rx.is_none() {
+        tracing::info!(
+            "bootstrap_loop: no eligible bootstrap peers and no discovery; sleeping until shutdown"
+        );
         let _ = shutdown_rx.recv().await;
         return Ok(());
     }
 
     loop {
-        // Eligibility per sweep: not currently in peer_links. This
-        // means a peer that disconnected since the last sweep
-        // automatically becomes a retry target without any
-        // PeerDown / runner signalling — peer_links is the single
-        // source of truth for "currently connected".
-        let unconnected: Vec<&BootstrapPeer> = eligible
-            .iter()
-            .filter(|p| peer_links.get(p.thumbprint).is_none())
-            .collect();
-
-        if unconnected.is_empty() {
-            tracing::info!(
-                connected = peer_links.len(),
-                "bootstrap_loop: all bootstrap peers connected; sleeping until next sweep"
-            );
-        } else {
-            tracing::info!(
-                unconnected = unconnected.len(),
-                connected = peer_links.len(),
-                "bootstrap_loop: starting connect sweep"
-            );
-            run_bootstrap_sweep(
-                &endpoint,
-                &unconnected,
-                Arc::clone(&peer_links),
-                mailbox_tx.clone(),
-                Arc::clone(&metrics),
-                data_plane.clone(),
-                #[cfg(feature = "admission-trust")]
-                admission.clone(),
-            )
-            .await;
+        // Drain any pending mDNS-discovered candidates into the eligible set
+        // before computing this sweep (Topology 2 self-assembly).
+        if let Some(rx) = candidates_rx.as_mut() {
+            while let Ok(cand) = rx.try_recv() {
+                if merge_candidate(&mut eligible, cand, self_thumb) {
+                    metrics.inc_production_bootstrap_discovered();
+                }
+            }
         }
 
-        // Sleep with jitter OR exit on shutdown — whichever fires
-        // first. Even when all peers are connected we keep waking
-        // on the retry interval so that a subsequent disconnect
-        // gets noticed within one BOOTSTRAP_RETRY_INTERVAL of the
-        // next iteration.
+        // Eligibility per sweep: not currently in peer_links — the single
+        // source of truth for "currently connected", so a peer that
+        // disconnected since the last sweep becomes a retry target with no
+        // PeerDown / runner signalling. The immutable borrow of `eligible` is
+        // scoped to this block so it ends before the select below (which may
+        // mutate `eligible` via a freshly-arrived candidate).
+        {
+            let unconnected: Vec<&BootstrapPeer> = eligible
+                .values()
+                .filter(|p| peer_links.get(p.thumbprint).is_none())
+                .collect();
+
+            if unconnected.is_empty() {
+                tracing::info!(
+                    connected = peer_links.len(),
+                    eligible = eligible.len(),
+                    "bootstrap_loop: all eligible peers connected; sleeping until next sweep"
+                );
+            } else {
+                tracing::info!(
+                    unconnected = unconnected.len(),
+                    connected = peer_links.len(),
+                    "bootstrap_loop: starting connect sweep"
+                );
+                run_bootstrap_sweep(
+                    &endpoint,
+                    &unconnected,
+                    Arc::clone(&peer_links),
+                    mailbox_tx.clone(),
+                    Arc::clone(&metrics),
+                    data_plane.clone(),
+                    #[cfg(feature = "admission-trust")]
+                    admission.clone(),
+                )
+                .await;
+            }
+        }
+
+        // Sleep with jitter, exit on shutdown, OR wake early when a neighbour
+        // is discovered — whichever fires first. Waking on a fresh candidate
+        // dials it without waiting a full retry interval; the static-peer
+        // retry still happens on the timer.
         let sleep = jittered_retry_interval();
         tokio::select! {
             biased;
@@ -1213,8 +1673,73 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
                 tracing::info!("bootstrap_loop: shutdown signal received; exiting");
                 return Ok(());
             }
+            cand = next_candidate(&mut candidates_rx) => {
+                match cand {
+                    Some(cand) => {
+                        if merge_candidate(&mut eligible, cand, self_thumb) {
+                            metrics.inc_production_bootstrap_discovered();
+                        }
+                    }
+                    // Channel closed (the bootstrap manager exited): stop
+                    // selecting it so the arm doesn't busy-spin on `None`.
+                    None => candidates_rx = None,
+                }
+            }
             _ = tokio::time::sleep(sleep) => {}
         }
+    }
+}
+
+/// Merge a discovery candidate into `bootstrap_loop`'s eligible set. Returns
+/// `true` when it added a new peer or a new address for an existing peer (so
+/// the caller bumps `production_bootstrap_discovered`). Skips self, and
+/// enforces the L7 caps (`MAX_BOOTSTRAP_PEERS` on the growing set,
+/// `MAX_ADDRESSES_PER_PEER` per peer) so a hostile mDNS responder can't grow
+/// the set unboundedly.
+fn merge_candidate(
+    eligible: &mut HashMap<PubkeyThumbprint, BootstrapPeer>,
+    cand: BootstrapCandidate,
+    self_thumb: PubkeyThumbprint,
+) -> bool {
+    if cand.thumbprint == self_thumb {
+        return false;
+    }
+    match eligible.get_mut(&cand.thumbprint) {
+        Some(peer) => {
+            if peer.addresses.contains(&cand.address)
+                || peer.addresses.len() >= crate::bootstrap::MAX_ADDRESSES_PER_PEER
+            {
+                return false;
+            }
+            peer.addresses.push(cand.address);
+            true
+        }
+        None => {
+            if eligible.len() >= crate::bootstrap::MAX_BOOTSTRAP_PEERS {
+                return false;
+            }
+            eligible.insert(
+                cand.thumbprint,
+                BootstrapPeer {
+                    thumbprint: cand.thumbprint,
+                    addresses: vec![cand.address],
+                    comment: None,
+                },
+            );
+            true
+        }
+    }
+}
+
+/// Await the next discovery candidate, or park forever when discovery is
+/// disabled / the channel closed. Lets `bootstrap_loop`'s `select!` treat
+/// "no discovery" uniformly without a separate code path.
+async fn next_candidate(
+    rx: &mut Option<mpsc::Receiver<BootstrapCandidate>>,
+) -> Option<BootstrapCandidate> {
+    match rx {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1507,9 +2032,41 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     self_keyset: prudent_core::identity::KeySetBytes,
     secrets: SecretKeyBundle,
     bootstrap_peers: Vec<BootstrapPeer>,
+    // Topology 2 self-assembly (M1): mDNS-discovered candidates, forwarded to
+    // `bootstrap_loop`. `None` when mDNS discovery is disabled.
+    candidates_rx: Option<mpsc::Receiver<BootstrapCandidate>>,
     endpoint: PeerEndpoint,
     tun: Arc<T>,
     metrics: Arc<MeshMetrics>,
+    // ADR-0077: whether this node advertises `is_gateway = true` and
+    // egresses non-member destinations. Host-supplied via the daemon
+    // config (`gateway`); the daemon never probes interfaces (L26). This
+    // is the value at startup; subsequent host-driven changes arrive on
+    // `gateway_rx` (SIGHUP hot-reload) without a process restart.
+    gateway: bool,
+    // ADR-0077 hot-reload: the host role-manager flips `gateway` in the
+    // config and SIGHUPs the daemon; `run_daemon` re-reads the config and
+    // pushes the new value here. We apply it to the live next-hop table +
+    // the runner's advertised role with no QUIC teardown. The initial
+    // watch value equals `gateway` above (so a startup-time read is a
+    // no-op); only genuine changes are applied + counted.
+    mut gateway_rx: watch::Receiver<bool>,
+    // M5 (scoped federation adverts): the peer-network prefixes this node
+    // can reach across a federation boundary — host-supplied, same
+    // provenance + L26 posture as `gateway`. Applied to the runner (so
+    // adverts carry the claim) and the next-hop table (so matching
+    // destinations FederationEgress) before the first advertisement
+    // tick. Startup value; subsequent host-driven changes arrive on
+    // `federated_prefixes_rx` (SIGHUP hot-reload, M5.1c).
+    federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    // M5.1c hot-reload: the federation mirror of `gateway_rx` — the host
+    // role-manager edits `federated_prefixes` in the config and SIGHUPs
+    // the daemon; `run_daemon` re-reads the config and pushes the new set
+    // here. Applied to the live next-hop table + the runner's advertised
+    // claim with no QUIC teardown. The initial watch value equals
+    // `federated_prefixes` above (startup read is a no-op); only genuine
+    // changes are applied + counted.
+    mut federated_prefixes_rx: watch::Receiver<Vec<prudent_core::address::Ipv6Prefix>>,
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut external_shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
@@ -1587,7 +2144,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                 // path.
                 use crate::routing::election::NonceMaterial;
                 let mut epoch_id = [0u8; 16];
-                let mut jitter_buf = [0u8; 4];
+                let mut jitter_buf = [0u8; 8];
                 if let Err(e) =
                     getrandom::fill(&mut epoch_id).and_then(|()| getrandom::fill(&mut jitter_buf))
                 {
@@ -1598,9 +2155,21 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
                     );
                     std::process::abort();
                 }
+                // Draw both jitters WITHIN their documented ranges
+                // (the L26 contract: "caller picks within the spec
+                // range"). The consumers clamp as belt-and-braces, but
+                // the AEM tick task also `debug_assert!`s the range —
+                // a raw u32 here only ever escaped that assert because
+                // the 30 s AEM tick outlives short debug-mode e2e
+                // runs. Modulo bias is irrelevant for herd-avoidance
+                // jitter.
+                let aem_raw = u32::from_le_bytes(jitter_buf[..4].try_into().expect("4 bytes"));
+                let advert_raw = u32::from_le_bytes(jitter_buf[4..].try_into().expect("4 bytes"));
                 NonceMaterial {
                     epoch_id,
-                    aem_jitter_ms: u32::from_le_bytes(jitter_buf),
+                    aem_jitter_ms: aem_raw % (crate::aem::BASELINE_JITTER_MAX_MS + 1),
+                    advert_jitter_ms: advert_raw
+                        % (crate::routing::election::ADVERT_JITTER_MAX_MS as u32 + 1),
                 }
             }
         }),
@@ -1609,6 +2178,14 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         election_mode: crate::routing::election::ElectionMode::V1LowestThumbprint,
         initial_authorized_roots: Vec::new(),
         aem_tick_interval: Duration::from_secs(30),
+        // ADR-0083 (issue #21): steady-state advert cadence per
+        // MESH_ROUTING §3.3 (30 s + 0..=5 s jitter). Hot-reload /
+        // topology changes still propagate in ~one 200 ms tick via
+        // the expedited content-change path.
+        advert_interval: Duration::from_secs(30),
+        // ADR-0083: ROOT_TIMEOUT_MS / 3 — two consecutive refresh
+        // losses still leave the 30 s freshness window intact.
+        root_refresh_interval: Duration::from_secs(10),
     };
 
     // Spawn the TreeRunner. Holds the run-loop on its own internal
@@ -1643,13 +2220,45 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         runtime_shutdown_tx.subscribe(),
     ));
 
+    // ADR-0077: set the host-supplied gateway role before the runner's
+    // first advertisement tick, so the very first PeerAdvertisement
+    // already carries the correct `is_gateway` claim.
+    tree_runner.set_gateway(gateway).await;
+    // M5: same before-first-tick contract for the federation claim. The
+    // cap violation is a startup config error — fail loudly (L11).
+    tree_runner
+        .set_federated_prefixes(federated_prefixes.clone())
+        .await
+        .map_err(DaemonError::FederatedPrefixes)?;
+    // Critical: give the runner the REAL network GID so its advertised
+    // `node_address` matches the cert-derived address registered in
+    // QuicPeerLinks. Otherwise gateway selection (which matches the
+    // advertised address against peer_links) never resolves a gateway —
+    // the runner otherwise advertises an all-zero-GID placeholder address.
+    tree_runner.set_network_gid(endpoint.network_gid()).await;
+
     // Construct the per-peer inbound data-plane deps once and
     // clone into accept_loop + bootstrap_loop; each spawned
     // per-peer inbound task gets a fresh clone via
-    // `handle_accepted_connection`.
-    let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> = Arc::new(
-        DirectPeersNextHopTable::new(self_address, Arc::clone(&peer_links)),
-    );
+    // `handle_accepted_connection`. ADR-0077: the gateway-aware table
+    // shares the runner's peer table so peer gateway flags are read
+    // from the same advert ingest.
+    // Concrete-typed Arc kept here so the SIGHUP hot-reload loop below can
+    // call `set_gateway` on the live table; the same object is shared
+    // (coerced to `dyn NextHopTable`) into every data-plane loop, so a
+    // flip is visible to all forwarders on their next lookup.
+    let next_hop_table = Arc::new(DirectPeersNextHopTable::with_gateway(
+        self_address,
+        Arc::clone(&peer_links),
+        tree_runner.peer_table(),
+        gateway,
+        Arc::clone(&metrics),
+    ));
+    // M5: seed the table's own-federated-prefix set (already validated
+    // against the cap by the runner setter above).
+    next_hop_table.set_federated_prefixes(federated_prefixes);
+    let next_hop_for_inbound: Arc<dyn crate::data_plane::next_hop::NextHopTable> =
+        Arc::clone(&next_hop_table) as Arc<dyn crate::data_plane::next_hop::NextHopTable>;
     let inbound_data_plane = InboundDataPlaneDeps {
         tun: Arc::clone(&tun),
         next_hop: Arc::clone(&next_hop_for_inbound),
@@ -1660,6 +2269,21 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // revocation-sweep task can subscribe to it.
     #[cfg(feature = "admission-trust")]
     let revoked_rx = admission.as_ref().map(|a| a.revoked_rx.clone());
+    // M4.2b: capture the poll-loop inputs (source + sender + clock) before
+    // `admission` is moved into the bootstrap loop below. `None` when no
+    // revocation source is configured (stub verifier) — the sweep then stays
+    // dormant, exactly as before M4.2.
+    #[cfg(feature = "admission-trust")]
+    let revocation_poll_inputs = admission.as_ref().and_then(|a| {
+        a.revocation_source.clone().map(|src| {
+            (
+                a.revoked_tx.clone(),
+                a.clock.clone(),
+                src,
+                Arc::clone(&a.admitted_members),
+            )
+        })
+    });
 
     // Spawn the accept loop.
     let accept_handle = tokio::spawn(accept_loop(
@@ -1677,6 +2301,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     let bootstrap_handle = tokio::spawn(bootstrap_loop(
         endpoint.clone(),
         bootstrap_peers,
+        candidates_rx,
         self_thumb,
         Arc::clone(&peer_links),
         mailbox_tx,
@@ -1727,12 +2352,94 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         ))
     });
 
+    // M4.2b: the revocation SOURCE. When a live status source is configured,
+    // drive a RevocationPoller off it — the production replacement for the
+    // dormant `revoked_tx.closed()` holder. It feeds the sweep above.
+    #[cfg(feature = "admission-trust")]
+    let revocation_poll_handle =
+        revocation_poll_inputs.map(|(revoked_tx, clock, src, admitted_members)| {
+            tokio::spawn(revocation_poll_loop(
+                admitted_members,
+                src.provider,
+                revoked_tx,
+                clock,
+                src.poll_interval,
+                Arc::clone(&metrics),
+                runtime_shutdown_tx.subscribe(),
+            ))
+        });
+
     tracing::info!(
         "run_runtime: TreeRunner + accept_loop + bootstrap_loop + outbound_loop spawned"
     );
 
-    // Wait for the external shutdown signal.
-    let _ = external_shutdown_rx.recv().await;
+    // Wait for the external shutdown signal, applying any gateway-role
+    // (ADR-0077) or federated-prefix (M5.1c) hot-reloads that arrive in
+    // the meantime. `biased` so a pending shutdown always wins over a
+    // role change. A dropped watch SENDER disables only that channel's
+    // arm — the other channel (and the shutdown wait) keeps running;
+    // callers legitimately drop one sender while keeping the other live
+    // (a role that can never change at runtime).
+    let mut gateway_watch_live = true;
+    let mut federated_watch_live = true;
+    loop {
+        tokio::select! {
+            biased;
+            _ = external_shutdown_rx.recv() => break,
+            changed = gateway_rx.changed(), if gateway_watch_live => {
+                if changed.is_err() {
+                    // Sender dropped — this role can no longer change.
+                    // Stop polling the channel; keep serving the rest.
+                    gateway_watch_live = false;
+                    continue;
+                }
+                let want = *gateway_rx.borrow_and_update();
+                // Guard on the live value so a no-op reload (same role)
+                // neither re-advertises nor bumps the dedicated counter.
+                if want != next_hop_table.is_gateway() {
+                    next_hop_table.set_gateway(want);
+                    tree_runner.set_gateway(want).await;
+                    metrics.inc_gateway_reload_applied();
+                    tracing::info!(
+                        gateway = want,
+                        "gateway role hot-reloaded via SIGHUP (ADR-0077); no restart, QUIC peerings intact"
+                    );
+                }
+            }
+            changed = federated_prefixes_rx.changed(), if federated_watch_live => {
+                if changed.is_err() {
+                    federated_watch_live = false;
+                    continue;
+                }
+                let want = federated_prefixes_rx.borrow_and_update().clone();
+                // Guard on the live table value: a no-op reload (same
+                // SET — order-insensitive, matching the documented
+                // `federation_reload_applied` semantics) neither
+                // re-applies nor bumps the counter.
+                if !federated_prefix_sets_eq(&want, &next_hop_table.federated_prefixes()) {
+                    // Runner first: the config parse already enforced the
+                    // cap, so this cannot fail; if it ever does
+                    // (invariant broken), apply NOTHING — table + runner
+                    // stay consistent on the old set — and say so loudly
+                    // (L11).
+                    match tree_runner.set_federated_prefixes(want.clone()).await {
+                        Ok(()) => {
+                            next_hop_table.set_federated_prefixes(want.clone());
+                            metrics.inc_federation_reload_applied();
+                            tracing::info!(
+                                prefixes = want.len(),
+                                "federated prefixes hot-reloaded via SIGHUP (M5); no restart, QUIC peerings intact"
+                            );
+                        }
+                        Err(e) => tracing::error!(
+                            error = %e,
+                            "federated-prefix hot-reload rejected by runner — config-validation invariant broken; live set unchanged"
+                        ),
+                    }
+                }
+            }
+        }
+    }
     tracing::info!("run_runtime: external shutdown received; draining");
 
     // Fire internal shutdown to accept_loop + bootstrap_loop + the
@@ -1761,6 +2468,11 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // aborts its event/tick subtasks (F4 ordering).
     #[cfg(feature = "admission-trust")]
     if let Some(h) = revocation_sweep_handle {
+        h.abort();
+        let _ = h.await;
+    }
+    #[cfg(feature = "admission-trust")]
+    if let Some(h) = revocation_poll_handle {
         h.abort();
         let _ = h.await;
     }
@@ -1808,9 +2520,266 @@ async fn revocation_sweep_loop(
     }
 }
 
+/// M4.2b: default RevocationPoller cadence — 30 s, matching the steady-state
+/// anti-entropy interval. A revoked member is evicted within one poll period
+/// of the operator updating the snapshot file (plus the sweep latency).
+pub const REVOCATION_POLL_INTERVAL_MS: u64 = 30_000;
+
+/// M4.2b (ADR-0080 / ADR-0024): the production revocation **source**. Replaces
+/// the dormant `revoked_tx.closed()` holder with a real
+/// [`RevocationPoller`](prudent_admission::agents::RevocationPoller) driven off
+/// the live status source (a file-backed provider that re-reads the snapshot
+/// each fetch — M4.2a). On each tick it:
+///
+/// 1. reconciles the poller registry with the [`AdmittedMemberRegistry`] the
+///    admission chokepoint populates — register new, unregister gone;
+/// 2. polls the status source ([`RevocationPoller::tick`]), which fetches each
+///    referenced bucket, drops expired members, and computes the newly-revoked
+///    **delta**;
+/// 3. publishes any non-empty delta on `revoked_tx`, which feeds
+///    `revocation_sweep_loop` → `disconnect_revoked` (the eviction sink).
+///
+/// Determinism (L18/L26): the tick cadence uses `tokio::time::interval` (the
+/// madsim cfg-split virtual clock under the determinism lane — though this
+/// module is `#[cfg(not(madsim))]` today) and `now_ms` comes from the
+/// caller-supplied [`Clock`](prudent_core::clock::Clock), never
+/// `SystemTime::now()`.
+#[cfg(feature = "admission-trust")]
+async fn revocation_poll_loop(
+    admitted_members: AdmittedMemberRegistry,
+    provider: Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
+    revoked_tx: watch::Sender<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
+    clock: Arc<dyn prudent_core::clock::Clock>,
+    poll_interval: Duration,
+    metrics: Arc<MeshMetrics>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) {
+    use prudent_admission::agents::{PollerConfig, RevocationPoller};
+
+    let (poller, _initial) = RevocationPoller::new(
+        provider,
+        PollerConfig {
+            interval: poll_interval,
+            ..Default::default()
+        },
+        Arc::clone(&clock),
+    );
+
+    // Thumbprints currently registered with the poller — so we know which to
+    // unregister when a peer leaves the live admitted set.
+    let mut registered: std::collections::HashSet<PubkeyThumbprint> =
+        std::collections::HashSet::new();
+    // The last inactive (revoked-or-expired) set we published, so we only
+    // wake the sweep when the set actually changes (see below).
+    let mut last_published: std::collections::HashSet<PubkeyThumbprint> =
+        std::collections::HashSet::new();
+
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => return,
+            _ = ticker.tick() => {
+                let now_ms = clock.now_ms();
+
+                // Reconcile the poller registry with the admitted-member set.
+                // A poisoned lock must NOT be read as "no members" — that
+                // would unregister every tracked member below and silently
+                // halt all revocation enforcement. Skip this tick's
+                // reconciliation instead (bump the L28 counter) and retry on
+                // the next tick, keeping the poller's prior registry intact.
+                let views: Vec<prudent_admission::agents::MemberView> =
+                    match admitted_members.lock() {
+                        Ok(reg) => reg.values().cloned().collect(),
+                        Err(_) => {
+                            metrics.inc_revocation_poll_failed();
+                            tracing::warn!(
+                                "revocation poll: admitted_members lock poisoned; \
+                                 skipping reconciliation this tick"
+                            );
+                            continue;
+                        }
+                    };
+                let current: std::collections::HashSet<PubkeyThumbprint> =
+                    views.iter().map(|v| v.subject_pubkey_thumbprint).collect();
+                // Register ONLY the members the poller isn't already tracking.
+                // `register_member` rescans all distinct issuers on each call,
+                // so re-registering the whole set every tick is O(N^2) for zero
+                // membership change. A rotated VC keeps the same thumbprint and
+                // is re-registered on the peer's next reconnect (which re-inserts
+                // into `admitted_members`), so a diff-based register is sound.
+                for view in views {
+                    let thumb = view.subject_pubkey_thumbprint;
+                    if registered.contains(&thumb) {
+                        continue;
+                    }
+                    match poller.register_member(view) {
+                        Ok(()) => {
+                            registered.insert(thumb);
+                        }
+                        Err(e) => {
+                            // A rejected registration (poller cap) means this
+                            // peer is untracked and cannot be evicted — a
+                            // silent-drop path, so make it visible (L28).
+                            metrics.inc_revocation_poll_failed();
+                            tracing::warn!(?e, "revocation poll: register_member failed");
+                        }
+                    }
+                }
+                let gone: Vec<PubkeyThumbprint> =
+                    registered.difference(&current).copied().collect();
+                for thumb in gone {
+                    poller.unregister_member(&thumb);
+                    registered.remove(&thumb);
+                }
+
+                // Poll the live status source and publish the FULL set of
+                // registered-but-inactive (revoked or expired) thumbprints —
+                // not the poller's one-shot active->inactive delta.
+                //
+                // The delta drops a thumbprint after emitting it once, so a
+                // peer revoked before it ever entered the active set (revoked
+                // within one poll interval of admission) would never appear in
+                // any delta and never be evicted. Publishing the cumulative
+                // inactive set instead is idempotent (`disconnect_revoked`
+                // filters against the live `direct_peers`) and self-healing:
+                // a coalesced/lost watch update is recovered on the next tick
+                // because an inactive member stays in the set until it leaves
+                // `registered` (i.e. disconnects). We only send when the set
+                // is non-empty AND changed, so a steady state doesn't wake the
+                // sweep every tick.
+                match poller.tick(now_ms) {
+                    Ok(state) => {
+                        let active: std::collections::HashSet<PubkeyThumbprint> = state
+                            .members
+                            .iter()
+                            .map(|v| v.subject_pubkey_thumbprint)
+                            .collect();
+                        let inactive: std::collections::HashSet<PubkeyThumbprint> =
+                            registered.difference(&active).copied().collect();
+                        if inactive != last_published {
+                            if !inactive.is_empty() {
+                                tracing::info!(
+                                    count = inactive.len(),
+                                    "revocation poll: publishing revoked/expired set to the sweep"
+                                );
+                                // Feed the sweep. An `Err` means every receiver
+                                // dropped (runtime shutting down) — stop.
+                                if revoked_tx.send(Arc::new(inactive.clone())).is_err() {
+                                    return;
+                                }
+                            }
+                            last_published = inactive;
+                        }
+                    }
+                    Err(e) => {
+                        // A failed tick (e.g. an un-fetchable status bucket)
+                        // means NO revocation is applied this cycle — a
+                        // silent-drop path made visible per L28.
+                        metrics.inc_revocation_poll_failed();
+                        tracing::warn!(?e, "revocation poll: tick failed");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cand(thumb: u8, addr: &str) -> BootstrapCandidate {
+        BootstrapCandidate {
+            thumbprint: PubkeyThumbprint([thumb; 32]),
+            address: addr.parse().unwrap(),
+            source: crate::bootstrap::BootstrapSource::Mdns,
+        }
+    }
+
+    /// `merge_candidate` (Topology 2 mDNS self-assembly): inserts new peers,
+    /// dedups addresses, skips self, and caps addresses per peer (L7).
+    #[test]
+    fn merge_candidate_dedups_skips_self_and_caps_addresses() {
+        let self_thumb = PubkeyThumbprint([0xaa; 32]);
+        let one = PubkeyThumbprint([0x01; 32]);
+        let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+
+        // New peer => inserted.
+        assert!(merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::1]:16384"),
+            self_thumb
+        ));
+        assert_eq!(eligible.len(), 1);
+        assert_eq!(eligible[&one].addresses.len(), 1);
+
+        // Same peer + same address => no-op.
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::1]:16384"),
+            self_thumb
+        ));
+        assert_eq!(eligible[&one].addresses.len(), 1);
+
+        // Same peer + new address => appended.
+        assert!(merge_candidate(
+            &mut eligible,
+            cand(0x01, "[fd00::2]:16384"),
+            self_thumb
+        ));
+        assert_eq!(eligible[&one].addresses.len(), 2);
+
+        // Self => skipped.
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0xaa, "[fd00::9]:16384"),
+            self_thumb
+        ));
+        assert_eq!(eligible.len(), 1);
+
+        // Per-peer address cap (L7).
+        for i in 0..(crate::bootstrap::MAX_ADDRESSES_PER_PEER as u16 + 5) {
+            merge_candidate(
+                &mut eligible,
+                cand(0x01, &format!("[fd00::a{i:x}]:16384")),
+                self_thumb,
+            );
+        }
+        assert_eq!(
+            eligible[&one].addresses.len(),
+            crate::bootstrap::MAX_ADDRESSES_PER_PEER
+        );
+    }
+
+    /// `merge_candidate` caps the total eligible-peer count (L7) so a hostile
+    /// mDNS responder can't grow the set unboundedly.
+    #[test]
+    fn merge_candidate_caps_total_peers() {
+        let self_thumb = PubkeyThumbprint([0xff; 32]);
+        let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+        for i in 0..crate::bootstrap::MAX_BOOTSTRAP_PEERS {
+            let mut t = [0u8; 32];
+            t[0] = (i & 0xff) as u8;
+            t[1] = (i >> 8) as u8;
+            let c = BootstrapCandidate {
+                thumbprint: PubkeyThumbprint(t),
+                address: "[fd00::1]:1".parse().unwrap(),
+                source: crate::bootstrap::BootstrapSource::Mdns,
+            };
+            merge_candidate(&mut eligible, c, self_thumb);
+        }
+        assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
+        // A further distinct peer is rejected at the cap.
+        assert!(!merge_candidate(
+            &mut eligible,
+            cand(0x7e, "[fd00::2]:1"),
+            self_thumb
+        ));
+        assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
+    }
 
     /// `QuicPeerLinks` register/get/unregister round-trip without
     /// needing a real QUIC connection. Uses an `UnknownPeer`-path
@@ -1887,13 +2856,343 @@ mod tests {
         assert_eq!(table.lookup(other), NextHopDecision::Drop);
     }
 
+    /// ADR-0077: a gateway node egresses an unknown (non-member)
+    /// destination locally — never forwarding it (loop guard 1).
+    #[test]
+    fn direct_peers_table_gateway_egresses_unknown_destination() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // this node IS a gateway
+            MeshMetrics::arc(),
+        );
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+        // Self still routes Local.
+        assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
+    }
+
+    /// ADR-0077: a non-gateway node with no known gateway drops an
+    /// unknown destination and bumps the dedicated counter (L11).
+    #[test]
+    fn direct_peers_table_no_gateway_known_drops_with_counter() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(), // empty → no gateway known
+            false,                         // not a gateway
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+        assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 1);
+    }
+
+    /// ADR-0077 regression: a destination inside this mesh's own
+    /// `fd[GID]::/48` ULA that we hold no route to MUST be dropped with
+    /// the dedicated `mesh_no_route_drop` counter — never egressed toward
+    /// the uplink. Even a gateway node, which egresses genuine internet
+    /// destinations, must NOT egress an in-mesh ULA (that would leak the
+    /// ULA toward the internet AND fail to deliver).
+    #[test]
+    fn direct_peers_table_gateway_drops_unrouted_mesh_local_not_egress() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let gid = prudent_core::address::NetworkGid::new([0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        // self + an unrouted member both inside fd[GID]::/48.
+        let self_addr = prudent_core::address::Ipv6Address([
+            0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mesh_peer = prudent_core::address::Ipv6Address([
+            0xfd, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+        ]);
+        let links = Arc::new(QuicPeerLinks::new(gid));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // gateway — would Egress an *internet* dest
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(mesh_peer), NextHopDecision::Drop);
+        assert_eq!(metrics.mesh_no_route_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
+        // A genuine internet dest (prefix ≠ fd[GID]) still egresses.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
+    /// ADR-0077 regression: a non-gateway client must also drop an
+    /// unrouted in-mesh ULA rather than forward it toward a gateway.
+    #[test]
+    fn direct_peers_table_client_drops_unrouted_mesh_local() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let gid = prudent_core::address::NetworkGid::new([0x01, 0x02, 0x03, 0x04, 0x05]);
+        let self_addr = prudent_core::address::Ipv6Address([
+            0xfd, 0x01, 0x02, 0x03, 0x04, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mesh_peer = prudent_core::address::Ipv6Address([
+            0xfd, 0x01, 0x02, 0x03, 0x04, 0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9,
+        ]);
+        let links = Arc::new(QuicPeerLinks::new(gid));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            false, // client
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(mesh_peer), NextHopDecision::Drop);
+        assert_eq!(metrics.mesh_no_route_drop_total(), 1);
+        // Not counted as "no gateway known" — it never reached that path.
+        assert_eq!(metrics.gateway_no_gateway_known_drop_total(), 0);
+    }
+
+    /// ADR-0077 hot-reload: `set_gateway` flips the live table's role in
+    /// place — the same object the data-plane forwarder loops hold — so a
+    /// non-member destination switches `Drop` (client, no gateway known)
+    /// ↔ `Egress` (gateway) with no reconstruction. This is the in-process
+    /// equivalent of the SIGHUP config-reload path; the daemon-level
+    /// end-to-end is `tests/runtime_ping6.rs`.
+    #[test]
+    fn direct_peers_table_set_gateway_flips_egress_in_place() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(), // empty → no gateway known
+            false,                         // start as a client
+            Arc::clone(&metrics),
+        );
+        // Client, no gateway known → Drop.
+        assert!(!table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+
+        // Hot-promote to gateway → the very next lookup egresses.
+        table.set_gateway(true);
+        assert!(table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+
+        // Hot-demote back to client → drops again (uplink went away).
+        table.set_gateway(false);
+        assert!(!table.is_gateway());
+        assert_eq!(table.lookup(internet), NextHopDecision::Drop);
+        // Self always routes Local regardless of role.
+        assert_eq!(table.lookup(self_addr), NextHopDecision::Local);
+    }
+
+    /// M5: build a carrier `PeerAdvertisement` for the federation
+    /// tests (mirrors the peer-table test helper; the daemon table
+    /// reads carriers from the shared `PeerTable`).
+    #[cfg(test)]
+    fn carrier_advert(
+        seed: u8,
+        prefixes: Vec<prudent_core::address::Ipv6Prefix>,
+    ) -> prudent_core::routing::PeerAdvertisement {
+        let (ks, _) = prudent_core::identity::derive_keyset_from_seed([seed; 32]);
+        let kb: prudent_core::identity::KeySetBytes = (&ks).into();
+        let mut addr = [0u8; 16];
+        addr[0] = 0xFD;
+        addr[15] = seed;
+        prudent_core::routing::PeerAdvertisement {
+            node_pubkey_thumbprint: ks.thumbprint().0,
+            node_keyset: kb,
+            node_address: prudent_core::address::Ipv6Address::new(addr),
+            tree_coord: prudent_core::routing::TreeCoordinate {
+                root_pubkey_thumbprint: [0xAA; 32],
+                root_sequence: 1,
+                path: vec![1],
+            },
+            neighbor_count: 1,
+            uptime_ms: 0,
+            advertised_at: 1_000,
+            is_gateway: false,
+            federated_prefixes: prefixes,
+        }
+    }
+
+    /// M5 / ADR-0082: federation owns ULA space. A ULA destination
+    /// inside one of THIS node's own federated prefixes resolves to
+    /// `FederationEgress`; a ULA with NO coverage anywhere DROPS with
+    /// the dedicated `ula_no_route_drop` counter — it never reaches the
+    /// internet-gateway `Egress`, even on a gateway node (a ULA is not
+    /// internet-routable; egressing it would leak it toward the uplink
+    /// and silently fail to deliver). `set_federated_prefixes`
+    /// hot-swaps the live table in place, mirroring `set_gateway`.
+    #[test]
+    fn direct_peers_table_self_prefix_federation_egresses_and_unrouted_ula_drops() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let fed_dest = prudent_core::address::Ipv6Address([
+            0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let fed_pfx = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            crate::peer::PeerTable::arc(),
+            true, // internet gateway too — ULA space is still off-limits
+            Arc::clone(&metrics),
+        );
+        // No coverage anywhere → the foreign ULA DROPS (never Egress),
+        // with the dedicated counter (ADR-0082).
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.ula_no_route_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
+        // Hot-supply the federation prefix → the very next lookup
+        // federation-egresses instead.
+        table.set_federated_prefixes(vec![fed_pfx]);
+        assert_eq!(table.federated_prefixes(), vec![fed_pfx]);
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::FederationEgress);
+        // Hot-remove → back to the unrouted-ULA drop (still never Egress).
+        table.set_federated_prefixes(Vec::new());
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.ula_no_route_drop_total(), 2);
+        // A genuine (global-unicast) internet destination still egresses
+        // throughout — the ULA bound is per-destination, not a mode.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
+    /// M5 leak guard: a destination covered by a KNOWN carrier's
+    /// federated prefix whose link is not live MUST drop with the
+    /// dedicated counter — never fall back to the internet gateway
+    /// (`Egress`), even on a gateway node. A peer-network ULA is not
+    /// internet-routable; egressing it would leak it toward the uplink
+    /// and silently fail to deliver.
+    #[test]
+    fn direct_peers_table_federated_dest_without_live_carrier_drops_never_egresses() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        let fed_dest = prudent_core::address::Ipv6Address([
+            0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let fed_pfx = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let peer_table = crate::peer::PeerTable::arc();
+        // The carrier advertised the covering prefix but holds no live
+        // link (nothing registered in `links`).
+        let _ = peer_table.update_from_advert(&carrier_advert(0x42, vec![fed_pfx]), 1_000);
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            peer_table,
+            true, // gateway — would Egress a genuine internet dest
+            Arc::clone(&metrics),
+        );
+        assert_eq!(table.lookup(fed_dest), NextHopDecision::Drop);
+        assert_eq!(metrics.federation_no_carrier_drop_total(), 1);
+        assert_eq!(metrics.gateway_egress_total(), 0);
+        // A genuine internet dest still egresses (the federation match
+        // is per-destination, not a global mode switch).
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+    }
+
+    /// M5.1c: the hot-reload no-op guard is SET-semantic — a
+    /// reorder-only edit of `federated_prefixes` is not a change (so it
+    /// neither re-applies nor bumps `federation_reload_applied`, per the
+    /// metric doc), while an added/removed prefix is.
+    #[test]
+    fn federated_prefix_sets_eq_is_order_insensitive() {
+        let a = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let b = prudent_core::address::Ipv6Prefix::new(
+            [0xfd, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        // Same set, different order → equal (no-op reload).
+        assert!(federated_prefix_sets_eq(&[a, b], &[b, a]));
+        assert!(federated_prefix_sets_eq(&[], &[]));
+        // Different membership / cardinality → not equal (real change).
+        assert!(!federated_prefix_sets_eq(&[a], &[a, b]));
+        assert!(!federated_prefix_sets_eq(&[a], &[b]));
+    }
+
+    /// M5 security guard: a broad federated advert (`::/0`) from a peer
+    /// must NOT capture a globally-routable internet destination.
+    /// Federation is bounded to ULA space (`fc00::/7`), so an internet
+    /// dest bypasses `federation_lookup` entirely and a gateway still
+    /// egresses it — a single advert cannot hijack (nor, once the
+    /// carrier link drops, blackhole) the whole mesh's internet egress.
+    #[test]
+    fn direct_peers_table_broad_federated_advert_never_captures_internet_egress() {
+        use crate::data_plane::next_hop::{NextHopDecision, NextHopTable};
+        let self_addr = prudent_core::address::Ipv6Address([0xfd; 16]);
+        // The whole address space, advertised as a federated prefix.
+        let default_route =
+            prudent_core::address::Ipv6Prefix::new([0u8; 16], 0).expect("::/0 is a valid prefix");
+        let links = Arc::new(QuicPeerLinks::new(prudent_core::address::NetworkGid::new(
+            [0; 5],
+        )));
+        let peer_table = crate::peer::PeerTable::arc();
+        let _ = peer_table.update_from_advert(&carrier_advert(0x42, vec![default_route]), 1_000);
+        let metrics = MeshMetrics::arc();
+        let table = DirectPeersNextHopTable::with_gateway(
+            self_addr,
+            links,
+            peer_table,
+            true, // internet gateway
+            Arc::clone(&metrics),
+        );
+        // A genuine (global-unicast) internet destination still egresses
+        // locally — the broad advert did not capture it.
+        let internet = prudent_core::address::Ipv6Address([0x20; 16]);
+        assert_eq!(table.lookup(internet), NextHopDecision::Egress);
+        // Federation neither routed toward the advertiser nor
+        // no-carrier-dropped it: the internet dest never entered the
+        // federation path at all.
+        assert_eq!(metrics.federation_selected_total(), 0);
+        assert_eq!(metrics.federation_no_carrier_drop_total(), 0);
+    }
+
     // `Forward` branch — directly verifying the `get_by_ipv6` path
     // against a registered peer needs a real `PeerConnection`, which
     // lives in `tests/runtime_accept_loop.rs` post-3-D.3b.0 where the
     // dual-index assertions also live. This unit test just confirms
     // the lookup matches the construction parameters; the live
     // `Forward(dest)` semantic is exercised end-to-end by the ping6
-    // test landing in 3-D.3b.4.
+    // test landing in 3-D.3b.4. The same posture applies to the M5
+    // federation `Forward`-toward-a-live-carrier branch (the
+    // no-live-carrier Drop above exercises the live-link filter).
 
     /// `translate_received_frame` routes each opaque-Bytes variant
     /// straight through without re-decoding, and drops `Data` for
@@ -1915,6 +3214,10 @@ mod tests {
         match translate_received_frame(ReceivedFrame::AemNegentropy(body.clone()), &metrics) {
             Some(RoutingFrame::AemNegentropy(b)) => assert_eq!(b, body),
             other => panic!("expected AemNegentropy, got {other:?}"),
+        }
+        match translate_received_frame(ReceivedFrame::Group(body.clone()), &metrics) {
+            Some(RoutingFrame::Group(b)) => assert_eq!(b, body),
+            other => panic!("expected Group, got {other:?}"),
         }
 
         // Data is dropped in 3-D.3a.2 (forwarder lands in 3-D.3b).

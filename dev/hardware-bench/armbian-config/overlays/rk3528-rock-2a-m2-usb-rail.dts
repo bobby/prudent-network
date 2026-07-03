@@ -1,0 +1,81 @@
+/dts-v1/;
+/plugin/;
+
+/* RK3528 ROCK 2A — power + USB for the M.2 E-key slot, WITHOUT enabling the
+ * PCIe controller.
+ *
+ * The GW16167 HaLow card in the M.2 slot is a USB device (Morse MM8108,
+ * `morse_usb`, USB 2.0 high-speed). It needs two things and ONLY two things:
+ *   1. the slot's 3.3V rail (vcc3v3_pcie) held on — without `regulator-always-on`
+ *      the rail drops ~2s after boot and the card loses power; and
+ *   2. the combo slot muxed to USB (pcie_usb_selection) + the USB2 OTG/DWC3 path.
+ *
+ * It does NOT need the PCIe controller. Enabling PCIe here is actively harmful
+ * on this board: there is no PCIe endpoint in the slot (it's USB), so the
+ * controller's LTSSM never links ("PCIe Link Fail ... failed to initialize
+ * host"), and — the load-bearing part — bringing the PCIe controller up grabs
+ * the shared PPLL and starves GMAC1's 125 MHz RGMII TX clock (clk_gmac1_125m
+ * goes to 0), which kills Ethernet TX while leaving RX working (PHY-clocked):
+ * link-up-but-one-way, no DHCP. Leaving the PCIe controller disabled (the
+ * rk3528.dtsi default) keeps clk_gmac1_125m at 125 MHz and Ethernet works.
+ * (Diagnosed + fixed on the H1 bench 2026-06-30; see HALOW-MESH-HANDOFF.md.)
+ *
+ * Supersedes rk3528-rock-2a-enable-pcie-alwayson.dts, which was this minus the
+ * fatal PCIe-controller-enable fragment.
+ */
+
+/ {
+	metadata {
+		title = "ROCK 2A M.2 slot: USB + rail always-on (no PCIe controller)";
+		compatible = "radxa,rock-2";
+		category = "misc";
+		description = "Holds vcc3v3_pcie on + muxes the M.2 slot to USB for the GW16167 HaLow card, WITHOUT enabling the PCIe controller (which starves the GMAC TX clock and kills Ethernet).";
+	};
+
+	/* vcc3v3_pcie: the M.2 slot rail, forced always-on so the USB HaLow card
+	 * keeps power. No PCIe consumer references it now; an always-on fixed
+	 * regulator is enabled at boot regardless. */
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			vcc3v3_pcie: vcc3v3-pcie {
+				compatible = "regulator-fixed";
+				regulator-name = "vcc3v3_pcie";
+				regulator-always-on;
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+				startup-delay-us = <5000>;
+				enable-active-high;
+				gpio = <&gpio1 4 0>;
+				vin-supply = <&vcc5v0_sys>;
+			};
+		};
+	};
+
+	/* Mux the combo slot to USB (not PCIe). */
+	fragment@1 {
+		target = <&pcie_usb_selection>;
+
+		__overlay__ {
+			enable-active-high;
+			gpio = <&gpio4 5 0>;
+		};
+	};
+
+	/* USB2 OTG / DWC3 host path the GW16167 enumerates on (high-speed). */
+	fragment@2 {
+		target = <&usbdrd_dwc3>;
+
+		__overlay__ {
+			phys = <&u2phy_otg>;
+			phy-names = "usb2-phy";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,usb2-lpm-disable;
+		};
+	};
+
+	/* NB: deliberately NO &pcie2x1 fragment — the PCIe controller stays at its
+	 * rk3528.dtsi default (disabled). Enabling it kills the GMAC TX clock. */
+};

@@ -1,0 +1,24 @@
+# prudent-halow-mesh.service — bring up the 802.11s S1G HaLow mesh at boot.
+#
+# Runs halow-mesh-up.sh: detects the morse iface (polls, since the GW16167
+# enumerates + autoloads asynchronously), starts wpa_supplicant_s1g as an S1G
+# mesh point on US channel 5, and assigns this node's mesh ULA from mesh.env.
+# Ordered AFTER first-boot provisioning (mesh.env must exist) and BEFORE the mesh
+# daemon (prudent-meshd peers over the mesh ULA, so the link must exist first).
+[Unit]
+Description=Prudent HaLow 802.11s S1G mesh (GW16167 / MM8108)
+Documentation=https://prudent.rs
+After=prudent-firstboot.service systemd-modules-load.service network-pre.target
+Wants=prudent-firstboot.service
+Before=prudent-meshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/halow-mesh-up.sh
+# The radio link may flap on a marginal antenna; don't fail the boot transaction
+# if a single bring-up attempt is imperfect — the mesh re-peers on its own.
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=multi-user.target

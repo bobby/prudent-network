@@ -38,6 +38,13 @@ use core::str::FromStr;
 
 use thiserror::Error;
 
+/// Length in bytes of an MLS group id (ADR-0078). Defined locally rather than
+/// imported from `crate::routing::group` because `capability` is part of the
+/// crypto-free parser surface (L22 — usable with `--no-default-features`),
+/// whereas `routing` is `crypto`-gated. A crypto-gated test asserts the two
+/// stay equal so the value can never silently drift.
+const GROUP_ID_LEN: usize = 32;
+
 /// Maximum length in bytes of a single scope string. L7.
 pub const MAX_SCOPE_LEN: usize = 256;
 /// Maximum number of scopes in a single [`ScopeSet`]. L7.
@@ -108,6 +115,85 @@ impl Scope {
             Scope::Admission(s) => s.clone(),
             Scope::Site { domain, name } => format!("site:{domain}/{name}"),
         }
+    }
+
+    /// Construct the `group.<hex>.member` admission scope that gates MLS
+    /// group membership for `group_id` (ADR-0078 §4 — the load-bearing
+    /// group-membership ↔ capability ↔ MLS-leaf binding). The 32-byte group
+    /// id is **lowercase-hex-encoded** (64 chars); the assembled scope
+    /// `group.<64-hex>.member` is 77 bytes (well under [`MAX_SCOPE_LEN`]) and
+    /// every character is a valid admission-scope char, so construction is
+    /// infallible. This exact string format is the cross-implementation
+    /// contract — a verifier in the Go second implementation MUST produce
+    /// byte-identical scope strings for the binding to hold.
+    pub fn group_member(group_id: &[u8; GROUP_ID_LEN]) -> Scope {
+        Scope::Admission(format!(
+            "{GROUP_MEMBER_PREFIX}{}{GROUP_MEMBER_SUFFIX}",
+            to_hex_lower(group_id)
+        ))
+    }
+
+    /// If this scope is a well-formed `group.<hex>.member` membership scope,
+    /// return the 32-byte group id it authorizes. Inverse of
+    /// [`group_member`](Self::group_member). Returns `None` for any other
+    /// scope, including malformed group scopes — wrong hex length, non-hex
+    /// characters, an empty id, or a Site-namespaced scope. No truncated /
+    /// partial match: the hex must decode to exactly 32 bytes
+    /// (L9 — never authorize on a partial identifier).
+    pub fn as_group_member(&self) -> Option<[u8; GROUP_ID_LEN]> {
+        let s = match self {
+            Scope::Admission(s) => s,
+            Scope::Site { .. } => return None,
+        };
+        let hex_part = s
+            .strip_prefix(GROUP_MEMBER_PREFIX)?
+            .strip_suffix(GROUP_MEMBER_SUFFIX)?;
+        from_hex_exact(hex_part)
+    }
+}
+
+/// Prefix of the `group.<hex>.member` membership-scope string (ADR-0078 §4).
+const GROUP_MEMBER_PREFIX: &str = "group.";
+/// Suffix of the `group.<hex>.member` membership-scope string.
+const GROUP_MEMBER_SUFFIX: &str = ".member";
+
+/// Lowercase-hex encode (hand-rolled: `hex` is a dev-dependency only, and the
+/// admission-scope alphabet is lowercase-only).
+fn to_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Decode exactly [`GROUP_ID_LEN`] bytes of **lowercase** hex, or `None`.
+/// Rejects wrong length (L9 — no partial ids), uppercase, and non-hex chars.
+fn from_hex_exact(s: &str) -> Option<[u8; GROUP_ID_LEN]> {
+    if s.len() != GROUP_ID_LEN * 2 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; GROUP_ID_LEN];
+    for (i, out_byte) in out.iter_mut().enumerate() {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        *out_byte = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Value of a single **lowercase** hex digit, or `None`. Uppercase is
+/// rejected: admission scopes are lowercase-only and
+/// [`Scope::group_member`] emits lowercase, so accepting uppercase would let
+/// two distinct scope strings map to the same group id.
+fn hex_val(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
     }
 }
 
@@ -227,6 +313,27 @@ impl ScopeSet {
     /// True if `scope` is present.
     pub fn contains(&self, scope: &Scope) -> bool {
         self.scopes.iter().any(|s| s == scope)
+    }
+
+    /// True if this set authorizes MLS membership in `group_id` (ADR-0078
+    /// §4) — i.e., it contains the `group.<hex>.member` scope for that id.
+    /// The comparison is over the full 32-byte id (L9 — no truncated match).
+    pub fn authorizes_group(&self, group_id: &[u8; GROUP_ID_LEN]) -> bool {
+        self.scopes
+            .iter()
+            .any(|s| s.as_group_member().as_ref() == Some(group_id))
+    }
+
+    /// Every group id this set authorizes membership in (ADR-0078 §4). Order
+    /// follows the set's scope order. The MLS membership manager uses this to
+    /// map an admitted member's effective capabilities to the groups it
+    /// belongs in; a well-formed VC carries each membership scope at most
+    /// once, so no deduplication is performed.
+    pub fn authorized_group_ids(&self) -> Vec<[u8; GROUP_ID_LEN]> {
+        self.scopes
+            .iter()
+            .filter_map(|s| s.as_group_member())
+            .collect()
     }
 
     /// **L8 enforcement primitive.** Returns true if every scope in
@@ -453,5 +560,101 @@ mod tests {
             i.as_slice(),
             &["mesh.peer".parse().unwrap(), "audit.read".parse().unwrap(),][..]
         );
+    }
+
+    // ---- ADR-0078 §4: group.<hex>.member membership capability ----
+
+    /// The locally-defined [`GROUP_ID_LEN`] must equal the canonical
+    /// `routing::group::GROUP_ID_LEN` — guards against silent drift now that
+    /// `capability` keeps its own crypto-free copy (L22 layering).
+    #[cfg(feature = "crypto")]
+    #[test]
+    fn group_id_len_matches_routing() {
+        assert_eq!(GROUP_ID_LEN, crate::routing::group::GROUP_ID_LEN);
+    }
+
+    #[test]
+    fn group_member_scope_round_trips() {
+        let gid = [0xAB; GROUP_ID_LEN];
+        let scope = Scope::group_member(&gid);
+        assert_eq!(scope.as_group_member(), Some(gid));
+        // Canonical string format is the cross-implementation contract.
+        assert_eq!(
+            scope.as_string(),
+            format!("group.{}.member", "ab".repeat(GROUP_ID_LEN))
+        );
+        // It is a valid admission scope (lowercase-hex is in-alphabet), so it
+        // parses back through the generic `FromStr` too.
+        assert_eq!(scope.as_string().parse::<Scope>().unwrap(), scope);
+    }
+
+    #[test]
+    fn group_member_distinct_ids_distinct_scopes() {
+        let a = Scope::group_member(&[0x01; GROUP_ID_LEN]);
+        let b = Scope::group_member(&[0x02; GROUP_ID_LEN]);
+        assert_ne!(a, b);
+        assert_ne!(a.as_group_member(), b.as_group_member());
+    }
+
+    #[test]
+    fn as_group_member_rejects_non_group_scopes() {
+        assert_eq!(
+            Scope::admission("mesh.peer").unwrap().as_group_member(),
+            None
+        );
+        assert_eq!(
+            Scope::site("example.com", "widget")
+                .unwrap()
+                .as_group_member(),
+            None
+        );
+    }
+
+    #[test]
+    fn as_group_member_rejects_malformed() {
+        // Wrong hex length (L9 — no partial/truncated id).
+        let short = Scope::Admission(format!("group.{}.member", "ab".repeat(GROUP_ID_LEN - 1)));
+        assert_eq!(short.as_group_member(), None);
+        let long = Scope::Admission(format!("group.{}.member", "ab".repeat(GROUP_ID_LEN + 1)));
+        assert_eq!(long.as_group_member(), None);
+        // Empty id.
+        assert_eq!(
+            Scope::Admission("group..member".into()).as_group_member(),
+            None
+        );
+        // Non-hex character where hex is expected (z is a valid admission
+        // char but not hex) — must not be mistaken for a group scope.
+        let non_hex = Scope::Admission(format!("group.{}.member", "z".repeat(GROUP_ID_LEN * 2)));
+        assert_eq!(non_hex.as_group_member(), None);
+        // Trailing junk after `.member`.
+        let trailing = Scope::Admission(format!("group.{}.member.x", "ab".repeat(GROUP_ID_LEN)));
+        assert_eq!(trailing.as_group_member(), None);
+    }
+
+    #[test]
+    fn scope_set_authorizes_group() {
+        let gid_a = [0x0A; GROUP_ID_LEN];
+        let gid_b = [0x0B; GROUP_ID_LEN];
+        let set = ScopeSet::from_vec(vec![
+            Scope::admission("mesh.peer").unwrap(),
+            Scope::group_member(&gid_a),
+        ])
+        .unwrap();
+        assert!(set.authorizes_group(&gid_a));
+        assert!(!set.authorizes_group(&gid_b));
+        assert_eq!(set.authorized_group_ids(), vec![gid_a]);
+    }
+
+    #[test]
+    fn scope_set_authorized_group_ids_collects_all() {
+        let gid_a = [0x0A; GROUP_ID_LEN];
+        let gid_b = [0x0B; GROUP_ID_LEN];
+        let set = ScopeSet::from_vec(vec![
+            Scope::group_member(&gid_a),
+            Scope::admission("mesh.peer").unwrap(),
+            Scope::group_member(&gid_b),
+        ])
+        .unwrap();
+        assert_eq!(set.authorized_group_ids(), vec![gid_a, gid_b]);
     }
 }

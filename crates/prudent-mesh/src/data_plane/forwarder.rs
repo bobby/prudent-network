@@ -82,7 +82,20 @@ where
             }
         };
 
-        dispatch(&*next_hop, dest, packet, &tun, &peer_connections, &metrics).await?;
+        // Origination: a locally-sourced packet leaving via the TUN.
+        // The local node is the source host, not an intermediate
+        // router, so the hop limit is NOT decremented here (matches
+        // RFC 8200 — only forwarding routers decrement).
+        dispatch(
+            &*next_hop,
+            dest,
+            packet,
+            &tun,
+            &peer_connections,
+            &metrics,
+            false,
+        )
+        .await?;
     }
 }
 
@@ -148,13 +161,28 @@ where
                         continue;
                     }
                 };
-                dispatch(&*next_hop, dest, bytes, &tun, &peer_connections, &metrics).await?;
+                // Relay: this packet arrived FROM a peer. If the
+                // next-hop is another peer (Forward), this node is
+                // acting as an intermediate router, so the hop limit is
+                // decremented (ADR-0077 loop guard 2). Local / Egress
+                // terminate here and don't decrement.
+                dispatch(
+                    &*next_hop,
+                    dest,
+                    bytes,
+                    &tun,
+                    &peer_connections,
+                    &metrics,
+                    true,
+                )
+                .await?;
             }
             control @ (ReceivedFrame::RootAnnouncement(_)
             | ReceivedFrame::PeerAdvertisement(_)
             | ReceivedFrame::RevocationMutation(_)
             | ReceivedFrame::AemPinSketch(_)
-            | ReceivedFrame::AemNegentropy(_)) => {
+            | ReceivedFrame::AemNegentropy(_)
+            | ReceivedFrame::Group(_)) => {
                 on_control(control);
             }
         }
@@ -179,6 +207,11 @@ async fn dispatch<T, N>(
     tun: &Arc<T>,
     peer_connections: &PeerConnections,
     metrics: &Arc<MeshMetrics>,
+    // ADR-0077 loop guard 2: `true` when `packet` arrived from a peer
+    // (relay path) — a Forward decision then decrements the IPv6 hop
+    // limit. `false` for locally-originated packets (the source host
+    // does not decrement; RFC 8200).
+    is_relay: bool,
 ) -> Result<(), DataPlaneError>
 where
     T: TunDevice,
@@ -202,6 +235,29 @@ where
             Ok(())
         }
         NextHopDecision::Forward(peer_ipv6) => {
+            // ADR-0077 loop guard 2: on the relay path, decrement the
+            // IPv6 hop limit before forwarding to the next peer. An
+            // expired packet (hop limit 0/1) is dropped here with its
+            // own dedicated counter — the universal routing-loop
+            // backstop. On the origination path the local node is the
+            // source host, not a router, so the packet is forwarded
+            // unchanged (RFC 8200).
+            // On the relay path `decrement_hop_limit` returns an owned,
+            // mutated copy; on the origination path nothing is mutated, so
+            // borrow the caller's buffer (`send_data` takes `&[u8]`) — no
+            // per-packet allocation/memcpy on the hot path.
+            let relayed: std::borrow::Cow<'_, [u8]> = if is_relay {
+                match crate::tun::packet::decrement_hop_limit(packet) {
+                    Some(buf) => std::borrow::Cow::Owned(buf),
+                    None => {
+                        metrics.inc_hop_limit_exceeded();
+                        metrics.inc_forwarding(ForwardingOutcome::Drop);
+                        return Ok(());
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(packet)
+            };
             // Sync RwLock — released before any `.await` follows.
             let conn = peer_connections
                 .read()
@@ -221,7 +277,7 @@ where
                     // whose inbound loop is running. Killing the
                     // receiver because the relay target is unhappy is
                     // wrong (F2).
-                    match conn.send_data(packet) {
+                    match conn.send_data(relayed.as_ref()) {
                         Ok(()) => {
                             metrics.inc_forwarding(ForwardingOutcome::Forward);
                         }
@@ -239,6 +295,54 @@ where
                     Ok(())
                 }
             }
+        }
+        decision @ (NextHopDecision::Egress | NextHopDecision::FederationEgress) => {
+            // ADR-0077: this node is a gateway and the destination is a
+            // non-member (internet) address. Write the packet back to
+            // the local TUN; the host kernel — whose real default route
+            // on a gateway is the uplink, never `prdt0` — routes it out
+            // + NATs it. On the relay path the gateway is itself a
+            // forwarding router for this packet, so decrement the IPv6
+            // hop limit first (RFC 8200) and drop an expired packet with
+            // the universal loop-backstop counter — defense in depth
+            // against a host whose kernel route still points a covering
+            // prefix back at `prdt0` (loop guard 2 on the egress path).
+            // On the origination path the local node is the source host,
+            // not a router, so the packet egresses unchanged. Loop guard
+            // 1: a gateway returns Egress, never Forward, for a non-member
+            // destination.
+            //
+            // M5: FederationEgress is mechanically identical — the packet
+            // terminates at the local TUN and the kernel's route toward
+            // the federated interface carries it across the boundary.
+            // Only the success counter differs (internet vs federation
+            // egress are separately counted, L28).
+            let egressed: std::borrow::Cow<'_, [u8]> = if is_relay {
+                match crate::tun::packet::decrement_hop_limit(packet) {
+                    Some(buf) => std::borrow::Cow::Owned(buf),
+                    None => {
+                        metrics.inc_hop_limit_exceeded();
+                        metrics.inc_forwarding(ForwardingOutcome::Drop);
+                        return Ok(());
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(packet)
+            };
+            match tun.write_packet(egressed.as_ref()).await {
+                Ok(()) => {
+                    if matches!(decision, NextHopDecision::Egress) {
+                        metrics.inc_gateway_egress();
+                    } else {
+                        metrics.inc_federation_egress();
+                    }
+                }
+                Err(_e) => {
+                    // Same transient-TUN-write posture as Local (F2).
+                    metrics.inc_tun_packet_write_failed();
+                }
+            }
+            Ok(())
         }
         NextHopDecision::Drop => {
             metrics.inc_forwarding(ForwardingOutcome::Drop);
@@ -280,7 +384,7 @@ mod tests {
         let metrics = MeshMetrics::arc();
 
         let packet = ipv6_packet(ipv6(2), me, 0x42);
-        dispatch(&*table, me, &packet, &tun, &conns, &metrics)
+        dispatch(&*table, me, &packet, &tun, &conns, &metrics, false)
             .await
             .unwrap();
 
@@ -301,12 +405,72 @@ mod tests {
         let metrics = MeshMetrics::arc();
 
         let packet = ipv6_packet(me, unknown, 0x77);
-        dispatch(&*table, unknown, &packet, &tun, &conns, &metrics)
+        dispatch(&*table, unknown, &packet, &tun, &conns, &metrics, false)
             .await
             .unwrap();
 
         assert_eq!(metrics.forwarding_drop_total(), 1);
         assert_eq!(metrics.tun_packets_written_total(), 0);
+    }
+
+    /// ADR-0077: a gateway egress decision writes the packet back to
+    /// the TUN (for the kernel to NAT out the uplink) and bumps the
+    /// dedicated egress counter — not the Local counter.
+    #[tokio::test]
+    async fn dispatch_egress_writes_to_tun() {
+        let me = ipv6(1);
+        // Static table that returns Egress for any non-self dest.
+        struct EgressTable {
+            me: Ipv6Address,
+        }
+        impl crate::data_plane::next_hop::NextHopTable for EgressTable {
+            fn lookup(&self, dest: Ipv6Address) -> NextHopDecision {
+                if dest == self.me {
+                    NextHopDecision::Local
+                } else {
+                    NextHopDecision::Egress
+                }
+            }
+        }
+        let table = Arc::new(EgressTable { me });
+        let (tun, mut control) = MemoryTunDevice::new();
+        let conns: PeerConnections = Arc::new(RwLock::new(HashMap::new()));
+        let metrics = MeshMetrics::arc();
+
+        let internet = ipv6(200);
+        let packet = ipv6_packet(me, internet, 0x55);
+        dispatch(&*table, internet, &packet, &tun, &conns, &metrics, false)
+            .await
+            .unwrap();
+
+        let received = control.recv_inbound().await.unwrap();
+        assert_eq!(received, packet);
+        assert_eq!(metrics.gateway_egress_total(), 1);
+        assert_eq!(metrics.forwarding_local_total(), 0);
+    }
+
+    /// ADR-0077 loop guard 2: a Forward of an expired packet (hop
+    /// limit 1) is dropped with the dedicated counter, not relayed.
+    #[tokio::test]
+    async fn dispatch_forward_expired_hop_limit_drops() {
+        let me = ipv6(1);
+        let peer = ipv6(2);
+        let dest = ipv6(3);
+        let mut routes = HashMap::new();
+        routes.insert(dest, peer);
+        let table = Arc::new(StaticNextHopTable::new(me, routes));
+        let (tun, _control) = MemoryTunDevice::new();
+        let conns: PeerConnections = Arc::new(RwLock::new(HashMap::new()));
+        let metrics = MeshMetrics::arc();
+
+        let mut packet = ipv6_packet(me, dest, 0x11);
+        packet[7] = 1; // hop limit 1 → expires on relay
+        dispatch(&*table, dest, &packet, &tun, &conns, &metrics, true)
+            .await
+            .unwrap();
+
+        assert_eq!(metrics.hop_limit_exceeded_total(), 1);
+        assert_eq!(metrics.forwarding_drop_total(), 1);
     }
 
     /// Forward decision without a matching connection drops + bumps
@@ -325,7 +489,7 @@ mod tests {
         let metrics = MeshMetrics::arc();
 
         let packet = ipv6_packet(me, dest, 0x11);
-        dispatch(&*table, dest, &packet, &tun, &conns, &metrics)
+        dispatch(&*table, dest, &packet, &tun, &conns, &metrics, false)
             .await
             .unwrap();
 

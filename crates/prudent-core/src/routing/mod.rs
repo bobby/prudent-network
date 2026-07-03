@@ -34,19 +34,24 @@
 
 pub mod error;
 pub mod framing;
+pub mod group;
 pub mod peer_advertisement;
 pub mod root_announcement;
 pub mod tree_coordinate;
 
 pub use error::RoutingWireError;
 pub use framing::{
-    decode_frame, encode_data_frame, encode_peer_advertisement_frame,
+    decode_frame, encode_data_frame, encode_group_frame, encode_peer_advertisement_frame,
     encode_root_announcement_frame, FramingError, InterPeerDatagram, IPV6_HEADER_MIN_LEN,
-    MAX_FRAME_BODY_LEN, TAG_DATA, TAG_PEER_ADVERTISEMENT, TAG_ROOT_ANNOUNCEMENT,
+    MAX_FRAME_BODY_LEN, TAG_DATA, TAG_GROUP, TAG_PEER_ADVERTISEMENT, TAG_ROOT_ANNOUNCEMENT,
+};
+pub use group::{
+    group_frame_authenticated_data, GroupFrame, GROUP_FRAME_DOMAIN_TAG, GROUP_ID_LEN,
+    MAX_GROUP_CIPHERTEXT_LEN, MAX_GROUP_FRAME_PAYLOAD, MAX_MEMBER_SET_REF_LEN,
 };
 pub use peer_advertisement::{
-    peer_advertisement_signing_input, PeerAdvertisement, MAX_PEER_ADVERTISEMENT_PAYLOAD,
-    PEER_ADVERTISEMENT_DOMAIN_TAG,
+    peer_advertisement_signing_input, PeerAdvertisement, MAX_FEDERATED_PREFIXES,
+    MAX_PEER_ADVERTISEMENT_PAYLOAD, PEER_ADVERTISEMENT_DOMAIN_TAG,
 };
 pub use root_announcement::{
     root_announcement_signing_input, RootAnnouncement, MAX_ROOT_ANNOUNCEMENT_PAYLOAD,

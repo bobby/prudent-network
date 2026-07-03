@@ -157,7 +157,20 @@ pub struct NonceMaterial {
     /// fine deterministically), production callers source it from
     /// `OsRng::gen_range(0..=BASELINE_JITTER_MAX_MS)`.
     pub aem_jitter_ms: u32,
+    /// Per-emission PeerAdvertisement cadence jitter, clamped to
+    /// `0..=ADVERT_JITTER_MAX_MS = 5_000` by the runner's tick task
+    /// when it schedules the next steady-state advert deadline
+    /// (`MESH_ROUTING §3.3` "30 s + jitter"; ADR-0083, issue #21).
+    /// Same L26 shape as `aem_jitter_ms`: tests set 0, production
+    /// sources it from the kernel RNG in the daemon's mint closure.
+    pub advert_jitter_ms: u32,
 }
+
+/// Upper bound the runner applies to [`NonceMaterial::advert_jitter_ms`]
+/// when scheduling the next steady-state PeerAdvertisement (ADR-0083).
+/// Additive on top of `RunnerConfig::advert_interval`, mirroring the AEM
+/// engine's reading of the spec's "30 s ± 5 s" as base + `0..=5 s`.
+pub const ADVERT_JITTER_MAX_MS: u64 = 5_000;
 
 /// Witness that a [`RootAnnouncement`]'s hybrid envelope verified
 /// against the announcement's `root_keyset` per L4 + ADR-0041 +
@@ -952,6 +965,7 @@ mod tests {
             nonce: NonceMaterial {
                 epoch_id: [0xCC; 16],
                 aem_jitter_ms: 0,
+                advert_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_030_000);
@@ -962,6 +976,7 @@ mod tests {
             nonce: NonceMaterial {
                 epoch_id: [0xDD; 16],
                 aem_jitter_ms: 0,
+                advert_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_031_000);
@@ -982,6 +997,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xDD; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             init1_at,
@@ -1015,6 +1031,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xFF; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             within_hysteresis_at,
@@ -1030,6 +1047,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xAA; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             after_hysteresis_at,
@@ -1065,6 +1083,8 @@ mod tests {
             neighbor_count: 1,
             uptime_ms: 0,
             advertised_at: 1_500_000,
+            is_gateway: false,
+            federated_prefixes: Vec::new(),
         };
         for now in [1_010_000, 1_020_000, 1_050_000] {
             let w = new_verified_peer_advertisement(&pa);
@@ -1081,6 +1101,7 @@ mod tests {
             nonce: NonceMaterial {
                 epoch_id: [0xCD; 16],
                 aem_jitter_ms: 0,
+                advert_jitter_ms: 0,
             },
         };
         let out = s.step(tick, 1_000_000 + ROOT_TIMEOUT_MS + 100);
@@ -1215,6 +1236,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xCC; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             now,
@@ -1336,6 +1358,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             1_001_000,
@@ -1374,6 +1397,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             1_001_000,
@@ -1398,6 +1422,7 @@ mod tests {
                 nonce: NonceMaterial {
                     epoch_id: [0xCD; 16],
                     aem_jitter_ms: 0,
+                    advert_jitter_ms: 0,
                 },
             },
             ROOT_TIMEOUT_MS + 5_000,

@@ -67,6 +67,7 @@ fn nonce_factory(
         NonceMaterial {
             epoch_id,
             aem_jitter_ms: 0,
+            advert_jitter_ms: 0,
         }
     })
 }
@@ -87,6 +88,10 @@ fn spawn_node(
 
     let runner_cfg = RunnerConfig {
         tick_interval: Duration::from_millis(20),
+        // ADR-0083: this test predates the cadence decoupling —
+        // keep its historical per-tick advert + root-refresh cadence.
+        advert_interval: Duration::from_millis(20),
+        root_refresh_interval: Duration::from_millis(20),
         clock: Arc::new(clock.clone()) as Arc<dyn Clock>,
         mint_nonce: nonce_factory(nonce_rng),
         policy: None,

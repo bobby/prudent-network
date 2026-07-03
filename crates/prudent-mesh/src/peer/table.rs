@@ -56,6 +56,21 @@ pub struct PeerEntry {
     /// ([`PeerTable::find_by_address`]) is O(log N) instead of
     /// O(N) over the table.
     pub node_address: Ipv6Address,
+    /// ADR-0077: the peer most recently advertised `is_gateway = true`.
+    /// Set from the (hybrid-signature-covered) advert field, then
+    /// optionally downgraded by the admission-trust gate. Read by the
+    /// forwarder to route non-member destinations toward a gateway.
+    pub is_gateway: bool,
+    /// M5 (scoped federation adverts): the peer-network prefixes this
+    /// peer most recently advertised it can reach across a federation
+    /// boundary. Set from the (hybrid-signature-covered) advert field,
+    /// then optionally cleared by the admission-trust gate (a peer whose
+    /// VC lacks `mesh.federation` has the claim stripped at ingest).
+    /// Read by the forwarder to route a non-member destination that
+    /// falls inside one of the prefixes toward this peer. Bounded per
+    /// advert by `MAX_FEDERATED_PREFIXES` (L7); across the table by
+    /// [`MAX_PEERS`].
+    pub federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
 }
 
 /// Discriminated outcome of [`PeerTable::update_from_advert`] (L11).
@@ -135,6 +150,8 @@ impl PeerTable {
             tier: PeerTier::Single,
             neighbor_count: adv.neighbor_count,
             node_address: adv.node_address,
+            is_gateway: adv.is_gateway,
+            federated_prefixes: adv.federated_prefixes.clone(),
         };
         let mut inner = self.inner.write().expect("peer table rwlock poisoned");
         // Always honour a refresh: an already-known peer cannot be
@@ -218,6 +235,49 @@ impl PeerTable {
                 tier: e.tier,
                 signal_strength: e.signal_strength,
                 last_seen_ms: e.last_seen_ms,
+                is_gateway: e.is_gateway,
+                federated_prefixes: e.federated_prefixes.clone(),
+            })
+            .collect()
+    }
+
+    /// ADR-0077: IPv6 addresses of every peer currently advertising
+    /// `is_gateway = true`. The data-plane next-hop table uses this to
+    /// route non-member (internet) destinations toward a gateway. The
+    /// caller intersects with its live transport links before
+    /// forwarding (a gateway in the table may not be a direct peer).
+    pub fn gateway_addresses(&self) -> Vec<Ipv6Address> {
+        let inner = self.inner.read().expect("peer table rwlock poisoned");
+        inner
+            .entries
+            .values()
+            .filter(|e| e.is_gateway)
+            .map(|e| e.node_address)
+            .collect()
+    }
+
+    /// M5 (scoped federation adverts): for a non-member destination
+    /// `dest`, the IPv6 address of every peer currently advertising a
+    /// federated prefix that contains `dest`, paired with the longest
+    /// such prefix length (the peer's most specific claim covering
+    /// `dest`). The data-plane next-hop table uses this to route a
+    /// federated destination toward a carrier — picking the longest
+    /// prefix first (most specific route), mirroring how
+    /// [`Self::gateway_addresses`] serves the unscoped internet path.
+    /// The caller intersects with its live transport links before
+    /// forwarding (a carrier in the table may not be a direct peer).
+    pub fn federation_carrier_addresses(&self, dest: Ipv6Address) -> Vec<(Ipv6Address, u8)> {
+        let inner = self.inner.read().expect("peer table rwlock poisoned");
+        inner
+            .entries
+            .values()
+            .filter_map(|e| {
+                e.federated_prefixes
+                    .iter()
+                    .filter(|p| p.contains(&dest))
+                    .map(|p| p.prefix_len())
+                    .max()
+                    .map(|len| (e.node_address, len))
             })
             .collect()
     }
@@ -286,6 +346,8 @@ mod tests {
             neighbor_count: 3,
             uptime_ms: 0,
             advertised_at: ms,
+            is_gateway: false,
+            federated_prefixes: Vec::new(),
         }
     }
 
@@ -396,6 +458,51 @@ mod tests {
         assert_eq!(t.find_by_address(new_addr), Some(thumb));
     }
 
+    /// M5: `federation_carrier_addresses` returns each advertising
+    /// peer's address paired with its LONGEST prefix covering the
+    /// destination, and excludes peers whose prefixes don't match.
+    #[test]
+    fn federation_carrier_addresses_longest_match_per_peer() {
+        use prudent_core::address::Ipv6Prefix;
+        let dest = Ipv6Address::new([
+            0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        let broad = Ipv6Prefix::new([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8)
+            .expect("prefix");
+        let specific = Ipv6Prefix::new(
+            [0xfd, 0x99, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+        let unrelated = Ipv6Prefix::new(
+            [0xfd, 0x11, 0x22, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            32,
+        )
+        .expect("prefix");
+
+        let t = PeerTable::new();
+        // Carrier advertising BOTH a broad and a specific covering
+        // prefix — reported once, at the longest match (32).
+        let mut carrier = advert(0x10, [0xAA; 32], vec![1], 1_000);
+        carrier.federated_prefixes = vec![broad, specific];
+        let _ = t.update_from_advert(&carrier, 1_000);
+        // Peer advertising only an unrelated prefix — excluded.
+        let mut other = advert(0x20, [0xAA; 32], vec![2], 1_000);
+        other.federated_prefixes = vec![unrelated];
+        let _ = t.update_from_advert(&other, 1_000);
+        // Peer with no federation claim — excluded.
+        let plain = advert(0x30, [0xAA; 32], vec![3], 1_000);
+        let _ = t.update_from_advert(&plain, 1_000);
+
+        let out = t.federation_carrier_addresses(dest);
+        assert_eq!(out, vec![(carrier.node_address, 32)]);
+        // A destination outside every prefix matches nothing.
+        let internet = Ipv6Address::new([
+            0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+        ]);
+        assert!(t.federation_carrier_addresses(internet).is_empty());
+    }
+
     #[test]
     fn snapshot_returns_all_candidates() {
         let t = PeerTable::new();
@@ -455,6 +562,8 @@ mod tests {
                 neighbor_count: 1,
                 uptime_ms: 0,
                 advertised_at: 1_100,
+                is_gateway: false,
+                federated_prefixes: Vec::new(),
             };
             let _ = t.update_from_advert(&a, 1_100);
         }
@@ -483,6 +592,8 @@ mod tests {
                 neighbor_count: 1,
                 uptime_ms: 0,
                 advertised_at: 1_000_000,
+                is_gateway: false,
+                federated_prefixes: Vec::new(),
             };
             match t.update_from_advert(&a, 1_000_000) {
                 UpdateOutcome::FullRefusedNew { .. } => refused += 1,

@@ -25,3 +25,16 @@ stats_socket = "/var/run/prudent-meshd.sock"
 # Open a real kernel TUN (prdt0) at the L15-derived RFC 4193 ULA address.
 # Requires CAP_NET_ADMIN (the init script runs as root).
 data_plane = "kernel"
+
+# ADR-0077 internet gateway. Starts false; the host role manager
+# (prudent-netmgr) flips this to true and restarts the daemon whenever the
+# board has a live uplink (Ethernet or configured Wi-Fi), so the daemon
+# advertises is_gateway and egresses non-member destinations for the mesh.
+# The daemon never probes interfaces itself (L26).
+gateway = false
+
+# Topology 2 self-assembly (hardware/DESIGN.md M1): advertise + browse mDNS over
+# the single-hop 802.11s segment so nodes self-peer with their radio-adjacent
+# neighbours; Prudent tree routing (L3) carries everything multi-hop from there.
+# Static bootstrap peers (bootstrap.cbor) still work alongside this.
+mdns = true

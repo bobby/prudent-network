@@ -1,0 +1,25 @@
+# prudent-timesync.service — gate prudent-meshd on a sane, board-common clock.
+#
+# Ordered Before=prudent-meshd.service so the mesh daemon never tries to converge
+# tree routing with a skewed clock (which silently rejects every RootAnnouncement —
+# see chrony-prudent.conf for the why). It asks chrony to step immediately, then
+# waits a bounded time for sync. Both ExecStart lines are best-effort (`-` prefix):
+# if the internet is down at boot we DON'T block forever — prudent-meshd will
+# converge on its own once chrony catches up (over NTP when it returns, or over the
+# HaLow peer once the mesh is up).
+[Unit]
+Description=Wait for a board-common clock before Prudent mesh routing
+After=chrony.service network-online.target
+Wants=network-online.target chrony.service
+Before=prudent-meshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Jump the clock now if chrony already has any source.
+ExecStart=-/usr/bin/chronyc makestep
+# Wait up to ~16 s (8 tries x 2 s) for the clock to be within 0.5 s. Non-fatal.
+ExecStart=-/usr/bin/chronyc waitsync 8 0.5 0 2
+
+[Install]
+WantedBy=multi-user.target
