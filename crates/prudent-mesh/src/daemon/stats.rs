@@ -231,8 +231,10 @@ mod tests {
             "ula_no_route_drop_total",
             // ADR-0083 cadence-decoupling counters.
             "peer_advertisements_expedited_total",
+            "peer_advertisement_expedited_rate_limited_total",
             "root_announcements_replayed_total",
-            "root_announcement_replay_skipped_total",
+            "root_announcement_replay_skipped_no_cache_total",
+            "root_announcement_replay_skipped_stale_total",
         ] {
             assert!(lines.contains(&name), "list missing {name:?}");
         }

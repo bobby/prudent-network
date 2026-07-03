@@ -107,15 +107,27 @@ pub struct MeshMetrics {
     /// `advert_interval` deadline. Steady state this stays near-flat;
     /// sustained growth means churn (or a flapping host role-manager).
     peer_advertisements_expedited: AtomicU64,
+    /// ADR-0083 (L11): expedited (content-change) PeerAdvertisement
+    /// emissions suppressed by the `MIN_EXPEDITED_ADVERT_INTERVAL_MS`
+    /// floor. Steady state this stays flat; sustained growth means a
+    /// flapping input (host role-manager toggling `is_gateway`, a lossy
+    /// link oscillating `neighbor_count`) that the floor is bounding.
+    peer_advertisement_expedited_rate_limited: AtomicU64,
     /// ADR-0083: cached RootAnnouncement envelopes replayed (targeted)
     /// to a newly-registered direct peer so join convergence does not
     /// wait out `root_refresh_interval`.
     root_announcements_replayed: AtomicU64,
-    /// ADR-0083 (L11): join-replays skipped because no envelope was
-    /// cached yet (normal at boot) or the cache exceeded
-    /// ROOT_ANNOUNCEMENT_MAX_AGE_MS (coincides with this node's own
-    /// freshness timeout).
-    root_announcement_replay_skipped: AtomicU64,
+    /// ADR-0083 (L11/L28): join-replays skipped because no envelope was
+    /// cached yet — normal at boot. Dedicated counter (disjoint from the
+    /// stale case) so this benign boot noise never masks the degraded
+    /// `root_announcement_replay_skipped_stale` signal.
+    root_announcement_replay_skipped_no_cache: AtomicU64,
+    /// ADR-0083 (L11/L28): join-replays skipped because the cached
+    /// envelope was past ROOT_TIMEOUT_MS (this node's freshness window)
+    /// — a real degraded condition (the cache names a possibly-dead
+    /// root and is not refreshing). Kept separate from the no-cache boot
+    /// case so an operator can alert on it directly.
+    root_announcement_replay_skipped_stale: AtomicU64,
     peer_advertisements_accepted: AtomicU64,
     peer_table_inserted: AtomicU64,
     peer_table_refreshed: AtomicU64,
@@ -862,15 +874,31 @@ impl MeshMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// ADR-0083 (L11): expedited advert suppressed by the
+    /// `MIN_EXPEDITED_ADVERT_INTERVAL_MS` flood floor.
+    pub fn inc_peer_advertisement_expedited_rate_limited(&self) {
+        self.peer_advertisement_expedited_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// ADR-0083: cached RootAnnouncement replayed to a joining peer.
     pub fn inc_root_announcement_replayed(&self) {
         self.root_announcements_replayed
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// ADR-0083 (L11): join-replay skipped (empty or stale cache).
-    pub fn inc_root_announcement_replay_skipped(&self) {
-        self.root_announcement_replay_skipped
+    /// ADR-0083 (L11/L28): join-replay skipped — no envelope cached yet
+    /// (normal at boot).
+    pub fn inc_root_announcement_replay_skipped_no_cache(&self) {
+        self.root_announcement_replay_skipped_no_cache
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// ADR-0083 (L11/L28): join-replay skipped — cached envelope past
+    /// ROOT_TIMEOUT_MS (degraded: possibly-dead root, cache not
+    /// refreshing).
+    pub fn inc_root_announcement_replay_skipped_stale(&self) {
+        self.root_announcement_replay_skipped_stale
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1289,11 +1317,19 @@ impl MeshMetrics {
     pub fn peer_advertisements_expedited_total(&self) -> u64 {
         self.peer_advertisements_expedited.load(Ordering::Relaxed)
     }
+    pub fn peer_advertisement_expedited_rate_limited_total(&self) -> u64 {
+        self.peer_advertisement_expedited_rate_limited
+            .load(Ordering::Relaxed)
+    }
     pub fn root_announcements_replayed_total(&self) -> u64 {
         self.root_announcements_replayed.load(Ordering::Relaxed)
     }
-    pub fn root_announcement_replay_skipped_total(&self) -> u64 {
-        self.root_announcement_replay_skipped
+    pub fn root_announcement_replay_skipped_no_cache_total(&self) -> u64 {
+        self.root_announcement_replay_skipped_no_cache
+            .load(Ordering::Relaxed)
+    }
+    pub fn root_announcement_replay_skipped_stale_total(&self) -> u64 {
+        self.root_announcement_replay_skipped_stale
             .load(Ordering::Relaxed)
     }
     pub fn peer_table_full_refused_total(&self) -> u64 {

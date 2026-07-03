@@ -79,6 +79,22 @@ pub const ROOT_ANNOUNCEMENT_RATE_WINDOW_MS: u64 = 60_000;
 /// on overflow the entry with the oldest window-start is evicted.
 pub const MAX_RATE_LIMITED_ROOTS: usize = 256;
 
+/// ADR-0083: minimum interval between two consecutive **expedited**
+/// (content-change) PeerAdvertisement emissions from this node. The
+/// first content change after a quiet period still fires immediately
+/// (hot-reload propagation stays at ~one tick); this floor only bounds
+/// a *storm* — a flapping host role-manager toggling `is_gateway`, or a
+/// lossy link oscillating `neighbor_count` — from driving an unbounded
+/// flood of ~KB hybrid-signed (Ed25519+ML-DSA) adverts at the tick rate
+/// (up to 5/s at the 200 ms production tick). That is exactly the
+/// signed-frame burst ADR-0083 set out to remove on constrained bench
+/// hardware (RK3528/HaLow), so re-admitting it per-content-flap would
+/// undo the ADR. Suppressed expedites are not lost: the content still
+/// differs, so the next tick past the floor (or the steady-state
+/// deadline, whichever is first) emits it. The steady-state deadline
+/// path is never throttled by this.
+pub const MIN_EXPEDITED_ADVERT_INTERVAL_MS: u64 = 1_000;
+
 /// Wire-side frame routed by the actor sim. Discriminates between
 /// hybrid-signed [`RootAnnouncement`] envelopes,
 /// [`PeerAdvertisement`] envelopes,
@@ -502,6 +518,12 @@ struct RunnerState {
     /// this is what keeps `set_gateway` / `set_federated_prefixes`
     /// hot-reload propagation at ~one tick. `None` until first emit.
     last_advert_content: Option<AdvertContent>,
+    /// ADR-0083: clock-ms of the last *expedited* (content-change)
+    /// PeerAdvertisement emission, or 0 if none yet. Gates the
+    /// [`MIN_EXPEDITED_ADVERT_INTERVAL_MS`] floor so a flapping input
+    /// cannot drive an unbounded expedited-advert flood; the
+    /// steady-state deadline path ignores it.
+    last_expedited_advert_ms: u64,
     /// ADR-0083: clock-ms deadline for the next steady-state self-root
     /// RootAnnouncement refresh (only consulted while this node is the
     /// elected root). Initialised to 0; reset after every self-mint
@@ -512,9 +534,10 @@ struct RunnerState {
     /// targeted replay to a newly-registered direct peer so join /
     /// partition-merge convergence does not wait out
     /// `root_refresh_interval`. Replay is age-gated at
-    /// [`crate::routing::election::ROOT_ANNOUNCEMENT_MAX_AGE_MS`];
-    /// trust posture is identical to the existing verbatim
-    /// accept-and-flood forwarding (the receiver re-verifies).
+    /// [`crate::routing::election::ROOT_TIMEOUT_MS`] (the receiver's
+    /// freshness window, not the wider acceptance bound); trust posture
+    /// is identical to the existing verbatim accept-and-flood
+    /// forwarding (the receiver re-verifies).
     last_root_ann: Option<(HybridEnvelope44, u64)>,
 }
 
@@ -697,6 +720,7 @@ impl TreeRunner {
             // and (if self-root) a refresh immediately.
             next_advert_deadline_ms: 0,
             last_advert_content: None,
+            last_expedited_advert_ms: 0,
             next_root_refresh_ms: 0,
             last_root_ann: None,
         }));
@@ -794,7 +818,7 @@ impl TreeRunner {
                                         "tree runner: dropping PeerUp — direct-peer cap reached",
                                     );
                                     event_metrics.inc_direct_peer_cap_dropped();
-                                } else if s.direct_peers.insert(p) {
+                                } else {
                                     // ADR-0083: with the self-root
                                     // refresh gated at
                                     // `root_refresh_interval`, a joiner
@@ -806,6 +830,17 @@ impl TreeRunner {
                                     // new peer only — verbatim, so the
                                     // trust posture equals the existing
                                     // accept-and-flood forwarding.
+                                    //
+                                    // Replay on ANY (non-cap-dropped)
+                                    // PeerUp, not just when `insert`
+                                    // reports a new entry: a reconnect
+                                    // whose stale PeerDown has not yet
+                                    // been processed leaves the peer
+                                    // already present (insert → false),
+                                    // yet it lost its root state on the
+                                    // reconnect and still needs the
+                                    // replay. `insert` stays idempotent.
+                                    s.direct_peers.insert(p);
                                     replay_root_announcement_to_new_peer(
                                         &s,
                                         p,
@@ -2836,15 +2871,21 @@ async fn emit_root_announcement_for_current_root(
 /// wrong tree coordinate, degraded forwarding — until the next
 /// refresh flood).
 ///
-/// Age-gated at [`ROOT_ANNOUNCEMENT_MAX_AGE_MS`]: past that the
-/// receiver would reject the envelope anyway, and a cache that stale
-/// coincides with this node's own `ROOT_TIMEOUT_MS` firing. Trust
-/// posture is identical to accept-and-flood forwarding — the envelope
-/// travels verbatim and the receiver re-verifies (L4 + L25).
+/// Age-gated at [`crate::routing::election::ROOT_TIMEOUT_MS`] (the
+/// receiver's freshness window), NOT the wider
+/// `ROOT_ANNOUNCEMENT_MAX_AGE_MS` acceptance bound: a cache older than
+/// ROOT_TIMEOUT_MS names a root that may already be dead, so replaying
+/// it would delay the joiner's convergence to the live root rather than
+/// speed it up (see the gate comment in the body). Trust posture is
+/// identical to accept-and-flood forwarding — the envelope travels
+/// verbatim and the receiver re-verifies (L4 + L25).
 ///
-/// L11: both skip reasons (no cache yet — normal at boot — and stale
-/// cache) land on `root_announcement_replay_skipped_total` + a traced
-/// reason; successful replays on `root_announcement_replayed_total`.
+/// L11/L28: the two skip reasons get dedicated counters —
+/// `root_announcement_replay_skipped_no_cache_total` (no envelope yet,
+/// normal at boot) vs `root_announcement_replay_skipped_stale_total` (a
+/// real degraded condition: the cache is past our freshness window) —
+/// so an operator can tell benign boot noise from a persistently-stale
+/// cache. Successful replays land on `root_announcement_replayed_total`.
 fn replay_root_announcement_to_new_peer(
     s: &RunnerState,
     peer: PubkeyThumbprint,
@@ -2852,7 +2893,7 @@ fn replay_root_announcement_to_new_peer(
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
-    use crate::routing::election::ROOT_ANNOUNCEMENT_MAX_AGE_MS;
+    use crate::routing::election::ROOT_TIMEOUT_MS;
     let (env, announced_at) = match &s.last_root_ann {
         Some(cached) => (&cached.0, cached.1),
         None => {
@@ -2861,19 +2902,28 @@ fn replay_root_announcement_to_new_peer(
                 peer = %peer.short_hex(),
                 "tree runner: no cached RootAnnouncement to replay to joining peer (normal at boot)",
             );
-            metrics.inc_root_announcement_replay_skipped();
+            metrics.inc_root_announcement_replay_skipped_no_cache();
             return;
         }
     };
-    if now_ms.saturating_sub(announced_at) > ROOT_ANNOUNCEMENT_MAX_AGE_MS {
+    // Gate at ROOT_TIMEOUT_MS (30 s), NOT ROOT_ANNOUNCEMENT_MAX_AGE_MS
+    // (60 s): the receiver *accepts* an announcement up to 60 s old, but
+    // its liveness/freshness window is only ROOT_TIMEOUT_MS. A cache
+    // older than that names a root that may already be dead; replaying it
+    // would arm a fresh 30 s freshness timer on the joiner pointing at a
+    // (possibly-dead) root, delaying its convergence to the live root by
+    // up to ROOT_TIMEOUT_MS. Only replay announcements still inside our
+    // own freshness window — a stale cache is worse than no replay (the
+    // joiner then falls back to live flood traffic).
+    if now_ms.saturating_sub(announced_at) > ROOT_TIMEOUT_MS {
         tracing::debug!(
             thumb = %s.self_thumb.short_hex(),
             peer = %peer.short_hex(),
             age_ms = now_ms.saturating_sub(announced_at),
-            max_ms = ROOT_ANNOUNCEMENT_MAX_AGE_MS,
+            max_ms = ROOT_TIMEOUT_MS,
             "tree runner: cached RootAnnouncement too stale to replay to joining peer",
         );
-        metrics.inc_root_announcement_replay_skipped();
+        metrics.inc_root_announcement_replay_skipped_stale();
         return;
     }
     if let Err(send_err) = delivery.send_frame(peer, RoutingFrame::RootAnn(env.clone())) {
@@ -2912,6 +2962,39 @@ async fn maybe_emit_peer_advertisement(
     delivery: &dyn PeerDelivery<RoutingFrame>,
     metrics: &crate::metrics::MeshMetrics,
 ) {
+    let due = now_ms >= s.next_advert_deadline_ms;
+    // Compute the expedited trigger by reference — the ~149-of-150
+    // no-op ticks (200 ms tick vs ~30 s advert deadline) must not clone
+    // `coord_path` / `federated_prefixes` into a throwaway AdvertContent.
+    let content_changed = match &s.last_advert_content {
+        // First-ever emission rides the 0-initialised deadline, not
+        // the expedited path.
+        None => false,
+        Some(last) => advert_content_differs(last, s),
+    };
+    // ADR-0083: floor between consecutive expedited emissions so a
+    // flapping input (gateway flag / neighbor_count oscillation) cannot
+    // drive an unbounded signed-advert flood (see
+    // [`MIN_EXPEDITED_ADVERT_INTERVAL_MS`]). The first change after a
+    // quiet period always fires immediately; a within-floor storm is
+    // suppressed and counted. The steady-state deadline path is never
+    // throttled by this.
+    let expedited = content_changed
+        && (s.last_expedited_advert_ms == 0
+            || now_ms.saturating_sub(s.last_expedited_advert_ms)
+                >= MIN_EXPEDITED_ADVERT_INTERVAL_MS);
+    if !expedited && !due {
+        if content_changed {
+            // A real content change throttled by the expedited floor,
+            // with no periodic emit this tick to carry it — L11: the
+            // suppression is a metric, not a silent drop. The content
+            // still differs, so it emits on the next tick past the floor
+            // (or the deadline, whichever comes first).
+            metrics.inc_peer_advertisement_expedited_rate_limited();
+        }
+        return;
+    }
+    // Emitting: build the owned snapshot now — the only path that clones.
     let content = AdvertContent {
         network_gid: s.network_gid,
         coord_root: s.self_tree_coord.root_pubkey_thumbprint,
@@ -2920,16 +3003,6 @@ async fn maybe_emit_peer_advertisement(
         is_gateway: s.is_gateway,
         federated_prefixes: s.federated_prefixes.clone(),
     };
-    let expedited = match &s.last_advert_content {
-        // First-ever emission rides the 0-initialised deadline, not
-        // the expedited path.
-        None => false,
-        Some(last) => *last != content,
-    };
-    let due = now_ms >= s.next_advert_deadline_ms;
-    if !expedited && !due {
-        return;
-    }
     if !emit_peer_advertisement(s, now_ms, delivery, metrics).await {
         // Emission failed (address derivation — already logged inside);
         // leave deadline + content untouched so the next tick retries.
@@ -2937,12 +3010,27 @@ async fn maybe_emit_peer_advertisement(
     }
     if expedited {
         metrics.inc_peer_advertisement_expedited();
+        s.last_expedited_advert_ms = now_ms;
     }
     let jitter = (advert_jitter_ms as u64).min(crate::routing::election::ADVERT_JITTER_MAX_MS);
     s.next_advert_deadline_ms = now_ms
         .saturating_add(advert_interval_ms)
         .saturating_add(jitter);
     s.last_advert_content = Some(content);
+}
+
+/// ADR-0083: does the current runner state differ from `last` in any
+/// routing-relevant [`AdvertContent`] field? Compared field-by-field
+/// against live state so the no-op tick allocates nothing — the two
+/// `Vec` fields (`coord_path`, `federated_prefixes`) are compared by
+/// reference and only cloned on the emit path.
+fn advert_content_differs(last: &AdvertContent, s: &RunnerState) -> bool {
+    last.network_gid != s.network_gid
+        || last.coord_root != s.self_tree_coord.root_pubkey_thumbprint
+        || last.neighbor_count != s.direct_peers.len() as u32
+        || last.is_gateway != s.is_gateway
+        || last.coord_path != s.self_tree_coord.path
+        || last.federated_prefixes != s.federated_prefixes
 }
 
 /// Phase 2B.2: emit a hybrid-signed [`PeerAdvertisement`] to every

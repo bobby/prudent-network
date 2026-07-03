@@ -112,15 +112,27 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "peer_advertisement_expedited_rate_limited_total",
+        "Expedited (content-change) PeerAdvertisements suppressed by the MIN_EXPEDITED_ADVERT_INTERVAL_MS flood floor (ADR-0083, L11). Sustained growth indicates a flapping input (host role-manager toggling is_gateway, a lossy link oscillating neighbor_count).",
+        metrics.peer_advertisement_expedited_rate_limited_total(),
+    );
+    emit(
+        &mut s,
         "root_announcements_replayed_total",
         "Cached RootAnnouncement envelopes replayed (targeted) to a newly-registered direct peer (ADR-0083 join sync).",
         metrics.root_announcements_replayed_total(),
     );
     emit(
         &mut s,
-        "root_announcement_replay_skipped_total",
-        "Join-replays skipped because the RootAnnouncement cache was empty (normal at boot) or stale (ADR-0083, L11).",
-        metrics.root_announcement_replay_skipped_total(),
+        "root_announcement_replay_skipped_no_cache_total",
+        "Join-replays skipped because no RootAnnouncement was cached yet — normal at boot (ADR-0083, L11/L28). Disjoint from the stale counter so boot noise never masks a real degraded cache.",
+        metrics.root_announcement_replay_skipped_no_cache_total(),
+    );
+    emit(
+        &mut s,
+        "root_announcement_replay_skipped_stale_total",
+        "Join-replays skipped because the cached RootAnnouncement was past ROOT_TIMEOUT_MS, this node's freshness window (ADR-0083, L11/L28). A real degraded condition: the cache names a possibly-dead root and is not refreshing — alert on this directly.",
+        metrics.root_announcement_replay_skipped_stale_total(),
     );
     emit(
         &mut s,
