@@ -12,6 +12,18 @@
 //!    clock past [`ROOT_TIMEOUT_MS`], assert the survivors re-elect
 //!    over the surviving set.
 //!
+//! The churn test (#2) is **madsim-only** (`#[madsim::test]`, issue
+//! #23). Its re-election tail is real-time-scheduling bound — one
+//! survivor must time out the dead root and *then* accept a
+//! larger-thumbprint replacement, both gated on its event/tick tasks
+//! being scheduled — so under a loaded wall-clock runtime it starves
+//! and flakes (#24). Per L18 / ADR-0009 convergence-under-churn is a
+//! determinism concern, so it runs under the deterministic madsim lane
+//! (multi-seed, `MADSIM_TEST_NUM`) rather than the wall-clock tokio /
+//! no-default-features lanes — matching `soak_1k_node.rs` and the
+//! `aem_*_converge` suites. The pure-convergence test (#1) has no such
+//! tail and stays dual-lane like `scale_100_node_ring.rs`.
+//!
 //! Both tests use [`prudent_core::clock::FixedClock`] (L26) and a
 //! seeded [`rand_chacha::ChaCha20Rng`] (L26) so the runs are
 //! reproducible. The full 100-node madsim convergence test lands in
@@ -186,6 +198,10 @@ async fn await_convergence(
 /// death is therefore "all survivors agree on ONE root that isn't
 /// the dead one", not "all survivors agree on the lex-min over
 /// survivors".
+///
+/// Churn-only helper — compiled solely for the madsim-gated
+/// [`root_death_triggers_reelection`] test (#23).
+#[cfg(madsim)]
 async fn await_any_non_excluded(
     nodes: &[Node],
     excluded: PubkeyThumbprint,
@@ -265,7 +281,13 @@ async fn five_node_ring_converges_to_lex_min() {
     let _ = clock; // keep clock alive until the end
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// madsim-only (#23): the re-election tail is real-time-scheduling bound
+// and flakes under wall-clock oversubscription (#24). Runs under the
+// deterministic madsim lane (multi-seed via `MADSIM_TEST_NUM`,
+// ADR-0009), which is the authoritative gate for convergence-under-churn
+// per L18. Compiled out of the tokio / no-default-features lanes.
+#[cfg(madsim)]
+#[madsim::test]
 async fn root_death_triggers_reelection() {
     let top_seed = [0x99; 32];
     let clock = FixedClock::new(1_700_000_000_000);
@@ -374,14 +396,12 @@ async fn root_death_triggers_reelection() {
     // test invariant is therefore "all survivors converge to ONE
     // root that isn't the dead one + IS one of the survivors".
     //
-    // Generous wall-clock budget: the stuck-node tail is real-time
-    // scheduling bound (one survivor must time out the dead root, then
-    // accept the larger-thumbprint replacement — both gated on its
-    // event/tick tasks being scheduled). Oversubscription of the CI
-    // test runner is now bounded by the nextest `ci` profile
-    // (`test-threads = 2` + retries, issue #24), so 30s is ample; the
-    // madsim multi-seed lane remains the deterministic gate for this
-    // convergence behaviour (issue #23).
+    // Under madsim this budget is *virtual* time: the poll loop advances
+    // the deterministic scheduler, so the re-election tail completes in a
+    // handful of simulated ticks and the run is fast + reproducible across
+    // seeds. 30s of virtual headroom is far more than the behaviour needs;
+    // it exists only so a genuine regression (never re-electing) fails
+    // rather than hangs.
     let new_root =
         await_any_non_excluded(&nodes, initial_root, &clock, Duration::from_secs(30)).await;
     assert!(
