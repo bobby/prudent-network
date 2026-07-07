@@ -1,0 +1,27 @@
+; prudent-l2 group-DEK epoch envelope per PROTOCOLS.md §9.6 — ADR-0084 §3.
+; Control tag 0x04. Wrapped in HybridEnvelope44 (dual-verify, L4 — an
+; epoch persists until the next membership change, past the 24 h
+; COSE_Sign1 ceiling); signing input is
+; SHA-256(b"prudent-l2-group-epoch-v1\0" ‖ u32_be(len) ‖ payload).
+;
+; One envelope per recipient per epoch bump (KEM-then-DEM, the ADR-0027
+; construction with the hybrid KEM). v1 is single-distributor
+; (PROTOCOLS.md §9.6): receivers accept only distributor-signed envelopes
+; with (generation, epoch) strictly greater than current.
+;
+; "epoch" is u16 by contract — carried as uint, range-checked at decode;
+; u16 exhaustion is a full re-establishment event, never modular
+; comparison.
+
+l2_group_epoch = {
+  "v":                      1,
+  "type":                   "l2_group_epoch",
+  "generation":             uint .size 8,
+  "epoch":                  uint .le 65535,
+  "distributor_thumbprint": bstr .size 32,
+  "recipient_thumbprint":   bstr .size 32,
+  "kem_ciphertext":         bstr .size 1120,
+  "aead_ciphertext":        bstr .size 48,
+  "aead_nonce":             bstr .size 12,
+  "issued_at_ms":           uint .size 8
+}

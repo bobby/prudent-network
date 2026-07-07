@@ -1,0 +1,19 @@
+; prudent-l2 pairwise exchange message 2 per PROTOCOLS.md §9.5 — ADR-0084 §3.
+; Control tag 0x02. Wrapped in HybridEnvelope44 (dual-verify, L4);
+; signing input is
+; SHA-256(b"prudent-l2-pairwise-resp-v1\0" ‖ u32_be(len) ‖ payload).
+;
+; Both ciphertexts are hybrid X25519+ML-KEM-768 encapsulations:
+; x25519_eph_pk(32) ‖ mlkem_ct(1088) = 1120 bytes (PROTOCOLS.md §9.3).
+; kem_ct_eph targets the init message's ephemeral key; kem_ct_static
+; targets the initiator's VC-bound static KEM keys (L15).
+
+l2_pairwise_resp = {
+  "v":             1,
+  "type":          "l2_pairwise_resp",
+  "init_id":       bstr .size 16,
+  "kem_ct_eph":    bstr .size 1120,
+  "kem_ct_static": bstr .size 1120,
+  "responder_mac": bstr .size 6,
+  "issued_at_ms":  uint .size 8
+}

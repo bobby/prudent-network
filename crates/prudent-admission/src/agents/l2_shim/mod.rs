@@ -1,0 +1,573 @@
+//! prudent-l2 shim control-plane agent (`agent-l2-shim`, ADR-0084).
+//!
+//! The plane-tier data path (frame codec, AEAD seal/open, the
+//! `prudent-l2d` daemon) lives in the `prudent-l2` crate; THIS module
+//! is the adapter-tier control plane, following the crate-consolidation
+//! doctrine (a feature-gated module in `prudent-admission`, not a new
+//! crate). It projects an admission [`AgentState`] into the key
+//! material and control frames the data path needs:
+//!
+//! - **Group DEK epochs** ([`epoch::GroupEpochManager`]): as the single
+//!   distributor (`PROTOCOLS.md §9.6`), rotate the group DEK on member
+//!   removal and emit one hybrid-signed [`GroupEpochEnvelope`] per
+//!   current member; on addition, emit at the current epoch without a
+//!   bump. Debounce-floored per ADR-0083.
+//! - **Pairwise SAs** ([`pairwise::PairwiseSaManager`]): tear down on
+//!   revocation immediately (no grace for unicast); flag rekey-due SAs.
+//!   Establishment itself is frame-driven and lives in the daemon.
+//! - **Boot nonce**: drawn once at construction from the injected RNG
+//!   (L26), announced on the first tick.
+//!
+//! # Disciplines
+//!
+//! - **L25:** every control frame is signed over its
+//!   `*_signing_input` domain-separated digest (never the raw payload),
+//!   via the shared helpers in `prudent_core::l2`.
+//! - **L26:** all randomness is the caller's `rng`; the wall clock is
+//!   `AgentState::now_ms`. No `getrandom` / `SystemTime::now` inside.
+//! - **L10:** DEKs and derived keys are `Zeroizing`.
+//! - **L11:** every skip / suppression / teardown is a discriminated,
+//!   counted output field.
+//! - **L7:** the member set is capped at `MAX_MEMBERS_PER_STATE`.
+
+pub mod crypto;
+pub mod epoch;
+pub mod error;
+pub mod keys;
+pub mod pairwise;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use ::rand_core::Rng as RngTrait;
+use zeroize::Zeroizing;
+
+use prudent_core::capability::Scope;
+use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::crypto::hybrid_kem::{hybrid_public_key, PUBLIC_KEY_LEN};
+use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
+use prudent_core::l2::{
+    boot_nonce_signing_input, group_epoch_signing_input, BootNonceAnnouncement, GroupEpochEnvelope,
+    MacAddr,
+};
+
+use super::common::{Agent, AgentError, AgentState, MAX_MEMBERS_PER_STATE};
+
+pub use epoch::{BumpDecision, EpochAcceptance, GroupEpochManager};
+pub use error::L2ShimError;
+pub use pairwise::{PairwiseSaManager, RekeyFlag, StaticKemSecret, TeardownReason};
+
+/// The capability scope a member must hold to participate in the
+/// prudent-l2 plane.
+pub const L2_SCOPE: &str = "mesh.l2e2e";
+
+fn l2_scope() -> Scope {
+    Scope::admission(L2_SCOPE).expect("static `mesh.l2e2e` scope must construct")
+}
+
+/// Per-agent configuration.
+pub struct L2ShimAgentConfig {
+    /// 16-byte stable identifier for the L2 group this agent serves.
+    pub group_id: [u8; 16],
+    /// This node's originator MAC (bound to its identity via the VC,
+    /// directory-based per ADR-0084 §3).
+    pub local_mac: MacAddr,
+    /// Whether this node is the group's single epoch distributor
+    /// (`PROTOCOLS.md §9.6`). Only the distributor emits epoch
+    /// envelopes; a non-distributor's `apply_state` manages pairwise
+    /// SAs and boot-nonce only.
+    pub distributor: bool,
+}
+
+impl L2ShimAgentConfig {
+    pub fn new(group_id: [u8; 16], local_mac: MacAddr, distributor: bool) -> Self {
+        Self {
+            group_id,
+            local_mac,
+            distributor,
+        }
+    }
+}
+
+/// Output of one `apply_state` tick.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct L2ShimOutput {
+    /// True iff this tick bumped the group epoch.
+    pub did_bump: bool,
+    /// The group epoch after this tick.
+    pub epoch: u16,
+    /// Hybrid-signed epoch envelopes to emit, `(recipient, wire bytes)`,
+    /// sorted by recipient. Empty on a non-distributor or a no-change
+    /// tick.
+    pub envelopes: Vec<(PubkeyThumbprint, Vec<u8>)>,
+    /// The signed boot-nonce announcement to emit (first tick only).
+    pub boot_nonce_announcement: Option<Vec<u8>>,
+    /// Peers whose pairwise SA was torn down this tick (revocation +
+    /// rekey), sorted.
+    pub teardowns: Vec<PubkeyThumbprint>,
+    /// Count of epoch bumps the ADR-0083 floor suppressed so far.
+    pub suppressed_bumps: u64,
+    /// Per-reason skip counts (L11).
+    pub skipped: SkipCounters,
+}
+
+/// Reasons the agent skipped a `mesh.l2e2e` member during envelope
+/// emission.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SkipCounters {
+    /// The member's `subject_keys` did not form a valid hybrid-KEM
+    /// public key. Surfaced every tick while the malformed member
+    /// persists (not just on the bump that first tried to encrypt to
+    /// them).
+    pub malformed_recipient_pubkey: u32,
+}
+
+struct ShimState {
+    epoch_mgr: GroupEpochManager,
+    sa_mgr: PairwiseSaManager,
+    boot_nonce: [u8; 8],
+    boot_nonce_announced: bool,
+}
+
+/// The prudent-l2 shim agent.
+pub struct L2ShimAgent {
+    config: L2ShimAgentConfig,
+    signing: SecretKeyBundle,
+    own_thumbprint: PubkeyThumbprint,
+    rng: Mutex<Box<dyn RngTrait + Send>>,
+    state: Mutex<ShimState>,
+}
+
+impl L2ShimAgent {
+    /// Construct the agent. `identity` is this node's own four-pubkey
+    /// keyset (its thumbprint anchors the distributor identity);
+    /// `signing` carries the hybrid signing + static KEM secrets;
+    /// `rng` is the caller-supplied entropy source (production:
+    /// `OsRng`; tests: seeded `ChaCha20Rng`). The initial DEK and the
+    /// boot nonce are drawn from `rng` now.
+    pub fn new(
+        config: L2ShimAgentConfig,
+        identity: &KeySetBytes,
+        signing: SecretKeyBundle,
+        mut rng: Box<dyn RngTrait + Send>,
+    ) -> Result<Self, L2ShimError> {
+        let own_thumbprint = identity
+            .thumbprint()
+            .map_err(|_| L2ShimError::Common(AgentError::MemberMissingExpectedField("identity")))?;
+        // L10: the initial DEK is live key material until the first
+        // epoch install replaces it — keep the local copy zeroized.
+        let mut initial_dek = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(initial_dek.as_mut_slice());
+        let mut boot_nonce = [0u8; 8];
+        rng.fill_bytes(&mut boot_nonce);
+        let state = ShimState {
+            epoch_mgr: GroupEpochManager::new(*initial_dek, 0),
+            sa_mgr: PairwiseSaManager::new(),
+            boot_nonce,
+            boot_nonce_announced: false,
+        };
+        Ok(Self {
+            config,
+            signing,
+            own_thumbprint,
+            rng: Mutex::new(rng),
+            state: Mutex::new(state),
+        })
+    }
+
+    fn fill(&self, buf: &mut [u8]) {
+        self.rng.lock().expect("agent rng poisoned").fill_bytes(buf);
+    }
+
+    /// Test-support: establish an in-flight pairwise SA to `peer` so a
+    /// subsequent revocation delta exercises the immediate-teardown
+    /// path. Not part of the production flow (establishment is
+    /// frame-driven in the daemon); exposed for the ADR-0074 interop
+    /// harness and the Gate Q1 sim.
+    #[doc(hidden)]
+    pub fn establish_sa_for_test(
+        &self,
+        my_thumb: PubkeyThumbprint,
+        peer: PubkeyThumbprint,
+        now_ms: u64,
+        generation: u64,
+    ) {
+        let mut eph = [0u8; 96];
+        let mut init_id = [0u8; 16];
+        self.fill(&mut eph);
+        self.fill(&mut init_id);
+        let mut st = self.state.lock().expect("shim state poisoned");
+        let _ = st.sa_mgr.initiate(
+            my_thumb,
+            self.config.local_mac,
+            peer,
+            now_ms,
+            generation,
+            eph,
+            init_id,
+        );
+    }
+
+    /// Scan `mesh.l2e2e` members → `(thumbprint → static hybrid pub)`
+    /// for those with a well-formed keyset, plus a malformed count.
+    fn scan_members(&self, state: &AgentState) -> (BTreeMap<PubkeyThumbprint, Vec<u8>>, u32) {
+        let scope = l2_scope();
+        let mut out: BTreeMap<PubkeyThumbprint, Vec<u8>> = BTreeMap::new();
+        let mut malformed = 0u32;
+        for m in state.members.iter() {
+            if !m.has_scope(&scope) {
+                continue;
+            }
+            match static_hybrid_pub(&m.subject_keys) {
+                Some(pk) => {
+                    out.insert(m.subject_pubkey_thumbprint, pk);
+                }
+                None => malformed = malformed.saturating_add(1),
+            }
+        }
+        (out, malformed)
+    }
+
+    /// Sign a boot-nonce announcement over its L25 digest.
+    fn sign_boot_nonce(&self, now_ms: u64, boot_nonce: [u8; 8]) -> Result<Vec<u8>, L2ShimError> {
+        let msg = BootNonceAnnouncement {
+            sender_thumbprint: self.own_thumbprint.0,
+            src_mac: self.config.local_mac,
+            boot_nonce,
+            issued_at_ms: now_ms,
+        };
+        let payload = msg.encode_payload();
+        let digest = boot_nonce_signing_input(&payload);
+        let sig = sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, &digest);
+        msg.encode_to_envelope(sig)
+            .encode()
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+    }
+
+    /// Build + sign one epoch envelope for `recipient`.
+    fn build_envelope(
+        &self,
+        recipient: PubkeyThumbprint,
+        recipient_pub: &[u8],
+        generation: u64,
+        epoch: u16,
+        dek: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<Vec<u8>, L2ShimError> {
+        let mut eph_scalar = [0u8; 32];
+        let mut mlkem_m = [0u8; 32];
+        let mut aead_nonce = [0u8; 12];
+        self.fill(&mut eph_scalar);
+        self.fill(&mut mlkem_m);
+        self.fill(&mut aead_nonce);
+
+        let (kem_ct, aead_ct) =
+            crypto::seal_epoch_dek(recipient_pub, dek, &eph_scalar, &mlkem_m, &aead_nonce)?;
+
+        let msg = GroupEpochEnvelope {
+            generation,
+            epoch,
+            distributor_thumbprint: self.own_thumbprint.0,
+            recipient_thumbprint: recipient.0,
+            kem_ciphertext: kem_ct,
+            aead_ciphertext: aead_ct,
+            aead_nonce,
+            issued_at_ms: now_ms,
+        };
+        let payload = msg.encode_payload();
+        let digest = group_epoch_signing_input(&payload);
+        let sig = sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, &digest);
+        msg.encode_to_envelope(sig)
+            .encode()
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+    }
+
+    /// Core tick logic (testable without the `Agent` trait's error
+    /// flattening).
+    pub fn apply(&self, state: &AgentState) -> Result<L2ShimOutput, L2ShimError> {
+        if state.members.len() > MAX_MEMBERS_PER_STATE {
+            return Err(L2ShimError::Common(AgentError::TooManyMembers {
+                count: state.members.len(),
+                max: MAX_MEMBERS_PER_STATE,
+            }));
+        }
+
+        let (members, malformed) = self.scan_members(state);
+        let member_set: BTreeSet<PubkeyThumbprint> = members.keys().copied().collect();
+        let revoked: Vec<PubkeyThumbprint> = state.revoked_thumbprints.iter().copied().collect();
+
+        let mut st = self.state.lock().expect("shim state poisoned");
+
+        // Pairwise: immediate teardown on revocation, plus rekey sweep.
+        let mut teardowns = st.sa_mgr.on_revocation(&revoked);
+        for flag in st.sa_mgr.tick(state.now_ms, state.generation) {
+            teardowns.push(flag.peer);
+        }
+        teardowns.sort();
+        teardowns.dedup();
+
+        // Boot-nonce announcement on the first tick.
+        let boot_nonce_announcement = if !st.boot_nonce_announced {
+            let bytes = self.sign_boot_nonce(state.now_ms, st.boot_nonce)?;
+            st.boot_nonce_announced = true;
+            Some(bytes)
+        } else {
+            None
+        };
+
+        let mut out = L2ShimOutput {
+            did_bump: false,
+            epoch: st.epoch_mgr.current_epoch(),
+            envelopes: Vec::new(),
+            boot_nonce_announcement,
+            teardowns,
+            suppressed_bumps: st.epoch_mgr.suppressed_bumps(),
+            skipped: SkipCounters {
+                malformed_recipient_pubkey: malformed,
+            },
+        };
+
+        // Only the distributor manages the epoch.
+        if !self.config.distributor {
+            return Ok(out);
+        }
+
+        // L10: the candidate DEK becomes live key material if `maybe_bump`
+        // rotates; keep the local copy zeroized.
+        let mut fresh_dek = Zeroizing::new([0u8; 32]);
+        self.fill(fresh_dek.as_mut_slice());
+        let decision = st
+            .epoch_mgr
+            .maybe_bump(&member_set, state.now_ms, state.generation, *fresh_dek)
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e}"))))?;
+
+        // Decide recipients: a bump re-keys everyone; an addition sends
+        // the current epoch to everyone (idempotent for existing
+        // members; the daemon dedups by (recipient, epoch)).
+        let (emit, epoch) = match decision {
+            BumpDecision::Bumped { epoch } => {
+                out.did_bump = true;
+                (true, epoch)
+            }
+            BumpDecision::AdditionOnly { epoch } => (true, epoch),
+            BumpDecision::NoChange | BumpDecision::Suppressed => {
+                (false, st.epoch_mgr.current_epoch())
+            }
+        };
+        out.epoch = st.epoch_mgr.current_epoch();
+        out.suppressed_bumps = st.epoch_mgr.suppressed_bumps();
+
+        if emit {
+            let generation = st.epoch_mgr.current_generation();
+            // L10: `current_dek_copy` hands back a bare plaintext copy of
+            // the live group DEK; wrap it so it is scrubbed when the
+            // per-recipient seal loop below drops it.
+            let dek_for_epoch = Zeroizing::new(st.epoch_mgr.current_dek_copy());
+            // Drop the state lock's borrow of epoch internals before
+            // the (independent) per-recipient crypto loop.
+            drop(st);
+            for (recipient, recipient_pub) in &members {
+                match self.build_envelope(
+                    *recipient,
+                    recipient_pub,
+                    generation,
+                    epoch,
+                    &dek_for_epoch,
+                    state.now_ms,
+                ) {
+                    Ok(bytes) => out.envelopes.push((*recipient, bytes)),
+                    Err(L2ShimError::Kem(_)) => {
+                        out.skipped.malformed_recipient_pubkey =
+                            out.skipped.malformed_recipient_pubkey.saturating_add(1);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            out.envelopes.sort_by(|a, b| a.0 .0.cmp(&b.0 .0));
+        }
+
+        Ok(out)
+    }
+}
+
+impl Agent for L2ShimAgent {
+    type Output = L2ShimOutput;
+
+    fn apply_state(&self, state: &AgentState) -> Result<Self::Output, AgentError> {
+        self.apply(state).map_err(|e| match e {
+            L2ShimError::Common(inner) => inner,
+            other => AgentError::UpstreamRejected(format!("{other}")),
+        })
+    }
+}
+
+/// Assemble a member's static hybrid-KEM public key
+/// (`x25519_pk ‖ mlkem_ek` = 1216 bytes) from its L15 keyset, or
+/// `None` if either half is the wrong length.
+fn static_hybrid_pub(ks: &KeySetBytes) -> Option<Vec<u8>> {
+    if ks.mlkem.len() != prudent_core::identity::MLKEM768_PUBKEY_LEN {
+        return None;
+    }
+    let pk = hybrid_public_key(&ks.x25519, &ks.mlkem);
+    if pk.len() != PUBLIC_KEY_LEN {
+        return None;
+    }
+    // Structural validation of the ML-KEM half (defends the daemon's
+    // encapsulate against a member view with a wrong-shaped key).
+    if prudent_core::crypto::hybrid_kem::validate_public_key(&pk).is_err() {
+        return None;
+    }
+    Some(pk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::common::MemberView;
+    use super::*;
+    use ::rand_core::SeedableRng;
+    use prudent_core::capability::ScopeSet;
+    use prudent_core::credentials::{DidUri, StatusListRef};
+    use prudent_core::identity::derive_keyset_from_seed;
+    use rand_chacha::ChaCha20Rng;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    fn agent(distributor: bool) -> (L2ShimAgent, KeySetBytes) {
+        let (ks, sks) = derive_keyset_from_seed([0x77; 32]);
+        let kb: KeySetBytes = (&ks).into();
+        let cfg = L2ShimAgentConfig::new([0xBB; 16], MacAddr([2, 0, 0, 0, 0, 1]), distributor);
+        let rng = Box::new(ChaCha20Rng::from_seed([0xAA; 32]));
+        let a = L2ShimAgent::new(cfg, &kb, sks, rng).expect("agent");
+        (a, kb)
+    }
+
+    fn member(seed: [u8; 32], thumb: u8, scoped: bool) -> MemberView {
+        let (ks, _) = derive_keyset_from_seed(seed);
+        let kb: KeySetBytes = (&ks).into();
+        let caps = if scoped {
+            ScopeSet::from_strings(vec!["mesh.l2e2e".to_string()]).unwrap()
+        } else {
+            ScopeSet::from_strings(vec!["service.host".to_string()]).unwrap()
+        };
+        MemberView {
+            vc_id: [thumb; 16],
+            issuer: DidUri::new("did:web:site.example").unwrap(),
+            subject_pubkey_thumbprint: ks.thumbprint(),
+            subject_keys: kb,
+            capabilities: caps,
+            valid_until: 1_900_000_000_000,
+            status_list_ref: StatusListRef::new("https://s.example/0.cbor", u32::from(thumb))
+                .unwrap(),
+        }
+    }
+
+    fn state(
+        members: Vec<MemberView>,
+        now_ms: u64,
+        gen: u64,
+        revoked: HashSet<PubkeyThumbprint>,
+    ) -> AgentState {
+        AgentState {
+            members: Arc::new(members),
+            now_ms,
+            revoked_thumbprints: Arc::new(revoked),
+            generation: gen,
+        }
+    }
+
+    #[test]
+    fn first_tick_emits_boot_nonce_and_envelopes_per_member() {
+        let (a, _) = agent(true);
+        let m1 = member([0x01; 32], 0xA1, true);
+        let m2 = member([0x02; 32], 0xA2, true);
+        let out = a
+            .apply(&state(vec![m1, m2], 1_000, 1, HashSet::new()))
+            .unwrap();
+        assert!(out.boot_nonce_announcement.is_some());
+        // First tick is an "addition" from empty → emits at epoch 0.
+        assert_eq!(out.envelopes.len(), 2);
+        assert_eq!(out.epoch, 0);
+        assert!(!out.did_bump);
+    }
+
+    #[test]
+    fn second_tick_no_boot_nonce() {
+        let (a, _) = agent(true);
+        let m1 = member([0x01; 32], 0xA1, true);
+        let _ = a
+            .apply(&state(vec![m1.clone()], 1_000, 1, HashSet::new()))
+            .unwrap();
+        let out = a.apply(&state(vec![m1], 2_000, 1, HashSet::new())).unwrap();
+        assert!(out.boot_nonce_announcement.is_none());
+        // No membership change → no envelopes.
+        assert!(out.envelopes.is_empty());
+    }
+
+    #[test]
+    fn removal_bumps_epoch_and_reemits() {
+        let (a, _) = agent(true);
+        let m1 = member([0x01; 32], 0xA1, true);
+        let m2 = member([0x02; 32], 0xA2, true);
+        let _ = a
+            .apply(&state(
+                vec![m1.clone(), m2.clone()],
+                1_000,
+                1,
+                HashSet::new(),
+            ))
+            .unwrap();
+        // Remove m2 at t=5000 (past the 1s floor).
+        let out = a.apply(&state(vec![m1], 5_000, 2, HashSet::new())).unwrap();
+        assert!(out.did_bump);
+        assert_eq!(out.epoch, 1);
+        // Remaining member gets a fresh envelope at epoch 1.
+        assert_eq!(out.envelopes.len(), 1);
+    }
+
+    #[test]
+    fn revocation_appears_in_teardowns() {
+        let (a, _) = agent(true);
+        let m1 = member([0x01; 32], 0xA1, true);
+        let m2 = member([0x02; 32], 0xA2, true);
+        // Establish a pairwise SA to m2 by hand so the teardown has a
+        // target (the agent's apply doesn't itself initiate).
+        {
+            let mut st = a.state.lock().unwrap();
+            let _ = st.sa_mgr.initiate(
+                a.own_thumbprint,
+                a.config.local_mac,
+                m2.subject_pubkey_thumbprint,
+                500,
+                1,
+                [0x11; 96],
+                [0x1D; 16],
+            );
+        }
+        let mut revoked = HashSet::new();
+        revoked.insert(m2.subject_pubkey_thumbprint);
+        let out = a.apply(&state(vec![m1], 5_000, 2, revoked)).unwrap();
+        assert_eq!(out.teardowns, vec![m2.subject_pubkey_thumbprint]);
+    }
+
+    #[test]
+    fn non_distributor_emits_no_envelopes() {
+        let (a, _) = agent(false);
+        let m1 = member([0x01; 32], 0xA1, true);
+        let out = a.apply(&state(vec![m1], 1_000, 1, HashSet::new())).unwrap();
+        assert!(out.envelopes.is_empty());
+        assert!(out.boot_nonce_announcement.is_some());
+    }
+
+    #[test]
+    fn malformed_member_key_counted_not_fatal() {
+        let (a, _) = agent(true);
+        let good = member([0x01; 32], 0xA1, true);
+        let mut bad = member([0x02; 32], 0xA2, true);
+        bad.subject_keys.mlkem = vec![0u8; 16]; // wrong length
+        let out = a
+            .apply(&state(vec![good, bad], 1_000, 1, HashSet::new()))
+            .unwrap();
+        assert_eq!(out.skipped.malformed_recipient_pubkey, 1);
+        assert_eq!(out.envelopes.len(), 1);
+    }
+}

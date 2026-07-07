@@ -257,7 +257,7 @@ jobs:
   #   * `none` — baseline, no agent features (matches the
   #     `--no-default-features` lane but per-crate scoped here).
   #   * Each agent alone — agent-nebula, agent-yggdrasil,
-  #     agent-meshcore, agent-tor.
+  #     agent-meshcore, agent-tor, agent-l2-shim.
   #   * `all-agents` — all four together with `--no-default-features`
   #     (cross-feature unification under the embedded-target shape).
   #   * `default+all-agents` — diagonal cell: default features ON plus
@@ -283,6 +283,7 @@ jobs:
           - "agent-yggdrasil"
           - "agent-meshcore"
           - "agent-tor"
+          - "agent-l2-shim"
           - "all-agents"
           - "default+all-agents"
     steps:
@@ -299,11 +300,11 @@ jobs:
               ;;
             "all-agents")
               cargo check -p prudent-admission --no-default-features \
-                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim"
               ;;
             "default+all-agents")
               cargo check -p prudent-admission \
-                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor"
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim"
               ;;
             *)
               cargo check -p prudent-admission --no-default-features --features "${{ matrix.feature }}"
@@ -317,11 +318,11 @@ jobs:
               ;;
             "all-agents")
               cargo test -p prudent-admission --no-default-features \
-                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor" --no-run
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim" --no-run
               ;;
             "default+all-agents")
               cargo test -p prudent-admission \
-                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor" --no-run
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim" --no-run
               ;;
             *)
               cargo test -p prudent-admission --no-default-features --features "${{ matrix.feature }}" --no-run

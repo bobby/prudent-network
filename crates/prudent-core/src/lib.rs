@@ -87,6 +87,8 @@ pub mod crypto;
 pub mod disaster;
 pub mod identity;
 #[cfg(feature = "crypto")]
+pub mod l2;
+#[cfg(feature = "crypto")]
 pub mod reaffirmation;
 #[cfg(feature = "crypto")]
 pub mod routing;

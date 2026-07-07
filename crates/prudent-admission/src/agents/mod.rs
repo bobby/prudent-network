@@ -29,6 +29,9 @@ pub mod meshcore;
 #[cfg(feature = "agent-tor")]
 pub mod tor;
 
+#[cfg(feature = "agent-l2-shim")]
+pub mod l2_shim;
+
 pub use common::{
     hex_lower, write_atomic, Agent, AgentError, AgentState, Clock, FixedClock, MemberView,
     PollerConfig, RevocationPoller, SystemClock, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,

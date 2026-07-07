@@ -16,6 +16,9 @@
 //!   functions return discriminated `HybridVerifyError` variants so
 //!   the future `codec::cose` envelope layer can produce precise
 //!   diagnostics.
+//! - [`hybrid_kem`] — the X25519 + ML-KEM-768 concatenation-combiner
+//!   KEM (ADR-0078, promoted from `prudent-mesh::group::kem` for
+//!   ADR-0084). Deterministic, caller-supplied randomness (L26).
 //!
 //! # Why deterministic ML-DSA?
 //!
@@ -35,6 +38,7 @@
 //! (`--no-default-features`, L22) sees nothing under this module.
 
 pub mod hybrid;
+pub mod hybrid_kem;
 pub mod primitives;
 
 pub use hybrid::{HybridSigError, HybridSignature44, HybridSignature65, HybridVerifyError};

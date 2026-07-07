@@ -20,6 +20,7 @@ prudent-admission = { path = "../prudent-admission", features = [
     "agent-yggdrasil",
     "agent-meshcore",
     "agent-tor",
+    "agent-l2-shim",
 ] }
 # Mesh revocation-propagation wire types behind the admission-trust gate.
 prudent-mesh = { path = "../prudent-mesh", default-features = false, features = ["admission-trust"] }
@@ -35,6 +36,10 @@ tempfile = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# The Gate Q1 partition sim derives deterministic per-(generation,epoch)
+# DEKs via SHA-256 (models the decrypted DEK a recipient recovers, kept
+# reproducible for the A7 determinism assertion). Test-only.
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

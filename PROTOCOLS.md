@@ -217,3 +217,148 @@ Implementations MUST round-trip-verify their encoder output during conformance t
 - **draft-ietf-tls-ecdhe-mlkem** is stable in TLS (multiple production deployments) but the COSE codepoint allocations for the underlying primitives are still draft. The TLS handshake works either way; only the COSE encoding of stored credentials depends on COSE allocations.
 - **dCBOR draft promotion to RFC** is on the IETF agenda but not yet scheduled. If dCBOR fails to promote, implementations MUST migrate to whichever deterministic profile reaches RFC status (likely a small variant); the cross-implementation conformance vector suite is the migration safety net.
 - **Threshold ML-DSA** is a 2027–2029 candidate for standardisation; until it exists, neither spec attempts threshold-PQ signing, by deliberate choice.
+
+## 9. prudent-l2 L2 data-plane registry (ADR-0084)
+
+Registry for the *prudent-l2* end-to-end payload-encryption plane over flat
+L2 substrates (first substrate: unmodified batman-adv). prudent-l2 is a
+plane-tier artifact (ADR-0084 §1 taxonomy); this section is its codepoint
+and constant registry, in the same spirit as §3 for the two original
+protocols. The CDDL contracts live in `spec/cddl/l2/`.
+
+### 9.1 Ethertypes
+
+| Value | Use | Allocation |
+|-------|-----|------------|
+| `0x88B5` | prudent-l2 **data** frames | IEEE 802 Local Experimental 1 — pending a registered ethertype |
+| `0x88B6` | prudent-l2 **control** frames | IEEE 802 Local Experimental 2 — pending a registered ethertype |
+
+Frames arriving on the shim path with any other ethertype, and frames that
+fail AEAD authentication, are **counted drops** (L11) — there is no
+plaintext fallback, ever (ADR-0084 §1).
+
+### 9.2 Data-frame format v1
+
+On-wire layout after the 14-byte Ethernet header (packed binary, NOT CBOR —
+`spec/cddl/l2/data-frame.cddl` is a structural enumeration only; the packed
+codec's unit tests in the `prudent-l2` crate own round-trip correctness):
+
+| Field | Size | Meaning |
+|-------|------|---------|
+| `ver \| flags` | 1 B | high nibble version = **1**; low nibble flags |
+| `key-epoch` | 2 B | big-endian u16 (see §9.6) |
+| `counter` | 8 B | big-endian u64 — the AEAD nonce counter half (§9.4) |
+| `ciphertext` | var | AEAD(`inner_ethertype ‖ payload`) |
+| `tag` | 16 B | Poly1305 tag |
+
+- **Flags:** bit 0 = group-keyed (1) vs pairwise (0). Bits 1–3 are reserved
+  and MUST be zero; a nonzero reserved bit is a counted drop, never
+  best-effort parse.
+- **AAD** = `dst_mac(6) ‖ src_mac(6) ‖ 0x88B5(2, BE) ‖ ver|flags(1) ‖
+  epoch(2, BE) ‖ counter(8, BE)` — 25 bytes. Binds the cleartext header so
+  MAC spoofing of an otherwise-valid ciphertext fails authentication; there
+  is deliberately no sender-ID field (the cleartext src MAC selects the
+  sender key; correctness rests on this AAD binding).
+- **L7 caps:** `MAX_INNER_PAYLOAD` = 1502 bytes (1500 MTU + 2-byte inner
+  ethertype); `MAX_L2_FRAME_LEN` = 14 + 11 + 1502 + 16 = **1543** bytes.
+  Net per-frame overhead ≈ 29 bytes; batman-adv fragmentation absorbs MTU
+  overflow (Gate V5 measures the cost at HaLow MTUs).
+
+### 9.3 L2 profile codepoints
+
+| Role | Algorithm | Codepoint | Notes |
+|------|-----------|-----------|-------|
+| Frame + envelope AEAD | ChaCha20-Poly1305 | COSE 24 | §3.3 universal AEAD choice; an AES-256-GCM alternate codepoint is **deferred to Gate V1** (RK3528A crypto-extensions check) |
+| Pairwise + envelope KEM | X25519 + ML-KEM-768 hybrid | TLS `0x11EC`; internal combiner id `0x0F44` | the ADR-0078 concatenation combiner, promoted to `prudent_core::crypto::hybrid_kem`; secret 96 B, public 1216 B, enc 1120 B |
+| Control-frame signing | Ed25519 + ML-DSA-44 hybrid | COSE −65537 | `COSE_Sign` two-entry dual-verify (L4). **All four** control frames are hybrid-signed — an epoch persists until the next membership change, past the ≤ 24 h ceiling §3.1 sets for single-algorithm `COSE_Sign1` |
+| KDF | HKDF-SHA-256 | inline | info strings in §9.7 |
+
+### 9.4 Nonce discipline and replay window
+
+Reconciles §3.4 with the frame header, which carries only the 64-bit
+counter:
+
+- The 12-byte AEAD nonce is `nonce_salt(4) ‖ counter(8, BE)` per §3.4, but
+  the salt is **derived, not wire-carried**: every traffic/session key
+  derivation is one HKDF-Expand of **36 bytes** = `key(32) ‖ nonce_salt(4)`.
+  Cross-key nonce-space separation at zero wire cost.
+- Counter starts at 0 per key, increments by 1 per frame; senders MUST
+  refuse to encrypt on wrap (counted, `counter_wrap_refused`).
+- **Replay window: per-(sender, epoch) sliding bitmap of 1024 frames.**
+  This is a documented deviation from §3.4's window of 64: prudent-l2 rides
+  a lossy, reordering, multi-hop RF multicast substrate where 64 frames of
+  reorder tolerance (≈ a few ms of CoT + voice mix) is operationally too
+  tight. Replay hits are counted drops (L11).
+
+### 9.5 Control-frame message types
+
+Control-frame payload (under ethertype `0x88B6`) is a one-byte tag ‖ body,
+ADR-0048 style (`spec/cddl/l2/control-frame.cddl`). Every body is a
+canonical dCBOR map wrapped in a hybrid-signed `HybridEnvelope44`.
+
+| Tag | Body | CDDL | Domain tag (§9.7) |
+|-----|------|------|-------------------|
+| `0x01` | `l2_pairwise_init` | `pairwise-init.cddl` | `prudent-l2-pairwise-init-v1` |
+| `0x02` | `l2_pairwise_resp` | `pairwise-resp.cddl` | `prudent-l2-pairwise-resp-v1` |
+| `0x03` | `l2_boot_nonce` | `boot-nonce.cddl` | `prudent-l2-boot-nonce-v1` |
+| `0x04` | `l2_group_epoch` | `group-epoch-envelope.cddl` | `prudent-l2-group-epoch-v1` |
+
+Unknown tags are counted drops. Every body map carries `"v": 1` as its
+first key per the project CBOR conventions.
+
+### 9.6 Key hierarchy and epoch semantics
+
+- **Epoch:** u16, carried as `uint` and range-checked at decode. Exhaustion
+  (wrap past 65535) is a **full re-establishment event** — implementations
+  MUST NOT compare epochs modularly.
+- **Epoch authority (v1): single distributor.** Only the l2-shim agent
+  co-located with the admission issuer originates `l2_group_epoch`
+  envelopes; receivers accept only distributor-signed envelopes whose
+  `(generation, epoch)` is strictly greater than their current pair. A
+  partition without the distributor cannot bump — it also cannot learn
+  revocations, so nothing is lost — and same-epoch/different-DEK merge
+  collisions are impossible by construction (ADR-0084 Gate Q1).
+  Multi-distributor (Disaster-Mode splits) is deferred to v2.
+- **Bump policy:** member removal/revocation → mandatory bump; member
+  addition → envelope at the **current** epoch, no bump. Bumps are floored
+  at `MIN_EPOCH_BUMP_INTERVAL_MS` = **1 000 ms** (the ADR-0083 debounce
+  pattern; suppressed bumps are counted, then coalesce on the next tick
+  past the floor).
+- **Grace window:** receivers accept epochs {e, e−1} for
+  `EPOCH_GRACE_MS` = **60 000 ms** after receiving the bump to e. Ahead-
+  and behind-window frames are counted drops (`epoch_ahead_dropped`,
+  `epoch_behind_dropped`).
+- **Boot nonce:** 8 random bytes drawn once per boot (caller-supplied
+  randomness, L26), announced via `l2_boot_nonce`. Receivers require
+  per-sender `issued_at_ms` monotonicity; non-monotonic replays are counted
+  drops (replay is DoS-only — the sender never reuses a nonce — but
+  key-flip drop storms must not be inducible).
+- **Pairwise rekey tunables:** rekey on admission-state generation change,
+  after `REKEY_AFTER_MS` = 3 600 000 ms (1 h), or at the counter soft
+  threshold 2⁴⁸ frames. Revocation tears the SA down immediately — no
+  grace for unicast.
+
+### 9.7 Domain-separation tags and HKDF info strings
+
+Signing-input tags (all NUL-terminated, used via
+`domain_separated_digest` = SHA-256(tag ‖ u32_be(len) ‖ payload); pinned in
+the project-wide L25 table in `prudent_core::codec::domain_separated`):
+
+| Tag | Artifact |
+|-----|----------|
+| `prudent-l2-pairwise-init-v1\0` | `l2_pairwise_init` |
+| `prudent-l2-pairwise-resp-v1\0` | `l2_pairwise_resp` |
+| `prudent-l2-boot-nonce-v1\0` | `l2_boot_nonce` |
+| `prudent-l2-group-epoch-v1\0` | `l2_group_epoch` |
+
+HKDF-SHA-256 info strings (each Expand yields 36 bytes =
+`key(32) ‖ nonce_salt(4)` per §9.4; all distinct from the MeshCore agent's
+`prudent-meshcore-psk-dem-v1` so a Site running both planes never derives
+the same key from the same secret):
+
+| Info | Derives |
+|------|---------|
+| `prudent-l2-pairwise-sk-v1` ‖ direction(1) ‖ transcript-hash(32) | per-direction pairwise session keys (direction `0x00` = initiator→responder, `0x01` = reverse) |
+| `prudent-l2-group-tk-v1` | per-sender group traffic key, from ikm = DEK_epoch, salt = `src_mac(6) ‖ boot_nonce(8)` |
+| `prudent-l2-epoch-envelope-v1` | the KEM-then-DEM AEAD key inside `l2_group_epoch` |
+| `prudent-hybrid-kem-derive-v1` | hybrid-KEM keypair material from ikm (shared with ADR-0078; see `hybrid_kem`) |

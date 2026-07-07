@@ -12,6 +12,8 @@
 
 **Why one tier.** Every successful overlay-routing system in production runs at one tier and one set of link assumptions. Yggdrasil is one tier. cjdns is one tier. Nebula is one tier. Tor is one tier. The "multi-tier from LoRa to gigabit with unified mechanism" claim explored in the prior synthesis was a research bet against thirty years of failed attempts. This specification does not make that bet; it picks the largest link class where the protocol can plausibly work and stops there.
 
+**Peer plane.** Prudent Mesh is one of two in-house data planes. The other is **`prudent-l2`** (ADR-0084), an L2 payload-encryption plane for multicast-native flat-L2 site deployments (unmodified ATAK over batman-adv) where native L2 multicast matters more than this spec's L15 identity→IPv6 self-certifying binding. The two are peers with complementary scope: Prudent Mesh owns routed L3 + WAN federation and does not grow L2 multicast; prudent-l2 owns site-local L2 multicast and does not grow inter-site routing. A deployment selects a plane per site; inter-site connectivity is L3 at gateway/cluster-head nodes regardless.
+
 ## 2. Addressing
 
 ### 2.1 RFC 4193-compliant, key-derived, stable

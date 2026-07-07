@@ -4046,8 +4046,30 @@ dependencies = [
  "prudent-core",
  "prudent-mesh",
  "rand_chacha 0.10.0",
+ "sha2 0.11.0",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "prudent-l2"
+version = "0.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "clap",
+ "getrandom 0.3.4",
+ "madsim",
+ "madsim-tokio",
+ "prudent-admission",
+ "prudent-core",
+ "rand_chacha 0.10.0",
+ "serde",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

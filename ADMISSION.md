@@ -603,6 +603,12 @@ DisasterOfficerSet = {
 
 ## 10. Consumer integration
 
+**Consumer taxonomy (ADR-0084 §1).** Admission's consumers split into three tiers, and where obligations attach differs by tier:
+
+- **Adapter agents** — thin projections of the admission decision into security machinery someone else builds and maintains: Nebula (§10.1), Yggdrasil (§10.2), MeshCore (§10.3), Tor (§10.4), and the prudent-l2 shim's control-plane module (`agent-l2-shim`). These carry adapter-tier obligations only.
+- **In-house data planes** — planes Evident owns the forwarding-path correctness and cryptographic protocol for: `prudent-mesh` (the reference L3 overlay) and `prudent-l2` (the L2 payload-encryption plane, §10.6). Their frame formats, key hierarchies, and daemons carry **plane-tier** obligations — the same conformance, security-review, and maintenance commitment as the mesh, roughly an order of magnitude beyond an adapter agent.
+- **Substrates** — routing/link machinery a plane runs over but does not modify: batman-adv, 802.11s, Ethernet.
+
 ### 10.1 Nebula
 
 An admission-layer agent runs alongside the Nebula CA. The agent:
@@ -634,6 +640,15 @@ This protocol issues Tor v3 client authentication keys bound to member VCs. Sens
 
 For flows requiring GPA resistance, this protocol issues Coconut-style anonymous credentials redeemable at Nym-protected services. v1 defers; v1.5 scope.
 
+### 10.6 prudent-l2 (L2 payload-encryption plane, ADR-0084)
+
+An **in-house data plane** (not an adapter agent — see the taxonomy above), for multicast-native flat-L2 site deployments (unmodified ATAK over WiFi HaLow + batman-adv). The admission decision drives two things:
+
+- The control-plane module `agent-l2-shim` projects the admitted `mesh.l2e2e` membership into the plane's key material: pairwise hybrid-KEM session establishment (unicast E2E), an epoch-numbered group DEK distributed via KEM-then-DEM envelopes (multicast, confidential to the membership), and immediate teardown/epoch-bump on revocation. As the single distributor (`PROTOCOLS.md §9.6`), the admission-co-located node originates all epoch bumps.
+- The plane-tier `prudent-l2` crate + `prudent-l2d` daemon own the on-wire frame protocol (`PROTOCOLS.md §9`) and the forwarding path: packed AEAD data frames under experimental ethertype 0x88B5, seal/open, the replay window, and the substrate-resolver boundary (batman-adv TT lookup).
+
+Revocation is decoupled from the RF layer: a status-list update tears down pairwise SAs immediately and bumps the group epoch (seconds-to-minutes, no SAE rotation, no mesh re-formation). See ADR-0084 for the full design, the honest security boundary (group traffic authenticates to the membership, not the claimed sender), and the blocking verification gates.
+
 ## 11. Capability scope registry
 
 Capabilities are strings; the v1 starter set is registered in `spec/registry/capabilities.cbor`. Scope strings follow URI-like syntax with admission-layer-namespaced and Site-namespaced variants.
@@ -646,6 +661,7 @@ Capabilities are strings; the v1 starter set is registered in `spec/registry/cap
 | `mesh.gateway` | Operate as an IP gateway / route exit for the overlay |
 | `mesh.relay` | Operate as a transit relay node |
 | `mesh.bootstrap` | Sign `BootstrapList`s served via the Site's `MeshRoutingBootstrap2025` DID-Document entry. Delegated by the Site root to one or more operational keys; rotation is normal credential rotation. ADR-0064. |
+| `mesh.l2e2e` | Member of the prudent-l2 L2 payload-encryption plane (ADR-0084) — admits the member to pairwise SAs + the group DEK epoch |
 | `lora.member` | Member of a LoRa group |
 | `lora.gateway` | Operate a LoRa↔IP gateway |
 | `service.host` | Host a Tor v3 onion / Nym anonymous service |

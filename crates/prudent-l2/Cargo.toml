@@ -1,0 +1,70 @@
+[package]
+name         = "prudent-l2"
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.89"
+license      = "Apache-2.0 OR MIT"
+publish      = false
+description  = "prudent-l2 (ADR-0084) — the plane-tier data path for end-to-end payload encryption over flat L2 substrates (first substrate: unmodified batman-adv). Packed data-frame codec + AEAD seal/open + replay window + the L2Device / SubstrateResolver traits + the prudent-l2d daemon."
+
+[lib]
+name = "prudent_l2"
+path = "src/lib.rs"
+
+[features]
+default = []
+# The prudent-l2d daemon binary + its host-I/O glue (config parse,
+# keyfiles, signals, stats UDS). Gated off the no-default-features lane
+# (L22) so the library — the frame codec + seal/open + traits — never
+# links the CLI/serde deps. `cfg(not(madsim))`-guarded internally.
+daemon = [
+    "dep:toml",
+    "dep:serde",
+    "dep:clap",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+    "dep:getrandom",
+]
+
+[[bin]]
+name              = "prudent-l2d"
+path              = "src/bin/prudent-l2d.rs"
+required-features = ["daemon"]
+
+[dependencies]
+# The L15 identity + hybrid-KEM combiner + l2 wire types.
+prudent-core = { path = "../prudent-core", features = ["crypto"] }
+# The control-plane state machines (pairwise SA, group epoch manager,
+# traffic-key schedule) — plane-tier consumes the adapter-tier shim.
+prudent-admission = { path = "../prudent-admission", features = ["agent-l2-shim"] }
+
+# Frame AEAD (ChaCha20-Poly1305 per PROTOCOLS §9.3) + zeroize (L10).
+chacha20poly1305 = { workspace = true }
+zeroize          = { workspace = true }
+thiserror        = { workspace = true }
+
+# daemon-only (optional).
+toml               = { workspace = true, optional = true }
+serde              = { workspace = true, optional = true, features = ["derive"] }
+clap               = { workspace = true, optional = true }
+tracing            = { version = "0.1", default-features = false, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+getrandom          = { version = "0.3", optional = true }
+
+# Async runtime — cfg-split tokio / madsim-tokio per ADR-0007 (the
+# device trait's async surface + the e2e test run under both).
+[target.'cfg(not(madsim))'.dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+
+[target.'cfg(madsim)'.dependencies]
+tokio = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
+# The e2e dual-mode tests use `#[cfg_attr(madsim, madsim::test)]`, so the
+# `madsim` crate itself must be linked under the determinism cfg (same as
+# prudent-mesh / prudent-sim).
+madsim = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true
