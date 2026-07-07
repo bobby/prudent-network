@@ -59,9 +59,7 @@ ignore = [
     # Unmaintained-crate warnings. All transitive via sigstore / ssi
     # (or, for `lru`, our LRU cache use in did_resolver and the
     # discovery bundle cache). No safe upgrades available.
-    "RUSTSEC-2021-0127",  # serde_cbor (ssi/json-ld stack)
     "RUSTSEC-2024-0370",  # proc-macro-error (transitive macro deps)
-    "RUSTSEC-2024-0388",  # derivative (transitive macro deps)
     "RUSTSEC-2024-0436",  # paste (transitive macro deps)
     "RUSTSEC-2025-0134",  # rustls-pemfile (reqwest 0.11 stack)
     "RUSTSEC-2025-0141",  # bincode (madsim stack)

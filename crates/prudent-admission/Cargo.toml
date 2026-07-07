@@ -85,7 +85,6 @@ sigstore-rekor  = { workspace = true }
 # so a future bump moves all three together.
 sigstore-types  = { workspace = true }
 signed_note     = { workspace = true }
-ssi             = { workspace = true }
 tlog_tiles      = { workspace = true }
 url             = { workspace = true }
 # `base64` is consumed by `transparency::proof::parse_base64_root_hash`
