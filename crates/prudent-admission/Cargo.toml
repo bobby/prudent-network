@@ -50,6 +50,12 @@ agent-nebula     = ["dep:serde_yaml"]
 agent-yggdrasil  = []  # serde_json is already a regular dep; no extra wiring
 agent-meshcore   = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core", "dep:zeroize"]
 agent-tor        = ["dep:base32"]
+# prudent-l2 shim control plane (ADR-0084). Reuses the MeshCore crypto
+# dep set (hybrid KEM + KEM-then-DEM + AEAD). `subtle` (constant-time
+# traffic-key comparison) is already a non-optional dep; the hybrid
+# X25519+ML-KEM-768 math lives in prudent-core's `crypto` feature, so
+# no direct x25519/ml-dsa dep is needed here.
+agent-l2-shim    = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core", "dep:zeroize"]
 
 [dependencies]
 # Algorithms + wire types + identity primitives — all the L4/L7/L11/L15

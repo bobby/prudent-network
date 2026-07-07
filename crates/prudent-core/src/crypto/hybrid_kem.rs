@@ -264,6 +264,58 @@ pub fn decapsulate(
     Ok(shared_secret)
 }
 
+/// Decapsulate `enc` against a member's **existing** component secrets
+/// — the X25519 static scalar and an already-constructed ML-KEM
+/// [`DecapsulationKey768`] — rather than the 96-byte seed material.
+///
+/// This is the path the prudent-l2 pairwise static leg uses: a
+/// member's L15 identity carries an `x25519_dalek::StaticSecret` and an
+/// `ml_kem::DecapsulationKey768`, not the raw seed. The combined shared
+/// secret is byte-identical to [`decapsulate`] for the same underlying
+/// key (both recompute the public halves for the combiner transcript
+/// from the secrets in hand), so an [`encapsulate`] to the member's
+/// `x25519_pk ‖ mlkem_ek` decapsulates here.
+pub fn decapsulate_with_keys(
+    enc: &[u8],
+    x25519_scalar: &[u8; X25519_SCALAR_LEN],
+    mlkem_dk: &DecapsulationKey768,
+) -> Result<Zeroizing<[u8; SHARED_SECRET_LEN]>, HybridKemError> {
+    if enc.len() != CIPHERTEXT_LEN {
+        return Err(HybridKemError::Malformed {
+            what: "enc",
+            expected: CIPHERTEXT_LEN,
+            actual: enc.len(),
+        });
+    }
+    let (enc_x, enc_m) = enc.split_at(X25519_PUBKEY_LEN);
+
+    let x_sk = XStaticSecret::from(*x25519_scalar);
+    let pk_x = XPublicKey::from(&x_sk);
+    let eph_pub = {
+        let arr: [u8; X25519_PUBKEY_LEN] =
+            enc_x.try_into().expect("split_at gives X25519_PUBKEY_LEN");
+        XPublicKey::from(arr)
+    };
+    let mut ss_x = Zeroizing::new(x_sk.diffie_hellman(&eph_pub).to_bytes());
+
+    let ek_bytes = mlkem_dk.encapsulation_key().to_bytes();
+    let mut ss_m = Zeroizing::new(
+        mlkem768_decapsulate(mlkem_dk, enc_m).map_err(|_| HybridKemError::MlKemDecap)?,
+    );
+
+    let shared_secret = combine(
+        enc_x,
+        &*ss_x,
+        pk_x.as_bytes(),
+        enc_m,
+        &*ss_m,
+        ek_bytes.as_slice(),
+    );
+    ss_x.zeroize();
+    ss_m.zeroize();
+    Ok(shared_secret)
+}
+
 /// Final shared-secret derivation — the generic concatenation combiner.
 fn combine(
     enc_x: &[u8],
@@ -333,6 +385,23 @@ mod tests {
         let (ss_b, enc_b) = encapsulate(kp.public.as_slice(), &[0x03; 32], &[0x04; 32]).unwrap();
         assert_ne!(*ss_a, *ss_b);
         assert_ne!(enc_a, enc_b);
+    }
+
+    #[test]
+    fn decapsulate_with_keys_matches_seed_path() {
+        // A member's component secrets (x25519 scalar + ML-KEM dk) must
+        // decapsulate an encapsulation to `x25519_pk ‖ mlkem_ek`
+        // byte-identically to the 96-byte-seed path — this is the
+        // prudent-l2 static-leg contract.
+        let material = [0x5A; KEY_MATERIAL_LEN];
+        let kp = keypair_from_material(&material);
+        let (ss, enc) = encapsulate(kp.public.as_slice(), &[0x11; 32], &[0x22; 32]).unwrap();
+
+        let x_scalar: [u8; X25519_SCALAR_LEN] = material[..X25519_SCALAR_LEN].try_into().unwrap();
+        let mlkem_seed: [u8; MLKEM_SEED_LEN] = material[X25519_SCALAR_LEN..].try_into().unwrap();
+        let dk = DecapsulationKey768::from_seed(mlkem_seed.into());
+        let ss_parts = decapsulate_with_keys(enc.as_slice(), &x_scalar, &dk).unwrap();
+        assert_eq!(*ss, *ss_parts);
     }
 
     #[test]
