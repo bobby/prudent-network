@@ -24,6 +24,7 @@
 
 use std::collections::HashSet;
 
+use prudent_admission::agents::l2_shim::{L2ShimAgent, L2ShimAgentConfig};
 use prudent_admission::agents::meshcore::{MeshCoreAgent, MeshCoreAgentConfig};
 use prudent_admission::agents::nebula::{NebulaAgent, NebulaAgentConfig};
 use prudent_admission::agents::tor::{TorAgent, TorAgentConfig};
@@ -32,6 +33,7 @@ use prudent_admission::agents::{Agent, AgentState, MemberView};
 use prudent_core::capability::ScopeSet;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
+use prudent_core::l2::MacAddr;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
 
@@ -106,6 +108,19 @@ pub struct ConsumerReactions {
     pub tor_removed_ids: Vec<String>,
     /// Thumbprint-hex of each MeshCore PSK-envelope recipient this tick.
     pub meshcore_recipient_ids: Vec<String>,
+    /// prudent-l2 (ADR-0084): whether the group epoch bumped this tick.
+    pub l2_did_bump: bool,
+    /// prudent-l2: the group epoch after this tick.
+    pub l2_epoch: u16,
+    /// prudent-l2: thumbprint-hex of each epoch-envelope recipient.
+    pub l2_envelope_ids: Vec<String>,
+    /// prudent-l2: thumbprint-hex of each pairwise SA torn down (the
+    /// `revocation_fanout` harness pre-establishes an SA so this is
+    /// non-empty on the revocation delta).
+    pub l2_teardown_ids: Vec<String>,
+    /// prudent-l2: whether a boot-nonce announcement was emitted (first
+    /// tick only).
+    pub l2_boot_nonce_emitted: bool,
 }
 
 /// Holds the four consumer agents + their private working dirs so a
@@ -117,6 +132,12 @@ pub struct SubstrateHarness {
     yggdrasil: YggdrasilAgent,
     meshcore: MeshCoreAgent,
     tor: TorAgent,
+    /// prudent-l2 shim, configured as the single group distributor
+    /// (ADR-0084) — the fifth projection.
+    l2_shim: L2ShimAgent,
+    /// The distributor's own identity thumbprint (for establishing a
+    /// pre-revocation pairwise SA in the teardown assertion).
+    l2_own_thumb: PubkeyThumbprint,
     // Keeps the agents' working directories alive for the harness's life.
     _dir: tempfile::TempDir,
 }
@@ -151,13 +172,36 @@ impl SubstrateHarness {
 
         let tor = TorAgent::new(TorAgentConfig::new(mk("tor")));
 
+        // prudent-l2 shim as the single distributor. Its own identity is
+        // a deterministic derived keyset (L26 seeded RNG).
+        let (l2_ks, l2_sks) = derive_keyset_from_seed([0x5C; 32]);
+        let l2_kb: KeySetBytes = (&l2_ks).into();
+        let l2_own_thumb = l2_ks.thumbprint();
+        let l2_shim = L2ShimAgent::new(
+            L2ShimAgentConfig::new([0x5C; 16], MacAddr([2, 0, 0, 0, 0, 0x5C]), true),
+            &l2_kb,
+            l2_sks,
+            Box::new(ChaCha20Rng::from_seed([0x5C; 32])),
+        )
+        .expect("l2-shim agent");
+
         Self {
             nebula,
             yggdrasil,
             meshcore,
             tor,
+            l2_shim,
+            l2_own_thumb,
             _dir: dir,
         }
+    }
+
+    /// Establish a pairwise SA from the distributor to `peer` at
+    /// `now_ms` so a subsequent revocation delta exercises the
+    /// immediate-teardown path (ADR-0084 §5). Test-support only.
+    pub fn l2_establish_sa(&self, peer: PubkeyThumbprint, now_ms: u64, generation: u64) {
+        self.l2_shim
+            .establish_sa_for_test(self.l2_own_thumb, peer, now_ms, generation);
     }
 
     /// Project one snapshot through all four consumers and collect their
@@ -171,6 +215,7 @@ impl SubstrateHarness {
             .expect("yggdrasil project");
         let meshcore = self.meshcore.apply_state(state).expect("meshcore project");
         let tor = self.tor.apply_state(state).expect("tor project");
+        let l2 = self.l2_shim.apply_state(state).expect("l2-shim project");
 
         ConsumerReactions {
             nebula_manifests: nebula.manifests.len(),
@@ -183,6 +228,11 @@ impl SubstrateHarness {
             tor_emitted_ids: tor.emitted_clients.clone(),
             tor_removed_ids: tor.removed_clients.clone(),
             meshcore_recipient_ids: meshcore.emitted_recipients.clone(),
+            l2_did_bump: l2.did_bump,
+            l2_epoch: l2.epoch,
+            l2_envelope_ids: l2.envelopes.iter().map(|(t, _)| thumb_hex(*t)).collect(),
+            l2_teardown_ids: l2.teardowns.iter().map(|t| thumb_hex(*t)).collect(),
+            l2_boot_nonce_emitted: l2.boot_nonce_announcement.is_some(),
         }
     }
 }

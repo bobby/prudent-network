@@ -178,6 +178,35 @@ impl L2ShimAgent {
         self.rng.lock().expect("agent rng poisoned").fill_bytes(buf);
     }
 
+    /// Test-support: establish an in-flight pairwise SA to `peer` so a
+    /// subsequent revocation delta exercises the immediate-teardown
+    /// path. Not part of the production flow (establishment is
+    /// frame-driven in the daemon); exposed for the ADR-0074 interop
+    /// harness and the Gate Q1 sim.
+    #[doc(hidden)]
+    pub fn establish_sa_for_test(
+        &self,
+        my_thumb: PubkeyThumbprint,
+        peer: PubkeyThumbprint,
+        now_ms: u64,
+        generation: u64,
+    ) {
+        let mut eph = [0u8; 96];
+        let mut init_id = [0u8; 16];
+        self.fill(&mut eph);
+        self.fill(&mut init_id);
+        let mut st = self.state.lock().expect("shim state poisoned");
+        let _ = st.sa_mgr.initiate(
+            my_thumb,
+            self.config.local_mac,
+            peer,
+            now_ms,
+            generation,
+            eph,
+            init_id,
+        );
+    }
+
     /// Scan `mesh.l2e2e` members → `(thumbprint → static hybrid pub)`
     /// for those with a well-formed keyset, plus a malformed count.
     fn scan_members(&self, state: &AgentState) -> (BTreeMap<PubkeyThumbprint, Vec<u8>>, u32) {
