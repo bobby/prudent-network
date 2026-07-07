@@ -91,9 +91,12 @@ prudent/
     ├── prudent-admission/  control-plane runtime (modules: verifier,
     │                       issuer::oid4vci, transparency, disaster,
     │                       did_resolver, agents::{nebula,yggdrasil,
-    │                       meshcore,tor} — feature-gated)
+    │                       meshcore,tor,l2_shim} — feature-gated)
     ├── prudent-mesh/       data-plane runtime (modules: routing, quic,
     │                       aem, bootstrap, trust)
+    ├── prudent-l2/         L2 payload-encryption data plane (ADR-0084):
+    │                       frame codec + AEAD seal/open + replay window +
+    │                       L2Device/SubstrateResolver + prudent-l2d daemon
     ├── prudent-sim/        actor sim framework (madsim/tokio dual-mode, L18)
     ├── prudent-conformance/ vector loader + byte-equality harness (L5, L6)
     ├── rbsr/               Negentropy (Apache-2.0 OR MIT dual; extractable
@@ -242,7 +245,7 @@ Boundaries chosen deliberately. Future-session sessions: do not propose extendin
 
 - **No anonymity overlay.** Use Tor v3 or Nym carried as applications over Prudent Mesh.
 - **No native LoRa routing.** LoRa is reached via explicit gateway nodes running MeshCore or Reticulum.
-- **No IPv6 multicast.** Group communication uses MLS (RFC 9420) at the application layer.
+- **No IPv6 multicast.** Group communication uses MLS (RFC 9420) at the application layer. (Prudent still routes no multicast of its own; the `prudent-l2` plane, ADR-0084, *encrypts* the multicast that batman-adv routes at L2 — it does not add multicast routing to Prudent.)
 - **No threshold-PQ signing.** Mis-issuance detection via transparency log replaces mis-issuance prevention via threshold cryptography until threshold ML-DSA standardises (2027–2029 estimate).
 - **No global trust root.** Federation is by mutual Cross-Site Trust Credentials, many-to-many.
 - **No custom session protocol on top of QUIC.** The mesh control plane uses QUIC streams + datagrams natively for inter-peer link traffic; we do not invent a new framing inside them. (QUIC is the *inter-peer link*, not the application-facing session abstraction — applications see a normal IPv6 interface per `MESH_ROUTING §4.4`. ADR-0047.)

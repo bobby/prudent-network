@@ -1,0 +1,198 @@
+//! `prudent-l2d` config schema (TOML) — mirrors the meshd config
+//! discipline: per-field L7 caps at the serde decode boundary, a
+//! body-level byte cap, and path/string bounds.
+//!
+//! A prudent-l2 node carries the **same L15 four-key identity** it
+//! would on prudent-mesh (one identity, many planes), so the key files
+//! are the four PKCS#8 PEM files `prudent-meshd generate-keys` emits —
+//! this daemon does not mint its own.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// L7 cap on the TOML config file size.
+pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
+/// L7 cap on any path string.
+pub const MAX_PATH_BYTES: usize = 4 * 1024;
+/// L7 cap on the substrate interface name.
+pub const MAX_IFACE_BYTES: usize = 64;
+/// Default UDS path for the stats surface.
+pub const DEFAULT_STATS_SOCKET: &str = "/tmp/prudent-l2d.sock";
+
+/// Which substrate the daemon bridges frames on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstrateKind {
+    /// batman-adv `bat0` (the Gate V4 genl TT resolver applies).
+    BatmanAdv,
+    /// A flat L2 substrate where nodes are the endpoints (identity
+    /// resolver).
+    FlatL2,
+    /// No kernel device — the daemon runs the control plane only (used
+    /// for config validation + tests).
+    Disabled,
+}
+
+/// The parsed `prudent-l2d` configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Directory holding the four PKCS#8 PEM key files (ed25519, mldsa,
+    /// x25519, mlkem) — the L15 identity, as emitted by
+    /// `prudent-meshd generate-keys`.
+    pub keys_dir: PathBuf,
+    /// 16-byte group id, lowercase hex (32 chars).
+    pub group_id_hex: String,
+    /// Whether this node is the group's single epoch distributor
+    /// (`PROTOCOLS.md §9.6`).
+    #[serde(default)]
+    pub distributor: bool,
+    /// The substrate to bridge on.
+    pub substrate: SubstrateKind,
+    /// The client-facing bridge interface (informational for the
+    /// skeleton; the kernel plumbing is Gate V2).
+    #[serde(default)]
+    pub bridge_iface: Option<String>,
+    /// UDS path for the stats surface.
+    #[serde(default = "default_stats_socket")]
+    pub stats_socket: PathBuf,
+    /// Optional explicit metrics scrape address (unused in the
+    /// skeleton; reserved).
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
+}
+
+fn default_stats_socket() -> PathBuf {
+    PathBuf::from(DEFAULT_STATS_SOCKET)
+}
+
+/// A config validation failure (L11).
+#[derive(Debug, thiserror::Error, Eq, PartialEq)]
+pub enum ConfigError {
+    #[error("config file exceeds {MAX_CONFIG_BYTES} bytes: {0}")]
+    TooLarge(usize),
+    #[error("TOML parse error: {0}")]
+    Parse(String),
+    #[error("field `{field}` exceeds {max} bytes")]
+    FieldTooLong { field: &'static str, max: usize },
+    #[error("group_id_hex must be 32 lowercase hex chars, got {0}")]
+    BadGroupId(usize),
+}
+
+/// Parse + L7-validate a config from a TOML string.
+pub fn parse_config_str(s: &str) -> Result<DaemonConfig, ConfigError> {
+    if s.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::TooLarge(s.len()));
+    }
+    let cfg: DaemonConfig = toml::from_str(s).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+impl DaemonConfig {
+    /// Per-field L7 caps + semantic checks.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        check_path(&self.keys_dir, "keys_dir")?;
+        check_path(&self.stats_socket, "stats_socket")?;
+        if let Some(iface) = &self.bridge_iface {
+            if iface.len() > MAX_IFACE_BYTES {
+                return Err(ConfigError::FieldTooLong {
+                    field: "bridge_iface",
+                    max: MAX_IFACE_BYTES,
+                });
+            }
+        }
+        // group_id must be 32 lowercase hex chars → 16 bytes.
+        if self.group_id_hex.len() != 32
+            || !self
+                .group_id_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ConfigError::BadGroupId(self.group_id_hex.len()));
+        }
+        Ok(())
+    }
+
+    /// The 16-byte group id decoded from `group_id_hex` (validated).
+    pub fn group_id(&self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, chunk) in self.group_id_hex.as_bytes().chunks(2).enumerate() {
+            let hi = (chunk[0] as char).to_digit(16).expect("validated hex") as u8;
+            let lo = (chunk[1] as char).to_digit(16).expect("validated hex") as u8;
+            out[i] = (hi << 4) | lo;
+        }
+        out
+    }
+}
+
+fn check_path(p: &Path, field: &'static str) -> Result<(), ConfigError> {
+    if p.as_os_str().len() > MAX_PATH_BYTES {
+        return Err(ConfigError::FieldTooLong {
+            field,
+            max: MAX_PATH_BYTES,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+        keys_dir = "/etc/prudent-l2/keys"
+        group_id_hex = "0123456789abcdef0123456789abcdef"
+        distributor = true
+        substrate = "batman_adv"
+        bridge_iface = "br-lan"
+        stats_socket = "/run/prudent-l2d.sock"
+    "#;
+
+    #[test]
+    fn parses_and_validates_sample() {
+        let cfg = parse_config_str(SAMPLE).expect("parse");
+        assert!(cfg.distributor);
+        assert_eq!(cfg.substrate, SubstrateKind::BatmanAdv);
+        assert_eq!(cfg.group_id()[0], 0x01);
+        assert_eq!(cfg.group_id()[15], 0xef);
+    }
+
+    #[test]
+    fn rejects_bad_group_id() {
+        let bad = SAMPLE.replace("0123456789abcdef0123456789abcdef", "xyz");
+        assert!(matches!(
+            parse_config_str(&bad),
+            Err(ConfigError::BadGroupId(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_field() {
+        let bad = format!("{SAMPLE}\nbogus_field = 1\n");
+        assert!(matches!(parse_config_str(&bad), Err(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn rejects_oversize_config() {
+        let big = format!("{}\n# {}", SAMPLE, "x".repeat(MAX_CONFIG_BYTES));
+        assert!(matches!(
+            parse_config_str(&big),
+            Err(ConfigError::TooLarge(_))
+        ));
+    }
+
+    #[test]
+    fn defaults_stats_socket() {
+        let minimal = r#"
+            keys_dir = "/k"
+            group_id_hex = "0123456789abcdef0123456789abcdef"
+            substrate = "disabled"
+        "#;
+        let cfg = parse_config_str(minimal).unwrap();
+        assert_eq!(cfg.stats_socket, PathBuf::from(DEFAULT_STATS_SOCKET));
+        assert!(!cfg.distributor);
+    }
+}
