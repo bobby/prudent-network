@@ -114,9 +114,8 @@ mod tests {
     fn seal_open_round_trips() {
         let (ks, sks) = derive_keyset_from_seed([0x33; 32]);
         let kb: KeySetBytes = (&ks).into();
-        let mut pub_bytes = Vec::new();
-        pub_bytes.extend_from_slice(&kb.x25519);
-        pub_bytes.extend_from_slice(&kb.mlkem);
+        let pub_bytes =
+            prudent_core::crypto::hybrid_kem::hybrid_public_key(&kb.x25519, &kb.mlkem);
 
         let dek = [0x9A; 32];
         let (kem_ct, aead_ct) =
@@ -131,9 +130,8 @@ mod tests {
     fn tampered_ciphertext_fails() {
         let (ks, sks) = derive_keyset_from_seed([0x34; 32]);
         let kb: KeySetBytes = (&ks).into();
-        let mut pub_bytes = Vec::new();
-        pub_bytes.extend_from_slice(&kb.x25519);
-        pub_bytes.extend_from_slice(&kb.mlkem);
+        let pub_bytes =
+            prudent_core::crypto::hybrid_kem::hybrid_public_key(&kb.x25519, &kb.mlkem);
         let (kem_ct, mut aead_ct) = seal_epoch_dek(
             &pub_bytes,
             &[0x9A; 32],

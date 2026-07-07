@@ -168,7 +168,14 @@ fn negative_cross_tag_replay_fails_verification() {
 fn negative_noncanonical_rejected() {
     let bytes = load_vector("l2/negative/noncanonical-pairwise-init-001.cbor").expect("load");
     let err = PairwiseInit::decode_payload(&bytes).expect_err("non-canonical must reject");
-    assert!(matches!(err, L2WireError::Credential(_)), "got {err:?}");
+    // Pin the reject *reason* to the strict-subset CBOR layer (L2), not
+    // just any credential error: a wrong-length or missing-field
+    // regression must not be able to keep this test green while the
+    // non-canonical guard silently rots.
+    assert!(
+        matches!(err, L2WireError::Credential(CredentialError::Cbor(_))),
+        "got {err:?}"
+    );
 }
 
 #[test]

@@ -55,9 +55,7 @@ fn member_mac(i: u8) -> MacAddr {
 /// Static hybrid-KEM public key from a member keyset:
 /// `x25519_pk(32) ‖ mlkem_ek(1184)` (PROTOCOLS.md §9.3).
 fn static_hybrid_pk(kb: &KeySetBytes) -> Vec<u8> {
-    let mut pk = Vec::with_capacity(hybrid_kem::PUBLIC_KEY_LEN);
-    pk.extend_from_slice(&kb.x25519);
-    pk.extend_from_slice(&kb.mlkem);
+    let pk = hybrid_kem::hybrid_public_key(&kb.x25519, &kb.mlkem);
     assert_eq!(pk.len(), hybrid_kem::PUBLIC_KEY_LEN);
     pk
 }

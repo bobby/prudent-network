@@ -127,9 +127,8 @@ async fn pairwise_handshake_then_unicast_frame() {
         [0x11; 96],
         [0x1D; 16],
     );
-    let mut a_static_pub = Vec::new();
-    a_static_pub.extend_from_slice(&a_kb.x25519);
-    a_static_pub.extend_from_slice(&a_kb.mlkem);
+    let a_static_pub =
+        prudent_core::crypto::hybrid_kem::hybrid_public_key(&a_kb.x25519, &a_kb.mlkem);
     let resp = b
         .handle_init(
             b_ks.thumbprint(),

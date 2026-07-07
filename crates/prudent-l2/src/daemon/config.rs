@@ -116,15 +116,30 @@ impl DaemonConfig {
         Ok(())
     }
 
-    /// The 16-byte group id decoded from `group_id_hex` (validated).
-    pub fn group_id(&self) -> [u8; 16] {
+    /// The 16-byte group id decoded from `group_id_hex`.
+    ///
+    /// Returns [`ConfigError::BadGroupId`] rather than panicking if
+    /// `group_id_hex` is not exactly 32 hex chars — the `pub` fields let
+    /// a caller build or deserialize a `DaemonConfig` without going
+    /// through [`validate`](Self::validate), so the invariant cannot be
+    /// assumed here.
+    pub fn group_id(&self) -> Result<[u8; 16], ConfigError> {
+        let len = self.group_id_hex.len();
+        let bytes = self.group_id_hex.as_bytes();
+        if bytes.len() != 32 {
+            return Err(ConfigError::BadGroupId(len));
+        }
         let mut out = [0u8; 16];
-        for (i, chunk) in self.group_id_hex.as_bytes().chunks(2).enumerate() {
-            let hi = (chunk[0] as char).to_digit(16).expect("validated hex") as u8;
-            let lo = (chunk[1] as char).to_digit(16).expect("validated hex") as u8;
+        for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+            let hi = (chunk[0] as char)
+                .to_digit(16)
+                .ok_or(ConfigError::BadGroupId(len))? as u8;
+            let lo = (chunk[1] as char)
+                .to_digit(16)
+                .ok_or(ConfigError::BadGroupId(len))? as u8;
             out[i] = (hi << 4) | lo;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -156,8 +171,8 @@ mod tests {
         let cfg = parse_config_str(SAMPLE).expect("parse");
         assert!(cfg.distributor);
         assert_eq!(cfg.substrate, SubstrateKind::BatmanAdv);
-        assert_eq!(cfg.group_id()[0], 0x01);
-        assert_eq!(cfg.group_id()[15], 0xef);
+        assert_eq!(cfg.group_id().unwrap()[0], 0x01);
+        assert_eq!(cfg.group_id().unwrap()[15], 0xef);
     }
 
     #[test]
@@ -167,6 +182,31 @@ mod tests {
             parse_config_str(&bad),
             Err(ConfigError::BadGroupId(_))
         ));
+    }
+
+    #[test]
+    fn group_id_errors_instead_of_panicking_on_unvalidated_input() {
+        // The pub fields let a caller build a config without going
+        // through validate(); group_id() must return a discriminated
+        // error, not panic (odd length would index past a 1-byte chunk;
+        // a non-hex byte would blow the old `.expect("validated hex")`).
+        let base = DaemonConfig {
+            keys_dir: PathBuf::from("/k"),
+            group_id_hex: "abc".to_string(), // odd length
+            distributor: false,
+            substrate: SubstrateKind::Disabled,
+            bridge_iface: None,
+            stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
+            metrics_listen: None,
+        };
+        assert!(matches!(base.group_id(), Err(ConfigError::BadGroupId(_))));
+
+        // 32 chars but non-hex — exercises the to_digit path.
+        let non_hex = DaemonConfig {
+            group_id_hex: "zz23456789abcdef0123456789abcdef".to_string(),
+            ..base
+        };
+        assert!(matches!(non_hex.group_id(), Err(ConfigError::BadGroupId(_))));
     }
 
     #[test]

@@ -153,6 +153,19 @@ impl PairwiseSaManager {
         eph_entropy: (&[u8; 32], &[u8; 32]),
         static_entropy: (&[u8; 32], &[u8; 32]),
     ) -> Result<PairwiseResp, L2ShimError> {
+        // The init is addressed to a specific responder; a node that is
+        // not that responder must ignore it. On a shared broadcast
+        // substrate (802.11s MBSS / batman-adv multicast) the frame
+        // reaches every member, so without this check a stray or
+        // replayed init forces every other member into two full KEM
+        // encapsulations and pollutes its SA table. (Thumbprints are
+        // public identifiers, so a plain comparison is fine here.)
+        if msg.responder_thumbprint != my_thumb.0 {
+            return Err(L2ShimError::PairwiseState(
+                "init addressed to a different responder thumbprint",
+            ));
+        }
+
         let peer = PubkeyThumbprint(msg.initiator_thumbprint);
         if matches!(self.sas.get(&peer), Some(SaState::InitSent { .. })) && my_thumb.0 < peer.0 {
             return Err(L2ShimError::PairwiseState(
@@ -296,10 +309,7 @@ mod tests {
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
     fn static_pub(kb: &KeySetBytes) -> Vec<u8> {
-        let mut pk = Vec::with_capacity(PUBLIC_KEY_LEN);
-        pk.extend_from_slice(&kb.x25519);
-        pk.extend_from_slice(&kb.mlkem);
-        pk
+        prudent_core::crypto::hybrid_kem::hybrid_public_key(&kb.x25519, &kb.mlkem)
     }
 
     #[test]
@@ -356,6 +366,47 @@ mod tests {
         assert!(a_keys.rx.ct_eq(&b_keys.tx));
 
         let _ = b_sks; // silence unused in this path
+    }
+
+    #[test]
+    fn handle_init_rejects_init_addressed_to_another_responder() {
+        // A → C init, delivered to B on a shared broadcast substrate. B
+        // is not the addressed responder, so it must reject before doing
+        // any KEM work or inserting an SA (finding: responder_thumbprint
+        // was never checked).
+        let (a_ks, _) = derive_keyset_from_seed([0x0A; 32]);
+        let (b_ks, _) = derive_keyset_from_seed([0x0B; 32]);
+        let (c_ks, _) = derive_keyset_from_seed([0x0C; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+
+        let mut init_mgr = PairwiseSaManager::new();
+        // Init addressed to C.
+        let init = init_mgr.initiate(
+            a_ks.thumbprint(),
+            MacAddr([1; 6]),
+            c_ks.thumbprint(),
+            1_000,
+            1,
+            [0x11; KEY_MATERIAL_LEN],
+            [0x1D; 16],
+        );
+
+        let mut b_mgr = PairwiseSaManager::new();
+        let err = b_mgr
+            .handle_init(
+                b_ks.thumbprint(),
+                MacAddr([2; 6]),
+                &init,
+                &static_pub(&a_kb),
+                1_100,
+                1,
+                (&[0x20; 32], &[0x21; 32]),
+                (&[0x22; 32], &[0x23; 32]),
+            )
+            .expect_err("B must reject an init addressed to C");
+        assert!(matches!(err, L2ShimError::PairwiseState(_)), "got {err:?}");
+        // No SA was inserted for the initiator.
+        assert!(!b_mgr.is_established(&a_ks.thumbprint()));
     }
 
     #[test]

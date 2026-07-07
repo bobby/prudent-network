@@ -40,9 +40,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ::rand_core::Rng as RngTrait;
+use zeroize::Zeroizing;
+
 use prudent_core::capability::Scope;
 use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::crypto::hybrid_kem::PUBLIC_KEY_LEN;
+use prudent_core::crypto::hybrid_kem::{hybrid_public_key, PUBLIC_KEY_LEN};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::l2::{
     boot_nonce_signing_input, group_epoch_signing_input, BootNonceAnnouncement, GroupEpochEnvelope,
@@ -125,8 +127,6 @@ struct ShimState {
     sa_mgr: PairwiseSaManager,
     boot_nonce: [u8; 8],
     boot_nonce_announced: bool,
-    /// `None` until the first tick establishes the baseline generation.
-    initialized: bool,
 }
 
 /// The prudent-l2 shim agent.
@@ -154,16 +154,17 @@ impl L2ShimAgent {
         let own_thumbprint = identity
             .thumbprint()
             .map_err(|_| L2ShimError::Common(AgentError::MemberMissingExpectedField("identity")))?;
-        let mut initial_dek = [0u8; 32];
-        rng.fill_bytes(&mut initial_dek);
+        // L10: the initial DEK is live key material until the first
+        // epoch install replaces it — keep the local copy zeroized.
+        let mut initial_dek = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(initial_dek.as_mut_slice());
         let mut boot_nonce = [0u8; 8];
         rng.fill_bytes(&mut boot_nonce);
         let state = ShimState {
-            epoch_mgr: GroupEpochManager::new(initial_dek, 0),
+            epoch_mgr: GroupEpochManager::new(*initial_dek, 0),
             sa_mgr: PairwiseSaManager::new(),
             boot_nonce,
             boot_nonce_announced: false,
-            initialized: false,
         };
         Ok(Self {
             config,
@@ -328,17 +329,17 @@ impl L2ShimAgent {
 
         // Only the distributor manages the epoch.
         if !self.config.distributor {
-            st.initialized = true;
             return Ok(out);
         }
 
-        let mut fresh_dek = [0u8; 32];
-        self.fill(&mut fresh_dek);
+        // L10: the candidate DEK becomes live key material if `maybe_bump`
+        // rotates; keep the local copy zeroized.
+        let mut fresh_dek = Zeroizing::new([0u8; 32]);
+        self.fill(fresh_dek.as_mut_slice());
         let decision = st
             .epoch_mgr
-            .maybe_bump(&member_set, state.now_ms, state.generation, fresh_dek)
+            .maybe_bump(&member_set, state.now_ms, state.generation, *fresh_dek)
             .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e}"))))?;
-        st.initialized = true;
 
         // Decide recipients: a bump re-keys everyone; an addition sends
         // the current epoch to everyone (idempotent for existing
@@ -358,7 +359,10 @@ impl L2ShimAgent {
 
         if emit {
             let generation = st.epoch_mgr.current_generation();
-            let dek_for_epoch = st.epoch_mgr.current_dek_copy();
+            // L10: `current_dek_copy` hands back a bare plaintext copy of
+            // the live group DEK; wrap it so it is scrubbed when the
+            // per-recipient seal loop below drops it.
+            let dek_for_epoch = Zeroizing::new(st.epoch_mgr.current_dek_copy());
             // Drop the state lock's borrow of epoch internals before
             // the (independent) per-recipient crypto loop.
             drop(st);
@@ -404,9 +408,7 @@ fn static_hybrid_pub(ks: &KeySetBytes) -> Option<Vec<u8>> {
     if ks.mlkem.len() != prudent_core::identity::MLKEM768_PUBKEY_LEN {
         return None;
     }
-    let mut pk = Vec::with_capacity(PUBLIC_KEY_LEN);
-    pk.extend_from_slice(&ks.x25519);
-    pk.extend_from_slice(&ks.mlkem);
+    let pk = hybrid_public_key(&ks.x25519, &ks.mlkem);
     if pk.len() != PUBLIC_KEY_LEN {
         return None;
     }

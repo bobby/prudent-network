@@ -89,7 +89,12 @@ pub struct GroupEpochManager {
     /// envelope not strictly greater (single-distributor ordering).
     current_generation: u64,
     previous: Option<GraceSlot>,
-    last_bump_ms: u64,
+    /// Timestamp of the last bump, or `None` if none has fired yet.
+    /// A dedicated sentinel (not an in-band `0`) so a legitimate bump at
+    /// `now_ms == 0` — reachable under a sim/test clock — does not read
+    /// back as "never bumped" and defeat the debounce floor on the next
+    /// bump.
+    last_bump_ms: Option<u64>,
     suppressed_bumps: u64,
     /// Distributor-side: the membership set the current epoch was
     /// minted for.
@@ -115,7 +120,7 @@ impl GroupEpochManager {
             current_dek: Zeroizing::new(initial_dek),
             current_generation: generation,
             previous: None,
-            last_bump_ms: 0,
+            last_bump_ms: None,
             suppressed_bumps: 0,
             previous_members: BTreeSet::new(),
             pending_bump: false,
@@ -188,8 +193,9 @@ impl GroupEpochManager {
 
         // A removal (or a previously-suppressed removal) wants a bump.
         // Apply the ADR-0083 floor.
-        let floor_ok = self.last_bump_ms == 0
-            || now_ms.saturating_sub(self.last_bump_ms) >= MIN_EPOCH_BUMP_INTERVAL_MS;
+        let floor_ok = self
+            .last_bump_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= MIN_EPOCH_BUMP_INTERVAL_MS);
         if !floor_ok {
             self.pending_bump = true;
             self.suppressed_bumps = self.suppressed_bumps.saturating_add(1);
@@ -202,7 +208,7 @@ impl GroupEpochManager {
             .ok_or(EpochError::Exhausted)?;
         self.rotate_to(next, generation, fresh_dek, now_ms);
         self.pending_bump = false;
-        self.last_bump_ms = now_ms;
+        self.last_bump_ms = Some(now_ms);
         Ok(BumpDecision::Bumped { epoch: next })
     }
 
@@ -396,6 +402,25 @@ mod tests {
         let d = m.maybe_bump(&members(&[1]), 2_600, 4, [0x04; 32]).unwrap();
         assert_eq!(d, BumpDecision::Bumped { epoch: 2 });
         assert_eq!(m.current_epoch(), 2);
+    }
+
+    #[test]
+    fn debounce_floor_holds_when_first_bump_is_at_time_zero() {
+        // Regression: `last_bump_ms` must not use `0` as an in-band
+        // "never bumped" sentinel. A legitimate first bump at now_ms=0
+        // (reachable under a sim/test clock) previously left the sentinel
+        // unchanged, so the very next removal — well inside the floor —
+        // was mis-read as "never bumped" and bumped instead of suppressing.
+        let mut m = GroupEpochManager::new([0x00; 32], 1);
+        m.maybe_bump(&members(&[1, 2, 3]), 0, 1, [0x01; 32]).unwrap();
+        // First removal bumps at t=0.
+        let d = m.maybe_bump(&members(&[1, 2]), 0, 2, [0x02; 32]).unwrap();
+        assert_eq!(d, BumpDecision::Bumped { epoch: 1 });
+        // Second removal 1ms later — inside the 1000ms floor → suppressed.
+        let d = m.maybe_bump(&members(&[1]), 1, 3, [0x03; 32]).unwrap();
+        assert_eq!(d, BumpDecision::Suppressed);
+        assert_eq!(m.suppressed_bumps(), 1);
+        assert_eq!(m.current_epoch(), 1);
     }
 
     #[test]

@@ -10,12 +10,6 @@ use crate::agents::common::AgentError;
 /// machines.
 #[derive(Debug, Error)]
 pub enum L2ShimError {
-    /// A peer's `subject_keys` did not yield a valid hybrid-KEM public
-    /// key (wrong-length x25519/mlkem halves). The agent skips the
-    /// peer and counts it, rather than taking the whole tick down.
-    #[error("peer {thumbprint_hex} has a malformed hybrid-KEM public key")]
-    MalformedPeerKemKey { thumbprint_hex: String },
-
     /// A pairwise control frame referenced an `init_id` with no
     /// matching in-flight exchange, or arrived in a state that cannot
     /// consume it (e.g. a resp for an exchange already established).

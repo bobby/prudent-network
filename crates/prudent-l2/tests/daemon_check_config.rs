@@ -34,7 +34,7 @@ fn check_config_accepts_valid() {
     let cfg_path = write_config(dir.path(), keys.to_str().unwrap());
     let cfg = check_config(&cfg_path).expect("valid config");
     assert!(cfg.distributor);
-    assert_eq!(cfg.group_id()[0], 0x01);
+    assert_eq!(cfg.group_id().unwrap()[0], 0x01);
 }
 
 #[test]
