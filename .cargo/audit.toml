@@ -13,9 +13,7 @@ ignore = [
     "RUSTSEC-2026-0099",
     "RUSTSEC-2026-0104",
     # Unmaintained-crate warnings — all transitive, no safe upgrade.
-    "RUSTSEC-2021-0127",  # serde_cbor
     "RUSTSEC-2024-0370",  # proc-macro-error
-    "RUSTSEC-2024-0388",  # derivative
     "RUSTSEC-2024-0436",  # paste
     "RUSTSEC-2025-0134",  # rustls-pemfile
     "RUSTSEC-2025-0141",  # bincode

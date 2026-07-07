@@ -132,7 +132,6 @@ tokio             = { version = "1.52",   default-features = false, features = [
 sigstore          = { version = "0.13.0", default-features = false }
 
 # G. DID / VC
-ssi               = { version = "0.16.0", default-features = false, features = ["w3c"] }
 did-web           = { version = "0.5.0",  default-features = false }
 
 # H. Phase 1A admission-layer deps (ADR-0010). HTTP client + Sigstore v2
