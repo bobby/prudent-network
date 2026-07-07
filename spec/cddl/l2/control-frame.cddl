@@ -1,0 +1,41 @@
+; prudent-l2 control-frame tag space per PROTOCOLS.md §9.5 — ADR-0084.
+;
+; ===========================================================================
+;  IMPORTANT — THIS FILE IS A STRUCTURAL ENUMERATION, NOT A WIRE-FORMAT
+;  CONTRACT THAT CAN BE EXECUTED AGAINST ON-WIRE BYTES.
+; ===========================================================================
+;
+; A prudent-l2 control frame rides an Ethernet frame under ethertype
+; 0x88B6 (IEEE 802 Local Experimental 2). The payload is a one-byte TAG
+; followed directly by TAG-SPECIFIC BODY BYTES (raw concatenation, ADR-0048
+; style — see spec/cddl/routing/datagram.cddl for the precedent and the
+; full rationale). It is NOT a 2-element CBOR array; `cddl validate`
+; against real control-frame bytes will FAIL. The `cddl compile-cddl` CI
+; lane only parse-checks this file's syntax.
+;
+; Every body IS canonical CBOR: a hybrid-signed COSE_Sign envelope
+; (HybridEnvelope44, dual-verify per L4 — epochs persist past the 24 h
+; COSE_Sign1 ceiling) whose payload is one of the four executable
+; contracts in this directory:
+;
+;   tag 0x01 -> pairwise-init.cddl        (l2_pairwise_init)
+;   tag 0x02 -> pairwise-resp.cddl        (l2_pairwise_resp)
+;   tag 0x03 -> boot-nonce.cddl           (l2_boot_nonce)
+;   tag 0x04 -> group-epoch-envelope.cddl (l2_group_epoch)
+;
+; Unknown tags are counted drops (L11), never a parse attempt.
+;
+; Tag values are written in DECIMAL below — the `cddl` reference impl
+; used by the CI parse-check lane rejects `0x..` literals as hexfloats.
+
+hybrid-envelope-44 = bstr  ; canonical-encoded COSE_Sign44 bytes
+
+l2-control-frame = pairwise-init-frame
+                 / pairwise-resp-frame
+                 / boot-nonce-frame
+                 / group-epoch-frame
+
+pairwise-init-frame = [1, hybrid-envelope-44]  ; tag 0x01
+pairwise-resp-frame = [2, hybrid-envelope-44]  ; tag 0x02
+boot-nonce-frame    = [3, hybrid-envelope-44]  ; tag 0x03
+group-epoch-frame   = [4, hybrid-envelope-44]  ; tag 0x04

@@ -150,7 +150,7 @@ mod tests {
     ///    table; the helper's own `external_witness_empty_payload`
     ///    test catches the shape; this table catches it again for
     ///    every consumer.
-    /// 3. **Coverage**: 13 entries — every `*_DOMAIN_TAG` and
+    /// 3. **Coverage**: 21 entries — every `*_DOMAIN_TAG` and
     ///    `*_signing_input` helper in `prudent_core`. If a future
     ///    phase adds a new tag without adding an entry here, that's
     ///    a process bug to catch at PR review (no automatic
@@ -179,6 +179,10 @@ mod tests {
         use crate::disaster::batch::DISASTER_BATCH_DOMAIN_TAG;
         use crate::disaster::officer_set::DISASTER_OFFICER_SET_DOMAIN_TAG;
         use crate::disaster::DISASTER_LOG_ENTRY_DOMAIN_TAG;
+        use crate::l2::{
+            L2_BOOT_NONCE_DOMAIN_TAG, L2_GROUP_EPOCH_DOMAIN_TAG, L2_PAIRWISE_INIT_DOMAIN_TAG,
+            L2_PAIRWISE_RESP_DOMAIN_TAG,
+        };
         use crate::routing::peer_advertisement::PEER_ADVERTISEMENT_DOMAIN_TAG;
         use crate::routing::root_announcement::ROOT_ANNOUNCEMENT_DOMAIN_TAG;
         use crate::status_list::bucket::STATUS_LIST_BUCKET_DOMAIN_TAG;
@@ -274,6 +278,26 @@ mod tests {
                 PINSKETCH_FAILURE_DOMAIN_TAG,
                 "prudent-mesh-aem-pinsketch-failure-v1\0",
                 "e89a02c9fec392d1d21a1ae31a0bc68ce474d722306187be825e1e89e2774739",
+            ),
+            (
+                L2_PAIRWISE_INIT_DOMAIN_TAG,
+                "prudent-l2-pairwise-init-v1\0",
+                "1b13d87f564519453f138eec2c9c9c5ee2f9159fd619381efa5b86fbb34ca4ec",
+            ),
+            (
+                L2_PAIRWISE_RESP_DOMAIN_TAG,
+                "prudent-l2-pairwise-resp-v1\0",
+                "74757c28e6dbdce5312cc750ed0c2c09ba3b9bbe5c7e9d10c489a415601b2237",
+            ),
+            (
+                L2_BOOT_NONCE_DOMAIN_TAG,
+                "prudent-l2-boot-nonce-v1\0",
+                "920c423415a87a288bd8c9dacdd6f7144684535f883bcd021056dbc55e684b13",
+            ),
+            (
+                L2_GROUP_EPOCH_DOMAIN_TAG,
+                "prudent-l2-group-epoch-v1\0",
+                "380e341493d160cea1aa9140a79526c75815ae84bd19b01e2422c2d1b59c3e9a",
             ),
         ];
 

@@ -1,0 +1,40 @@
+; prudent-l2 data frame per PROTOCOLS.md §9.2 — ADR-0084.
+;
+; ===========================================================================
+;  IMPORTANT — THIS FILE IS A STRUCTURAL ENUMERATION, NOT A WIRE-FORMAT
+;  CONTRACT THAT CAN BE EXECUTED AGAINST ON-WIRE BYTES.
+; ===========================================================================
+;
+; A prudent-l2 data frame is PACKED BINARY riding an Ethernet frame under
+; ethertype 0x88B5 (IEEE 802 Local Experimental 1) — NOT CBOR. Per
+; PROTOCOLS.md §9.2 the on-wire layout after the 14-byte Ethernet header is:
+;
+;     [ver:4 | flags:4]   1 byte   ver = 1; flags bit0 = group-keyed,
+;                                  bits 1-3 reserved MBZ (nonzero -> counted drop)
+;     [key-epoch]         2 bytes  big-endian u16
+;     [counter]           8 bytes  big-endian u64 (AEAD nonce counter half)
+;     [ciphertext]        variable AEAD(inner_ethertype || payload)
+;     [tag]              16 bytes  Poly1305 tag
+;
+; AAD = dst_mac(6) || src_mac(6) || 0x88B5(2, BE) || ver|flags(1)
+;     || epoch(2, BE) || counter(8, BE)                       (25 bytes)
+;
+; This is a raw concatenation, same class as the ADR-0048 inter-peer
+; datagram framing (spec/cddl/routing/datagram.cddl). CDDL cannot express
+; it; running `cddl validate` against real frame bytes with the array rule
+; below will FAIL. The `cddl compile-cddl` CI lane only parse-checks this
+; file's syntax. Round-trip correctness is owned by the packed-codec unit
+; tests in the plane-tier `prudent-l2` crate (`src/frame/codec.rs`), which
+; run on every PR via the cargo test lanes; the byte layout itself is
+; normatively pinned by PROTOCOLS.md §9.2.
+;
+; L7 caps (PROTOCOLS.md §9.2): MAX_INNER_PAYLOAD = 1502 (1500 + 2-byte
+; inner ethertype); MAX_L2_FRAME_LEN = 14 + 11 + 1502 + 16 = 1543.
+
+; Structural enumeration only — NOT the wire layout (see header).
+l2-data-frame = [
+  ver-flags:  uint .size 1,   ; high nibble ver = 1, low nibble flags
+  key-epoch:  uint .size 2,   ; big-endian on the wire
+  counter:    uint .size 8,   ; big-endian on the wire
+  ciphertext: bstr,           ; AEAD(inner_ethertype || payload), <= 1502 + 16
+]

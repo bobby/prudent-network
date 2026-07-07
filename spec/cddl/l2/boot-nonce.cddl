@@ -1,0 +1,18 @@
+; prudent-l2 boot-nonce announcement per PROTOCOLS.md §9.6 — ADR-0084 §3.
+; Control tag 0x03. Wrapped in HybridEnvelope44 (dual-verify, L4);
+; signing input is
+; SHA-256(b"prudent-l2-boot-nonce-v1\0" ‖ u32_be(len) ‖ payload).
+;
+; Per-sender group traffic keys are KDF(DEK_epoch, src_mac ‖ boot_nonce);
+; the 8-byte nonce is fresh per boot so N senders never share a nonce
+; space and reboots never reuse a counter. Receivers require per-sender
+; issued_at_ms monotonicity (replays are counted drops, L11).
+
+l2_boot_nonce = {
+  "v":                 1,
+  "type":              "l2_boot_nonce",
+  "sender_thumbprint": bstr .size 32,
+  "src_mac":           bstr .size 6,
+  "boot_nonce":        bstr .size 8,
+  "issued_at_ms":      uint .size 8
+}
