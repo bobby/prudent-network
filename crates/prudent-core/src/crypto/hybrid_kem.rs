@@ -47,6 +47,7 @@
 //! clean by construction.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 
 use ml_kem::{DecapsulationKey768, EncapsulationKey768, KeyExport, TryKeyInit};
 use sha2::{Digest, Sha256};
@@ -165,8 +166,8 @@ pub fn validate_public_key(pk: &[u8]) -> Result<(), HybridKemError> {
 
 /// Assemble a serialized hybrid-KEM public key from its two halves in
 /// the canonical order `x25519_pk ‖ mlkem_ek` — the exact inverse of
-/// [`split_public`], and the layout [`encapsulate`]/[`decapsulate`]
-/// expect. The concatenation order is L15-load-bearing; keeping it in
+/// the internal `split_public`, and the layout
+/// [`encapsulate`]/[`decapsulate`] expect. The concatenation order is L15-load-bearing; keeping it in
 /// one helper means a future reorder cannot silently produce a key that
 /// no longer decapsulates in one of the several call sites that build
 /// it. The result is [`PUBLIC_KEY_LEN`] bytes when both halves are the

@@ -206,7 +206,10 @@ mod tests {
             group_id_hex: "zz23456789abcdef0123456789abcdef".to_string(),
             ..base
         };
-        assert!(matches!(non_hex.group_id(), Err(ConfigError::BadGroupId(_))));
+        assert!(matches!(
+            non_hex.group_id(),
+            Err(ConfigError::BadGroupId(_))
+        ));
     }
 
     #[test]

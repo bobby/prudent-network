@@ -4,6 +4,7 @@ version      = "0.1.0"
 edition      = "2021"
 rust-version = "1.89"
 license      = "Apache-2.0 OR MIT"
+publish      = false
 description  = "prudent-l2 (ADR-0084) — the plane-tier data path for end-to-end payload encryption over flat L2 substrates (first substrate: unmodified batman-adv). Packed data-frame codec + AEAD seal/open + replay window + the L2Device / SubstrateResolver traits + the prudent-l2d daemon."
 
 [lib]
@@ -57,6 +58,10 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 
 [target.'cfg(madsim)'.dependencies]
 tokio = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
+# The e2e dual-mode tests use `#[cfg_attr(madsim, madsim::test)]`, so the
+# `madsim` crate itself must be linked under the determinism cfg (same as
+# prudent-mesh / prudent-sim).
+madsim = { workspace = true }
 
 [dev-dependencies]
 rand_chacha = { workspace = true }

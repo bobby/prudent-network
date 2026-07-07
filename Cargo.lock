@@ -4058,6 +4058,7 @@ dependencies = [
  "chacha20poly1305",
  "clap",
  "getrandom 0.3.4",
+ "madsim",
  "madsim-tokio",
  "prudent-admission",
  "prudent-core",

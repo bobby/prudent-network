@@ -412,7 +412,8 @@ mod tests {
         // unchanged, so the very next removal — well inside the floor —
         // was mis-read as "never bumped" and bumped instead of suppressing.
         let mut m = GroupEpochManager::new([0x00; 32], 1);
-        m.maybe_bump(&members(&[1, 2, 3]), 0, 1, [0x01; 32]).unwrap();
+        m.maybe_bump(&members(&[1, 2, 3]), 0, 1, [0x01; 32])
+            .unwrap();
         // First removal bumps at t=0.
         let d = m.maybe_bump(&members(&[1, 2]), 0, 2, [0x02; 32]).unwrap();
         assert_eq!(d, BumpDecision::Bumped { epoch: 1 });
