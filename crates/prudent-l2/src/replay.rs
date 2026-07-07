@@ -43,6 +43,13 @@ impl ReplayWindow {
     /// (accept), `false` if it is a replay or falls before the window
     /// (drop). Idempotent for a given `counter` within one window: the
     /// first sighting returns `true`, subsequent sightings `false`.
+    ///
+    /// **Ordering (load-bearing):** call this only *after* the frame has
+    /// AEAD-authenticated. This method mutates the window (marks the
+    /// counter seen), so invoking it on an unauthenticated frame lets a
+    /// forgery burn a counter slot and drop the genuine frame that
+    /// follows. Use [`crate::recv::open_and_accept`], which enforces the
+    /// authenticate-then-record order.
     pub fn check_and_set(&mut self, counter: u64) -> bool {
         if !self.seen_any {
             self.seen_any = true;

@@ -97,6 +97,14 @@ pub struct GroupEpochManager {
     /// True once a removal has been observed but suppressed by the
     /// floor — the pending bump re-fires on the next eligible tick.
     pending_bump: bool,
+    /// Receiver side: whether any epoch has been installed yet. A fresh
+    /// manager starts at `(generation 0, epoch 0)` with a placeholder
+    /// DEK; the first `apply_epoch` must install unconditionally
+    /// (otherwise the distributor's first envelope — legitimately at a
+    /// low ordinal — is rejected and epoch-0 group traffic never
+    /// bootstraps). After the first install, the strict-ordering guard
+    /// applies.
+    installed: bool,
 }
 
 impl GroupEpochManager {
@@ -111,6 +119,7 @@ impl GroupEpochManager {
             suppressed_bumps: 0,
             previous_members: BTreeSet::new(),
             pending_bump: false,
+            installed: false,
         }
     }
 
@@ -157,6 +166,18 @@ impl GroupEpochManager {
 
         if !wants_bump {
             return Ok(if added {
+                // A member joined at this admission generation, but the
+                // epoch/DEK are unchanged. Advance `current_generation`
+                // to the live admission generation so the envelope the
+                // agent stamps from `current_generation()` carries a
+                // strictly-greater ordinal than a fresh receiver's
+                // `(generation 0, epoch 0)` initial state — without this,
+                // the very first (epoch-0) envelope is un-installable and
+                // group traffic never bootstraps. `generation` is
+                // monotonic (the poller bumps it per membership change),
+                // so this only ever advances.
+                self.current_generation = generation;
+                self.installed = true;
                 BumpDecision::AdditionOnly {
                     epoch: self.current_epoch,
                 }
@@ -196,18 +217,32 @@ impl GroupEpochManager {
         });
         self.current_epoch = epoch;
         self.current_generation = generation;
+        self.installed = true;
     }
 
     /// Receiver side. Apply a distributor envelope's decrypted DEK.
-    /// Accept iff `(generation, epoch)` is strictly greater than the
-    /// current pair (single-distributor ordering); returns whether it
+    /// The first install (a fresh receiver still holding its
+    /// construction-time placeholder DEK) always succeeds; thereafter,
+    /// accept iff `(generation, epoch)` is strictly greater than the
+    /// current pair (single-distributor ordering). Returns whether it
     /// was applied.
     pub fn apply_epoch(&mut self, generation: u64, epoch: u16, dek: [u8; 32], now_ms: u64) -> bool {
-        let strictly_greater = (generation, epoch) > (self.current_generation, self.current_epoch);
-        if !strictly_greater {
-            return false;
+        if self.installed {
+            let strictly_greater =
+                (generation, epoch) > (self.current_generation, self.current_epoch);
+            if !strictly_greater {
+                return false;
+            }
+            self.rotate_to(epoch, generation, dek, now_ms);
+        } else {
+            // First install: there is no real prior epoch to move into
+            // the grace slot — replace the placeholder DEK outright so a
+            // bogus `(epoch 0, placeholder)` grace entry is never created.
+            self.current_epoch = epoch;
+            self.current_generation = generation;
+            self.current_dek = Zeroizing::new(dek);
+            self.installed = true;
         }
-        self.rotate_to(epoch, generation, dek, now_ms);
         true
     }
 
@@ -289,6 +324,54 @@ mod tests {
         assert_eq!(d, BumpDecision::Bumped { epoch: 1 });
         assert_eq!(m.current_epoch(), 1);
         assert_eq!(m.current_generation(), 3);
+    }
+
+    #[test]
+    fn fresh_receiver_installs_the_first_epoch0_envelope() {
+        // Regression: the distributor mints epoch 0 on its first tick
+        // (empty→present membership = AdditionOnly, no bump). The
+        // envelope it emits must be installable by a fresh receiver that
+        // still holds a *different* random construction-time DEK at
+        // (generation 0, epoch 0) — otherwise epoch-0 group traffic
+        // never bootstraps (finding: mod.rs build_envelope stamped the
+        // stale current_generation = 0, and apply_epoch's strict guard
+        // rejected (0,0) > (0,0)).
+        let mut dist = GroupEpochManager::new([0xD0; 32], 0);
+        let d = dist
+            .maybe_bump(&members(&[1, 2]), 1_000, 1, [0x99; 32])
+            .unwrap();
+        assert_eq!(d, BumpDecision::AdditionOnly { epoch: 0 });
+        // AdditionOnly advanced the generation to the admission state's.
+        assert_eq!(dist.current_generation(), 1);
+
+        // The agent emits (current_generation, current_epoch, current_dek).
+        let gen = dist.current_generation();
+        let epoch = dist.current_epoch();
+        let dek = dist.current_dek_copy();
+
+        // A fresh receiver with its OWN random initial DEK must install
+        // that first envelope.
+        let mut recv = GroupEpochManager::new([0xEE; 32], 0);
+        assert!(
+            recv.apply_epoch(gen, epoch, dek, 1_000),
+            "the first epoch-0 envelope must install on a fresh receiver"
+        );
+        assert_eq!(recv.current_epoch(), 0);
+        assert_eq!(recv.current_generation(), 1);
+
+        // And the receiver now derives the SAME group traffic key as the
+        // distributor — proof it holds the distributor's epoch-0 DEK, not
+        // its own placeholder.
+        let mac = MacAddr([0xAB; 6]);
+        let boot = [0xCD; 8];
+        let rk = recv.traffic_key(0, 1_000, mac, &boot).unwrap().unwrap();
+        let dk = dist.traffic_key(0, 1_000, mac, &boot).unwrap().unwrap();
+        assert!(rk.ct_eq(&dk));
+
+        // The bogus (epoch 0, placeholder) grace entry is NOT created on
+        // first install: an epoch-0 frame classifies Current, and there
+        // is no spurious grace slot to shadow.
+        assert_eq!(recv.accept_epoch(0, 1_000), EpochAcceptance::Current);
     }
 
     #[test]

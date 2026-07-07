@@ -24,7 +24,8 @@ use prudent_l2::device::memory::MemoryL2Device;
 use prudent_l2::device::L2Device;
 use prudent_l2::error::L2FrameError;
 use prudent_l2::frame::codec::{decode_data_frame, encode_data_frame, FLAG_GROUP_KEYED};
-use prudent_l2::frame::{open, seal};
+use prudent_l2::frame::seal;
+use prudent_l2::recv::{open_and_accept, ReceiveOutcome};
 use prudent_l2::replay::ReplayWindow;
 
 /// Seal a payload under `key` and write the full Ethernet frame to `dev`.
@@ -79,18 +80,21 @@ async fn recv_and_open(
         }
         Err(e) => return Err(e),
     };
-    if !replay.check_and_set(f.header.counter) {
-        counters.replay_dropped.fetch_add(1, Ordering::Relaxed);
-        return Err(L2FrameError::AuthFailed);
-    }
-    match open(key, f.dst, f.src, &f.header, f.ciphertext) {
-        Ok((_inner, pt)) => {
+    // Authenticate first, then record the replay counter (finding 2): a
+    // forged frame must never touch the replay window. `open_and_accept`
+    // is the library flow the daemon ingress mirrors.
+    match open_and_accept(key, &f, replay) {
+        ReceiveOutcome::Delivered { payload, .. } => {
             counters.frames_opened.fetch_add(1, Ordering::Relaxed);
-            Ok(pt)
+            Ok(payload)
         }
-        Err(e) => {
+        ReceiveOutcome::Replayed => {
+            counters.replay_dropped.fetch_add(1, Ordering::Relaxed);
+            Err(L2FrameError::AuthFailed)
+        }
+        ReceiveOutcome::AuthFailed => {
             counters.frame_auth_failed.fetch_add(1, Ordering::Relaxed);
-            Err(e)
+            Err(L2FrameError::AuthFailed)
         }
     }
 }
