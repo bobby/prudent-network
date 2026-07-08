@@ -1,4 +1,4 @@
-//! PKCS#8 PEM I/O for the four-algorithm [`SecretKeyBundle`].
+//! PKCS#8 PEM I/O for the four-algorithm `SecretKeyBundle`.
 //!
 //! The implementation moved to `prudent_core::identity::keyfile` (so
 //! `prudent-l2d` can load the same shared L15 identity without depending
