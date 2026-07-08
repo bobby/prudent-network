@@ -37,20 +37,17 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
-use prudent_admission::agents::l2_shim::epoch::{EpochAcceptance, GroupEpochManager};
+use prudent_admission::agents::l2_shim::epoch::GroupEpochManager;
 use prudent_admission::agents::l2_shim::keys::{group_traffic_key, TrafficKey};
 use prudent_admission::agents::l2_shim::pairwise::{PairwiseSaManager, StaticKemSecret};
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::identity::{
     derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle,
 };
-use prudent_core::l2::{MacAddr, L2_ETHERTYPE_DATA};
+use prudent_core::l2::MacAddr;
 use prudent_l2::counters::L2Counters;
 use prudent_l2::device::{L2Device, L2DeviceError};
-use prudent_l2::error::L2FrameError;
-use prudent_l2::frame::codec::{decode_data_frame, encode_data_frame, FLAG_GROUP_KEYED};
-use prudent_l2::frame::seal;
-use prudent_l2::recv::{open_and_accept, ReceiveOutcome};
+use prudent_l2::frame::codec::FLAG_GROUP_KEYED;
 use prudent_l2::replay::ReplayWindow;
 
 /// Fixed content seed for the fabric's loss/delay RNG. The madsim seed
@@ -296,107 +293,38 @@ struct RxState {
     replay: BTreeMap<(MacAddr, u16), ReplayWindow>,
 }
 
-/// The full recv path for one inbound frame: dst-filter → decode →
-/// caller-side key selection (group epoch vs pairwise SA) →
-/// `open_and_accept` → counters. This is the integration seam the
-/// single-pair test never exercised.
+/// Drive one inbound frame through the production ingress path
+/// (`prudent_l2::pipeline::ingress`) and record any delivered payload.
+/// The dst-filter / decode / key-selection / open / counter logic lives
+/// in the crate now; this test wraps it with the harness's `RxState`.
 fn process_frame(
     st: &mut RxState,
     bytes: &[u8],
     now: u64,
     delivered: &Arc<StdMutex<Vec<Received>>>,
 ) {
-    let f = match decode_data_frame(bytes) {
-        Ok(f) => f,
-        Err(L2FrameError::UnknownEthertype { .. }) => {
-            st.counters
-                .unknown_ethertype_dropped
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        Err(_) => return,
-    };
-
-    // Substrate delivery: a NIC/bridge only hands up frames addressed to
-    // this node or broadcast. Without this, unicast to B makes every other
-    // node attempt a decrypt and spuriously bump auth-failure (true E2E
-    // means a non-recipient holds no transiting key).
-    if f.dst != st.my_mac && f.dst != BROADCAST {
-        return;
-    }
-
-    // Select the key with only immutable borrows of `st`, so the mutable
-    // replay-window borrow below doesn't conflict.
-    let key: TrafficKey = if f.header.is_group_keyed() {
-        match st.epoch.accept_epoch(f.header.epoch, now) {
-            EpochAcceptance::AheadDrop => {
-                st.counters
-                    .epoch_ahead_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            EpochAcceptance::BehindDrop => {
-                st.counters
-                    .epoch_behind_dropped
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            EpochAcceptance::Current | EpochAcceptance::Grace => {
-                let boot = match st.boots.get(&f.src) {
-                    Some(b) => *b,
-                    None => {
-                        st.counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                };
-                match st.epoch.traffic_key(f.header.epoch, now, f.src, &boot) {
-                    Ok(Some(k)) => k,
-                    _ => return,
-                }
-            }
-        }
-    } else {
-        let peer = match st.mac_to_thumb.get(&f.src) {
-            Some(t) => *t,
-            None => {
-                st.counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        };
-        match st.sa.session_keys(&peer) {
-            Some(k) => k.rx.clone(),
-            None => {
-                st.counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-        }
-    };
-
-    // Authenticate first, then record the replay counter (a forged frame
-    // must never touch the window) — `open_and_accept` enforces that order.
-    let replay = st.replay.entry((f.src, f.header.epoch)).or_default();
-    match open_and_accept(&key, &f, replay) {
-        ReceiveOutcome::Delivered { payload, .. } => {
-            st.counters.frames_opened.fetch_add(1, Ordering::Relaxed);
-            delivered.lock().unwrap().push(Received {
-                src: f.src,
-                epoch: f.header.epoch,
-                counter: f.header.counter,
-                payload,
-            });
-        }
-        ReceiveOutcome::Replayed => {
-            st.counters.replay_dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        ReceiveOutcome::AuthFailed => {
-            st.counters
-                .frame_auth_failed
-                .fetch_add(1, Ordering::Relaxed);
-        }
+    if let Some(d) = prudent_l2::pipeline::ingress(
+        &mut st.epoch,
+        &mut st.sa,
+        &st.boots,
+        &st.mac_to_thumb,
+        &mut st.replay,
+        &st.counters,
+        st.my_mac,
+        bytes,
+        now,
+    ) {
+        delivered.lock().unwrap().push(Received {
+            src: d.src,
+            epoch: d.epoch,
+            counter: d.counter,
+            payload: d.payload,
+        });
     }
 }
 
-/// Seal `payload` under `key` and write the full frame to `link`.
+/// Seal `payload` under `key` (via `prudent_l2::pipeline::egress_seal`)
+/// and write the full frame to `link`.
 #[allow(clippy::too_many_arguments)]
 async fn send_frame(
     link: &Arc<SimLink>,
@@ -409,22 +337,9 @@ async fn send_frame(
     payload: &[u8],
     counters: &L2Counters,
 ) {
-    let mut ct = Vec::new();
-    let header = seal(
-        key,
-        dst,
-        src,
-        epoch,
-        counter,
-        flags,
-        L2_ETHERTYPE_DATA,
-        payload,
-        &mut ct,
-    )
-    .expect("seal");
-    counters.frames_sealed.fetch_add(1, Ordering::Relaxed);
-    let mut frame = Vec::new();
-    encode_data_frame(dst, src, &header, &ct, &mut frame).expect("encode");
+    let frame =
+        prudent_l2::pipeline::egress_seal(key, dst, src, epoch, counter, flags, payload, counters)
+            .expect("seal");
     link.write_frame(&frame).await.expect("write");
 }
 
