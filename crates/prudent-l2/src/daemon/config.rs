@@ -51,10 +51,19 @@ pub struct DaemonConfig {
     pub distributor: bool,
     /// The substrate to bridge on.
     pub substrate: SubstrateKind,
-    /// The client-facing bridge interface (informational for the
-    /// skeleton; the kernel plumbing is Gate V2).
+    /// The client-facing bridge TAP the daemon opens — plaintext frames
+    /// in/out. Required for `FlatL2`/`BatmanAdv`; unused for `Disabled`.
     #[serde(default)]
     pub bridge_iface: Option<String>,
+    /// The substrate-facing TAP the daemon opens — sealed frames out; the
+    /// OS bridges this TAP into `bat0` (Gate V2, ADR-0084 §1). Required
+    /// for `FlatL2`/`BatmanAdv`; unused for `Disabled`.
+    #[serde(default)]
+    pub substrate_iface: Option<String>,
+    /// TAP MTU (default 1500). The +29 B shim overhead rides batman-adv
+    /// fragmentation; the airtime cost is measured at Gate V5.
+    #[serde(default)]
+    pub mtu: Option<u16>,
     /// UDS path for the stats surface.
     #[serde(default = "default_stats_socket")]
     pub stats_socket: PathBuf,
@@ -79,6 +88,8 @@ pub enum ConfigError {
     FieldTooLong { field: &'static str, max: usize },
     #[error("group_id_hex must be 32 lowercase hex chars, got {0}")]
     BadGroupId(usize),
+    #[error("`{0}` is required unless substrate = \"disabled\"")]
+    MissingIface(&'static str),
 }
 
 /// Parse + L7-validate a config from a TOML string.
@@ -96,12 +107,16 @@ impl DaemonConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         check_path(&self.keys_dir, "keys_dir")?;
         check_path(&self.stats_socket, "stats_socket")?;
-        if let Some(iface) = &self.bridge_iface {
-            if iface.len() > MAX_IFACE_BYTES {
-                return Err(ConfigError::FieldTooLong {
-                    field: "bridge_iface",
-                    max: MAX_IFACE_BYTES,
-                });
+        check_iface(&self.bridge_iface, "bridge_iface")?;
+        check_iface(&self.substrate_iface, "substrate_iface")?;
+        // Both TAP names are load-bearing once a kernel device is opened;
+        // only `Disabled` (control-plane-only) may omit them.
+        if self.substrate != SubstrateKind::Disabled {
+            if self.bridge_iface.is_none() {
+                return Err(ConfigError::MissingIface("bridge_iface"));
+            }
+            if self.substrate_iface.is_none() {
+                return Err(ConfigError::MissingIface("substrate_iface"));
             }
         }
         // group_id must be 32 lowercase hex chars → 16 bytes.
@@ -114,6 +129,11 @@ impl DaemonConfig {
             return Err(ConfigError::BadGroupId(self.group_id_hex.len()));
         }
         Ok(())
+    }
+
+    /// The configured TAP MTU, defaulting to 1500 when unset.
+    pub fn mtu(&self) -> u16 {
+        self.mtu.unwrap_or(1500)
     }
 
     /// The 16-byte group id decoded from `group_id_hex`.
@@ -153,6 +173,18 @@ fn check_path(p: &Path, field: &'static str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn check_iface(iface: &Option<String>, field: &'static str) -> Result<(), ConfigError> {
+    if let Some(name) = iface {
+        if name.len() > MAX_IFACE_BYTES {
+            return Err(ConfigError::FieldTooLong {
+                field,
+                max: MAX_IFACE_BYTES,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +195,7 @@ mod tests {
         distributor = true
         substrate = "batman_adv"
         bridge_iface = "br-lan"
+        substrate_iface = "prdt-sub"
         stats_socket = "/run/prudent-l2d.sock"
     "#;
 
@@ -196,6 +229,8 @@ mod tests {
             distributor: false,
             substrate: SubstrateKind::Disabled,
             bridge_iface: None,
+            substrate_iface: None,
+            mtu: None,
             stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
             metrics_listen: None,
         };
@@ -210,6 +245,22 @@ mod tests {
             non_hex.group_id(),
             Err(ConfigError::BadGroupId(_))
         ));
+    }
+
+    #[test]
+    fn requires_ifaces_for_non_disabled_substrate() {
+        // batman_adv/flat_l2 must name both TAPs; disabled may omit them.
+        let no_sub = SAMPLE.replace("substrate_iface = \"prdt-sub\"\n", "");
+        assert!(matches!(
+            parse_config_str(&no_sub),
+            Err(ConfigError::MissingIface("substrate_iface"))
+        ));
+        let disabled = r#"
+            keys_dir = "/k"
+            group_id_hex = "0123456789abcdef0123456789abcdef"
+            substrate = "disabled"
+        "#;
+        assert!(parse_config_str(disabled).is_ok());
     }
 
     #[test]

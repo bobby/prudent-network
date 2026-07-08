@@ -10,6 +10,21 @@
 
 pub mod memory;
 
+// Real kernel TAP device (Gate V2). Linux/macOS only, behind `daemon`,
+// never under the madsim determinism lane. `tun-rs` `Layer::L2`, ADR-0073.
+#[cfg(all(
+    feature = "daemon",
+    not(madsim),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub mod kernel;
+#[cfg(all(
+    feature = "daemon",
+    not(madsim),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use kernel::KernelL2Device;
+
 use std::future::Future;
 
 use prudent_core::l2::MacAddr;
@@ -26,6 +41,9 @@ pub enum L2DeviceError {
     /// A frame exceeded the device MTU on write.
     #[error("frame exceeds device MTU: {actual} > {mtu}")]
     FrameTooLarge { actual: usize, mtu: usize },
+    /// An underlying kernel-device I/O error (TAP open / read / write).
+    #[error("l2 device I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// A bidirectional L2 frame device. `read_frame` yields the next full

@@ -24,6 +24,7 @@ daemon = [
     "dep:tracing",
     "dep:tracing-subscriber",
     "dep:getrandom",
+    "dep:tun-rs",
 ]
 
 [[bin]]
@@ -62,6 +63,16 @@ tokio = { version = "0.2.30", package = "madsim-tokio", default-features = false
 # `madsim` crate itself must be linked under the determinism cfg (same as
 # prudent-mesh / prudent-sim).
 madsim = { workspace = true }
+
+# Kernel TAP device (Gate V2, ADR-0084 §1). `tun-rs`' `Layer::L2` gives a
+# full-Ethernet TAP with native tokio async; it is the musl-clean choice
+# (ADR-0073 — never `tappers`, whose hand-rolled rtnetlink breaks on
+# aarch64-musl). Linux/macOS only, `not(madsim)` (the determinism lane
+# never opens a real device), and optional behind `daemon` so the
+# no-default-features lib stays free of it (L22). Matches the
+# prudent-mesh `tun-rs` block.
+[target.'cfg(all(not(madsim), any(target_os = "linux", target_os = "macos")))'.dependencies]
+tun-rs = { version = "2.8", default-features = false, features = ["async_tokio"], optional = true }
 
 [dev-dependencies]
 rand_chacha = { workspace = true }
