@@ -179,6 +179,29 @@ impl L2ShimAgent {
         self.rng.lock().expect("agent rng poisoned").fill_bytes(buf);
     }
 
+    /// Datapath seam (ADR-0084 Gate V2): run `f` with `&mut` access to the
+    /// group-epoch and pairwise-SA managers plus this node's boot nonce,
+    /// under the agent's existing state lock. The `prudent-l2d` datapath
+    /// calls this per frame to select keys / open / seal, and to apply
+    /// received epoch envelopes and drive the frame-driven pairwise
+    /// establishment — the managers the control-plane `apply` mutates but
+    /// does not surface in its outputs. `apply` and the datapath therefore
+    /// serialize on one lock (single node, negligible contention); neither
+    /// calls the other while holding it, so there is no deadlock.
+    pub fn with_datapath<R>(
+        &self,
+        f: impl FnOnce(&mut GroupEpochManager, &mut PairwiseSaManager, &[u8; 8]) -> R,
+    ) -> R {
+        let mut st = self.state.lock().expect("shim state poisoned");
+        let ShimState {
+            epoch_mgr,
+            sa_mgr,
+            boot_nonce,
+            ..
+        } = &mut *st;
+        f(epoch_mgr, sa_mgr, boot_nonce)
+    }
+
     /// Test-support: establish an in-flight pairwise SA to `peer` so a
     /// subsequent revocation delta exercises the immediate-teardown
     /// path. Not part of the production flow (establishment is
