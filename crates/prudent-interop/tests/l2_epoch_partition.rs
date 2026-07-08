@@ -3,12 +3,26 @@
 //! The design-blocking gate the ADR flags as "the piece most likely to
 //! force a retreat": a revoked node inside a partition retains the
 //! group DEK until the partition heals and the epoch bump reaches it.
-//! This is a deterministic lockstep simulation (D5) — a link matrix,
-//! per-node epoch managers, and a `FixedClock`-style explicit clock —
-//! driving the REAL `GroupEpochManager` / `PairwiseSaManager` state
-//! machines (no mocks). It is a plain `#[test]`: the managers are
-//! synchronous and no-I/O, so the sim is deterministic by construction
-//! and runs identically under the tokio and madsim lanes.
+//! It drives the REAL `GroupEpochManager` / `PairwiseSaManager` state
+//! machines (no mocks) through two complementary harnesses:
+//!
+//! 1. **`run()` — deterministic lockstep reference.** A single fixed
+//!    delivery order with per-node epoch managers on an explicit clock.
+//!    Pins the exact A1–A6 outcomes and, via `q1_trace_is_deterministic`
+//!    (A7), that the event trace is byte-reproducible.
+//!
+//! 2. **`q1_group_rekey_under_partition` — a true `#[madsim::test]`.**
+//!    The epoch-envelope propagation runs as independent, scheduler-
+//!    interleaved tasks: each honest recipient's apply of the fresh
+//!    epoch-1 envelope races a stale epoch-0 re-broadcast, and the
+//!    runtime — not the test — picks the order. Under the madsim lane
+//!    (`MADSIM_TEST_NUM` seeds + `MADSIM_TEST_CHECK_DETERMINISM`,
+//!    ADR-0009) every seed explores a different interleaving. The
+//!    single-distributor strictly-greater `apply_epoch` guard must make
+//!    every honest node converge to the SAME `(generation, epoch, DEK)`
+//!    regardless of order — the interleaving-independence that makes
+//!    same-epoch/different-DEK merge collisions impossible. Under the
+//!    tokio lane it stays a functional smoke test.
 //!
 //! Topology: six nodes. The distributor + admission issuer live in
 //! partition A = {0, 1, 2}; partition B = {3, 4, 5}. Node 5 is revoked
@@ -267,8 +281,10 @@ struct Q1Observations {
     a6: bool,
 }
 
-#[test]
-fn q1_group_rekey_under_partition() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test(flavor = "multi_thread", worker_threads = 2))]
+async fn q1_group_rekey_under_partition() {
+    // (a) Deterministic lockstep reference — pins the exact A1–A6 outcomes.
     let obs = run();
     assert!(
         obs.a1,
@@ -288,6 +304,121 @@ fn q1_group_rekey_under_partition() {
         obs.a6,
         "A6: every honest node tears down its SA to the revoked node on the revocation tick"
     );
+
+    // (b) The same invariants under concurrent, scheduler-interleaved
+    //     delivery — the madsim lane explores a fresh order per seed.
+    concurrent_convergence_under_interleaving().await;
+}
+
+/// Re-checks the Q1 convergence invariants (A1–A3) under *concurrent*
+/// envelope delivery, where the runtime — not the test — chooses the
+/// apply order. Each honest recipient's apply of the fresh epoch-1
+/// envelope races a stale epoch-0 re-broadcast; the single-distributor
+/// strictly-greater `apply_epoch` guard must converge every honest node
+/// to the same `(generation, epoch, DEK)` regardless of order, while the
+/// revoked node — which receives nothing decryptable — never advances
+/// past epoch 0. Under the madsim lane (`MADSIM_TEST_NUM` seeds +
+/// determinism self-check, ADR-0009) this is genuine multi-interleaving
+/// coverage, not a single fixed order.
+async fn concurrent_convergence_under_interleaving() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // Fresh manager per node; epoch 0 established across everyone (t0).
+    let mgrs: Vec<Arc<Mutex<GroupEpochManager>>> = (0..N)
+        .map(|_| {
+            let mut m = GroupEpochManager::new(dek_for(1, 0), 1);
+            m.apply_epoch(1, 0, dek_for(1, 0), 0);
+            Arc::new(Mutex::new(m))
+        })
+        .collect();
+
+    let dek1 = dek_for(2, 1);
+    let stale = dek_for(1, 0);
+
+    // One interleaved delivery. The uniform 1 ms await makes every task
+    // ready at the same simulated instant, so the madsim seed — not
+    // channel FIFO — picks the apply order. No `.await` is held across
+    // the lock, so the `std` Mutex never crosses a yield point.
+    async fn deliver(
+        m: Arc<Mutex<GroupEpochManager>>,
+        generation: u64,
+        epoch: u16,
+        dek: [u8; 32],
+        now_ms: u64,
+    ) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        m.lock()
+            .expect("mgr mutex poisoned")
+            .apply_epoch(generation, epoch, dek, now_ms);
+    }
+
+    // --- t1: partition A {0,1,2} gets the epoch-1 envelope, each racing a
+    //         stale epoch-0 re-broadcast; B {3,4} buffered; node 5 gets
+    //         nothing (never a recipient — A1). ------------------------
+    let mut tasks = Vec::new();
+    for i in [0usize, 1, 2] {
+        tasks.push(tokio::spawn(deliver(mgrs[i].clone(), 2, 1, dek1, 10_000)));
+        tasks.push(tokio::spawn(deliver(mgrs[i].clone(), 1, 0, stale, 10_050)));
+    }
+    for t in tasks {
+        t.await.expect("t1 delivery task");
+    }
+
+    // A2 (no fallback), pre-heal: partition-B node 3 still at epoch 0
+    // classifies an epoch-1 frame AheadDrop — never plaintext.
+    assert_eq!(
+        mgrs[3].lock().unwrap().accept_epoch(1, 11_000),
+        EpochAcceptance::AheadDrop,
+        "A2 (concurrent): an ahead epoch is dropped during divergence, never accepted"
+    );
+
+    // --- t2: HEAL. The buffered epoch-1 envelope reaches {3,4}, again
+    //         racing a stale epoch-0 re-broadcast. --------------------
+    let mut tasks = Vec::new();
+    for i in [3usize, 4] {
+        tasks.push(tokio::spawn(deliver(mgrs[i].clone(), 2, 1, dek1, 20_000)));
+        tasks.push(tokio::spawn(deliver(mgrs[i].clone(), 1, 0, stale, 20_050)));
+    }
+    for t in tasks {
+        t.await.expect("t2 delivery task");
+    }
+
+    // A1: the revoked node received nothing decryptable — still epoch 0.
+    assert_eq!(
+        mgrs[REVOKED].lock().unwrap().current_epoch(),
+        0,
+        "A1 (concurrent): the revoked node never advances past epoch 0"
+    );
+
+    // A3 + fleet convergence: every honest node reached (generation 2,
+    // epoch 1) with the SAME DEK regardless of interleaving — proven by
+    // deriving a shared group traffic key and comparing to node 1.
+    let mac = MacAddr([0xAB; 6]);
+    let boot = [0xCD; 8];
+    let reference = mgrs[1]
+        .lock()
+        .unwrap()
+        .traffic_key(1, 30_000, mac, &boot)
+        .unwrap()
+        .expect("node 1 holds an epoch-1 key");
+    for i in [0usize, 2, 3, 4] {
+        let g = mgrs[i].lock().unwrap();
+        assert_eq!(
+            g.current_generation(),
+            2,
+            "node {i} converged to generation 2"
+        );
+        assert_eq!(g.current_epoch(), 1, "node {i} converged to epoch 1");
+        let k = g
+            .traffic_key(1, 30_000, mac, &boot)
+            .unwrap()
+            .expect("converged node holds an epoch-1 key");
+        assert!(
+            k.ct_eq(&reference),
+            "node {i}'s epoch-1 DEK converges to the fleet regardless of apply order"
+        );
+    }
 }
 
 /// A7 — determinism: the entire event trace is byte-identical across two
