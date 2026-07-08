@@ -62,7 +62,7 @@ pub mod group;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use prudent_core::identity::{KeySetBytes, KeySetTyped, SecretKeyBundle};
+use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 use tokio::sync::broadcast;
 
 use crate::bootstrap::{BootstrapError, BootstrapList};
@@ -71,7 +71,7 @@ use crate::quic::PeerEndpoint;
 use crate::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 
 pub use config::{load_config, parse_config_str, ConfigError, DaemonConfig};
-pub use keyfile::{load_keyset, write_keyset, KeyfileError};
+pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 
 /// Errors surfaced by the top-level daemon entry points.
 ///
@@ -278,22 +278,8 @@ pub fn validate_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
     Ok(load_config(path)?)
 }
 
-/// Rebuild the four-pubkey [`KeySetTyped`] from a [`SecretKeyBundle`].
-/// The L15 pairing invariant: each public key here is the public
-/// projection of the corresponding secret. The
-/// `secret_bundle_pairs_with_keyset` test in
-/// `prudent-core::identity::derive` is the regression guard.
-pub fn keyset_from_secrets(secrets: &SecretKeyBundle) -> KeySetTyped {
-    KeySetTyped {
-        ed25519: secrets.ed25519.verifying_key(),
-        mldsa: {
-            use ml_dsa::Keypair as _;
-            secrets.mldsa.verifying_key()
-        },
-        x25519: x25519_dalek::PublicKey::from(&secrets.x25519),
-        mlkem: secrets.mlkem.encapsulation_key().clone(),
-    }
-}
+// `keyset_from_secrets` moved to `prudent_core::identity::keyfile`
+// alongside the PKCS#8 I/O; re-exported below for API stability.
 
 /// Daemon entry point for `prudent-meshd run`.
 ///

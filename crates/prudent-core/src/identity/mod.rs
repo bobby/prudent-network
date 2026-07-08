@@ -58,6 +58,10 @@
 //! `ZeroizeOnDrop`. See `derive.rs` for the audit trail.
 
 pub mod derive;
+// The PKCS#8 keyfile I/O does real filesystem I/O, so it needs `std`
+// (not just `crypto`) — the no_std+crypto lane must exclude it.
+#[cfg(all(feature = "crypto", feature = "std"))]
+pub mod keyfile;
 pub mod keyset;
 #[cfg(feature = "crypto")]
 pub mod secret;
@@ -71,6 +75,8 @@ pub use thumbprint::{
 
 #[cfg(feature = "crypto")]
 pub use derive::derive_keyset_from_seed;
+#[cfg(all(feature = "crypto", feature = "std"))]
+pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 #[cfg(feature = "crypto")]
 pub use keyset::KeySetTyped;
 #[cfg(feature = "crypto")]
