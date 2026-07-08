@@ -3630,6 +3630,8 @@ dependencies = [
 name = "prudent-interop"
 version = "0.1.0"
 dependencies = [
+ "madsim",
+ "madsim-tokio",
  "prudent-admission",
  "prudent-core",
  "prudent-mesh",

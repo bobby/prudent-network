@@ -35,11 +35,22 @@ rand_chacha = { workspace = true }
 tempfile = "3"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 # The Gate Q1 partition sim derives deterministic per-(generation,epoch)
 # DEKs via SHA-256 (models the decrypted DEK a recipient recovers, kept
 # reproducible for the A7 determinism assertion). Test-only.
 sha2 = { workspace = true }
+
+# Async runtime — cfg-split tokio / madsim-tokio per ADR-0007 so the async
+# integration tests (cross-plane fan-out, gateway, and the Gate Q1
+# concurrent-interleaving sim) run under the deterministic madsim lane
+# (multi-seed + determinism self-check, ADR-0009). Mirrors prudent-mesh /
+# prudent-l2. `sync`/`time` back the Q1 sim's spawn + sleep interleaving.
+[target.'cfg(not(madsim))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(madsim)'.dev-dependencies]
+tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = false, features = ["rt", "macros", "sync", "time"] }
+madsim = { workspace = true }
 
 [lints]
 workspace = true
