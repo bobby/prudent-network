@@ -11,6 +11,7 @@
 #![cfg(all(unix, not(madsim)))]
 
 pub mod config;
+pub mod datapath;
 pub mod signals;
 pub mod stats;
 

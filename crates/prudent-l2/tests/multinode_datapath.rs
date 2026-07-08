@@ -337,9 +337,12 @@ async fn send_frame(
     payload: &[u8],
     counters: &L2Counters,
 ) {
-    let frame =
-        prudent_l2::pipeline::egress_seal(key, dst, src, epoch, counter, flags, payload, counters)
-            .expect("seal");
+    // Inner ethertype is opaque to these tests (assertions are on the
+    // payload); use IPv4 as a stand-in for a real client frame.
+    let frame = prudent_l2::pipeline::egress_seal(
+        key, dst, src, epoch, counter, flags, 0x0800, payload, counters,
+    )
+    .expect("seal");
     link.write_frame(&frame).await.expect("write");
 }
 
