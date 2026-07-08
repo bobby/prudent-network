@@ -58,6 +58,8 @@
 //! `ZeroizeOnDrop`. See `derive.rs` for the audit trail.
 
 pub mod derive;
+#[cfg(feature = "crypto")]
+pub mod keyfile;
 pub mod keyset;
 #[cfg(feature = "crypto")]
 pub mod secret;
@@ -71,6 +73,8 @@ pub use thumbprint::{
 
 #[cfg(feature = "crypto")]
 pub use derive::derive_keyset_from_seed;
+#[cfg(feature = "crypto")]
+pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 #[cfg(feature = "crypto")]
 pub use keyset::KeySetTyped;
 #[cfg(feature = "crypto")]

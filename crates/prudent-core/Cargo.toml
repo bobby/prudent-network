@@ -96,6 +96,9 @@ rand_core     = { version = "0.6", default-features = false, optional = true }
 rand_chacha   = { version = "0.3", default-features = false, optional = true }
 [dev-dependencies]
 hex = "0.4"
+# `tempfile` backs the `identity::keyfile` PKCS#8 round-trip tests (moved
+# here from prudent-mesh so prudent-l2d can load the shared L15 identity).
+tempfile = { workspace = true }
 # Note: the `pqcrypto-mldsa`/`pqcrypto-mlkem`/`pqcrypto-traits` PQClean
 # FFI oracles previously lived here per ADR-0004 §"KAT-oracle strategy".
 # They migrated to `prudent-conformance` in Phase 0.G per ADR-0006; the
