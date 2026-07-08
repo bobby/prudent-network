@@ -38,6 +38,10 @@ pub struct L2Counters {
     pub frames_sealed: AtomicU64,
     /// Frames successfully opened (ingress).
     pub frames_opened: AtomicU64,
+    /// Sealed frames dropped: the write to the substrate device failed.
+    pub substrate_write_failed: AtomicU64,
+    /// Opened frames dropped: the re-inject write to the client bridge failed.
+    pub bridge_write_failed: AtomicU64,
 }
 
 impl L2Counters {
@@ -94,6 +98,14 @@ impl L2Counters {
         );
         row!(frames_sealed, "frames successfully sealed (egress)");
         row!(frames_opened, "frames successfully opened (ingress)");
+        row!(
+            substrate_write_failed,
+            "sealed frames dropped: substrate device write failed"
+        );
+        row!(
+            bridge_write_failed,
+            "opened frames dropped: client bridge write failed"
+        );
         s
     }
 }
@@ -109,12 +121,12 @@ mod tests {
         let text = c.render_prometheus();
         assert!(text.contains("production_l2_frame_auth_failed_total 3"));
         assert!(text.contains("production_l2_replay_dropped_total 0"));
-        // 14 counters × 3 lines (HELP/TYPE/value).
+        // 16 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            14
+            16
         );
     }
 }

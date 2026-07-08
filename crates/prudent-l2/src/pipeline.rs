@@ -24,7 +24,7 @@ use prudent_admission::agents::l2_shim::epoch::{EpochAcceptance, GroupEpochManag
 use prudent_admission::agents::l2_shim::keys::TrafficKey;
 use prudent_admission::agents::l2_shim::pairwise::PairwiseSaManager;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_core::l2::{MacAddr, L2_ETHERTYPE_DATA};
+use prudent_core::l2::MacAddr;
 
 use crate::counters::L2Counters;
 use crate::error::L2FrameError;
@@ -41,14 +41,32 @@ pub const BROADCAST_MAC: MacAddr = MacAddr([0xFF; 6]);
 /// One decrypted, accepted inbound frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivered {
+    /// The frame's destination MAC (cleartext on the wire; carried so the
+    /// daemon can rebuild the plaintext Ethernet frame for the bridge).
+    pub dst: MacAddr,
     /// The frame's source (originator) MAC.
     pub src: MacAddr,
     /// The key epoch the frame was sealed under.
     pub epoch: u16,
     /// The per-key AEAD counter.
     pub counter: u64,
+    /// The inner ethertype the payload was carrying (sealed, now recovered).
+    pub inner_ethertype: u16,
     /// The decrypted inner payload (`inner_ethertype` stripped).
     pub payload: Vec<u8>,
+}
+
+impl Delivered {
+    /// Reconstruct the plaintext Ethernet frame to re-inject on the client
+    /// bridge: `dst ‖ src ‖ inner_ethertype ‖ payload`.
+    pub fn to_bridge_frame(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(14 + self.payload.len());
+        out.extend_from_slice(&self.dst.0);
+        out.extend_from_slice(&self.src.0);
+        out.extend_from_slice(&self.inner_ethertype.to_be_bytes());
+        out.extend_from_slice(&self.payload);
+        out
+    }
 }
 
 /// Ingress: run the full receive path for one raw inbound Ethernet frame.
@@ -140,12 +158,17 @@ pub fn ingress(
 
     let replay_win = replay.entry((f.src, f.header.epoch)).or_default();
     match open_and_accept(&key, &f, replay_win) {
-        ReceiveOutcome::Delivered { payload, .. } => {
+        ReceiveOutcome::Delivered {
+            inner_ethertype,
+            payload,
+        } => {
             counters.frames_opened.fetch_add(1, Ordering::Relaxed);
             Some(Delivered {
+                dst: f.dst,
                 src: f.src,
                 epoch: f.header.epoch,
                 counter: f.header.counter,
+                inner_ethertype,
                 payload,
             })
         }
@@ -172,6 +195,7 @@ pub fn egress_seal(
     epoch: u16,
     counter: u64,
     flags: u8,
+    inner_ethertype: u16,
     payload: &[u8],
     counters: &L2Counters,
 ) -> Result<Vec<u8>, L2FrameError> {
@@ -183,7 +207,7 @@ pub fn egress_seal(
         epoch,
         counter,
         flags,
-        L2_ETHERTYPE_DATA,
+        inner_ethertype,
         payload,
         &mut ct,
     )?;
