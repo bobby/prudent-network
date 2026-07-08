@@ -41,7 +41,9 @@ use prudent_admission::agents::l2_shim::epoch::{EpochAcceptance, GroupEpochManag
 use prudent_admission::agents::l2_shim::keys::{group_traffic_key, TrafficKey};
 use prudent_admission::agents::l2_shim::pairwise::{PairwiseSaManager, StaticKemSecret};
 use prudent_core::clock::{Clock, FixedClock};
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
+use prudent_core::identity::{
+    derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle,
+};
 use prudent_core::l2::{MacAddr, L2_ETHERTYPE_DATA};
 use prudent_l2::counters::L2Counters;
 use prudent_l2::device::{L2Device, L2DeviceError};
@@ -76,14 +78,26 @@ struct FaultParams {
 
 impl FaultParams {
     fn lossless() -> Self {
-        Self { drop_rate: 0.0, min_delay_ms: 0, max_delay_ms: 0 }
+        Self {
+            drop_rate: 0.0,
+            min_delay_ms: 0,
+            max_delay_ms: 0,
+        }
     }
     fn lossy(drop_rate: f64) -> Self {
-        Self { drop_rate, min_delay_ms: 1, max_delay_ms: 8 }
+        Self {
+            drop_rate,
+            min_delay_ms: 1,
+            max_delay_ms: 8,
+        }
     }
     /// Zero loss but a wide delay spread, so frames to one dst reorder.
     fn reordering() -> Self {
-        Self { drop_rate: 0.0, min_delay_ms: 1, max_delay_ms: 12 }
+        Self {
+            drop_rate: 0.0,
+            min_delay_ms: 1,
+            max_delay_ms: 12,
+        }
     }
     fn sample_delay(&self, rng: &mut ChaCha20Rng) -> u64 {
         if self.max_delay_ms > self.min_delay_ms {
@@ -171,7 +185,10 @@ impl L2Device for SimLink {
             .await
             .ok_or(L2DeviceError::Closed)?;
         if frame.len() > buf.len() {
-            return Err(L2DeviceError::BufferTooSmall { frame: frame.len(), buf: buf.len() });
+            return Err(L2DeviceError::BufferTooSmall {
+                frame: frame.len(),
+                buf: buf.len(),
+            });
         }
         buf[..frame.len()].copy_from_slice(&frame);
         Ok(frame.len())
@@ -179,7 +196,10 @@ impl L2Device for SimLink {
 
     async fn write_frame(&self, frame: &[u8]) -> Result<(), L2DeviceError> {
         if frame.len() > SIM_MTU {
-            return Err(L2DeviceError::FrameTooLarge { actual: frame.len(), mtu: SIM_MTU });
+            return Err(L2DeviceError::FrameTooLarge {
+                actual: frame.len(),
+                mtu: SIM_MTU,
+            });
         }
         self.fabric.deliver(self.idx, frame.to_vec());
         Ok(())
@@ -194,7 +214,11 @@ impl L2Device for SimLink {
 }
 
 /// Build a fabric + one `SimLink` per node.
-fn build_fabric(n: usize, macs: &[MacAddr], faults: FaultParams) -> (Arc<SimFabric>, Vec<Arc<SimLink>>) {
+fn build_fabric(
+    n: usize,
+    macs: &[MacAddr],
+    faults: FaultParams,
+) -> (Arc<SimFabric>, Vec<Arc<SimLink>>) {
     let mut txs = Vec::with_capacity(n);
     let mut rxs = Vec::with_capacity(n);
     for _ in 0..n {
@@ -212,7 +236,12 @@ fn build_fabric(n: usize, macs: &[MacAddr], faults: FaultParams) -> (Arc<SimFabr
         .into_iter()
         .enumerate()
         .map(|(idx, rx)| {
-            Arc::new(SimLink { mac: macs[idx], idx, fabric: fabric.clone(), rx: AsyncMutex::new(rx) })
+            Arc::new(SimLink {
+                mac: macs[idx],
+                idx,
+                fabric: fabric.clone(),
+                rx: AsyncMutex::new(rx),
+            })
         })
         .collect();
     (fabric, links)
@@ -237,7 +266,13 @@ fn make_node(idx: u8) -> NodeId {
     let (ks, sks) = derive_keyset_from_seed([b; 32]);
     let kb: KeySetBytes = (&ks).into();
     let static_pub = prudent_core::crypto::hybrid_kem::hybrid_public_key(&kb.x25519, &kb.mlkem);
-    NodeId { thumb: ks.thumbprint(), mac: MacAddr([b; 6]), boot: [b; 8], sks, static_pub }
+    NodeId {
+        thumb: ks.thumbprint(),
+        mac: MacAddr([b; 6]),
+        boot: [b; 8],
+        sks,
+        static_pub,
+    }
 }
 
 /// One delivered (decrypted) frame, recorded for assertions.
@@ -265,11 +300,18 @@ struct RxState {
 /// caller-side key selection (group epoch vs pairwise SA) →
 /// `open_and_accept` → counters. This is the integration seam the
 /// single-pair test never exercised.
-fn process_frame(st: &mut RxState, bytes: &[u8], now: u64, delivered: &Arc<StdMutex<Vec<Received>>>) {
+fn process_frame(
+    st: &mut RxState,
+    bytes: &[u8],
+    now: u64,
+    delivered: &Arc<StdMutex<Vec<Received>>>,
+) {
     let f = match decode_data_frame(bytes) {
         Ok(f) => f,
         Err(L2FrameError::UnknownEthertype { .. }) => {
-            st.counters.unknown_ethertype_dropped.fetch_add(1, Ordering::Relaxed);
+            st.counters
+                .unknown_ethertype_dropped
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         Err(_) => return,
@@ -288,11 +330,15 @@ fn process_frame(st: &mut RxState, bytes: &[u8], now: u64, delivered: &Arc<StdMu
     let key: TrafficKey = if f.header.is_group_keyed() {
         match st.epoch.accept_epoch(f.header.epoch, now) {
             EpochAcceptance::AheadDrop => {
-                st.counters.epoch_ahead_dropped.fetch_add(1, Ordering::Relaxed);
+                st.counters
+                    .epoch_ahead_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             EpochAcceptance::BehindDrop => {
-                st.counters.epoch_behind_dropped.fetch_add(1, Ordering::Relaxed);
+                st.counters
+                    .epoch_behind_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 return;
             }
             EpochAcceptance::Current | EpochAcceptance::Grace => {
@@ -343,7 +389,9 @@ fn process_frame(st: &mut RxState, bytes: &[u8], now: u64, delivered: &Arc<StdMu
             st.counters.replay_dropped.fetch_add(1, Ordering::Relaxed);
         }
         ReceiveOutcome::AuthFailed => {
-            st.counters.frame_auth_failed.fetch_add(1, Ordering::Relaxed);
+            st.counters
+                .frame_auth_failed
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -362,8 +410,18 @@ async fn send_frame(
     counters: &L2Counters,
 ) {
     let mut ct = Vec::new();
-    let header = seal(key, dst, src, epoch, counter, flags, L2_ETHERTYPE_DATA, payload, &mut ct)
-        .expect("seal");
+    let header = seal(
+        key,
+        dst,
+        src,
+        epoch,
+        counter,
+        flags,
+        L2_ETHERTYPE_DATA,
+        payload,
+        &mut ct,
+    )
+    .expect("seal");
     counters.frames_sealed.fetch_add(1, Ordering::Relaxed);
     let mut frame = Vec::new();
     encode_data_frame(dst, src, &header, &ct, &mut frame).expect("encode");
@@ -433,7 +491,17 @@ impl Sim {
                 }
             }));
         }
-        Sim { ids, links, fabric, states, delivered, counters, handles, clock, faults }
+        Sim {
+            ids,
+            links,
+            fabric,
+            states,
+            delivered,
+            counters,
+            handles,
+            clock,
+            faults,
+        }
     }
 
     /// Run the full pairwise handshake between initiator `i` and responder
@@ -444,7 +512,8 @@ impl Sim {
         let (a, b) = (&self.ids[i], &self.ids[j]);
         let init = {
             let mut sa = self.states[i].lock().await;
-            sa.sa.initiate(a.thumb, a.mac, b.thumb, now, 1, [0x11; 96], [0x1D; 16])
+            sa.sa
+                .initiate(a.thumb, a.mac, b.thumb, now, 1, [0x11; 96], [0x1D; 16])
         };
         let resp = {
             let mut sb = self.states[j].lock().await;
@@ -467,7 +536,10 @@ impl Sim {
             .handle_resp(
                 b.thumb,
                 &resp,
-                &StaticKemSecret { x25519_scalar: &a_x, mlkem_dk: &a.sks.mlkem },
+                &StaticKemSecret {
+                    x25519_scalar: &a_x,
+                    mlkem_dk: &a.sks.mlkem,
+                },
                 now + 200,
             )
             .expect("initiator completes");
@@ -488,7 +560,11 @@ impl Sim {
         let to_id = &self.ids[to];
         let key = {
             let st = self.states[from].lock().await;
-            st.sa.session_keys(&to_id.thumb).expect("SA established").tx.clone()
+            st.sa
+                .session_keys(&to_id.thumb)
+                .expect("SA established")
+                .tx
+                .clone()
         };
         send_frame(
             &self.links[from],
@@ -505,7 +581,14 @@ impl Sim {
     }
 
     /// Node `from` broadcasts a group frame at `epoch` under `dek`.
-    async fn group_send(&self, from: usize, dek: [u8; 32], epoch: u16, counter: u64, payload: &[u8]) {
+    async fn group_send(
+        &self,
+        from: usize,
+        dek: [u8; 32],
+        epoch: u16,
+        counter: u64,
+        payload: &[u8],
+    ) {
         let src = self.ids[from].mac;
         let key = group_traffic_key(&dek, src, &self.ids[from].boot).expect("group key");
         send_frame(
@@ -561,15 +644,30 @@ async fn unicast_e2e_over_shared_medium() {
     sim.unicast_send(0, 1, 1, b"blue force position").await;
     sim.settle().await;
 
-    assert_eq!(sim.received(1), vec![Received {
-        src: sim.ids[0].mac,
-        epoch: 0,
-        counter: 1,
-        payload: b"blue force position".to_vec(),
-    }], "B opens the unicast frame");
-    assert!(sim.received(2).is_empty(), "C is not the dst — nothing delivered");
-    assert_eq!(sim.ctr(2, |c| &c.frame_auth_failed), 0, "C never attempts a decrypt (no transiting key)");
-    assert_eq!(sim.ctr(2, |c| &c.no_sa_dropped), 0, "C dst-filters before any SA lookup");
+    assert_eq!(
+        sim.received(1),
+        vec![Received {
+            src: sim.ids[0].mac,
+            epoch: 0,
+            counter: 1,
+            payload: b"blue force position".to_vec(),
+        }],
+        "B opens the unicast frame"
+    );
+    assert!(
+        sim.received(2).is_empty(),
+        "C is not the dst — nothing delivered"
+    );
+    assert_eq!(
+        sim.ctr(2, |c| &c.frame_auth_failed),
+        0,
+        "C never attempts a decrypt (no transiting key)"
+    );
+    assert_eq!(
+        sim.ctr(2, |c| &c.no_sa_dropped),
+        0,
+        "C dst-filters before any SA lookup"
+    );
     assert_eq!(sim.ctr(0, |c| &c.frames_sealed), 1);
     assert_eq!(sim.ctr(1, |c| &c.frames_opened), 1);
     sim.finish();
@@ -587,7 +685,8 @@ async fn group_multicast_under_loss_and_reorder() {
     sim.group_install(1, 0, dek).await; // everyone holds epoch-0 DEK
 
     for c in 1..=M {
-        sim.group_send(0, dek, 0, c, format!("CoT #{c}").as_bytes()).await;
+        sim.group_send(0, dek, 0, c, format!("CoT #{c}").as_bytes())
+            .await;
     }
     sim.settle().await;
 
@@ -595,14 +694,32 @@ async fn group_multicast_under_loss_and_reorder() {
     for r in 1..=3 {
         let got = sim.received(r);
         let counters: BTreeSet<u64> = got.iter().map(|d| d.counter).collect();
-        assert_eq!(counters.len(), got.len(), "node {r}: no duplicate deliveries");
-        assert!(counters.iter().all(|c| (1..=M).contains(c)), "node {r}: only real frames delivered");
+        assert_eq!(
+            counters.len(),
+            got.len(),
+            "node {r}: no duplicate deliveries"
+        );
+        assert!(
+            counters.iter().all(|c| (1..=M).contains(c)),
+            "node {r}: only real frames delivered"
+        );
         assert!(got.len() as u64 <= M, "node {r}: delivered ⊆ sent");
-        assert_eq!(sim.ctr(r, |c| &c.frame_auth_failed), 0, "node {r}: reorder never corrupts auth");
-        assert_eq!(sim.ctr(r, |c| &c.replay_dropped), 0, "node {r}: no replay false-positive");
+        assert_eq!(
+            sim.ctr(r, |c| &c.frame_auth_failed),
+            0,
+            "node {r}: reorder never corrupts auth"
+        );
+        assert_eq!(
+            sim.ctr(r, |c| &c.replay_dropped),
+            0,
+            "node {r}: no replay false-positive"
+        );
         total_delivered += got.len() as u64;
     }
-    assert!(total_delivered < 3 * M, "loss must actually be observed across the fleet");
+    assert!(
+        total_delivered < 3 * M,
+        "loss must actually be observed across the fleet"
+    );
     assert!(total_delivered > 0, "the medium is not fully black-holed");
     sim.finish();
 }
@@ -622,28 +739,55 @@ async fn recv_under_epoch_flux() {
     // (a) Sender is already at epoch 1; receiver still at epoch 0 → AheadDrop.
     sim.group_send(0, dek1, 1, 1, b"ahead").await;
     sim.settle().await;
-    assert!(sim.received(1).is_empty(), "ahead-epoch frame is never delivered");
-    assert_eq!(sim.ctr(1, |c| &c.epoch_ahead_dropped), 1, "ahead epoch is a counted drop, not plaintext");
+    assert!(
+        sim.received(1).is_empty(),
+        "ahead-epoch frame is never delivered"
+    );
+    assert_eq!(
+        sim.ctr(1, |c| &c.epoch_ahead_dropped),
+        1,
+        "ahead epoch is a counted drop, not plaintext"
+    );
 
     // (b) The receiver applies the epoch-1 envelope (epoch 0 → grace slot).
     let apply_ms = sim.clock.now_ms();
-    sim.states[1].lock().await.epoch.apply_epoch(2, 1, dek1, apply_ms);
+    sim.states[1]
+        .lock()
+        .await
+        .epoch
+        .apply_epoch(2, 1, dek1, apply_ms);
     sim.group_send(0, dek1, 1, 2, b"current").await;
     sim.settle().await;
-    assert_eq!(sim.received(1).last().unwrap().payload, b"current", "epoch-1 frame now delivers");
+    assert_eq!(
+        sim.received(1).last().unwrap().payload,
+        b"current",
+        "epoch-1 frame now delivers"
+    );
 
     // (c) A straggler sealed under the OLD epoch-0 DEK, inside the grace
     //     window, still opens (via the grace-slot key).
     sim.group_send(0, dek0, 0, 3, b"grace straggler").await;
     sim.settle().await;
-    assert_eq!(sim.received(1).last().unwrap().payload, b"grace straggler", "grace-window frame opens");
+    assert_eq!(
+        sim.received(1).last().unwrap().payload,
+        b"grace straggler",
+        "grace-window frame opens"
+    );
 
     // (d) Advance past the grace window → the same old-epoch frame drops.
     sim.clock.set(apply_ms + 60_000 + 1);
     sim.group_send(0, dek0, 0, 4, b"too late").await;
     sim.settle().await;
-    assert_eq!(sim.received(1).last().unwrap().payload, b"grace straggler", "nothing new delivered past grace");
-    assert_eq!(sim.ctr(1, |c| &c.epoch_behind_dropped), 1, "past-grace epoch is a counted drop");
+    assert_eq!(
+        sim.received(1).last().unwrap().payload,
+        b"grace straggler",
+        "nothing new delivered past grace"
+    );
+    assert_eq!(
+        sim.ctr(1, |c| &c.epoch_behind_dropped),
+        1,
+        "past-grace epoch is a counted drop"
+    );
     sim.finish();
 }
 
@@ -667,10 +811,22 @@ async fn replay_window_under_reorder() {
 
     let got = sim.received(1);
     let counters: BTreeSet<u64> = got.iter().map(|d| d.counter).collect();
-    assert_eq!(counters, (1..=K).collect(), "every fresh counter delivered despite reorder");
+    assert_eq!(
+        counters,
+        (1..=K).collect(),
+        "every fresh counter delivered despite reorder"
+    );
     assert_eq!(got.len() as u64, K, "the duplicate was not delivered twice");
-    assert_eq!(sim.ctr(1, |c| &c.replay_dropped), 1, "exactly one replay dropped");
-    assert_eq!(sim.ctr(1, |c| &c.frame_auth_failed), 0, "reorder never breaks auth");
+    assert_eq!(
+        sim.ctr(1, |c| &c.replay_dropped),
+        1,
+        "exactly one replay dropped"
+    );
+    assert_eq!(
+        sim.ctr(1, |c| &c.frame_auth_failed),
+        0,
+        "reorder never breaks auth"
+    );
     sim.finish();
 }
 
@@ -691,14 +847,23 @@ async fn sa_teardown_stops_delivery() {
     {
         let mut st = sim.states[1].lock().await;
         let torn = st.sa.on_revocation(&[sim.ids[0].thumb]);
-        st.counters.sa_teardown.fetch_add(torn.len() as u64, Ordering::Relaxed);
+        st.counters
+            .sa_teardown
+            .fetch_add(torn.len() as u64, Ordering::Relaxed);
     }
 
     sim.unicast_send(0, 1, 2, b"after").await;
     sim.settle().await;
-    assert_eq!(sim.received(1).len(), 1, "post-teardown frame is NOT delivered");
+    assert_eq!(
+        sim.received(1).len(),
+        1,
+        "post-teardown frame is NOT delivered"
+    );
     assert_eq!(sim.ctr(1, |c| &c.sa_teardown), 1);
-    assert!(sim.ctr(1, |c| &c.no_sa_dropped) >= 1, "post-teardown frame drops for want of an SA");
+    assert!(
+        sim.ctr(1, |c| &c.no_sa_dropped) >= 1,
+        "post-teardown frame drops for want of an SA"
+    );
     sim.finish();
 }
 

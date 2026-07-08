@@ -404,7 +404,11 @@ async fn concurrent_convergence_under_interleaving() {
         .expect("node 1 holds an epoch-1 key");
     for i in [0usize, 2, 3, 4] {
         let g = mgrs[i].lock().unwrap();
-        assert_eq!(g.current_generation(), 2, "node {i} converged to generation 2");
+        assert_eq!(
+            g.current_generation(),
+            2,
+            "node {i} converged to generation 2"
+        );
         assert_eq!(g.current_epoch(), 1, "node {i} converged to epoch 1");
         let k = g
             .traffic_key(1, 30_000, mac, &boot)
