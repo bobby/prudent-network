@@ -25,6 +25,7 @@ daemon = [
     "dep:tracing-subscriber",
     "dep:getrandom",
     "dep:tun-rs",
+    "dep:rand_chacha",
 ]
 
 [[bin]]
@@ -51,6 +52,11 @@ clap               = { workspace = true, optional = true }
 tracing            = { version = "0.1", default-features = false, optional = true }
 tracing-subscriber = { workspace = true, optional = true }
 getrandom          = { version = "0.3", optional = true }
+# Seeded from `getrandom` at the daemon's system boundary to feed the
+# l2-shim agent's caller-supplied RNG (L26 — the agent draws no entropy
+# internally). rand_core 0.10 dropped `OsRng`, so a ChaCha20Rng seeded
+# from the kernel is the production RNG (matching the meshd genkey path).
+rand_chacha        = { workspace = true, optional = true }
 
 # Async runtime — cfg-split tokio / madsim-tokio per ADR-0007 (the
 # device trait's async surface + the e2e test run under both).
