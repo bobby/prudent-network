@@ -43,12 +43,13 @@ use ::rand_core::Rng as RngTrait;
 use zeroize::Zeroizing;
 
 use prudent_core::capability::Scope;
-use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::crypto::hybrid_kem::{hybrid_public_key, PUBLIC_KEY_LEN};
+use prudent_core::crypto::hybrid::{sign_hybrid_44, HybridSignature44};
+use prudent_core::crypto::hybrid_kem::{hybrid_public_key, KEY_MATERIAL_LEN, PUBLIC_KEY_LEN};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, BootNonceAnnouncement, GroupEpochEnvelope,
-    MacAddr,
+    boot_nonce_signing_input, group_epoch_signing_input, pairwise_init_signing_input,
+    pairwise_resp_signing_input, BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit,
+    PairwiseResp,
 };
 
 use super::common::{Agent, AgentError, AgentState, MAX_MEMBERS_PER_STATE};
@@ -120,6 +121,21 @@ pub struct SkipCounters {
     /// persists (not just on the bump that first tried to encrypt to
     /// them).
     pub malformed_recipient_pubkey: u32,
+}
+
+/// Outcome of applying a verified [`GroupEpochEnvelope`] on the receiver
+/// side ([`L2ShimAgent::apply_epoch_envelope`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EpochApplyOutcome {
+    /// The envelope's DEK was installed at a strictly-greater
+    /// `(generation, epoch)`.
+    Installed,
+    /// The envelope was addressed to a different recipient — benign on a
+    /// shared broadcast substrate where every node sees every envelope.
+    NotForMe,
+    /// The DEK opened but its `(generation, epoch)` was not strictly
+    /// greater than local state (stale / already-applied).
+    Stale,
 }
 
 struct ShimState {
@@ -410,6 +426,153 @@ impl L2ShimAgent {
         }
 
         Ok(out)
+    }
+
+    /// Sign an L2 control-frame digest with this node's hybrid pair.
+    /// The `digest` MUST already be the L25 domain-separated signing
+    /// input for the specific frame type (never the raw payload).
+    fn sign_l2(&self, digest: &[u8; 32]) -> HybridSignature44 {
+        sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, digest)
+    }
+
+    /// Frame-driven pairwise establishment — **initiator** side. Begin an
+    /// exchange with `peer` and return the signed [`PairwiseInit`] envelope
+    /// bytes for the daemon to wrap in a control frame. Replaces any prior
+    /// SA to `peer` (`PairwiseSaManager::initiate`). Entropy (the ephemeral
+    /// KEM material + the exchange id) is drawn from the agent's injected
+    /// RNG (L26).
+    pub fn initiate_pairwise(
+        &self,
+        peer: PubkeyThumbprint,
+        now_ms: u64,
+        generation: u64,
+    ) -> Result<Vec<u8>, L2ShimError> {
+        let mut eph_material = Zeroizing::new([0u8; KEY_MATERIAL_LEN]);
+        let mut init_id = [0u8; 16];
+        self.fill(eph_material.as_mut_slice());
+        self.fill(&mut init_id);
+        let init = {
+            let mut st = self.state.lock().expect("shim state poisoned");
+            st.sa_mgr.initiate(
+                self.own_thumbprint,
+                self.config.local_mac,
+                peer,
+                now_ms,
+                generation,
+                *eph_material,
+                init_id,
+            )
+        };
+        let digest = pairwise_init_signing_input(&init.encode_payload());
+        let sig = self.sign_l2(&digest);
+        init.encode_to_envelope(sig)
+            .encode()
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+    }
+
+    /// Frame-driven pairwise establishment — **responder** side. Handle a
+    /// (caller-verified) [`PairwiseInit`] whose `initiator_static_pub` was
+    /// resolved from the member directory, establish the SA, and return the
+    /// signed [`PairwiseResp`] envelope bytes.
+    ///
+    /// Returns `Ok(None)` when the init is not addressed to us or the
+    /// simultaneous-init tiebreak yields (both benign on a shared
+    /// substrate); `Err` only on a genuine crypto failure. All KEM
+    /// randomness is the agent's injected RNG (L26).
+    pub fn handle_pairwise_init(
+        &self,
+        init: &PairwiseInit,
+        initiator_static_pub: &[u8],
+        now_ms: u64,
+        generation: u64,
+    ) -> Result<Option<Vec<u8>>, L2ShimError> {
+        let mut eph0 = Zeroizing::new([0u8; 32]);
+        let mut eph1 = Zeroizing::new([0u8; 32]);
+        let mut st0 = Zeroizing::new([0u8; 32]);
+        let mut st1 = Zeroizing::new([0u8; 32]);
+        self.fill(eph0.as_mut_slice());
+        self.fill(eph1.as_mut_slice());
+        self.fill(st0.as_mut_slice());
+        self.fill(st1.as_mut_slice());
+        let resp = {
+            let mut st = self.state.lock().expect("shim state poisoned");
+            match st.sa_mgr.handle_init(
+                self.own_thumbprint,
+                self.config.local_mac,
+                init,
+                initiator_static_pub,
+                now_ms,
+                generation,
+                (&*eph0, &*eph1),
+                (&*st0, &*st1),
+            ) {
+                Ok(resp) => resp,
+                // Not the addressed responder / simultaneous-init yield —
+                // benign; no reply, no error.
+                Err(L2ShimError::PairwiseState(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+        let digest = pairwise_resp_signing_input(&resp.encode_payload());
+        let sig = self.sign_l2(&digest);
+        let bytes = resp
+            .encode_to_envelope(sig)
+            .encode()
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))?;
+        Ok(Some(bytes))
+    }
+
+    /// Frame-driven pairwise establishment — **initiator completion**.
+    /// Handle a (caller-verified) [`PairwiseResp`] from `peer`, decapsulate
+    /// with this node's own static KEM secret, and reach the Established
+    /// state. `peer` is the responder resolved from the directory (the resp
+    /// body carries no thumbprint — the caller resolves it by MAC).
+    pub fn handle_pairwise_resp(
+        &self,
+        peer: PubkeyThumbprint,
+        resp: &PairwiseResp,
+        now_ms: u64,
+    ) -> Result<(), L2ShimError> {
+        let x = Zeroizing::new(self.signing.x25519.to_bytes());
+        let my_static = StaticKemSecret {
+            x25519_scalar: &x,
+            mlkem_dk: &self.signing.mlkem,
+        };
+        let mut st = self.state.lock().expect("shim state poisoned");
+        st.sa_mgr.handle_resp(peer, resp, &my_static, now_ms)
+    }
+
+    /// Receiver side: apply a (caller-verified, distributor-authorized)
+    /// [`GroupEpochEnvelope`]. Opens the wrapped DEK with this node's static
+    /// KEM secret and installs it via the strict `(generation, epoch)`
+    /// ordering rule. The recipient check runs first (an envelope for
+    /// another member is a no-op on a broadcast substrate); a stale ordinal
+    /// is reported, not installed. `Err` only on a KEM/AEAD open failure.
+    pub fn apply_epoch_envelope(
+        &self,
+        env: &GroupEpochEnvelope,
+        now_ms: u64,
+    ) -> Result<EpochApplyOutcome, L2ShimError> {
+        if env.recipient_thumbprint != self.own_thumbprint.0 {
+            return Ok(EpochApplyOutcome::NotForMe);
+        }
+        let x = Zeroizing::new(self.signing.x25519.to_bytes());
+        let dek = crypto::open_epoch_dek(
+            env.kem_ciphertext.as_slice(),
+            &env.aead_ciphertext,
+            &env.aead_nonce,
+            &x,
+            &self.signing.mlkem,
+        )?;
+        let mut st = self.state.lock().expect("shim state poisoned");
+        let installed = st
+            .epoch_mgr
+            .apply_epoch(env.generation, env.epoch, *dek, now_ms);
+        Ok(if installed {
+            EpochApplyOutcome::Installed
+        } else {
+            EpochApplyOutcome::Stale
+        })
     }
 }
 

@@ -42,6 +42,39 @@ pub struct L2Counters {
     pub substrate_write_failed: AtomicU64,
     /// Opened frames dropped: the re-inject write to the client bridge failed.
     pub bridge_write_failed: AtomicU64,
+
+    // ---- Control plane (ADR-0084 §3; the `control` module) -------------
+    /// Control frames dropped: the envelope or its body failed to decode.
+    pub ctrl_decode_failed: AtomicU64,
+    /// Control frames dropped: the claimed sender thumbprint is not in the
+    /// member directory (unknown / unadmitted originator).
+    pub ctrl_unknown_sender: AtomicU64,
+    /// Control frames dropped: the hybrid signature failed to verify
+    /// against the sender's directory keys (L4 dual-verify).
+    pub ctrl_auth_failed: AtomicU64,
+    /// Control frames dropped: the claimed MAC does not match the MAC
+    /// deterministically derived from the sender's thumbprint (ADR-0084 §3
+    /// identity↔MAC binding).
+    pub ctrl_mac_mismatch: AtomicU64,
+    /// Boot-nonce announcements dropped: `issued_at_ms` was not strictly
+    /// greater than the last accepted from this sender (replay / reorder).
+    pub ctrl_replay_dropped: AtomicU64,
+    /// Epoch envelopes dropped: the signing distributor is not the group's
+    /// authorized distributor (single-distributor rule).
+    pub ctrl_unauthorized_distributor: AtomicU64,
+    /// Boot nonces successfully learned from a verified announcement.
+    pub boot_nonce_learned: AtomicU64,
+    /// Group-DEK epochs successfully installed from a verified envelope.
+    pub epoch_installed: AtomicU64,
+    /// Epoch envelopes dropped: `(generation, epoch)` was not strictly
+    /// greater than local state (stale / already-applied).
+    pub epoch_stale_dropped: AtomicU64,
+    /// Epoch envelopes dropped: the KEM/AEAD open of the wrapped DEK failed.
+    pub epoch_open_failed: AtomicU64,
+    /// Pairwise responses emitted (responder answered a verified init).
+    pub pairwise_resp_emitted: AtomicU64,
+    /// Pairwise SAs established (either side reached the Established state).
+    pub pairwise_established: AtomicU64,
 }
 
 impl L2Counters {
@@ -106,6 +139,48 @@ impl L2Counters {
             bridge_write_failed,
             "opened frames dropped: client bridge write failed"
         );
+        row!(
+            ctrl_decode_failed,
+            "control frames dropped: envelope/body decode failed"
+        );
+        row!(
+            ctrl_unknown_sender,
+            "control frames dropped: sender not in the member directory"
+        );
+        row!(
+            ctrl_auth_failed,
+            "control frames dropped: hybrid signature verification failed"
+        );
+        row!(
+            ctrl_mac_mismatch,
+            "control frames dropped: claimed MAC != thumbprint-derived MAC"
+        );
+        row!(
+            ctrl_replay_dropped,
+            "boot-nonce announcements dropped: non-monotonic issued_at"
+        );
+        row!(
+            ctrl_unauthorized_distributor,
+            "epoch envelopes dropped: signer is not the authorized distributor"
+        );
+        row!(
+            boot_nonce_learned,
+            "boot nonces learned from verified announcements"
+        );
+        row!(
+            epoch_installed,
+            "group-DEK epochs installed from verified envelopes"
+        );
+        row!(
+            epoch_stale_dropped,
+            "epoch envelopes dropped: non-increasing (generation, epoch)"
+        );
+        row!(
+            epoch_open_failed,
+            "epoch envelopes dropped: DEK KEM/AEAD open failed"
+        );
+        row!(pairwise_resp_emitted, "pairwise responses emitted");
+        row!(pairwise_established, "pairwise SAs established");
         s
     }
 }
@@ -121,12 +196,14 @@ mod tests {
         let text = c.render_prometheus();
         assert!(text.contains("production_l2_frame_auth_failed_total 3"));
         assert!(text.contains("production_l2_replay_dropped_total 0"));
-        // 16 counters × 3 lines (HELP/TYPE/value).
+        assert!(text.contains("production_l2_ctrl_auth_failed_total 0"));
+        assert!(text.contains("production_l2_pairwise_established_total 0"));
+        // 28 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            16
+            28
         );
     }
 }
