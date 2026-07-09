@@ -183,6 +183,29 @@ fn group_epoch_distributed_then_traffic_decrypts_cross_node() {
     assert_eq!(outcome, ControlOutcome::Consumed);
     assert_eq!(counters.epoch_installed.load(Ordering::Relaxed), 1);
 
+    // Re-applying the same envelope (the distributor's periodic re-broadcast)
+    // is a benign duplicate: NotForMe, and it does NOT tick epoch_installed or
+    // epoch_stale_dropped.
+    let dup = apply_control_frame(
+        &b.agent,
+        &dir,
+        ControlLearn {
+            boots: &mut b.boots,
+            mac_to_thumb: &mut b.mac_to_thumb,
+            last_boot_issued: &mut b.last_boot,
+        },
+        &d.thumb,
+        &counters,
+        b.mac,
+        f.tag,
+        f.envelope,
+        2_100,
+        1,
+    );
+    assert_eq!(dup, ControlOutcome::NotForMe);
+    assert_eq!(counters.epoch_installed.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.epoch_stale_dropped.load(Ordering::Relaxed), 0);
+
     // D seals a group DATA frame under its current epoch DEK + its boot.
     let (epoch, dek, d_boot) = d.agent.with_datapath(|e, _s, boot| {
         (
