@@ -3656,6 +3656,7 @@ dependencies = [
  "prudent-core",
  "rand_chacha 0.10.0",
  "serde",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml 0.8.23",

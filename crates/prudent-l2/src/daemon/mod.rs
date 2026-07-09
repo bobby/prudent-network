@@ -1,12 +1,14 @@
 //! `prudent-l2d` host-I/O half (ADR-0084 §1 — plane-tier daemon).
 //!
-//! Skeleton: config load + validation, the stats UDS, and the
+//! Config load + validation, the stats UDS, key/peers loading, and the
 //! signal-driven run loop with a SIGHUP dry-run reload — mirroring the
-//! meshd daemon shape. The kernel data-plane bridging (TAP / TC-redirect
-//! between the client bridge and `bat0`, the batman-adv genl TT
-//! resolver) is **Gate V2 / V4** hardware work and is intentionally not
-//! wired here; `run_daemon` sets up the control-plane scaffolding and
-//! logs that the substrate bridge is pending.
+//! meshd daemon shape. For a non-`Disabled` substrate, [`run_daemon`] opens
+//! the two kernel TAPs and spawns the full datapath: the egress/ingress
+//! seal-open loops + the control-plane emit tick (`daemon::datapath`),
+//! verifying control frames against the [`peers`] directory. `export_pubkeys_block`
+//! backs the `export-pubkeys` subcommand that builds a `peers_file`. The
+//! batman-adv genl TT resolver (client-MAC→originator for client-behind-node
+//! unicast) is the still-deferred **Gate V4** work.
 
 #![cfg(all(unix, not(madsim)))]
 
@@ -98,6 +100,29 @@ pub fn check_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
         peers::load_peers(pf)?;
     }
     Ok(cfg)
+}
+
+/// Render this node's four **public** keys (loaded from `keys_dir`) as a
+/// `[[peer]]` TOML block for a `peers_file` (ADR-0084 §3) — the body of the
+/// `export-pubkeys` subcommand.
+///
+/// The operator runs this on each board, concatenates the blocks into one
+/// `peers.toml`, and flags exactly one node `distributor = true`. The block
+/// is produced by `peers::peer_block`, the inverse of the peers loader, so
+/// the output is by construction exactly what [`check_config`] accepts.
+pub fn export_pubkeys_block(
+    keys_dir: &Path,
+    name: &str,
+    distributor: bool,
+) -> Result<String, DaemonError> {
+    use prudent_core::identity::{keyset_from_secrets, load_keyset, KeySetBytes};
+    let secrets = load_keyset(keys_dir).map_err(|source| DaemonError::Keyset {
+        dir: keys_dir.display().to_string(),
+        source,
+    })?;
+    let typed = keyset_from_secrets(&secrets);
+    let kb: KeySetBytes = (&typed).into();
+    Ok(peers::peer_block(name, distributor, &kb))
 }
 
 /// How long to wait for the datapath loops to drain on shutdown before
@@ -361,4 +386,41 @@ fn format_mac(mac: &prudent_core::l2::MacAddr) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         b[0], b[1], b[2], b[3], b[4], b[5]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `[[peer]]` block `export-pubkeys` emits from a real keyset on disk
+    /// is exactly what the peers loader accepts — the emitted thumbprint +
+    /// distributor flag round-trip through `parse_peers_str`.
+    #[test]
+    fn export_pubkeys_block_round_trips_through_peers_loader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (typed, secrets) = prudent_core::identity::derive_keyset_from_seed([0x42; 32]);
+        prudent_core::identity::write_keyset(dir.path(), &secrets).expect("write keys");
+        let expected = {
+            let kb: prudent_core::identity::KeySetBytes = (&typed).into();
+            kb.thumbprint().expect("thumbprint")
+        };
+
+        let block = export_pubkeys_block(dir.path(), "node-a", true).expect("export");
+        let loaded = peers::parse_peers_str(&block).expect("loader accepts the exported block");
+        assert_eq!(loaded.count, 1);
+        assert_eq!(loaded.authorized_distributor, Some(expected));
+        assert!(loaded.directory.get(&expected).is_some());
+    }
+
+    /// A non-distributor export omits the distributor from the loaded set.
+    #[test]
+    fn export_pubkeys_block_non_distributor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_typed, secrets) = prudent_core::identity::derive_keyset_from_seed([0x55; 32]);
+        prudent_core::identity::write_keyset(dir.path(), &secrets).expect("write keys");
+        let block = export_pubkeys_block(dir.path(), "member", false).expect("export");
+        let loaded = peers::parse_peers_str(&block).expect("parse");
+        assert_eq!(loaded.count, 1);
+        assert_eq!(loaded.authorized_distributor, None);
+    }
 }

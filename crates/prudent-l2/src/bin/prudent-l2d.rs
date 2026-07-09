@@ -3,14 +3,15 @@
 //! ```text
 //! prudent-l2d run <config>
 //! prudent-l2d check-config <config>
+//! prudent-l2d export-pubkeys --keys-dir <dir> [--name <label>] [--distributor]
 //! ```
 //!
 //! The L15 identity key files are the four PKCS#8 PEMs
 //! `prudent-meshd generate-keys` emits (one identity, many planes), so
-//! this daemon has no `genkey` of its own. The `run` subcommand is a
-//! skeleton: it validates config + artifacts, brings up the stats UDS
-//! and signal handling, and blocks — the kernel substrate bridge is
-//! Gate V2/V4 (see `daemon::run_daemon`).
+//! this daemon has no `genkey` of its own. `export-pubkeys` renders a
+//! node's four public keys as a `[[peer]]` block for assembling a
+//! `peers_file`. `run` opens the kernel TAPs and drives the full
+//! seal/open datapath + control plane (see `daemon::run_daemon`).
 //!
 //! Logs to stderr via `tracing-subscriber` (`RUST_LOG`-controlled).
 
@@ -43,6 +44,20 @@ enum Command {
         /// Path to the TOML config.
         config: PathBuf,
     },
+    /// Print this node's four public keys as a `[[peer]]` TOML block for a
+    /// `peers_file`. Run on each board, concatenate the blocks, and flag one
+    /// node `--distributor`.
+    ExportPubkeys {
+        /// Directory holding the four PKCS#8 PEM key files (the L15 identity).
+        #[arg(long)]
+        keys_dir: PathBuf,
+        /// Operator label for this peer (not load-bearing).
+        #[arg(long, default_value = "node")]
+        name: String,
+        /// Flag this node as the group's epoch distributor (exactly one).
+        #[arg(long)]
+        distributor: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -67,6 +82,20 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 eprintln!("config INVALID: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::ExportPubkeys {
+            keys_dir,
+            name,
+            distributor,
+        } => match prudent_l2::daemon::export_pubkeys_block(&keys_dir, &name, distributor) {
+            Ok(block) => {
+                print!("{block}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("export-pubkeys failed: {e}");
                 ExitCode::FAILURE
             }
         },
