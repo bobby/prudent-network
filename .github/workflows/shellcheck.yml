@@ -1,0 +1,46 @@
+name: Shellcheck
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "**/*.sh"
+      - ".github/workflows/shellcheck.yml"
+  pull_request:
+    paths:
+      - "**/*.sh"
+      - ".github/workflows/shellcheck.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Static-analyse every tracked shell script. shellcheck is pre-installed on
+  # the GitHub ubuntu runners. Gated at `-S error` (genuine bugs — the class
+  # that actually breaks a script) so all existing scripts pass today and no
+  # cleanup is forced; a `-S warning` pass runs informationally so style /
+  # false-positive findings are visible in the log without blocking. Until now
+  # the bench/deploy scripts had no CI coverage at all (Rust CI path-filters
+  # shell out).
+  shellcheck:
+    name: shellcheck (error severity)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: version
+        run: shellcheck --version
+      - name: shellcheck -S error (blocking)
+        run: |
+          set -euo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          printf 'checking %d scripts\n' "${#scripts[@]}"
+          shellcheck -S error "${scripts[@]}"
+      - name: shellcheck -S warning (informational)
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mapfile -t scripts < <(git ls-files '*.sh')
+          shellcheck -S warning "${scripts[@]}" || true
