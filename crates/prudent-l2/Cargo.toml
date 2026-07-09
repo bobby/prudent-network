@@ -26,6 +26,7 @@ daemon = [
     "dep:getrandom",
     "dep:tun-rs",
     "dep:rand_chacha",
+    "dep:hex",
 ]
 
 [[bin]]
@@ -57,6 +58,8 @@ getrandom          = { version = "0.3", optional = true }
 # internally). rand_core 0.10 dropped `OsRng`, so a ChaCha20Rng seeded
 # from the kernel is the production RNG (matching the meshd genkey path).
 rand_chacha        = { workspace = true, optional = true }
+# Peers-file pubkey hex decoding (the bench membership source, ADR-0084 §3).
+hex                = { workspace = true, optional = true }
 
 # Async runtime — cfg-split tokio / madsim-tokio per ADR-0007 (the
 # device trait's async surface + the e2e test run under both).
