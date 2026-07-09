@@ -232,6 +232,8 @@ flash-device.sh       per-device manifest → seed → dd (microSD) / rkdevelopt
 pair-nodes.sh         post-boot TOFU pairing over SSH (thumbprint exchange)
 bench-throughput.sh   prudent overlay-vs-underlay iperf3/ping6 encap-tax (ADR-0079)
 bench-batman.sh       batman-adv-vs-underlay iperf3/ping6 (head-to-head A/B)
+bench-batman-l2.sh    prudent-l2 (ADR-0084) over batman-adv two-node bring-up + group-decrypt check
+BENCH-L2.md           runbook for bench-batman-l2.sh (Gate V6)
 bench-lib.sh          shared measurement core, sourced by both bench scripts
 pins.env              OpenWrt 25.12.2 rockchip + Morse driver pins
 provisioning/
