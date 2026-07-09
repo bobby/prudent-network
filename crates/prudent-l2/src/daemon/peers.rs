@@ -200,21 +200,24 @@ fn decode_fixed<const N: usize>(
     Ok(out)
 }
 
+/// Render a keyset as the `[[peer]]` TOML block this module parses — the
+/// inverse of [`parse_peers_str`]. Used by `prudent-l2d export-pubkeys` (via
+/// [`super::export_pubkeys_block`]) so the emitted block is, by construction,
+/// exactly what the loader accepts.
+pub(crate) fn peer_block(name: &str, distributor: bool, kb: &KeySetBytes) -> String {
+    format!(
+        "[[peer]]\nname = \"{name}\"\ndistributor = {distributor}\ned25519 = \"{}\"\nmldsa = \"{}\"\nx25519 = \"{}\"\nmlkem = \"{}\"\n",
+        hex::encode(kb.ed25519),
+        hex::encode(&kb.mldsa),
+        hex::encode(kb.x25519),
+        hex::encode(&kb.mlkem),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use prudent_core::identity::derive_keyset_from_seed;
-
-    /// Render a keyset as a `[[peer]]` TOML block.
-    fn peer_block(name: &str, distributor: bool, kb: &KeySetBytes) -> String {
-        format!(
-            "[[peer]]\nname = \"{name}\"\ndistributor = {distributor}\ned25519 = \"{}\"\nmldsa = \"{}\"\nx25519 = \"{}\"\nmlkem = \"{}\"\n",
-            hex::encode(kb.ed25519),
-            hex::encode(&kb.mldsa),
-            hex::encode(kb.x25519),
-            hex::encode(&kb.mlkem),
-        )
-    }
 
     fn keyset(seed: u8) -> (KeySetBytes, PubkeyThumbprint) {
         let (ks, _) = derive_keyset_from_seed([seed; 32]);
