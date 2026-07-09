@@ -101,8 +101,11 @@ pub struct IngressState {
     pub boots: BTreeMap<MacAddr, [u8; 8]>,
     /// Originator MAC → thumbprint (for pairwise SA lookup).
     pub mac_to_thumb: BTreeMap<MacAddr, PubkeyThumbprint>,
-    /// Per-`(src, epoch)` sliding replay windows.
-    pub replay: BTreeMap<(MacAddr, u16), ReplayWindow>,
+    /// Per-`(src, epoch, is_group)` sliding replay windows — the frame
+    /// class is part of the key so group and pairwise counter streams (both
+    /// starting at 0 under epoch 0) never share a window (see
+    /// [`pipeline::ingress`]).
+    pub replay: BTreeMap<(MacAddr, u16, bool), ReplayWindow>,
     /// Per-sender last accepted boot-nonce `issued_at_ms` (the control
     /// plane's anti-replay state; fed to [`ControlLearn`]).
     pub last_boot: BTreeMap<PubkeyThumbprint, u64>,
@@ -506,9 +509,24 @@ pub async fn control_tick_loop<S>(
                         .map(|(recipient, bytes)| (local_mac_from_thumbprint(&recipient), bytes))
                         .collect();
                 }
+                // Attribute rekeys (routine churn) to `sa_rekey` and only
+                // genuine revocations to `sa_teardown`. Rekeys and
+                // revocations never overlap in `teardowns`, so the
+                // remainder is the revocation count.
+                let rekeys = u64::from(out.rekeys);
+                let revocations = (out.teardowns.len() as u64).saturating_sub(rekeys);
+                counters.sa_rekey.fetch_add(rekeys, Ordering::Relaxed);
                 counters
                     .sa_teardown
-                    .fetch_add(out.teardowns.len() as u64, Ordering::Relaxed);
+                    .fetch_add(revocations, Ordering::Relaxed);
+                // Make an un-keyable admitted member visible (L11): without
+                // this, a length-valid but structurally-invalid recipient
+                // key is skipped silently and that peer never receives the
+                // group DEK. A current-state gauge, so store (not add).
+                counters.ctrl_recipient_malformed.store(
+                    u64::from(out.skipped.malformed_recipient_pubkey),
+                    Ordering::Relaxed,
+                );
                 counters
                     .epoch_bump_suppressed
                     .store(out.suppressed_bumps, Ordering::Relaxed);

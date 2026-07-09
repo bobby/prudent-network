@@ -106,6 +106,13 @@ pub struct L2ShimOutput {
     /// Peers whose pairwise SA was torn down this tick (revocation +
     /// rekey), sorted.
     pub teardowns: Vec<PubkeyThumbprint>,
+    /// How many of `teardowns` were rekeys (lifetime/generation sweep)
+    /// rather than revocations. A rekey is routine SA churn, not attrition;
+    /// the daemon counts it under `sa_rekey`, not `sa_teardown` (L11/L28).
+    /// A revoked peer's SA is removed before the rekey sweep runs, so
+    /// rekeys and revocations never overlap and `teardowns.len() - rekeys`
+    /// is the revocation count.
+    pub rekeys: u32,
     /// Count of epoch bumps the ADR-0083 floor suppressed so far.
     pub suppressed_bumps: u64,
     /// Per-reason skip counts (L11).
@@ -338,9 +345,13 @@ impl L2ShimAgent {
         let mut st = self.state.lock().expect("shim state poisoned");
 
         // Pairwise: immediate teardown on revocation, plus rekey sweep.
+        // Count the rekeys separately so the daemon can attribute them to
+        // `sa_rekey` (routine churn) rather than `sa_teardown` (attrition).
         let mut teardowns = st.sa_mgr.on_revocation(&revoked);
+        let mut rekeys: u32 = 0;
         for flag in st.sa_mgr.tick(state.now_ms, state.generation) {
             teardowns.push(flag.peer);
+            rekeys = rekeys.saturating_add(1);
         }
         teardowns.sort();
         teardowns.dedup();
@@ -360,6 +371,7 @@ impl L2ShimAgent {
             envelopes: Vec::new(),
             boot_nonce_announcement,
             teardowns,
+            rekeys,
             suppressed_bumps: st.epoch_mgr.suppressed_bumps(),
             skipped: SkipCounters {
                 malformed_recipient_pubkey: malformed,

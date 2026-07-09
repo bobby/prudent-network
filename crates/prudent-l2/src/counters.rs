@@ -78,6 +78,18 @@ pub struct L2Counters {
     /// Pairwise inits emitted (initiator opened an exchange for a unicast
     /// destination that had no established SA).
     pub pairwise_init_sent: AtomicU64,
+    /// Pairwise init/resp dropped: the hybrid signature verified, but the
+    /// KEM decapsulation or AEAD open of the handshake failed. Distinct
+    /// from `ctrl_auth_failed` (a signature/identity failure) so a KEM
+    /// mismatch does not read as a spoofing attempt (L28).
+    pub pairwise_crypto_failed: AtomicU64,
+    /// Group-epoch recipients skipped this tick: `subject_keys` did not
+    /// form a valid hybrid-KEM public key, so no envelope could be sealed
+    /// for them. A current-state gauge (stored, not accumulated): nonzero
+    /// means that many admitted members are un-keyable and are silently
+    /// missing from group traffic until their directory entry is fixed
+    /// (L11 — the otherwise-invisible half-partition).
+    pub ctrl_recipient_malformed: AtomicU64,
 }
 
 impl L2Counters {
@@ -188,6 +200,14 @@ impl L2Counters {
             pairwise_init_sent,
             "pairwise inits emitted for a unicast destination without an SA"
         );
+        row!(
+            pairwise_crypto_failed,
+            "pairwise init/resp dropped: KEM/AEAD open failed after a valid signature"
+        );
+        row!(
+            ctrl_recipient_malformed,
+            "group-epoch recipients skipped: subject_keys not a valid hybrid-KEM key"
+        );
         s
     }
 }
@@ -206,12 +226,14 @@ mod tests {
         assert!(text.contains("production_l2_ctrl_auth_failed_total 0"));
         assert!(text.contains("production_l2_pairwise_established_total 0"));
         assert!(text.contains("production_l2_pairwise_init_sent_total 0"));
-        // 29 counters × 3 lines (HELP/TYPE/value).
+        assert!(text.contains("production_l2_pairwise_crypto_failed_total 0"));
+        assert!(text.contains("production_l2_ctrl_recipient_malformed_total 0"));
+        // 31 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            29
+            31
         );
     }
 }

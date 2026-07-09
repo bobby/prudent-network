@@ -85,7 +85,7 @@ pub fn ingress(
     sa: &mut PairwiseSaManager,
     boots: &BTreeMap<MacAddr, [u8; 8]>,
     mac_to_thumb: &BTreeMap<MacAddr, PubkeyThumbprint>,
-    replay: &mut BTreeMap<(MacAddr, u16), ReplayWindow>,
+    replay: &mut BTreeMap<(MacAddr, u16, bool), ReplayWindow>,
     counters: &L2Counters,
     my_mac: MacAddr,
     bytes: &[u8],
@@ -156,7 +156,16 @@ pub fn ingress(
         }
     };
 
-    let replay_win = replay.entry((f.src, f.header.epoch)).or_default();
+    // Key the replay window on the frame class too, not just (src, epoch):
+    // group traffic rides `current_epoch()` (0 until a membership change)
+    // and pairwise traffic is sealed at a hardcoded epoch 0, each with its
+    // own independent per-key counter starting at 0. Without the class bit
+    // the two counter streams from one source share a window at (src, 0),
+    // and a legitimate frame collides with the other class's counter value
+    // and is dropped as a spurious replay. The AEAD key already differs by
+    // class, so this only separates the replay bookkeeping.
+    let is_group = f.header.is_group_keyed();
+    let replay_win = replay.entry((f.src, f.header.epoch, is_group)).or_default();
     match open_and_accept(&key, &f, replay_win) {
         ReceiveOutcome::Delivered {
             inner_ethertype,
