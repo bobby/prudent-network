@@ -49,7 +49,7 @@ struct Node {
     boots: BTreeMap<MacAddr, [u8; 8]>,
     mac_to_thumb: BTreeMap<MacAddr, PubkeyThumbprint>,
     last_boot: BTreeMap<PubkeyThumbprint, u64>,
-    replay: BTreeMap<(MacAddr, u16), prudent_l2::replay::ReplayWindow>,
+    replay: BTreeMap<(MacAddr, u16, bool), prudent_l2::replay::ReplayWindow>,
 }
 
 fn node(seed: u8, group: [u8; 16], distributor: bool) -> Node {
@@ -402,6 +402,188 @@ fn epoch_from_unauthorized_distributor_rejected() {
         1
     );
     assert_eq!(counters.epoch_installed.load(Ordering::Relaxed), 0);
+}
+
+/// Regression (review finding): a single source that sends BOTH a group
+/// frame and a pairwise frame — each sealed at epoch 0 with its own counter
+/// stream starting at 0 — must not have the second frame dropped as a
+/// spurious replay. The replay window folds in the frame class, so the two
+/// epoch-0 counter spaces occupy separate windows. Before the fix, both
+/// resolved to `(src, 0)` and the second frame at counter 0 was discarded
+/// as a replay even though it authenticated under a different key.
+#[test]
+fn group_and_pairwise_epoch0_do_not_collide_in_replay_window() {
+    let group = [0x3C; 16];
+    let mut d = node(0xD3, group, true); // distributor + pairwise initiator
+    let mut b = node(0xB3, group, false); // recipient + pairwise responder
+    let dir = directory(&[&d, &b]);
+    let counters = L2Counters::new();
+
+    // Boot nonces: B learns D's (group per-sender key + pairwise MAC→thumb).
+    let d_tick = d
+        .agent
+        .apply(&state(vec![member_view(&b.kb, b.thumb, 1)], 1_000, 1))
+        .unwrap();
+    let d_boot_env = d_tick.boot_nonce_announcement.clone().expect("D announces");
+    learn_boot(&mut b, &dir, &d.thumb, &d_boot_env, &counters, 1_000);
+
+    // Group: install D's epoch-0 envelope on B.
+    let (_r, env_bytes) = d_tick
+        .envelopes
+        .iter()
+        .find(|(r, _)| *r == b.thumb)
+        .cloned()
+        .expect("envelope to B");
+    let mut frame = Vec::new();
+    prudent_l2::frame::control::encode_control_frame(
+        b.mac,
+        d.mac,
+        CTRL_TAG_GROUP_EPOCH,
+        &env_bytes,
+        &mut frame,
+    )
+    .unwrap();
+    let f = decode_control_frame(&frame).unwrap();
+    {
+        let learn = ControlLearn {
+            boots: &mut b.boots,
+            mac_to_thumb: &mut b.mac_to_thumb,
+            last_boot_issued: &mut b.last_boot,
+        };
+        assert_eq!(
+            apply_control_frame(
+                &b.agent, &dir, learn, &d.thumb, &counters, b.mac, f.tag, f.envelope, 2_000, 1,
+            ),
+            ControlOutcome::Consumed
+        );
+    }
+
+    // Pairwise: establish a D→B SA (D initiates, B responds, D completes).
+    let init_env = d.agent.initiate_pairwise(b.thumb, 1_100, 1).unwrap();
+    let mut init_frame = Vec::new();
+    prudent_l2::frame::control::encode_control_frame(
+        b.mac,
+        d.mac,
+        CTRL_TAG_PAIRWISE_INIT,
+        &init_env,
+        &mut init_frame,
+    )
+    .unwrap();
+    let bf = decode_control_frame(&init_frame).unwrap();
+    let resp_frame = {
+        let learn = ControlLearn {
+            boots: &mut b.boots,
+            mac_to_thumb: &mut b.mac_to_thumb,
+            last_boot_issued: &mut b.last_boot,
+        };
+        match apply_control_frame(
+            &b.agent,
+            &dir,
+            learn,
+            &d.thumb,
+            &counters,
+            b.mac,
+            bf.tag,
+            bf.envelope,
+            1_100,
+            1,
+        ) {
+            ControlOutcome::Reply(fr) => fr,
+            other => panic!("expected a resp reply, got {other:?}"),
+        }
+    };
+    let af = decode_control_frame(&resp_frame).unwrap();
+    {
+        let learn = ControlLearn {
+            boots: &mut d.boots,
+            mac_to_thumb: &mut d.mac_to_thumb,
+            last_boot_issued: &mut d.last_boot,
+        };
+        assert_eq!(
+            apply_control_frame(
+                &d.agent,
+                &dir,
+                learn,
+                &d.thumb,
+                &counters,
+                d.mac,
+                af.tag,
+                af.envelope,
+                1_200,
+                1,
+            ),
+            ControlOutcome::Consumed
+        );
+    }
+
+    // D seals a GROUP frame and a PAIRWISE frame, BOTH at epoch 0 counter 0.
+    let (gepoch, gdek, d_boot) = d.agent.with_datapath(|e, _s, boot| {
+        (
+            e.current_epoch(),
+            Zeroizing::new(e.current_dek_copy()),
+            *boot,
+        )
+    });
+    assert_eq!(gepoch, 0, "group traffic rides epoch 0");
+    let gkey = group_traffic_key(&gdek, d.mac, &d_boot).unwrap();
+    let group_wire = pipeline::egress_seal(
+        &gkey,
+        BROADCAST_MAC,
+        d.mac,
+        0,
+        0,
+        FLAG_GROUP_KEYED,
+        0x0800,
+        b"group@0",
+        &counters,
+    )
+    .unwrap();
+    let tx = d
+        .agent
+        .with_datapath(|_e, sa, _b| sa.session_keys(&b.thumb).map(|k| k.tx.clone()))
+        .expect("D holds an SA to B");
+    let uni_wire =
+        pipeline::egress_seal(&tx, b.mac, d.mac, 0, 0, 0, 0x0800, b"unicast@0", &counters).unwrap();
+
+    // B opens both through the production ingress with ONE replay map. Both
+    // are (src=d.mac, epoch=0, counter=0); only the class bit separates them.
+    let g = b.agent.with_datapath(|e, sa, _b| {
+        pipeline::ingress(
+            e,
+            sa,
+            &b.boots,
+            &b.mac_to_thumb,
+            &mut b.replay,
+            &counters,
+            b.mac,
+            &group_wire,
+            3_000,
+        )
+    });
+    assert_eq!(g.expect("group frame opens").payload, b"group@0");
+    let u = b.agent.with_datapath(|e, sa, _b| {
+        pipeline::ingress(
+            e,
+            sa,
+            &b.boots,
+            &b.mac_to_thumb,
+            &mut b.replay,
+            &counters,
+            b.mac,
+            &uni_wire,
+            3_001,
+        )
+    });
+    assert_eq!(
+        u.expect("unicast frame opens despite the same (src, epoch, counter)")
+            .payload,
+        b"unicast@0"
+    );
+    assert_eq!(
+        counters.replay_dropped.load(Ordering::Relaxed),
+        0,
+        "no spurious replay across frame classes"
+    );
 }
 
 fn state(members: Vec<MemberView>, now_ms: u64, generation: u64) -> AgentState {

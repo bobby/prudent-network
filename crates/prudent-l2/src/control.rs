@@ -380,8 +380,12 @@ fn handle_init(
         }
         // Not the addressed responder / simultaneous-init yield — benign.
         Ok(None) => ControlOutcome::NotForMe,
+        // The signature already verified above, so this is a KEM/AEAD
+        // handshake failure, not a spoofed identity — count it distinctly.
         Err(_) => {
-            counters.ctrl_auth_failed.fetch_add(1, Ordering::Relaxed);
+            counters
+                .pairwise_crypto_failed
+                .fetch_add(1, Ordering::Relaxed);
             ControlOutcome::Dropped
         }
     }
@@ -426,8 +430,12 @@ fn handle_resp(
         // No in-flight init for this peer — a resp for an exchange we did not
         // initiate (every node sees every resp on a broadcast substrate).
         Err(L2ShimError::PairwiseState(_)) => ControlOutcome::NotForMe,
+        // Signature verified above; this is a KEM/AEAD decapsulation
+        // failure, not a spoofed identity.
         Err(_) => {
-            counters.ctrl_auth_failed.fetch_add(1, Ordering::Relaxed);
+            counters
+                .pairwise_crypto_failed
+                .fetch_add(1, Ordering::Relaxed);
             ControlOutcome::Dropped
         }
     }

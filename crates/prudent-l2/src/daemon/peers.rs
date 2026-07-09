@@ -100,11 +100,27 @@ pub enum PeersError {
 }
 
 /// Load + validate a peers file from disk.
+///
+/// The L7 byte cap is enforced *during* the read via a bounded reader
+/// (`take`), never after: a mis-pointed `peers_file` (a symlink to a huge
+/// file, or a device/fifo) must not be slurped fully into memory before the
+/// cap is consulted. At most [`MAX_PEERS_FILE_BYTES`] + 1 bytes are read.
 pub fn load_peers(path: &Path) -> Result<LoadedPeers, PeersError> {
-    let text = std::fs::read_to_string(path).map_err(|source| PeersError::Io {
+    use std::io::Read;
+    let io_err = |source| PeersError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
+    };
+    let file = std::fs::File::open(path).map_err(io_err)?;
+    let mut buf = Vec::new();
+    file.take(MAX_PEERS_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(io_err)?;
+    if buf.len() > MAX_PEERS_FILE_BYTES {
+        return Err(PeersError::TooLarge(buf.len()));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| PeersError::Parse(format!("peers file is not valid UTF-8: {e}")))?;
     parse_peers_str(&text)
 }
 

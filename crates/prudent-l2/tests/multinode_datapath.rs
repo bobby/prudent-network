@@ -290,7 +290,7 @@ struct RxState {
     epoch: GroupEpochManager,
     boots: BTreeMap<MacAddr, [u8; 8]>,
     mac_to_thumb: BTreeMap<MacAddr, PubkeyThumbprint>,
-    replay: BTreeMap<(MacAddr, u16), ReplayWindow>,
+    replay: BTreeMap<(MacAddr, u16, bool), ReplayWindow>,
 }
 
 /// Drive one inbound frame through the production ingress path
