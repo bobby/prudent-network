@@ -38,16 +38,35 @@ use prudent_admission::agents::l2_shim::keys::group_traffic_key;
 use prudent_admission::agents::l2_shim::L2ShimAgent;
 use prudent_core::clock::Clock;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_core::l2::MacAddr;
+use prudent_core::l2::{MacAddr, L2_ETHERTYPE_CTRL};
 
+use crate::control::{apply_control_frame, ControlLearn, ControlOutcome, MemberDirectory};
 use crate::counters::L2Counters;
 use crate::device::L2Device;
 use crate::frame::codec::FLAG_GROUP_KEYED;
+use crate::frame::control::{decode_control_frame, CTRL_PREFIX_LEN, MAX_CONTROL_ENVELOPE};
 use crate::pipeline::{self, BROADCAST_MAC};
 use crate::replay::ReplayWindow;
 
 /// Read buffer size — a full Ethernet frame plus slack.
 const READ_BUF: usize = 65_535;
+
+/// The substrate TAP's MTU must accept a full control frame: a hybrid-signed
+/// `PairwiseResp` (two 1120-byte KEM ciphertexts + a ~2.5 KiB ML-DSA-44
+/// signature) is ~5 KiB — far over the 1500-byte client data MTU. The daemon
+/// writes these to the substrate TAP, which the OS bridges into `bat0` where
+/// batman-adv fragments them onto the physical medium (the fragmentation the
+/// config comment anticipates). Sized to the frame codec's cap so any valid
+/// control frame fits (mirrors the mesh "control frames exceed MTU" lesson,
+/// resolved there by moving control off the QUIC datagram path).
+pub const SUBSTRATE_MTU: u16 = (CTRL_PREFIX_LEN + MAX_CONTROL_ENVELOPE) as u16;
+
+/// Pairwise-SA generation stamp for frame-driven establishment until the
+/// live admission generation drives it (the distributor-tick / admission
+/// follow-up). A constant is safe here: the generation only gates the
+/// proactive rekey sweep (`PairwiseSaManager::tick`), which the daemon does
+/// not yet run.
+const CONTROL_GENERATION: u64 = 1;
 
 /// Ingress lookup state the receive path needs beyond the key managers:
 /// per-sender boot nonces + the MAC→thumbprint directory (learned from the
@@ -62,6 +81,9 @@ pub struct IngressState {
     pub mac_to_thumb: BTreeMap<MacAddr, PubkeyThumbprint>,
     /// Per-`(src, epoch)` sliding replay windows.
     pub replay: BTreeMap<(MacAddr, u16), ReplayWindow>,
+    /// Per-sender last accepted boot-nonce `issued_at_ms` (the control
+    /// plane's anti-replay state; fed to [`ControlLearn`]).
+    pub last_boot: BTreeMap<PubkeyThumbprint, u64>,
 }
 
 /// Whether a destination MAC is group-addressed (broadcast, or any
@@ -160,13 +182,23 @@ pub async fn egress_loop<B, S>(
     }
 }
 
-/// Ingress: substrate (sealed) → bridge (plaintext). See module docs.
+/// Ingress: substrate → bridge. Splits on the Ethernet ethertype:
+///
+/// - **CONTROL** ([`L2_ETHERTYPE_CTRL`], 0x88B6): verify + apply via
+///   [`apply_control_frame`] against the member `dir` (learn boot nonces,
+///   install epoch DEKs, answer a pairwise init). A
+///   [`ControlOutcome::Reply`] (a signed pairwise resp) is written straight
+///   back to the substrate.
+/// - **DATA**: open via [`pipeline::ingress`] and re-inject the plaintext on
+///   the client bridge (unchanged).
 #[allow(clippy::too_many_arguments)]
 pub async fn ingress_loop<S, B>(
     substrate: Arc<S>,
     bridge: Arc<B>,
     agent: Arc<L2ShimAgent>,
     mut state: IngressState,
+    dir: Arc<MemberDirectory>,
+    authorized_distributor: PubkeyThumbprint,
     clock: Arc<dyn Clock>,
     counters: Arc<L2Counters>,
     my_mac: MacAddr,
@@ -189,8 +221,48 @@ pub async fn ingress_loop<S, B>(
             }
         };
         let now = clock.now_ms();
-        // The pipeline selects the key from the agent's managers + the
-        // supplied lookup state, opens, and bumps per-reason drop counters.
+        let frame = &buf[..n];
+
+        // Control-frame branch: verify against the directory + drive the
+        // control-plane state machines.
+        if frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) == L2_ETHERTYPE_CTRL {
+            let cf = match decode_control_frame(frame) {
+                Ok(cf) => cf,
+                Err(_) => {
+                    counters.ctrl_decode_failed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let outcome = apply_control_frame(
+                &agent,
+                &dir,
+                ControlLearn {
+                    boots: &mut state.boots,
+                    mac_to_thumb: &mut state.mac_to_thumb,
+                    last_boot_issued: &mut state.last_boot,
+                },
+                &authorized_distributor,
+                &counters,
+                my_mac,
+                cf.tag,
+                cf.envelope,
+                now,
+                CONTROL_GENERATION,
+            );
+            if let ControlOutcome::Reply(reply) = outcome {
+                if let Err(e) = substrate.write_frame(&reply).await {
+                    counters
+                        .substrate_write_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(error = %e, "substrate write of pairwise resp failed");
+                }
+            }
+            continue;
+        }
+
+        // Data-frame branch: the pipeline selects the key from the agent's
+        // managers + the learned lookup state, opens, and bumps per-reason
+        // drop counters.
         let delivered = agent.with_datapath(|epoch, sa, _boot| {
             pipeline::ingress(
                 epoch,
@@ -200,7 +272,7 @@ pub async fn ingress_loop<S, B>(
                 &mut state.replay,
                 &counters,
                 my_mac,
-                &buf[..n],
+                frame,
                 now,
             )
         });
@@ -264,11 +336,16 @@ mod tests {
         // Ingress must know this sender's boot nonce to derive the group key.
         let mut ingress_state = IngressState::default();
         ingress_state.boots.insert(my_mac, boot);
+        // This round-trip carries only DATA frames, so an empty directory +
+        // placeholder distributor exercise the data branch of the split.
+        let dir = Arc::new(MemberDirectory::new());
         let ing = tokio::spawn(ingress_loop(
             s_r,
             bo_w,
             agent.clone(),
             ingress_state,
+            dir,
+            PubkeyThumbprint([0u8; 32]),
             clock,
             counters.clone(),
             my_mac,
@@ -344,6 +421,141 @@ mod tests {
         assert_eq!(counters.frames_sealed.load(Ordering::Relaxed), 0);
         let _ = sd_tx.send(());
         let _ = eg.await;
+    }
+
+    /// The ingress loop's ethertype split: a peer's boot-nonce control frame
+    /// is verified + learned, and a peer's pairwise init is answered with a
+    /// resp written back onto the substrate — both observable over the
+    /// in-memory device without a kernel.
+    #[tokio::test]
+    async fn ingress_dispatches_control_frames() {
+        use std::collections::HashSet;
+
+        use prudent_admission::agents::common::AgentState;
+        use prudent_core::l2::{
+            CTRL_TAG_BOOT_NONCE, CTRL_TAG_PAIRWISE_INIT, CTRL_TAG_PAIRWISE_RESP,
+        };
+
+        use crate::control::local_mac_from_thumbprint;
+        use crate::frame::control::{decode_control_frame, encode_control_frame};
+
+        fn empty_state(now_ms: u64, generation: u64) -> AgentState {
+            AgentState::new_synthetic(Vec::new(), now_ms, HashSet::new(), generation).unwrap()
+        }
+
+        let group = [0x11; 16];
+        // Node B is the daemon under test; node A is a directory peer.
+        let (b_ks, b_sks) = derive_keyset_from_seed([0xB0; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_thumb = b_ks.thumbprint();
+        let b_mac = local_mac_from_thumbprint(&b_thumb);
+        let b_agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new(group, b_mac, false),
+                &b_kb,
+                b_sks,
+                Box::new(ChaCha20Rng::from_seed([0xBB; 32])),
+            )
+            .unwrap(),
+        );
+
+        let (a_ks, a_sks) = derive_keyset_from_seed([0xA0; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let a_thumb = a_ks.thumbprint();
+        let a_mac = local_mac_from_thumbprint(&a_thumb);
+        let a_agent = L2ShimAgent::new(
+            L2ShimAgentConfig::new(group, a_mac, false),
+            &a_kb,
+            a_sks,
+            Box::new(ChaCha20Rng::from_seed([0xAA; 32])),
+        )
+        .unwrap();
+
+        let mut dir = MemberDirectory::new();
+        dir.insert(a_kb.clone()).unwrap();
+        dir.insert(b_kb.clone()).unwrap();
+        let dir = Arc::new(dir);
+
+        let counters = Arc::new(L2Counters::new());
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+
+        // Substrate: the loop holds `s_in`; the test drives/reads `s_ext`.
+        // Control frames are ~5 KiB, so the substrate uses SUBSTRATE_MTU.
+        let (s_ext, s_in) = MemoryL2Device::pair_with_mtu(b_mac, b_mac, SUBSTRATE_MTU as usize);
+        let (bo_w, _bo_r) = MemoryL2Device::pair(b_mac, b_mac);
+
+        let mut istate = IngressState::default();
+        istate
+            .boots
+            .insert(b_mac, b_agent.with_datapath(|_e, _s, bt| *bt));
+        istate.mac_to_thumb.insert(b_mac, b_thumb);
+
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let ing = tokio::spawn(ingress_loop(
+            s_in,
+            bo_w,
+            b_agent.clone(),
+            istate,
+            dir,
+            b_thumb, // authorized_distributor (no epoch frames in this test)
+            clock,
+            counters.clone(),
+            b_mac,
+            sd_tx.subscribe(),
+        ));
+
+        // 1. A announces its boot nonce → B verifies + learns it.
+        let a_boot_env = a_agent
+            .apply(&empty_state(1_700_000_000_000, 1))
+            .unwrap()
+            .boot_nonce_announcement
+            .unwrap();
+        let mut boot_frame = Vec::new();
+        encode_control_frame(
+            BROADCAST_MAC,
+            a_mac,
+            CTRL_TAG_BOOT_NONCE,
+            &a_boot_env,
+            &mut boot_frame,
+        )
+        .unwrap();
+        s_ext.write_frame(&boot_frame).await.unwrap();
+        for _ in 0..100 {
+            if counters.boot_nonce_learned.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
+
+        // 2. A initiates a pairwise SA → B answers with a resp on the substrate.
+        let init_env = a_agent
+            .initiate_pairwise(b_thumb, 1_700_000_000_100, 1)
+            .unwrap();
+        let mut init_frame = Vec::new();
+        encode_control_frame(
+            b_mac,
+            a_mac,
+            CTRL_TAG_PAIRWISE_INIT,
+            &init_env,
+            &mut init_frame,
+        )
+        .unwrap();
+        s_ext.write_frame(&init_frame).await.unwrap();
+
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(5), s_ext.read_frame(&mut buf))
+            .await
+            .expect("resp write-back timed out")
+            .expect("read resp");
+        let cf = decode_control_frame(&buf[..n]).unwrap();
+        assert_eq!(cf.tag, CTRL_TAG_PAIRWISE_RESP);
+        assert_eq!(cf.dst, a_mac, "resp is addressed back to the initiator");
+        assert_eq!(counters.pairwise_resp_emitted.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.pairwise_established.load(Ordering::Relaxed), 1);
+
+        let _ = sd_tx.send(());
+        let _ = ing.await;
     }
 
     /// Privileged smoke test for the `spawn_datapath` device-open path:

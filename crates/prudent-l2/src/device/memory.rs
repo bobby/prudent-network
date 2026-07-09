@@ -26,22 +26,30 @@ pub struct MemoryL2Device {
 }
 
 impl MemoryL2Device {
-    /// Create two crossed devices with the given MACs. A frame written
-    /// on `a` is read on `b` and vice versa.
+    /// Create two crossed devices with the given MACs at [`MEMORY_MTU`]. A
+    /// frame written on `a` is read on `b` and vice versa.
     pub fn pair(mac_a: MacAddr, mac_b: MacAddr) -> (Arc<Self>, Arc<Self>) {
+        Self::pair_with_mtu(mac_a, mac_b, MEMORY_MTU)
+    }
+
+    /// Like [`pair`](Self::pair) but with an explicit MTU — control frames
+    /// (a hybrid-signed `PairwiseResp` is ~5 KiB) exceed the 1500 data MTU,
+    /// so the substrate side uses a larger one (batman-adv fragments it
+    /// downstream on hardware).
+    pub fn pair_with_mtu(mac_a: MacAddr, mac_b: MacAddr, mtu: usize) -> (Arc<Self>, Arc<Self>) {
         let (tx_a, rx_b) = mpsc::unbounded_channel();
         let (tx_b, rx_a) = mpsc::unbounded_channel();
         let a = Arc::new(Self {
             mac: mac_a,
             tx: tx_a,
             rx: Mutex::new(rx_a),
-            mtu: MEMORY_MTU,
+            mtu,
         });
         let b = Arc::new(Self {
             mac: mac_b,
             tx: tx_b,
             rx: Mutex::new(rx_b),
-            mtu: MEMORY_MTU,
+            mtu,
         });
         (a, b)
     }

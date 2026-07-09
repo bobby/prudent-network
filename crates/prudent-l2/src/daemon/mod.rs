@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod datapath;
+pub mod peers;
 pub mod signals;
 pub mod stats;
 
@@ -61,6 +62,8 @@ pub enum DaemonError {
     /// only — the meshd precedent (no silent fallback).
     #[error("substrate `{0:?}` needs a kernel TAP, only supported on Linux/macOS")]
     UnsupportedPlatform(SubstrateKind),
+    #[error("load peers file: {0}")]
+    Peers(#[from] peers::PeersError),
 }
 
 /// Load + validate a config file from disk.
@@ -87,6 +90,12 @@ pub fn check_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
         return Err(DaemonError::KeysDirMissing(
             cfg.keys_dir.display().to_string(),
         ));
+    }
+    // If a peers file is configured, fully parse it now so a malformed
+    // membership source (bad hex, wrong key length, two distributors) is
+    // caught at `check-config` time, not at first frame on the bench.
+    if let Some(pf) = &cfg.peers_file {
+        peers::load_peers(pf)?;
     }
     Ok(cfg)
 }
@@ -228,39 +237,69 @@ fn spawn_datapath(
         .as_deref()
         .expect("validate() requires substrate_iface for non-disabled substrate");
     let mtu = cfg.mtu();
+    // The substrate carries sealed data frames AND large control frames
+    // (a `PairwiseResp` is ~5 KiB); size it to fit either, batman-adv
+    // fragments downstream (see `datapath::SUBSTRATE_MTU`).
+    let substrate_mtu = mtu.saturating_add(64).max(datapath::SUBSTRATE_MTU);
     let bridge = Arc::new(
         KernelL2Device::open(bridge_name, my_mac, mtu).map_err(|source| DaemonError::Device {
             iface: bridge_name.to_string(),
             source,
         })?,
     );
-    let substrate = Arc::new(KernelL2Device::open(substrate_name, my_mac, mtu).map_err(
-        |source| DaemonError::Device {
-            iface: substrate_name.to_string(),
-            source,
-        },
-    )?);
+    let substrate = Arc::new(
+        KernelL2Device::open(substrate_name, my_mac, substrate_mtu).map_err(|source| {
+            DaemonError::Device {
+                iface: substrate_name.to_string(),
+                source,
+            }
+        })?,
+    );
     tracing::info!(
         bridge = bridge_name,
         substrate = substrate_name,
         mac = %format_mac(&my_mac),
-        mtu,
+        bridge_mtu = mtu,
+        substrate_mtu,
         distributor = cfg.distributor,
         "prudent-l2 datapath TAPs opened"
     );
 
-    // 4. Seed the ingress lookup state with this node's own boot nonce +
-    //    directory entry. Peer entries are learned from the control plane
-    //    (epoch-envelope + boot-nonce frames) — not yet wired, so
-    //    cross-node group traffic can't be opened until that lands. Seeding
-    //    self keeps the node able to open its own frames (and matches the
-    //    round-trip datapath test).
+    // 4. Load the member directory (the bench membership source). The
+    //    control plane verifies every inbound control frame against it; the
+    //    authorized distributor defaults to this node when unspecified (a
+    //    self-distributor deployment). Without a peers file the directory is
+    //    empty and all peers' control frames drop as unknown senders.
+    let (directory, authorized_distributor) = match &cfg.peers_file {
+        Some(pf) => {
+            let loaded = peers::load_peers(pf)?;
+            let dist = loaded.authorized_distributor.unwrap_or(thumb);
+            tracing::info!(
+                peers = loaded.count,
+                self_is_distributor = (dist == thumb),
+                "loaded peer directory"
+            );
+            (Arc::new(loaded.directory), dist)
+        }
+        None => {
+            tracing::warn!(
+                "no peers_file configured — control-frame verification will drop all peers \
+                 (self only); set peers_file to admit members"
+            );
+            (Arc::new(crate::control::MemberDirectory::new()), thumb)
+        }
+    };
+
+    // 5. Seed the ingress lookup state with this node's own boot nonce +
+    //    directory entry. Peer entries are learned at runtime from verified
+    //    boot-nonce / epoch control frames. Seeding self keeps the node able
+    //    to open its own frames (and matches the round-trip datapath test).
     let own_boot = agent.with_datapath(|_e, _s, b| *b);
     let mut istate = IngressState::default();
     istate.boots.insert(my_mac, own_boot);
     istate.mac_to_thumb.insert(my_mac, thumb);
 
-    // 5. Spawn both loops under the shutdown broadcast + a real clock.
+    // 6. Spawn both loops under the shutdown broadcast + a real clock.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let eg = tokio::spawn(egress_loop(
         Arc::clone(&bridge),
@@ -275,6 +314,8 @@ fn spawn_datapath(
         bridge,
         agent,
         istate,
+        directory,
+        authorized_distributor,
         clock,
         Arc::clone(counters),
         my_mac,

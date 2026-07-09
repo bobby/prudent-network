@@ -64,6 +64,12 @@ pub struct DaemonConfig {
     /// fragmentation; the airtime cost is measured at Gate V5.
     #[serde(default)]
     pub mtu: Option<u16>,
+    /// Optional static peers file (TOML) providing the member directory the
+    /// control plane verifies control frames against (ADR-0084 §3). The
+    /// bench membership source until the live admission feed lands; if
+    /// absent, every peer's control frame is dropped as an unknown sender.
+    #[serde(default)]
+    pub peers_file: Option<PathBuf>,
     /// UDS path for the stats surface.
     #[serde(default = "default_stats_socket")]
     pub stats_socket: PathBuf,
@@ -107,6 +113,9 @@ impl DaemonConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         check_path(&self.keys_dir, "keys_dir")?;
         check_path(&self.stats_socket, "stats_socket")?;
+        if let Some(pf) = &self.peers_file {
+            check_path(pf, "peers_file")?;
+        }
         check_iface(&self.bridge_iface, "bridge_iface")?;
         check_iface(&self.substrate_iface, "substrate_iface")?;
         // Both TAP names are load-bearing once a kernel device is opened;
@@ -231,6 +240,7 @@ mod tests {
             bridge_iface: None,
             substrate_iface: None,
             mtu: None,
+            peers_file: None,
             stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
             metrics_listen: None,
         };
