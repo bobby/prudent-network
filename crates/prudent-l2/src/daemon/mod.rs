@@ -187,7 +187,8 @@ fn spawn_datapath(
     use rand_chacha::ChaCha20Rng;
     use zeroize::Zeroize as _;
 
-    use self::datapath::{egress_loop, ingress_loop, local_mac_from_thumbprint, IngressState};
+    use self::datapath::{egress_loop, ingress_loop, IngressState};
+    use crate::control::local_mac_from_thumbprint;
     use crate::device::KernelL2Device;
 
     // 1. Load the four-key L15 identity and derive the originator MAC.

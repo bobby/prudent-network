@@ -28,6 +28,7 @@
 //! Nothing here draws internal randomness or reads the wall clock —
 //! entropy and time flow in from the control-plane agent (L18/L26).
 
+pub mod control;
 pub mod counters;
 pub mod device;
 pub mod error;

@@ -70,23 +70,6 @@ fn is_group_dst(dst: MacAddr) -> bool {
     dst == BROADCAST_MAC || (dst.0[0] & 0x01) != 0
 }
 
-/// Derive this node's stable originator MAC from its pubkey thumbprint.
-///
-/// The MAC is directory-bound to the L15 identity (ADR-0084 §3):
-/// batman-adv routes on originator MACs, resolved back to the VC-bound
-/// keys, so the MAC must be a deterministic function of the identity —
-/// never randomly generated. The first six thumbprint bytes are taken and
-/// the first octet is forced to a **locally-administered unicast** address
-/// (set bit `0x02`, clear the I/G multicast bit `0x01`) so it never
-/// collides with an OUI-assigned burned-in address and is never mistaken
-/// for a group address by [`is_group_dst`].
-pub(crate) fn local_mac_from_thumbprint(tp: &PubkeyThumbprint) -> MacAddr {
-    let b = tp.as_bytes();
-    let mut mac = [b[0], b[1], b[2], b[3], b[4], b[5]];
-    mac[0] = (mac[0] | 0x02) & 0xfe;
-    MacAddr(mac)
-}
-
 /// Egress: bridge (plaintext) → substrate (sealed). See module docs.
 pub async fn egress_loop<B, S>(
     bridge: Arc<B>,
@@ -245,27 +228,6 @@ mod tests {
 
     use crate::device::memory::MemoryL2Device;
 
-    /// The derived originator MAC is a deterministic function of the
-    /// thumbprint, locally-administered (bit 0x02 set), and unicast (the
-    /// I/G multicast bit 0x01 clear) — so it is never treated as a group
-    /// destination and never collides with a burned-in OUI address.
-    #[test]
-    fn local_mac_is_deterministic_locally_administered_unicast() {
-        // A thumbprint whose first octet has both target bits the "wrong"
-        // way (0x02 clear, 0x01 set) exercises the force to LAA + unicast.
-        let mut raw = [0x11u8; 32];
-        raw[0] = 0x01; // I/G set, LAA clear
-        let tp = PubkeyThumbprint(raw);
-        let mac = local_mac_from_thumbprint(&tp);
-        assert_eq!(mac.0[0] & 0x02, 0x02, "locally-administered bit set");
-        assert_eq!(mac.0[0] & 0x01, 0x00, "unicast (I/G clear)");
-        assert!(!is_group_dst(mac), "must not be a group destination");
-        // Deterministic + drawn from the thumbprint tail.
-        assert_eq!(local_mac_from_thumbprint(&tp), mac);
-        assert_eq!(&mac.0[1..], &raw[1..6]);
-        assert_eq!(mac.0[0], 0x02);
-    }
-
     /// A group frame egressed by a node round-trips back through its own
     /// ingress: seal on egress → substrate → open on ingress → the exact
     /// plaintext Ethernet frame is re-injected on the bridge. Exercises
@@ -402,6 +364,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires CAP_NET_ADMIN to open TAPs"]
     async fn two_taps_open_with_identity_mac_and_loop_cancels() {
+        use crate::control::local_mac_from_thumbprint;
         use crate::device::KernelL2Device;
 
         let (ks, sks) = derive_keyset_from_seed([0x9C; 32]);
