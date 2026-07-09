@@ -75,6 +75,9 @@ pub struct L2Counters {
     pub pairwise_resp_emitted: AtomicU64,
     /// Pairwise SAs established (either side reached the Established state).
     pub pairwise_established: AtomicU64,
+    /// Pairwise inits emitted (initiator opened an exchange for a unicast
+    /// destination that had no established SA).
+    pub pairwise_init_sent: AtomicU64,
 }
 
 impl L2Counters {
@@ -181,6 +184,10 @@ impl L2Counters {
         );
         row!(pairwise_resp_emitted, "pairwise responses emitted");
         row!(pairwise_established, "pairwise SAs established");
+        row!(
+            pairwise_init_sent,
+            "pairwise inits emitted for a unicast destination without an SA"
+        );
         s
     }
 }
@@ -198,12 +205,13 @@ mod tests {
         assert!(text.contains("production_l2_replay_dropped_total 0"));
         assert!(text.contains("production_l2_ctrl_auth_failed_total 0"));
         assert!(text.contains("production_l2_pairwise_established_total 0"));
-        // 28 counters × 3 lines (HELP/TYPE/value).
+        assert!(text.contains("production_l2_pairwise_init_sent_total 0"));
+        // 29 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            28
+            29
         );
     }
 }

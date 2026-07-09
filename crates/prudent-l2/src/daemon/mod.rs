@@ -310,7 +310,9 @@ fn spawn_datapath(
         Arc::clone(&bridge),
         Arc::clone(&substrate),
         Arc::clone(&agent),
+        Arc::clone(&directory),
         Arc::clone(counters),
+        Arc::clone(&clock),
         my_mac,
         shutdown_tx.subscribe(),
     ));

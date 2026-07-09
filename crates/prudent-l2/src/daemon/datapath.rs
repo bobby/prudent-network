@@ -24,10 +24,11 @@
 //! loop continues; only a fatal device **read** error — or shutdown —
 //! tears a loop down.
 //!
-//! Still deferred: **proactive** pairwise establishment. The ingress path
-//! answers a peer's `PairwiseInit`, but nothing yet *initiates* one, so
-//! unicast egress remains a counted `no_sa_dropped` drop until an
-//! egress-triggered initiation lands.
+//! Unicast egress is fully wired: [`egress_loop`] resolves the destination
+//! MAC to an admitted member, seals under its pairwise SA if established, or
+//! else fires a rate-limited `PairwiseInit` and drops the frame until the SA
+//! is up (the app retransmits). A destination that is not an admitted member
+//! is a counted `no_sa_dropped` drop.
 //!
 //! [`KernelL2Device`]: crate::device::KernelL2Device
 
@@ -48,7 +49,9 @@ use prudent_core::capability::ScopeSet;
 use prudent_core::clock::Clock;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint};
-use prudent_core::l2::{MacAddr, CTRL_TAG_BOOT_NONCE, CTRL_TAG_GROUP_EPOCH, L2_ETHERTYPE_CTRL};
+use prudent_core::l2::{
+    MacAddr, CTRL_TAG_BOOT_NONCE, CTRL_TAG_GROUP_EPOCH, CTRL_TAG_PAIRWISE_INIT, L2_ETHERTYPE_CTRL,
+};
 
 use crate::control::{
     apply_control_frame, local_mac_from_thumbprint, ControlLearn, ControlOutcome, MemberDirectory,
@@ -82,6 +85,11 @@ pub const SUBSTRATE_MTU: u16 = (CTRL_PREFIX_LEN + MAX_CONTROL_ENVELOPE) as u16;
 /// not yet run.
 const CONTROL_GENERATION: u64 = 1;
 
+/// Minimum interval between re-initiating a pairwise exchange to the same
+/// peer, so a burst of unicast frames to a not-yet-established peer emits one
+/// init per window (handling a lost init/resp) rather than one per frame.
+const PAIRWISE_INIT_MIN_INTERVAL_MS: u64 = 5_000;
+
 /// Ingress lookup state the receive path needs beyond the key managers:
 /// per-sender boot nonces + the MAC→thumbprint directory (learned from the
 /// control plane) and the per-`(src, epoch)` replay windows. In the
@@ -107,11 +115,14 @@ fn is_group_dst(dst: MacAddr) -> bool {
 }
 
 /// Egress: bridge (plaintext) → substrate (sealed). See module docs.
+#[allow(clippy::too_many_arguments)]
 pub async fn egress_loop<B, S>(
     bridge: Arc<B>,
     substrate: Arc<S>,
     agent: Arc<L2ShimAgent>,
+    dir: Arc<MemberDirectory>,
     counters: Arc<L2Counters>,
+    clock: Arc<dyn Clock>,
     my_mac: MacAddr,
     mut shutdown: broadcast::Receiver<()>,
 ) where
@@ -122,6 +133,10 @@ pub async fn egress_loop<B, S>(
     // Per-epoch monotonic AEAD counter (per-key nonce space, WireGuard-
     // style) for this node's own group traffic.
     let mut group_counter: BTreeMap<u16, u64> = BTreeMap::new();
+    // Per-peer monotonic counter for this node's unicast traffic + the last
+    // time we initiated an exchange to that peer (init rate-limit).
+    let mut unicast_counter: BTreeMap<PubkeyThumbprint, u64> = BTreeMap::new();
+    let mut last_init: BTreeMap<PubkeyThumbprint, u64> = BTreeMap::new();
     loop {
         let n = tokio::select! {
             biased;
@@ -143,9 +158,81 @@ pub async fn egress_loop<B, S>(
         let payload = frame[14..].to_vec();
 
         if !is_group_dst(dst) {
-            // Unicast needs a pairwise SA (frame-driven establishment,
-            // control plane) — deferred; count + drop.
-            counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
+            // Unicast: resolve the destination to an admitted member, seal
+            // under its pairwise SA if established, else initiate an exchange
+            // (rate-limited) and drop until the SA is up.
+            let peer = match dir.thumb_for_mac(&dst) {
+                Some(t) => t,
+                None => {
+                    // Not an admitted member — no key material to reach it.
+                    counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+            let tx = agent.with_datapath(|_e, sa, _b| sa.session_keys(&peer).map(|k| k.tx.clone()));
+            match tx {
+                Some(key) => {
+                    let counter = {
+                        let c = unicast_counter.entry(peer).or_insert(0);
+                        let v = *c;
+                        *c = c.wrapping_add(1);
+                        v
+                    };
+                    // Pairwise frames carry epoch 0 + no group flag.
+                    match pipeline::egress_seal(
+                        &key,
+                        dst,
+                        my_mac,
+                        0,
+                        counter,
+                        0,
+                        inner_ethertype,
+                        &payload,
+                        &counters,
+                    ) {
+                        Ok(sealed) => {
+                            if let Err(e) = substrate.write_frame(&sealed).await {
+                                counters
+                                    .substrate_write_failed
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(error = %e, "substrate write failed; dropping unicast frame");
+                            }
+                        }
+                        Err(_) => {
+                            counters
+                                .counter_wrap_refused
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                None => {
+                    // No SA yet — emit a rate-limited init to `peer`, drop
+                    // this frame (the app retransmits once the SA is up).
+                    let now = clock.now_ms();
+                    let due = last_init
+                        .get(&peer)
+                        .is_none_or(|t| now.saturating_sub(*t) >= PAIRWISE_INIT_MIN_INTERVAL_MS);
+                    if due {
+                        match agent.initiate_pairwise(peer, now, CONTROL_GENERATION) {
+                            Ok(init_env) => {
+                                emit_control(
+                                    &substrate,
+                                    dst,
+                                    my_mac,
+                                    CTRL_TAG_PAIRWISE_INIT,
+                                    &init_env,
+                                    &counters,
+                                )
+                                .await;
+                                last_init.insert(peer, now);
+                                counters.pairwise_init_sent.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(e) => tracing::warn!(error = %e, "pairwise initiate failed"),
+                        }
+                    }
+                    counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             continue;
         }
 
@@ -493,11 +580,16 @@ mod tests {
         let (bo_w, bo_r) = MemoryL2Device::pair(my_mac, my_mac);
 
         let (sd_tx, _) = broadcast::channel::<()>(4);
+        // Group traffic only — an empty directory + real clock suffice.
+        let eg_dir = Arc::new(MemberDirectory::new());
+        let eg_clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
         let eg = tokio::spawn(egress_loop(
             bi_r,
             s_w,
             agent.clone(),
+            eg_dir,
             counters.clone(),
+            eg_clock,
             my_mac,
             sd_tx.subscribe(),
         ));
@@ -544,41 +636,52 @@ mod tests {
         let _ = ing.await;
     }
 
-    /// Unicast egress is a counted drop until pairwise establishment lands.
+    /// Build a plaintext unicast Ethernet frame `dst ‖ src ‖ ethertype ‖ p`.
+    fn plaintext_unicast(dst: MacAddr, src: MacAddr, p: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&dst.0);
+        f.extend_from_slice(&src.0);
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(p);
+        f
+    }
+
+    /// Unicast to a destination that is not an admitted member is a counted
+    /// drop with no init emitted (no key material to reach it).
     #[tokio::test]
-    async fn unicast_egress_is_counted_pending_establishment() {
+    async fn unicast_egress_unknown_dst_dropped() {
         let my_mac = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
-        let peer = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
+        let stranger = MacAddr([0x02, 0x00, 0x00, 0x00, 0x00, 0x03]);
         let (ks, sks) = derive_keyset_from_seed([0x7B; 32]);
         let kb: KeySetBytes = (&ks).into();
-        let cfg = L2ShimAgentConfig::new([0x00; 16], my_mac, true);
         let agent = Arc::new(
-            L2ShimAgent::new(cfg, &kb, sks, Box::new(ChaCha20Rng::from_seed([0xB2; 32])))
-                .expect("agent"),
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new([0x00; 16], my_mac, true),
+                &kb,
+                sks,
+                Box::new(ChaCha20Rng::from_seed([0xB2; 32])),
+            )
+            .expect("agent"),
         );
         let counters = Arc::new(L2Counters::new());
-
         let (bi_w, bi_r) = MemoryL2Device::pair(my_mac, my_mac);
         let (s_w, _s_r) = MemoryL2Device::pair(my_mac, my_mac);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_000));
         let (sd_tx, _) = broadcast::channel::<()>(4);
         let eg = tokio::spawn(egress_loop(
             bi_r,
             s_w,
             agent,
+            Arc::new(MemberDirectory::new()), // empty — stranger unknown
             counters.clone(),
+            clock,
             my_mac,
             sd_tx.subscribe(),
         ));
 
-        // Unicast dst (I/G bit clear) → no SA yet → counted drop.
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&peer.0);
-        frame.extend_from_slice(&my_mac.0);
-        frame.extend_from_slice(&0x0800u16.to_be_bytes());
-        frame.extend_from_slice(b"unicast");
-        bi_w.write_frame(&frame).await.unwrap();
-
-        // Give the loop a beat to process, then assert the drop counter.
+        bi_w.write_frame(&plaintext_unicast(stranger, my_mac, b"x"))
+            .await
+            .unwrap();
         for _ in 0..50 {
             if counters.no_sa_dropped.load(Ordering::Relaxed) == 1 {
                 break;
@@ -586,7 +689,192 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(counters.no_sa_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.pairwise_init_sent.load(Ordering::Relaxed), 0);
         assert_eq!(counters.frames_sealed.load(Ordering::Relaxed), 0);
+        let _ = sd_tx.send(());
+        let _ = eg.await;
+    }
+
+    /// Unicast to an admitted peer with no SA emits a `PairwiseInit` (framed
+    /// to the peer's MAC) and drops the frame; a burst is rate-limited to one
+    /// init per window.
+    #[tokio::test]
+    async fn unicast_egress_initiates_then_rate_limits() {
+        use crate::control::local_mac_from_thumbprint;
+        use crate::frame::control::decode_control_frame;
+
+        let (a_ks, a_sks) = derive_keyset_from_seed([0xA7; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let a_mac = local_mac_from_thumbprint(&a_ks.thumbprint());
+        let agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new([0x00; 16], a_mac, false),
+                &a_kb,
+                a_sks,
+                Box::new(ChaCha20Rng::from_seed([0x7A; 32])),
+            )
+            .expect("agent"),
+        );
+        // Peer B is admitted (in the directory) but has no SA yet.
+        let (b_ks, _) = derive_keyset_from_seed([0xB7; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_mac = local_mac_from_thumbprint(&b_ks.thumbprint());
+        let mut dir = MemberDirectory::new();
+        dir.insert(b_kb).unwrap();
+
+        let counters = Arc::new(L2Counters::new());
+        let (bi_w, bi_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let (s_w, s_r) = MemoryL2Device::pair_with_mtu(a_mac, a_mac, SUBSTRATE_MTU as usize);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(2_000)); // fixed → both frames in one rate window
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let eg = tokio::spawn(egress_loop(
+            bi_r,
+            s_w,
+            agent,
+            Arc::new(dir),
+            counters.clone(),
+            clock,
+            a_mac,
+            sd_tx.subscribe(),
+        ));
+
+        // Two unicast frames to B within one rate window.
+        bi_w.write_frame(&plaintext_unicast(b_mac, a_mac, b"one"))
+            .await
+            .unwrap();
+        bi_w.write_frame(&plaintext_unicast(b_mac, a_mac, b"two"))
+            .await
+            .unwrap();
+
+        // Exactly one init frame comes out, addressed to B.
+        let mut buf = vec![0u8; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(2), s_r.read_frame(&mut buf))
+            .await
+            .expect("init timed out")
+            .expect("read");
+        let cf = decode_control_frame(&buf[..n]).unwrap();
+        assert_eq!(cf.tag, CTRL_TAG_PAIRWISE_INIT);
+        assert_eq!(cf.dst, b_mac, "init framed to the peer's MAC");
+        assert_eq!(cf.src, a_mac);
+        for _ in 0..50 {
+            if counters.no_sa_dropped.load(Ordering::Relaxed) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            counters.no_sa_dropped.load(Ordering::Relaxed),
+            2,
+            "both dropped"
+        );
+        assert_eq!(
+            counters.pairwise_init_sent.load(Ordering::Relaxed),
+            1,
+            "second frame within the window did not re-initiate"
+        );
+        assert_eq!(counters.frames_sealed.load(Ordering::Relaxed), 0);
+        let _ = sd_tx.send(());
+        let _ = eg.await;
+    }
+
+    /// Once a pairwise SA is established, unicast egress seals the frame (a
+    /// DATA frame, not a control frame) under the tx session key, and the
+    /// peer opens it.
+    #[tokio::test]
+    async fn unicast_egress_seals_when_sa_established() {
+        use crate::control::local_mac_from_thumbprint;
+        use crate::frame::codec::decode_data_frame;
+        use prudent_core::codec::cose::HybridEnvelope44;
+        use prudent_core::crypto::hybrid_kem::hybrid_public_key;
+        use prudent_core::l2::{PairwiseInit, PairwiseResp};
+
+        // A (initiator) + B (responder); establish A→B SA via the agent
+        // handshake methods so A holds an Established SA to B.
+        let (a_ks, a_sks) = derive_keyset_from_seed([0xA8; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let a_mac = local_mac_from_thumbprint(&a_ks.thumbprint());
+        let a_agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new([0x00; 16], a_mac, false),
+                &a_kb,
+                a_sks,
+                Box::new(ChaCha20Rng::from_seed([0x18; 32])),
+            )
+            .expect("agent"),
+        );
+        let (b_ks, b_sks) = derive_keyset_from_seed([0xB8; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_thumb = b_ks.thumbprint();
+        let b_mac = local_mac_from_thumbprint(&b_thumb);
+        let b_agent = L2ShimAgent::new(
+            L2ShimAgentConfig::new([0x00; 16], b_mac, false),
+            &b_kb,
+            b_sks,
+            Box::new(ChaCha20Rng::from_seed([0x28; 32])),
+        )
+        .expect("agent");
+
+        // Handshake: A init → B handle_init → resp → A handle_resp.
+        let init_env = a_agent.initiate_pairwise(b_thumb, 1_000, 1).unwrap();
+        let init =
+            PairwiseInit::decode_from_envelope(&HybridEnvelope44::decode(&init_env).unwrap())
+                .unwrap();
+        let a_static = hybrid_public_key(&a_kb.x25519, &a_kb.mlkem);
+        let resp_env = b_agent
+            .handle_pairwise_init(&init, &a_static, 1_100, 1)
+            .unwrap()
+            .unwrap();
+        let resp =
+            PairwiseResp::decode_from_envelope(&HybridEnvelope44::decode(&resp_env).unwrap())
+                .unwrap();
+        a_agent.handle_pairwise_resp(b_thumb, &resp, 1_200).unwrap();
+
+        let mut dir = MemberDirectory::new();
+        dir.insert(b_kb).unwrap();
+
+        let counters = Arc::new(L2Counters::new());
+        let (bi_w, bi_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let (s_w, s_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(2_000));
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let eg = tokio::spawn(egress_loop(
+            bi_r,
+            s_w,
+            a_agent,
+            Arc::new(dir),
+            counters.clone(),
+            clock,
+            a_mac,
+            sd_tx.subscribe(),
+        ));
+
+        bi_w.write_frame(&plaintext_unicast(b_mac, a_mac, b"unicast payload"))
+            .await
+            .unwrap();
+
+        // A DATA frame (not control) emerges, sealed under the SA.
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(2), s_r.read_frame(&mut buf))
+            .await
+            .expect("sealed frame timed out")
+            .expect("read");
+        let f = decode_data_frame(&buf[..n]).expect("a data frame, not control");
+        assert_eq!(f.dst, b_mac);
+        assert_eq!(f.src, a_mac);
+        assert!(!f.header.is_group_keyed(), "pairwise frame");
+        assert_eq!(counters.frames_sealed.load(Ordering::Relaxed), 1);
+
+        // B opens it with its rx session key (proof the tx key is right).
+        let b_rx = b_agent
+            .with_datapath(|_e, sa, _b| sa.session_keys(&a_ks.thumbprint()).map(|k| k.rx.clone()))
+            .expect("B holds the SA");
+        let mut replay = ReplayWindow::new();
+        match crate::recv::open_and_accept(&b_rx, &f, &mut replay) {
+            crate::recv::ReceiveOutcome::Delivered { payload, .. } => {
+                assert_eq!(payload, b"unicast payload")
+            }
+            other => panic!("B failed to open the unicast frame: {other:?}"),
+        }
         let _ = sd_tx.send(());
         let _ = eg.await;
     }
@@ -863,11 +1151,14 @@ mod tests {
         // must cancel it cleanly (the join completes) — the cancellation-
         // safety check MemoryL2Device can't give.
         let (sd_tx, _) = broadcast::channel::<()>(4);
+        let eg_clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_000));
         let eg = tokio::spawn(egress_loop(
             Arc::clone(&bridge),
             Arc::clone(&substrate),
             Arc::clone(&agent),
+            Arc::new(MemberDirectory::new()),
             Arc::clone(&counters),
+            eg_clock,
             my_mac,
             sd_tx.subscribe(),
         ));
