@@ -108,6 +108,12 @@ impl MemberDirectory {
         self.by_mac.get(mac).copied()
     }
 
+    /// Iterate `(thumbprint, keyset)` for every member — the distributor's
+    /// emit tick projects this into the admission member set it applies.
+    pub fn iter(&self) -> impl Iterator<Item = (&PubkeyThumbprint, &KeySetBytes)> {
+        self.by_thumb.iter()
+    }
+
     pub fn len(&self) -> usize {
         self.by_thumb.len()
     }

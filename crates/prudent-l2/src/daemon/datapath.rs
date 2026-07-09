@@ -10,18 +10,24 @@
 //!   [`crate::pipeline::ingress`], and re-inject the recovered plaintext on
 //!   the client bridge.
 //!
-//! Both are generic over [`L2Device`] so the same code runs over the
+//! The [`ingress_loop`] additionally splits control frames (ethertype
+//! 0x88B6) off to [`crate::control::apply_control_frame`], and the
+//! [`control_tick_loop`] periodically emits this node's boot-nonce
+//! announcement (and, on the distributor, group-epoch envelopes) onto the
+//! substrate — the control plane that lets cross-node group traffic
+//! decrypt.
+//!
+//! All three are generic over [`L2Device`] so the same code runs over the
 //! in-memory device (tests, this module) and the real [`KernelL2Device`]
 //! the daemon opens. Robustness (mirroring the meshd forwarder): a
 //! per-frame drop or write failure bumps its dedicated counter and the
 //! loop continues; only a fatal device **read** error — or shutdown —
 //! tears a loop down.
 //!
-//! Scope: this is the **data path**. Unicast egress needs a pairwise SA
-//! (frame-driven establishment) and cross-node group traffic needs the
-//! control plane (epoch-envelope apply + boot-nonce learning) — both land
-//! in the control-plane wiring. Here, unicast egress is a counted drop and
-//! ingress lookup state is supplied by the caller.
+//! Still deferred: **proactive** pairwise establishment. The ingress path
+//! answers a peer's `PairwiseInit`, but nothing yet *initiates* one, so
+//! unicast egress remains a counted `no_sa_dropped` drop until an
+//! egress-triggered initiation lands.
 //!
 //! [`KernelL2Device`]: crate::device::KernelL2Device
 
@@ -30,21 +36,29 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::broadcast;
 use zeroize::Zeroizing;
 
+use prudent_admission::agents::common::{AgentState, MemberView};
 use prudent_admission::agents::l2_shim::keys::group_traffic_key;
-use prudent_admission::agents::l2_shim::L2ShimAgent;
+use prudent_admission::agents::l2_shim::{L2ShimAgent, L2_SCOPE};
+use prudent_core::capability::ScopeSet;
 use prudent_core::clock::Clock;
-use prudent_core::identity::PubkeyThumbprint;
-use prudent_core::l2::{MacAddr, L2_ETHERTYPE_CTRL};
+use prudent_core::credentials::{DidUri, StatusListRef};
+use prudent_core::identity::{KeySetBytes, PubkeyThumbprint};
+use prudent_core::l2::{MacAddr, CTRL_TAG_BOOT_NONCE, CTRL_TAG_GROUP_EPOCH, L2_ETHERTYPE_CTRL};
 
-use crate::control::{apply_control_frame, ControlLearn, ControlOutcome, MemberDirectory};
+use crate::control::{
+    apply_control_frame, local_mac_from_thumbprint, ControlLearn, ControlOutcome, MemberDirectory,
+};
 use crate::counters::L2Counters;
 use crate::device::L2Device;
 use crate::frame::codec::FLAG_GROUP_KEYED;
-use crate::frame::control::{decode_control_frame, CTRL_PREFIX_LEN, MAX_CONTROL_ENVELOPE};
+use crate::frame::control::{
+    decode_control_frame, encode_control_frame, CTRL_PREFIX_LEN, MAX_CONTROL_ENVELOPE,
+};
 use crate::pipeline::{self, BROADCAST_MAC};
 use crate::replay::ReplayWindow;
 
@@ -281,6 +295,160 @@ pub async fn ingress_loop<S, B>(
                 counters.bridge_write_failed.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, "bridge write failed; dropping opened frame");
             }
+        }
+    }
+}
+
+/// Synthesize an admission [`MemberView`] from a peer's four-pubkey keyset.
+///
+/// The **bench** membership source (the static peers file) has no real VCs,
+/// so this fabricates the `MemberView` the distributor's [`L2ShimAgent::apply`]
+/// consumes. Only `subject_keys`, `subject_pubkey_thumbprint`, and the
+/// `mesh.l2e2e` scope are load-bearing in the emit path — `vc_id`, `issuer`,
+/// `valid_until`, and `status_list_ref` are ignored filler here and become
+/// real when the live admission feed replaces this. (`valid_until = u64::MAX`
+/// so no temporal cull ever drops a peer.)
+fn synthetic_member_view(thumb: PubkeyThumbprint, keys: KeySetBytes) -> MemberView {
+    let mut vc_id = [0u8; 16];
+    vc_id.copy_from_slice(&thumb.as_bytes()[..16]);
+    MemberView {
+        vc_id,
+        issuer: DidUri::new("did:web:prudent-l2.invalid").expect("static did parses"),
+        subject_pubkey_thumbprint: thumb,
+        subject_keys: keys,
+        capabilities: ScopeSet::from_strings(vec![L2_SCOPE.to_string()])
+            .expect("static mesh.l2e2e scope"),
+        valid_until: u64::MAX,
+        status_list_ref: StatusListRef::new("https://prudent-l2.invalid/status/0.cbor", 0)
+            .expect("static status ref"),
+    }
+}
+
+/// Project the member directory into the emit tick's admission member set,
+/// excluding `own_thumb` (self needs no group-epoch envelope of its own).
+pub(crate) fn member_set_from_directory(
+    dir: &MemberDirectory,
+    own_thumb: &PubkeyThumbprint,
+) -> Vec<MemberView> {
+    dir.iter()
+        .filter(|(t, _)| *t != own_thumb)
+        .map(|(t, k)| synthetic_member_view(*t, k.clone()))
+        .collect()
+}
+
+/// Frame + write one control envelope to the substrate, counting failures.
+async fn emit_control<S: L2Device>(
+    substrate: &Arc<S>,
+    dst: MacAddr,
+    src: MacAddr,
+    tag: u8,
+    envelope: &[u8],
+    counters: &L2Counters,
+) {
+    let mut frame = Vec::new();
+    if encode_control_frame(dst, src, tag, envelope, &mut frame).is_err() {
+        // An over-cap envelope is a construction bug, not attacker input.
+        counters.ctrl_decode_failed.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Err(e) = substrate.write_frame(&frame).await {
+        counters
+            .substrate_write_failed
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(error = %e, tag, "substrate write of control frame failed");
+    }
+}
+
+/// The control-plane **emit** tick (every node runs one). On each interval
+/// (first tick fires immediately):
+///
+/// 1. run [`L2ShimAgent::apply`] over the (static, bench) member set —
+///    emits this node's boot-nonce announcement on the first tick, and (if
+///    this node is the distributor) group-epoch envelopes on a membership
+///    change;
+/// 2. **cache** the boot announcement + epoch envelopes;
+/// 3. re-broadcast the cache: the boot to broadcast, each epoch envelope
+///    unicast to its recipient's derived MAC.
+///
+/// The periodic re-broadcast is how late joiners converge on a batman-adv
+/// broadcast domain with no peer-up signal. The cost is benign counter
+/// noise on already-synced nodes: a re-broadcast boot bumps
+/// `ctrl_replay_dropped` (non-monotonic `issued_at`) and a re-broadcast
+/// epoch bumps `epoch_stale_dropped` (non-increasing `(generation, epoch)`).
+/// Targeted replay (the mesh ADR-0083 PeerUp pattern) is the future
+/// optimization; batman-adv gives us no membership event to hang it on.
+#[allow(clippy::too_many_arguments)]
+pub async fn control_tick_loop<S>(
+    substrate: Arc<S>,
+    agent: Arc<L2ShimAgent>,
+    members: Arc<Vec<MemberView>>,
+    my_mac: MacAddr,
+    counters: Arc<L2Counters>,
+    clock: Arc<dyn Clock>,
+    interval: Duration,
+    mut shutdown: broadcast::Receiver<()>,
+) where
+    S: L2Device,
+{
+    let revoked = Arc::new(std::collections::HashSet::new());
+    let mut cached_boot: Option<Vec<u8>> = None;
+    let mut cached_epochs: Vec<(MacAddr, Vec<u8>)> = Vec::new();
+    let mut ticker = tokio::time::interval(interval);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            _ = ticker.tick() => {}
+        }
+        let now = clock.now_ms();
+        let state = AgentState {
+            members: Arc::clone(&members),
+            now_ms: now,
+            revoked_thumbprints: Arc::clone(&revoked),
+            generation: CONTROL_GENERATION,
+        };
+        match agent.apply(&state) {
+            Ok(out) => {
+                if let Some(boot) = out.boot_nonce_announcement {
+                    cached_boot = Some(boot);
+                }
+                if !out.envelopes.is_empty() {
+                    cached_epochs = out
+                        .envelopes
+                        .into_iter()
+                        .map(|(recipient, bytes)| (local_mac_from_thumbprint(&recipient), bytes))
+                        .collect();
+                }
+                counters
+                    .sa_teardown
+                    .fetch_add(out.teardowns.len() as u64, Ordering::Relaxed);
+                counters
+                    .epoch_bump_suppressed
+                    .store(out.suppressed_bumps, Ordering::Relaxed);
+            }
+            Err(e) => tracing::warn!(error = %e, "control tick apply failed"),
+        }
+        if let Some(boot) = &cached_boot {
+            emit_control(
+                &substrate,
+                BROADCAST_MAC,
+                my_mac,
+                CTRL_TAG_BOOT_NONCE,
+                boot,
+                &counters,
+            )
+            .await;
+        }
+        for (mac, env) in &cached_epochs {
+            emit_control(
+                &substrate,
+                *mac,
+                my_mac,
+                CTRL_TAG_GROUP_EPOCH,
+                env,
+                &counters,
+            )
+            .await;
         }
     }
 }
@@ -556,6 +724,92 @@ mod tests {
 
         let _ = sd_tx.send(());
         let _ = ing.await;
+    }
+
+    /// The emit tick: a distributor with one member emits its boot-nonce
+    /// announcement (broadcast) + a group-epoch envelope (unicast to the
+    /// member's derived MAC) onto the substrate — observable over the
+    /// in-memory device.
+    #[tokio::test]
+    async fn control_tick_emits_boot_and_epoch() {
+        use crate::control::local_mac_from_thumbprint;
+        use crate::frame::control::decode_control_frame;
+
+        let group = [0x22; 16];
+        // D = distributor.
+        let (d_ks, d_sks) = derive_keyset_from_seed([0xD0; 32]);
+        let d_kb: KeySetBytes = (&d_ks).into();
+        let d_thumb = d_ks.thumbprint();
+        let d_mac = local_mac_from_thumbprint(&d_thumb);
+        let d_agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new(group, d_mac, true),
+                &d_kb,
+                d_sks,
+                Box::new(ChaCha20Rng::from_seed([0xDD; 32])),
+            )
+            .unwrap(),
+        );
+
+        // B = a member (epoch recipient).
+        let (b_ks, _) = derive_keyset_from_seed([0xB5; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_thumb = b_ks.thumbprint();
+        let b_mac = local_mac_from_thumbprint(&b_thumb);
+        let members = Arc::new(vec![synthetic_member_view(b_thumb, b_kb)]);
+
+        let counters = Arc::new(L2Counters::new());
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
+        // Substrate: the tick holds `s_in`; the test reads `s_ext`.
+        let (s_ext, s_in) = MemoryL2Device::pair_with_mtu(d_mac, d_mac, SUBSTRATE_MTU as usize);
+
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let tick = tokio::spawn(control_tick_loop(
+            s_in,
+            d_agent,
+            members,
+            d_mac,
+            counters.clone(),
+            clock,
+            Duration::from_millis(50),
+            sd_tx.subscribe(),
+        ));
+
+        // The first interval tick fires immediately; collect the emitted
+        // frames and require both a boot (broadcast) and an epoch (to B).
+        let mut saw_boot = false;
+        let mut saw_epoch = false;
+        let mut buf = vec![0u8; 8192];
+        for _ in 0..6 {
+            let n = match tokio::time::timeout(Duration::from_secs(2), s_ext.read_frame(&mut buf))
+                .await
+            {
+                Ok(Ok(n)) => n,
+                _ => break,
+            };
+            let cf = decode_control_frame(&buf[..n]).unwrap();
+            match cf.tag {
+                CTRL_TAG_BOOT_NONCE => {
+                    assert_eq!(cf.dst, BROADCAST_MAC, "boot is broadcast");
+                    assert_eq!(cf.src, d_mac);
+                    saw_boot = true;
+                }
+                CTRL_TAG_GROUP_EPOCH => {
+                    assert_eq!(cf.dst, b_mac, "epoch envelope unicast to the recipient MAC");
+                    assert_eq!(cf.src, d_mac);
+                    saw_epoch = true;
+                }
+                other => panic!("unexpected control tag {other:#x}"),
+            }
+            if saw_boot && saw_epoch {
+                break;
+            }
+        }
+        assert!(saw_boot, "distributor emits its boot announcement");
+        assert!(saw_epoch, "distributor emits an epoch envelope to B");
+
+        let _ = sd_tx.send(());
+        let _ = tick.await;
     }
 
     /// Privileged smoke test for the `spawn_datapath` device-open path:

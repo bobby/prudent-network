@@ -196,7 +196,9 @@ fn spawn_datapath(
     use rand_chacha::ChaCha20Rng;
     use zeroize::Zeroize as _;
 
-    use self::datapath::{egress_loop, ingress_loop, IngressState};
+    use self::datapath::{
+        control_tick_loop, egress_loop, ingress_loop, member_set_from_directory, IngressState,
+    };
     use crate::control::local_mac_from_thumbprint;
     use crate::device::KernelL2Device;
 
@@ -299,7 +301,10 @@ fn spawn_datapath(
     istate.boots.insert(my_mac, own_boot);
     istate.mac_to_thumb.insert(my_mac, thumb);
 
-    // 6. Spawn both loops under the shutdown broadcast + a real clock.
+    // 6. Project the directory into the emit tick's member set (skip self).
+    let members = Arc::new(member_set_from_directory(&directory, &thumb));
+
+    // 7. Spawn the three loops under the shutdown broadcast + a real clock.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let eg = tokio::spawn(egress_loop(
         Arc::clone(&bridge),
@@ -307,6 +312,16 @@ fn spawn_datapath(
         Arc::clone(&agent),
         Arc::clone(counters),
         my_mac,
+        shutdown_tx.subscribe(),
+    ));
+    let ctl = tokio::spawn(control_tick_loop(
+        Arc::clone(&substrate),
+        Arc::clone(&agent),
+        members,
+        my_mac,
+        Arc::clone(counters),
+        Arc::clone(&clock),
+        cfg.control_interval(),
         shutdown_tx.subscribe(),
     ));
     let ing = tokio::spawn(ingress_loop(
@@ -321,7 +336,7 @@ fn spawn_datapath(
         my_mac,
         shutdown_tx.subscribe(),
     ));
-    Ok(vec![eg, ing])
+    Ok(vec![eg, ctl, ing])
 }
 
 /// Non-Linux/macOS stub: there is no kernel L2 device, so refuse to start

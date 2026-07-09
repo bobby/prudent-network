@@ -70,6 +70,12 @@ pub struct DaemonConfig {
     /// absent, every peer's control frame is dropped as an unknown sender.
     #[serde(default)]
     pub peers_file: Option<PathBuf>,
+    /// Control-plane emit interval in seconds (the boot-nonce + epoch
+    /// re-broadcast cadence). Default 15 s. Every tick re-broadcasts the
+    /// cached boot announcement + epoch envelopes so late joiners converge
+    /// on a broadcast substrate with no peer-up signal.
+    #[serde(default)]
+    pub control_interval_secs: Option<u64>,
     /// UDS path for the stats surface.
     #[serde(default = "default_stats_socket")]
     pub stats_socket: PathBuf,
@@ -143,6 +149,12 @@ impl DaemonConfig {
     /// The configured TAP MTU, defaulting to 1500 when unset.
     pub fn mtu(&self) -> u16 {
         self.mtu.unwrap_or(1500)
+    }
+
+    /// The control-plane emit interval, defaulting to 15 s (floored at 1 s
+    /// so a mis-set `0` cannot spin the emit loop).
+    pub fn control_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.control_interval_secs.unwrap_or(15).max(1))
     }
 
     /// The 16-byte group id decoded from `group_id_hex`.
@@ -241,6 +253,7 @@ mod tests {
             substrate_iface: None,
             mtu: None,
             peers_file: None,
+            control_interval_secs: None,
             stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
             metrics_listen: None,
         };
