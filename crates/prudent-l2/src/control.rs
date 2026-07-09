@@ -241,11 +241,16 @@ fn apply_boot_nonce(
         counters.ctrl_mac_mismatch.fetch_add(1, Ordering::Relaxed);
         return ControlOutcome::Dropped;
     }
-    // Per-sender monotonicity: strictly-greater issued_at only. A replayed
-    // or reordered announcement is dropped so a key-flip drop storm can't be
-    // induced (boot_nonce.rs module note).
+    // Per-sender monotonicity. An exact re-broadcast (`== last`) is a benign
+    // refresh — the distributor's periodic replay — and is neither learned
+    // again nor counted. A strictly-older `issued_at` is a genuine
+    // replay/reorder and is dropped + counted so a key-flip drop storm can't
+    // be induced (boot_nonce.rs module note).
     if let Some(last) = learn.last_boot_issued.get(&sender) {
-        if msg.issued_at_ms <= *last {
+        if msg.issued_at_ms == *last {
+            return ControlOutcome::NotForMe;
+        }
+        if msg.issued_at_ms < *last {
             counters.ctrl_replay_dropped.fetch_add(1, Ordering::Relaxed);
             return ControlOutcome::Dropped;
         }
@@ -295,7 +300,9 @@ fn apply_epoch(
             counters.epoch_installed.fetch_add(1, Ordering::Relaxed);
             ControlOutcome::Consumed
         }
-        Ok(EpochApplyOutcome::NotForMe) => ControlOutcome::NotForMe,
+        // Not for us, or a benign re-broadcast of the epoch we already
+        // hold — neither is a failure on a broadcast substrate.
+        Ok(EpochApplyOutcome::NotForMe | EpochApplyOutcome::Duplicate) => ControlOutcome::NotForMe,
         Ok(EpochApplyOutcome::Stale) => {
             counters.epoch_stale_dropped.fetch_add(1, Ordering::Relaxed);
             ControlOutcome::Dropped
@@ -641,10 +648,12 @@ mod tests {
         assert!(boots.is_empty());
     }
 
-    /// A replayed (non-monotonic) announcement is dropped after the first
-    /// is learned.
+    /// An exact re-broadcast (same `issued_at`) of an already-learned
+    /// announcement is a benign refresh: `NotForMe`, not re-learned, and NOT
+    /// counted as a replay drop (the distributor's periodic replay must not
+    /// tick the drop counter on synced nodes).
     #[test]
-    fn boot_nonce_replay_rejected() {
+    fn boot_nonce_exact_rebroadcast_is_benign() {
         let group = [0x04; 16];
         let a = node(0x3A, group, false);
         let b = node(0x3B, group, false);
@@ -658,7 +667,7 @@ mod tests {
 
         let counters = L2Counters::new();
         let (mut boots, mut m2t, mut last) = learn_maps();
-        for expected in [ControlOutcome::Consumed, ControlOutcome::Dropped] {
+        for expected in [ControlOutcome::Consumed, ControlOutcome::NotForMe] {
             let outcome = apply_control_frame(
                 &b.agent,
                 &dir,
@@ -678,7 +687,87 @@ mod tests {
             assert_eq!(outcome, expected);
         }
         assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.ctrl_replay_dropped.load(Ordering::Relaxed), 0);
+    }
+
+    /// A strictly-older announcement (a genuine replay / reorder) IS dropped
+    /// and counted, after a newer one was learned.
+    #[test]
+    fn boot_nonce_strictly_older_is_replay_dropped() {
+        use prudent_core::crypto::hybrid::sign_hybrid_44;
+        use prudent_core::l2::{boot_nonce_signing_input, BootNonceAnnouncement};
+
+        let group = [0x05; 16];
+        let a = node(0x3C, group, false);
+        let b = node(0x3D, group, false);
+        let dir = dir_of(&[&a, &b]);
+        // Learn A at issued_at = 5_000.
+        let env = a
+            .agent
+            .apply(&empty_state(5_000, 1))
+            .unwrap()
+            .boot_nonce_announcement
+            .unwrap();
+        let counters = L2Counters::new();
+        let (mut boots, mut m2t, mut last) = learn_maps();
+        assert_eq!(
+            apply_control_frame(
+                &b.agent,
+                &dir,
+                ControlLearn {
+                    boots: &mut boots,
+                    mac_to_thumb: &mut m2t,
+                    last_boot_issued: &mut last,
+                },
+                &a.thumb,
+                &counters,
+                b.mac,
+                CTRL_TAG_BOOT_NONCE,
+                &env,
+                5_000,
+                1,
+            ),
+            ControlOutcome::Consumed
+        );
+
+        // Manually sign an OLDER announcement from A (issued_at = 4_999).
+        // Re-derive A's secrets from its seed (the agent consumed the first).
+        let (_a_ks, a_sks) = derive_keyset_from_seed([0x3C; 32]);
+        let older = BootNonceAnnouncement {
+            sender_thumbprint: a.thumb.0,
+            src_mac: a.mac,
+            boot_nonce: [0xEE; 8],
+            issued_at_ms: 4_999,
+        };
+        let payload = older.encode_payload();
+        let sig = sign_hybrid_44(
+            &a_sks.ed25519,
+            &a_sks.mldsa,
+            &boot_nonce_signing_input(&payload),
+        );
+        let older_env = older.encode_to_envelope(sig).encode().unwrap();
+
+        assert_eq!(
+            apply_control_frame(
+                &b.agent,
+                &dir,
+                ControlLearn {
+                    boots: &mut boots,
+                    mac_to_thumb: &mut m2t,
+                    last_boot_issued: &mut last,
+                },
+                &a.thumb,
+                &counters,
+                b.mac,
+                CTRL_TAG_BOOT_NONCE,
+                &older_env,
+                5_000,
+                1,
+            ),
+            ControlOutcome::Dropped
+        );
         assert_eq!(counters.ctrl_replay_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
     }
 
     /// An unknown control tag is a dedicated drop.

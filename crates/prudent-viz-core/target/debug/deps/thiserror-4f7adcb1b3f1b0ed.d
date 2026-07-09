@@ -1,0 +1,14 @@
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/thiserror-4f7adcb1b3f1b0ed.d: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/aserror.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/display.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/var.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/private.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/thiserror-ecfdfa28ca287e8c/out/private.rs
+
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/libthiserror-4f7adcb1b3f1b0ed.rlib: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/aserror.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/display.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/var.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/private.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/thiserror-ecfdfa28ca287e8c/out/private.rs
+
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/libthiserror-4f7adcb1b3f1b0ed.rmeta: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/aserror.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/display.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/var.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/private.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/thiserror-ecfdfa28ca287e8c/out/private.rs
+
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/lib.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/aserror.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/display.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/var.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.18/src/private.rs:
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/thiserror-ecfdfa28ca287e8c/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/thiserror-ecfdfa28ca287e8c/out

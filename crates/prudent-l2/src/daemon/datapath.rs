@@ -39,7 +39,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use zeroize::Zeroizing;
 
 use prudent_admission::agents::common::{AgentState, MemberView};
@@ -89,6 +89,11 @@ const CONTROL_GENERATION: u64 = 1;
 /// peer, so a burst of unicast frames to a not-yet-established peer emits one
 /// init per window (handling a lost init/resp) rather than one per frame.
 const PAIRWISE_INIT_MIN_INTERVAL_MS: u64 = 5_000;
+
+/// Floor between control-plane emits (boot + epoch), so a burst of join
+/// signals — or the keepalive coinciding with a join — can't storm the wire.
+/// ADR-0083-style expedited-emission floor.
+const CONTROL_EMIT_FLOOR_MS: u64 = 1_000;
 
 /// Ingress lookup state the receive path needs beyond the key managers:
 /// per-sender boot nonces + the MAC→thumbprint directory (learned from the
@@ -305,6 +310,7 @@ pub async fn ingress_loop<S, B>(
     authorized_distributor: PubkeyThumbprint,
     clock: Arc<dyn Clock>,
     counters: Arc<L2Counters>,
+    peer_joined: Arc<Notify>,
     my_mac: MacAddr,
     mut shutdown: broadcast::Receiver<()>,
 ) where
@@ -337,6 +343,10 @@ pub async fn ingress_loop<S, B>(
                     continue;
                 }
             };
+            // A newly-learned peer (the boots map grows) is our join signal:
+            // wake the emit tick to replay our boot + epoch to the newcomer
+            // (ADR-0083-style targeted replay; batman-adv has no peer-up event).
+            let peers_before = state.boots.len();
             let outcome = apply_control_frame(
                 &agent,
                 &dir,
@@ -353,6 +363,9 @@ pub async fn ingress_loop<S, B>(
                 now,
                 CONTROL_GENERATION,
             );
+            if state.boots.len() > peers_before {
+                peer_joined.notify_one();
+            }
             if let ControlOutcome::Reply(reply) = outcome {
                 if let Err(e) = substrate.write_frame(&reply).await {
                     counters
@@ -460,13 +473,16 @@ async fn emit_control<S: L2Device>(
 /// 3. re-broadcast the cache: the boot to broadcast, each epoch envelope
 ///    unicast to its recipient's derived MAC.
 ///
-/// The periodic re-broadcast is how late joiners converge on a batman-adv
-/// broadcast domain with no peer-up signal. The cost is benign counter
-/// noise on already-synced nodes: a re-broadcast boot bumps
-/// `ctrl_replay_dropped` (non-monotonic `issued_at`) and a re-broadcast
-/// epoch bumps `epoch_stale_dropped` (non-increasing `(generation, epoch)`).
-/// Targeted replay (the mesh ADR-0083 PeerUp pattern) is the future
-/// optimization; batman-adv gives us no membership event to hang it on.
+/// **Targeted replay (ADR-0083 PeerUp analog).** batman-adv gives no
+/// peer-up event, but a peer's own boot announcement *is* the join signal:
+/// `ingress_loop` fires `peer_joined` when it learns a new peer, and this
+/// loop wakes on it to replay our state so the newcomer converges
+/// immediately. The periodic `interval` is then just a slow keepalive
+/// backstop. Emits are floored at `CONTROL_EMIT_FLOOR_MS` so a burst of
+/// joins can't storm the wire. Already-synced nodes classify these replays
+/// as benign duplicates (exact `issued_at` / `(generation, epoch)`), so they
+/// are **not** counted as drops (see `control::apply_boot_nonce` /
+/// `L2ShimAgent::apply_epoch_envelope`).
 #[allow(clippy::too_many_arguments)]
 pub async fn control_tick_loop<S>(
     substrate: Arc<S>,
@@ -476,6 +492,7 @@ pub async fn control_tick_loop<S>(
     counters: Arc<L2Counters>,
     clock: Arc<dyn Clock>,
     interval: Duration,
+    peer_joined: Arc<Notify>,
     mut shutdown: broadcast::Receiver<()>,
 ) where
     S: L2Device,
@@ -483,12 +500,14 @@ pub async fn control_tick_loop<S>(
     let revoked = Arc::new(std::collections::HashSet::new());
     let mut cached_boot: Option<Vec<u8>> = None;
     let mut cached_epochs: Vec<(MacAddr, Vec<u8>)> = Vec::new();
+    let mut last_emit_ms: Option<u64> = None;
     let mut ticker = tokio::time::interval(interval);
     loop {
         tokio::select! {
             biased;
             _ = shutdown.recv() => return,
             _ = ticker.tick() => {}
+            _ = peer_joined.notified() => {}
         }
         let now = clock.now_ms();
         let state = AgentState {
@@ -533,6 +552,11 @@ pub async fn control_tick_loop<S>(
             }
             Err(e) => tracing::warn!(error = %e, "control tick apply failed"),
         }
+        // Floor consecutive emits so a burst of join signals coalesces.
+        if last_emit_ms.is_some_and(|t| now.saturating_sub(t) < CONTROL_EMIT_FLOOR_MS) {
+            continue;
+        }
+        last_emit_ms = Some(now);
         if let Some(boot) = &cached_boot {
             emit_control(
                 &substrate,
@@ -626,6 +650,7 @@ mod tests {
             PubkeyThumbprint([0u8; 32]),
             clock,
             counters.clone(),
+            Arc::new(Notify::new()),
             my_mac,
             sd_tx.subscribe(),
         ));
@@ -965,6 +990,7 @@ mod tests {
         istate.mac_to_thumb.insert(b_mac, b_thumb);
 
         let (sd_tx, _) = broadcast::channel::<()>(4);
+        let peer_joined = Arc::new(Notify::new());
         let ing = tokio::spawn(ingress_loop(
             s_in,
             bo_w,
@@ -974,6 +1000,7 @@ mod tests {
             b_thumb, // authorized_distributor (no epoch frames in this test)
             clock,
             counters.clone(),
+            Arc::clone(&peer_joined),
             b_mac,
             sd_tx.subscribe(),
         ));
@@ -1001,6 +1028,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
+        // Learning a new peer fires the join signal (targeted-replay trigger).
+        tokio::time::timeout(Duration::from_secs(1), peer_joined.notified())
+            .await
+            .expect("learning a new peer notifies the emit tick");
 
         // 2. A initiates a pairwise SA → B answers with a resp on the substrate.
         let init_env = a_agent
@@ -1078,6 +1109,7 @@ mod tests {
             counters.clone(),
             clock,
             Duration::from_millis(50),
+            Arc::new(Notify::new()),
             sd_tx.subscribe(),
         ));
 
@@ -1113,6 +1145,16 @@ mod tests {
         }
         assert!(saw_boot, "distributor emits its boot announcement");
         assert!(saw_epoch, "distributor emits an epoch envelope to B");
+
+        // The 50 ms interval keeps firing, but under the FixedClock every
+        // wake is inside CONTROL_EMIT_FLOOR_MS of the first emit, so the floor
+        // suppresses re-emits — no third frame arrives.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), s_ext.read_frame(&mut buf))
+                .await
+                .is_err(),
+            "emits are floored: no re-broadcast within the floor window"
+        );
 
         let _ = sd_tx.send(());
         let _ = tick.await;

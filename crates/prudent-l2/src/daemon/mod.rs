@@ -330,7 +330,10 @@ fn spawn_datapath(
     let members = Arc::new(member_set_from_directory(&directory, &thumb));
 
     // 7. Spawn the three loops under the shutdown broadcast + a real clock.
+    //    `peer_joined` is the ingress→tick join signal for targeted replay:
+    //    when ingress learns a new peer, it wakes the emit tick.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let peer_joined = Arc::new(tokio::sync::Notify::new());
     let eg = tokio::spawn(egress_loop(
         Arc::clone(&bridge),
         Arc::clone(&substrate),
@@ -349,6 +352,7 @@ fn spawn_datapath(
         Arc::clone(counters),
         Arc::clone(&clock),
         cfg.control_interval(),
+        Arc::clone(&peer_joined),
         shutdown_tx.subscribe(),
     ));
     let ing = tokio::spawn(ingress_loop(
@@ -360,6 +364,7 @@ fn spawn_datapath(
         authorized_distributor,
         clock,
         Arc::clone(counters),
+        peer_joined,
         my_mac,
         shutdown_tx.subscribe(),
     ));

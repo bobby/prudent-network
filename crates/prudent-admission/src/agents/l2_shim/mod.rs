@@ -140,8 +140,12 @@ pub enum EpochApplyOutcome {
     /// The envelope was addressed to a different recipient — benign on a
     /// shared broadcast substrate where every node sees every envelope.
     NotForMe,
-    /// The DEK opened but its `(generation, epoch)` was not strictly
-    /// greater than local state (stale / already-applied).
+    /// The DEK opened and its `(generation, epoch)` exactly equals what we
+    /// already hold — a benign re-broadcast refresh (the distributor's
+    /// periodic replay), not a failure.
+    Duplicate,
+    /// The DEK opened but its `(generation, epoch)` was strictly older than
+    /// local state (genuinely stale).
     Stale,
 }
 
@@ -577,11 +581,20 @@ impl L2ShimAgent {
             &self.signing.mlkem,
         )?;
         let mut st = self.state.lock().expect("shim state poisoned");
+        let current = (
+            st.epoch_mgr.current_generation(),
+            st.epoch_mgr.current_epoch(),
+        );
         let installed = st
             .epoch_mgr
             .apply_epoch(env.generation, env.epoch, *dek, now_ms);
         Ok(if installed {
             EpochApplyOutcome::Installed
+        } else if (env.generation, env.epoch) == current {
+            // Exactly the epoch we already hold — a benign re-broadcast
+            // refresh, not a stale/older ordinal. Distinguished so the daemon
+            // doesn't count a periodic replay as a drop.
+            EpochApplyOutcome::Duplicate
         } else {
             EpochApplyOutcome::Stale
         })

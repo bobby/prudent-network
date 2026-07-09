@@ -70,10 +70,11 @@ pub struct DaemonConfig {
     /// absent, every peer's control frame is dropped as an unknown sender.
     #[serde(default)]
     pub peers_file: Option<PathBuf>,
-    /// Control-plane emit interval in seconds (the boot-nonce + epoch
-    /// re-broadcast cadence). Default 15 s. Every tick re-broadcasts the
-    /// cached boot announcement + epoch envelopes so late joiners converge
-    /// on a broadcast substrate with no peer-up signal.
+    /// Control-plane keepalive interval in seconds (the boot-nonce + epoch
+    /// re-broadcast backstop). Default 30 s. Fast convergence is handled by
+    /// join-triggered targeted replay (a new peer's boot announcement wakes
+    /// the emit tick); this periodic sweep is the slow backstop for a
+    /// broadcast substrate with no peer-up signal.
     #[serde(default)]
     pub control_interval_secs: Option<u64>,
     /// UDS path for the stats surface.
@@ -151,10 +152,13 @@ impl DaemonConfig {
         self.mtu.unwrap_or(1500)
     }
 
-    /// The control-plane emit interval, defaulting to 15 s (floored at 1 s
-    /// so a mis-set `0` cannot spin the emit loop).
+    /// The control-plane emit interval, defaulting to 30 s (floored at 1 s so
+    /// a mis-set `0` cannot spin the emit loop). This is a slow **keepalive**
+    /// backstop — join-triggered targeted replay (a new peer's boot
+    /// announcement wakes the emit tick) handles fast convergence, so the
+    /// periodic sweep can be infrequent.
     pub fn control_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(self.control_interval_secs.unwrap_or(15).max(1))
+        std::time::Duration::from_secs(self.control_interval_secs.unwrap_or(30).max(1))
     }
 
     /// The 16-byte group id decoded from `group_id_hex`.

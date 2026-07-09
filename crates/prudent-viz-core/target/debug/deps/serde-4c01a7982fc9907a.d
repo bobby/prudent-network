@@ -1,0 +1,14 @@
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/serde-4c01a7982fc9907a.d: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/serde-bef550a0656da6c1/out/private.rs
+
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/libserde-4c01a7982fc9907a.rlib: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/serde-bef550a0656da6c1/out/private.rs
+
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/deps/libserde-4c01a7982fc9907a.rmeta: /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs /Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs /Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/serde-bef550a0656da6c1/out/private.rs
+
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/lib.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/integer128.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/mod.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/de.rs:
+/Users/bobby/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.228/src/private/ser.rs:
+/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/serde-bef550a0656da6c1/out/private.rs:
+
+# env-dep:OUT_DIR=/Users/bobby/code/github/bobby/prudent/crates/prudent-viz-core/target/debug/build/serde-bef550a0656da6c1/out
