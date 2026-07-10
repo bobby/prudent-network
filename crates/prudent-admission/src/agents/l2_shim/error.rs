@@ -16,6 +16,15 @@ pub enum L2ShimError {
     #[error("pairwise exchange state error: {0}")]
     PairwiseState(&'static str),
 
+    /// A verified [`PairwiseInit`](prudent_core::l2::PairwiseInit) carried an
+    /// `issued_at_ms` strictly older than the last init accepted from that
+    /// initiator — a replay of a captured valid init (bounded rekey-DoS,
+    /// ADR-0084 §3). Distinct from [`PairwiseState`](Self::PairwiseState)
+    /// (benign not-for-us / simultaneous-init yield) so the caller can count
+    /// it as a replay drop rather than treat it as a benign no-op (L28).
+    #[error("pairwise init replay: issued_at not newer than last accepted")]
+    PairwiseInitReplay,
+
     /// The hybrid-KEM layer rejected an encapsulation / decapsulation.
     #[error("hybrid kem: {0}")]
     Kem(#[from] prudent_core::crypto::hybrid_kem::HybridKemError),

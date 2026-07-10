@@ -365,6 +365,86 @@ fn pairwise_established_then_unicast_decrypts() {
     assert_eq!(delivered.payload, b"blue force position");
 }
 
+/// Anti-replay at the dispatch boundary (ADR-0084 §3, L28): a first init
+/// from A establishes on B; a **replayed** init from A carrying a
+/// strictly-older `issued_at` is dropped and bumps the dedicated
+/// `pairwise_init_replay_dropped` counter — never `pairwise_crypto_failed`
+/// (a KEM fault) nor `ctrl_auth_failed` (a spoof). This is the bounded
+/// rekey-DoS gate closing at the boundary the daemon actually drives.
+#[test]
+fn pairwise_init_replay_bumps_dedicated_counter() {
+    let group = [0x77; 16];
+    let a = node(0xA0, group, false);
+    let mut b = node(0xB1, group, false);
+    let dir = directory(&[&a, &b]);
+    let counters = L2Counters::new();
+
+    // Helper: build A's init control frame stamped at `issued_at`, hand it to
+    // B, and return B's outcome.
+    let deliver_init = |b: &mut Node, issued_at: u64| -> ControlOutcome {
+        let init_env = a.agent.initiate_pairwise(b.thumb, issued_at, 1).unwrap();
+        let mut frame = Vec::new();
+        prudent_l2::frame::control::encode_control_frame(
+            b.mac,
+            a.mac,
+            CTRL_TAG_PAIRWISE_INIT,
+            &init_env,
+            &mut frame,
+        )
+        .unwrap();
+        let bf = decode_control_frame(&frame).unwrap();
+        let learn = ControlLearn {
+            boots: &mut b.boots,
+            mac_to_thumb: &mut b.mac_to_thumb,
+            last_boot_issued: &mut b.last_boot,
+        };
+        apply_control_frame(
+            &b.agent,
+            &dir,
+            learn,
+            &a.thumb,
+            &counters,
+            b.mac,
+            bf.tag,
+            bf.envelope,
+            issued_at + 100,
+            1,
+        )
+    };
+
+    // First init @2_000: accepted, a resp comes back.
+    match deliver_init(&mut b, 2_000) {
+        ControlOutcome::Reply(_) => {}
+        other => panic!("expected a resp reply, got {other:?}"),
+    }
+    assert_eq!(
+        counters
+            .pairwise_init_replay_dropped
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // Replayed init @1_500 (strictly older): dropped, dedicated counter++.
+    assert_eq!(deliver_init(&mut b, 1_500), ControlOutcome::Dropped);
+    assert_eq!(
+        counters
+            .pairwise_init_replay_dropped
+            .load(Ordering::Relaxed),
+        1,
+        "the replay bumps the dedicated counter"
+    );
+    assert_eq!(
+        counters.pairwise_crypto_failed.load(Ordering::Relaxed),
+        0,
+        "a replay is not a crypto fault"
+    );
+    assert_eq!(
+        counters.ctrl_auth_failed.load(Ordering::Relaxed),
+        0,
+        "a replay is not a spoof"
+    );
+}
+
 /// An epoch envelope from a distributor-configured but **unauthorized** node
 /// is rejected under the single-distributor rule, even though its keys are
 /// in the directory and its signature is valid.

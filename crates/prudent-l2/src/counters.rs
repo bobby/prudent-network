@@ -83,6 +83,15 @@ pub struct L2Counters {
     /// from `ctrl_auth_failed` (a signature/identity failure) so a KEM
     /// mismatch does not read as a spoofing attempt (L28).
     pub pairwise_crypto_failed: AtomicU64,
+    /// Pairwise inits dropped: the hybrid signature verified, but the
+    /// `issued_at_ms` was strictly older than the last init accepted from
+    /// that initiator — a replay of a captured valid init (ADR-0084 §3).
+    /// Distinct from `pairwise_crypto_failed` (a KEM/AEAD failure) and from
+    /// `ctrl_auth_failed` (a signature/identity failure) so a bounded
+    /// rekey-DoS replay reads as exactly that, not a spoof or a crypto fault
+    /// (L28). An exact-duplicate init (`== last`, e.g. a link-layer
+    /// broadcast dup) is a benign no-op and is *not* counted here.
+    pub pairwise_init_replay_dropped: AtomicU64,
     /// Group-epoch recipients skipped this tick: `subject_keys` did not
     /// form a valid hybrid-KEM public key, so no envelope could be sealed
     /// for them. A current-state gauge (stored, not accumulated): nonzero
@@ -205,6 +214,10 @@ impl L2Counters {
             "pairwise init/resp dropped: KEM/AEAD open failed after a valid signature"
         );
         row!(
+            pairwise_init_replay_dropped,
+            "pairwise inits dropped: issued_at older than the last accepted (replay)"
+        );
+        row!(
             ctrl_recipient_malformed,
             "group-epoch recipients skipped: subject_keys not a valid hybrid-KEM key"
         );
@@ -227,13 +240,14 @@ mod tests {
         assert!(text.contains("production_l2_pairwise_established_total 0"));
         assert!(text.contains("production_l2_pairwise_init_sent_total 0"));
         assert!(text.contains("production_l2_pairwise_crypto_failed_total 0"));
+        assert!(text.contains("production_l2_pairwise_init_replay_dropped_total 0"));
         assert!(text.contains("production_l2_ctrl_recipient_malformed_total 0"));
-        // 31 counters × 3 lines (HELP/TYPE/value).
+        // 32 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            31
+            32
         );
     }
 }
