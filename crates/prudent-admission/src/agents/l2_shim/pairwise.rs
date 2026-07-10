@@ -74,6 +74,13 @@ enum SaState {
 #[derive(Default)]
 pub struct PairwiseSaManager {
     sas: BTreeMap<PubkeyThumbprint, SaState>,
+    /// Per-initiator anti-replay watermark: the highest `issued_at_ms` of an
+    /// authentic [`PairwiseInit`] this node has accepted (as responder) from
+    /// that initiator (ADR-0084 §3). A later init must be strictly newer;
+    /// the watermark is monotonic and never cleared (a teardown/revocation
+    /// must not re-open the replay window). Mirrors the boot-nonce
+    /// `last_boot_issued` gate in `prudent-l2::control`.
+    last_init: BTreeMap<PubkeyThumbprint, u64>,
 }
 
 /// An SA the `tick` sweep flagged for action.
@@ -167,6 +174,32 @@ impl PairwiseSaManager {
         }
 
         let peer = PubkeyThumbprint(msg.initiator_thumbprint);
+
+        // Anti-replay (ADR-0084 §3, L9/L11). The caller has already verified
+        // the init's hybrid signature, so an init reaching here is authentic;
+        // an attacker's only lever is to *replay* a captured valid init,
+        // which would otherwise force a full re-establish (fresh KEM each
+        // time) — a bounded rekey-DoS. Require the `issued_at_ms` to be
+        // strictly newer than the last init accepted from this initiator.
+        // An exact duplicate (`== last`, e.g. a link-layer broadcast dup) is
+        // a benign no-op — reported as `PairwiseState` (→ no reply, no
+        // counter), never re-establishing. A strictly-older `issued_at` is a
+        // genuine replay/reorder, surfaced distinctly for a dedicated drop
+        // counter (L28). Mirrors `apply_boot_nonce`. The watermark is
+        // advanced here — before the tiebreak and the expensive KEM work —
+        // so a replay is rejected even when this init is yielded below.
+        if let Some(last) = self.last_init.get(&peer) {
+            if msg.issued_at_ms == *last {
+                return Err(L2ShimError::PairwiseState(
+                    "pairwise init duplicate (issued_at == last): benign, no re-establish",
+                ));
+            }
+            if msg.issued_at_ms < *last {
+                return Err(L2ShimError::PairwiseInitReplay);
+            }
+        }
+        self.last_init.insert(peer, msg.issued_at_ms);
+
         if matches!(self.sas.get(&peer), Some(SaState::InitSent { .. })) && my_thumb.0 < peer.0 {
             return Err(L2ShimError::PairwiseState(
                 "simultaneous init: lower thumbprint is initiator, yielding responder init",
@@ -581,5 +614,240 @@ mod tests {
         assert!(!init_mgr.is_established(&b_ks.thumbprint()));
 
         let _ = b_sks;
+    }
+
+    // ── Anti-replay (ADR-0084 §3, L9/L11) ──────────────────────────────
+    //
+    // A verified init is authentic; the only remaining lever is to replay a
+    // captured valid init, which without a freshness gate forces a full
+    // re-establish (fresh KEM each time) — a bounded rekey-DoS. The gate
+    // requires a strictly-newer `issued_at_ms` per initiator.
+
+    /// Responder side: A → B init at 2_000 accepted; a replayed init from A
+    /// carrying a strictly-older `issued_at` (1_500) is rejected distinctly
+    /// (`PairwiseInitReplay`), before any KEM work.
+    #[test]
+    fn handle_init_rejects_strictly_older_issued_at_as_replay() {
+        let (a_ks, _) = derive_keyset_from_seed([0x0A; 32]);
+        let (b_ks, _) = derive_keyset_from_seed([0x0B; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let (a_thumb, b_thumb) = (a_ks.thumbprint(), b_ks.thumbprint());
+
+        let init0 = PairwiseSaManager::new().initiate(
+            a_thumb,
+            MacAddr([1; 6]),
+            b_thumb,
+            2_000,
+            1,
+            [0x11; KEY_MATERIAL_LEN],
+            [0x1D; 16],
+        );
+        let mut b_mgr = PairwiseSaManager::new();
+        b_mgr
+            .handle_init(
+                b_thumb,
+                MacAddr([2; 6]),
+                &init0,
+                &static_pub(&a_kb),
+                2_050,
+                1,
+                (&[0x20; 32], &[0x21; 32]),
+                (&[0x22; 32], &[0x23; 32]),
+            )
+            .expect("first init accepted");
+        assert!(b_mgr.is_established(&a_thumb));
+
+        let replay = PairwiseSaManager::new().initiate(
+            a_thumb,
+            MacAddr([1; 6]),
+            b_thumb,
+            1_500,
+            1,
+            [0x99; KEY_MATERIAL_LEN],
+            [0x9D; 16],
+        );
+        let err = b_mgr
+            .handle_init(
+                b_thumb,
+                MacAddr([2; 6]),
+                &replay,
+                &static_pub(&a_kb),
+                2_100,
+                1,
+                (&[0x30; 32], &[0x31; 32]),
+                (&[0x32; 32], &[0x33; 32]),
+            )
+            .expect_err("strictly-older init is a replay");
+        assert!(
+            matches!(err, L2ShimError::PairwiseInitReplay),
+            "got {err:?}"
+        );
+    }
+
+    /// An exact-duplicate init (`== last`, e.g. a link-layer broadcast dup)
+    /// is a benign no-op — surfaced as `PairwiseState` (not counted), leaving
+    /// the established SA untouched.
+    #[test]
+    fn handle_init_exact_duplicate_is_benign_not_replay() {
+        let (a_ks, _) = derive_keyset_from_seed([0x0A; 32]);
+        let (b_ks, _) = derive_keyset_from_seed([0x0B; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let (a_thumb, b_thumb) = (a_ks.thumbprint(), b_ks.thumbprint());
+
+        let init0 = PairwiseSaManager::new().initiate(
+            a_thumb,
+            MacAddr([1; 6]),
+            b_thumb,
+            2_000,
+            1,
+            [0x11; KEY_MATERIAL_LEN],
+            [0x1D; 16],
+        );
+        let mut b_mgr = PairwiseSaManager::new();
+        b_mgr
+            .handle_init(
+                b_thumb,
+                MacAddr([2; 6]),
+                &init0,
+                &static_pub(&a_kb),
+                2_050,
+                1,
+                (&[0x20; 32], &[0x21; 32]),
+                (&[0x22; 32], &[0x23; 32]),
+            )
+            .expect("first init accepted");
+
+        // Re-deliver the very same init.
+        let err = b_mgr
+            .handle_init(
+                b_thumb,
+                MacAddr([2; 6]),
+                &init0,
+                &static_pub(&a_kb),
+                2_060,
+                1,
+                (&[0x40; 32], &[0x41; 32]),
+                (&[0x42; 32], &[0x43; 32]),
+            )
+            .expect_err("exact duplicate is a benign no-op");
+        assert!(matches!(err, L2ShimError::PairwiseState(_)), "got {err:?}");
+        assert!(
+            b_mgr.is_established(&a_thumb),
+            "the established SA is undisturbed by a duplicate init"
+        );
+    }
+
+    /// A strictly-newer init (a legitimate rekey / re-init) is accepted and
+    /// re-establishes, proving the gate does not wedge legitimate traffic.
+    #[test]
+    fn handle_init_accepts_strictly_newer_reinit() {
+        let (a_ks, _) = derive_keyset_from_seed([0x0A; 32]);
+        let (b_ks, _) = derive_keyset_from_seed([0x0B; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let (a_thumb, b_thumb) = (a_ks.thumbprint(), b_ks.thumbprint());
+        let mut b_mgr = PairwiseSaManager::new();
+        for (t, mat, id) in [(2_000u64, 0x11u8, 0x1Du8), (3_000, 0x55, 0x5D)] {
+            let init = PairwiseSaManager::new().initiate(
+                a_thumb,
+                MacAddr([1; 6]),
+                b_thumb,
+                t,
+                1,
+                [mat; KEY_MATERIAL_LEN],
+                [id; 16],
+            );
+            b_mgr
+                .handle_init(
+                    b_thumb,
+                    MacAddr([2; 6]),
+                    &init,
+                    &static_pub(&a_kb),
+                    t + 50,
+                    1,
+                    (&[0x60; 32], &[0x61; 32]),
+                    (&[0x62; 32], &[0x63; 32]),
+                )
+                .expect("strictly-newer init accepted");
+        }
+        assert!(b_mgr.is_established(&a_thumb));
+    }
+
+    /// The watermark advances *before* the simultaneous-init tiebreak, so a
+    /// replay is caught even when the init was yielded (never established).
+    /// Closes the tiebreak replay gap. The dummy static pub is never used —
+    /// both the yield and the replay return before any KEM work.
+    #[test]
+    fn watermark_advances_even_when_tiebreak_yields() {
+        let (a_ks, _) = derive_keyset_from_seed([0x01; 32]);
+        let (b_ks, _) = derive_keyset_from_seed([0x02; 32]);
+        let (lo_thumb, hi_thumb) = if a_ks.thumbprint().0 < b_ks.thumbprint().0 {
+            (a_ks.thumbprint(), b_ks.thumbprint())
+        } else {
+            (b_ks.thumbprint(), a_ks.thumbprint())
+        };
+
+        // lo is mid-exchange to hi (lo is the designated initiator) and
+        // receives hi's init@1_050 → yields the tiebreak.
+        let mut lo_mgr = PairwiseSaManager::new();
+        let _ = lo_mgr.initiate(
+            lo_thumb,
+            MacAddr([8; 6]),
+            hi_thumb,
+            1_000,
+            1,
+            [0x44; KEY_MATERIAL_LEN],
+            [0x4D; 16],
+        );
+        let hi_init = PairwiseSaManager::new().initiate(
+            hi_thumb,
+            MacAddr([9; 6]),
+            lo_thumb,
+            1_050,
+            1,
+            [0x33; KEY_MATERIAL_LEN],
+            [0x3D; 16],
+        );
+        let out = lo_mgr.handle_init(
+            lo_thumb,
+            MacAddr([8; 6]),
+            &hi_init,
+            &[0u8; 1],
+            1_100,
+            1,
+            (&[0x50; 32], &[0x51; 32]),
+            (&[0x52; 32], &[0x53; 32]),
+        );
+        assert!(
+            matches!(out, Err(L2ShimError::PairwiseState(_))),
+            "lo yields the tiebreak, got {out:?}"
+        );
+
+        // A replay of an older hi-init is now rejected even though lo never
+        // established the SA — the watermark advanced on the yield.
+        let hi_replay = PairwiseSaManager::new().initiate(
+            hi_thumb,
+            MacAddr([9; 6]),
+            lo_thumb,
+            1_000,
+            1,
+            [0x77; KEY_MATERIAL_LEN],
+            [0x7D; 16],
+        );
+        let err = lo_mgr
+            .handle_init(
+                lo_thumb,
+                MacAddr([8; 6]),
+                &hi_replay,
+                &[0u8; 1],
+                1_150,
+                1,
+                (&[0x60; 32], &[0x61; 32]),
+                (&[0x62; 32], &[0x63; 32]),
+            )
+            .expect_err("older hi-init replay rejected post-yield");
+        assert!(
+            matches!(err, L2ShimError::PairwiseInitReplay),
+            "got {err:?}"
+        );
     }
 }

@@ -317,17 +317,18 @@ fn apply_epoch(
 /// Decode + verify a pairwise init, then (responder side) establish the SA
 /// and return the signed [`PairwiseResp`], framed to the initiator's MAC.
 ///
-/// # Known limitation (control-plane hardening follow-up)
+/// # Anti-replay (ADR-0084 §3)
 ///
-/// A verified init is applied unconditionally — the underlying
-/// [`PairwiseSaManager::initiate`](prudent_admission::agents::l2_shim::PairwiseSaManager)
-/// state machine has no per-initiator freshness/replay window, so replaying
-/// a captured *valid* init forces the responder to re-establish (fresh
-/// ephemeral keys each time). This is a **bounded DoS** — a rekey churn, not
-/// a key compromise (no key/nonce reuse, and the AEAD replay window still
-/// protects data frames). Gating init `issued_at_ms` monotonicity per
-/// initiator belongs with the daemon-wiring / hardening work, not this pure
-/// dispatch layer.
+/// A verified init is authentic, so an attacker's only lever is to *replay*
+/// a captured valid init — which without a freshness gate forces the
+/// responder to re-establish (fresh ephemeral keys each time), a bounded
+/// rekey-DoS. The
+/// [`PairwiseSaManager`](prudent_admission::agents::l2_shim::PairwiseSaManager)
+/// state machine gates init `issued_at_ms` monotonicity per initiator: a
+/// strictly-older `issued_at` is dropped and counted
+/// ([`pairwise_init_replay_dropped`](crate::counters::L2Counters)); an exact
+/// duplicate is a benign no-op. Mirrors the boot-nonce anti-replay in
+/// [`apply_boot_nonce`].
 fn handle_init(
     agent: &L2ShimAgent,
     dir: &MemberDirectory,
@@ -385,8 +386,17 @@ fn handle_init(
                 .fetch_add(1, Ordering::Relaxed);
             ControlOutcome::Reply(frame)
         }
-        // Not the addressed responder / simultaneous-init yield — benign.
+        // Not the addressed responder / simultaneous-init yield / exact
+        // duplicate init — all benign on a shared broadcast substrate.
         Ok(None) => ControlOutcome::NotForMe,
+        // A replay of a captured valid init (strictly-older `issued_at`) —
+        // count it distinctly from a crypto fault or a spoof (L28, ADR-0084 §3).
+        Err(L2ShimError::PairwiseInitReplay) => {
+            counters
+                .pairwise_init_replay_dropped
+                .fetch_add(1, Ordering::Relaxed);
+            ControlOutcome::Dropped
+        }
         // The signature already verified above, so this is a KEM/AEAD
         // handshake failure, not a spoofed identity — count it distinctly.
         Err(_) => {
