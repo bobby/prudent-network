@@ -921,7 +921,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
     let alice_verifier = clear_snapshot
         .build_verifier(
-            &site_root,
+            vec![site_root.to_trusted_root()],
             build_file_status_provider(&snap_path, &site_root).expect("A file provider"),
             build_file_sth_cache(&snap_path),
         )

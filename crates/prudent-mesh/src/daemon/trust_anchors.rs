@@ -236,7 +236,7 @@ pub fn build_admission_verifier(
             // structurally-broken envelope) is fatal at boot, path-attributed
             // so the operator's journald entry points at the seed file.
             snapshot
-                .build_verifier(site_root, provider, sth_cache)
+                .build_verifier(vec![site_root.to_trusted_root()], provider, sth_cache)
                 .map_err(|source| DaemonError::AdmissionSnapshotLoad {
                     path: path.to_path_buf(),
                     source,
