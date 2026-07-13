@@ -64,6 +64,7 @@ use crate::frame::control::{
 };
 use crate::pipeline::{self, BROADCAST_MAC};
 use crate::replay::ReplayWindow;
+use crate::resolver::{BatmanTtResolver, SubstrateResolver};
 
 /// Read buffer size — a full Ethernet frame plus slack.
 const READ_BUF: usize = 65_535;
@@ -129,6 +130,7 @@ pub async fn egress_loop<B, S>(
     substrate: Arc<S>,
     agent: Arc<L2ShimAgent>,
     dir: Arc<MemberDirectory>,
+    resolver: Arc<dyn SubstrateResolver>,
     counters: Arc<L2Counters>,
     clock: Arc<dyn Clock>,
     my_mac: MacAddr,
@@ -169,8 +171,24 @@ pub async fn egress_loop<B, S>(
             // Unicast: resolve the destination to an admitted member, seal
             // under its pairwise SA if established, else initiate an exchange
             // (rate-limited) and drop until the SA is up.
-            let peer = match dir.thumb_for_mac(&dst) {
-                Some(t) => t,
+            //
+            // The dst may be a *client behind a node* (its own MAC on the
+            // client bridge), not an originator MAC. The substrate resolver
+            // maps client-MAC → owning-originator-MAC (batman-adv TT, Gate
+            // V4); the identity resolver (flat substrates) and any miss fall
+            // back to `dst` so node-to-node unicast is unchanged. The SA is
+            // selected by the *originator* (one SA per node, regardless of
+            // clients behind it), while the sealed frame keeps the original
+            // client `dst` as AEAD AAD — the receiver re-injects the plaintext
+            // and the client MAC routes on its bridge.
+            let originator = resolver.resolve(dst).unwrap_or(dst);
+            let peer = match dir.thumb_for_mac(&originator) {
+                Some(t) => {
+                    if originator != dst {
+                        counters.tt_resolved.fetch_add(1, Ordering::Relaxed);
+                    }
+                    t
+                }
                 None => {
                     // Not an admitted member — no key material to reach it.
                     counters.no_sa_dropped.fetch_add(1, Ordering::Relaxed);
@@ -287,6 +305,49 @@ pub async fn egress_loop<B, S>(
                     .counter_wrap_refused
                     .fetch_add(1, Ordering::Relaxed);
             }
+        }
+    }
+}
+
+/// Periodic batman-adv translation-table refresh (ADR-0084 §6, Gate V4).
+///
+/// Re-scrapes `batctl transglobal` into the [`BatmanTtResolver`] cache so
+/// client-behind-node unicast tracks roams. The scrape spawns a `batctl`
+/// process, so it runs on the blocking pool; a failure (batctl absent, `bat0`
+/// down) is logged and retried next tick — the cache keeps its last-good
+/// contents. Spawned only for the `batman_adv` substrate. Roam invalidation
+/// is coarse (whole-cache rebuild per tick); a genl socket with event-driven
+/// invalidation is a later refinement.
+pub async fn batman_tt_refresh_loop(
+    resolver: Arc<BatmanTtResolver>,
+    mesh_iface: String,
+    interval: Duration,
+    mut shutdown: broadcast::Receiver<()>,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            _ = tick.tick() => {}
+        }
+        let iface = mesh_iface.clone();
+        match tokio::task::spawn_blocking(move || BatmanTtResolver::scrape(&iface)).await {
+            Ok(Ok(text)) => {
+                let stats = resolver.refresh_from_transglobal(&text);
+                tracing::debug!(
+                    parsed = stats.parsed,
+                    skipped_cap = stats.skipped_cap,
+                    skipped_malformed = stats.skipped_malformed,
+                    "batman-adv TT refreshed"
+                );
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, iface = %mesh_iface,
+                    "batman-adv TT scrape failed; keeping last-good cache");
+            }
+            Err(e) => tracing::warn!(error = %e, "batman-adv TT scrape task panicked"),
         }
     }
 }
@@ -596,6 +657,7 @@ mod tests {
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
     use crate::device::memory::MemoryL2Device;
+    use crate::resolver::{IdentityResolver, StaticResolver};
 
     /// A group frame egressed by a node round-trips back through its own
     /// ingress: seal on egress → substrate → open on ingress → the exact
@@ -630,6 +692,7 @@ mod tests {
             s_w,
             agent.clone(),
             eg_dir,
+            Arc::new(IdentityResolver),
             counters.clone(),
             eg_clock,
             my_mac,
@@ -716,6 +779,7 @@ mod tests {
             s_w,
             agent,
             Arc::new(MemberDirectory::new()), // empty — stranger unknown
+            Arc::new(IdentityResolver),
             counters.clone(),
             clock,
             my_mac,
@@ -775,6 +839,7 @@ mod tests {
             s_w,
             agent,
             Arc::new(dir),
+            Arc::new(IdentityResolver),
             counters.clone(),
             clock,
             a_mac,
@@ -885,6 +950,7 @@ mod tests {
             s_w,
             a_agent,
             Arc::new(dir),
+            Arc::new(IdentityResolver),
             counters.clone(),
             clock,
             a_mac,
@@ -917,6 +983,119 @@ mod tests {
                 assert_eq!(payload, b"unicast payload")
             }
             other => panic!("B failed to open the unicast frame: {other:?}"),
+        }
+        let _ = sd_tx.send(());
+        let _ = eg.await;
+    }
+
+    /// Client-behind-node unicast (ADR-0084 §6, Gate V4): a frame addressed
+    /// to a **client MAC** (not an originator) is resolved via the substrate
+    /// resolver to the owning node B, sealed under the A→B pairwise SA, and
+    /// opened by B — while the sealed frame keeps the **client** dst as AAD.
+    #[tokio::test]
+    async fn unicast_egress_client_behind_node_resolves_owning_sa() {
+        use crate::control::local_mac_from_thumbprint;
+        use crate::frame::codec::decode_data_frame;
+        use prudent_core::codec::cose::HybridEnvelope44;
+        use prudent_core::crypto::hybrid_kem::hybrid_public_key;
+        use prudent_core::l2::{PairwiseInit, PairwiseResp};
+
+        // Establish an A→B SA exactly as the node-to-node test does.
+        let (a_ks, a_sks) = derive_keyset_from_seed([0xA9; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let a_mac = local_mac_from_thumbprint(&a_ks.thumbprint());
+        let a_agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new([0x00; 16], a_mac, false),
+                &a_kb,
+                a_sks,
+                Box::new(ChaCha20Rng::from_seed([0x19; 32])),
+            )
+            .expect("agent"),
+        );
+        let (b_ks, b_sks) = derive_keyset_from_seed([0xB9; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_thumb = b_ks.thumbprint();
+        let b_mac = local_mac_from_thumbprint(&b_thumb);
+        let b_agent = L2ShimAgent::new(
+            L2ShimAgentConfig::new([0x00; 16], b_mac, false),
+            &b_kb,
+            b_sks,
+            Box::new(ChaCha20Rng::from_seed([0x29; 32])),
+        )
+        .expect("agent");
+
+        let init_env = a_agent.initiate_pairwise(b_thumb, 1_000, 1).unwrap();
+        let init =
+            PairwiseInit::decode_from_envelope(&HybridEnvelope44::decode(&init_env).unwrap())
+                .unwrap();
+        let a_static = hybrid_public_key(&a_kb.x25519, &a_kb.mlkem);
+        let resp_env = b_agent
+            .handle_pairwise_init(&init, &a_static, 1_100, 1)
+            .unwrap()
+            .unwrap();
+        let resp =
+            PairwiseResp::decode_from_envelope(&HybridEnvelope44::decode(&resp_env).unwrap())
+                .unwrap();
+        a_agent.handle_pairwise_resp(b_thumb, &resp, 1_200).unwrap();
+
+        let mut dir = MemberDirectory::new();
+        dir.insert(b_kb).unwrap();
+
+        // A client sits behind B: its own MAC on B's client bridge (a normal
+        // locally-administered unicast MAC, NOT an originator MAC). The
+        // resolver maps it to B; without that the dst would miss the directory.
+        let client_mac = MacAddr([0x0a, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(!is_group_dst(client_mac));
+        let resolver = StaticResolver::new();
+        assert!(resolver.insert(client_mac, b_mac));
+
+        let counters = Arc::new(L2Counters::new());
+        let (bi_w, bi_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let (s_w, s_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(2_000));
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let eg = tokio::spawn(egress_loop(
+            bi_r,
+            s_w,
+            a_agent,
+            Arc::new(dir),
+            Arc::new(resolver),
+            counters.clone(),
+            clock,
+            a_mac,
+            sd_tx.subscribe(),
+        ));
+
+        // App sends to the CLIENT MAC (not B's originator MAC).
+        bi_w.write_frame(&plaintext_unicast(client_mac, a_mac, b"behind B"))
+            .await
+            .unwrap();
+
+        let mut buf = vec![0u8; 2048];
+        let n = tokio::time::timeout(Duration::from_secs(2), s_r.read_frame(&mut buf))
+            .await
+            .expect("sealed frame timed out")
+            .expect("read");
+        let f = decode_data_frame(&buf[..n]).expect("a data frame");
+        // The sealed frame keeps the CLIENT dst (AAD binds the client MAC),
+        // and the resolver bumped tt_resolved (client != originator).
+        assert_eq!(f.dst, client_mac);
+        assert_eq!(f.src, a_mac);
+        assert_eq!(counters.tt_resolved.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.frames_sealed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.no_sa_dropped.load(Ordering::Relaxed), 0);
+
+        // B opens it under the A→B rx key — the SA was selected by originator.
+        let b_rx = b_agent
+            .with_datapath(|_e, sa, _b| sa.session_keys(&a_ks.thumbprint()).map(|k| k.rx.clone()))
+            .expect("B holds the SA");
+        let mut replay = ReplayWindow::new();
+        match crate::recv::open_and_accept(&b_rx, &f, &mut replay) {
+            crate::recv::ReceiveOutcome::Delivered { payload, .. } => {
+                assert_eq!(payload, b"behind B")
+            }
+            other => panic!("B failed to open the client-behind-node frame: {other:?}"),
         }
         let _ = sd_tx.send(());
         let _ = eg.await;
@@ -1217,6 +1396,7 @@ mod tests {
             Arc::clone(&substrate),
             Arc::clone(&agent),
             Arc::new(MemberDirectory::new()),
+            Arc::new(IdentityResolver),
             Arc::clone(&counters),
             eg_clock,
             my_mac,

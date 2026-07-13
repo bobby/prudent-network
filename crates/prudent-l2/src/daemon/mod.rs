@@ -222,10 +222,12 @@ fn spawn_datapath(
     use zeroize::Zeroize as _;
 
     use self::datapath::{
-        control_tick_loop, egress_loop, ingress_loop, member_set_from_directory, IngressState,
+        batman_tt_refresh_loop, control_tick_loop, egress_loop, ingress_loop,
+        member_set_from_directory, IngressState,
     };
     use crate::control::local_mac_from_thumbprint;
     use crate::device::KernelL2Device;
+    use crate::resolver::{BatmanTtResolver, IdentityResolver, SubstrateResolver};
 
     // 1. Load the four-key L15 identity and derive the originator MAC.
     let secrets = load_keyset(&cfg.keys_dir).map_err(|source| DaemonError::Keyset {
@@ -329,7 +331,34 @@ fn spawn_datapath(
     // 6. Project the directory into the emit tick's member set (skip self).
     let members = Arc::new(member_set_from_directory(&directory, &thumb));
 
-    // 7. Spawn the three loops under the shutdown broadcast + a real clock.
+    // 7. Build the substrate resolver (client-MAC → owning-originator, used
+    //    to select the pairwise SA for client-behind-node unicast). batman-adv
+    //    mirrors the translation table into a capped cache refreshed by a
+    //    dedicated loop; flat substrates (nodes are the endpoints) use the
+    //    identity resolver. A `Vec` of extra loop handles collects the refresh
+    //    loop so it shuts down with the rest.
+    let mut extra: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let resolver: Arc<dyn SubstrateResolver> = match cfg.substrate {
+        SubstrateKind::BatmanAdv => {
+            let batman = Arc::new(BatmanTtResolver::new());
+            // The refresh loop shells out to `batctl`; only meaningful on
+            // Linux with a real `bat0`. Off-Linux the cache stays empty and
+            // resolve() falls back to node-to-node (dst) — no failing-scrape
+            // log spam on a dev host.
+            if cfg!(target_os = "linux") {
+                extra.push(tokio::spawn(batman_tt_refresh_loop(
+                    Arc::clone(&batman),
+                    cfg.batman_mesh_iface().to_string(),
+                    cfg.tt_refresh(),
+                    shutdown_tx.subscribe(),
+                )));
+            }
+            batman
+        }
+        SubstrateKind::FlatL2 | SubstrateKind::Disabled => Arc::new(IdentityResolver),
+    };
+
+    // 8. Spawn the three loops under the shutdown broadcast + a real clock.
     //    `peer_joined` is the ingress→tick join signal for targeted replay:
     //    when ingress learns a new peer, it wakes the emit tick.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -339,6 +368,7 @@ fn spawn_datapath(
         Arc::clone(&substrate),
         Arc::clone(&agent),
         Arc::clone(&directory),
+        resolver,
         Arc::clone(counters),
         Arc::clone(&clock),
         my_mac,
@@ -368,7 +398,9 @@ fn spawn_datapath(
         my_mac,
         shutdown_tx.subscribe(),
     ));
-    Ok(vec![eg, ctl, ing])
+    let mut handles = vec![eg, ctl, ing];
+    handles.append(&mut extra);
+    Ok(handles)
 }
 
 /// Non-Linux/macOS stub: there is no kernel L2 device, so refuse to start

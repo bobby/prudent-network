@@ -28,6 +28,11 @@ pub struct L2Counters {
     pub counter_wrap_refused: AtomicU64,
     /// Frames dropped: no pairwise SA / no resolvable originator.
     pub no_sa_dropped: AtomicU64,
+    /// Client-behind-node unicast frames whose dst client MAC the substrate
+    /// resolver mapped to a *different* owning originator MAC (ADR-0084 §6,
+    /// Gate V4). A positive signal that the batman-adv TT resolver is doing
+    /// work; node-to-node frames (dst == originator) do not bump it (L11).
+    pub tt_resolved: AtomicU64,
     /// Pairwise SA rekeys performed.
     pub sa_rekey: AtomicU64,
     /// Pairwise SA teardowns (revocation + rekey).
@@ -218,6 +223,10 @@ impl L2Counters {
             "pairwise inits dropped: issued_at older than the last accepted (replay)"
         );
         row!(
+            tt_resolved,
+            "client-behind-node unicast frames resolved to an owning originator (batman TT)"
+        );
+        row!(
             ctrl_recipient_malformed,
             "group-epoch recipients skipped: subject_keys not a valid hybrid-KEM key"
         );
@@ -241,13 +250,14 @@ mod tests {
         assert!(text.contains("production_l2_pairwise_init_sent_total 0"));
         assert!(text.contains("production_l2_pairwise_crypto_failed_total 0"));
         assert!(text.contains("production_l2_pairwise_init_replay_dropped_total 0"));
+        assert!(text.contains("production_l2_tt_resolved_total 0"));
         assert!(text.contains("production_l2_ctrl_recipient_malformed_total 0"));
-        // 32 counters × 3 lines (HELP/TYPE/value).
+        // 33 counters × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            32
+            33
         );
     }
 }

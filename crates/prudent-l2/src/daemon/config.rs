@@ -77,6 +77,17 @@ pub struct DaemonConfig {
     /// broadcast substrate with no peer-up signal.
     #[serde(default)]
     pub control_interval_secs: Option<u64>,
+    /// The batman-adv mesh interface the TT resolver reads (`batctl meshif
+    /// <name> transglobal`) to map client MACs → owning originators for
+    /// client-behind-node unicast (ADR-0084 §6, Gate V4). Defaults to
+    /// `bat0`; only consulted when `substrate = "batman_adv"`.
+    #[serde(default)]
+    pub batman_mesh_iface: Option<String>,
+    /// How often (seconds) to re-scrape the batman-adv translation table into
+    /// the resolver cache. Default 5 s (floored 1 s). Only used for
+    /// `batman_adv`.
+    #[serde(default)]
+    pub tt_refresh_secs: Option<u64>,
     /// UDS path for the stats surface.
     #[serde(default = "default_stats_socket")]
     pub stats_socket: PathBuf,
@@ -125,6 +136,7 @@ impl DaemonConfig {
         }
         check_iface(&self.bridge_iface, "bridge_iface")?;
         check_iface(&self.substrate_iface, "substrate_iface")?;
+        check_iface(&self.batman_mesh_iface, "batman_mesh_iface")?;
         // Both TAP names are load-bearing once a kernel device is opened;
         // only `Disabled` (control-plane-only) may omit them.
         if self.substrate != SubstrateKind::Disabled {
@@ -159,6 +171,18 @@ impl DaemonConfig {
     /// periodic sweep can be infrequent.
     pub fn control_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.control_interval_secs.unwrap_or(30).max(1))
+    }
+
+    /// The batman-adv mesh interface for the TT resolver, defaulting to
+    /// `bat0`.
+    pub fn batman_mesh_iface(&self) -> &str {
+        self.batman_mesh_iface.as_deref().unwrap_or("bat0")
+    }
+
+    /// The batman-adv TT re-scrape interval, defaulting to 5 s (floored at
+    /// 1 s so a mis-set `0` cannot spin the refresh loop).
+    pub fn tt_refresh(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.tt_refresh_secs.unwrap_or(5).max(1))
     }
 
     /// The 16-byte group id decoded from `group_id_hex`.
@@ -258,6 +282,8 @@ mod tests {
             mtu: None,
             peers_file: None,
             control_interval_secs: None,
+            batman_mesh_iface: None,
+            tt_refresh_secs: None,
             stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
             metrics_listen: None,
         };
