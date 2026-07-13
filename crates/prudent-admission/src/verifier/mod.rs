@@ -53,12 +53,19 @@
 //! - [`status::SignedStatusProvider`] wrapper enforcing bucket
 //!   site-signature verify at the provider boundary.
 
+pub mod admission_snapshot;
 pub mod chain;
 pub mod engine;
 pub mod error;
 pub mod federation;
 pub mod status;
 
+pub use admission_snapshot::{
+    build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, AdmissionSnapshotError,
+    SnapshotBucket, SnapshotFileStatusSource, SnapshotFileSthCache, SnapshotSth,
+    ADMISSION_SNAPSHOT_TYPE, ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES,
+    MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
+};
 pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 pub use engine::{VerifiedClaim, Verifier, VerifierInput};
 pub use error::VerifierError;

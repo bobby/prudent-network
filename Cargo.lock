@@ -3559,6 +3559,7 @@ dependencies = [
  "base32",
  "base64 0.22.1",
  "chacha20poly1305",
+ "dcbor",
  "did-web",
  "ed25519-dalek",
  "flate2",
@@ -3586,6 +3587,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tlog_tiles",
  "tokio",
+ "tracing",
  "url",
  "zeroize",
 ]

@@ -64,6 +64,11 @@ prudent-core = { path = "../prudent-core", features = ["crypto"] }
 thiserror    = { workspace = true }
 serde        = { workspace = true }
 serde_json   = "1"
+# dCBOR strict-subset codec for the `admission_snapshot` on-disk format
+# (ADR-0084 shared status-provider home). `tracing` for the file-STH-cache
+# fail-closed path-attributed log (L11). Both mirror prudent-mesh's pins.
+dcbor        = { workspace = true }
+tracing      = { version = "0.1", default-features = false }
 # `ed25519-dalek` is consumed by `did_resolver::signature::verify_did_sig`
 # (caller provides the Site root VerifyingKey). Re-exported transitively
 # via prudent-core's crypto feature, but we depend on it directly so
