@@ -27,6 +27,8 @@ daemon = [
     "dep:tun-rs",
     "dep:rand_chacha",
     "dep:hex",
+    "dep:arc-swap",
+    "dep:ed25519-dalek",
 ]
 
 [[bin]]
@@ -60,6 +62,14 @@ getrandom          = { version = "0.3", optional = true }
 rand_chacha        = { workspace = true, optional = true }
 # Peers-file pubkey hex decoding (the bench membership source, ADR-0084 §3).
 hex                = { workspace = true, optional = true }
+# Lock-free RCU hot-swap of the live member directory as the admission feed
+# rebuilds it (#50 live-feed wiring), so the egress hot path reads the current
+# directory without a lock. Same pin prudent-mesh uses for its routing tables.
+arc-swap           = { version = "1.7", default-features = false, optional = true }
+# Decode the pinned status-signer Ed25519 verifying keys the `[admission]`
+# file-backed status provider verifies each fetched bucket against
+# (the `{issuer_did → VerifyingKey}` map `build_file_status_provider` takes).
+ed25519-dalek      = { workspace = true, optional = true }
 
 # Async runtime — cfg-split tokio / madsim-tokio per ADR-0007 (the
 # device trait's async surface + the e2e test run under both).

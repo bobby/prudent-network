@@ -39,12 +39,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, Notify};
+use arc_swap::ArcSwap;
+use tokio::sync::{broadcast, watch, Notify};
 use zeroize::Zeroizing;
 
 use prudent_admission::agents::common::{AgentState, MemberView};
 use prudent_admission::agents::l2_shim::keys::group_traffic_key;
 use prudent_admission::agents::l2_shim::{L2ShimAgent, L2_SCOPE};
+use prudent_admission::agents::RevocationPoller;
 use prudent_core::capability::ScopeSet;
 use prudent_core::clock::Clock;
 use prudent_core::credentials::{DidUri, StatusListRef};
@@ -84,7 +86,7 @@ pub const SUBSTRATE_MTU: u16 = (CTRL_PREFIX_LEN + MAX_CONTROL_ENVELOPE) as u16;
 /// follow-up). A constant is safe here: the generation only gates the
 /// proactive rekey sweep (`PairwiseSaManager::tick`), which the daemon does
 /// not yet run.
-const CONTROL_GENERATION: u64 = 1;
+pub(crate) const CONTROL_GENERATION: u64 = 1;
 
 /// Minimum interval between re-initiating a pairwise exchange to the same
 /// peer, so a burst of unicast frames to a not-yet-established peer emits one
@@ -129,7 +131,7 @@ pub async fn egress_loop<B, S>(
     bridge: Arc<B>,
     substrate: Arc<S>,
     agent: Arc<L2ShimAgent>,
-    dir: Arc<MemberDirectory>,
+    dir: Arc<ArcSwap<MemberDirectory>>,
     resolver: Arc<dyn SubstrateResolver>,
     counters: Arc<L2Counters>,
     clock: Arc<dyn Clock>,
@@ -182,7 +184,12 @@ pub async fn egress_loop<B, S>(
             // client `dst` as AEAD AAD — the receiver re-injects the plaintext
             // and the client MAC routes on its bridge.
             let originator = resolver.resolve(dst).unwrap_or(dst);
-            let peer = match dir.thumb_for_mac(&originator) {
+            // Read the live directory once per frame (lock-free RCU): the
+            // admission feed may hot-swap it between frames as members are
+            // admitted / revoked. `load_full` yields an owned `Arc` so we
+            // don't hold an `arc_swap` guard across the `.await`s below.
+            let dir_now = dir.load_full();
+            let peer = match dir_now.thumb_for_mac(&originator) {
                 Some(t) => {
                     if originator != dst {
                         counters.tt_resolved.fetch_add(1, Ordering::Relaxed);
@@ -367,7 +374,7 @@ pub async fn ingress_loop<S, B>(
     bridge: Arc<B>,
     agent: Arc<L2ShimAgent>,
     mut state: IngressState,
-    dir: Arc<MemberDirectory>,
+    dir: Arc<ArcSwap<MemberDirectory>>,
     authorized_distributor: PubkeyThumbprint,
     clock: Arc<dyn Clock>,
     counters: Arc<L2Counters>,
@@ -408,9 +415,11 @@ pub async fn ingress_loop<S, B>(
             // wake the emit tick to replay our boot + epoch to the newcomer
             // (ADR-0083-style targeted replay; batman-adv has no peer-up event).
             let peers_before = state.boots.len();
+            // Snapshot the live directory for this frame's verification.
+            let dir_now = dir.load_full();
             let outcome = apply_control_frame(
                 &agent,
-                &dir,
+                &dir_now,
                 ControlLearn {
                     boots: &mut state.boots,
                     mac_to_thumb: &mut state.mac_to_thumb,
@@ -500,6 +509,123 @@ pub(crate) fn member_set_from_directory(
         .collect()
 }
 
+/// Build a fresh [`MemberDirectory`] from a set of admission member views,
+/// counting any whose `subject_keys` fail to form a valid thumbprint (should
+/// never happen — the roster loader length-checks every key — so a nonzero
+/// count is a corruption signal, L11).
+pub(crate) fn build_directory_from_members(
+    members: &[MemberView],
+    counters: &L2Counters,
+) -> MemberDirectory {
+    let mut dir = MemberDirectory::new();
+    for m in members {
+        if dir.insert(m.subject_keys.clone()).is_err() {
+            counters
+                .admission_member_key_invalid
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    dir
+}
+
+/// The live **admission feed** loop (#50): owns a
+/// [`watch::Receiver<AgentState>`](watch::Receiver) from the
+/// [`RevocationPoller`] and, on
+/// each fresh snapshot, rebuilds the member [`MemberDirectory`] from the active
+/// (non-revoked, non-expired) members and hot-swaps it into the shared
+/// [`ArcSwap`]. A member that dropped out since the previous snapshot is
+/// *evicted*: its control frames now fail the directory lookup
+/// (`ctrl_unknown_sender`) and it is absent from the distributor's epoch
+/// recipients. `admission_members_active` tracks the live count;
+/// `admission_members_evicted` accumulates the drops (L11/L28).
+pub async fn admission_feed_loop(
+    directory: Arc<ArcSwap<MemberDirectory>>,
+    mut state_rx: watch::Receiver<AgentState>,
+    counters: Arc<L2Counters>,
+    mut shutdown: broadcast::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            r = state_rx.changed() => {
+                if r.is_err() {
+                    return; // poller gone — keep the last-good directory
+                }
+            }
+        }
+        let members: Arc<Vec<MemberView>> = {
+            let snap = state_rx.borrow_and_update();
+            Arc::clone(&snap.members)
+        };
+        let new_dir = build_directory_from_members(&members, &counters);
+        // Members present in the prior directory but gone from the new active
+        // set — the revocation/expiry eviction made visible.
+        let evicted = {
+            let prev = directory.load();
+            prev.iter()
+                .filter(|(t, _)| new_dir.get(t).is_none())
+                .count()
+        };
+        let active = new_dir.len();
+        directory.store(Arc::new(new_dir));
+        counters
+            .admission_members_active
+            .store(active as u64, Ordering::Relaxed);
+        if evicted > 0 {
+            counters
+                .admission_members_evicted
+                .fetch_add(evicted as u64, Ordering::Relaxed);
+        }
+        tracing::debug!(active, evicted, "admission feed: member directory swapped");
+    }
+}
+
+/// Drive the admission [`RevocationPoller`] on its interval under the shutdown
+/// broadcast. The poller's own [`RevocationPoller::run`] has no cancellation
+/// hook (it loops forever), so — like meshd's `revocation_poll_loop` — we tick
+/// it ourselves so a SIGTERM drains it promptly. Each tick fetches the status
+/// snapshot, drops revoked/expired members, and publishes a fresh
+/// [`AgentState`] on the poller's watch channel (consumed by
+/// [`admission_feed_loop`] + the emit tick). `now_ms` comes from the
+/// caller-supplied clock (L18/L26).
+pub async fn poller_drive_loop(
+    poller: RevocationPoller,
+    interval: Duration,
+    clock: Arc<dyn Clock>,
+    counters: Arc<L2Counters>,
+    mut shutdown: broadcast::Receiver<()>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            _ = ticker.tick() => {}
+        }
+        let now = clock.now_ms();
+        // The tick reads the status snapshot off disk synchronously (a slow /
+        // stalled filesystem — NFS, a saturated eMMC on the board — would
+        // otherwise block this runtime worker and stall the datapath futures
+        // scheduled on it), so run it on the blocking pool.
+        let tick = tokio::task::block_in_place(|| poller.tick(now));
+        // A transient tick error (unreadable/corrupt snapshot mid-run) must not
+        // take the loop down — the last published snapshot stays valid, so
+        // agents keep operating. Bump a dedicated failure counter (L28: a stalled
+        // revocation feed must be a loud, alertable signal, not something the
+        // operator infers from `admission_members_active` failing to move) and
+        // continue (registration is bounded at boot, so the cap-overflow arm is
+        // not reachable here).
+        if let Err(e) = tick {
+            counters
+                .admission_poll_failed
+                .fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "admission poll tick failed; keeping last snapshot");
+        }
+    }
+}
+
 /// Frame + write one control envelope to the substrate, counting failures.
 async fn emit_control<S: L2Device>(
     substrate: &Arc<S>,
@@ -524,12 +650,16 @@ async fn emit_control<S: L2Device>(
 }
 
 /// The control-plane **emit** tick (every node runs one). On each interval
-/// (first tick fires immediately):
+/// (first tick fires immediately), a fresh admission snapshot, or a peer join:
 ///
-/// 1. run [`L2ShimAgent::apply`] over the (static, bench) member set —
-///    emits this node's boot-nonce announcement on the first tick, and (if
-///    this node is the distributor) group-epoch envelopes on a membership
-///    change;
+/// 1. read the latest admission [`AgentState`] from `state_rx` and run
+///    [`L2ShimAgent::apply`] over it — emits this node's boot-nonce
+///    announcement on the first tick, and (if this node is the distributor)
+///    group-epoch envelopes on a membership change. In live-feed mode the
+///    member set + revocation delta + generation come from the
+///    [`RevocationPoller`], so a
+///    revoked member's generation bump drives an epoch rekey that drops it
+///    from the recipients; in static mode `state_rx` holds one fixed snapshot;
 /// 2. **cache** the boot announcement + epoch envelopes;
 /// 3. re-broadcast the cache: the boot to broadcast, each epoch envelope
 ///    unicast to its recipient's derived MAC.
@@ -548,8 +678,9 @@ async fn emit_control<S: L2Device>(
 pub async fn control_tick_loop<S>(
     substrate: Arc<S>,
     agent: Arc<L2ShimAgent>,
-    members: Arc<Vec<MemberView>>,
+    mut state_rx: watch::Receiver<AgentState>,
     my_mac: MacAddr,
+    own_thumb: PubkeyThumbprint,
     counters: Arc<L2Counters>,
     clock: Arc<dyn Clock>,
     interval: Duration,
@@ -558,10 +689,14 @@ pub async fn control_tick_loop<S>(
 ) where
     S: L2Device,
 {
-    let revoked = Arc::new(std::collections::HashSet::new());
     let mut cached_boot: Option<Vec<u8>> = None;
     let mut cached_epochs: Vec<(MacAddr, Vec<u8>)> = Vec::new();
     let mut last_emit_ms: Option<u64> = None;
+    // Whether the admission-state feed is still open. In static mode the
+    // sender is dropped at construction, so `changed()` errors immediately;
+    // we disable the arm (rather than let it spin the select) and drive the
+    // one fixed snapshot from `borrow()` on the tick / join wakeups.
+    let mut feed_open = true;
     let mut ticker = tokio::time::interval(interval);
     loop {
         tokio::select! {
@@ -569,13 +704,53 @@ pub async fn control_tick_loop<S>(
             _ = shutdown.recv() => return,
             _ = ticker.tick() => {}
             _ = peer_joined.notified() => {}
+            r = state_rx.changed(), if feed_open => {
+                if r.is_err() {
+                    // The poller (or the static holder) dropped its sender.
+                    // The last snapshot stays readable via `borrow()`; stop
+                    // waking on this arm so it does not spin the select.
+                    feed_open = false;
+                }
+            }
         }
         let now = clock.now_ms();
-        let state = AgentState {
-            members: Arc::clone(&members),
-            now_ms: now,
-            revoked_thumbprints: Arc::clone(&revoked),
-            generation: CONTROL_GENERATION,
+        // Read the latest admission snapshot; clone the Arcs out so we hold no
+        // `watch` borrow across the awaits below. `now_ms` is our own clock
+        // (the boot-nonce issued_at); the members + revocation delta +
+        // generation come from the feed (a live revocation bumps the
+        // generation, driving the epoch rekey that drops the revoked
+        // recipient). The initial poller snapshot is generation 0, floored to
+        // CONTROL_GENERATION so the first epoch keys consistently.
+        let state = {
+            let snap = state_rx.borrow_and_update();
+            // Exclude self from the group-epoch recipient set: the distributor
+            // needs no envelope addressed to its own thumbprint/MAC (it already
+            // holds the DEK). The static path strips self up front via
+            // `member_set_from_directory`; the live poller roster lists every
+            // node including this one, so filter it here to match — otherwise
+            // every rekey unicasts a self-directed envelope and wastes a
+            // substrate write + loopback verify/apply cycle.
+            let members: Arc<Vec<MemberView>> = if snap
+                .members
+                .iter()
+                .any(|m| m.subject_pubkey_thumbprint == own_thumb)
+            {
+                Arc::new(
+                    snap.members
+                        .iter()
+                        .filter(|m| m.subject_pubkey_thumbprint != own_thumb)
+                        .cloned()
+                        .collect(),
+                )
+            } else {
+                Arc::clone(&snap.members)
+            };
+            AgentState {
+                members,
+                now_ms: now,
+                revoked_thumbprints: Arc::clone(&snap.revoked_thumbprints),
+                generation: snap.generation.max(CONTROL_GENERATION),
+            }
         };
         match agent.apply(&state) {
             Ok(out) => {
@@ -659,6 +834,28 @@ mod tests {
     use crate::device::memory::MemoryL2Device;
     use crate::resolver::{IdentityResolver, StaticResolver};
 
+    /// Wrap a member directory in the hot-swappable `ArcSwap` the loops now
+    /// take. Static-mode tests never swap; they just hold one snapshot.
+    fn swap_dir(dir: MemberDirectory) -> Arc<ArcSwap<MemberDirectory>> {
+        Arc::new(ArcSwap::from_pointee(dir))
+    }
+
+    /// A closed, single-value admission-state channel for the emit tick: one
+    /// fixed member set, no revocations, dropped sender (so `changed()` errors
+    /// and the tick disables the feed arm) — the static-mode shape.
+    fn static_state_rx(members: Vec<MemberView>) -> watch::Receiver<AgentState> {
+        let state = AgentState::new_synthetic(
+            members,
+            0,
+            std::collections::HashSet::new(),
+            CONTROL_GENERATION,
+        )
+        .expect("static synthetic state");
+        let (tx, rx) = watch::channel(state);
+        drop(tx); // static mode: the feed never changes
+        rx
+    }
+
     /// A group frame egressed by a node round-trips back through its own
     /// ingress: seal on egress → substrate → open on ingress → the exact
     /// plaintext Ethernet frame is re-injected on the bridge. Exercises
@@ -685,7 +882,7 @@ mod tests {
 
         let (sd_tx, _) = broadcast::channel::<()>(4);
         // Group traffic only — an empty directory + real clock suffice.
-        let eg_dir = Arc::new(MemberDirectory::new());
+        let eg_dir = swap_dir(MemberDirectory::new());
         let eg_clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
         let eg = tokio::spawn(egress_loop(
             bi_r,
@@ -703,7 +900,7 @@ mod tests {
         ingress_state.boots.insert(my_mac, boot);
         // This round-trip carries only DATA frames, so an empty directory +
         // placeholder distributor exercise the data branch of the split.
-        let dir = Arc::new(MemberDirectory::new());
+        let dir = swap_dir(MemberDirectory::new());
         let ing = tokio::spawn(ingress_loop(
             s_r,
             bo_w,
@@ -778,7 +975,7 @@ mod tests {
             bi_r,
             s_w,
             agent,
-            Arc::new(MemberDirectory::new()), // empty — stranger unknown
+            swap_dir(MemberDirectory::new()), // empty — stranger unknown
             Arc::new(IdentityResolver),
             counters.clone(),
             clock,
@@ -838,7 +1035,7 @@ mod tests {
             bi_r,
             s_w,
             agent,
-            Arc::new(dir),
+            swap_dir(dir),
             Arc::new(IdentityResolver),
             counters.clone(),
             clock,
@@ -949,7 +1146,7 @@ mod tests {
             bi_r,
             s_w,
             a_agent,
-            Arc::new(dir),
+            swap_dir(dir),
             Arc::new(IdentityResolver),
             counters.clone(),
             clock,
@@ -1059,7 +1256,7 @@ mod tests {
             bi_r,
             s_w,
             a_agent,
-            Arc::new(dir),
+            swap_dir(dir),
             Arc::new(resolver),
             counters.clone(),
             clock,
@@ -1152,7 +1349,7 @@ mod tests {
         let mut dir = MemberDirectory::new();
         dir.insert(a_kb.clone()).unwrap();
         dir.insert(b_kb.clone()).unwrap();
-        let dir = Arc::new(dir);
+        let dir = swap_dir(dir);
 
         let counters = Arc::new(L2Counters::new());
         let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
@@ -1272,7 +1469,7 @@ mod tests {
         let b_kb: KeySetBytes = (&b_ks).into();
         let b_thumb = b_ks.thumbprint();
         let b_mac = local_mac_from_thumbprint(&b_thumb);
-        let members = Arc::new(vec![synthetic_member_view(b_thumb, b_kb)]);
+        let state_rx = static_state_rx(vec![synthetic_member_view(b_thumb, b_kb)]);
 
         let counters = Arc::new(L2Counters::new());
         let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(1_700_000_000_000));
@@ -1283,8 +1480,9 @@ mod tests {
         let tick = tokio::spawn(control_tick_loop(
             s_in,
             d_agent,
-            members,
+            state_rx,
             d_mac,
+            d_thumb,
             counters.clone(),
             clock,
             Duration::from_millis(50),
@@ -1395,7 +1593,7 @@ mod tests {
             Arc::clone(&bridge),
             Arc::clone(&substrate),
             Arc::clone(&agent),
-            Arc::new(MemberDirectory::new()),
+            swap_dir(MemberDirectory::new()),
             Arc::new(IdentityResolver),
             Arc::clone(&counters),
             eg_clock,
@@ -1408,5 +1606,173 @@ mod tests {
             .await
             .expect("egress loop cancels cleanly on shutdown")
             .expect("egress task joins");
+    }
+
+    // ---- Live admission feed (#50) --------------------------------------
+
+    /// Poll a predicate until it holds or a bounded budget elapses.
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not met within budget");
+    }
+
+    /// Build an admitted [`MemberView`] from a keyset seed, wired to a status
+    /// bucket URL/index. `valid_until = u64::MAX` (no temporal cull).
+    fn admitted_view(seed: u8, status_url: &str, index: u32) -> (MemberView, PubkeyThumbprint) {
+        let (ks, _) = derive_keyset_from_seed([seed; 32]);
+        let kb: KeySetBytes = (&ks).into();
+        let thumb = ks.thumbprint();
+        let mut vc_id = [0u8; 16];
+        vc_id.copy_from_slice(&thumb.as_bytes()[..16]);
+        let view = MemberView {
+            vc_id,
+            issuer: DidUri::new("did:web:site.example").expect("did"),
+            subject_pubkey_thumbprint: thumb,
+            subject_keys: kb,
+            capabilities: ScopeSet::from_strings(vec![L2_SCOPE.to_string()]).expect("scope"),
+            valid_until: u64::MAX,
+            status_list_ref: StatusListRef::new(status_url, index).expect("status ref"),
+        };
+        (view, thumb)
+    }
+
+    /// The admission feed loop rebuilds the member directory from each fresh
+    /// snapshot and evicts a member that dropped out (revoked/expired): the
+    /// directory shrinks, the eviction counter fires, and the gauge tracks the
+    /// live count. Drives the feed via the same `watch<AgentState>` channel the
+    /// poller publishes on.
+    #[tokio::test]
+    async fn admission_feed_rebuilds_and_evicts() {
+        use std::collections::HashSet;
+
+        let url = "https://site.example/status/0.cbor";
+        let (a_view, a_thumb) = admitted_view(0xA1, url, 0);
+        let (b_view, b_thumb) = admitted_view(0xB1, url, 1);
+
+        let counters = Arc::new(L2Counters::new());
+        let directory = Arc::new(ArcSwap::from_pointee(MemberDirectory::new()));
+
+        // The feed loop rebuilds on each *fresh* snapshot (the channel's
+        // initial value is pre-seen, exactly as the poller's boot snapshot is
+        // consumed synchronously before the loop spawns). Start empty, then
+        // publish the real snapshots.
+        let (tx, rx) =
+            watch::channel(AgentState::new_synthetic(Vec::new(), 0, HashSet::new(), 0).unwrap());
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let feed = tokio::spawn(admission_feed_loop(
+            Arc::clone(&directory),
+            rx,
+            Arc::clone(&counters),
+            sd_tx.subscribe(),
+        ));
+
+        // Snapshot 1: both A and B active.
+        tx.send(
+            AgentState::new_synthetic(vec![a_view, b_view.clone()], 1_000, HashSet::new(), 1)
+                .unwrap(),
+        )
+        .unwrap();
+        wait_until(|| directory.load().len() == 2).await;
+        {
+            let d = directory.load();
+            assert!(d
+                .thumb_for_mac(&local_mac_from_thumbprint(&a_thumb))
+                .is_some());
+            assert!(d.get(&b_thumb).is_some());
+        }
+        assert_eq!(counters.admission_members_active.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            counters.admission_members_evicted.load(Ordering::Relaxed),
+            0
+        );
+
+        // Snapshot 2: A revoked → only B remains active.
+        tx.send(
+            AgentState::new_synthetic(vec![b_view], 2_000, HashSet::from([a_thumb]), 2).unwrap(),
+        )
+        .unwrap();
+        wait_until(|| directory.load().len() == 1).await;
+        {
+            let d = directory.load();
+            assert!(d.get(&a_thumb).is_none(), "A evicted from the directory");
+            assert!(d.get(&b_thumb).is_some(), "B retained");
+        }
+        assert_eq!(counters.admission_members_active.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters.admission_members_evicted.load(Ordering::Relaxed),
+            1,
+            "the revoked member's eviction is counted"
+        );
+
+        let _ = sd_tx.send(());
+        let _ = feed.await;
+    }
+
+    /// A directory hot-swap is visible to a *running* egress loop: before the
+    /// swap, a unicast to B drops as an unknown destination (no init); after
+    /// the swap admits B, the same unicast emits a pairwise init. Proves the
+    /// egress hot path reads the live `ArcSwap` per frame.
+    #[tokio::test]
+    async fn dynamic_directory_swap_visible_to_egress() {
+        let (a_ks, a_sks) = derive_keyset_from_seed([0xA6; 32]);
+        let a_kb: KeySetBytes = (&a_ks).into();
+        let a_mac = local_mac_from_thumbprint(&a_ks.thumbprint());
+        let agent = Arc::new(
+            L2ShimAgent::new(
+                L2ShimAgentConfig::new([0x00; 16], a_mac, false),
+                &a_kb,
+                a_sks,
+                Box::new(ChaCha20Rng::from_seed([0x66; 32])),
+            )
+            .expect("agent"),
+        );
+        let (b_ks, _) = derive_keyset_from_seed([0xB6; 32]);
+        let b_kb: KeySetBytes = (&b_ks).into();
+        let b_mac = local_mac_from_thumbprint(&b_ks.thumbprint());
+
+        let counters = Arc::new(L2Counters::new());
+        let directory = Arc::new(ArcSwap::from_pointee(MemberDirectory::new()));
+        let (bi_w, bi_r) = MemoryL2Device::pair(a_mac, a_mac);
+        let (s_w, _s_r) = MemoryL2Device::pair_with_mtu(a_mac, a_mac, SUBSTRATE_MTU as usize);
+        let clock: Arc<dyn Clock> = Arc::new(FixedClock::new(2_000));
+        let (sd_tx, _) = broadcast::channel::<()>(4);
+        let eg = tokio::spawn(egress_loop(
+            bi_r,
+            s_w,
+            agent,
+            Arc::clone(&directory),
+            Arc::new(IdentityResolver),
+            counters.clone(),
+            clock,
+            a_mac,
+            sd_tx.subscribe(),
+        ));
+
+        // Phase 1: B is not admitted → unknown-destination drop, no init.
+        bi_w.write_frame(&plaintext_unicast(b_mac, a_mac, b"one"))
+            .await
+            .unwrap();
+        wait_until(|| counters.no_sa_dropped.load(Ordering::Relaxed) == 1).await;
+        assert_eq!(counters.pairwise_init_sent.load(Ordering::Relaxed), 0);
+
+        // Hot-swap in a directory that admits B.
+        let mut d = MemberDirectory::new();
+        d.insert(b_kb).unwrap();
+        directory.store(Arc::new(d));
+
+        // Phase 2: the same unicast now initiates a pairwise exchange — the
+        // running loop picked up the swapped directory.
+        bi_w.write_frame(&plaintext_unicast(b_mac, a_mac, b"two"))
+            .await
+            .unwrap();
+        wait_until(|| counters.pairwise_init_sent.load(Ordering::Relaxed) == 1).await;
+
+        let _ = sd_tx.send(());
+        let _ = eg.await;
     }
 }
