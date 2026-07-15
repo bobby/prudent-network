@@ -123,11 +123,23 @@ impl RevocationPoller {
         clock: Arc<dyn Clock>,
     ) -> (Self, watch::Receiver<AgentState>) {
         let now_ms = clock.now_ms();
+        // Seed `generation` from the clock, not 0. The generation is a
+        // monotonic membership epoch that receivers use to reject stale
+        // group-epoch envelopes (`(generation, epoch)` strictly-greater). It is
+        // NOT persisted across a daemon restart, so starting from 0 would make a
+        // restarted distributor's envelopes read as *older* than what
+        // still-running peers already hold — they would reject every post-restart
+        // epoch as non-increasing until the counter climbed back. Seeding from
+        // `now_ms` makes a fresh process's generation exceed any value a prior
+        // process could have reached (uptime ≫ membership-change count), so a
+        // restart re-converges immediately. The clock is caller-injected, so this
+        // stays deterministic under the madsim lane (L18). Assumes boards are
+        // roughly time-synced (they are — Roughtime ±60s tolerance).
         let initial = AgentState {
             members: Arc::new(Vec::new()),
             now_ms,
             revoked_thumbprints: Arc::new(HashSet::new()),
-            generation: 0,
+            generation: now_ms,
         };
         let (state_tx, state_rx) = watch::channel(initial);
         let inner = RevocationPollerInner {
@@ -136,7 +148,7 @@ impl RevocationPoller {
             clock,
             members: Mutex::new(HashMap::new()),
             previous_active: Mutex::new(HashSet::new()),
-            generation: Mutex::new(0),
+            generation: Mutex::new(now_ms),
             state_tx,
         };
         (
@@ -286,13 +298,17 @@ impl RevocationPoller {
         }
 
         // Compute the delta: thumbprints that were active last tick
-        // but aren't this tick.
-        let revoked_delta: HashSet<PubkeyThumbprint> = {
+        // but aren't this tick, and whether the active set changed at all
+        // (in either direction) since the previous tick.
+        let (revoked_delta, membership_changed) = {
             let prev = inner
                 .previous_active
                 .lock()
                 .expect("previous_active poisoned");
-            prev.difference(&active_set).copied().collect()
+            let revoked_delta: HashSet<PubkeyThumbprint> =
+                prev.difference(&active_set).copied().collect();
+            let changed = *prev != active_set;
+            (revoked_delta, changed)
         };
         // Commit the new active set for the next tick's delta.
         *inner
@@ -300,10 +316,18 @@ impl RevocationPoller {
             .lock()
             .expect("previous_active poisoned") = active_set;
 
-        // Bump generation.
+        // Bump generation ONLY when the active set actually changed. The poller
+        // ticks on a fixed cadence, but the generation is a membership epoch, not
+        // a tick counter: bumping it every tick (even with stable membership)
+        // made the l2 shim re-key every pairwise SA and re-stamp the group epoch
+        // on every interval (a rekey storm), and coupled the epoch generation to
+        // uptime. Gating the bump on a real change keeps the generation a small,
+        // meaningful membership-change count.
         let generation = {
             let mut g = inner.generation.lock().expect("generation poisoned");
-            *g += 1;
+            if membership_changed {
+                *g += 1;
+            }
             *g
         };
 
@@ -454,6 +478,34 @@ mod tests {
             .contains(&PubkeyThumbprint([1; 32])));
         // Generation increments monotonically.
         assert!(second.generation > first.generation);
+    }
+
+    #[test]
+    fn generation_only_bumps_on_membership_change() {
+        let provider = crate::verifier::status::InMemoryStatusProvider::new();
+        provider.insert("https://site.example/status/0.cbor", sample_bucket(&[]));
+        let (poller, _rx) = RevocationPoller::new(
+            Arc::new(provider.clone()),
+            PollerConfig::default(),
+            Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
+        );
+        poller.register_member(sample_view(1, 0)).unwrap();
+        poller.register_member(sample_view(2, 1)).unwrap();
+        // First tick: empty → {1,2} is a change, so generation advances.
+        let first = poller.tick(1_700_000_500_000).unwrap();
+        // Second tick, identical membership: generation must NOT move — a stable
+        // membership must not churn the l2 pairwise SAs / group epoch.
+        let second = poller.tick(1_700_000_600_000).unwrap();
+        assert_eq!(
+            second.generation, first.generation,
+            "no membership change must not bump generation"
+        );
+        // A real revocation then advances it exactly once.
+        provider.insert("https://site.example/status/0.cbor", sample_bucket(&[0]));
+        let third = poller.tick(1_700_000_700_000).unwrap();
+        assert_eq!(third.generation, second.generation + 1);
+        // And it is seeded from the clock (restart-monotonic), not from 0.
+        assert!(first.generation > 1_700_000_000_000);
     }
 
     #[test]

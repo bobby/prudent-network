@@ -18,6 +18,13 @@ pub const MAX_CONFIG_BYTES: usize = 64 * 1024;
 pub const MAX_PATH_BYTES: usize = 4 * 1024;
 /// L7 cap on the substrate interface name.
 pub const MAX_IFACE_BYTES: usize = 64;
+/// L7 cap on a pinned status-signer hex key string (64 hex = 32 bytes).
+pub const MAX_PINNED_KEY_HEX: usize = 128;
+/// L7 cap on the number of pinned status-signer keys (one per issuing Site).
+pub const MAX_PINNED_STATUS_KEYS: usize = 64;
+/// L7 cap on a pinned issuer-DID string. Matches
+/// [`prudent_core::credentials::MAX_DID_URI_LEN`].
+pub const MAX_PINNED_ISSUER_LEN: usize = 256;
 /// Default UDS path for the stats surface.
 pub const DEFAULT_STATS_SOCKET: &str = "/tmp/prudent-l2d.sock";
 
@@ -95,6 +102,44 @@ pub struct DaemonConfig {
     /// skeleton; reserved).
     #[serde(default)]
     pub metrics_listen: Option<SocketAddr>,
+    /// Optional live admission feed (#50). When present, the daemon drives a
+    /// [`RevocationPoller`](prudent_admission::agents::RevocationPoller) off
+    /// the roster + status snapshot and hot-swaps the member directory as
+    /// members are revoked/expire — no restart. Mutually exclusive with
+    /// [`peers_file`](Self::peers_file): `admission` set → live-feed mode;
+    /// else the static/bench path is retained.
+    #[serde(default)]
+    pub admission: Option<AdmissionConfig>,
+}
+
+/// The `[admission]` live-feed configuration (#50).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdmissionConfig {
+    /// Roster file (`[[member]]` TOML) — the admitted member set the poller
+    /// tracks (see [`super::roster`]).
+    pub roster_file: PathBuf,
+    /// The seeded [`AdmissionSnapshot`](prudent_admission::verifier::AdmissionSnapshot)
+    /// file the poller re-reads each tick for live revocation status.
+    pub status_snapshot: PathBuf,
+    /// Pinned status-signer Ed25519 verifying keys, one per issuing Site. Every
+    /// roster member's `issuer` DID must have a pinned key here; the file-backed
+    /// status provider verifies each fetched bucket against them.
+    pub pinned_status_keys: Vec<PinnedStatusKey>,
+    /// Poll interval in seconds (default 30, floored 1). A revoked member is
+    /// evicted within one interval of the operator rewriting the snapshot.
+    #[serde(default)]
+    pub poll_interval_secs: Option<u64>,
+}
+
+/// One pinned issuer → status-signer key binding.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedStatusKey {
+    /// Issuing Site DID (matches roster members' `issuer`).
+    pub issuer: String,
+    /// The Site's status-signer Ed25519 verifying key, 64 lowercase hex.
+    pub ed25519: String,
 }
 
 fn default_stats_socket() -> PathBuf {
@@ -114,6 +159,20 @@ pub enum ConfigError {
     BadGroupId(usize),
     #[error("`{0}` is required unless substrate = \"disabled\"")]
     MissingIface(&'static str),
+    /// Both the static `peers_file` and the live `[admission]` feed were
+    /// configured; they are mutually exclusive membership sources. Rejecting
+    /// at parse time avoids the silent-precedence foot-gun of one quietly
+    /// winning (ADR-0068 §4 no-silent-degradation posture).
+    #[error("`peers_file` and `[admission]` are mutually exclusive membership sources")]
+    PeersAndAdmission,
+    /// The `[admission]` feed named no pinned status-signer keys; the
+    /// file-backed status provider would then verify no bucket and admit
+    /// nobody. Fail loud rather than boot an admits-nobody daemon.
+    #[error("`[admission]` requires at least one `pinned_status_keys` entry")]
+    NoPinnedStatusKeys,
+    /// Too many pinned status-signer keys.
+    #[error("too many pinned_status_keys: {0} > {MAX_PINNED_STATUS_KEYS}")]
+    TooManyPinnedKeys(usize),
 }
 
 /// Parse + L7-validate a config from a TOML string.
@@ -133,6 +192,14 @@ impl DaemonConfig {
         check_path(&self.stats_socket, "stats_socket")?;
         if let Some(pf) = &self.peers_file {
             check_path(pf, "peers_file")?;
+        }
+        // The static peers file and the live admission feed are mutually
+        // exclusive: exactly one membership source, chosen explicitly.
+        if self.peers_file.is_some() && self.admission.is_some() {
+            return Err(ConfigError::PeersAndAdmission);
+        }
+        if let Some(adm) = &self.admission {
+            adm.validate()?;
         }
         check_iface(&self.bridge_iface, "bridge_iface")?;
         check_iface(&self.substrate_iface, "substrate_iface")?;
@@ -212,6 +279,43 @@ impl DaemonConfig {
     }
 }
 
+impl AdmissionConfig {
+    /// Per-field L7 caps + semantic checks for the live-feed table.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        check_path(&self.roster_file, "admission.roster_file")?;
+        check_path(&self.status_snapshot, "admission.status_snapshot")?;
+        if self.pinned_status_keys.is_empty() {
+            return Err(ConfigError::NoPinnedStatusKeys);
+        }
+        if self.pinned_status_keys.len() > MAX_PINNED_STATUS_KEYS {
+            return Err(ConfigError::TooManyPinnedKeys(
+                self.pinned_status_keys.len(),
+            ));
+        }
+        for k in &self.pinned_status_keys {
+            if k.issuer.len() > MAX_PINNED_ISSUER_LEN {
+                return Err(ConfigError::FieldTooLong {
+                    field: "admission.pinned_status_keys.issuer",
+                    max: MAX_PINNED_ISSUER_LEN,
+                });
+            }
+            if k.ed25519.len() > MAX_PINNED_KEY_HEX {
+                return Err(ConfigError::FieldTooLong {
+                    field: "admission.pinned_status_keys.ed25519",
+                    max: MAX_PINNED_KEY_HEX,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The poll interval, defaulting to 30 s (floored at 1 s so a mis-set `0`
+    /// cannot spin the poller).
+    pub fn poll_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.poll_interval_secs.unwrap_or(30).max(1))
+    }
+}
+
 fn check_path(p: &Path, field: &'static str) -> Result<(), ConfigError> {
     if p.as_os_str().len() > MAX_PATH_BYTES {
         return Err(ConfigError::FieldTooLong {
@@ -286,6 +390,7 @@ mod tests {
             tt_refresh_secs: None,
             stats_socket: PathBuf::from(DEFAULT_STATS_SOCKET),
             metrics_listen: None,
+            admission: None,
         };
         assert!(matches!(base.group_id(), Err(ConfigError::BadGroupId(_))));
 
@@ -329,6 +434,67 @@ mod tests {
             parse_config_str(&big),
             Err(ConfigError::TooLarge(_))
         ));
+    }
+
+    const ADMISSION_SAMPLE: &str = r#"
+        keys_dir = "/etc/prudent-l2/keys"
+        group_id_hex = "0123456789abcdef0123456789abcdef"
+        substrate = "batman_adv"
+        bridge_iface = "br-lan"
+        substrate_iface = "prdt-sub"
+
+        [admission]
+        roster_file = "/etc/prudent-l2/roster.toml"
+        status_snapshot = "/var/lib/prudent-l2/admission-snapshot.cbor"
+        poll_interval_secs = 15
+        pinned_status_keys = [
+            { issuer = "did:web:site.example", ed25519 = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" },
+        ]
+    "#;
+
+    #[test]
+    fn parses_admission_feed() {
+        let cfg = parse_config_str(ADMISSION_SAMPLE).expect("parse");
+        let adm = cfg.admission.as_ref().expect("admission present");
+        assert_eq!(adm.pinned_status_keys.len(), 1);
+        assert_eq!(adm.poll_interval(), std::time::Duration::from_secs(15));
+        assert!(cfg.peers_file.is_none());
+    }
+
+    #[test]
+    fn rejects_peers_and_admission_together() {
+        // `peers_file` must precede the `[admission]` table, else TOML folds it
+        // into the table (where `deny_unknown_fields` would reject it first).
+        let both = ADMISSION_SAMPLE.replace(
+            "substrate = \"batman_adv\"",
+            "substrate = \"batman_adv\"\n        peers_file = \"/etc/prudent-l2/peers.toml\"",
+        );
+        assert!(matches!(
+            parse_config_str(&both),
+            Err(ConfigError::PeersAndAdmission)
+        ));
+    }
+
+    #[test]
+    fn rejects_admission_without_pinned_keys() {
+        let no_keys = ADMISSION_SAMPLE.replace(
+            "pinned_status_keys = [\n            { issuer = \"did:web:site.example\", ed25519 = \"00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff\" },\n        ]",
+            "pinned_status_keys = []",
+        );
+        assert!(matches!(
+            parse_config_str(&no_keys),
+            Err(ConfigError::NoPinnedStatusKeys)
+        ));
+    }
+
+    #[test]
+    fn admission_poll_interval_floors_at_one_second() {
+        let zero = ADMISSION_SAMPLE.replace("poll_interval_secs = 15", "poll_interval_secs = 0");
+        let cfg = parse_config_str(&zero).expect("parse");
+        assert_eq!(
+            cfg.admission.unwrap().poll_interval(),
+            std::time::Duration::from_secs(1)
+        );
     }
 
     #[test]

@@ -18,9 +18,12 @@
 //! ```
 //!
 //! This is a deliberately thin, hex-explicit format an operator scripts from
-//! each board's public keys. When the admission feed lands it replaces this
-//! loader wholesale — the directory the daemon consumes is identical either
-//! way (thumbprint → [`KeySetBytes`]), so nothing downstream changes.
+//! each board's public keys. The **live admission feed** ([`super::roster`] +
+//! the `[admission]` config, #50) is the production replacement: it feeds the
+//! same directory shape (thumbprint → [`KeySetBytes`]) but sources it from a
+//! [`RevocationPoller`](prudent_admission::agents::RevocationPoller) that evicts
+//! revoked/expired members live. This static loader is retained as the bench
+//! bridge; the two are mutually exclusive (`peers_file` XOR `[admission]`).
 //!
 //! Every field is length-bounded before decode (L7): the file byte cap, the
 //! peer-count cap, and each pubkey's exact expected length.
@@ -173,19 +176,11 @@ fn decode_hex(
     s: &str,
     expected: usize,
 ) -> Result<Vec<u8>, PeersError> {
-    let bytes = hex::decode(s.trim()).map_err(|e| PeersError::BadKey {
+    super::hexfield::decode_hex_exact(s, expected).map_err(|e| PeersError::BadKey {
         name: name.to_string(),
         field,
-        msg: format!("invalid hex: {e}"),
-    })?;
-    if bytes.len() != expected {
-        return Err(PeersError::BadKey {
-            name: name.to_string(),
-            field,
-            msg: format!("expected {expected} bytes, got {}", bytes.len()),
-        });
-    }
-    Ok(bytes)
+        msg: e.msg(),
+    })
 }
 
 /// Decode a hex field into a fixed-size array of exactly `N` bytes.

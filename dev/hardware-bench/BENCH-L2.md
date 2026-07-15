@@ -87,3 +87,14 @@ Convergence checklist (in order):
 - **stale images.** Reflash / redeploy from a musl build that includes the
   control plane (≥ the daemon-wiring PRs) — an older `prudent-l2d` only ran the
   control-plane scaffolding and moved no frames.
+- **live-feed mode needs a synced clock at start (`[admission]` only).** In
+  live admission-feed mode the distributor's group-epoch `generation` is
+  **seeded from the wall clock** (it is not persisted across a restart, so a
+  fresh process must exceed any value peers still hold — ADR-0084 §"Generation
+  model"). If the distributor board cold-boots with a regressed RTC (no
+  battery-backed clock) and `prudent-l2d` starts *before* Roughtime/NTP
+  corrects the clock, its epochs read as non-increasing and peers reject them
+  until the next membership change. Under systemd, order the daemon
+  `After=time-sync.target` (or the Roughtime unit) so the clock is corrected
+  before the daemon seeds `generation`. This runbook's group-multicast path
+  uses the static `peers.toml` and is unaffected.

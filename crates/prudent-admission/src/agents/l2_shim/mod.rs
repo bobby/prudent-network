@@ -37,6 +37,7 @@ pub mod keys;
 pub mod pairwise;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use ::rand_core::Rng as RngTrait;
@@ -163,6 +164,16 @@ pub struct L2ShimAgent {
     own_thumbprint: PubkeyThumbprint,
     rng: Mutex<Box<dyn RngTrait + Send>>,
     state: Mutex<ShimState>,
+    /// The admission generation at which the datapath should stamp newly
+    /// established pairwise SAs. The pairwise rekey sweep in [`Self::apply`]
+    /// (`sa_mgr.tick`) tears down any SA whose stored generation is older than
+    /// the live one, so SAs MUST be established at the current generation or a
+    /// stable membership re-keys them every tick. The daemon's control tick
+    /// publishes the live `AgentState` generation here before each `apply`, and
+    /// the egress / ingress loops read it when they initiate / answer a pairwise
+    /// exchange. Defaults to `1` (the datapath's `CONTROL_GENERATION`) until the
+    /// first control tick sets it.
+    membership_generation: AtomicU64,
 }
 
 impl L2ShimAgent {
@@ -199,7 +210,27 @@ impl L2ShimAgent {
             own_thumbprint,
             rng: Mutex::new(rng),
             state: Mutex::new(state),
+            // Matches the datapath's `CONTROL_GENERATION` until the first
+            // control tick publishes the live admission generation.
+            membership_generation: AtomicU64::new(1),
         })
+    }
+
+    /// The generation at which the datapath should establish new pairwise SAs
+    /// so the [`Self::apply`] rekey sweep stays coherent with a stable
+    /// membership. Read by the egress / ingress loops when they start / answer a
+    /// pairwise exchange; kept in step with the live admission generation by
+    /// [`Self::set_membership_generation`].
+    pub fn membership_generation(&self) -> u64 {
+        self.membership_generation.load(Ordering::Relaxed)
+    }
+
+    /// Publish the live admission generation the next pairwise sweep will run at.
+    /// The daemon's control tick calls this with the same generation it feeds to
+    /// [`Self::apply`], so SAs established after it are not immediately swept.
+    pub fn set_membership_generation(&self, generation: u64) {
+        self.membership_generation
+            .store(generation, Ordering::Relaxed);
     }
 
     fn fill(&self, buf: &mut [u8]) {

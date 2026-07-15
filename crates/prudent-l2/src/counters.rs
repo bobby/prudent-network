@@ -104,6 +104,39 @@ pub struct L2Counters {
     /// missing from group traffic until their directory entry is fixed
     /// (L11 — the otherwise-invisible half-partition).
     pub ctrl_recipient_malformed: AtomicU64,
+
+    // ---- Live admission feed (#50; the `admission_feed_loop`) -----------
+    /// Members in the live directory after the most recent admission-feed
+    /// swap. A current-state gauge (stored, not accumulated): the live
+    /// non-revoked, non-expired admitted set the control plane verifies
+    /// against.
+    pub admission_members_active: AtomicU64,
+    /// Members evicted across admission-feed swaps: present in the prior
+    /// directory but absent from the freshly-polled active set (revoked or
+    /// expired). The revocation-propagation payoff made visible (L11/L28) —
+    /// an evicted member's control frames now drop as `ctrl_unknown_sender`
+    /// and it is dropped from the distributor's epoch recipients.
+    pub admission_members_evicted: AtomicU64,
+    /// Roster members the [`RevocationPoller`] refused to register at boot
+    /// (member/issuer cap exceeded). An unregistered member is never polled
+    /// for revocation, so a later revocation of it would go unenforced — a
+    /// silent-drop path made loud (L28).
+    ///
+    /// [`RevocationPoller`]: prudent_admission::agents::RevocationPoller
+    pub admission_register_failed: AtomicU64,
+    /// Active members skipped during an admission-feed directory rebuild:
+    /// `subject_keys` did not form a valid thumbprint, so the member could
+    /// not be indexed. Should never fire (the roster loader length-checks
+    /// every key), so a nonzero value is a corruption/plumbing signal (L11).
+    pub admission_member_key_invalid: AtomicU64,
+    /// Admission poll ticks that failed (unreadable/corrupt status snapshot,
+    /// registration cap). The `poller_drive_loop` keeps the last-good
+    /// snapshot and continues, so revocation propagation silently stalls
+    /// until the snapshot is healthy again — this dedicated counter makes
+    /// that stall a loud, alertable signal rather than an absence-of-change
+    /// the operator can only infer from `admission_members_active` failing to
+    /// move (L28 — no "detect via X not incrementing").
+    pub admission_poll_failed: AtomicU64,
 }
 
 impl L2Counters {
@@ -119,6 +152,18 @@ impl L2Counters {
                 let name = concat!("production_l2_", stringify!($field), "_total");
                 s.push_str(&format!("# HELP {name} {}\n", $help));
                 s.push_str(&format!("# TYPE {name} counter\n"));
+                s.push_str(&format!("{name} {}\n", self.$field.load(Ordering::Relaxed)));
+            }};
+        }
+        // A current-state gauge (stored, can rise *and fall*). It carries no
+        // `_total` suffix (reserved for monotonic counters) and is typed
+        // `gauge`, so a member drop reads as a decline instead of a spurious
+        // counter reset that `rate()`/`increase()` would spike on.
+        macro_rules! gauge {
+            ($field:ident, $help:literal) => {{
+                let name = concat!("production_l2_", stringify!($field));
+                s.push_str(&format!("# HELP {name} {}\n", $help));
+                s.push_str(&format!("# TYPE {name} gauge\n"));
                 s.push_str(&format!("{name} {}\n", self.$field.load(Ordering::Relaxed)));
             }};
         }
@@ -226,9 +271,29 @@ impl L2Counters {
             tt_resolved,
             "client-behind-node unicast frames resolved to an owning originator (batman TT)"
         );
-        row!(
+        gauge!(
             ctrl_recipient_malformed,
             "group-epoch recipients skipped: subject_keys not a valid hybrid-KEM key"
+        );
+        gauge!(
+            admission_members_active,
+            "members in the live directory after the latest admission-feed swap"
+        );
+        row!(
+            admission_members_evicted,
+            "members evicted across admission-feed swaps (revoked or expired)"
+        );
+        row!(
+            admission_register_failed,
+            "roster members the RevocationPoller refused to register (cap exceeded)"
+        );
+        row!(
+            admission_member_key_invalid,
+            "active members skipped on directory rebuild: subject_keys not a valid thumbprint"
+        );
+        row!(
+            admission_poll_failed,
+            "admission poll ticks that failed (revocation propagation stalled on last-good snapshot)"
         );
         s
     }
@@ -251,13 +316,23 @@ mod tests {
         assert!(text.contains("production_l2_pairwise_crypto_failed_total 0"));
         assert!(text.contains("production_l2_pairwise_init_replay_dropped_total 0"));
         assert!(text.contains("production_l2_tt_resolved_total 0"));
-        assert!(text.contains("production_l2_ctrl_recipient_malformed_total 0"));
-        // 33 counters × 3 lines (HELP/TYPE/value).
+        // The two current-state gauges carry no `_total` suffix and are typed
+        // `gauge`, not `counter` (a member drop must read as a decline, not a
+        // counter reset).
+        assert!(text.contains("production_l2_ctrl_recipient_malformed 0"));
+        assert!(text.contains("production_l2_admission_members_active 0"));
+        assert!(text.contains("# TYPE production_l2_admission_members_active gauge"));
+        assert!(!text.contains("production_l2_admission_members_active_total"));
+        assert!(text.contains("production_l2_admission_members_evicted_total 0"));
+        assert!(text.contains("production_l2_admission_register_failed_total 0"));
+        assert!(text.contains("production_l2_admission_member_key_invalid_total 0"));
+        assert!(text.contains("production_l2_admission_poll_failed_total 0"));
+        // 38 metrics × 3 lines (HELP/TYPE/value).
         assert_eq!(
             text.lines()
                 .filter(|l| l.starts_with("production_"))
                 .count(),
-            33
+            38
         );
     }
 }
