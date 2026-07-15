@@ -176,19 +176,11 @@ fn decode_hex(
     s: &str,
     expected: usize,
 ) -> Result<Vec<u8>, PeersError> {
-    let bytes = hex::decode(s.trim()).map_err(|e| PeersError::BadKey {
+    super::hexfield::decode_hex_exact(s, expected).map_err(|e| PeersError::BadKey {
         name: name.to_string(),
         field,
-        msg: format!("invalid hex: {e}"),
-    })?;
-    if bytes.len() != expected {
-        return Err(PeersError::BadKey {
-            name: name.to_string(),
-            field,
-            msg: format!("expected {expected} bytes, got {}", bytes.len()),
-        });
-    }
-    Ok(bytes)
+        msg: e.msg(),
+    })
 }
 
 /// Decode a hex field into a fixed-size array of exactly `N` bytes.

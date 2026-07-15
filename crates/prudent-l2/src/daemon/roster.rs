@@ -126,6 +126,14 @@ pub enum RosterError {
     Thumbprint { name: String, msg: String },
     #[error("more than one member flagged distributor: `{first}` and `{second}`")]
     MultipleDistributors { first: String, second: String },
+    /// Two `[[member]]` entries resolve to the same four-pubkey thumbprint.
+    /// The poller keys members by thumbprint, so a duplicate would silently
+    /// last-wins — a member polled against whichever entry's `status_url` /
+    /// `status_index` registered last, so a revocation targeting the intended
+    /// bucket bit could go unenforced. Reject loudly instead (the same posture
+    /// as [`MultipleDistributors`](Self::MultipleDistributors)).
+    #[error("duplicate member: `{first}` and `{second}` share one thumbprint")]
+    DuplicateMember { first: String, second: String },
 }
 
 /// Load + validate a roster file from disk.
@@ -165,6 +173,10 @@ pub fn parse_roster_str(s: &str) -> Result<LoadedRoster, RosterError> {
 
     let mut members = Vec::with_capacity(parsed.member.len());
     let mut authorized_distributor: Option<(String, PubkeyThumbprint)> = None;
+    // Thumbprint → the name of the entry that first claimed it, so a duplicate
+    // keyset is a loud error rather than a silent last-wins registration.
+    let mut seen: std::collections::HashMap<PubkeyThumbprint, String> =
+        std::collections::HashMap::new();
     for m in &parsed.member {
         // Cap the `name` label first — every error below clones it, and it is
         // itself attacker-controlled (L7). Don't echo the oversized value into
@@ -190,6 +202,12 @@ pub fn parse_roster_str(s: &str) -> Result<LoadedRoster, RosterError> {
             name: m.name.clone(),
             msg: format!("{e}"),
         })?;
+        if let Some(first) = seen.insert(thumb, m.name.clone()) {
+            return Err(RosterError::DuplicateMember {
+                first,
+                second: m.name.clone(),
+            });
+        }
         let issuer = DidUri::new(&m.issuer).map_err(|e| RosterError::BadField {
             name: m.name.clone(),
             field: "issuer",
@@ -262,19 +280,11 @@ fn decode_hex(
     s: &str,
     expected: usize,
 ) -> Result<Vec<u8>, RosterError> {
-    let bytes = hex::decode(s.trim()).map_err(|e| RosterError::BadField {
+    super::hexfield::decode_hex_exact(s, expected).map_err(|e| RosterError::BadField {
         name: name.to_string(),
         field,
-        msg: format!("invalid hex: {e}"),
-    })?;
-    if bytes.len() != expected {
-        return Err(RosterError::BadField {
-            name: name.to_string(),
-            field,
-            msg: format!("expected {expected} bytes, got {}", bytes.len()),
-        });
-    }
-    Ok(bytes)
+        msg: e.msg(),
+    })
 }
 
 /// Decode a hex field into a fixed-size array of exactly `N` bytes.
@@ -471,6 +481,37 @@ mod tests {
                 field: "issuer",
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_thumbprint() {
+        let (a, _) = keyset(0xA8);
+        // Same keyset, two entries with different metadata (status_index 0 vs 1).
+        let toml = format!(
+            "{}{}",
+            member_block(
+                "first",
+                false,
+                &a,
+                "did:web:site.example",
+                "https://site.example/status/0.cbor",
+                0,
+                1_900_000_000_000
+            ),
+            member_block(
+                "second",
+                false,
+                &a,
+                "did:web:site.example",
+                "https://site.example/status/0.cbor",
+                1,
+                1_900_000_000_000
+            ),
+        );
+        assert!(matches!(
+            parse_roster_str(&toml),
+            Err(RosterError::DuplicateMember { .. })
         ));
     }
 

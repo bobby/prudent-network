@@ -24,6 +24,7 @@
 
 pub mod config;
 pub mod datapath;
+pub mod hexfield;
 pub mod peers;
 pub mod roster;
 pub mod signals;
@@ -89,6 +90,26 @@ pub enum DaemonError {
     },
     #[error("admission poller initial tick failed: {0}")]
     AdmissionTick(String),
+    /// A roster member's `issuer` DID has no matching entry in
+    /// `[admission].pinned_status_keys`. The file-backed status provider can
+    /// only verify a bucket signed by a pinned key, so this member's status
+    /// could never be checked and every poll tick would fail its bucket fetch —
+    /// caught here at load rather than as a fatal first-tick surprise.
+    #[error("roster member issuer `{issuer}` has no pinned status-signer key")]
+    RosterIssuerUnpinned { issuer: String },
+    /// `distributor` in the top-level config disagrees with the roster's
+    /// `distributor = true` flag: either this node is the roster's authorized
+    /// distributor but `distributor = false` (so no node emits group epochs), or
+    /// `distributor = true` while the roster names a different distributor (so
+    /// peers reject this node's envelopes). Group traffic would silently never
+    /// key; fail loud instead.
+    #[error(
+        "distributor role mismatch: config distributor = {cfg_distributor}, but the roster {roster_side}"
+    )]
+    DistributorRoleMismatch {
+        cfg_distributor: bool,
+        roster_side: &'static str,
+    },
 }
 
 /// Load + validate a config file from disk.
@@ -129,10 +150,43 @@ pub fn check_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
     // missing/corrupt snapshot surfaces as a fatal initial-tick error at `run`
     // time, path-attributed, per ADR-0068 §4.)
     if let Some(adm) = &cfg.admission {
-        roster::load_roster(&adm.roster_file)?;
-        build_pinned_status_keys(&adm.pinned_status_keys)?;
+        let roster = roster::load_roster(&adm.roster_file)?;
+        let pinned = build_pinned_status_keys(&adm.pinned_status_keys)?;
+        check_roster_issuers_pinned(&roster, &pinned)?;
     }
     Ok(cfg)
+}
+
+/// Every roster member's `issuer` DID must have a pinned status-signer key, or
+/// its status bucket can never be verified and every poll tick fails. Enforce
+/// the invariant the `[admission]` docs assert but the loaders don't, so a
+/// missing pin is a `check-config` failure rather than a fatal first-tick error.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_roster_issuers_pinned(
+    roster: &roster::LoadedRoster,
+    pinned: &std::collections::HashMap<
+        prudent_core::credentials::DidUri,
+        ed25519_dalek::VerifyingKey,
+    >,
+) -> Result<(), DaemonError> {
+    for m in &roster.members {
+        if !pinned.contains_key(&m.issuer) {
+            return Err(DaemonError::RosterIssuerUnpinned {
+                issuer: m.issuer.as_str().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Non-Linux/macOS stub: `build_pinned_status_keys` returns `()` there, so the
+/// cross-check is a no-op (the `run` path that needs the map is Linux/macOS only).
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn check_roster_issuers_pinned(
+    _roster: &roster::LoadedRoster,
+    _pinned: &(),
+) -> Result<(), DaemonError> {
+    Ok(())
 }
 
 /// Decode the `[admission]` table's pinned status-signer keys into the
@@ -154,16 +208,10 @@ fn build_pinned_status_keys(
             issuer: k.issuer.clone(),
             msg: format!("invalid DID: {e}"),
         })?;
-        let bytes = hex::decode(k.ed25519.trim()).map_err(|e| DaemonError::PinnedKey {
-            issuer: k.issuer.clone(),
-            msg: format!("invalid hex: {e}"),
-        })?;
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| DaemonError::PinnedKey {
+        let arr =
+            hexfield::decode_hex_fixed::<32>(&k.ed25519).map_err(|e| DaemonError::PinnedKey {
                 issuer: k.issuer.clone(),
-                msg: format!("expected 32 bytes, got {}", bytes.len()),
+                msg: e.msg(),
             })?;
         let vk =
             ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|e| DaemonError::PinnedKey {
@@ -415,6 +463,26 @@ fn spawn_datapath(
     if let Some(adm) = &cfg.admission {
         // ---- Live admission feed (#50) ----
         let loaded = roster::load_roster(&adm.roster_file)?;
+        // If the roster explicitly names a distributor, the top-level
+        // `distributor` flag (which decides whether this node actually emits
+        // group epochs) must agree with whether that named distributor is this
+        // node. Otherwise group traffic silently never keys — either no node
+        // emits, or this node emits envelopes every peer rejects. (No explicit
+        // roster flag → fall back to `thumb` and don't cross-check, matching the
+        // static peers path where `distributor` stands alone.)
+        if let Some(roster_dist) = loaded.authorized_distributor {
+            let self_is_roster_distributor = roster_dist == thumb;
+            if cfg.distributor != self_is_roster_distributor {
+                return Err(DaemonError::DistributorRoleMismatch {
+                    cfg_distributor: cfg.distributor,
+                    roster_side: if self_is_roster_distributor {
+                        "flags this node as the distributor (set distributor = true)"
+                    } else {
+                        "names a different distributor (set distributor = false)"
+                    },
+                });
+            }
+        }
         authorized_distributor = loaded.authorized_distributor.unwrap_or(thumb);
         let pinned = build_pinned_status_keys(&adm.pinned_status_keys)?;
         let provider =
@@ -477,10 +545,13 @@ fn spawn_datapath(
         );
         directory.store(Arc::new(dir0));
         control_state_rx = poller.subscribe();
-        // Feed loop: rebuild + hot-swap the directory on each fresh snapshot.
+        // Feed loop: rebuild + hot-swap the directory on each membership change.
+        // Seed it with the boot snapshot's generation so it skips re-processing
+        // the snapshot `dir0` was already built from.
         extra.push(tokio::spawn(admission_feed_loop(
             Arc::clone(&directory),
             feed_rx,
+            initial.generation,
             Arc::clone(counters),
             shutdown_tx.subscribe(),
         )));

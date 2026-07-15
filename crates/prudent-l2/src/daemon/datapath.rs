@@ -246,7 +246,11 @@ pub async fn egress_loop<B, S>(
                         .get(&peer)
                         .is_none_or(|t| now.saturating_sub(*t) >= PAIRWISE_INIT_MIN_INTERVAL_MS);
                     if due {
-                        match agent.initiate_pairwise(peer, now, CONTROL_GENERATION) {
+                        // Establish at the live membership generation (kept in
+                        // step by the control tick), NOT the fixed
+                        // `CONTROL_GENERATION`, so the pairwise rekey sweep does
+                        // not tear this SA down on the next tick.
+                        match agent.initiate_pairwise(peer, now, agent.membership_generation()) {
                             Ok(init_env) => {
                                 emit_control(
                                     &substrate,
@@ -431,7 +435,9 @@ pub async fn ingress_loop<S, B>(
                 cf.tag,
                 cf.envelope,
                 now,
-                CONTROL_GENERATION,
+                // Answer a pairwise init at the live membership generation (as
+                // egress initiates), so the responder SA is not swept next tick.
+                agent.membership_generation(),
             );
             if state.boots.len() > peers_before {
                 peer_joined.notify_one();
@@ -541,9 +547,18 @@ pub(crate) fn build_directory_from_members(
 pub async fn admission_feed_loop(
     directory: Arc<ArcSwap<MemberDirectory>>,
     mut state_rx: watch::Receiver<AgentState>,
+    boot_generation: u64,
     counters: Arc<L2Counters>,
     mut shutdown: broadcast::Receiver<()>,
 ) {
+    // The poller re-sends an `AgentState` every tick but only advances
+    // `generation` on an actual membership change, so gate the (allocating)
+    // directory rebuild on the generation moving. `boot_generation` is the
+    // generation of the snapshot `spawn_datapath` already built the initial
+    // directory from — starting here skips the redundant boot re-processing
+    // (the watch channel's initial value is unseen to this fresh receiver) as
+    // well as every steady-state no-change tick.
+    let mut last_generation = boot_generation;
     loop {
         tokio::select! {
             biased;
@@ -554,10 +569,14 @@ pub async fn admission_feed_loop(
                 }
             }
         }
-        let members: Arc<Vec<MemberView>> = {
+        let (members, generation): (Arc<Vec<MemberView>>, u64) = {
             let snap = state_rx.borrow_and_update();
-            Arc::clone(&snap.members)
+            (Arc::clone(&snap.members), snap.generation)
         };
+        if generation == last_generation {
+            continue; // no membership change since the last rebuild
+        }
+        last_generation = generation;
         let new_dir = build_directory_from_members(&members, &counters);
         // Members present in the prior directory but gone from the new active
         // set — the revocation/expiry eviction made visible.
@@ -752,6 +771,10 @@ pub async fn control_tick_loop<S>(
                 generation: snap.generation.max(CONTROL_GENERATION),
             }
         };
+        // Publish the generation the pairwise sweep below will run at BEFORE
+        // applying, so the egress / ingress loops establish new SAs at the same
+        // generation and a stable membership does not churn them.
+        agent.set_membership_generation(state.generation);
         match agent.apply(&state) {
             Ok(out) => {
                 if let Some(boot) = out.boot_nonce_announcement {
@@ -1664,9 +1687,12 @@ mod tests {
         let (tx, rx) =
             watch::channel(AgentState::new_synthetic(Vec::new(), 0, HashSet::new(), 0).unwrap());
         let (sd_tx, _) = broadcast::channel::<()>(4);
+        // Boot generation 0 (the empty initial snapshot); the real snapshots
+        // below carry strictly higher generations, so each is processed.
         let feed = tokio::spawn(admission_feed_loop(
             Arc::clone(&directory),
             rx,
+            0,
             Arc::clone(&counters),
             sd_tx.subscribe(),
         ));
