@@ -510,8 +510,17 @@ Every top-level CBOR map carries `v` at key 0; keys [0, 23] spec-reserved; [24, 
 
 - **Confidentiality and integrity** of QUIC payloads against any adversary not holding session keys
 - **Authenticity of peer identity** against TOFU-pinned keys or admission-layer VCs
-- **Post-quantum resistance** at the session-establishment layer
-- **Forwarder payload unlinkability** (forwarders see addresses but cannot read QUIC payloads)
+- **Hybrid key establishment** for link sessions (X25519 + ML-KEM-768),
+  with confidentiality subject to the component security assumptions. Live TLS
+  authentication currently uses a delegated Ed25519 key and does not establish
+  active post-quantum authentication; issue #65 tracks that boundary.
+- **Link confidentiality from non-participants.** Ordinary IPv6 forwarding
+  decrypts and re-encrypts each adjacent-peer QUIC link. Intermediate relays can
+  inspect the inner IPv6 packet, including any application plaintext. Sensitive
+  conversations require independently authenticated endpoint E2E protection;
+  the MLS channel is a separate application mechanism with integration gates
+  tracked in ADR-0078 and issues #64/#73. Link encryption does not attest the
+  original sender of a transit packet.
 - **Connection migration** for multihoming and mobility without breaking application sessions
 - **DoS resistance** at the rate-limit and memory-bound level specified in §6.4
 

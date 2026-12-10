@@ -39,7 +39,7 @@ use alloc::vec::Vec;
 use coset::{CborSerializable, CoseSign1, HeaderBuilder, ProtectedHeader};
 use thiserror::Error;
 
-use super::cbor::{CodecError, MAX_DECODE_BYTES};
+use super::cbor::{validate_cose_resources, CodecError, MAX_DECODE_BYTES};
 use super::cose::{alg_int, alg_label, COSE_ALG_ED25519};
 use crate::crypto::primitives::{verify_ed25519, VerifyError, ED25519_SIG_LEN};
 
@@ -122,12 +122,7 @@ impl Ed25519Envelope {
     /// Does NOT verify the signature cryptographically; call
     /// [`Self::verify`] afterwards with the expected public key.
     pub fn decode(bytes: &[u8]) -> Result<Self, CoseSign1Error> {
-        if bytes.len() > MAX_DECODE_BYTES {
-            return Err(CoseSign1Error::Cbor(CodecError::TooLarge {
-                actual: bytes.len(),
-                limit: MAX_DECODE_BYTES,
-            }));
-        }
+        validate_cose_resources(bytes, MAX_DECODE_BYTES, false)?;
         let cose = CoseSign1::from_slice(bytes)
             .map_err(|e| CoseSign1Error::StructuralParse(format!("{e:?}")))?;
 

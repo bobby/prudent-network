@@ -28,7 +28,7 @@
 //! | **L2 — Strict-subset parser** | `dcbor` is the canonicality oracle; non-canonical bytes are rejected at decode time. |
 //! | **L3 — `ByteString` everywhere** | [`cbor::ByteString`] is re-exported; downstream wire types MUST use it (bare `Vec<u8>` encodes as `Array<uint>` under dCBOR — silent type confusion). |
 //! | **L4 — Two-entry COSE_Sign** | [`cose::HybridEnvelope44`]/`65` are non-optional two-field shapes; single-entry construction is a compile error. Decode rejects 1-entry / 0-entry / 3-entry `signatures` arrays. |
-//! | **L7 — Adversary size caps** | [`cbor::decode_with_limit`] takes an explicit `max_bytes`. |
+//! | **L7 — Adversary resource caps** | [`cbor::decode_with_limit`] bounds bytes, nesting, container sizes, and total items before dependency decoding (ADR-0086); COSE protected headers are guarded separately. |
 //! | **L11 — Visible failures** | [`cbor::CodecError`] discriminates parse / non-canonical / too-large / wrong-type / envelope-structural failures. |
 //!
 //! # `dcbor` vs `coset` canonicality

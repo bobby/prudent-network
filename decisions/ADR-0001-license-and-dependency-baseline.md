@@ -5,6 +5,9 @@
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** none (first ADR; establishes the convention)
 
+**Dependency amendment (2026-12-10):** [ADR-0089](ADR-0089-dependency-audit-remediation.md)
+removes unused dependencies and updates the retained security baseline.
+
 ## Context
 
 Phase 0 implementation cannot begin without two foundational decisions:

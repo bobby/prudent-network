@@ -11,11 +11,11 @@
 //!
 //! per `PROTOCOLS §2` and §6. This module adds three things on top:
 //!
-//! 1. **Adversary-time size caps (L7).** [`decode_with_limit`] rejects
-//!    input larger than the caller-specified limit *before* invoking
-//!    dcbor's decoder. Default for general use is [`MAX_DECODE_BYTES`]
-//!    (1 MiB); tight boundary callers (admission verifier, mesh
-//!    receive path) pass smaller limits sized to the artifact class.
+//! 1. **Adversary-time resource caps (L7).** [`decode_with_limit`] uses
+//!    [`validate_resources`] to bound bytes, nesting, container sizes, and
+//!    object counts before invoking dcbor's recursive decoder (ADR-0086).
+//!    Default byte cap is [`MAX_DECODE_BYTES`] (1 MiB); boundary callers
+//!    supply artifact-specific caps.
 //! 2. **Uniform error surface ([`CodecError`]).** dcbor's error is
 //!    structurally rich but inconsistently flavoured; [`CodecError`]
 //!    discriminates decode / encode / non-canonical / too-large / wrong-type
@@ -38,6 +38,12 @@ use alloc::vec::Vec;
 pub use dcbor::ByteString;
 use thiserror::Error;
 
+mod resources;
+pub use resources::{
+    validate_resources, MAX_CBOR_CONTAINER_ENTRIES, MAX_CBOR_DEPTH, MAX_CBOR_ITEMS,
+    MAX_COSE_PROTECTED_HEADER_BYTES,
+};
+
 /// Default adversary-time size cap for decode operations: 1 MiB.
 ///
 /// Caller-supplied limits via [`decode_with_limit`] take precedence;
@@ -59,6 +65,22 @@ pub enum CodecError {
     /// invoking dcbor's decoder.
     #[error("input size {actual} bytes exceeds limit of {limit} bytes")]
     TooLarge { actual: usize, limit: usize },
+
+    /// Container/tag nesting exceeded the fixed-stack parsing budget (L7).
+    #[error("CBOR nesting exceeds limit of {limit} containers/tags")]
+    NestingTooDeep { limit: usize },
+
+    /// Too many CBOR objects would be materialized even within the byte cap.
+    #[error("CBOR item count exceeds limit of {limit}")]
+    TooManyItems { limit: usize },
+
+    /// One array or map advertised too many entries before any allocation.
+    #[error("CBOR container has {actual} entries, exceeding limit of {limit}")]
+    ContainerTooLarge { actual: u64, limit: usize },
+
+    /// The allocation-free preflight found incomplete or unsupported structure.
+    #[error("invalid, truncated, indefinite, or trailing CBOR structure")]
+    MalformedStructure,
 
     /// dcbor rejected the input as non-canonical or malformed. Catches
     /// indefinite-length encoding, non-shortest integers, non-canonical
@@ -96,13 +118,48 @@ pub enum CodecError {
 /// limit sized to the artifact class the caller expects (a Member VC
 /// is bounded much tighter than a generic wire blob).
 pub fn decode_with_limit(bytes: &[u8], max_bytes: usize) -> Result<dcbor::CBOR, CodecError> {
-    if bytes.len() > max_bytes {
-        return Err(CodecError::TooLarge {
-            actual: bytes.len(),
-            limit: max_bytes,
-        });
-    }
+    validate_resources(bytes, max_bytes)?;
     dcbor::CBOR::try_from_data(bytes).map_err(|e| CodecError::Decode(e.to_string()))
+}
+
+/// Guard outer and embedded protected-header CBOR before `coset` parses it.
+/// Signed payloads may be JSON or arbitrary bytes and are deliberately opaque.
+#[cfg(feature = "crypto")]
+pub(crate) fn validate_cose_resources(
+    bytes: &[u8],
+    max_bytes: usize,
+    multiple_signatures: bool,
+) -> Result<(), CodecError> {
+    use dcbor::CBORCase;
+
+    fn header(value: Option<&dcbor::CBOR>) -> Result<(), CodecError> {
+        if let Some(value) = value {
+            if let CBORCase::ByteString(encoded) = value.as_case() {
+                if !encoded.is_empty() {
+                    decode_with_limit(encoded.data(), MAX_COSE_PROTECTED_HEADER_BYTES)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let outer = decode_with_limit(bytes, max_bytes)?;
+    if let CBORCase::Array(fields) = outer.as_case() {
+        header(fields.first())?;
+        if multiple_signatures {
+            if let Some(signatures) = fields.get(3) {
+                if let CBORCase::Array(signatures) = signatures.as_case() {
+                    // The outer decoder already bounded this collection's size.
+                    for signature in signatures {
+                        if let CBORCase::Array(fields) = signature.as_case() {
+                            header(fields.first())?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decode with the default [`MAX_DECODE_BYTES`] cap (1 MiB).
@@ -162,12 +219,12 @@ mod tests {
 
     #[test]
     fn decode_rejects_indefinite_length_array() {
-        // CBOR indefinite-length array: 0x9f ... 0xff. dcbor rejects.
+        // The preflight rejects indefinite lengths before dependency decoding.
         let indefinite_array = vec![0x9f, 0x01, 0x02, 0xff];
         let err = decode(&indefinite_array).unwrap_err();
         assert!(
-            matches!(err, CodecError::Decode(_)),
-            "expected Decode error, got {err:?}"
+            matches!(err, CodecError::MalformedStructure),
+            "expected structural error, got {err:?}"
         );
     }
 

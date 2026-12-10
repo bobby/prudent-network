@@ -1,7 +1,84 @@
 # Prudent — Joint Threat Model
 
-**Status:** Design draft, v0.1
+**Status:** Design draft, v0.2 — Milestone 1 privacy requirements and implementation gaps
 **Scope:** The combined system formed by *Prudent Admission* + *Prudent Mesh* + *Prudent Protocols*. Each spec carries its own per-layer threat-model section; this document covers the interactions between layers and the integrated-deployment surface that no single spec owns.
+
+## 0. Trusted-community privacy requirements
+
+The pilot requires private, identity-attested communication over internet links
+and local networks during internet outages. Surveillance is an anti-goal. This
+section defines acceptance requirements; it does not assert that all mechanisms
+below are implemented. Issues #60–#81 track the gaps. The application and authority
+choices remain proposed in ADR-0085; these privacy requirements apply to either.
+
+### 0.1 Assets, roles, and boundaries
+
+Protected assets are conversation content and attachments, private keys and
+recovery material, human-to-device bindings, membership/affiliation information,
+and association patterns (who communicates with whom, when, and how often).
+
+- **Attesters** may know the membership facts needed for enrollment and recovery.
+  Their authority to attest a device does not authorize them to decrypt its
+  conversations or silently replace a previously verified correspondent key.
+- **Network operators and relays** necessarily observe their local link endpoints,
+  sizes, timing, and some routing topology. They must not receive conversation
+  decryption keys merely by operating infrastructure.
+- **Members** may access only conversations and services explicitly authorized for
+  them. Network membership is not conversation membership. A recipient can copy
+  or disclose plaintext they legitimately receive; Prudent cannot prevent that.
+- **Device endpoints** hold conversation keys. Endpoint compromise exposes the
+  content and keys available on that endpoint. Device revocation restricts future
+  access according to the enforced policy; it cannot erase already learned data.
+- **Auditors** receive the minimum confidential evidence needed for authorized
+  issuance/security review. Public transparency must not expose member names,
+  affiliation, contact graphs, or conversation events.
+
+A valid router credential attests the router's authorized key, not the person
+using a client behind it. The application must authenticate the current
+correspondent key and its enrollment/continuity assertion. A previously verified
+key change requires an authenticated continuity/recovery event and visible
+reverification behavior; a new issuer assertion alone must not silently replace
+a verified contact. #62 and #73 implement this boundary for the chosen client.
+
+### 0.2 Required outcomes and evidence
+
+| Requirement | Required control and negative evidence | Current gate |
+|-------------|----------------------------------------|--------------|
+| Content private from infrastructure | Endpoint E2E encryption; a transit relay/operator cannot decrypt or undetectably alter a selected application's private conversation | #64, #73, #78; link QUIC alone does not provide this |
+| Verified correspondent | Application key possession plus verified enrollment/continuity, including client-behind-router and malicious key-substitution cases | #62, #65, #73; membership alone is insufficient |
+| Isolated conversations | Per-conversation/group authorization, authenticated senders, and cryptographic removal; another admitted member must fail to decrypt or forge a sender | #73; L2 shared group keys alone do not attest individual senders |
+| Scoped identity and recovery | Per-device lifecycle and scoped identifiers, preserving cryptographic cross-binding while avoiding unnecessary correlation | #62, #59; existing four-key IDs remain until an approved migration |
+| Effective revocation | Retained credentials fail new access after the selected deadline; existing-session handling, failed apply, and restart are exercised with actual consumers | #67, #71, #72, #80; observation counters are not enforcement evidence |
+| Bounded offline trust | Explicit status-age/authority limits, trusted elapsed time, rollback protection, and partition/heal tests | #63, #57, #58; remote revocation is unknowable while disconnected |
+| Confidential auditability | Log commitments bind accepted credential assertions; authorized auditors can inspect evidence without publishing membership or activity | #66, #77; UUID-only inclusion is insufficient |
+| Minimal telemetry | Capture selected daemon/application diagnostics and prove absence of plaintext, private keys, bearer credentials, and communication-history records | #61, #72, #78; requires chosen-client integration coverage |
+| Stated PQ guarantees | Inventory and test authentication, key establishment, recovery, and status paths separately; reject unsupported/downgraded profiles | #65, #79, #77; a PQ credential does not upgrade a consumer's session protocol |
+
+MLS sender-authentication and relay-tampering negatives already exist in
+`prudent-mesh/src/group/channel.rs`. They establish properties of that mechanism,
+not completed admission identity binding, a mobile client, or a deployed private
+communication service. Integration must preserve those properties end to end.
+
+### 0.3 Data minimization and retention policy
+
+The default pilot telemetry policy is aggregate counts and bounded error reasons,
+without central per-conversation, per-packet, or per-member communication history.
+Do not log message/attachment content, access codes, tokens, access/challenge nonces, private key
+material, or human membership labels in packet diagnostics. Operational peer IDs
+remain correlatable identifiers and must not be described as anonymous.
+
+Per-peer incident diagnostics require explicit local opt-in, access restriction,
+a configured byte/age budget, and automatic deletion; a pilot may not enable them
+until those bounds and redaction are verified. Such diagnostics are not exported
+or centrally aggregated by default. The application/client selection must supply
+the concrete retention configuration and log-capture evidence before #61/#78 can
+close. Enrollment and recovery records are separate, access-controlled authority
+records, not a history of member communications.
+
+This policy limits what the implementation collects. It cannot prevent an
+infrastructure operator from independently recording metadata visible on their
+own links. Global traffic-analysis resistance and anonymity remain unprovided.
+Users must be told what local peers, issuers, operators, and auditors can observe.
 
 ## 1. What this document is for
 
@@ -11,7 +88,10 @@ This document enumerates those seams, names the mitigations that already exist i
 
 ## 2. Adversary model
 
-Prudent defends against adversaries up to and including A4 (compromised Site root, time-bounded by audit). It does not claim to defend against A6, A7, or A10 in the absolute sense; mitigations exist but are stated as bounds, not guarantees.
+The table separates intended controls from known implementation gaps. It is not a
+claim that the current prototype defends against every listed adversary. In
+particular, issuer auditability, federation withdrawal, and active PQ
+authentication remain blocked by the linked milestone work.
 
 | ID | Adversary | Capability | Defended? |
 |----|-----------|-----------|-----------|
@@ -19,13 +99,16 @@ Prudent defends against adversaries up to and including A4 (compromised Site roo
 | A1 | Active on-path | Can modify, drop, inject, reorder; holds no keys | **Yes** — hybrid sigs, TLS 1.3 hybrid KEX, replay windows |
 | A2 | Compromised member device | Holds one member's hybrid keypair | **Time-bounded** — revocation + Re-Affirmation cadence |
 | A3 | Compromised Disaster officer (single) | Holds one officer's Ed25519 key | **Yes** — N-of-M quorum (default 4-of-7) |
-| A4 | Compromised Site root | Holds Site's hybrid signing key | **Detect, not prevent** — transparency log audit, federation revocation |
+| A4 | Compromised Site root | Holds Site's hybrid signing key | **Incomplete detection/withdrawal** — fix credential commitments and chain revocation (#66, #67); attestation alone cannot protect against key substitution |
 | A5 | Sybil attacker | Generates unlimited identities cheaply | **Conditional** — defended under admission integration; *not* defended under TOFU mode |
-| A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Hybrid-bounded** — ML-DSA / ML-KEM half holds; hash primitives assumed PQ-secure under Grover-bound margins |
+| A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Path-dependent** — hybrid KEX protects passive collection under its assumptions; live TLS authentication retains a classical delegated key (#65), and classical control paths need review (#79) |
 | A7 | Global Passive Adversary | Sees all traffic everywhere | **No** — out of scope per Anonymity Trilemma |
-| A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Time-bounded** — non-transitive trust, capability subsetting, audit log, X-Site TC revocation |
+| A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Incomplete** — per-link revocation/transparency and explicit transitivity policy are required (#67, #80) |
 | A9 | Disaster-quorum compromise | ≥N of M officers under partition | **Operational** — geographic distribution, hardware tokens, dual control |
 | A10 | Rekor / transparency log operator | Forges inclusion proofs or hides entries | **Split-trust mitigation** — Sites maintain own logs; cross-witnessing in v2 |
+| A11 | Legitimate infrastructure administrator or relay | Operates routing/issuance services, sees local topology and metadata, may retain diagnostics | **Content requires endpoint E2E**; default minimization and confidential audit are pilot requirements (§0), metadata hiding is not guaranteed |
+| A12 | Malicious conversation recipient | Holds authorized conversation keys and plaintext | Can disclose received content; removal must restrict future epochs, with no promise to erase previously received data |
+| A13 | Client behind an authenticated router | Shares the router's network path but has a separate user/device identity | Router possession is insufficient; authenticate the application's correspondent and current device key (#62, #73) |
 
 ## 3. Trust assumptions
 
@@ -48,7 +131,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 |--------|-----------|------|
 | Member key theft from device | Hardware key storage SHOULD; `ZeroizeOnDrop` on in-memory private keys (L10) | ADMISSION §6.3 |
 | Key rotation under partition | Explicitly not promised; documented as residual | ADMISSION §8.5 |
-| Pubkey-thumbprint preimage attack | SHA-256 + four-pubkey IKM raises preimage cost to PQ-bounded margins | PROTOCOLS §4.1 |
+| Pubkey-thumbprint preimage attack | SHA-256 binds the complete keyset; the length of the keyset does not increase the hash's security strength | PROTOCOLS §4.1 |
 
 ### 4.2 Credential layer (Prudent Admission)
 
@@ -62,6 +145,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Forged inclusion proof | Verifier validates proof against cached STH; consistency proof required when advancing STH (L11 — make miss visible) | ADMISSION §3.4 |
 | Status-bucket index confusion | `(bucket, index)` tuple is bound to the VC at issuance; verifier checks bit in named bucket only | ADMISSION §3.3 |
 | Adversary-decoded oversized credential | Decode-time size caps on every `Vec<u8>` / `Vec<T>` / `String` (L7) | ADMISSION §12 |
+| Bounded-size CBOR causing stack overflow or allocation amplification | Iterative preflight: 32 container/tag levels, 65,536 items, 16,384 entries per container; validate embedded COSE protected headers before dependency parsing (L7, ADR-0086) | PROTOCOLS §2.1 |
 
 ### 4.3 Federation layer
 
@@ -183,7 +267,11 @@ Stated so future contributors do not propose extensions that violate them.
 These are not bugs to fix; they are bounds that have been weighed against the cost of closing them.
 
 - **Yggdrasil-class scaling ceiling.** v1 100-node target is conservative; v2 1,000-node target requires empirical validation; v3 10,000+ is open research. Documented in `MESH_ROUTING §11`.
-- **Quantum-adversary timeline uncertainty.** Hybrid sigs hedge against both classical and PQ breaks. If ML-DSA / ML-KEM are broken before threshold-PQ standardises, the classical halves still provide perfect-forward-secrecy against quantum capture-now-decrypt-later for any session whose classical half held at session time.
+- **Quantum-adversary timeline uncertainty.** Recorded-session confidentiality
+  requires at least one key-establishment component to remain secure against
+  the later adversary. Classical security only at handshake time does not
+  protect recordings if both components can subsequently be broken. Authentication,
+  forward secrecy, and post-compromise recovery must be assessed per path (#79).
 - **Disaster-quorum operational, not cryptographic.** N-of-M officer signing is co-signature, not threshold cryptography. A compromised quorum issues valid credentials; defence is operational.
 - **`did:web` ties identity to HTTPS/DNS authority.** TLS-CA compromise or DNS hijack equals Site DID compromise. v2 `did:plc`-style rotation log narrows this.
 - **Truncated thumbprint in PinSketch is non-binding.** A 2³² birthday is reachable today; mitigated by always checking full pubkey at security gates (L9). The reconciliation outcome may be incomplete on collision; reconciliation re-runs on the next cycle.

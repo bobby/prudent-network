@@ -134,7 +134,7 @@ prudent/
 cargo test --workspace --all-features
 
 # Deterministic simulation test (madsim)
-RUSTFLAGS="--cfg madsim" cargo test --workspace
+dev/run-madsim-tests.sh
 
 # No-default-features build (catches workspace feature-unification bugs — lesson L22)
 cargo test --workspace --no-default-features
@@ -157,7 +157,7 @@ cddl spec/cddl/credentials/member-vc.cddl validate spec/vectors/positive/member-
 cddl compile-cddl --cddl spec/cddl/routing/datagram.cddl
 ```
 
-Both madsim and tokio CI lanes run per PR. The madsim lane runs each test at 10 different runtime seeds with a determinism-self-check (`MADSIM_TEST_NUM=10 MADSIM_TEST_CHECK_DETERMINISM=1`, ADR-0009) so interleaving-dependent flakiness surfaces fast. Failing seeds become deterministic regression vectors at `spec/vectors/sim-regressions/SEED-{hex}.bincode` (lesson L18).
+Both madsim and tokio CI lanes run per PR. The madsim lane runs each test at 10 different runtime seeds with a determinism-self-check (`dev/run-madsim-tests.sh`, ADR-0009 and ADR-0088) so interleaving-dependent flakiness surfaces fast. Failing seeds and shared output are captured under `spec/vectors/sim-regressions/`; per-seed bincode capture remains planned (lesson L18).
 
 ## Design Discipline — load-bearing rules
 
@@ -211,7 +211,7 @@ When in doubt, walk the security-review checklist before pushing: `/Users/bobby/
 | Unit | `cargo test` | Per crate, per commit |
 | Integration | `cargo test` (workspace) | Per PR |
 | Negative vectors | Vector-driven harness in `crates/conformance` | Per PR — covers stripping, non-canonical, expired, revoked, replayed-nonce, stale-STH, cross-Site chain break |
-| Determinism | `RUSTFLAGS="--cfg madsim" MADSIM_TEST_NUM=10 MADSIM_TEST_CHECK_DETERMINISM=1 cargo test` | Per PR; multi-seed (ADR-0009) — 10 seeds × determinism-check = 20 iterations per test; failing seed → regression vector |
+| Determinism | `dev/run-madsim-tests.sh` | Per PR; multi-seed (ADR-0009) — 10 seeds × determinism-check = 20 iterations per test; failing seed → regression vector |
 | Parallel scale | Tokio actor-sim | Per sub-phase exit gate |
 | EC2 scale | `dev/ec2-benchmark-launch.sh` (adapt from sylvan) | Phase-2F + Phase-3 gates |
 | Two-implementation byte equality | Rust + Go conformance suites | Pre-merge to main |
