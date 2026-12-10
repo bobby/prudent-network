@@ -43,11 +43,14 @@ yanked = "warn"
 # Match cargo-audit --deny warnings for transitive maintenance findings.
 unmaintained = "all"
 
-# Existing simulation-only exception; #84 reviews remaining risks.
-# ADR-0092 removes the three PQClean exceptions with their dependency closure.
-# All remaining correctness and maintenance findings stay visible.
+# ADR-0094 reviews the remaining maintenance risk, including the prior simulation notice.
+# ADR-0094: these maintenance-only entries require dev/check-advisory-scopes.py.
+# The gate scans an unfiltered report, checks exact scopes, and expires the policy.
 ignore = [
-    "RUSTSEC-2025-0141",  # bincode in the deterministic simulation stack
+    "RUSTSEC-2025-0141",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0173",
 ]
 
 [bans]

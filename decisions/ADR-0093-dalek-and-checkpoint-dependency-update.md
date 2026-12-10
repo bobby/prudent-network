@@ -1,5 +1,8 @@
 # ADR-0093 — Update Dalek and the pinned C2SP checkpoint implementation
 
+**Maintenance disposition:** ADR-0094 records temporary, exact scopes and a
+fail-closed unfiltered audit gate. Scan results below remain historical evidence.
+
 **Status:** Accepted
 **Date:** 2026-12-10
 **Related:** #84, #74, #76, #79, #81; ADR-0001, ADR-0010, ADR-0091, ADR-0092; L2, L5, L7, L9, L10, L12, L15, L18, L22

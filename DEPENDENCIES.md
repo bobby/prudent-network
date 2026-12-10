@@ -1,7 +1,7 @@
 # Prudent — Phase 0 Dependency Survey
 
 **Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-10
-(ADR-0089, ADR-0092, ADR-0093). Sections 1–3 preserve the initial survey; their historical green
+(ADR-0089, ADR-0092, ADR-0093, ADR-0094). Sections 1–3 preserve the initial survey; their historical green
 ratings and proposed dependencies are not current security acceptance. Section 4
 contains the current workspace pin block. Re-survey before every major-phase exit.
 
@@ -45,11 +45,15 @@ the digest 0.10 bridge. Production Rekor submission uses the bounded DTO/HTTP
 adapter. Keyfiles now share PKCS#8 0.11, with independent Go classical-key
 witnesses. Keep the deterministic seed expander unchanged (L15).
 
-The full audit remains open in #84. The current slice reports zero vulnerability
-records and three unaccepted maintenance findings: chrono, paste, and the oracle's
-cfg(hax)-only proc-macro-error2 chain. No new advisory exception is granted.
-Security gates remain red until those dispositions are resolved. This is neither
-a completed independent security review nor pilot readiness.
+The scan after ADR-0093 has zero vulnerability records. ADR-0094 records
+conditional maintenance allowances for chrono, paste, the cfg(hax)-only
+diagnostic helper, and the previously accepted simulation bincode notice. Exact
+versions/checksums/features/importers, owner and a 2027-01-15 review deadline are
+checked against an unfiltered report and locked Cargo graph. New vulnerabilities,
+changed scopes and expiry fail the gate. See security/README.md; normal filtered
+scans alone do not validate this policy. #84 stays open pending maintainer
+review/merge and main-branch security verification. Independent security review
+and pilot readiness remain separate gates.
 
 ## 1. Executive summary
 

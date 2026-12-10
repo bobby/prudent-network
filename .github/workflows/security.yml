@@ -28,13 +28,29 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
+      - name: Verify maintenance scopes against an unfiltered audit
+        run: |
+          python3 -m unittest discover -s dev/tests -p test_advisory_scopes.py
+          python3 dev/check-advisory-scopes.py --db "$RUNNER_TEMP/prudent-rustsec" --report-dir "$RUNNER_TEMP/advisory-review"
       - name: cargo audit
-        run: cargo audit --deny warnings
+        run: cargo audit --db "$RUNNER_TEMP/prudent-rustsec" --no-fetch --deny warnings
+      - name: Preserve unfiltered findings and scope evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustsec-scope-review
+          retention-days: 30
+          path: |
+            ${{ runner.temp }}/advisory-review/unfiltered-audit.json
+            ${{ runner.temp }}/advisory-review/scope-summary.json
+            ${{ runner.temp }}/advisory-review/audit.stderr
 
   # cargo-deny enforces licence allowlist (Apache-2.0-compatible only), duplicate-dep
   # detection, and source allowlist. Config lives in deny.toml.
   deny:
     name: cargo deny
+    # No deny success until the existing audit check has verified unfiltered scopes.
+    needs: audit
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

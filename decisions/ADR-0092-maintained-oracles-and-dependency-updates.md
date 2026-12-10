@@ -1,5 +1,8 @@
 # ADR-0092 — Replace affected conformance oracles and update dependency paths
 
+**Maintenance disposition:** ADR-0094 records temporary, exact scopes and a
+fail-closed unfiltered audit gate. Scan results below remain historical evidence.
+
 **Dependency follow-up:** ADR-0093 updates Dalek/C2SP dependencies and classical
 PKCS#8 verification. Prior scan results below remain historical evidence.
 
