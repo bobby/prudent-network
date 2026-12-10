@@ -37,10 +37,8 @@
 //!
 //! # Signing input
 //!
-//! Signs the L25 domain-separated signing input produced by
-//! [`prudent_core::credentials::federation_group_signing_input`]
-//! (ADR-0033) — same shape used by MemberVC, XSiteTC, and
-//! CapabilityDelta.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 pub mod error;
 pub mod issuer;

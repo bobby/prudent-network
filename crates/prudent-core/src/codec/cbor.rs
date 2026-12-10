@@ -122,21 +122,26 @@ pub fn decode_with_limit(bytes: &[u8], max_bytes: usize) -> Result<dcbor::CBOR, 
     dcbor::CBOR::try_from_data(bytes).map_err(|e| CodecError::Decode(e.to_string()))
 }
 
-/// Guard outer and embedded protected-header CBOR before `coset` parses it.
+/// Decode bounded canonical outer and embedded protected-header CBOR.
+/// Received bytes never pass through a permissive COSE parser.
 /// Signed payloads may be JSON or arbitrary bytes and are deliberately opaque.
 #[cfg(feature = "crypto")]
 pub(crate) fn validate_cose_resources(
     bytes: &[u8],
     max_bytes: usize,
     multiple_signatures: bool,
-) -> Result<(), CodecError> {
+) -> Result<dcbor::CBOR, CodecError> {
     use dcbor::CBORCase;
 
     fn header(value: Option<&dcbor::CBOR>) -> Result<(), CodecError> {
         if let Some(value) = value {
             if let CBORCase::ByteString(encoded) = value.as_case() {
                 if !encoded.is_empty() {
-                    decode_with_limit(encoded.data(), MAX_COSE_PROTECTED_HEADER_BYTES)?;
+                    let decoded =
+                        decode_with_limit(encoded.data(), MAX_COSE_PROTECTED_HEADER_BYTES)?;
+                    if decoded.to_cbor_data() != encoded.data() {
+                        return Err(CodecError::NonCanonical);
+                    }
                 }
             }
         }
@@ -144,6 +149,9 @@ pub(crate) fn validate_cose_resources(
     }
 
     let outer = decode_with_limit(bytes, max_bytes)?;
+    if outer.to_cbor_data() != bytes {
+        return Err(CodecError::NonCanonical);
+    }
     if let CBORCase::Array(fields) = outer.as_case() {
         header(fields.first())?;
         if multiple_signatures {
@@ -159,7 +167,7 @@ pub(crate) fn validate_cose_resources(
             }
         }
     }
-    Ok(())
+    Ok(outer)
 }
 
 /// Decode with the default [`MAX_DECODE_BYTES`] cap (1 MiB).

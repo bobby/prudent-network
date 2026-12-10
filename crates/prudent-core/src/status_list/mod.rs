@@ -53,12 +53,11 @@ pub mod mutation;
 pub mod snapshot;
 
 pub use bucket::{
-    status_list_bucket_signing_input, DecompressedBucket, StatusListBucket, StatusListBucketError,
-    MAX_BITSTRING_COMPRESSED, MAX_BUCKET_PAYLOAD, MAX_BUCKET_SIZE, STATUS_LIST_BUCKET_DOMAIN_TAG,
+    DecompressedBucket, StatusListBucket, StatusListBucketError, MAX_BITSTRING_COMPRESSED,
+    MAX_BUCKET_PAYLOAD, MAX_BUCKET_SIZE,
 };
 pub use mutation::{StatusMutation, StatusMutationError, MAX_MUTATION_PAYLOAD};
 pub use snapshot::{
-    status_snapshot_signing_input, BucketIndexEntry, StatusSnapshot, StatusSnapshotError,
-    MAX_BUCKETS_PER_SNAPSHOT, MAX_ROUGHTIME_PROOF_LEN, MAX_SNAPSHOT_PAYLOAD,
-    STATUS_SNAPSHOT_DOMAIN_TAG,
+    BucketIndexEntry, StatusSnapshot, StatusSnapshotError, MAX_BUCKETS_PER_SNAPSHOT,
+    MAX_ROUGHTIME_PROOF_LEN, MAX_SNAPSHOT_PAYLOAD,
 };

@@ -74,12 +74,11 @@ pub(crate) mod test_support {
     use prudent_core::capability::{Scope, ScopeSet};
     use prudent_core::codec::cose::HybridEnvelope44;
     use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
-    use prudent_core::crypto::hybrid::sign_hybrid_44;
-    use prudent_core::crypto::primitives::sign_ed25519;
+
     use prudent_core::identity::{
         derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle,
     };
-    use prudent_core::status_list::{status_list_bucket_signing_input, StatusListBucket};
+    use prudent_core::status_list::StatusListBucket;
     use sha2::{Digest, Sha256};
 
     const LOG_BYTE: u8 = 0xCC;
@@ -131,9 +130,8 @@ pub(crate) mod test_support {
         enc.finish().expect("gzip finalise")
     }
 
-    /// A Site-signed status bucket wrapped in the same `Ed25519Envelope`
-    /// the production signer emits — signed over the L25 domain-separated
-    /// `status_list_bucket_signing_input`.
+    /// Use the strict RFC COSE signing/verification API with the operation-selected
+    /// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     fn signed_bucket_envelope(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
         let bucket = StatusListBucket {
             bucket: 0,
@@ -144,8 +142,14 @@ pub(crate) mod test_support {
             bitstring: gzip_bitstring(1024, revoked),
         };
         let payload = bucket.encode_payload();
-        let digest = status_list_bucket_signing_input(&payload);
-        let signature = sign_ed25519(&issuer.secret.ed25519, &digest);
+
+        let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::StatusBucket,
+            &issuer.secret.ed25519,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         Ed25519Envelope { payload, signature }
             .encode()
             .expect("envelope encode")
@@ -183,8 +187,15 @@ pub(crate) mod test_support {
             transparency_proof: proof,
         };
         let payload = vc.encode_payload();
-        let digest = prudent_core::credentials::member_vc_signing_input(&payload);
-        let signature = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+        let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::MemberVc,
+            &issuer.secret.ed25519,
+            &issuer.secret.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         HybridEnvelope44 { payload, signature }
     }
 

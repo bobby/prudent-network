@@ -12,29 +12,12 @@ use super::{
     MAX_LOG_ENTRIES_PER_BATCH,
 };
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
     open_map_with_limit, CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::{HybridSigError, HybridSignature44};
 use crate::crypto::primitives::ED25519_SIG_LEN;
-
-/// L25 domain-separation tag for [`DisasterBatch`] signing (ADR-0038,
-/// closing ADR-0033 §"Open issues" item 2). The Site root hybrid pair
-/// signs many Prudent artifacts; DisasterBatch's signing input MUST
-/// carry an explicit `prudent-disaster-batch-v1` tag.
-pub const DISASTER_BATCH_DOMAIN_TAG: &[u8] = b"prudent-disaster-batch-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root hybrid
-/// pair signs for a [`DisasterBatch`] per ADR-0038.
-///
-/// The hash input is
-/// `DISASTER_BATCH_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
-/// canonical_payload`.
-pub fn disaster_batch_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(DISASTER_BATCH_DOMAIN_TAG, canonical_payload)
-}
 
 /// Wrapper for retroactive Rekor submission per `ADMISSION.md §8.4`.
 /// Site-root hybrid-signed; submitted as
@@ -225,23 +208,5 @@ mod tests {
         let bytes = batch.encode_payload();
         let decoded = DisasterBatch::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, batch);
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks ADR-0038 at the helper layer for DisasterBatch.
-        // Bare-payload hybrid sig must NOT verify against
-        // `disaster_batch_signing_input(&payload)` and vice versa.
-        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x66; 32]);
-        let payload = sample_batch().encode_payload();
-        let digest = disaster_batch_signing_input(&payload);
-        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

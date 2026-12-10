@@ -18,7 +18,7 @@
 use std::sync::Mutex;
 
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::disaster::DisasterLogEntry;
+use prudent_core::disaster::{DisasterError, DisasterLogEntry};
 
 /// Append-only storage of disaster log entries paired with their
 /// Site-root Ed25519 envelopes.
@@ -71,8 +71,12 @@ pub trait DisasterLog: Send + Sync {
     /// Returns the appended `seq`.
     fn append_with_links(
         &self,
-        builder: &mut dyn FnMut(u64, [u8; 32]) -> (DisasterLogEntry, Ed25519Envelope),
-    ) -> u64;
+        builder: &mut dyn FnMut(
+            u64,
+            [u8; 32],
+        )
+            -> Result<(DisasterLogEntry, Ed25519Envelope), DisasterError>,
+    ) -> Result<u64, DisasterError>;
 
     /// Borrow every `(entry, envelope)` pair appended to date.
     /// Returned in append order. Used by [`super::build_batch`] when
@@ -137,8 +141,12 @@ impl DisasterLog for InMemoryDisasterLog {
 
     fn append_with_links(
         &self,
-        builder: &mut dyn FnMut(u64, [u8; 32]) -> (DisasterLogEntry, Ed25519Envelope),
-    ) -> u64 {
+        builder: &mut dyn FnMut(
+            u64,
+            [u8; 32],
+        )
+            -> Result<(DisasterLogEntry, Ed25519Envelope), DisasterError>,
+    ) -> Result<u64, DisasterError> {
         // One lock acquisition spans: sample → build → commit. No
         // other writer can observe the same (next_seq,
         // last_canonical_hash) pair between sampling and commit.
@@ -148,12 +156,34 @@ impl DisasterLog for InMemoryDisasterLog {
             Some((entry, _)) => entry.canonical_hash(),
             None => DisasterLogEntry::genesis_prev_hash(),
         };
-        let (entry, envelope) = builder(seq, prev_hash);
+        let (entry, envelope) = builder(seq, prev_hash)?;
         guard.push((entry, envelope));
-        seq
+        Ok(seq)
     }
 
     fn snapshot(&self) -> Vec<(DisasterLogEntry, Ed25519Envelope)> {
         self.inner.lock().expect("poisoned").clone()
+    }
+}
+
+#[cfg(test)]
+mod cose_atomic_tests {
+    use super::*;
+    #[test]
+    fn failing_builder_does_not_consume_sequence_or_append() {
+        let log = InMemoryDisasterLog::new();
+        let before_hash = log.last_canonical_hash();
+        let err = log
+            .append_with_links(&mut |seq, hash| {
+                assert_eq!(seq, 0);
+                assert_eq!(hash, before_hash);
+                Err(DisasterError::LogChainEmpty)
+            })
+            .expect_err("builder failure must propagate");
+        assert!(matches!(err, DisasterError::LogChainEmpty));
+        assert!(log.is_empty());
+        assert_eq!(log.next_seq(), 0);
+        assert_eq!(log.last_canonical_hash(), before_hash);
+        assert_eq!(log.current_round_id(), None);
     }
 }

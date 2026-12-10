@@ -7,23 +7,14 @@
 //!
 //! # Discipline
 //!
-//! - **L25**: signing input is built via
-//!   [`super::types::bootstrap_list_signing_input`] — explicit
-//!   `b"prudent-bootstrap-list-v1\0" ‖ len_be(payload) ‖ payload`
-//!   tag-and-length-prefix. Signer and verifier share this helper to
-//!   make drift impossible.
-//! - **L4**: the signature is a `HybridSignature44` (Ed25519 + ML-DSA-44)
-//!   wrapped in `HybridEnvelope44`, never a single-signature envelope.
-//! - **L26**: no internal `SystemTime::now()` / `getrandom`. The caller
-//!   sets `valid_from` / `valid_until` on the `BootstrapList` itself.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::SecretKeyBundle;
 
 use super::types::{
-    bootstrap_list_signing_input, BootstrapError, BootstrapList, SignedBootstrapList,
-    MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
+    BootstrapError, BootstrapList, SignedBootstrapList, MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
 };
 
 /// Build a [`SignedBootstrapList`] from a `BootstrapList` payload.
@@ -63,12 +54,14 @@ pub fn sign_bootstrap_list(
     }
 
     let payload_bytes = payload.encode();
-    let signing_input = bootstrap_list_signing_input(&payload_bytes);
-    let signature = sign_hybrid_44(
+
+    let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload_bytes.to_vec(),
+        prudent_core::codec::CosePurpose::BootstrapList,
         &signer_secrets.ed25519,
         &signer_secrets.mldsa,
-        &signing_input,
-    );
+    )?
+    .signature;
 
     let envelope = HybridEnvelope44 {
         payload: payload_bytes,
@@ -86,7 +79,7 @@ pub fn sign_bootstrap_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bootstrap::types::{BootstrapPeer, BOOTSTRAP_LIST_DOMAIN_TAG};
+    use crate::bootstrap::types::BootstrapPeer;
     use prudent_core::address::NetworkGid;
     use prudent_core::crypto::hybrid::verify_hybrid_44_bytes;
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
@@ -132,14 +125,14 @@ mod tests {
 
         // Verify the signature against the signer's pubkeys + the L25
         // signing input.
-        let input = bootstrap_list_signing_input(&signed.envelope.payload);
-        verify_hybrid_44_bytes(
-            &signer_keys.ed25519,
-            &signer_keys.mldsa,
-            &input,
-            &signed.envelope.signature,
-        )
-        .expect("hybrid sig verifies against signer pubkeys");
+
+        (signed.envelope)
+            .verify_bytes(
+                prudent_core::codec::CosePurpose::BootstrapList,
+                &signer_keys.ed25519,
+                &signer_keys.mldsa,
+            )
+            .expect("hybrid sig verifies against signer pubkeys");
 
         // Decoded payload matches the original.
         let decoded = BootstrapList::decode(&signed.envelope.payload).expect("decode");
@@ -173,18 +166,22 @@ mod tests {
             "L25 regression: signature verified against bare payload — domain tag was dropped",
         );
 
-        // Verify with the L25 input must succeed.
-        let mut input = Vec::new();
-        input.extend_from_slice(BOOTSTRAP_LIST_DOMAIN_TAG);
-        input.extend_from_slice(&(signed.envelope.payload.len() as u64).to_be_bytes());
-        input.extend_from_slice(&signed.envelope.payload);
-        verify_hybrid_44_bytes(
-            &signer_keys.ed25519,
-            &signer_keys.mldsa,
-            &input,
-            &signed.envelope.signature,
-        )
-        .expect("hybrid sig verifies against L25-framed input");
+        signed
+            .envelope
+            .verify_bytes(
+                prudent_core::codec::CosePurpose::BootstrapList,
+                &signer_keys.ed25519,
+                &signer_keys.mldsa,
+            )
+            .expect("correct COSE purpose");
+        assert!(signed
+            .envelope
+            .verify_bytes(
+                prudent_core::codec::CosePurpose::PeerAdvertisement,
+                &signer_keys.ed25519,
+                &signer_keys.mldsa,
+            )
+            .is_err());
     }
 
     #[test]

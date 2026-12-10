@@ -1,47 +1,15 @@
-//! Wire-format codec: strict-subset dCBOR + COSE_Sign envelope (ADR-0005).
+//! Strict bounded canonical CBOR and standard COSE (ADR-0086 / ADR-0090).
 //!
-//! Two submodules:
+//! [`cbor`] preflights byte, nesting, container and item budgets before dependency
+//! decoding, then checks canonical encoding. COSE additionally requires the
+//! exact protected header bytes in `spec/cddl/core/cose.cddl` and empty
+//! unprotected maps. No permissive COSE parser handles received messages.
 //!
-//! - [`cbor`] — thin disciplined wrapper around the `dcbor 0.25.2`
-//!   workspace pin. `dcbor` is **strict-subset by design** — it rejects
-//!   indefinite-length encoding, non-shortest integers, non-canonical
-//!   map ordering, and the other dCBOR violations enumerated in
-//!   `PROTOCOLS §2`/§6 — so this module's job is to add adversary-time
-//!   size caps (L7), a uniform [`cbor::CodecError`] surface (L11), and
-//!   `ByteString` re-exports (L3 reminder).
-//! - [`cose`] — wraps `coset 0.4.2` with the COSE_Sign two-entry
-//!   discipline (L4). The envelope types [`cose::HybridEnvelope44`] /
-//!   [`cose::HybridEnvelope65`] carry the existing
-//!   [`crate::crypto::hybrid::HybridSignature44`] /
-//!   [`crate::crypto::hybrid::HybridSignature65`] payloads — the
-//!   type-level L4 stripping defence from the crypto layer flows
-//!   through unchanged into the envelope layer. Decode rejects on the
-//!   four `PROTOCOLS §3.1` structural rules (outer-alg unknown,
-//!   wrong sig count, inner-alg mismatch, wrong sig length) before
-//!   any cryptographic verification runs.
-//!
-//! # Discipline summary
-//!
-//! | Lesson | Enforcement here |
-//! |--------|------------------|
-//! | **L1 — CDDL first** | `spec/cddl/core/{types,cose}.cddl` defines the wire contract; the Rust types implement it. |
-//! | **L2 — Strict-subset parser** | `dcbor` is the canonicality oracle; non-canonical bytes are rejected at decode time. |
-//! | **L3 — `ByteString` everywhere** | [`cbor::ByteString`] is re-exported; downstream wire types MUST use it (bare `Vec<u8>` encodes as `Array<uint>` under dCBOR — silent type confusion). |
-//! | **L4 — Two-entry COSE_Sign** | [`cose::HybridEnvelope44`]/`65` are non-optional two-field shapes; single-entry construction is a compile error. Decode rejects 1-entry / 0-entry / 3-entry `signatures` arrays. |
-//! | **L7 — Adversary resource caps** | [`cbor::decode_with_limit`] bounds bytes, nesting, container sizes, and total items before dependency decoding (ADR-0086); COSE protected headers are guarded separately. |
-//! | **L11 — Visible failures** | [`cbor::CodecError`] discriminates parse / non-canonical / too-large / wrong-type / envelope-structural failures. |
-//!
-//! # `dcbor` vs `coset` canonicality
-//!
-//! `coset 0.4.2` uses `ciborium` under the hood; ciborium does not
-//! guarantee dCBOR-canonical encoding for arbitrary inputs. For Phase
-//! 0.F the codec validates **decoded** bytes through `dcbor` (rejecting
-//! non-canonical encodings on the input side), and the conformance
-//! harness (`prudent-conformance` in Phase 0.G) byte-compares emitted
-//! envelopes against locked-canonical vectors. Encode-time strict
-//! canonicalisation across all possible coset outputs is a Phase-0.G+
-//! concern; for now the locked vectors are produced once via the
-//! `dev/gen-cose-vectors.rs` generator and pinned verbatim.
+//! [`cose_context`] supplies the operation-selected expected purpose and binding.
+//! Hybrid signing authenticates two distinct RFC 9052 Sig_structures; both legs
+//! must verify. Sign1 is reserved for the bounded-validity artifacts in PROTOCOLS.
+//! Envelope decoding is structural, and does not authenticate or authorize.
+//! The conformance suites enforce locked bytes and independent Rust/Go checks.
 
 pub mod cbor;
 pub mod domain_separated;
@@ -61,6 +29,7 @@ pub mod cose_sign1;
 pub use cbor::{ByteString, CodecError, MAX_DECODE_BYTES};
 #[cfg(feature = "crypto")]
 pub use cose::{
-    HybridEnvelope44, HybridEnvelope65, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
-    COSE_ALG_HYBRID_ED25519_MLDSA65, COSE_ALG_MLDSA44, COSE_ALG_MLDSA65,
+    HybridEnvelope44, HybridEnvelope65, COSE_ALG_ED25519, COSE_ALG_MLDSA44, COSE_ALG_MLDSA65,
 };
+pub mod cose_context;
+pub use cose_context::{CoseContext, CosePurpose};

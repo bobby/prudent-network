@@ -18,21 +18,11 @@
 //! ML-KEM-768 private key, derives the AEAD key via HKDF-SHA256, and
 //! decrypts the PSK ciphertext to recover the group PSK.
 //!
-//! # Domain separation (L25)
+//! # COSE purpose binding
 //!
-//! [`MESHCORE_PSK_DOMAIN_TAG`] = `b"prudent-meshcore-psk-v1\0"`. The
-//! Site root Ed25519 signature is computed over
-//! `SHA-256(MESHCORE_PSK_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
-//!  canonical_payload)`, NOT over the canonical payload directly.
-//! The Ed25519Envelope wrapper carries the canonical bytes as its
-//! payload field (so receivers can decode the typed envelope) but
-//! the signature is over the domain-separated digest.
-//!
-//! See [[feedback-domain-separation]] in the personal memory and L25
-//! in `ROADMAP §2`. Two prior reviews (`0a48252`, `38985b0`) caught
-//! exactly this class of regression; Phase 1C.3 ships with the
-//! explicit tag from day one and a cross-protocol-replay regression
-//! test (`tests/meshcore_e2e.rs::validate_rejects_cross_protocol_signed_payload`).
+//! The Site root authenticates the RFC 9052 Sign1 structure with expected
+//! `CosePurpose::MeshcorePsk` (ADR-0090). Replay under another purpose fails
+//! verification even if the payload bytes are identical.
 //!
 //! # L7 size caps
 //!
@@ -54,14 +44,7 @@ use super::{
     MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::codec::domain_separated_digest;
 use crate::crypto::primitives::ED25519_SIG_LEN;
-
-/// Domain-separation tag for the MeshCore PSK distribution signing
-/// input. Per L25, all shared-key signing inputs MUST be prefixed
-/// with an explicit tag — the `"type"` discriminator inside the
-/// canonical CBOR is defense-in-depth, never primary defense.
-pub const MESHCORE_PSK_DOMAIN_TAG: &[u8] = b"prudent-meshcore-psk-v1\0";
 
 /// ML-KEM-768 ciphertext length per FIPS 203.
 pub const MAX_KEM_CIPHERTEXT_BYTES: usize = 1088;
@@ -116,18 +99,14 @@ pub struct PskDistributionEnvelope {
 }
 
 impl PskDistributionEnvelope {
-    /// Canonical dCBOR encoding of the envelope payload. This is
-    /// the byte sequence the L25-domain-separated signing input
-    /// wraps; NOT the Ed25519 signing input directly.
+    /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap the canonical payload in an [`Ed25519Envelope`] with the
-    /// supplied signature. The caller MUST have computed the signature
-    /// over [`psk_envelope_signing_input(&payload)`] (the
-    /// L25-domain-separated digest), NOT over the raw payload.
+    /// Wrap a signature produced by the COSE signer with `CosePurpose::MeshcorePsk`.
+    /// This structural helper does not sign or verify; prefer the envelope signing API.
     pub fn encode_to_envelope(&self, signature: [u8; ED25519_SIG_LEN]) -> Ed25519Envelope {
         Ed25519Envelope {
             payload: self.encode_payload(),
@@ -178,10 +157,8 @@ impl PskDistributionEnvelope {
         })
     }
 
-    /// Decode the envelope from an already-decoded [`Ed25519Envelope`].
-    /// Does NOT verify the signature — callers MUST separately compute
-    /// [`psk_envelope_signing_input`] over the envelope's payload and
-    /// `verify_ed25519` against the issuing Site's root key.
+    /// Decode the typed payload only. Separately verify the envelope with
+    /// `CosePurpose::MeshcorePsk` and the expected signer before authorizing.
     pub fn decode_from_envelope(env: &Ed25519Envelope) -> Result<Self, CredentialError> {
         Self::decode_payload(&env.payload)
     }
@@ -200,30 +177,6 @@ impl PskDistributionEnvelope {
         map.insert("site_did", self.site_did.as_str().to_string());
         map
     }
-}
-
-/// Compute the 32-byte SHA-256 digest the Site root Ed25519 key signs
-/// over per the L25 discipline.
-///
-/// The hash input is
-/// `MESHCORE_PSK_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`,
-/// where `canonical_payload` is the output of
-/// [`PskDistributionEnvelope::encode_payload`].
-///
-/// Why a domain tag, given that the canonical CBOR already carries
-/// `"type": "meshcore_psk_distribution"`: per L25, the L15 cross-protocol
-/// binding shares the same Ed25519 root key across the Member VC issuance,
-/// Re-Affirmation Credentials, status mutations, disaster log entries,
-/// offline offers, and now this rotation event. An explicit length-prefixed
-/// domain tag puts the cross-protocol replay defense at the signing-input
-/// layer; a future Site-signed artifact whose canonical encoding happens
-/// to share a byte prefix with a PSK envelope cannot be cross-replayed.
-///
-/// Both the issuer (when signing the rotation envelope) and the verifier
-/// (when authenticating the envelope) call this helper so the canonical
-/// input is byte-identical on both sides.
-pub fn psk_envelope_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(MESHCORE_PSK_DOMAIN_TAG, canonical_payload)
 }
 
 #[cfg(test)]
@@ -249,63 +202,6 @@ mod tests {
         let bytes = env.encode_payload();
         let decoded = PskDistributionEnvelope::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, env);
-    }
-
-    #[test]
-    fn signing_input_is_deterministic_and_distinct_from_raw_payload() {
-        let env = sample_envelope();
-        let payload = env.encode_payload();
-        let a = psk_envelope_signing_input(&payload);
-        let b = psk_envelope_signing_input(&payload);
-        assert_eq!(a, b);
-        // The signing input is SHA-256(tag ‖ len ‖ payload), NOT
-        // the raw payload bytes. They MUST differ in length AND
-        // bytes; the tag prevents a cross-protocol replay where
-        // another protocol's payload happens to share a byte prefix.
-        assert_ne!(a.as_slice(), payload.as_slice());
-    }
-
-    #[test]
-    fn signing_input_changes_on_payload_mutation() {
-        let env = sample_envelope();
-        let a = psk_envelope_signing_input(&env.encode_payload());
-        let mut env2 = env.clone();
-        env2.aead_nonce[0] ^= 0x01;
-        let b = psk_envelope_signing_input(&env2.encode_payload());
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn signing_input_unchanged_by_signature_swap() {
-        // The signing input is computed over the CANONICAL PAYLOAD
-        // only; the Ed25519Envelope's signature field is not part of
-        // it. Replacing the signature must NOT change the signing
-        // input — which is the contract that lets verifiers
-        // recompute the digest from the envelope's payload bytes.
-        let env = sample_envelope();
-        let payload_a = env.encode_payload();
-        let payload_b = env.encode_payload();
-        assert_eq!(payload_a, payload_b);
-        assert_eq!(
-            psk_envelope_signing_input(&payload_a),
-            psk_envelope_signing_input(&payload_b)
-        );
-    }
-
-    #[test]
-    fn signing_input_distinct_from_offline_offer_for_same_canonical_payload() {
-        // Cross-protocol replay regression: two distinct domain
-        // tags MUST produce distinct digests even on byte-identical
-        // canonical-payload input. This is the test
-        // `feedback_security_review_checklist` item 4(c) calls out
-        // ("the cross-protocol-replay test you'll forget to write").
-        let payload = sample_envelope().encode_payload();
-        let psk_digest = psk_envelope_signing_input(&payload);
-        let offer_digest = crate::credentials::offline_offer::offer_signing_input(&payload);
-        assert_ne!(
-            psk_digest, offer_digest,
-            "domain tags MUST produce distinct digests on the same canonical bytes"
-        );
     }
 
     #[test]

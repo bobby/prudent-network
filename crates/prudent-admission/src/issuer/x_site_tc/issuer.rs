@@ -36,22 +36,12 @@
 //!
 //! # Signing input
 //!
-//! The hybrid signature is computed over the L25 domain-separated
-//! signing input produced by
-//! [`prudent_core::credentials::x_site_tc_signing_input`] (per
-//! ADR-0033) — `X_SITE_TC_DOMAIN_TAG ‖ len_be(payload) ‖ payload`,
-//! SHA-256'd into a 32-byte digest that `sign_hybrid_44` then signs.
-//! Mirrors the [`prudent_core::credentials::offer_signing_input`]
-//! pattern used by `OfflineCredentialOffer`. The verifier-side
-//! `prudent_admission::verifier::chain` walker calls the same
-//! helper on the envelope's payload to recompute the signing input.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{
-    x_site_tc_signing_input, DidUri, InclusionProof, StatusListRef, XSiteTC,
-};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
+use prudent_core::credentials::{DidUri, InclusionProof, StatusListRef, XSiteTC};
 use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 
 use super::error::XSiteTCIssueError;
@@ -169,12 +159,14 @@ pub fn build_x_site_tc(
 
     // 5. Sign the L25 domain-separated signing input (ADR-0033).
     let payload = tc.encode_payload();
-    let signing_input = x_site_tc_signing_input(&payload);
-    let signature = sign_hybrid_44(
+
+    let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::XSiteTrust,
         &issuer_root_secret.ed25519,
         &issuer_root_secret.mldsa,
-        &signing_input,
-    );
+    )?
+    .signature;
     let envelope = HybridEnvelope44 { payload, signature };
 
     Ok(IssuedXSiteTC { tc, envelope })
@@ -184,7 +176,7 @@ pub fn build_x_site_tc(
 mod tests {
     use super::*;
     use prudent_core::credentials::{InclusionProof, SthRef};
-    use prudent_core::crypto::hybrid::verify_hybrid_44;
+
     use prudent_core::identity::derive_keyset_from_seed;
 
     const T0: u64 = 1_700_000_000_000;
@@ -265,14 +257,14 @@ mod tests {
         // Hybrid signature verifies against the issuer pubkeys —
         // over the L25 domain-separated signing input, not the bare
         // payload (ADR-0033).
-        let signing_input = x_site_tc_signing_input(&reparsed.payload);
-        verify_hybrid_44(
-            &issuer_ks.ed25519,
-            &issuer_ks.mldsa,
-            &signing_input,
-            &reparsed.signature,
-        )
-        .expect("hybrid-44 verify");
+
+        (reparsed)
+            .verify(
+                prudent_core::codec::CosePurpose::XSiteTrust,
+                &issuer_ks.ed25519,
+                &issuer_ks.mldsa,
+            )
+            .expect("hybrid-44 verify");
         // L8: the issued credential's recognised_capabilities are a
         // subset of the issuer's parent caps.
         assert!(decoded.recognised_capabilities.is_subset_of(&issuer_caps()));

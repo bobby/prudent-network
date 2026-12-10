@@ -38,21 +38,14 @@
 //!
 //! # Signing input
 //!
-//! The hybrid signature is computed over the L25 domain-separated
-//! signing input produced by
-//! [`prudent_core::credentials::federation_group_signing_input`] (per
-//! ADR-0033) — same `DOMAIN_TAG ‖ len_be(payload) ‖ payload` SHA-256
-//! shape used for [`MemberVC`](prudent_core::credentials::MemberVC),
-//! [`XSiteTC`](prudent_core::credentials::XSiteTC), and
-//! [`CapabilityDelta`](prudent_core::credentials::CapabilityDelta).
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{
-    federation_group::MAX_GROUP_MEMBERS, federation_group_signing_input, DidUri, FederationGroup,
-    InclusionProof,
+    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, InclusionProof,
 };
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::SecretKeyBundle;
 
 use super::error::FederationGroupIssueError;
@@ -137,12 +130,14 @@ pub fn build_federation_group(
 
     // 6. Sign the L25 domain-separated signing input (ADR-0033).
     let payload = group.encode_payload();
-    let signing_input = federation_group_signing_input(&payload);
-    let signature = sign_hybrid_44(
+
+    let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::FederationGroup,
         &admin_root_secret.ed25519,
         &admin_root_secret.mldsa,
-        &signing_input,
-    );
+    )?
+    .signature;
     let envelope = HybridEnvelope44 { payload, signature };
 
     Ok(IssuedFederationGroup { group, envelope })
@@ -154,7 +149,7 @@ mod tests {
     use crate::verifier::chain::TrustedRoot;
     use crate::verifier::federation::expand_groups;
     use prudent_core::credentials::SthRef;
-    use prudent_core::crypto::hybrid::verify_hybrid_44;
+
     use prudent_core::identity::derive_keyset_from_seed;
 
     const T0: u64 = 1_700_000_000_000;
@@ -208,14 +203,14 @@ mod tests {
         assert_eq!(decoded, issued.group);
         // Hybrid signature verifies against admin pubkeys, over the
         // L25 domain-separated signing input (ADR-0033).
-        let signing_input = federation_group_signing_input(&reparsed.payload);
-        verify_hybrid_44(
-            &admin_ks.ed25519,
-            &admin_ks.mldsa,
-            &signing_input,
-            &reparsed.signature,
-        )
-        .expect("hybrid-44 verify");
+
+        (reparsed)
+            .verify(
+                prudent_core::codec::CosePurpose::FederationGroup,
+                &admin_ks.ed25519,
+                &admin_ks.mldsa,
+            )
+            .expect("hybrid-44 verify");
         // Verifier-side expand_groups recognises this credential's
         // scope intersection.
         let trusted = [TrustedRoot {

@@ -20,23 +20,11 @@ use dcbor::{Map, CBOR};
 
 use super::{extract_mac, L2WireError, MacAddr, BOOT_NONCE_LEN};
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, open_map_with_limit, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::HybridSignature44;
-
-/// L25 domain-separation tag for [`BootNonceAnnouncement`] signing.
-/// Pinned in the project-wide table in `codec::domain_separated`.
-pub const L2_BOOT_NONCE_DOMAIN_TAG: &[u8] = b"prudent-l2-boot-nonce-v1\0";
-
-/// Compute the 32-byte digest the sender's hybrid pair signs for a
-/// [`BootNonceAnnouncement`]. Both signer and verifier call this
-/// helper (L25).
-pub fn boot_nonce_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(L2_BOOT_NONCE_DOMAIN_TAG, canonical_payload)
-}
 
 /// Boot-nonce announcement (control tag 0x03).
 ///
@@ -59,15 +47,14 @@ pub struct BootNonceAnnouncement {
 }
 
 impl BootNonceAnnouncement {
-    /// Canonical dCBOR encoding — the byte sequence the
-    /// L25-domain-separated signing input wraps.
+    /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap in a [`HybridEnvelope44`]; signature MUST be over
-    /// [`boot_nonce_signing_input`] of the canonical payload.
+    /// Wrap a signature produced by the COSE signer with `CosePurpose::L2BootNonce`.
+    /// This structural helper does not sign or verify; prefer the envelope signing API.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
             payload: self.encode_payload(),
@@ -75,7 +62,8 @@ impl BootNonceAnnouncement {
         }
     }
 
-    /// Decode from an envelope. Does NOT verify the signature.
+    /// Decode the typed payload only. Separately verify the envelope with
+    /// `CosePurpose::L2BootNonce` and the expected signer before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }
@@ -137,18 +125,6 @@ mod tests {
         let bytes = m.encode_payload();
         let back = BootNonceAnnouncement::decode_payload(&bytes).expect("decode");
         assert_eq!(back, m);
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        let payload = sample().encode_payload();
-        let a = boot_nonce_signing_input(&payload);
-        assert_eq!(a, boot_nonce_signing_input(&payload), "deterministic");
-        assert_ne!(
-            a,
-            super::super::pairwise_init_signing_input(&payload),
-            "boot-nonce tag must diverge from the pairwise tags on identical bytes"
-        );
     }
 
     #[test]

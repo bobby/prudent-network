@@ -16,7 +16,6 @@ use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC};
-use prudent_core::crypto::hybrid::{verify_hybrid_44_bytes, HybridVerifyBytesError};
 use prudent_core::identity::KeySetBytes;
 
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
@@ -315,20 +314,22 @@ impl Verifier {
         // failures are surfaced as `IssuerPubkeysUnauthenticated` per
         // L11 — "we don't recognise these keys" is structurally
         // distinct from "the math didn't add up."
-        let signing_input = prudent_core::credentials::member_vc_signing_input(&envelope.payload);
-        verify_hybrid_44_bytes(
-            &issuer_pubkeys.ed25519,
-            &issuer_pubkeys.mldsa,
-            &signing_input,
-            &envelope.signature,
-        )
-        .map_err(|e| match e {
-            HybridVerifyBytesError::Ed25519PubkeyDecode
-            | HybridVerifyBytesError::MlDsaPubkeyDecode { .. } => {
-                VerifierError::IssuerPubkeysUnauthenticated
-            }
-            HybridVerifyBytesError::Verify(v) => VerifierError::HybridVerify(v),
-        })?;
+
+        (envelope)
+            .verify_bytes(
+                prudent_core::codec::CosePurpose::MemberVc,
+                &issuer_pubkeys.ed25519,
+                &issuer_pubkeys.mldsa,
+            )
+            .map_err(|e| match e {
+                prudent_core::codec::cose::EnvelopeError::KeyDecode { .. } => {
+                    VerifierError::IssuerPubkeysUnauthenticated
+                }
+                prudent_core::codec::cose::EnvelopeError::Verify(v) => {
+                    VerifierError::HybridVerify(v)
+                }
+                e => VerifierError::EnvelopeDecode(e),
+            })?;
 
         // Step 6: status bucket check.
         let bucket = self
@@ -520,11 +521,10 @@ impl Verifier {
         let pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
         // Verify over the L25 domain-separated signing input (ADR-0038).
-        let signing_input = prudent_core::credentials::rac_signing_input(&env.payload);
-        prudent_core::crypto::primitives::verify_ed25519(&pk, &signing_input, &env.signature)
-            .map_err(|e| {
-                VerifierError::CoseSign1(prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e))
-            })?;
+
+        (env)
+            .verify(prudent_core::codec::CosePurpose::Reaffirmation, &pk)
+            .map_err(VerifierError::CoseSign1)?;
         Ok(rac)
     }
 
@@ -558,17 +558,16 @@ impl Verifier {
             }
             // Signature must verify against the group admin's pubkeys,
             // over the L25 domain-separated signing input (ADR-0033).
-            let signing_input =
-                prudent_core::credentials::federation_group_signing_input(&env.payload);
-            verify_hybrid_44_bytes(
-                &admin.root_pubkeys.ed25519,
-                &admin.root_pubkeys.mldsa,
-                &signing_input,
-                &env.signature,
-            )
-            .map_err(|_| VerifierError::FederationGroupSignature {
-                group_id: group.group_id,
-            })?;
+
+            (env)
+                .verify_bytes(
+                    prudent_core::codec::CosePurpose::FederationGroup,
+                    &admin.root_pubkeys.ed25519,
+                    &admin.root_pubkeys.mldsa,
+                )
+                .map_err(|_| VerifierError::FederationGroupSignature {
+                    group_id: group.group_id,
+                })?;
             out.push(group);
         }
         Ok(out)
@@ -606,17 +605,16 @@ impl Verifier {
                     delta_id: delta.delta_id,
                 });
             }
-            let signing_input =
-                prudent_core::credentials::capability_delta_signing_input(&env.payload);
-            verify_hybrid_44_bytes(
-                &issuer_pubkeys.ed25519,
-                &issuer_pubkeys.mldsa,
-                &signing_input,
-                &env.signature,
-            )
-            .map_err(|_| VerifierError::DeltaSignature {
-                delta_id: delta.delta_id,
-            })?;
+
+            (env)
+                .verify_bytes(
+                    prudent_core::codec::CosePurpose::CapabilityDelta,
+                    &issuer_pubkeys.ed25519,
+                    &issuer_pubkeys.mldsa,
+                )
+                .map_err(|_| VerifierError::DeltaSignature {
+                    delta_id: delta.delta_id,
+                })?;
             out.push(delta);
         }
         Ok(out)

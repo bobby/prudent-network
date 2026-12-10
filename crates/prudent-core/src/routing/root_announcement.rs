@@ -5,10 +5,8 @@
 //! `root_pubkey_thumbprint` against their local current-root value;
 //! lowest-thumbprint-wins per §3.4.
 //!
-//! L25 day-one: the hybrid signature is over the canonical
-//! [`root_announcement_signing_input`] digest, not the bare payload.
-//! Mirror of the ADR-0038 + ADR-0040 discipline for every other
-//! Site-root-signed artifact.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -17,7 +15,6 @@ use dcbor::{Map, CBOR};
 
 use super::error::RoutingWireError;
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -29,22 +26,6 @@ use crate::identity::{KeySetBytes, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
 /// RootAnnouncement is small (~3 KiB with hybrid keyset); 16 KiB is
 /// generous headroom for future fields.
 pub const MAX_ROOT_ANNOUNCEMENT_PAYLOAD: usize = 16 * 1024;
-
-/// L25 domain-separation tag for [`RootAnnouncement`] signing
-/// (ADR-0041). The Site root hybrid key signs many Prudent artifacts;
-/// the announcement's signing input MUST carry the explicit
-/// `prudent-root-announcement-v1` tag.
-pub const ROOT_ANNOUNCEMENT_DOMAIN_TAG: &[u8] = b"prudent-root-announcement-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root hybrid
-/// pair signs for a [`RootAnnouncement`] per ADR-0041. Routes through
-/// the shared
-/// [`prudent_core::codec::domain_separated_digest`](crate::codec::domain_separated_digest)
-/// helper so every Prudent signing input shares one code path
-/// (ADR-0040).
-pub fn root_announcement_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(ROOT_ANNOUNCEMENT_DOMAIN_TAG, canonical_payload)
-}
 
 /// `RootAnnouncement` per `MESH_ROUTING.md §3.4`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,21 +232,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // ADR-0041 lock at the helper layer for RootAnnouncement.
-        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x66; 32]);
-        let payload = sample().encode_payload();
-        let digest = root_announcement_signing_input(&payload);
-        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

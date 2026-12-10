@@ -30,8 +30,8 @@
 //!   `madsim-tokio` per ADR-0007; the determinism lane (ADR-0009)
 //!   gates every PR.
 //! - **L25** — the runner signs / verifies via
-//!   [`prudent_core::routing::root_announcement_signing_input`] +
-//!   [`prudent_core::routing::peer_advertisement_signing_input`]; no
+//!   the strict RFC COSE profile with the expected `RootAnnouncement` or
+//!   `PeerAdvertisement` purpose (ADR-0090); no
 //!   bare-payload signing anywhere.
 //! - **L26** — the election state machine takes `now_ms: u64` as an
 //!   explicit parameter; the runner holds `Arc<dyn Clock>`

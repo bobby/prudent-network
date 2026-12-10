@@ -39,17 +39,12 @@
 //!
 //! # Trust model
 //!
-//! - **Status buckets ARE cryptographically verified** at load against the
-//!   pinned Site status key, via the same L25 domain-separated
-//!   [`status_list_bucket_signing_input`](prudent_core::status_list::status_list_bucket_signing_input)
-//!   path the verifier uses at admit time — reused verbatim through
-//!   [`SignedStatusProvider`], never re-derived here (avoiding the
-//!   domain-separation-drift bug class). A tampered / foreign-signed bucket
-//!   is fatal at boot, not silently deferred to first admission.
-//! - **`log_id` + `sth` are trusted as local seed artifacts** (filesystem
-//!   permissions + the out-of-band install channel — the same trust class
-//!   as `site-root.cbor`). Real Rekor checkpoint-signature verification
-//!   against a `did:web`-discovered `RekorV2` log is M4.4.
+//! - Status buckets are eagerly verified against the pinned Site status key
+//!   through `SignedStatusProvider`, with the `StatusBucket` COSE purpose.
+//!   A tampered, foreign-signed, or missing bucket is fatal at boot.
+//! - `log_id` and `sth` remain trusted local seed artifacts, protected by the
+//!   filesystem and install channel. Online checkpoint authentication is a
+//!   separate production-source requirement.
 //!
 //! The seeded snapshot is the disaster-tolerant **floor**; the **online
 //! freshness layer** (periodic refresh of the STH + revoked set) is the
@@ -444,11 +439,8 @@ impl AdmissionSnapshot {
     /// (new revocations, a fresh STH) propagates to the running verifier
     /// without a restart.
     ///
-    /// **Every bucket is eagerly verified at load** (one `fetch` per bucket
-    /// through `status_provider` — the exact L25 domain-separated
-    /// `status_list_bucket_signing_input` check the verifier uses at admit
-    /// time, reused not re-derived) so a tampered / foreign-signed / missing
-    /// bucket is fatal at boot, not deferred to first admit.
+    /// Eagerly verify every bucket through `SignedStatusProvider`, reusing the
+    /// same expected COSE purpose and pinned key as admission-time checks.
     ///
     /// Unlike the fail-closed stub, the returned verifier ADMITS a
     /// legitimately-issued member whose VC references a seeded bucket + STH.

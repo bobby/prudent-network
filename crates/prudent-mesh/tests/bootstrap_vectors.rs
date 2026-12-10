@@ -4,14 +4,8 @@
 //! produced by `crates/prudent-mesh/examples/gen-bootstrap-vectors.rs`
 //! and asserts:
 //!
-//! 1. `SignedBootstrapList::decode` succeeds.
-//! 2. Re-encoding produces the exact on-disk bytes (L5).
-//! 3. The inner `BootstrapList::decode(envelope.payload)` reproduces
-//!    the fixture (typed-layer canonicality, L1 + L2).
-//! 4. The bootstrap envelope's hybrid signature verifies against the
-//!    signer's derived pubkeys using `bootstrap_list_signing_input` —
-//!    locks the L25 signing-input contract that the future Go-side
-//!    implementation must match.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 //!
 //! The admission-Verifier 8-step pipeline on the `signer_credential`
 //! field is NOT exercised here; the placeholder credential in the
@@ -26,14 +20,13 @@
 
 use std::path::PathBuf;
 
-use prudent_core::crypto::hybrid::verify_hybrid_44_bytes;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_mesh::bootstrap::sign::sign_bootstrap_list;
 use prudent_mesh::bootstrap::test_fixtures::{
     fixture_inner_list, fixture_signer_credential, FIXTURE_SIGNER_CREDENTIAL_PAYLOAD,
     FIXTURE_SIGNER_SEED,
 };
-use prudent_mesh::bootstrap::types::{bootstrap_list_signing_input, SignedBootstrapList};
+use prudent_mesh::bootstrap::types::SignedBootstrapList;
 use prudent_mesh::bootstrap::BootstrapList;
 
 /// Mirrors `prudent_conformance::loader::workspace_root` so this test
@@ -117,24 +110,21 @@ fn locked_signed_bootstrap_list_001_inner_payload_matches_fixture() {
 
 #[test]
 fn locked_signed_bootstrap_list_001_signature_verifies_against_signer_pubkeys() {
-    // L25 contract: the signature is over
-    // `bootstrap_list_signing_input(envelope.payload)`, computed against
-    // the signer's hybrid keypair. The Go side must reproduce the same
-    // signing input to verify.
+    // Use the strict RFC COSE signing/verification API with the operation-selected
+    // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     let bytes = std::fs::read(vector_path()).expect("vector must exist");
     let decoded = SignedBootstrapList::decode(&bytes).expect("decode");
 
     let (signer_typed, _signer_secrets) = derive_keyset_from_seed(FIXTURE_SIGNER_SEED);
     let signer_keys: KeySetBytes = (&signer_typed).into();
 
-    let signing_input = bootstrap_list_signing_input(&decoded.envelope.payload);
-    verify_hybrid_44_bytes(
-        &signer_keys.ed25519,
-        &signer_keys.mldsa,
-        &signing_input,
-        &decoded.envelope.signature,
-    )
-    .expect("envelope signature verifies against derived signer pubkeys");
+    (decoded.envelope)
+        .verify_bytes(
+            prudent_core::codec::CosePurpose::BootstrapList,
+            &signer_keys.ed25519,
+            &signer_keys.mldsa,
+        )
+        .expect("envelope signature verifies against derived signer pubkeys");
 }
 
 /// L5 regeneration guard — if the generator is re-run and produces

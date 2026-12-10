@@ -27,7 +27,6 @@ use dcbor::{Map, CBOR};
 
 use super::{extract_bytes_boxed, extract_epoch, L2WireError};
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, open_map_with_limit, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -35,23 +34,12 @@ use crate::credentials::{
 use crate::crypto::hybrid::HybridSignature44;
 use crate::crypto::hybrid_kem::CIPHERTEXT_LEN;
 
-/// L25 domain-separation tag for [`GroupEpochEnvelope`] signing.
-/// Pinned in the project-wide table in `codec::domain_separated`.
-pub const L2_GROUP_EPOCH_DOMAIN_TAG: &[u8] = b"prudent-l2-group-epoch-v1\0";
-
 /// ChaCha20-Poly1305 ciphertext + tag over the 32-byte DEK:
 /// 32 + 16 = 48 bytes, exact (mirrors the MeshCore envelope cap).
 pub const DEK_AEAD_CIPHERTEXT_LEN: usize = 48;
 
 /// ChaCha20-Poly1305 nonce length (RFC 8439).
 pub const DEK_AEAD_NONCE_LEN: usize = 12;
-
-/// Compute the 32-byte digest the distributor's hybrid pair signs for
-/// a [`GroupEpochEnvelope`]. Both signer and verifier call this
-/// helper (L25).
-pub fn group_epoch_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(L2_GROUP_EPOCH_DOMAIN_TAG, canonical_payload)
-}
 
 /// Per-recipient group-DEK epoch envelope (control tag 0x04).
 ///
@@ -87,15 +75,14 @@ pub struct GroupEpochEnvelope {
 }
 
 impl GroupEpochEnvelope {
-    /// Canonical dCBOR encoding — the byte sequence the
-    /// L25-domain-separated signing input wraps.
+    /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap in a [`HybridEnvelope44`]; signature MUST be over
-    /// [`group_epoch_signing_input`] of the canonical payload.
+    /// Wrap a signature produced by the COSE signer with `CosePurpose::L2GroupEpoch`.
+    /// This structural helper does not sign or verify; prefer the envelope signing API.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
             payload: self.encode_payload(),
@@ -103,10 +90,8 @@ impl GroupEpochEnvelope {
         }
     }
 
-    /// Decode from an envelope. Does NOT verify the signature —
-    /// callers MUST separately recompute [`group_epoch_signing_input`]
-    /// over `env.payload` and `verify_hybrid_44` against the
-    /// distributor's member keys.
+    /// Decode the typed payload only. Separately verify the envelope with
+    /// `CosePurpose::L2GroupEpoch` and the expected signer before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }
@@ -196,31 +181,6 @@ mod tests {
         let bytes = m.encode_payload();
         let back = GroupEpochEnvelope::decode_payload(&bytes).expect("decode");
         assert_eq!(back.epoch, u16::MAX);
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        let payload = sample().encode_payload();
-        let a = group_epoch_signing_input(&payload);
-        assert_eq!(a, group_epoch_signing_input(&payload), "deterministic");
-        assert_ne!(
-            a,
-            super::super::boot_nonce_signing_input(&payload),
-            "epoch tag must diverge from the other l2 tags on identical bytes"
-        );
-    }
-
-    #[test]
-    fn signing_input_distinct_from_meshcore_for_same_payload() {
-        // The MeshCore PSK envelope is the closest sibling artifact
-        // (same KEM-then-DEM shape, same 48-byte AEAD field). Its tag
-        // MUST diverge — a Site that runs both a LoRa group and an L2
-        // site shares the same signing keys (L15).
-        let payload = sample().encode_payload();
-        assert_ne!(
-            group_epoch_signing_input(&payload),
-            crate::credentials::psk_envelope_signing_input(&payload),
-        );
     }
 
     #[test]

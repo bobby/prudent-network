@@ -137,7 +137,7 @@ fn build_quorum_authorized_round() -> (DisasterOfficerSet, Vec<DisasterLogEntry>
 fn end_to_end_round_with_quorum_and_chain_verifies() {
     let (site_did, site_pk, site_sk) = site_keys();
     let (officer_set, entries, head_hash) = build_quorum_authorized_round();
-    let (entries, envelopes) = sign_entries(entries, &site_sk);
+    let (entries, envelopes) = sign_entries(entries, &site_sk).expect("sign test chain");
 
     // 1. Chain verifies.
     verify_log_chain(&entries, &envelopes, &site_pk).expect("chain must verify");
@@ -182,7 +182,7 @@ fn tampered_issuance_in_batch_breaks_quorum() {
     auth.target.valid_until += 1; // 1 ms shift breaks the signing input
     entries[1].payload = auth.encode_payload();
 
-    let (entries, _) = sign_entries(entries, &site_sk);
+    let (entries, _) = sign_entries(entries, &site_sk).expect("sign test chain");
     let auth = entries[1].decode_issuance().expect("modified auth decodes");
     let err = verify_officer_quorum(&auth, &officer_set, NOW_MS).unwrap_err();
     assert!(matches!(

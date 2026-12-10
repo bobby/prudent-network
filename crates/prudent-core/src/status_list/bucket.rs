@@ -14,7 +14,6 @@ use flate2::read::GzDecoder;
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
-use crate::codec::domain_separated_digest;
 use crate::credentials::CredentialError;
 
 /// Maximum gzip-compressed bitstring size (L7). 32 KiB — twice the
@@ -96,7 +95,7 @@ pub struct StatusListBucket {
 }
 
 impl StatusListBucket {
-    /// Serialize the claim map to canonical dCBOR.
+    /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
@@ -281,28 +280,6 @@ fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {
     }
 }
 
-/// L25 domain-separation tag for [`StatusListBucket`] signing
-/// (ADR-0038, closing ADR-0035 §"Open issues" item 1). The Site root
-/// Ed25519 key signs the bucket envelopes the
-/// `prudent_admission::verifier::status::SignedStatusProvider`
-/// path verifies; that signing input MUST carry an explicit
-/// `prudent-status-list-bucket-v1` tag.
-pub const STATUS_LIST_BUCKET_DOMAIN_TAG: &[u8] = b"prudent-status-list-bucket-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
-/// key signs for a [`StatusListBucket`] per ADR-0038.
-///
-/// The hash input is
-/// `STATUS_LIST_BUCKET_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
-/// canonical_payload`. Both the future production bucket signer and
-/// the existing
-/// `prudent_admission::verifier::status::SignedStatusProvider::fetch`
-/// verifier path call this helper so the signing input is
-/// byte-identical on both sides.
-pub fn status_list_bucket_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(STATUS_LIST_BUCKET_DOMAIN_TAG, canonical_payload)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,21 +438,5 @@ mod tests {
         // Out-of-range index still rejected by the handle.
         let err = handle.is_revoked(131_072).unwrap_err();
         assert!(matches!(err, StatusListBucketError::IndexOutOfRange { .. }));
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks ADR-0038 at the helper layer for StatusListBucket.
-        use crate::crypto::primitives::{sign_ed25519, verify_ed25519};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x88; 32]);
-        let payload = sample_bucket().encode_payload();
-        let digest = status_list_bucket_signing_input(&payload);
-        let bare_sig = sign_ed25519(&sks.ed25519, &payload);
-        let domain_sig = sign_ed25519(&sks.ed25519, &digest);
-        assert!(verify_ed25519(&ks.ed25519, &digest, &bare_sig).is_err());
-        assert!(verify_ed25519(&ks.ed25519, &payload, &domain_sig).is_err());
-        verify_ed25519(&ks.ed25519, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

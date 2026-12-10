@@ -20,29 +20,7 @@ use super::{
     CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::codec::domain_separated_digest;
 use crate::crypto::primitives::ED25519_SIG_LEN;
-
-/// L25 domain-separation tag for [`Rac`] signing (ADR-0038, closing
-/// the queued amendment from ADR-0033 §"Open issues" item 1). The
-/// Site root Ed25519 key signs many Prudent artifacts; RAC's
-/// signing input MUST carry an explicit `prudent-rac-v1` tag rather
-/// than relying on the canonical-CBOR `"type"` discriminator, which
-/// is defense-in-depth only.
-pub const RAC_DOMAIN_TAG: &[u8] = b"prudent-rac-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
-/// key signs for a [`Rac`] per ADR-0038.
-///
-/// Layout: `RAC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`
-/// (see [`domain_separated_digest`] for the shared discipline).
-/// Both the issuer (`prudent_admission::issuer::rac`) and the
-/// verifier (`prudent_admission::verifier::engine::verify_rac`)
-/// call this helper so the signing input is byte-identical on both
-/// sides.
-pub fn rac_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(RAC_DOMAIN_TAG, canonical_payload)
-}
 
 /// Re-Affirmation Credential per `ADMISSION.md §7.1`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -152,28 +130,5 @@ mod tests {
             err,
             CredentialError::WrongField { field: "type", .. }
         ));
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks the L25 discipline (ADR-0038) at the helper layer.
-        // A sig over the bare canonical payload MUST NOT verify
-        // against `rac_signing_input(&payload)`, and vice versa.
-        // Catches an accidental migration back to bare-payload
-        // signing in either direction.
-        use crate::crypto::primitives::{sign_ed25519, verify_ed25519};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x55; 32]);
-        let payload = sample_rac().encode_payload();
-        let digest = rac_signing_input(&payload);
-        let bare_sig = sign_ed25519(&sks.ed25519, &payload);
-        let domain_sig = sign_ed25519(&sks.ed25519, &digest);
-        // Bare-payload sig fails under domain-tagged verify.
-        assert!(verify_ed25519(&ks.ed25519, &digest, &bare_sig).is_err());
-        // Domain-tagged sig fails under bare-payload verify.
-        assert!(verify_ed25519(&ks.ed25519, &payload, &domain_sig).is_err());
-        // Sanity: the matched pair does verify.
-        verify_ed25519(&ks.ed25519, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

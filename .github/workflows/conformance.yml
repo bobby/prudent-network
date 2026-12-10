@@ -1,29 +1,29 @@
 name: Conformance
 
-# The two-implementation byte-equality gate (`ADMISSION.md §12.3`,
-# `MESH_ROUTING.md §10.3`). **Deferred to Phase 1E** per `ADR-0030 §6`
-# + `ADR-0037` — `reference-impl-go/` doesn't exist yet, and the
-# Rust-side byte-equality is already covered by the `Rust` workflow's
-# `cargo test --workspace --all-features` (which runs every
-# `prudent-conformance/tests/*.rs` harness).
-#
-# Workflow is retained as a template for the Phase 1E landing. The
-# job's `if:` gate prevents it from running until the Go workspace +
-# the `crates/conformance` xstack harness materialise; until then
-# the path filter only fires when those directories change (and they
-# don't yet exist), so the workflow won't trigger on routine PRs.
-
+# ADR-0090: independent RFC COSE verification and reciprocal byte equality.
+# This covers the envelope profile only. Full Go credential authorization and
+# every-vector parity remain the #74 / v1-freeze gate; do not claim them here.
 on:
   push:
     branches: [main]
     paths:
-      - "crates/conformance/**"
+      - "crates/prudent-core/**"
+      - "crates/prudent-conformance/**"
       - "crates/reference-impl-go/**"
+      - "spec/cddl/core/**"
+      - "spec/vectors/cose/**"
+      - "dev/check-cose-cddl.py"
+      - "Cargo.lock"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
-      - "crates/conformance/**"
+      - "crates/prudent-core/**"
+      - "crates/prudent-conformance/**"
       - "crates/reference-impl-go/**"
+      - "spec/cddl/core/**"
+      - "spec/vectors/cose/**"
+      - "dev/check-cose-cddl.py"
+      - "Cargo.lock"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
 
@@ -33,48 +33,36 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GO_VERSION: "1.23"
 
 jobs:
-  byte-equality:
-    name: Rust ↔ Go byte equality
+  cose-profile:
+    name: Independent Rust and Go COSE profile
     runs-on: ubuntu-24.04
-    # Hard-disabled until Phase 1E lands the Go workspace + the
-    # crates/conformance xstack harness. Flip `if:` to `true` (or
-    # remove the line) at that point. Keeping the workflow file
-    # checked in means the Phase 1E commit just adds the missing
-    # directories + this one-line flip — no rediscovery of the
-    # original ADR-0037 / ADR-0030 §6 design.
-    if: false
     steps:
       - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: conformance-rust
-
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: crates/reference-impl-go/go.sum
-
-      # Rust side encodes/decodes/re-encodes every positive vector, asserts byte identity.
-      - name: Rust conformance harness
-        run: cargo test -p conformance --release -- --include-ignored
-
-      # Go side does the same on the same vectors.
-      - name: Go conformance harness
+          go-version-file: crates/reference-impl-go/go.mod
+          cache: false
+      - name: Rust verifies reciprocal fixtures and strict profile
+        run: cargo test -p prudent-core --all-features --test cose_standard_profile
+      - name: Rust verifies locked codec corpus
+        run: cargo test -p prudent-conformance --test codec_vectors
+      - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
-        run: go test ./conformance/... -count=1 -race
-
-      # Cross-stack: Rust encodes, Go decodes + re-encodes, byte-compare.
-      # The harness binary is built once and consumed by both sides.
-      - name: cross-stack byte equality
-        run: |
-          set -euo pipefail
-          cargo build -p conformance --release --bin xstack
-          (cd crates/reference-impl-go && go build -o ../../target/release/xstack-go ./conformance/cmd/xstack)
-          ./target/release/xstack roundtrip \
-            --vectors spec/vectors/positive \
-            --peer ./target/release/xstack-go
+        run: go test ./... -count=1 -race
+      - name: Install pinned CDDL validator
+        run: cargo install cddl --version 0.10.5 --locked
+      - name: CDDL validates the actual COSE shape corpus
+        run: python3 dev/check-cose-cddl.py
+      - name: Rust fixture regeneration is deterministic
+        run: cargo run -p prudent-core --example gen-cose-witness
+      - name: Go fixture regeneration is deterministic
+        working-directory: crates/reference-impl-go
+        run: go run ./cmd/cose-fixtures
+      - name: Locked reciprocal bytes are unchanged
+        run: git diff --exit-code -- spec/vectors/cose/interop

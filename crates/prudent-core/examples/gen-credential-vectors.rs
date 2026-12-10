@@ -24,14 +24,11 @@ use std::fs;
 use std::path::Path;
 
 use prudent_core::capability::ScopeSet;
-use prudent_core::credentials::offline_offer::offer_signing_input;
+
 use prudent_core::credentials::{
-    capability_delta_signing_input, federation_group_signing_input, member_vc_signing_input,
-    x_site_tc_signing_input, CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC,
-    OfflineCredentialOffer, Rac, StatusListRef, SthRef, XSiteTC,
+    CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC, OfflineCredentialOffer,
+    Rac, StatusListRef, SthRef, XSiteTC,
 };
-use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
 // --- Pinned seeds ---------------------------------------------------------
@@ -304,8 +301,15 @@ fn write_member_vc(
         transparency_proof: locked_inclusion_proof(log_index, merkle_path, valid_from),
     };
     let payload = vc.encode_payload();
-    let digest = member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer_sks.ed25519,
+        &issuer_sks.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     let env = vc.encode_to_envelope(sig);
     let bytes = env.encode().expect("encode hybrid envelope");
     write_bytes(dir, name, &bytes);
@@ -410,8 +414,15 @@ fn write_positive_x_site_tcs(dir: &Path) {
             ),
         };
         let payload = tc.encode_payload();
-        let digest = x_site_tc_signing_input(&payload);
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::XSiteTrust,
+            &sks.ed25519,
+            &sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = tc.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode x-site-tc envelope");
         write_bytes(dir, &format!("x-site-tc-{:03}.cbor", i + 1), &bytes);
@@ -486,8 +497,15 @@ fn write_positive_federation_groups(dir: &Path) {
             ),
         };
         let payload = group.encode_payload();
-        let digest = federation_group_signing_input(&payload);
-        let sig = sign_hybrid_44(&admin_sks.ed25519, &admin_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::FederationGroup,
+            &admin_sks.ed25519,
+            &admin_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = group.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode federation-group");
         write_bytes(dir, name, &bytes);
@@ -551,8 +569,15 @@ fn write_positive_capability_deltas(dir: &Path) {
             ),
         };
         let payload = delta.encode_payload();
-        let digest = capability_delta_signing_input(&payload);
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::CapabilityDelta,
+            &sks.ed25519,
+            &sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = delta.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode capability-delta");
         write_bytes(dir, name, &bytes);
@@ -576,8 +601,14 @@ fn write_positive_racs(dir: &Path) {
         };
         let payload = rac.encode_payload();
         // Sign the L25 domain-separated signing input (ADR-0038).
-        let digest = prudent_core::credentials::rac_signing_input(&payload);
-        let sig = sign_ed25519(&sks.ed25519, &digest);
+
+        let sig = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::Reaffirmation,
+            &sks.ed25519,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = rac.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode rac envelope");
         write_bytes(dir, &format!("rac-{:03}.cbor", i + 1), &bytes);
@@ -610,9 +641,16 @@ fn write_positive_offline_offers(dir: &Path) {
             transparency_proof: locked_inclusion_proof(100, &[[0xAA; 32], [0xBB; 32]], T0),
         };
         let payload = vc.encode_payload();
-        let digest = member_vc_signing_input(&payload);
+
         let (_, issuer_sks) = derive_keyset_from_seed(SEED_ISSUER_A);
-        let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::MemberVc,
+            &issuer_sks.ed25519,
+            &issuer_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         vc.encode_to_envelope(sig)
             .encode()
             .expect("embed member-vc-001")
@@ -627,10 +665,16 @@ fn write_positive_offline_offers(dir: &Path) {
             expires_at,
         };
         let canonical = offer.encode_payload();
-        // Offline offer is domain-separated — sign the
-        // `offer_signing_input` digest, not the payload itself.
-        let digest = offer_signing_input(&canonical);
-        let sig = sign_ed25519(&sks.ed25519, &digest);
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
+        let sig = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            canonical.to_vec(),
+            prudent_core::codec::CosePurpose::OfflineOffer,
+            &sks.ed25519,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = offer.encode_to_envelope(sig);
         let bytes = env.encode().expect("encode offline-offer");
         write_bytes(dir, &format!("offline-offer-{:03}.cbor", i + 1), &bytes);
@@ -641,10 +685,6 @@ fn write_positive_offline_offers(dir: &Path) {
 
 fn write_negative_member_vcs(dir: &Path) {
     use coset::CborSerializable;
-    use prudent_core::codec::cose::{
-        build_cose_sign_for_tests, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
-        COSE_ALG_MLDSA44,
-    };
 
     let issuer = DidUri::new("did:web:site-a.example").unwrap();
     let (_issuer_ks, issuer_sks) = derive_keyset_from_seed(SEED_NEG_ISSUER);
@@ -652,20 +692,28 @@ fn write_negative_member_vcs(dir: &Path) {
     // Build a valid baseline VC, then mutate.
     let baseline_vc = canonical_baseline_vc(&issuer, SEED_NEG_SUBJ);
     let payload = baseline_vc.encode_payload();
-    let digest = member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer_sks.ed25519,
+        &issuer_sks.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
 
     // 001 — stripping: COSE_Sign1 carrying only the Ed25519 sig (drops
     // ML-DSA). The verifier MUST reject as `WrongSignatureCount(1)`.
     {
-        let mut cs = build_cose_sign_for_tests(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &payload,
-            COSE_ALG_ED25519,
-            &sig.ed25519,
-            COSE_ALG_MLDSA44,
-            &sig.mldsa,
-        );
+        let mut cs = coset::CoseSign::from_slice(
+            &prudent_core::codec::cose::HybridEnvelope44 {
+                payload: payload.clone(),
+                signature: sig.clone(),
+            }
+            .encode()
+            .expect("encode valid baseline"),
+        )
+        .expect("parse for mutation");
         cs.signatures.pop(); // remove ML-DSA leaf
         let bytes = cs.to_vec().expect("strip-mldsa");
         write_bytes(dir, "stripping-cose-sign1-member-001.cbor", &bytes);
@@ -678,8 +726,15 @@ fn write_negative_member_vcs(dir: &Path) {
         vc.valid_from = T0 - ONE_YEAR_MS;
         vc.valid_until = T0 - 1; // strictly before "now"
         let payload2 = vc.encode_payload();
-        let digest2 = member_vc_signing_input(&payload2);
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
+
+        let sig2 = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload2.to_vec(),
+            prudent_core::codec::CosePurpose::MemberVc,
+            &issuer_sks.ed25519,
+            &issuer_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = vc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("expired-temporal encode");
         write_bytes(dir, "expired-temporal-member-001.cbor", &bytes);
@@ -695,8 +750,15 @@ fn write_negative_member_vcs(dir: &Path) {
         // keyset SHA-256.
         vc.subject_pubkey_thumbprint = prudent_core::identity::PubkeyThumbprint([0xFF; 32]);
         let payload2 = vc.encode_payload();
-        let digest2 = member_vc_signing_input(&payload2);
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
+
+        let sig2 = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload2.to_vec(),
+            prudent_core::codec::CosePurpose::MemberVc,
+            &issuer_sks.ed25519,
+            &issuer_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = vc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("thumbprint-mismatch encode");
         write_bytes(dir, "thumbprint-mismatch-member-001.cbor", &bytes);
@@ -707,10 +769,6 @@ fn write_negative_member_vcs(dir: &Path) {
 
 fn write_negative_x_site_tcs(dir: &Path) {
     use coset::CborSerializable;
-    use prudent_core::codec::cose::{
-        build_cose_sign_for_tests, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44,
-        COSE_ALG_MLDSA44,
-    };
 
     let issuer = DidUri::new("did:web:site-a.example").unwrap();
     let subject = DidUri::new("did:web:peer-neg.example").unwrap();
@@ -729,19 +787,27 @@ fn write_negative_x_site_tcs(dir: &Path) {
         transparency_proof: locked_inclusion_proof(9999, &[[0x9F; 32]], T0),
     };
     let payload = tc.encode_payload();
-    let digest = x_site_tc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::XSiteTrust,
+        &issuer_sks.ed25519,
+        &issuer_sks.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
 
     // 001 — stripping ML-DSA leaf.
     {
-        let mut cs = build_cose_sign_for_tests(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &payload,
-            COSE_ALG_ED25519,
-            &sig.ed25519,
-            COSE_ALG_MLDSA44,
-            &sig.mldsa,
-        );
+        let mut cs = coset::CoseSign::from_slice(
+            &prudent_core::codec::cose::HybridEnvelope44 {
+                payload: payload.clone(),
+                signature: sig.clone(),
+            }
+            .encode()
+            .expect("encode valid baseline"),
+        )
+        .expect("parse for mutation");
         cs.signatures.pop();
         let bytes = cs.to_vec().expect("strip-mldsa x-site-tc");
         write_bytes(dir, "stripping-cose-sign1-xsite-001.cbor", &bytes);
@@ -758,8 +824,15 @@ fn write_negative_x_site_tcs(dir: &Path) {
         bad_tc.recognised_capabilities =
             ScopeSet::from_strings(["mesh.peer", "admission.officer"]).unwrap();
         let payload2 = bad_tc.encode_payload();
-        let digest2 = x_site_tc_signing_input(&payload2);
-        let sig2 = sign_hybrid_44(&issuer_sks.ed25519, &issuer_sks.mldsa, &digest2);
+
+        let sig2 = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload2.to_vec(),
+            prudent_core::codec::CosePurpose::XSiteTrust,
+            &issuer_sks.ed25519,
+            &issuer_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = bad_tc.encode_to_envelope(sig2);
         let bytes = env.encode().expect("chain-break encode");
         write_bytes(dir, "chain-break-xsite-001.cbor", &bytes);
@@ -783,8 +856,15 @@ fn write_negative_federation_groups(dir: &Path) {
         transparency_proof: locked_inclusion_proof(9_998, &[[0x88; 32]], T0 - 2 * ONE_YEAR_MS),
     };
     let payload = group.encode_payload();
-    let digest = federation_group_signing_input(&payload);
-    let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::FederationGroup,
+        &sks.ed25519,
+        &sks.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     let env = group.encode_to_envelope(sig);
     let bytes = env.encode().expect("federation-group expired encode");
     write_bytes(dir, "expired-temporal-fg-001.cbor", &bytes);

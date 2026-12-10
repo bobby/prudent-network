@@ -11,17 +11,11 @@
 //!   directly-connected peer. Hybrid-signed; embeds the node's
 //!   current `TreeCoordinate` and IPv6 address (L15 mesh-side).
 //!
-//! # L25 day-one
+//! # COSE authentication
 //!
-//! Both signed types route their signing input through
-//! [`prudent_core::codec::domain_separated_digest`](crate::codec::domain_separated_digest)
-//! via [`root_announcement_signing_input`] and
-//! [`peer_advertisement_signing_input`] — the ADR-0040 canonical
-//! `SHA-256(tag ‖ u32_be(len) ‖ payload)` shape. The
-//! `project_wide_tag_and_length_prefix_pin` test in
-//! `codec::domain_separated::tests` enumerates the two new tags
-//! alongside the eleven Phase 1D tags; adding a new tag is a visible
-//! event (the pin table must be extended in the same commit).
+//! Both signed types use the strict RFC 9052 profile with the operation-selected
+//! `CosePurpose::RootAnnouncement` or `PeerAdvertisement` (ADR-0090). The caller
+//! verifies both signature legs and the expected sender/network before use.
 //!
 //! # State machines NOT here
 //!
@@ -50,13 +44,9 @@ pub use group::{
     MAX_GROUP_CIPHERTEXT_LEN, MAX_GROUP_FRAME_PAYLOAD, MAX_MEMBER_SET_REF_LEN,
 };
 pub use peer_advertisement::{
-    peer_advertisement_signing_input, PeerAdvertisement, MAX_FEDERATED_PREFIXES,
-    MAX_PEER_ADVERTISEMENT_PAYLOAD, PEER_ADVERTISEMENT_DOMAIN_TAG,
+    PeerAdvertisement, MAX_FEDERATED_PREFIXES, MAX_PEER_ADVERTISEMENT_PAYLOAD,
 };
-pub use root_announcement::{
-    root_announcement_signing_input, RootAnnouncement, MAX_ROOT_ANNOUNCEMENT_PAYLOAD,
-    ROOT_ANNOUNCEMENT_DOMAIN_TAG,
-};
+pub use root_announcement::{RootAnnouncement, MAX_ROOT_ANNOUNCEMENT_PAYLOAD};
 pub use tree_coordinate::{
     TreeCoordinate, MAX_PORT_NUMBER, MAX_TREE_COORDINATE_PAYLOAD, MAX_TREE_DEPTH,
 };

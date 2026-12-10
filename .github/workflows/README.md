@@ -6,7 +6,7 @@ These workflows are written ahead of the code they protect; they activate once P
 |----------|-----------------|-------|
 | `rust.yml` | Any change under `crates/` or workspace manifests | `cargo fmt`, `cargo clippy -D warnings`, `cargo test` (tokio), `cargo test` (madsim — `RUSTFLAGS="--cfg madsim"`), `cargo test --no-default-features`, MSRV check, `cargo doc -D warnings` |
 | `cddl.yml` | Any change under `spec/cddl/` or `spec/vectors/` | Positive vectors validate against their CDDL schema; non-canonical negative vectors are rejected |
-| `conformance.yml` | Any change under `crates/conformance/`, `crates/reference-impl-go/`, or `spec/vectors/` | Rust harness, Go harness, and cross-stack byte-equality round-trip |
+| `conformance.yml` | COSE sources, fixtures, Go workspace, and workflow changes | Independent Rust/Go COSE verification, reciprocal byte equality, negative profiles, and deterministic fixture regeneration; full credential parity remains #74 |
 | `security.yml` | Every push + weekly cron | `cargo audit` against RustSec advisory DB; `cargo deny check` enforces license allowlist, duplicate-dep policy, source allowlist |
 
 ## Repo-status note

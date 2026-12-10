@@ -285,11 +285,16 @@ fn disaster_mode_end_to_end_viz() {
     );
 
     let officer_set_payload = officer_set.encode_payload();
-    let officer_set_signing_input =
-        prudent_core::disaster::disaster_officer_set_signing_input(&officer_set_payload);
+
     let officer_set_env = Ed25519Envelope {
-        payload: officer_set_payload,
-        signature: sign_ed25519(&site_secrets.ed25519, &officer_set_signing_input),
+        payload: officer_set_payload.clone(),
+        signature: prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            officer_set_payload.to_vec(),
+            prudent_core::codec::CosePurpose::DisasterOfficerSet,
+            &site_secrets.ed25519,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature,
     };
     let round_open_env = log
         .snapshot()

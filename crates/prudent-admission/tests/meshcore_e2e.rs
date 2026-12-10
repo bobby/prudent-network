@@ -16,10 +16,8 @@ use prudent_admission::agents::{
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{
-    psk_envelope_signing_input, DidUri, PskDistributionEnvelope, StatusListRef,
-};
-use prudent_core::crypto::primitives::{mlkem768_decapsulate, verify_ed25519};
+use prudent_core::credentials::{DidUri, PskDistributionEnvelope, StatusListRef};
+use prudent_core::crypto::primitives::mlkem768_decapsulate;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
@@ -83,8 +81,13 @@ fn end_to_end_rotation_recipient_recovers_psk() {
     let env = Ed25519Envelope::decode(&env_bytes).unwrap();
 
     // Verify the L25 signature.
-    let digest = psk_envelope_signing_input(&env.payload);
-    verify_ed25519(&site_ks.ed25519, &digest, &env.signature).expect("L25 sig verifies");
+
+    (env)
+        .verify(
+            prudent_core::codec::CosePurpose::MeshcorePsk,
+            &site_ks.ed25519,
+        )
+        .expect("L25 sig verifies");
 
     // Decode the inner envelope, decapsulate, derive AEAD key, decrypt PSK.
     let typed = PskDistributionEnvelope::decode_from_envelope(&env).unwrap();
@@ -185,15 +188,26 @@ fn validate_rejects_cross_protocol_signed_payload() {
     let payload = envelope.encode_payload();
 
     // Sign the payload under the WRONG domain tag (offline offer).
-    let cross_protocol_digest =
-        prudent_core::credentials::offline_offer::offer_signing_input(&payload);
-    let cross_protocol_sig =
-        prudent_core::crypto::primitives::sign_ed25519(&site_sks.ed25519, &cross_protocol_digest);
+
+    let cross_protocol_sig = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::OfflineOffer,
+        &site_sks.ed25519,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
 
     // The recipient computes the PSK domain tag's digest from the
     // same canonical payload — different digest, signature won't verify.
-    let psk_digest = psk_envelope_signing_input(&payload);
-    let result = verify_ed25519(&site_ks.ed25519, &psk_digest, &cross_protocol_sig);
+
+    let result = (prudent_core::codec::cose_sign1::Ed25519Envelope {
+        payload: payload.to_vec(),
+        signature: (cross_protocol_sig),
+    })
+    .verify(
+        prudent_core::codec::CosePurpose::MeshcorePsk,
+        &site_ks.ed25519,
+    );
     assert!(
         result.is_err(),
         "cross-protocol signature MUST be rejected by the PSK domain-tagged verifier"
@@ -201,7 +215,7 @@ fn validate_rejects_cross_protocol_signed_payload() {
 }
 
 #[test]
-fn signing_input_differs_between_offline_offer_and_psk_envelope() {
+fn psk_signature_rejects_offline_offer_purpose() {
     // Sibling regression: even on byte-identical canonical-payload
     // bytes, the two domain tags MUST produce distinct digests.
     let envelope = PskDistributionEnvelope {
@@ -215,9 +229,18 @@ fn signing_input_differs_between_offline_offer_and_psk_envelope() {
         site_did: DidUri::new("did:web:site.example").unwrap(),
     };
     let payload = envelope.encode_payload();
-    let psk = psk_envelope_signing_input(&payload);
-    let offer = prudent_core::credentials::offline_offer::offer_signing_input(&payload);
-    assert_ne!(psk, offer);
+    let (pk, sk) = derive_keyset_from_seed([0x53; 32]);
+    let env = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+        payload,
+        prudent_core::codec::CosePurpose::MeshcorePsk,
+        &sk.ed25519,
+    )
+    .expect("sign PSK envelope");
+    env.verify(prudent_core::codec::CosePurpose::MeshcorePsk, &pk.ed25519)
+        .expect("correct purpose");
+    assert!(env
+        .verify(prudent_core::codec::CosePurpose::OfflineOffer, &pk.ed25519)
+        .is_err());
 }
 
 #[test]

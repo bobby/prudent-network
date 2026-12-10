@@ -6,15 +6,8 @@
 //!
 //! # Signing input — L25 day-one
 //!
-//! Snapshot signing uses the
-//! [`prudent_core::status_list::status_snapshot_signing_input`]
-//! helper introduced alongside this module: SHA-256 over
-//! `STATUS_SNAPSHOT_DOMAIN_TAG ‖ len_be(payload) ‖ payload`. The
-//! Site root Ed25519 key signs many Prudent artifacts (the four
-//! hybrid-signed credentials via ADR-0033, OfflineOffer, DID
-//! Documents, …); domain separation at the signing-input layer is
-//! the load-bearing defense — canonical-CBOR `"type"` discriminators
-//! are defense-in-depth only.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 //!
 //! # Interval gating
 //!
@@ -37,10 +30,8 @@ use std::sync::Mutex;
 use ed25519_dalek::SigningKey;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
-use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::status_list::{
-    status_snapshot_signing_input, BucketIndexEntry, StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT,
-    MAX_ROUGHTIME_PROOF_LEN,
+    BucketIndexEntry, StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT, MAX_ROUGHTIME_PROOF_LEN,
 };
 use thiserror::Error;
 
@@ -67,6 +58,8 @@ pub const MAX_SIGNER_ROUGHTIME_PROOF: usize = MAX_ROUGHTIME_PROOF_LEN;
 /// [`SnapshotSigner::force_sign`] (L11).
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum SnapshotSignerError {
+    #[error("COSE signing rejected: {0}")]
+    Cose(String),
     /// `buckets.len()` exceeds [`MAX_SIGNER_BUCKETS`]. Caller passed
     /// an over-cap inventory; the signer refuses pre-sign so the
     /// caller learns the discrimination rather than producing an
@@ -166,7 +159,7 @@ impl SnapshotSigner {
                 return Ok(None);
             }
         }
-        let envelope = self.do_sign(buckets, roughtime_proof, now_ms);
+        let envelope = self.do_sign(buckets, roughtime_proof, now_ms)?;
         *last = Some(now_ms);
         Ok(Some(envelope))
     }
@@ -184,7 +177,7 @@ impl SnapshotSigner {
     ) -> Result<Ed25519Envelope, SnapshotSignerError> {
         Self::check_caps(&buckets, &roughtime_proof)?;
         let mut last = self.last_signed_at_ms.lock().expect("mutex");
-        let envelope = self.do_sign(buckets, roughtime_proof, now_ms);
+        let envelope = self.do_sign(buckets, roughtime_proof, now_ms)?;
         *last = Some(now_ms);
         Ok(envelope)
     }
@@ -213,23 +206,26 @@ impl SnapshotSigner {
         buckets: Vec<BucketIndexEntry>,
         roughtime_proof: Vec<u8>,
         now_ms: u64,
-    ) -> Ed25519Envelope {
+    ) -> Result<Ed25519Envelope, SnapshotSignerError> {
         let snapshot = StatusSnapshot {
             issuer_did: self.issuer_did.clone(),
             buckets,
             snapshot_at: now_ms,
             roughtime_proof,
         };
-        let payload = snapshot.encode_payload();
-        let signing_input = status_snapshot_signing_input(&payload);
-        let signature = sign_ed25519(&self.ed25519_signing_key, &signing_input);
-        Ed25519Envelope { payload, signature }
+        Ed25519Envelope::sign(
+            snapshot.encode_payload(),
+            prudent_core::codec::CosePurpose::StatusSnapshot,
+            &self.ed25519_signing_key,
+        )
+        .map_err(|e| SnapshotSignerError::Cose(e.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prudent_core::crypto::primitives::sign_ed25519;
     use prudent_core::crypto::primitives::verify_ed25519;
     use prudent_core::identity::derive_keyset_from_seed;
     use prudent_core::status_list::{StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT};
@@ -292,8 +288,10 @@ mod tests {
         assert_eq!(snapshot.snapshot_at, T0);
 
         // Signature verifies over the L25 domain-separated digest.
-        let digest = status_snapshot_signing_input(&reparsed.payload);
-        verify_ed25519(&ed_pk, &digest, &reparsed.signature).expect("verify");
+
+        (reparsed)
+            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
+            .expect("verify");
 
         // last_signed_at_ms recorded.
         assert_eq!(signer.last_signed_at_ms(), Some(T0));
@@ -406,8 +404,10 @@ mod tests {
             .expect("max-bucket snapshot signs");
         let snapshot = StatusSnapshot::decode_payload(&env.payload).expect("decodes back");
         assert_eq!(snapshot.buckets.len(), MAX_BUCKETS_PER_SNAPSHOT);
-        let digest = status_snapshot_signing_input(&env.payload);
-        verify_ed25519(&ed_pk, &digest, &env.signature).expect("verify");
+
+        (env)
+            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
+            .expect("verify");
     }
 
     #[test]
@@ -429,8 +429,13 @@ mod tests {
         // Conversely, a bare-payload sig must NOT verify under the
         // domain-separated digest.
         let bare_sig = sign_ed25519(&ed_sk, &env.payload);
-        let digest = status_snapshot_signing_input(&env.payload);
-        assert!(verify_ed25519(&ed_pk, &digest, &bare_sig).is_err());
+        let bare_env = Ed25519Envelope {
+            payload: env.payload.clone(),
+            signature: bare_sig,
+        };
+        assert!(bare_env
+            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
+            .is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ The project name and branding were chosen via the clearance analysis in `BRAND.m
 
 **Implementation underway — Phases 0–3 complete.** As of 2026-05-29, Phases 0 through 3 have landed, including Phase 3F (AEM production integration) and the `prudent-meshd` daemon track (3-D.0 → 3-D.3c, ADR-0072). Real code lives under `crates/`: `prudent-core`, `prudent-sim`, `prudent-mesh` (incl. the `prudent-meshd` daemon binary), `prudent-admission`, `prudent-conformance`, plus the `rbsr` (Negentropy) and `minisketch` (PinSketch) anti-entropy crates. CDDL schemas live under `spec/cddl/`, conformance vectors under `spec/vectors/`. `cargo build` / `cargo test` work today and the `Rust` CI workflow is green on `main`. Phase 4 (scale validation + v2) is gated per `ROADMAP §8` and not yet started. The four design documents remain the normative source of truth (v0.2).
 
-**Still outstanding:** the Go second implementation (`reference-impl-go`, not yet created) and therefore the two-implementation byte-equality gate — a v1-freeze requirement (see "Important notes for future sessions" below).
+**Still outstanding:** the full Go credential implementation and every-vector two-implementation byte-equality gate required for v1 freeze. `crates/reference-impl-go` currently provides only independent COSE conformance (ADR-0090).
 
 The companion **sylvan** project (`../sylvan/`) is the prior-art implementation whose Phase 1–5.3 work surfaced the lessons distilled in `ROADMAP §2`. Sylvan is **the source of lessons**, not the source of code: do not copy sylvan code into prudent without re-deriving it against the prudent specs. (Cross-binding identity, addressing semantics, and the strict-subset CBOR discipline differ in non-obvious ways between the two projects.)
 
@@ -72,7 +72,7 @@ This is why `prudent-core` is one crate, not three (ADR-0003): every type that p
 
 ## Crate layout
 
-Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Rust crates grouped by **deployable artifact** + the (still-planned) sibling Go workspace. The diagram below is the ADR-0003 target; what has landed today is `prudent-core`, `prudent-sim`, `prudent-mesh`, `prudent-admission`, `prudent-conformance`, `rbsr`, and `minisketch` (the PinSketch backend) — `reference-impl-go` is not yet created.
+Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Rust crates grouped by **deployable artifact** + the sibling Go conformance workspace. The diagram below is the ADR-0003 target; what has landed today is `prudent-core`, `prudent-sim`, `prudent-mesh`, `prudent-admission`, `prudent-conformance`, `rbsr`, and `minisketch` (the PinSketch backend) — `reference-impl-go` currently implements independent COSE conformance only.
 
 ```
 prudent/
@@ -149,7 +149,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- run --config /etc/prudent-mesh/config.toml
 cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- check-config /etc/prudent-mesh/config.toml
 
-# Conformance vectors (Rust side; the Go second implementation is not yet built)
+# Rust conformance vectors; Go COSE checks run separately in crates/reference-impl-go
 cargo test -p prudent-conformance
 
 # CDDL schema validation + parse-check
@@ -195,6 +195,7 @@ The full 29-lesson list lives in `ROADMAP §2` (L25–L29 are prudent's own, add
 Specific patterns the Phase 1B.0–1B.2 review (commit `0a48252`) and the Phase 1B.3–1B.5 review (commit `38985b0`) caught after the initial commits shipped. Cite these when designing any new signing flow, single-use token store, capability composition, or wire-format type — at design time, not at PR review:
 
 - **Domain separation + length prefixes on signing inputs — no structural-separation exceptions.** Any signing input where the key is shared with another protocol (in Prudent the Ed25519 root + member keys are shared across at least four contexts via L15; officer keys are shared across whatever Sites the officer serves) MUST be prefixed with `b"prudent-<purpose>-v<n>\0" ‖ len_be(field1) ‖ field1 ‖ … ‖ len_be(fieldN) ‖ fieldN`. **The `"type"` discriminator inside canonical CBOR is defense-in-depth, never the primary defense.** If your ADR is making the argument "the canonical encoding starts with `"type": "..."` so it byte-distinguishes from other typed artifacts," that argument is wrong: a future protocol can collide on any byte prefix, and dedicated-key disjointness is not enforceable across federation boundaries. Bare `SHA-256(field1 ‖ field2)` is a cross-protocol forgery vector AND so is `SHA-256(canonical_cbor(typed_map))` — the only safe layout is the explicit tag + length-prefixed fields. The signing helper is `pub` and shared by signer + verifier. (Corollary to L15. Recurrence: `0a48252` for RAC + OID4VCI PoP; `38985b0` for offline offer, disaster authorization, disaster log entry.)
+- **Approved COSE-only L25 amendment (ADR-0087 / ADR-0090).** Standard COSE signs its RFC 9052 Sig_structure with authenticated, operation-selected Prudent purpose/context in external AAD. Do not prepend the raw-signing tag to that structure. The literal-tag rule above continues for non-COSE signing. A payload type field alone remains insufficient.
 - **Constant-time secret-vs-secret equality.** Use `subtle::ConstantTimeEq::ct_eq(...).into()` for PINs, MAC tags, access tokens, c_nonces, challenge_ids, officer signatures. NEVER `==` / `String::eq` / `slice::eq` on a value that's part of the secret search space. (Corollary to L11 / L9.)
 - **Apply most-restrictive constraint LAST in capability composition.** Federation Group ceiling AFTER Capability Deltas, never before — otherwise a Delta's `union(added)` re-adds scope past the group's intersection. Order: chain-bounded base → Deltas → chain-tail re-intersect → Federation Group ceiling. (Corollary to L8.)
 - **Validate-before-consume on single-use stores.** Stores with `take` semantics MUST provide a non-consuming `get` too; engine calls `get → validate-everything → take`. Consuming before validation lets an attacker spraying invalid requests burn legitimate users' single-use allowances. (Corollary to L11.)

@@ -51,7 +51,6 @@ use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::metrics::MeshMetrics;
@@ -170,8 +169,15 @@ fn build_vc_envelope(
         transparency_proof: proof,
     };
     let payload = vc.encode_payload();
-    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secrets.ed25519, &issuer.secrets.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.secrets.ed25519,
+        &issuer.secrets.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     HybridEnvelope44 {
         payload,
         signature: sig,

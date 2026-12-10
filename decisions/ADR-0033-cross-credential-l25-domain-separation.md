@@ -1,5 +1,7 @@
 # ADR-0033 — Cross-credential L25 domain separation (Phase 1D.0 follow-up)
 
+**COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
+
 **Status:** Accepted
 **Date:** 2026-05-20
 **Deciders:** Bobby Calderwood (Evident Systems)

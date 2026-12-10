@@ -99,10 +99,9 @@ pub enum HybridVerifyError {
 
 // --- Ed25519 + ML-DSA-44 ------------------------------------------------
 
-/// Hybrid signature pairing one Ed25519 sig (`-8`) with one ML-DSA-44
-/// sig (`-48`). Outer COSE `alg` is `-65537` per `PROTOCOLS §3.1`
-/// but that codepoint is assigned by the `codec::cose` envelope
-/// wrapper — this type carries only the cryptographic material.
+/// Hybrid signature pairing one Ed25519 sig (`-19` in COSE) with one ML-DSA-44
+/// sig (`-48` in COSE). This type carries cryptographic material only;
+/// the strict envelope has per-leg algorithms and no body-level `alg`.
 ///
 /// **L4 enforcement.** Both fields are non-optional; there is no
 /// constructor that builds a `HybridSignature44` with one inner
@@ -203,8 +202,8 @@ pub fn verify_hybrid_44(
 
 // --- Ed25519 + ML-DSA-65 ------------------------------------------------
 
-/// Hybrid signature pairing one Ed25519 sig (`-8`) with one ML-DSA-65
-/// sig (`-49`). Outer COSE `alg` is `-65538` per `PROTOCOLS §3.1`.
+/// Hybrid signature pairing one Ed25519 sig (`-19` in COSE) with one ML-DSA-65
+/// sig (`-49` in COSE). The strict envelope has no body-level `alg`.
 /// Used for Site root signatures per `ADMISSION §5.1` (Level 3
 /// long-validity credentials).
 #[derive(Clone, Debug, Eq, PartialEq)]

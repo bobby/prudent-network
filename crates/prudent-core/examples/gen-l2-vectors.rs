@@ -1,13 +1,8 @@
 //! One-off generator for the locked prudent-l2 control-frame
 //! conformance vectors (Phase L2.0 per ADR-0084, `PROTOCOLS.md §9.5`).
 //!
-//! Writes positive vectors to `spec/vectors/l2/positive/` and negative
-//! vectors to `spec/vectors/l2/negative/`. Four wire types:
-//! `l2_pairwise_init` (3 positives), `l2_pairwise_resp` (3),
-//! `l2_boot_nonce` (2), `l2_group_epoch` (3). Positives are full
-//! hybrid-signed envelopes; the conformance harness re-derives each
-//! fixture's signing input via the L25 `*_signing_input` helpers and
-//! verifies the hybrid signature.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 //!
 //! Deterministic — re-running on a clean tree produces byte-identical
 //! files. KEM ciphertexts are REAL `hybrid_kem` encapsulations under
@@ -24,16 +19,10 @@
 use std::fs;
 use std::path::Path;
 
-use prudent_core::codec::cose::{
-    build_cose_sign_for_tests, COSE_ALG_ED25519, COSE_ALG_HYBRID_ED25519_MLDSA44, COSE_ALG_MLDSA44,
-};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::crypto::hybrid_kem;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, pairwise_init_signing_input,
-    pairwise_resp_signing_input, BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit,
-    PairwiseResp,
+    BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit, PairwiseResp,
 };
 
 const T0: u64 = 1_700_000_000_000;
@@ -99,8 +88,15 @@ fn write_positive_pairwise_inits(dir: &Path) {
         let (_, init_sks) = derive_keyset_from_seed(*seed);
         let msg = sample_init(i);
         let payload = msg.encode_payload();
-        let digest = pairwise_init_signing_input(&payload);
-        let sig = sign_hybrid_44(&init_sks.ed25519, &init_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2PairwiseInit,
+            &init_sks.ed25519,
+            &init_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let bytes = msg.encode_to_envelope(sig).encode().expect("encode env");
         write_bytes(dir, &format!("pairwise-init-{:03}.cbor", i + 1), &bytes);
     }
@@ -136,8 +132,15 @@ fn write_positive_pairwise_resps(dir: &Path) {
             issued_at_ms: T0 + i as u64 * 1_000 + 500,
         };
         let payload = msg.encode_payload();
-        let digest = pairwise_resp_signing_input(&payload);
-        let sig = sign_hybrid_44(&resp_sks.ed25519, &resp_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            &resp_sks.ed25519,
+            &resp_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let bytes = msg.encode_to_envelope(sig).encode().expect("encode env");
         write_bytes(dir, &format!("pairwise-resp-{:03}.cbor", i + 1), &bytes);
     }
@@ -153,8 +156,15 @@ fn write_positive_boot_nonces(dir: &Path) {
             issued_at_ms: T0 + i as u64 * 60_000,
         };
         let payload = msg.encode_payload();
-        let digest = boot_nonce_signing_input(&payload);
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2BootNonce,
+            &sks.ed25519,
+            &sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let bytes = msg.encode_to_envelope(sig).encode().expect("encode env");
         write_bytes(dir, &format!("boot-nonce-{:03}.cbor", i + 1), &bytes);
     }
@@ -187,8 +197,15 @@ fn write_positive_group_epoch_envelopes(dir: &Path) {
             issued_at_ms: T0 + i as u64 * 2_000,
         };
         let payload = msg.encode_payload();
-        let digest = group_epoch_signing_input(&payload);
-        let sig = sign_hybrid_44(&dist_sks.ed25519, &dist_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            &dist_sks.ed25519,
+            &dist_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let bytes = msg.encode_to_envelope(sig).encode().expect("encode env");
         write_bytes(
             dir,
@@ -220,16 +237,24 @@ fn write_negative_vectors(dir: &Path) {
         let (_, sks) = derive_keyset_from_seed(MEMBER_SEEDS[0]);
         let msg = sample_init(0);
         let payload = msg.encode_payload();
-        let digest = pairwise_init_signing_input(&payload);
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        let mut cs = build_cose_sign_for_tests(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &payload,
-            COSE_ALG_ED25519,
-            &sig.ed25519,
-            COSE_ALG_MLDSA44,
-            &sig.mldsa,
-        );
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2PairwiseInit,
+            &sks.ed25519,
+            &sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
+        let mut cs = coset::CoseSign::from_slice(
+            &prudent_core::codec::cose::HybridEnvelope44 {
+                payload: payload.clone(),
+                signature: sig.clone(),
+            }
+            .encode()
+            .expect("encode valid baseline"),
+        )
+        .expect("parse for mutation");
         cs.signatures.pop();
         write_bytes(
             dir,
@@ -254,16 +279,24 @@ fn write_negative_vectors(dir: &Path) {
             issued_at_ms: T0,
         };
         let payload = msg.encode_payload();
-        let digest = group_epoch_signing_input(&payload);
-        let sig = sign_hybrid_44(&dist_sks.ed25519, &dist_sks.mldsa, &digest);
-        let mut cs = build_cose_sign_for_tests(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &payload,
-            COSE_ALG_ED25519,
-            &sig.ed25519,
-            COSE_ALG_MLDSA44,
-            &sig.mldsa,
-        );
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            &dist_sks.ed25519,
+            &dist_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
+        let mut cs = coset::CoseSign::from_slice(
+            &prudent_core::codec::cose::HybridEnvelope44 {
+                payload: payload.clone(),
+                signature: sig.clone(),
+            }
+            .encode()
+            .expect("encode valid baseline"),
+        )
+        .expect("parse for mutation");
         cs.signatures.remove(0);
         write_bytes(
             dir,
@@ -281,8 +314,15 @@ fn write_negative_vectors(dir: &Path) {
         let (_, sks) = derive_keyset_from_seed(MEMBER_SEEDS[0]);
         let msg = sample_init(0);
         let payload = msg.encode_payload();
-        let wrong_digest = pairwise_resp_signing_input(&payload);
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &wrong_digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            &sks.ed25519,
+            &sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let bytes = msg.encode_to_envelope(sig).encode().expect("encode env");
         write_bytes(dir, "cross-tag-replay-001.cbor", &bytes);
     }

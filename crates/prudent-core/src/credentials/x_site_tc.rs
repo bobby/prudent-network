@@ -18,7 +18,6 @@ use super::{
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::KeySetBytes;
 
@@ -156,21 +155,6 @@ impl XSiteTC {
     }
 }
 
-// --- L25 domain-separated signing input (ADR-0033) --------------------
-
-/// Domain tag for the [`XSiteTC`] hybrid-signature input. See
-/// [`super::member_vc::MEMBER_VC_DOMAIN_TAG`] for the cross-credential
-/// rationale.
-pub const X_SITE_TC_DOMAIN_TAG: &[u8] = b"prudent-x-site-tc-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the issuing Site's
-/// hybrid root key signs for an [`XSiteTC`] per ADR-0033.
-///
-/// `X_SITE_TC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
-pub fn x_site_tc_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(X_SITE_TC_DOMAIN_TAG, canonical_payload)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,23 +263,5 @@ mod tests {
             .is_subset_of(&round_bc.recognised_capabilities));
 
         let _ = ks_a; // capability set sample doesn't need ks_a's bytes
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks ADR-0033 at the helper layer: bare-payload signatures
-        // MUST NOT verify against `x_site_tc_signing_input(&payload)`
-        // and vice versa.
-        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
-        let (ks, sks) = derive_keyset_from_seed([0x78; 32]);
-        let tc = sample_tc();
-        let payload = tc.encode_payload();
-        let digest = x_site_tc_signing_input(&payload);
-        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
-            .expect("matched pair verifies");
     }
 }

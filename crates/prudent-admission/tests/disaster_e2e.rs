@@ -119,8 +119,14 @@ fn sign_officer_set_envelope(
 ) -> Ed25519Envelope {
     // Sign the L25 domain-separated signing input (ADR-0038).
     let payload = set.encode_payload();
-    let signing_input = prudent_core::disaster::disaster_officer_set_signing_input(&payload);
-    let signature = sign_ed25519(site_ed25519_sk, &signing_input);
+
+    let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::DisasterOfficerSet,
+        site_ed25519_sk,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     Ed25519Envelope { payload, signature }
 }
 
@@ -153,8 +159,14 @@ fn synthesize_round_open_envelope(
         payload: vec![],
     };
     let payload = entry.encode_payload();
-    let signing_input = entry.signing_input();
-    let signature = sign_ed25519(&site_secrets.ed25519, &signing_input);
+
+    let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+        (entry).encode_payload().to_vec(),
+        prudent_core::codec::CosePurpose::DisasterLogEntry,
+        &site_secrets.ed25519,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     Ed25519Envelope { payload, signature }
 }
 

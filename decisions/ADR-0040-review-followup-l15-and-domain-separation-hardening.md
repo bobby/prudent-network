@@ -1,5 +1,7 @@
 # ADR-0040 — Review follow-up: L15 structural lock + project-wide domain-separation hardening
 
+**COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
+
 **Status:** Accepted
 **Date:** 2026-05-20
 **Deciders:** Bobby Calderwood (Evident Systems)

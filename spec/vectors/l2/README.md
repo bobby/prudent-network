@@ -24,7 +24,7 @@ vectors here: it is not CBOR (see the carve-out header in
 Every file is a full `HybridEnvelope44` (COSE_Sign, two entries,
 Ed25519 + ML-DSA-44). The harness asserts: decode through the
 production API → re-encode → byte-equality (L5), then recomputes the
-L25 signing input via the shared `*_signing_input` helper and verifies
+RFC COSE signing structure with the operation-selected purpose and verifies
 the hybrid signature (dual-verify).
 
 | File | Type | Signer seed | Notes |
@@ -42,7 +42,7 @@ Each file must be **rejected** with the named discriminated error.
 |------|-------|--------------------|
 | `stripping-pairwise-init-001.cbor` | envelope | `EnvelopeError` wrong-signature-count — ML-DSA entry removed (L4) |
 | `stripping-epoch-envelope-001.cbor` | envelope | `EnvelopeError` wrong-signature-count — Ed25519 entry removed (L4) |
-| `cross-tag-replay-001.cbor` | signature | decodes fine; `verify_hybrid_44` against `pairwise_init_signing_input` MUST fail (signature was made under the pairwise-**resp** domain tag; L25) |
+| `cross-tag-replay-001.cbor` | signature | decodes fine; `HybridEnvelope44::verify` with `CosePurpose::L2PairwiseInit` MUST fail (signature was made under the `L2PairwiseResponse` purpose; L25) |
 | `noncanonical-pairwise-init-001.cbor` | payload | strict-subset dCBOR rejection — `"v": 1` re-encoded in non-shortest form (L2) |
 | `wrong-kem-ct-len-pairwise-resp-001.cbor` | payload | `WrongByteLen { field: "kem_ct_static", expected: 1120 }` |
 | `wrong-mac-len-boot-nonce-001.cbor` | payload | `WrongByteLen { field: "src_mac", expected: 6 }` |

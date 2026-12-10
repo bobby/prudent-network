@@ -22,16 +22,14 @@ Phase 1D close-out is **ADR-0037**.
 
 The 30-day external-deployment soak from the original ROADMAP §5.1 gate remains a per-release operator activity on dedicated infrastructure; the 5-Site testbed (ADR-0029) ran a 1-hour smoke at Phase 1C close-out with p95 = 29.9 s (target 60 s).
 
-### L25 queue — closed at ADR-0038
+### Current COSE signing discipline (ADR-0090)
 
-The three queued L25 amendments tracked at v0.9 publication (`Rac`, `DisasterBatch`, `StatusListBucket`) **plus a fourth previously-undiscovered flow** (`DisasterOfficerSet`) all closed via ADR-0038. Every Site-root-signed credential / envelope in this tree now uses domain-separated signing inputs at the helper layer, with bidirectional regression guards locking the discipline at the wire-type module:
-
-- `rac_signing_input` + `RAC_DOMAIN_TAG = b"prudent-rac-v1\0"`
-- `disaster_batch_signing_input` + `DISASTER_BATCH_DOMAIN_TAG`
-- `disaster_officer_set_signing_input` + `DISASTER_OFFICER_SET_DOMAIN_TAG`
-- `status_list_bucket_signing_input` + `STATUS_LIST_BUCKET_DOMAIN_TAG`
-
-One known-but-deferred bare-payload Site-root signing flow remains: `ReAffirmChallenge` (`prudent_admission::issuer::rac::server.rs:202`). No in-tree verifier exists today (member-side verify lives in wallet/client code); the fix lands when the audit-side verifier ships so the helper + caller + verifier migrate atomically. Tracked as ADR-0038 §"Open issues" item 1.
+All COSE artifacts use the strict RFC 9052 profile in *Prudent Protocols* §3.1:
+each signature authenticates its protected headers, payload, and operation-selected
+Prudent purpose/context through external AAD. Hybrid artifacts require both
+signatures. The pre-release payload-digest COSE profile and helpers are removed;
+there is no legacy verification fallback. This also covers `ReAffirmChallenge`
+and OID4VCI proof envelopes. Inline raw signatures retain their separate L25 rules.
 
 ## 1. What this is and what this is not
 
@@ -81,7 +79,7 @@ There is no Org-root, no Federation root, no global signing ceremony. Federation
 
 ### 3.2 Membership Verifiable Credentials
 
-Members hold W3C VC Data Model 2.0 credentials (May 2025) issued by their Site. Credentials use the **CWT-wrapped VC format** (RFC 9596) for binary efficiency on constrained links; JSON-LD VC format is supported for web-context consumers via the OpenID4VCI metadata endpoint (§6.1).
+Members hold Site-issued credentials in Prudent’s custom deterministic CBOR profile, carried in standard COSE per *Prudent Protocols* §3.1. The current string-keyed payload is not an RFC 8392 CWT or a standards-conformant W3C VC serialization. JSON-LD issuance and general wallet interoperability are not implemented or established; the enrollment API below is a Prudent-specific profile.
 
 A Member VC carries:
 
@@ -244,7 +242,7 @@ Who can issue X-Site TCs within a Site, what review is required, how disputes re
 
 ### 6.1 OpenID4VCI Pre-Authorized Code Flow (primary)
 
-Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.0, Final per OIDF January 2025) in Pre-Authorized Code Flow with CWT-formatted credentials:
+Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.0, Final per OIDF January 2025) in a Prudent-specific Pre-Authorized Code Flow with Prudent CBOR credentials:
 
 ```
 1. Site admin authorizes a new member (out of band — admin already knows them).
@@ -273,7 +271,7 @@ Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.
    inclusion proof, and returns the VC to the member.
 ```
 
-**OID4VCI compliance.** This is standard OID4VCI Pre-Authorized Code Flow; existing libraries (sd-jwt-js, walt.id, Sphereon SSI SDK) work with minor profile customisation for the CWT credential format.
+**Interoperability scope.** The current enrollment API uses Prudent-specific credential and COSE proof formats. Standard COSE signature verification does not establish OID4VCI conformance or compatibility with existing wallets; those require separate profile mapping and independent integration evidence.
 
 ### 6.2 QR-bound Credential Offer (offline / disaster path)
 
@@ -284,7 +282,7 @@ OfflineCredentialOffer = {
   "v": 1,
   "type": "offline_credential_offer",
   "issuer_did": "did:web:site.example",
-  "credential": <CWT-VC bytes>,            // pre-issued VC
+  "credential": <Prudent CBOR credential bytes>,            // pre-issued VC
   "delivery_proof": <COSE_Sign1>,           // Site root signs the offer envelope
   "offer_id": <16-byte UUIDv7>,
   "expires_at": <epoch ms>
@@ -451,7 +449,7 @@ DisasterAuthorization = {
     { "officer_id": "carol", "ed25519_sig": <64 B> },
     { "officer_id": "david", "ed25519_sig": <64 B> }
   ],                                       // N-of-M (here N=4, M=7)
-  "site_root_sig": <COSE_Sign1>           // Site root co-signs (still hybrid)
+  "site_root_sig": <inline hybrid signatures> // Site root co-signs the disaster authorization
 }
 ```
 
@@ -488,7 +486,7 @@ DisasterBatch = {
   "round_closed_at": <epoch ms>,
   "log_entries": [<DisasterLogEntry>, ...],
   "log_head_hash": <32 B>,                // hash of last entry
-  "site_root_sig": <COSE_Sign1>           // hybrid signature over the whole batch
+  "site_root_sig": <COSE_Sign>            // hybrid signature over the whole batch
 }
 ```
 

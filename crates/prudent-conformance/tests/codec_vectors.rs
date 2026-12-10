@@ -39,11 +39,8 @@ use prudent_conformance::{
     },
 };
 use prudent_core::codec::cbor::roundtrip_check;
-use prudent_core::codec::cose::{
-    EnvelopeError, HybridEnvelope44, HybridEnvelope65, COSE_ALG_HYBRID_ED25519_MLDSA65,
-    COSE_ALG_MLDSA44,
-};
-use prudent_core::crypto::hybrid::{verify_hybrid_44, verify_hybrid_65};
+use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44, HybridEnvelope65};
+use prudent_core::codec::CosePurpose;
 use prudent_core::crypto::primitives::MLDSA44_SIG_LEN;
 use prudent_core::identity::derive_keyset_from_seed;
 
@@ -74,7 +71,7 @@ fn assert_positive_hybrid44(vector: &str, seed: [u8; 32], expected_payload: &[u8
 
     // (4) hybrid signature verifies against the seed-derived pubkeys.
     let (ks, _sks) = derive_keyset_from_seed(seed);
-    verify_hybrid_44(&ks.ed25519, &ks.mldsa, &env.payload, &env.signature)
+    env.verify(CosePurpose::MemberVc, &ks.ed25519, &ks.mldsa)
         .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed for {vector}: {e:?}"));
 }
 
@@ -97,7 +94,7 @@ fn assert_positive_hybrid65(vector: &str, seed: [u8; 32], expected_payload: &[u8
     let (ks, _sks) = derive_keyset_from_seed(seed);
     let ml_seed: ml_dsa::B32 = seed.into();
     let ml_pk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_seed).verifying_key();
-    verify_hybrid_65(&ks.ed25519, &ml_pk, &env.payload, &env.signature)
+    env.verify(CosePurpose::MemberVc, &ks.ed25519, &ml_pk)
         .unwrap_or_else(|e| panic!("hybrid-65 sig verify failed for {vector}: {e:?}"));
 }
 
@@ -157,7 +154,7 @@ fn negative_wrong_outer_alg_rejects() {
     let bytes = load_vector(COSE_NEGATIVE_WRONG_OUTER_ALG).expect("vector load");
     let err = HybridEnvelope44::decode(&bytes).expect_err("must reject");
     assert!(
-        matches!(err, EnvelopeError::UnknownHybridAlg(a) if a == COSE_ALG_HYBRID_ED25519_MLDSA65),
+        matches!(err, EnvelopeError::Profile(_)),
         "wrong outer alg must reject; got {err:?}"
     );
 }
@@ -167,14 +164,7 @@ fn negative_inner_alg_mismatch_rejects() {
     let bytes = load_vector(COSE_NEGATIVE_INNER_ALG_MISMATCH).expect("vector load");
     let err = HybridEnvelope44::decode(&bytes).expect_err("must reject");
     assert!(
-        matches!(
-            err,
-            EnvelopeError::WrongInnerAlg {
-                index: 1,
-                expected: COSE_ALG_MLDSA44,
-                actual: Some(actual_alg),
-            } if actual_alg == -49
-        ),
+        matches!(err, EnvelopeError::Profile(_)),
         "inner alg mismatch must reject; got {err:?}"
     );
 }

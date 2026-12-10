@@ -39,14 +39,11 @@ use std::sync::atomic::Ordering;
 
 use prudent_admission::agents::l2_shim::{EpochApplyOutcome, L2ShimAgent, L2ShimError};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::crypto::hybrid::verify_hybrid_44_bytes;
 use prudent_core::crypto::hybrid_kem::hybrid_public_key;
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, ThumbprintError};
 use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, pairwise_init_signing_input,
-    pairwise_resp_signing_input, BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit,
-    PairwiseResp, CTRL_TAG_BOOT_NONCE, CTRL_TAG_GROUP_EPOCH, CTRL_TAG_PAIRWISE_INIT,
-    CTRL_TAG_PAIRWISE_RESP,
+    BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit, PairwiseResp,
+    CTRL_TAG_BOOT_NONCE, CTRL_TAG_GROUP_EPOCH, CTRL_TAG_PAIRWISE_INIT, CTRL_TAG_PAIRWISE_RESP,
 };
 
 use crate::counters::L2Counters;
@@ -157,7 +154,7 @@ pub enum ControlOutcome {
 fn verify_signed(
     dir: &MemberDirectory,
     sender: &PubkeyThumbprint,
-    digest: &[u8; 32],
+    purpose: prudent_core::codec::CosePurpose,
     env: &HybridEnvelope44,
     counters: &L2Counters,
 ) -> bool {
@@ -165,7 +162,7 @@ fn verify_signed(
         counters.ctrl_unknown_sender.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    match verify_hybrid_44_bytes(&keys.ed25519, &keys.mldsa, digest, &env.signature) {
+    match env.verify_bytes(purpose, &keys.ed25519, &keys.mldsa) {
         Ok(()) => true,
         Err(_) => {
             counters.ctrl_auth_failed.fetch_add(1, Ordering::Relaxed);
@@ -232,8 +229,8 @@ fn apply_boot_nonce(
         return ControlOutcome::Dropped;
     };
     let sender = PubkeyThumbprint(msg.sender_thumbprint);
-    let digest = boot_nonce_signing_input(&env.payload);
-    if !verify_signed(dir, &sender, &digest, &env, counters) {
+    let purpose = prudent_core::codec::CosePurpose::L2BootNonce;
+    if !verify_signed(dir, &sender, purpose, &env, counters) {
         return ControlOutcome::Dropped;
     }
     // ADR-0084 §3: the claimed MAC must match the thumbprint-derived MAC.
@@ -291,8 +288,8 @@ fn apply_epoch(
             .fetch_add(1, Ordering::Relaxed);
         return ControlOutcome::Dropped;
     }
-    let digest = group_epoch_signing_input(&env.payload);
-    if !verify_signed(dir, &distributor, &digest, &env, counters) {
+    let purpose = prudent_core::codec::CosePurpose::L2GroupEpoch;
+    if !verify_signed(dir, &distributor, purpose, &env, counters) {
         return ControlOutcome::Dropped;
     }
     match agent.apply_epoch_envelope(&msg, now_ms) {
@@ -347,8 +344,8 @@ fn handle_init(
         return ControlOutcome::Dropped;
     };
     let initiator = PubkeyThumbprint(msg.initiator_thumbprint);
-    let digest = pairwise_init_signing_input(&env.payload);
-    if !verify_signed(dir, &initiator, &digest, &env, counters) {
+    let purpose = prudent_core::codec::CosePurpose::L2PairwiseInit;
+    if !verify_signed(dir, &initiator, purpose, &env, counters) {
         return ControlOutcome::Dropped;
     }
     if msg.initiator_mac != local_mac_from_thumbprint(&initiator) {
@@ -433,8 +430,8 @@ fn handle_resp(
         counters.ctrl_unknown_sender.fetch_add(1, Ordering::Relaxed);
         return ControlOutcome::Dropped;
     };
-    let digest = pairwise_resp_signing_input(&env.payload);
-    if !verify_signed(dir, &responder, &digest, &env, counters) {
+    let purpose = prudent_core::codec::CosePurpose::L2PairwiseResponse;
+    if !verify_signed(dir, &responder, purpose, &env, counters) {
         return ControlOutcome::Dropped;
     }
     match agent.handle_pairwise_resp(responder, &msg, now_ms) {
@@ -704,8 +701,7 @@ mod tests {
     /// and counted, after a newer one was learned.
     #[test]
     fn boot_nonce_strictly_older_is_replay_dropped() {
-        use prudent_core::crypto::hybrid::sign_hybrid_44;
-        use prudent_core::l2::{boot_nonce_signing_input, BootNonceAnnouncement};
+        use prudent_core::l2::BootNonceAnnouncement;
 
         let group = [0x05; 16];
         let a = node(0x3C, group, false);
@@ -750,11 +746,14 @@ mod tests {
             issued_at_ms: 4_999,
         };
         let payload = older.encode_payload();
-        let sig = sign_hybrid_44(
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::L2BootNonce,
             &a_sks.ed25519,
             &a_sks.mldsa,
-            &boot_nonce_signing_input(&payload),
-        );
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let older_env = older.encode_to_envelope(sig).encode().unwrap();
 
         assert_eq!(

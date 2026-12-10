@@ -42,7 +42,7 @@ fn sample_offer() -> OfflineCredentialOffer {
 fn happy_path_round_trip_through_qr() {
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope = build_offer(&offer, &sk);
+    let envelope = build_offer(&offer, &sk).expect("build test artifact");
     let envelope_bytes = envelope.encode().expect("envelope encodes");
     let qr_string = encode_qr(&envelope_bytes);
     assert!(qr_string
@@ -62,7 +62,7 @@ fn happy_path_round_trip_through_qr() {
 fn validate_rejects_tampered_credential_bytes() {
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope = build_offer(&offer, &sk);
+    let envelope = build_offer(&offer, &sk).expect("build test artifact");
     let mut bytes = envelope.encode().expect("envelope encodes");
 
     // Flip a byte deep in the envelope payload — should land in the
@@ -92,7 +92,10 @@ fn validate_rejects_expired_offer() {
     let (did, root_pk, sk) = site_keys();
     let mut offer = sample_offer();
     offer.expires_at = NOW_MS - 1; // 1 ms in the past
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     let replay = InMemoryReplayCache::new();
     let err = validate_offer(&envelope_bytes, &did, &root_pk, NOW_MS, &replay).unwrap_err();
@@ -104,7 +107,10 @@ fn validate_rejects_expired_offer() {
 fn validate_rejects_wrong_issuer_did() {
     let (_, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     let unexpected = DidUri::new("did:web:attacker.example").unwrap();
     let replay = InMemoryReplayCache::new();
@@ -116,7 +122,10 @@ fn validate_rejects_wrong_issuer_did() {
 fn validate_rejects_wrong_signing_key() {
     let (did, _, sk) = site_keys();
     let offer = sample_offer();
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     // Caller pins the WRONG site's Ed25519 root key.
     let (ks_other, _) = derive_keyset_from_seed([0xAB; 32]);
@@ -135,7 +144,10 @@ fn validate_rejects_wrong_signing_key() {
 fn validate_rejects_replayed_offer_id() {
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     let replay = InMemoryReplayCache::new();
     // First redemption succeeds.
@@ -170,7 +182,10 @@ fn validate_rejects_oversized_credential_field() {
         credential: vec![0xEE; MAX_OFFER_CREDENTIAL_BYTES + 1],
         ..sample_offer()
     };
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     let replay = InMemoryReplayCache::new();
     let err = validate_offer(&envelope_bytes, &did, &root_pk, NOW_MS, &replay).unwrap_err();
@@ -190,7 +205,7 @@ fn validate_rejects_offer_with_swapped_credential_bytes() {
     // credential bytes with their own, re-encodes — sig fails.
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope = build_offer(&offer, &sk);
+    let envelope = build_offer(&offer, &sk).expect("build test artifact");
 
     // Build a tampered offer (different credential, same offer_id)
     // and wrap with the ORIGINAL signature — simulates a MITM that
@@ -215,16 +230,8 @@ fn validate_rejects_cross_protocol_signed_payload() {
     // signed under the same Site Ed25519 key, and assert the offer
     // validator rejects.
     //
-    // The defense rests on two layers:
-    //   (a) The domain-tag on the offer signing input (ADR-0020 §4 +
-    //       `offer_signing_input`) — a signature produced over a bare
-    //       canonical payload (no `OFFLINE_OFFER_DOMAIN_TAG ‖
-    //       len_be(payload)` prefix) cannot verify here, even if the
-    //       bytes themselves happen to decode as an offline-offer map.
-    //   (b) The `"type": "offline_credential_offer"` discriminator
-    //       inside the decoded payload — a different artifact's bytes
-    //       (e.g. RAC, status mutation) won't carry the right
-    //       discriminator at decode time.
+    // Use the strict RFC COSE signing/verification API with the operation-selected
+    // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     //
     // This test exercises layer (a): we sign over the bare payload
     // (the pre-1B.3-follow-up posture) and confirm the validator
@@ -261,7 +268,10 @@ fn validate_rejects_cross_protocol_signed_payload() {
 fn validate_accepts_at_exact_expiry() {
     let (did, root_pk, sk) = site_keys();
     let offer = sample_offer();
-    let envelope_bytes = build_offer(&offer, &sk).encode().expect("encode");
+    let envelope_bytes = build_offer(&offer, &sk)
+        .expect("build test artifact")
+        .encode()
+        .expect("encode");
 
     let replay = InMemoryReplayCache::new();
     // now == expires_at must STILL be valid (the spec rejects only

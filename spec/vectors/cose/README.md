@@ -1,71 +1,46 @@
-# COSE_Sign hybrid envelope conformance vectors
+# Standard COSE conformance vectors
 
-Phase 0.F per ADR-0005. Locked byte-exact vectors enforcing L5 (every
-primitive ships byte-exact test vectors) and L6 (enumerated test cases
-are *all* covered, including the envelope-level stripping attack that
-the crypto-layer 5-case test set deferred).
+ADR-0090 replaces the pre-release payload-digest envelope profile completely.
+The current profile is RFC 9052 COSE_Sign / COSE_Sign1, with fully specified
+Ed25519 (-19), ML-DSA-44 (-48), ML-DSA-65 (-49), fixed protected maps, empty
+unprotected maps, inline payloads, and authenticated expected purpose/context.
+There is no private body-level hybrid algorithm or legacy acceptance path.
 
-## Generation
+Regenerate the five positive and six negative codec fixtures from the repo root:
 
-All eleven files (5 positive + 6 negative) are produced verbatim by:
-
-```bash
-cargo run --example gen-cose-vectors -p prudent-core --all-features
+```sh
+cargo run -p prudent-core --example gen-cose-vectors
 ```
 
-The generator (`crates/prudent-core/examples/gen-cose-vectors.rs`)
-pins all seeds as `pub const` values. Re-running on the same toolchain
-must produce identical bytes; if it doesn't, something in the
-deterministic-signing path or the codec encoding drifted — fix the
-drift, don't re-pin the vectors.
+Positive hybrid fixtures cover empty, 32-byte, and 1-KiB payloads; their expected
+purpose is `MemberVc`. Negatives cover each signature being stripped, forbidden
+body-level alg, mismatched per-leg alg, truncated ML signature, and detached
+payload. The first two return `WrongSignatureCount`, header violations return
+`Profile`, and the remaining cases return their specific codec error.
+`prudent-conformance/tests/codec_vectors.rs` verifies positive signatures and
+byte equality through the production API and rejects each negative shape.
 
-## Layout
+`interop/` contains twelve reciprocal public synthetic Rust/Go fixtures: both
+hybrid schemes and Sign1, each with empty and nonempty expected binding.
+The two TSV manifests record filename, scheme, expected purpose, binding hex,
+Ed public key hex, and ML public key hex (`-` for Sign1). They contain no
+private keys. Fixture generators intentionally use public deterministic seeds;
+never use them for deployment.
 
-```
-spec/vectors/cose/
-├── positive/                              decoder must accept; encode→decode round-trips
-│   ├── hybrid44-empty-payload.cbor        Ed25519 + ML-DSA-44, payload = b""
-│   ├── hybrid44-32byte-payload.cbor       same, payload = 32 × 0xAA
-│   ├── hybrid44-1kb-payload.cbor          same, payload = 1024 × 0x5A
-│   ├── hybrid65-empty-payload.cbor        Ed25519 + ML-DSA-65, payload = b""
-│   └── hybrid65-32byte-payload.cbor       same, payload = 32 × 0xBB
-└── negative/                              decoder must reject with the named EnvelopeError variant
-    ├── stripping-mldsa-removed.cbor       `signatures.len() == 1` (Ed25519 only) → WrongSignatureCount(1)
-    ├── stripping-ed25519-removed.cbor     `signatures.len() == 1` (ML-DSA only) → WrongSignatureCount(1)
-    ├── wrong-outer-alg.cbor               outer alg = -65538 in a 44-inner envelope → UnknownHybridAlg(-65538)
-    ├── inner-alg-mismatch.cbor            outer = -65537 but signatures[1].alg = -49 → WrongInnerAlg
-    ├── wrong-inner-sig-length.cbor        signatures[1] truncated by one byte → WrongSigLength
-    └── detached-payload.cbor              `COSE_Sign.payload = nil` (detached) → DetachedPayloadRejected
+```sh
+cargo run -p prudent-core --example gen-cose-witness
+(cd crates/reference-impl-go && go run ./cmd/cose-fixtures)
+cargo test -p prudent-core --all-features --test cose_standard_profile
+(cd crates/reference-impl-go && go test ./... -count=1 -race)
 ```
 
-## Per-vector verification
+Go independently reconstructs RFC signing structures and verifies with standard
+library Ed25519/ML-DSA; it shares no Rust, coset, or PQClean code. Rust verifies
+the Go-produced bytes as well. Tests reject wrong purpose/binding, either broken
+hybrid leg, payload tampering, header changes/movement/duplication, unsupported
+critical parameters, noncanonical outer and embedded encoding, stripping,
+detachment, truncation and resource-budget violations. The Conformance workflow
+runs reciprocal verification and checks fixture regeneration for byte drift.
 
-The integration test
-`crates/prudent-conformance/tests/codec_vectors.rs` loads every file
-by named `prudent_conformance::vectors::COSE_*` constant and asserts:
-
-- **Positive**: decode succeeds; re-encode produces identical bytes;
-  the dCBOR canonicality oracle (`codec::cbor::roundtrip_check`)
-  accepts the bytes; the inner signature verifies cryptographically
-  against the derived public keys for the pinned seed. Closes the
-  full encode → decode → verify loop (L5, L12).
-- **Negative**: decode fails with the `EnvelopeError` variant named
-  in the table above; no cryptographic verification is reached.
-
-## Cross-language plan
-
-These vectors are the byte-equality input for the future Go
-implementation's COSE_Sign decoder (`reference-impl-go/codec-cose`).
-The `prudent-conformance` crate (Phase 0.G) hosts the language-
-agnostic loader; once Go lands, every vector here must round-trip
-byte-identically through both implementations.
-
-## What this directory does NOT contain
-
-- Vectors for credentials (Member VC, X-Site TC, RAC, Capability
-  Delta) — those land in Phase 1A alongside the credential wire
-  types in `spec/cddl/credentials/` and `spec/vectors/credentials/`.
-- Vectors for non-hybrid COSE_Sign1 (used by Re-Affirmation
-  Credentials per `ADMISSION §7`) — land in Phase 1B.
-- Vectors covering future hybrid algs (e.g., Falcon hybrid) — added
-  when the spec proposes them.
+This establishes the COSE profile gate. It does not establish W3C VC/CWT wallet
+compatibility, full credential authorization, or every-vector Go parity (#74).

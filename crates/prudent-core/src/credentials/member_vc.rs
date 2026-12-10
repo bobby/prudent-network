@@ -18,7 +18,6 @@ use super::{
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::crypto::hybrid::HybridSignature44;
 use crate::identity::{KeySetBytes, PubkeyThumbprint, MLDSA44_PUBKEY_LEN, MLKEM768_PUBKEY_LEN};
 
@@ -56,17 +55,15 @@ pub struct MemberVC {
 }
 
 impl MemberVC {
-    /// Serialize the credential's claim map to canonical dCBOR bytes.
-    /// Use with [`HybridSignature44`] + [`HybridEnvelope44`] to produce
-    /// a signed envelope.
+    /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let map = self.to_map();
         let cbor: CBOR = map.into();
         cbor.to_cbor_data()
     }
 
-    /// Convenience: encode + wrap in a [`HybridEnvelope44`] given the
-    /// hybrid signature over the payload.
+    /// Wrap a signature produced by the COSE signer with `CosePurpose::MemberVc`.
+    /// This structural helper does not sign or verify; prefer the envelope signing API.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
             payload: self.encode_payload(),
@@ -74,13 +71,8 @@ impl MemberVC {
         }
     }
 
-    /// Decode from a [`HybridEnvelope44`]'s payload bytes.
-    ///
-    /// Does NOT cryptographically verify the envelope's signature —
-    /// the verifier does that step separately by computing
-    /// [`member_vc_signing_input`] over `envelope.payload` and calling
-    /// [`crate::crypto::hybrid::verify_hybrid_44`]. This function
-    /// extracts the typed credential fields from the payload only.
+    /// Decode the typed payload only. Separately verify the envelope with
+    /// `CosePurpose::MemberVc` and the expected signer before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, CredentialError> {
         Self::decode_payload(&env.payload)
     }
@@ -180,30 +172,6 @@ impl MemberVC {
         map.insert("transparency_proof", tp_map);
         map
     }
-}
-
-// --- L25 domain-separated signing input (ADR-0033) --------------------
-
-/// Domain tag for the [`MemberVC`] hybrid-signature input. The Ed25519
-/// half of the Site root key signs MemberVCs, X-Site TCs, Federation
-/// Groups, Capability Deltas, and Re-Affirmation Credentials — the
-/// length-prefixed tag binds the signature to the *credential type*
-/// at the signing-input layer rather than leaning on the canonical
-/// CBOR `"type"` discriminator (which is defense-in-depth, never
-/// primary defense, per `CLAUDE.md §"Domain separation"`).
-pub const MEMBER_VC_DOMAIN_TAG: &[u8] = b"prudent-member-vc-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root hybrid
-/// key signs for a [`MemberVC`] per ADR-0033.
-///
-/// The hash input is
-/// `MEMBER_VC_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
-///
-/// Both the issuer (when signing) and every verifier path (when
-/// verifying) call this helper so the signing input is byte-identical
-/// on both sides.
-pub fn member_vc_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(MEMBER_VC_DOMAIN_TAG, canonical_payload)
 }
 
 // --- shared decode helpers (used by other credential types too) -------
@@ -441,30 +409,5 @@ mod tests {
             ),
             "expected StringTooLong for issuer, got {err:?}"
         );
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks the L25 discipline (ADR-0033) at the helper layer.
-        // A signature produced over the bare canonical payload MUST
-        // NOT verify against `member_vc_signing_input(&payload)`, and
-        // a signature produced over the helper digest MUST NOT
-        // verify against the bare payload. Either direction is a
-        // regression to the pre-ADR-0033 bare-payload signing the
-        // 1D.0–1D.2 review caught.
-        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
-        let (ks, sks) = derive_keyset_from_seed([0x44; 32]);
-        let vc = sample_vc();
-        let payload = vc.encode_payload();
-        let digest = member_vc_signing_input(&payload);
-        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        // Bare-payload sig fails under domain-tagged verify.
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
-        // Domain-tagged sig fails under bare-payload verify.
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
-        // Sanity: the matched pair does verify.
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

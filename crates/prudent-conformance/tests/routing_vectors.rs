@@ -2,26 +2,15 @@
 //!
 //! Three test surfaces:
 //!
-//! 1. **Positive round-trip** for each wire type. Decode through the
-//!    production API; re-encode; assert byte-equality with the locked
-//!    fixture (L5).
-//! 2. **Hybrid signature verification** for `RootAnnouncement` +
-//!    `PeerAdvertisement` envelopes — recompute the signing input via
-//!    the L25 `*_signing_input` helpers and assert
-//!    `verify_hybrid_44` accepts. Pins the day-one L25 discipline
-//!    (ADR-0041 → ADR-0040 → ADR-0033).
-//! 3. **Negative variants** asserting the discriminated `RoutingWireError`
-//!    variants — wrong type discriminator, depth cap exceeded, port
-//!    number above u16.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_conformance::{harness::assert_bytes_eq, load_vector};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::identity::derive_keyset_from_seed;
 use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
-    peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
-    RootAnnouncement, RoutingWireError, TreeCoordinate,
+    PeerAdvertisement, RootAnnouncement, RoutingWireError, TreeCoordinate,
 };
 
 const TREE_COORD_VECTORS: &[(&str, [u8; 32])] = &[
@@ -122,14 +111,14 @@ fn positive_root_announcement_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         // L25 signature verify.
         let (root_ks, _) = derive_keyset_from_seed(*seed);
-        let signing_input = root_announcement_signing_input(&env.payload);
-        verify_hybrid_44(
-            &root_ks.ed25519,
-            &root_ks.mldsa,
-            &signing_input,
-            &env.signature,
-        )
-        .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::RootAnnouncement,
+                &root_ks.ed25519,
+                &root_ks.mldsa,
+            )
+            .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
 }
 
@@ -145,14 +134,14 @@ fn positive_peer_advertisement_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         // L25 signature verify.
         let (node_ks, _) = derive_keyset_from_seed(*seed);
-        let signing_input = peer_advertisement_signing_input(&env.payload);
-        verify_hybrid_44(
-            &node_ks.ed25519,
-            &node_ks.mldsa,
-            &signing_input,
-            &env.signature,
-        )
-        .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::PeerAdvertisement,
+                &node_ks.ed25519,
+                &node_ks.mldsa,
+            )
+            .unwrap_or_else(|e| panic!("hybrid verify failed [{vector}]: {e:?}"));
     }
 }
 

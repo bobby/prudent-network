@@ -8,9 +8,8 @@
 //! (root sent under peer type), depth-cap-exceeded (path > MAX_TREE_DEPTH),
 //! wrong-port (port number > u16::MAX).
 //!
-//! Deterministic — re-running on a clean tree produces byte-identical
-//! files. The conformance harness re-derives each fixture's signature
-//! via the `*_signing_input` helpers and asserts byte-equality.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use std::fs;
 use std::path::Path;
@@ -18,14 +17,10 @@ use std::path::Path;
 use prudent_core::address::Ipv6Prefix;
 use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_core::routing::group::GroupFrame;
-use prudent_core::routing::{
-    peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
-    RootAnnouncement, TreeCoordinate,
-};
+use prudent_core::routing::{PeerAdvertisement, RootAnnouncement, TreeCoordinate};
 
 const T0: u64 = 1_700_000_000_000;
 
@@ -83,8 +78,15 @@ fn write_positive_root_announcements(dir: &Path) {
             epoch_id: [0xE0 + i as u8; 16],
         };
         let payload = ra.encode_payload();
-        let digest = root_announcement_signing_input(&payload);
-        let sig = sign_hybrid_44(&root_sks.ed25519, &root_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::RootAnnouncement,
+            &root_sks.ed25519,
+            &root_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = HybridEnvelope44 {
             payload,
             signature: sig,
@@ -125,8 +127,15 @@ fn write_positive_peer_advertisements(dir: &Path) {
             federated_prefixes: Vec::new(),
         };
         let payload = pa.encode_payload();
-        let digest = peer_advertisement_signing_input(&payload);
-        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            &node_sks.ed25519,
+            &node_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = HybridEnvelope44 {
             payload,
             signature: sig,
@@ -162,8 +171,15 @@ fn write_positive_peer_advertisements(dir: &Path) {
             federated_prefixes: Vec::new(),
         };
         let payload = pa.encode_payload();
-        let digest = peer_advertisement_signing_input(&payload);
-        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            &node_sks.ed25519,
+            &node_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = HybridEnvelope44 {
             payload,
             signature: sig,
@@ -206,8 +222,15 @@ fn write_positive_peer_advertisements(dir: &Path) {
             ],
         };
         let payload = pa.encode_payload();
-        let digest = peer_advertisement_signing_input(&payload);
-        let sig = sign_hybrid_44(&node_sks.ed25519, &node_sks.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            &node_sks.ed25519,
+            &node_sks.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let env = HybridEnvelope44 {
             payload,
             signature: sig,

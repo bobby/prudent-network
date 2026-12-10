@@ -19,35 +19,17 @@
 //!
 //! For each rotation:
 //!
-//! 1. The agent generates a fresh 32-byte group PSK from its
-//!    caller-supplied RNG.
-//! 2. For each current `lora.member`, the agent calls
-//!    [`crypto::kem_then_dem_encrypt`] which:
-//!    - ML-KEM-768 deterministic-encaps to the recipient's
-//!      `subject_keys.mlkem` with a fresh per-recipient 32-byte `m_i`
-//!      (also from the agent's RNG). Outputs `(kem_ct: 1088 B,
-//!      shared_secret: 32 B)`.
-//!    - HKDF-SHA256(shared_secret, info="prudent-meshcore-psk-dem-v1")
-//!      → 32-byte AEAD key.
-//!    - ChaCha20-Poly1305 encrypts the PSK under the key + a fresh
-//!      per-recipient 12-byte nonce. Output: 48 B (32 PT + 16 tag).
-//! 3. The agent assembles a [`PskDistributionEnvelope`] per recipient.
-//! 4. The Site root Ed25519 signs the L25-domain-separated digest of
-//!    each envelope's canonical payload (via
-//!    [`psk_envelope_signing_input`]).
-//! 5. Each `Ed25519Envelope`-wrapped artifact is written atomically
-//!    to `<output_dir>/psk/<recipient_thumbprint_hex>.envelope.cbor`.
+//! 1. Draw a fresh group PSK from the caller-supplied RNG.
+//! 2. For each admitted member, encapsulate ML-KEM-768 with fresh entropy,
+//!    derive the DEM key through HKDF, and AEAD-encrypt the PSK with a fresh nonce.
+//! 3. Sign each recipient's distribution payload with the `MeshcorePsk` COSE
+//!    purpose and write the envelope atomically under the output directory.
 //!
 //! # L25 + L26 disciplines from day one
 //!
-//! - **L25 (domain separation):** signing input uses
-//!   [`prudent_core::credentials::MESHCORE_PSK_DOMAIN_TAG`] + length prefix.
-//!   `Ed25519Envelope::verify(pk)` is NOT used directly (it signs
-//!   over raw payload). Both signer + verifier compute
-//!   [`prudent_core::credentials::psk_envelope_signing_input`] over
-//!   the canonical payload.
-//!   Cross-protocol-replay regression test:
-//!   `tests/meshcore_e2e.rs::validate_rejects_cross_protocol_signed_payload`.
+//! L25: both sides authenticate the standard COSE structure with the expected
+//! `MeshcorePsk` purpose. The cross-purpose replay regression lives in
+//! `tests/meshcore_e2e.rs`.
 //!
 //! - **L26 (no internal non-determinism):** all randomness is
 //!   caller-supplied. The agent holds a `Mutex<Box<dyn RngTrait + Send>>`
@@ -79,8 +61,7 @@ use std::sync::Mutex;
 
 use ::rand_core::Rng as RngTrait;
 use prudent_core::capability::Scope;
-use prudent_core::credentials::{psk_envelope_signing_input, DidUri, PskDistributionEnvelope};
-use prudent_core::crypto::primitives::sign_ed25519;
+use prudent_core::credentials::{DidUri, PskDistributionEnvelope};
 
 use super::common::{hex_lower, write_atomic, Agent, AgentError, AgentState, MemberView};
 
@@ -342,10 +323,15 @@ impl MeshCoreAgent {
                 site_did: self.config.site_did.clone(),
             };
             let payload = envelope.encode_payload();
-            // Sign over the L25-domain-separated digest, NOT the raw
-            // payload bytes (per ADR-0027 §3 / L25).
-            let digest = psk_envelope_signing_input(&payload);
-            let signature = sign_ed25519(&self.site_signing_key, &digest);
+            // Authenticate the recipient payload and PSK-distribution purpose.
+
+            let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+                payload.to_vec(),
+                prudent_core::codec::CosePurpose::MeshcorePsk,
+                &self.site_signing_key,
+            )
+            .map_err(|e| MeshCoreError::Encode(e.to_string()))?
+            .signature;
             let signed = envelope.encode_to_envelope(signature);
             let wire_bytes = signed
                 .encode()
@@ -412,7 +398,7 @@ mod tests {
     use prudent_core::capability::ScopeSet;
     use prudent_core::codec::cose_sign1::Ed25519Envelope;
     use prudent_core::credentials::{DidUri, StatusListRef};
-    use prudent_core::crypto::primitives::verify_ed25519;
+
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
     use rand_chacha::ChaCha20Rng;
     use std::sync::Arc;
@@ -598,9 +584,11 @@ mod tests {
         let typed = PskDistributionEnvelope::decode_from_envelope(&env).expect("typed decode");
         assert_eq!(typed.recipient_thumbprint, [0xF1; 32]);
 
-        // Verify the signature against the L25 digest, NOT raw payload.
-        let digest = psk_envelope_signing_input(&env.payload);
-        verify_ed25519(&site_pk, &digest, &env.signature).expect("L25 sig verifies");
+        // Verify the expected COSE PSK purpose.
+
+        (env)
+            .verify(prudent_core::codec::CosePurpose::MeshcorePsk, &site_pk)
+            .expect("L25 sig verifies");
     }
 
     #[test]

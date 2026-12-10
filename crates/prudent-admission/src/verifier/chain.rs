@@ -48,7 +48,6 @@
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, XSiteTC};
-use prudent_core::crypto::hybrid::verify_hybrid_44_bytes;
 use prudent_core::identity::KeySetBytes;
 
 use super::error::VerifierError;
@@ -168,19 +167,16 @@ pub fn walk_chain(
             }
         }
 
-        // Signature. The bytes signed are the L25 domain-separated
-        // signing input over the envelope's payload (ADR-0033) — same
-        // digest the issuer computed via
-        // `x_site_tc_signing_input` at signing time.
-        let signing_input =
-            prudent_core::credentials::x_site_tc_signing_input(&link.envelope.payload);
-        verify_hybrid_44_bytes(
-            &prior_subject_pubkeys.ed25519,
-            &prior_subject_pubkeys.mldsa,
-            &signing_input,
-            &link.envelope.signature,
-        )
-        .map_err(|_| VerifierError::ChainSignature { hop: idx })?;
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
+        (link.envelope)
+            .verify_bytes(
+                prudent_core::codec::CosePurpose::XSiteTrust,
+                &prior_subject_pubkeys.ed25519,
+                &prior_subject_pubkeys.mldsa,
+            )
+            .map_err(|_| VerifierError::ChainSignature { hop: idx })?;
 
         // L8 capability subset: for hop ≥ 1, recognised_capabilities
         // must be a subset of the prior hop's recognised_capabilities.
@@ -258,8 +254,15 @@ mod tests {
             transparency_proof: sample_proof(),
         };
         let payload = tc.encode_payload();
-        let digest = prudent_core::credentials::x_site_tc_signing_input(&payload);
-        let sig = sign_hybrid_44(&signer.ed25519, &signer.mldsa, &digest);
+
+        let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::XSiteTrust,
+            &signer.ed25519,
+            &signer.mldsa,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let envelope = HybridEnvelope44 {
             payload,
             signature: sig,

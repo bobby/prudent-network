@@ -21,12 +21,8 @@
 //!
 //! # Domain separation (L25)
 //!
-//! Four tags, one per control frame, each with a shared
-//! `*_signing_input` helper both signer and verifier call. All four
-//! rows are pinned in the project-wide L25 table in
-//! `codec::domain_separated`. Member keys are shared across at least
-//! four protocols (L15), so the explicit tag — not the CBOR `"type"`
-//! discriminator — is the primary cross-protocol-replay defense.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 //!
 //! # L7 size caps
 //!
@@ -40,14 +36,9 @@ mod boot_nonce;
 mod epoch_envelope;
 mod pairwise;
 
-pub use boot_nonce::{boot_nonce_signing_input, BootNonceAnnouncement, L2_BOOT_NONCE_DOMAIN_TAG};
-pub use epoch_envelope::{
-    group_epoch_signing_input, GroupEpochEnvelope, L2_GROUP_EPOCH_DOMAIN_TAG,
-};
-pub use pairwise::{
-    pairwise_init_signing_input, pairwise_resp_signing_input, PairwiseInit, PairwiseResp,
-    L2_PAIRWISE_INIT_DOMAIN_TAG, L2_PAIRWISE_RESP_DOMAIN_TAG,
-};
+pub use boot_nonce::BootNonceAnnouncement;
+pub use epoch_envelope::GroupEpochEnvelope;
+pub use pairwise::{PairwiseInit, PairwiseResp};
 
 use alloc::vec::Vec;
 

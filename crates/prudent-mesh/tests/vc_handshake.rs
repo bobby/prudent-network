@@ -29,7 +29,6 @@ use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::quic::{accept, connect, PeerEndpoint};
@@ -142,8 +141,15 @@ fn build_vc(
         transparency_proof: proof,
     };
     let payload = vc.encode_payload();
-    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.secret.ed25519,
+        &issuer.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     HybridEnvelope44 {
         payload,
         signature: sig,

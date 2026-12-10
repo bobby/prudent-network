@@ -429,7 +429,7 @@ In rare cases where Tor or Nym cannot reach (no clearnet bridge available, full 
 
 ## 10. Wire formats and conformance
 
-All control-plane messages (root announcement, peer advertisement, anti-entropy frames, cuckoo-filter advertisements) are CBOR per RFC 8949 with **dCBOR deterministic encoding**. Signed messages are COSE_Sign1 with the node's hybrid signature, using the algorithm identifiers in *Prudent Protocols*.
+All control-plane messages (root announcement, peer advertisement, anti-entropy frames, cuckoo-filter advertisements) are CBOR per RFC 8949 with **dCBOR deterministic encoding**. Hybrid-signed messages use the two-entry `COSE_Sign` profile and operation-selected purpose/context in *Prudent Protocols* §3.1. Both signatures are mandatory; `COSE_Sign1` cannot carry a hybrid signature.
 
 ### 10.1 CDDL schema files
 
