@@ -25,7 +25,9 @@ jobs:
         with:
           key: audit
       - name: install cargo-audit
-        run: cargo install cargo-audit --locked
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: cargo audit
         run: cargo audit --deny warnings
 
@@ -41,6 +43,10 @@ jobs:
         with:
           key: deny
       - name: install cargo-deny
-        run: cargo install cargo-deny --locked
+        # Audit tools have their own MSRV, independent of the project's
+        # pinned compiler. Install the current tool binary as for nextest.
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
       - name: cargo deny check
         run: cargo deny check
