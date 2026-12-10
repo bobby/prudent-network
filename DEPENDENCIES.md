@@ -1,12 +1,35 @@
 # Prudent — Phase 0 Dependency Survey
 
-**Status:** v0.1, May 2026. Locks the dependency tree before Phase 0 implementation
-begins. Re-survey before every major-phase exit gate.
+**Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-10
+(ADR-0089). Sections 1–3 preserve the initial survey; their historical green
+ratings and proposed dependencies are not current security acceptance. Section 4
+contains the current workspace pin block. Re-survey before every major-phase exit.
 
 This survey covers Rust crates only. The Go second implementation
 (`reference-impl-go/`) is scoped separately. Per `ROADMAP §4.2`, every
 key-bearing crate must have `zeroize` enabled at the workspace level (lesson L10),
 and every crate must build green under `--no-default-features` (L22).
+
+## 0. December 2026 security amendment
+
+ADR-0089 removes the unused `did-web` dependency and its old HTTP/TLS + SSI
+closure. Prudent's current resolver uses `reqwest` directly. The unused workspace
+`sigstore` v1 pin is also removed; the v2 composition crates remain. No resolver
+API, credential format, key derivation, or algorithm selection changes here.
+
+Retained direct minimums are rustls 0.23.46, Tokio 1.53.3, URL 2.5.9,
+LRU 0.18.2, and serde_json 1.0.157 (the latter is declared in its consuming
+crates). Compatible transitive updates include ctutils 0.4.4,
+quinn-proto 0.11.19, quinn-udp 0.5.16, event-listener 5.4.2,
+rustix 1.1.6, updated trust roots, and replacements for yanked versions.
+`Cargo.lock` records the selected versions; direct requirements are minimums
+unless their version string starts with `=`. ML-DSA and ML-KEM remain exact-pinned
+with key-erasure features enabled. Rust 1.89 remains the declared toolchain/MSRV.
+
+The full audit remains open in #84. Patched or removed packages do not resolve
+findings against retained MLS helper dependencies, conditional Dalek backends,
+archived PQClean conformance oracles, or remaining maintenance warnings. Do not
+interpret this amendment as a completed security review or pilot-readiness gate.
 
 ## 1. Executive summary
 
@@ -167,72 +190,58 @@ Defer Wallet Attestation, dynamic-discovery, and DPoP to Phase 2. Effort:
 ~3 engineer-weeks for the Phase-1 subset. Re-evaluate `impierce/openid4vc`
 at Phase 2 exit.
 
-## 4. Workspace `Cargo.toml` (drop-in)
+## 4. Current workspace dependency block
 
 ```toml
-# prudent/Cargo.toml  — [workspace.dependencies] block.
-# Pinned per DEPENDENCIES.md §2.
-
 [workspace.dependencies]
-# A. CBOR / COSE
-dcbor             = { version = "0.25.2", default-features = false, features = ["std"] }
-coset             = { version = "0.4.2",  default-features = false, features = ["std"] }
-
-# B. Classical crypto (zeroize ON at the workspace pin — L10)
-ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["std", "zeroize", "rand_core"] }
+dcbor             = { version = "0.25.2", default-features = false }
+coset             = { version = "0.4.2",  default-features = false }
+ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem"] }
 x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
+sha1              = { version = "0.11.0", default-features = false }
 hkdf              = { version = "0.13.0", default-features = false }
-chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
-# rand_core deliberately NOT in workspace pins. The 0.6/0.10 ecosystem split
-# (ed25519-dalek + x25519-dalek require 0.6.x; ml-dsa + ml-kem require 0.10.x)
-# means there is no single version that satisfies all four keygen crates. Each
-# crate pins what its transitive dependencies need, locally. Revisit when the
-# RustCrypto signatures + KEMs trees converge on rand_core 0.10. Discovered
-# during the sim-actor Phase 0.A port (2026-05-17); see ADR-0002 amendment.
-
-# C. Post-quantum crypto (zeroize ON; ml-dsa pinned EXACT — see §3)
+rand_core         = { version = "0.10.1", default-features = false }
+rand_chacha       = { version = "0.10", default-features = false }
+base32            = { version = "0.5" }
 ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
-ml-kem            = { version = "0.3.2",  default-features = false, features = ["zeroize"] }
-# Oracle-only, conformance crate only:
+ml-kem            = { version = "=0.3.2", default-features = false, features = ["zeroize", "pkcs8", "pem", "alloc"] }
 pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
 pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
 pqcrypto-traits   = { version = "0.3" }
-
-# D. Transport
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
-rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum"] }
-tokio             = { version = "1.52",   default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-
-# E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency
-sigstore          = { version = "0.13.0", default-features = false }
-
-# F. Set reconciliation
-minisketch-rs     = { version = "0.1.9" }   # vendored; pin to git rev in mesh-routing-aem
-
-# G. DID / VC
-ssi               = { version = "0.16.0", default-features = false, features = ["w3c"] }
-did-web           = { version = "0.5.0",  default-features = false }
-
-# H. Simulation (dev / cfg(madsim) only)
+rustls            = { version = "0.23.46", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
+rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
+x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
+tokio             = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+reqwest           = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+sigstore-rekor    = { version = "0.7.0", default-features = false, features = ["rustls"] }
+sigstore-merkle   = { version = "0.7.0" }
+sigstore-types    = { version = "0.7.0" }
+tlog_tiles        = { version = "0.2.0" }
+signed_note       = { version = "0.2.0" }
+url               = { version = "2.5.9", default-features = false }
+flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
+lru               = { version = "0.18.2", default-features = false }
+base64            = { version = "0.22", default-features = false, features = ["std"] }
+hex               = { version = "0.4", default-features = false, features = ["std"] }
+futures-util      = { version = "0.3", default-features = false, features = ["std"] }
+subtle            = { version = "2.6", default-features = false }
+serde_yaml        = { version = "0.9" }
+tempfile          = { version = "3" }
 madsim            = { version = "0.2.34" }
-# madsim-tokio is wired via [patch.crates-io] under --cfg madsim, not [workspace.dependencies].
-
-# I. Testing
+madsim-tokio      = { version = "0.2.30", default-features = false }
 proptest          = { version = "=1.11.0", default-features = false, features = ["std"] }
 insta             = { version = "1.47.2", default-features = false, features = ["yaml"] }
-# `cddl` CLI is installed via `cargo install cddl`, not a workspace dep.
-
-# Other
 thiserror         = { version = "2" }
 serde             = { version = "1", features = ["derive"] }
+toml              = { version = "0.8", default-features = false, features = ["parse"] }
+clap              = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde_bytes       = { version = "0.11" }
-
-# --- [patch.crates-io] for the madsim CI lane (L18) ---
-# Activated by RUSTFLAGS="--cfg madsim".
-# [patch.crates-io]
-# tokio = { package = "madsim-tokio", version = "0.2.30" }
+mdns-sd           = { version = "0.19", default-features = false }
 ```
 
 ## Notes
@@ -240,8 +249,8 @@ serde_bytes       = { version = "0.11" }
 - **License audit.** Every pinned crate is Apache-2.0, MIT, BSD-2-Clause,
   BSD-3-Clause, ISC, or BSD-2-Clause-Patent — all Apache-2.0 compatible. No
   GPL/LGPL/AGPL surface.
-- **MSRV.** With `tokio` 1.52, `quinn` 0.11.9 (MSRV 1.80), and `dcbor` (Rust
-  2024 edition), the workspace MSRV is **1.85**. Capture this as
-  `rust-version = "1.85"` in the workspace `Cargo.toml`.
+- **MSRV.** The current workspace declares Rust **1.89** in its manifest and
+  `rust-toolchain.toml`; ADR-0005 records the original move from 1.85. ADR-0089
+  preserves that floor while updating the affected dependencies.
 - **Re-survey cadence.** Phase 0 exit, Phase 1 exit, and any time `ml-dsa`
   publishes a 0.2.x. Update the date stamp on §2 every survey.

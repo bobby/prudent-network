@@ -107,7 +107,7 @@ quinn             = { version = "0.11.9", default-features = false, features = [
 # `--no-default-features` workspace lane as well. `prefer-post-quantum`
 # moves the hybrid group to the head of the default group list — we
 # also pin the group set explicitly in the prudent-mesh `tls` module.
-rustls            = { version = "0.23.40", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
+rustls            = { version = "0.23.46", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
 # `rcgen` builds the X.509 DER container for prudent-mesh's hybrid
 # self-signed end-entity cert (`prudent-mesh tls::cert` builder,
 # Phase 2C.3, ADR-0050). The cert's `SubjectPublicKeyInfo` is a
@@ -126,13 +126,7 @@ rcgen             = { version = "0.13", default-features = false, features = ["p
 # dependency. We use only the `std` feature; the `builder` feature is
 # off because rcgen handles the build side.
 x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
-tokio             = { version = "1.52",   default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-
-# E. Transparency / Sigstore — v1 only; hand-rolled v2 client in crates/transparency
-sigstore          = { version = "0.13.0", default-features = false }
-
-# G. DID / VC
-did-web           = { version = "0.5.0",  default-features = false }
+tokio             = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 # H. Phase 1A admission-layer deps (ADR-0010). HTTP client + Sigstore v2
 # composition primitives + bitstring gzip. All Apache-2.0 / MIT compatible
@@ -148,9 +142,9 @@ sigstore-merkle   = { version = "0.7.0" }
 sigstore-types    = { version = "0.7.0" }
 tlog_tiles        = { version = "0.2.0" }
 signed_note       = { version = "0.2.0" }
-url               = { version = "2", default-features = false }
+url               = { version = "2.5.9", default-features = false }
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
-lru               = { version = "0.12", default-features = false }
+lru               = { version = "0.18.2", default-features = false }
 base64            = { version = "0.22", default-features = false, features = ["std"] }
 hex               = { version = "0.4", default-features = false, features = ["std"] }
 # `futures-util` brings `StreamExt` for the bounded-streaming body cap

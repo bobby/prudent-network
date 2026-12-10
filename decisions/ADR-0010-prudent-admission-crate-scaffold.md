@@ -5,6 +5,9 @@
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0003 (crate consolidation — promised this crate); ROADMAP §3 (planned crate layout) + §5.1 (Phase 1A deliverables); ADR-0007 (madsim cfg-split pattern reused here); ADR-0009 (multi-seed coverage)
 
+**Dependency amendment (2026-12-10):** [ADR-0089](ADR-0089-dependency-audit-remediation.md)
+removes unused dependencies and updates the retained security baseline.
+
 ## Context
 
 ADR-0003 §"Decision" specified six Rust crates as the workspace layout:

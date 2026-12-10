@@ -49,4 +49,4 @@ jobs:
         with:
           tool: cargo-deny
       - name: cargo deny check
-        run: cargo deny check
+        run: cargo deny --all-features check
