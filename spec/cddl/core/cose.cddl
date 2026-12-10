@@ -27,6 +27,11 @@
 ;   - signatures[1].alg is -48 (ML-DSA-44) or -49 (ML-DSA-65),
 ;     matching the outer hybrid identifier
 
+; Resource profile: PROTOCOLS §2.1 / ADR-0086. Before decoding, bound
+; nesting to 32 containers/tags, items to 65536, and any array/map to
+; 16384 entries (map pairs). CDDL cannot express these global budgets.
+; Embedded protected headers must be validated before dependency parsing.
+
 ; --- Headers -----------------------------------------------------------
 
 header_map = { ? 1 => algorithm_id, * any => any }
@@ -34,19 +39,19 @@ header_map = { ? 1 => algorithm_id, * any => any }
 ; --- COSE_Signature entries --------------------------------------------
 
 cose_signature_ed25519 = [
-  protected: bstr,        ; CBOR-encoded header_map with alg = -8
+  protected: bstr .size (0..1024), ; CBOR-encoded header_map with alg = -8
   unprotected: header_map,
   signature: ed25519_signature
 ]
 
 cose_signature_mldsa44 = [
-  protected: bstr,        ; CBOR-encoded header_map with alg = -48
+  protected: bstr .size (0..1024), ; CBOR-encoded header_map with alg = -48
   unprotected: header_map,
   signature: mldsa44_signature
 ]
 
 cose_signature_mldsa65 = [
-  protected: bstr,        ; CBOR-encoded header_map with alg = -49
+  protected: bstr .size (0..1024), ; CBOR-encoded header_map with alg = -49
   unprotected: header_map,
   signature: mldsa65_signature
 ]
@@ -54,14 +59,14 @@ cose_signature_mldsa65 = [
 ; --- Hybrid envelopes --------------------------------------------------
 
 hybrid_envelope_44 = [
-  protected: bstr,        ; CBOR-encoded header_map with alg = -65537
+  protected: bstr .size (0..1024), ; CBOR-encoded header_map with alg = -65537
   unprotected: header_map,
   payload: bstr / null,
   signatures: [cose_signature_ed25519, cose_signature_mldsa44]
 ]
 
 hybrid_envelope_65 = [
-  protected: bstr,        ; CBOR-encoded header_map with alg = -65538
+  protected: bstr .size (0..1024), ; CBOR-encoded header_map with alg = -65538
   unprotected: header_map,
   payload: bstr / null,
   signatures: [cose_signature_ed25519, cose_signature_mldsa65]

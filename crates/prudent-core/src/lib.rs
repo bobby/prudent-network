@@ -74,6 +74,9 @@
 extern crate alloc;
 
 pub mod address;
+// AEM wire types share the credential extractors, which require `crypto`.
+// Keep parser-only builds independent of that feature (L22, ADR-0086).
+#[cfg(feature = "crypto")]
 pub mod aem;
 pub mod capability;
 pub mod cert;

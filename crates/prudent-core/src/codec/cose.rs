@@ -47,7 +47,7 @@ use coset::{
 };
 use thiserror::Error;
 
-use super::cbor::{CodecError, MAX_DECODE_BYTES};
+use super::cbor::{validate_cose_resources, CodecError, MAX_DECODE_BYTES};
 use crate::crypto::hybrid::{HybridSigError, HybridSignature44, HybridSignature65};
 use crate::crypto::primitives::{ED25519_SIG_LEN, MLDSA44_SIG_LEN, MLDSA65_SIG_LEN};
 
@@ -310,12 +310,7 @@ fn decode_envelope<E>(
     expected_mldsa_len: usize,
     construct: impl FnOnce(Vec<u8>, [u8; ED25519_SIG_LEN], Vec<u8>) -> Result<E, EnvelopeError>,
 ) -> Result<E, EnvelopeError> {
-    if bytes.len() > MAX_DECODE_BYTES {
-        return Err(EnvelopeError::Cbor(CodecError::TooLarge {
-            actual: bytes.len(),
-            limit: MAX_DECODE_BYTES,
-        }));
-    }
+    validate_cose_resources(bytes, MAX_DECODE_BYTES, true)?;
     // Structural parse via coset.
     let cose_sign = CoseSign::from_slice(bytes)
         .map_err(|e| EnvelopeError::StructuralParse(format!("{e:?}")))?;

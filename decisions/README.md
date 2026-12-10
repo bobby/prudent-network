@@ -43,6 +43,9 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0085](ADR-0085-trusted-community-pilot-scope.md) | Trusted-community pilot scope and conditional data-plane gates (#60, #81) | Proposed | 2026-12-10 |
+| [0086](ADR-0086-bounded-cbor-resource-validation.md) | Bounded iterative CBOR resource validation before dependency parsing (#68) | Accepted | 2026-12-10 |
+| [0087](ADR-0087-standard-cose-purpose-binding.md) | Standard COSE with authenticated purpose/context; maintainer-approved COSE-only L25 amendment (#69) | Accepted | 2026-12-10 |
 | [0001](ADR-0001-license-and-dependency-baseline.md) | License and dependency baseline | Accepted | 2026-05-17 |
 | [0002](ADR-0002-sim-actor-port.md) | Porting sylvan/sim-actor into `crates/sim-actor/` (path now `crates/prudent-sim/` per ADR-0003) | Accepted | 2026-05-17 |
 | [0003](ADR-0003-crate-consolidation.md) | Crate consolidation: six crates grouped by deployable artifact | Accepted | 2026-05-18 |

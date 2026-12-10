@@ -220,7 +220,7 @@ madsim            = { version = "0.2.34" }
 # madsim-tokio is wired via [patch.crates-io] under --cfg madsim, not [workspace.dependencies].
 
 # I. Testing
-proptest          = { version = "1.11.0", default-features = false, features = ["std"] }
+proptest          = { version = "=1.11.0", default-features = false, features = ["std"] }
 insta             = { version = "1.47.2", default-features = false, features = ["yaml"] }
 # `cddl` CLI is installed via `cargo install cddl`, not a workspace dep.
 

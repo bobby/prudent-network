@@ -95,6 +95,7 @@ rand_core     = { version = "0.6", default-features = false, optional = true }
 # turn its `std` feature on only via the prudent-core `std` feature.
 rand_chacha   = { version = "0.3", default-features = false, optional = true }
 [dev-dependencies]
+proptest = { workspace = true }
 hex = "0.4"
 # `tempfile` backs the `identity::keyfile` PKCS#8 round-trip tests (moved
 # here from prudent-mesh so prudent-l2d can load the shared L15 identity).

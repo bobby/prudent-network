@@ -21,7 +21,10 @@ dCBOR requires, briefly:
 - UTF-8 strings rejected if invalid
 - Tags only where semantically required
 
-Non-conforming encoding causes signature verification to fail because the canonical hash differs from the original encoding. Implementations MUST enforce dCBOR at the type-system level (encoder-only enforcement is insufficient; round-trip verification catches encoder bugs but not decoder permissiveness).
+Decoders MUST explicitly reject non-conforming encodings at the input boundary.
+Signature verification alone does not establish dCBOR conformity, especially for
+unsigned outer structure. Encoder-only enforcement is insufficient; round-trip
+tests catch encoder bugs but do not replace strict input validation.
 
 **Reference implementations:**
 - Rust: `dcbor` crate (Blockchain Commons, BSD-2-Clause-Patent)
@@ -30,6 +33,26 @@ Non-conforming encoding causes signature verification to fail because the canoni
 - Swift: `BCSwiftDCBOR`
 
 All four are byte-equivalent and are the recommended substrate for cross-implementation conformance.
+
+### 2.1 Decoder resource profile (ADR-0086)
+
+Before recursively parsing or allocating a received CBOR value, decoders MUST
+enforce the artifact's byte cap and these structural limits:
+
+| Resource | Maximum |
+|----------|---------|
+| Nested arrays, maps, and tags (root container/tag counts as one) | 32 |
+| Total CBOR items, including map keys, values, containers, and tags | 65,536 |
+| Entries in one array or key/value pairs in one map | 16,384 |
+| One embedded COSE protected-header encoding | 1,024 bytes |
+
+Validation MUST use bounded memory and checked length arithmetic, require
+definite lengths and exactly one complete item, and fail before invoking an
+unbounded dependency parser. Byte strings are opaque until their schema requires
+interpreting their contents. COSE protected headers MUST be checked separately
+before COSE parsing; CBOR payloads MUST be checked again when their consumer
+decodes them. Empty protected headers do not bypass required algorithm checks.
+Per-field schema limits remain mandatory and may be tighter.
 
 ## 3. COSE algorithm registry
 
@@ -58,6 +81,18 @@ The envelope's outer `alg` field is the hybrid algorithm identifier (`-65537` or
 4. Reject if the inner `alg` values do not match the outer hybrid identifier's specification
 
 Single-signature acceptance is a **stripping attack** and is non-conformant.
+
+**Pre-release COSE signing correction (ADR-0087, #69).** Standard COSE signatures
+MUST cover the RFC 9052 `Sig_structure`, including protected headers and
+application-purpose/context external AAD. The expected purpose is supplied by
+its typed verifying operation, not inferred solely from an untrusted payload.
+For COSE only, this authenticated binding replaces L25's literal leading-tag
+requirement, as explicitly approved by the maintainer. Non-COSE signing retains
+the tag-and-length-prefix rule. The existing payload-digest signature convention
+is being replaced; do not claim standard COSE interoperability until independent
+verification passes. Replace the affected pre-release schemas, vectors, and
+provisioned artifacts together; no legacy acceptance or dual verification is
+required.
 
 ### 3.2 KEM (key encapsulation) algorithms
 

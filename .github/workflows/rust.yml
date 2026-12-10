@@ -9,6 +9,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/rust.yml"
+      - "spec/vectors/parser/**"
+      - "dev/check-cbor-resource-vectors.py"
   pull_request:
     paths:
       - "crates/**"
@@ -16,6 +18,8 @@ on:
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/rust.yml"
+      - "spec/vectors/parser/**"
+      - "dev/check-cbor-resource-vectors.py"
   workflow_dispatch:
 
 # Cancel in-flight runs for the same PR on new push.
@@ -49,6 +53,8 @@ jobs:
       # circularity caveat in crates/prudent-core/tests/witness_check.md).
       - name: L5 witness — pubkey_thumbprint locked vector
         run: ./dev/check-l5-witness.sh
+      - name: Independent CBOR resource-vector witness
+        run: python3 dev/check-cbor-resource-vectors.py
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
       # `--all-features` is load-bearing (L22): without it clippy runs
@@ -174,6 +180,9 @@ jobs:
           key: nodefaults
       - name: cargo check (no-default-features)
         run: cargo check --workspace --no-default-features
+      # Workspace feature unification must not hide a broken parser-only core.
+      - name: isolated parser-only resource tests (ADR-0086)
+        run: cargo test -p prudent-core --no-default-features --test cbor_resource_limits
       - name: install cargo-nextest
         uses: taiki-e/install-action@v2
         with:

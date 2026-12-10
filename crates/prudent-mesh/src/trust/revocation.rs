@@ -203,7 +203,9 @@ impl RevocationMutation {
                 max: MAX_REVOCATION_MUTATION_BYTES,
             });
         }
-        let cbor = CBOR::try_from_data(bytes).map_err(|e| RevocationError::Codec(e.to_string()))?;
+        let cbor =
+            prudent_core::codec::cbor::decode_with_limit(bytes, MAX_REVOCATION_MUTATION_BYTES)
+                .map_err(|e| RevocationError::Codec(e.to_string()))?;
         let map = match cbor.into_case() {
             CBORCase::Map(m) => m,
             _ => {
