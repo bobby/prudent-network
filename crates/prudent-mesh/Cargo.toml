@@ -181,8 +181,8 @@ reqwest      = { workspace = true, optional = true }
 mls-rs                   = { version = "0.55", default-features = false, features = ["private_message"], optional = true }
 mls-rs-core              = { version = "0.27", default-features = false, optional = true }
 mls-rs-crypto-traits     = { version = "0.22", default-features = false, optional = true }
-mls-rs-crypto-hpke       = { version = "0.21", default-features = false, optional = true }
-mls-rs-crypto-rustcrypto = { version = "0.22", default-features = false, optional = true }
+mls-rs-crypto-hpke       = { version = "0.22", default-features = false, optional = true }
+mls-rs-crypto-rustcrypto = { version = "0.24", default-features = false, optional = true }
 # Hybrid-KEM combiner KDF (HKDF-SHA256 over the concatenated leg secrets) and
 # the caller-injected RNG trait for the group `CipherSuiteProvider`.
 hkdf                     = { workspace = true, optional = true }

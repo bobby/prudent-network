@@ -1,5 +1,9 @@
 # ADR-0078 — Group-transport primitive: MLS-keyed, tree-replicated group channel over the overlay
 
+**Dependency amendment:** ADR-0092 upgrades the reused symmetric helper to
+mls-rs-crypto-rustcrypto 0.24 / hpke 0.22. The hybrid provider, injected randomness,
+private suite, and protocol decisions here remain in effect.
+
 **Status:** Accepted (2026-07-01 — implementation underway; M3.1 wire envelope, M3.3 keying core, and M3.4a–d landed. The group-transport **mechanism** is complete and proven on the wire: `GroupChannel` (encrypt/decrypt/`process_control`/`apply_membership_delta`), the `GroupSessions` manager (`route_inbound` classifier + KeyPackage/create/apply surface), and the daemon-hosted `GroupHandle`/group task (`daemon::group`) that broadcasts + routes `GroupFrame`s over the real QUIC uni-stream carrier — an integration test drives create→Add→Welcome-join→application-payload→Remove-eviction end-to-end through two real endpoints, proving FS/PCS against an evicted member. **Deferred to the daemon-enablement / hardware-integration step:** auto-hosting the group task in `run_runtime` (needs the stable MLS-identity-seed source + the §4 IdentityProvider that closes the current TOFU leaf-binding), the KeyPackage-distribution wire mechanism (open question, §4), the cot-gateway `AF_UNIX` consumer seam, and multi-hop tree replication + dedup (the v0 delivery is broadcast-to-direct-peers; §2 "scaling form"). The auto admission→delta trigger (which node commits, driven by `admitted_members ∩ group.<id>.member`) rides the same command surface once KeyPackage distribution + committer designation are resolved.)
 **Date:** 2026-06-29
 **Deciders:** Bobby Calderwood (Evident Systems)

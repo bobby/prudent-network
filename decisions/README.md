@@ -43,6 +43,11 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0092](ADR-0092-maintained-oracles-and-dependency-updates.md) | Replace affected conformance oracles and update dependency paths | Accepted | 2026-12-10 |
+| [0091](ADR-0091-content-bound-private-transparency.md) | Content-bound transparency with detached private receipts | Accepted | 2026-12-10 |
+| [0090](ADR-0090-strict-standard-cose-profile.md) | Strict standard COSE and typed purpose/context | Accepted | 2026-12-10 |
+| [0089](ADR-0089-dependency-audit-remediation.md) | Remove unused dependency paths and apply security updates | Accepted | 2026-12-10 |
+| [0088](ADR-0088-revocation-observation-deadlines.md) | Measure revocation observation before the deadline | Accepted | 2026-12-10 |
 | [0085](ADR-0085-trusted-community-pilot-scope.md) | Trusted-community pilot scope and conditional data-plane gates (#60, #81) | Proposed | 2026-12-10 |
 | [0086](ADR-0086-bounded-cbor-resource-validation.md) | Bounded iterative CBOR resource validation before dependency parsing (#68) | Accepted | 2026-12-10 |
 | [0087](ADR-0087-standard-cose-purpose-binding.md) | Standard COSE with authenticated purpose/context; maintainer-approved COSE-only L25 amendment (#69) | Accepted | 2026-12-10 |

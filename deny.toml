@@ -43,17 +43,11 @@ yanked = "warn"
 # Match cargo-audit --deny warnings for transitive maintenance findings.
 unmaintained = "all"
 
-# Narrow prior exceptions; #84 reviews the remaining risks.
-# ADR-0089 removes six resolved entries and exposes two retained transitive
-# maintenance findings that the previous deny scope did not report.
+# Existing simulation-only exception; #84 reviews remaining risks.
+# ADR-0092 removes the three PQClean exceptions with their dependency closure.
+# All remaining correctness and maintenance findings stay visible.
 ignore = [
     "RUSTSEC-2025-0141",  # bincode in the deterministic simulation stack
-    # Existing archival-status exceptions for conformance-only PQClean.
-    # These do not suppress the newer correctness/memory findings in #84.
-    # Replace the oracle while preserving independent evidence (#74).
-    "RUSTSEC-2026-0161",  # pqcrypto-mlkem unmaintained
-    "RUSTSEC-2026-0162",  # pqcrypto-traits unmaintained
-    "RUSTSEC-2026-0166",  # pqcrypto-mldsa unmaintained
 ]
 
 [bans]

@@ -1,5 +1,8 @@
 # ADR-0001 — License and Dependency Baseline
 
+**Oracle amendment:** ADR-0092 replaces the PQClean conformance dependencies
+with pinned libcrux dev-dependencies. The remaining decisions here stand.
+
 **Status:** Accepted
 **Date:** 2026-05-17
 **Deciders:** Bobby Calderwood (Evident Systems)

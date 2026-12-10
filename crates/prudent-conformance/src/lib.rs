@@ -7,15 +7,15 @@
 //!    filename; consumers (Rust here, Go in `reference-impl-go/`
 //!    when that lands) read the same bytes through the same paths.
 //! 2. **Host the byte-equality harness** that L5 + L6 require. KAT
-//!    oracle tests (pqcrypto-* as the second implementation) live here;
+//!    oracle tests (libcrux as the independent implementation) live here;
 //!    codec round-trip canonicality tests live here.
-//! 3. **Be the single home for the pqcrypto-* dev-deps** so
+//! 3. **Be the single home for the independent primitive-oracle dev-deps** so
 //!    `prudent-core` stays lean. ADR-0004 §"KAT-oracle strategy"
 //!    captured that the pqcrypto-* presence in `prudent-core` dev-deps
-//!    was temporary until this crate landed. The pqcrypto-* crates are
+//!    was temporary until this crate landed. The pinned libcrux crates are
 //!    `[dev-dependencies]` here too — only the `kat_oracle` integration
 //!    test consumes them, and library consumers of the loader + harness
-//!    types don't pay the FFI compilation cost.
+//!    types don't compile the oracle dependencies.
 //!
 //! # Modules
 //!

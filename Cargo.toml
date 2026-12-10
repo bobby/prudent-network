@@ -94,10 +94,10 @@ ml-kem            = { version = "=0.3.2", default-features = false, features = [
 # import across all three. `prudent-mesh::daemon::keyfile` imports
 # PKCS#8 traits per-algorithm via `<crate>::pkcs8::*` re-exports; the
 # X25519 hand-encoding path piggybacks on `ed25519_dalek::pkcs8`.
-# Oracle-only, conformance crate only:
-pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
-pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
-pqcrypto-traits   = { version = "0.3" }
+# Independent oracle only, conformance dev-dependencies. Exact pins make
+# oracle changes reviewable; these do not change production primitives.
+libcrux-ml-dsa    = { version = "=0.0.13", default-features = false, features = ["mldsa44", "mldsa65"] }
+libcrux-ml-kem    = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 
 # D. Transport
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
@@ -157,10 +157,10 @@ futures-util      = { version = "0.3", default-features = false, features = ["st
 # OID4VCI issuer for the user-supplied PIN check (defends against
 # the per-byte timing oracle that `String::eq` exposes).
 subtle            = { version = "2.6", default-features = false }
-# `serde_yaml` powers the Phase 1C Nebula agent's config emitter
-# (Nebula's `nebula-cert sign` consumes YAML). Per-agent feature-gated
+# `serde-saphyr` powers the Phase 1C Nebula agent's config emitter
+# (the operator's wrapper reads YAML before invoking `nebula-cert sign`). Feature-gated
 # in `prudent-admission` so the no-default-features lane stays cheap.
-serde_yaml        = { version = "0.9" }
+serde-saphyr      = { version = "3.0.0", default-features = false, features = ["serialize"] }
 # `tempfile` provides tmp-dir helpers used by the Phase 1C agents' file-
 # emission tests. Dev-dependency only.
 tempfile          = { version = "3" }

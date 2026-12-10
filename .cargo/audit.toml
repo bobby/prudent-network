@@ -1,12 +1,8 @@
 # cargo-audit configuration for Prudent.
-# Existing exceptions mirror deny.toml; rationale lives there.
-# ADR-0089 narrows prior exceptions. Current findings remain errors (#84).
+# The existing simulation exception mirrors deny.toml.
+# ADR-0092 removes the obsolete PQClean exceptions. Remaining findings stay errors (#84).
 
 [advisories]
 ignore = [
-    "RUSTSEC-2025-0141",  # bincode in the simulation stack
-    # Existing archival-status exceptions only; newer findings remain errors.
-    "RUSTSEC-2026-0161",  # pqcrypto-mlkem
-    "RUSTSEC-2026-0162",  # pqcrypto-traits
-    "RUSTSEC-2026-0166",  # pqcrypto-mldsa
+    "RUSTSEC-2025-0141",  # bincode in the deterministic simulation stack
 ]

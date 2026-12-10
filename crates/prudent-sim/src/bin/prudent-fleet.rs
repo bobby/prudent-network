@@ -66,13 +66,13 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = LinkKindArg::Ethernet)]
         link_kind: LinkKindArg,
         /// Max wall-clock duration to wait for convergence.
-        #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
+        #[arg(long, value_parser = parse_duration, default_value = "30s")]
         virtual_time_budget: Duration,
         /// Stability window — single elected root must hold this long.
-        #[arg(long, value_parser = humantime::parse_duration, default_value = "1s")]
+        #[arg(long, value_parser = parse_duration, default_value = "1s")]
         stability_ticks: Duration,
         /// Per-runner advert broadcast cadence.
-        #[arg(long, value_parser = humantime::parse_duration, default_value = "100ms")]
+        #[arg(long, value_parser = parse_duration, default_value = "100ms")]
         advert_interval: Duration,
         /// Output directory for `convergence.json`. When unset, the
         /// summary prints to stdout (the gate command).
@@ -96,6 +96,16 @@ impl From<LinkKindArg> for LinkKind {
             LinkKindArg::Loopback => LinkKind::Loopback,
         }
     }
+}
+
+fn parse_duration(value: &str) -> Result<Duration, String> {
+    // Use documented systemd unit aliases, including ASCII us and compound durations.
+    let mut parser = fundu::CustomDurationParser::with_time_units(&fundu::SYSTEMD_TIME_UNITS);
+    parser
+        .parse_multiple(true, None)
+        .allow_time_unit_delimiter(true);
+    let parsed = parser.parse(value).map_err(|e| e.to_string())?;
+    Duration::try_from(parsed).map_err(|e| e.to_string())
 }
 
 fn parse_seed(opt: Option<String>) -> Result<[u8; 32], anyhow::Error> {
@@ -475,4 +485,51 @@ fn connected_components(neighbours: &[Vec<u32>]) -> Vec<Vec<usize>> {
         comps.push(comp);
     }
     comps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_options_keep_units_and_reject_invalid_values() {
+        let cli = Cli::try_parse_from(["prudent-fleet", "converge"]).unwrap();
+        let Cmd::Converge {
+            virtual_time_budget,
+            stability_ticks,
+            advert_interval,
+            ..
+        } = cli.cmd;
+        assert_eq!(virtual_time_budget, Duration::from_secs(30));
+        assert_eq!(stability_ticks, Duration::from_secs(1));
+        assert_eq!(advert_interval, Duration::from_millis(100));
+        let cli = Cli::try_parse_from([
+            "prudent-fleet",
+            "converge",
+            "--virtual-time-budget",
+            "2m 5s",
+            "--stability-ticks",
+            "500ms",
+            "--advert-interval",
+            "250us",
+        ])
+        .unwrap();
+        let Cmd::Converge {
+            virtual_time_budget,
+            stability_ticks,
+            advert_interval,
+            ..
+        } = cli.cmd;
+        assert_eq!(virtual_time_budget, Duration::from_secs(125));
+        assert_eq!(stability_ticks, Duration::from_millis(500));
+        assert_eq!(advert_interval, Duration::from_micros(250));
+        for bad in ["nonsense", "-1s", ""] {
+            assert!(Cli::try_parse_from([
+                "prudent-fleet",
+                "converge",
+                &format!("--advert-interval={bad}")
+            ])
+            .is_err());
+        }
+    }
 }

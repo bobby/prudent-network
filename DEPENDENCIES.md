@@ -1,7 +1,7 @@
 # Prudent — Phase 0 Dependency Survey
 
 **Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-10
-(ADR-0089). Sections 1–3 preserve the initial survey; their historical green
+(ADR-0089, ADR-0092). Sections 1–3 preserve the initial survey; their historical green
 ratings and proposed dependencies are not current security acceptance. Section 4
 contains the current workspace pin block. Re-survey before every major-phase exit.
 
@@ -26,9 +26,20 @@ rustix 1.1.6, updated trust roots, and replacements for yanked versions.
 unless their version string starts with `=`. ML-DSA and ML-KEM remain exact-pinned
 with key-erasure features enabled. Rust 1.89 remains the declared toolchain/MSRV.
 
+ADR-0092 replaces the archived PQClean oracle with exact-pinned libcrux
+ML-DSA/ML-KEM 0.0.13 dev-dependencies, replaces the Nebula serializer with
+serde-saphyr 3.0.0 (serialization only outside tests), and replaces the simulator
+CLI duration parser with fundu 2.1.1. The MLS symmetric helper moves to
+mls-rs-crypto-rustcrypto 0.24 / hpke 0.22, selecting crypto-bigint 0.7.12.
+Production algorithm choices, seeded identity derivation, wire formats and
+Rust 1.89 do not change. The independent oracle checks both ML-DSA-44 and -65,
+ML-KEM deterministic bytes, cross-verification and rejection behavior. These
+checks supplement the separately required full Go credential gate (#74).
+
 The full audit remains open in #84. Patched or removed packages do not resolve
-findings against retained MLS helper dependencies, conditional Dalek backends,
-archived PQClean conformance oracles, or remaining maintenance warnings. Do not
+the conditional Dalek backend finding or remaining maintenance warnings,
+including the new oracle’s transitive proc-macro-error2 warning. No new advisory
+exception is accepted in ADR-0092. Do not
 interpret this amendment as a completed security review or pilot-readiness gate.
 
 ## 1. Executive summary
@@ -208,9 +219,8 @@ rand_chacha       = { version = "0.10", default-features = false }
 base32            = { version = "0.5" }
 ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
 ml-kem            = { version = "=0.3.2", default-features = false, features = ["zeroize", "pkcs8", "pem", "alloc"] }
-pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
-pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
-pqcrypto-traits   = { version = "0.3" }
+libcrux-ml-dsa    = { version = "=0.0.13", default-features = false, features = ["mldsa44", "mldsa65"] }
+libcrux-ml-kem    = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
 rustls            = { version = "0.23.46", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
 rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
@@ -229,7 +239,7 @@ base64            = { version = "0.22", default-features = false, features = ["s
 hex               = { version = "0.4", default-features = false, features = ["std"] }
 futures-util      = { version = "0.3", default-features = false, features = ["std"] }
 subtle            = { version = "2.6", default-features = false }
-serde_yaml        = { version = "0.9" }
+serde-saphyr      = { version = "3.0.0", default-features = false, features = ["serialize"] }
 tempfile          = { version = "3" }
 madsim            = { version = "0.2.34" }
 madsim-tokio      = { version = "0.2.30", default-features = false }

@@ -18,10 +18,10 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-# Library-only consumers can disable to avoid pulling clap + humantime.
+# Library-only consumers can disable to avoid pulling clap + fundu.
 # `cli` re-enables `viz` so the prudent-fleet binary keeps its
 # previous serde_json access via the same dep graph.
-cli = ["viz", "dep:clap", "dep:humantime", "dep:tracing-subscriber", "dep:anyhow", "dep:hex"]
+cli = ["viz", "dep:clap", "dep:fundu", "dep:tracing-subscriber", "dep:anyhow", "dep:hex"]
 # JSONL event sink for browser-playable demo timelines. Off in the
 # no-default-features lane (L22).
 viz = ["dep:serde", "dep:serde_json"]
@@ -70,7 +70,7 @@ thiserror     = { workspace = true }
 
 # CLI-only deps (gated by `cli` feature)
 clap                = { version = "4", features = ["derive"], optional = true }
-humantime           = { version = "2", optional = true }
+fundu               = { version = "2.1.1", default-features = false, features = ["custom"], optional = true }
 tracing-subscriber  = { version = "0.3", optional = true, features = ["env-filter"] }
 anyhow              = { version = "1", optional = true }
 hex                 = { version = "0.4", optional = true }

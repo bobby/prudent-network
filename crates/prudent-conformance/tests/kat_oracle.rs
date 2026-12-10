@@ -1,51 +1,12 @@
-//! KAT oracle gate (L5). Originally landed in Phase 0.E
-//! (`crates/prudent-core/tests/kat_conformance.rs`); migrated here per
-//! ADR-0006 §"Moves from prudent-core" so the `pqcrypto-*` PQClean FFI
-//! oracles live in a single conformance crate, not as dev-deps of
-//! `prudent-core`.
+//! Independent primitive oracle gate (L5/L6, ADR-0092).
 //!
-//! Two property bundles, each gated by deterministic byte equality:
-//!
-//! 1. **Ed25519 RFC 8032 §7.1 TEST 1** — the canonical (sk, pk, msg, sig)
-//!    tuple. Pinned as `pub const` hex literals so a porter who changes
-//!    the signing path fails this test before any sim runs. Deterministic
-//!    Ed25519 means signature byte-equality is straightforward.
-//!
-//! 2. **ML-DSA-44 + ML-KEM-768 byte interop with the `pqcrypto-*`
-//!    oracle** (PQClean FFI). Two implementations sharing one wire
-//!    format: `prudent-core` (Rust Crypto's `ml-dsa` / `ml-kem`) signs
-//!    / encapsulates, `pqcrypto-mldsa` / `pqcrypto-mlkem` verifies /
-//!    decapsulates the same bytes. If the FIPS 204 / FIPS 203
-//!    encodings drift between implementations, this fires.
-//!
-//! # Why not seed-keygen byte equality on pqcrypto?
-//!
-//! `pqcrypto-mldsa::keypair()` and `pqcrypto-mlkem::keypair()` use
-//! internal randomness — there is no seeded-keygen surface. The
-//! property we actually need is **byte-format interop**: if
-//! `prudent-core` produces a signature, the oracle must accept it (and
-//! vice versa). That's what these tests assert. A seeded-keygen
-//! cross-impl byte-equality test (where both implementations derive
-//! the same key from the same seed and produce byte-identical
-//! signatures) waits for NIST ACVP vectors as the source of truth
-//! (ROADMAP §4.3 follow-up).
+//! RFC 8032 vectors pin Ed25519. Pinned libcrux implementations independently
+//! cross-check RustCrypto's ML-DSA-44/65 and ML-KEM-768 with fixed public test
+//! seeds. No OS randomness, unsafe PQClean FFI, or production oracle dependency.
+//! These checks supplement, and do not replace, the Rust–Go freeze gate (#74).
 
-use prudent_core::crypto::primitives::{
-    mlkem768_decapsulate, sign_ed25519, sign_mldsa44, verify_ed25519, verify_mldsa44,
-    MLDSA44_SIG_LEN,
-};
-use prudent_core::identity::derive_keyset_from_seed;
-
-// =====================================================================
-// Ed25519 RFC 8032 §7.1 — TEST 1
-// =====================================================================
-//
-// Per RFC 8032 §7.1 the first test vector is:
-//   SECRET KEY: 9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
-//   PUBLIC KEY: d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
-//   MESSAGE:    (empty)
-//   SIGNATURE:  e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155
-//               5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b
+use prudent_core::crypto::primitives::{sign_ed25519, verify_ed25519};
+use zeroize::Zeroize;
 
 const RFC8032_T1_SK: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
@@ -100,130 +61,133 @@ fn ed25519_rfc8032_test_1_verifies() {
     verify_ed25519(&pk, b"", &RFC8032_T1_SIG).expect("RFC 8032 §7.1 TEST 1 must verify");
 }
 
-// =====================================================================
-// ML-DSA-44 byte interop: prudent-core signs, pqcrypto-mldsa verifies
-// =====================================================================
-
-#[test]
-fn mldsa44_byte_interop_prudent_sign_pqcrypto_verify() {
-    use pqcrypto_traits::sign::{DetachedSignature, PublicKey};
-
-    // Derive a keyset via the deterministic four-keygen pipeline.
-    let (ks, sks) = derive_keyset_from_seed([0xA1u8; 32]);
-    let msg: &[u8] = b"prudent-core <-> pqcrypto-mldsa byte-interop test";
-    // Sign with ml-dsa 0.1.0.
-    let sig = sign_mldsa44(&sks.mldsa, msg);
-    assert_eq!(sig.len(), MLDSA44_SIG_LEN);
-
-    // Export prudent-core's verifying-key bytes (FIPS 204 encoded).
-    use ml_dsa::EncodedVerifyingKey;
-    let pk_enc: EncodedVerifyingKey<ml_dsa::MlDsa44> = ks.mldsa.encode();
-    let pk_bytes: &[u8] = pk_enc.as_slice();
-    assert_eq!(
-        pk_bytes.len(),
-        1312,
-        "FIPS 204 ML-DSA-44 pubkey is 1312 bytes"
-    );
-
-    // Cross-load into pqcrypto-mldsa's PublicKey + DetachedSignature.
-    let pq_pk = <pqcrypto_mldsa::mldsa44::PublicKey as PublicKey>::from_bytes(pk_bytes)
-        .expect("ml-dsa pubkey bytes accepted by pqcrypto-mldsa (byte-format interop)");
-    let pq_sig =
-        <pqcrypto_mldsa::mldsa44::DetachedSignature as DetachedSignature>::from_bytes(&sig)
-            .expect("ml-dsa sig bytes accepted by pqcrypto-mldsa (byte-format interop)");
-
-    // Verify the cross-implementation signature.
-    pqcrypto_mldsa::mldsa44::verify_detached_signature(&pq_sig, msg, &pq_pk)
-        .expect("pqcrypto-mldsa must verify a signature produced by ml-dsa over the same msg");
+// Libcrux's ML-DSA key type has no Drop scrub. Even synthetic oracle key
+// material gets an unwind-safe cleanup; the production key types are unchanged.
+struct OracleSigningKey<const N: usize>(libcrux_ml_dsa::MLDSASigningKey<N>);
+impl<const N: usize> Zeroize for OracleSigningKey<N> {
+    fn zeroize(&mut self) {
+        self.0.as_mut_slice().zeroize();
+    }
 }
 
-#[test]
-fn mldsa44_byte_interop_pqcrypto_sign_prudent_verify() {
-    use ml_dsa::{EncodedVerifyingKey, KeyInit as _};
-    use pqcrypto_traits::sign::{DetachedSignature as _, PublicKey as _};
-
-    // The reverse direction: pqcrypto-mldsa signs (using its own
-    // random keypair), prudent-core's `verify_mldsa44` accepts.
-    let msg: &[u8] = b"reverse-direction ml-dsa-44 byte interop";
-    let (pq_pk, pq_sk) = pqcrypto_mldsa::mldsa44::keypair();
-    let pq_sig = pqcrypto_mldsa::mldsa44::detached_sign(msg, &pq_sk);
-
-    // Re-encode pqcrypto's outputs as ml-dsa types.
-    let pk_bytes = pq_pk.as_bytes();
-    let sig_bytes = pq_sig.as_bytes();
-    assert_eq!(sig_bytes.len(), MLDSA44_SIG_LEN);
-    assert_eq!(
-        pk_bytes.len(),
-        1312,
-        "FIPS 204 ML-DSA-44 pubkey is 1312 bytes"
-    );
-
-    // hybrid_array's Array<u8, N> implements TryFrom<&[u8]>; we copy
-    // the bytes once and feed them to VerifyingKey::new (KeyInit).
-    let pk_array = EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(pk_bytes)
-        .expect("1312 bytes copy into ml-dsa EncodedVerifyingKey");
-    let ml_pk = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::new(&pk_array);
-
-    verify_mldsa44(&ml_pk, msg, sig_bytes).expect(
-        "prudent-core must verify a signature produced by pqcrypto-mldsa over the same msg",
-    );
+macro_rules! mldsa_oracle {
+    ($name:ident, $module:ident, $param:ty, $sig:ident, $sign:ident, $verify:ident) => {
+        #[test]
+        fn $name() {
+            use libcrux_ml_dsa::$module as oracle;
+            use ml_dsa::Keypair as _;
+            use prudent_core::crypto::primitives::{$sign, $verify};
+            for byte in [0u8, 1, 0xa1, 0xff] {
+                let seed = [byte; 32]; // public fixture entropy
+                let sk = ml_dsa::SigningKey::<$param>::from_seed(&seed.into());
+                let pk = sk.verifying_key();
+                let pair = oracle::generate_key_pair(seed);
+                let oracle_sk = zeroize::Zeroizing::new(OracleSigningKey(pair.signing_key));
+                assert_eq!(pk.encode().as_slice(), pair.verification_key.as_slice());
+                for msg in [b"".as_slice(), b"prudent independent primitive oracle"] {
+                    let sig = $sign(&sk, msg);
+                    let oracle_sig = oracle::sign(&oracle_sk.0, msg, b"", [0; 32]).unwrap();
+                    // FIPS 204 deterministic mode is rnd = 0^32.
+                    assert_eq!(sig.as_slice(), oracle_sig.as_slice());
+                    $verify(&pk, msg, oracle_sig.as_slice()).unwrap();
+                    let imported = oracle::$sig::new(sig.clone().try_into().unwrap());
+                    oracle::verify(&pair.verification_key, msg, b"", &imported).unwrap();
+                    let mut changed = sig;
+                    changed[0] ^= 1;
+                    let changed_oracle = oracle::$sig::new(changed.clone().try_into().unwrap());
+                    assert!($verify(&pk, msg, &changed).is_err());
+                    assert!(
+                        oracle::verify(&pair.verification_key, msg, b"", &changed_oracle).is_err()
+                    );
+                    assert!(
+                        oracle::verify(&pair.verification_key, b"different", b"", &imported)
+                            .is_err()
+                    );
+                    assert!(oracle::verify(
+                        &pair.verification_key,
+                        msg,
+                        b"other context",
+                        &imported
+                    )
+                    .is_err());
+                    assert!($verify(&pk, msg, &changed[..changed.len() - 1]).is_err());
+                }
+                // Check the public context boundary without reading any uninitialized output.
+                assert!(oracle::sign(&oracle_sk.0, b"message", &[0; 256], [0; 32]).is_err());
+                let max_context = [0; 255];
+                let sig = oracle::sign(&oracle_sk.0, b"message", &max_context, [0; 32]).unwrap();
+                oracle::verify(&pair.verification_key, b"message", &max_context, &sig).unwrap();
+                assert!(
+                    oracle::verify(&pair.verification_key, b"message", &[0; 256], &sig).is_err()
+                );
+            }
+        }
+    };
 }
-
-// =====================================================================
-// ML-KEM-768 byte interop: prudent-core EK -> pqcrypto encap -> prudent decap
-// =====================================================================
-//
-// Strategy: prudent-core derives the keypair (deterministic, four-keygen
-// pipeline). We export the EK bytes (FIPS 203 1184 bytes), load them
-// into pqcrypto's PublicKey, pqcrypto encapsulates with its own
-// internal randomness, and we hand the ciphertext back to prudent-core
-// to decapsulate. Asserting the shared secrets match exercises:
-//
-// - FIPS 203 EK byte-format interop (ml-kem -> pqcrypto)
-// - FIPS 203 ciphertext byte-format interop (pqcrypto -> ml-kem)
-// - The decapsulation algorithm agreeing across implementations.
-//
-// We can't go the reverse direction (load a pqcrypto SK into ml-kem)
-// because ml-kem 0.3.2 stores DK as a 64-byte seed while pqcrypto holds
-// the FIPS 203 expanded 2400-byte SK — different formats, not a byte-
-// interop property. The direction we test above is the one that fires
-// if either side's byte encoding drifts from FIPS 203.
+mldsa_oracle!(
+    mldsa44_libcrux_byte_equality_and_rejection,
+    ml_dsa_44,
+    ml_dsa::MlDsa44,
+    MLDSA44Signature,
+    sign_mldsa44,
+    verify_mldsa44
+);
+mldsa_oracle!(
+    mldsa65_libcrux_byte_equality_and_rejection,
+    ml_dsa_65,
+    ml_dsa::MlDsa65,
+    MLDSA65Signature,
+    sign_mldsa65,
+    verify_mldsa65
+);
 
 #[test]
-fn mlkem768_byte_interop_prudent_ek_pqcrypto_encap_prudent_decap() {
-    use ml_kem::KeyExport as _;
-    use pqcrypto_traits::kem::{Ciphertext as _, PublicKey as _, SharedSecret as _};
-
-    let (ks, sks) = derive_keyset_from_seed([0xC3u8; 32]);
-    // Export prudent-core's EK to FIPS 203 bytes (1184 bytes).
-    let ek_bytes_array = ks.mlkem.to_bytes();
-    let ek_bytes: &[u8] = ek_bytes_array.as_slice();
-    assert_eq!(
-        ek_bytes.len(),
-        1184,
-        "FIPS 203 ML-KEM-768 pubkey is 1184 bytes"
-    );
-
-    // Load into pqcrypto-mlkem's PublicKey.
-    let pq_pk = pqcrypto_mlkem::mlkem768::PublicKey::from_bytes(ek_bytes)
-        .expect("ml-kem EK bytes accepted by pqcrypto-mlkem (FIPS 203 byte-format interop)");
-
-    // pqcrypto encapsulates → (shared_secret, ciphertext).
-    let (pq_shared, pq_ct) = pqcrypto_mlkem::mlkem768::encapsulate(&pq_pk);
-    let ct_bytes = pq_ct.as_bytes();
-    assert_eq!(
-        ct_bytes.len(),
-        1088,
-        "FIPS 203 ML-KEM-768 ciphertext is 1088 bytes"
-    );
-
-    // prudent-core's DK decapsulates the pqcrypto-produced ciphertext.
-    let prudent_shared = mlkem768_decapsulate(&sks.mlkem, ct_bytes)
-        .expect("ml-kem must decapsulate a pqcrypto-produced ciphertext");
-
-    assert_eq!(
-        prudent_shared.as_slice(),
-        pq_shared.as_bytes(),
-        "shared secret must match across implementations (FIPS 203 byte-format interop)"
-    );
+fn mlkem768_libcrux_byte_equality_and_rejection() {
+    use libcrux_ml_kem::mlkem768 as oracle;
+    use ml_kem::{KeyExport as _, TryKeyInit as _};
+    use prudent_core::crypto::primitives::{
+        mlkem768_decapsulate, mlkem768_encapsulate_deterministic,
+    };
+    for byte in [0u8, 1, 0xc3, 0xff] {
+        let seed = [byte; 64]; // FIPS 203 d || z; public test material
+        let dk = ml_kem::DecapsulationKey768::from_seed(seed.into());
+        let ek = dk.encapsulation_key();
+        let pair = oracle::generate_key_pair(seed);
+        assert_eq!(ek.to_bytes().as_slice(), pair.pk());
+        let imported = oracle::MlKem768PublicKey::try_from(ek.to_bytes().as_slice()).unwrap();
+        assert!(oracle::validate_public_key(&imported));
+        for m in [[0u8; 32], [0x61; 32], [0xff; 32]] {
+            let (ct, shared) = mlkem768_encapsulate_deterministic(ek, &m);
+            let (other_ct, other_shared) = oracle::encapsulate(&imported, m);
+            let other_shared = zeroize::Zeroizing::new(other_shared);
+            assert_eq!(ct.as_slice(), other_ct.as_slice());
+            assert_eq!(shared.as_slice(), other_shared.as_slice());
+            assert_eq!(
+                mlkem768_decapsulate(&dk, other_ct.as_slice())
+                    .unwrap()
+                    .as_slice(),
+                other_shared.as_slice()
+            );
+            assert_eq!(
+                oracle::decapsulate(pair.private_key(), &other_ct).as_slice(),
+                shared.as_slice()
+            );
+            let mut changed = ct;
+            changed[0] ^= 1;
+            let changed_ct = oracle::MlKem768Ciphertext::try_from(changed.as_slice()).unwrap();
+            let rejected = mlkem768_decapsulate(&dk, &changed).unwrap();
+            let oracle_rejected =
+                zeroize::Zeroizing::new(oracle::decapsulate(pair.private_key(), &changed_ct));
+            // FIPS 203 implicit rejection: deterministic alternate secret, no error oracle.
+            assert_ne!(rejected.as_slice(), shared.as_slice());
+            assert_eq!(rejected.as_slice(), oracle_rejected.as_slice());
+        }
+        let mut invalid = ek.to_bytes().to_vec();
+        // One non-canonical 12-bit coefficient exceeds q=3329.
+        invalid[0] = 0xff;
+        invalid[1] |= 0x0f;
+        let invalid_pk = oracle::MlKem768PublicKey::try_from(invalid.as_slice()).unwrap();
+        assert!(!oracle::validate_public_key(&invalid_pk));
+        assert!(ml_kem::EncapsulationKey768::new_from_slice(&invalid).is_err());
+    }
 }
