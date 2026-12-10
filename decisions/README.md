@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0093](ADR-0093-dalek-and-checkpoint-dependency-update.md) | Update Dalek and the pinned C2SP checkpoint implementation | Accepted | 2026-12-10 |
 | [0092](ADR-0092-maintained-oracles-and-dependency-updates.md) | Replace affected conformance oracles and update dependency paths | Accepted | 2026-12-10 |
 | [0091](ADR-0091-content-bound-private-transparency.md) | Content-bound transparency with detached private receipts | Accepted | 2026-12-10 |
 | [0090](ADR-0090-strict-standard-cose-profile.md) | Strict standard COSE and typed purpose/context | Accepted | 2026-12-10 |

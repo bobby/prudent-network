@@ -1,5 +1,8 @@
 # ADR-0010 — `prudent-admission` crate scaffold (Phase 1A.0)
 
+**Dependency follow-up:** ADR-0093 updates Dalek/C2SP dependencies and classical
+PKCS#8 verification. Prior scan results below remain historical evidence.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

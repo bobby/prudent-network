@@ -1,7 +1,7 @@
 name: Conformance
 
-# ADR-0090/0091: independent COSE and content-transparency witnesses.
-# This covers envelope and commitment formats. Full Go credential authorization and
+# ADR-0090/0091/0093: independent COSE, transparency and classical-format witnesses.
+# This covers envelopes, commitments, C2SP checkpoints and classical keyfiles. Full Go credential authorization and
 # every-vector parity remain the #74 / v1-freeze gate; do not claim them here.
 on:
   push:
@@ -9,13 +9,17 @@ on:
     paths:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
+      - "crates/prudent-admission/**"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
       - "spec/vectors/transparency/**"
+      - "spec/vectors/checkpoint/**"
+      - "spec/vectors/keyfile/**"
       - "spec/cddl/credentials/transparency-bundle.cddl"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
+      - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
       - "Cargo.toml"
@@ -25,13 +29,17 @@ on:
     paths:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
+      - "crates/prudent-admission/**"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
       - "spec/vectors/transparency/**"
+      - "spec/vectors/checkpoint/**"
+      - "spec/vectors/keyfile/**"
       - "spec/cddl/credentials/transparency-bundle.cddl"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
+      - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
       - "Cargo.toml"
@@ -68,6 +76,15 @@ jobs:
         run: cargo test -p prudent-conformance --test kat_oracle
       - name: Rust verifies content commitments and detached bundle corpus
         run: cargo test -p prudent-core --all-features --test transparency_commitment
+      - name: Production checkpoint pinning and strict C2SP profile
+        run: cargo test -p prudent-admission --test checkpoint_standard_profile
+      - name: Production keyfiles accept independent Go PKCS8 witnesses
+        run: cargo test -p prudent-core identity::keyfile
+      - name: Independent Go standard-note and PKCS8 oracles
+        working-directory: dev/format-oracle
+        run: |
+          go run -mod=readonly . check-checkpoints ../../spec/vectors/checkpoint
+          go run -mod=readonly . check-keyfiles ../../spec/vectors/keyfile
       - name: Upstream Rekor verifies both independent anchor formats
         working-directory: dev/rekor-oracle
         run: go run -mod=readonly . ../../spec/vectors/transparency
@@ -95,5 +112,11 @@ jobs:
       - name: Go fixture regeneration is deterministic
         working-directory: crates/reference-impl-go
         run: go run ./cmd/cose-fixtures
+      - name: Classical format witness regeneration is deterministic
+        run: |
+          cargo run -p prudent-admission --example gen-checkpoint-witness
+          cargo run -p prudent-core --example gen-keyfile-witness
+          go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
+          go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
       - name: Locked reciprocal bytes are unchanged
-        run: git diff --exit-code -- spec/vectors/cose/interop spec/vectors/transparency
+        run: git diff --exit-code -- spec/vectors/cose/interop spec/vectors/transparency spec/vectors/checkpoint spec/vectors/keyfile

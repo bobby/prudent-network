@@ -605,31 +605,15 @@ mod tests {
         assert_eq!(client.expected_origin(), "rekor.example.com/log-1");
     }
 
-    /// Deterministic ed25519 vkey/skey pair for round-trip tests —
-    /// duplicated from `proof.rs` tests so each module's test surface
-    /// is self-contained. See the comment in `proof.rs::tests` for
-    /// why we hand-build the C2SP strings instead of using
-    /// `signed_note::generate_key` (rand_core 0.6 vs. 0.10).
-    fn deterministic_signed_note_key(origin: &str, seed: u8) -> (String, String) {
-        const ALG_ED25519: u8 = 1;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use base64::Engine;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let pubkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.verifying_key().to_bytes())
-            .collect();
-        let privkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.to_bytes())
-            .collect();
-        let id = signed_note::key_id(origin, &pubkey);
-        let skey = format!(
-            "PRIVATE+KEY+{}+{:08x}+{}",
-            origin,
-            id,
-            BASE64.encode(&privkey)
-        );
-        let vkey = signed_note::new_ed25519_verifier_key(origin, &signing_key.verifying_key());
-        (skey, vkey)
+    /// Dedicated deterministic log fixture key; no internal RNG or private-key string.
+    fn deterministic_signed_note_key(
+        origin: &str,
+        seed: u8,
+    ) -> (signed_note::Ed25519NoteSigner, String) {
+        let name = signed_note::KeyName::new(origin.to_owned()).expect("valid fixture name");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let vkey = signed_note::new_encoded_ed25519_verifier_key(&name, &key.verifying_key());
+        (signed_note::Ed25519NoteSigner::new(name, key), vkey)
     }
 
     /// Build a signed checkpoint note for `origin / tree_size /
@@ -641,8 +625,7 @@ mod tests {
     ) -> (Vec<u8>, String) {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine;
-        let (skey, vkey) = deterministic_signed_note_key(origin, 0x11);
-        let signer = signed_note::StandardSigner::new(&skey).expect("signer parses");
+        let (signer, vkey) = deterministic_signed_note_key(origin, 0x11);
         let body = format!("{origin}\n{tree_size}\n{}\n", BASE64.encode(root_hash));
         let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("note new");
         note.add_sigs(&[&signer]).expect("sign note");

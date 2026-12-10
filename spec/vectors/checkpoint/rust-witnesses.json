@@ -1,0 +1,26 @@
+[
+  {
+    "expected_origin": "checkpoints.example/log",
+    "log_id": "705f4d4dca0ef71da9d86702352b32bdd4f0cc8b8b0dc738e0fce61fb7ea3229",
+    "name": "single-base64-plus-key",
+    "note": "checkpoints.example/log\n7\nQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M=\n\n— checkpoints.example/key cF9NTelxronLSjaGrhwPeZV1lXRjTuMkL97eLFqm3UJUpD182x9rfmR1MRU81wsCHKzokuEwpRNvPkYvucSg5/sEwA8=\n",
+    "root_hash": "4343434343434343434343434343434343434343434343434343434343434343",
+    "tree_size": 7,
+    "verifier_key": "checkpoints.example/key+705f4d4d+AROY9ixtGkV8UbpqS189vS9p/KkyFiGNyJl+QWvRfZPK",
+    "want_checkpoint": true,
+    "want_go_note": true,
+    "want_pin": true
+  },
+  {
+    "expected_origin": "checkpoints.example/log",
+    "log_id": "705f4d4dca0ef71da9d86702352b32bdd4f0cc8b8b0dc738e0fce61fb7ea3229",
+    "name": "opaque-signed-extensions",
+    "note": "checkpoints.example/log\n7\nQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0M=\nTimestamp: 999999999999999999\nignored=true\n\n— checkpoints.example/key cF9NTeymRVUiBiYlBjusJUV/EvvsZo4IZ9I5Qeu0GFNQIGiqxn8bx6IoABb7tPq75jUQ9edg60RkaO5BeP4QMILusQw=\n",
+    "root_hash": "4343434343434343434343434343434343434343434343434343434343434343",
+    "tree_size": 7,
+    "verifier_key": "checkpoints.example/key+705f4d4d+AROY9ixtGkV8UbpqS189vS9p/KkyFiGNyJl+QWvRfZPK",
+    "want_checkpoint": true,
+    "want_go_note": true,
+    "want_pin": true
+  }
+]

@@ -32,20 +32,11 @@ fn request_for(byte: u8, log: [u8; 32]) -> AnchorRequest {
     AnchorRequest::prepare(&binding, AnchorEntropy::new([byte.wrapping_add(1); 32]))
         .expect("request")
 }
-fn note_key(origin: &str) -> (String, String) {
-    let sk = ed25519_dalek::SigningKey::from_bytes(&[0xe1; 32]);
-    let mut pk = vec![1];
-    pk.extend_from_slice(&sk.verifying_key().to_bytes());
-    let mut secret = vec![1];
-    secret.extend_from_slice(&sk.to_bytes());
-    (
-        format!(
-            "PRIVATE+KEY+{origin}+{:08x}+{}",
-            signed_note::key_id(origin, &pk),
-            STANDARD.encode(secret)
-        ),
-        signed_note::new_ed25519_verifier_key(origin, &sk.verifying_key()),
-    )
+fn note_key(origin: &str) -> (signed_note::Ed25519NoteSigner, String) {
+    let name = signed_note::KeyName::new(origin.to_owned()).expect("fixture name");
+    let key = ed25519_dalek::SigningKey::from_bytes(&[0xe1; 32]);
+    let vk = signed_note::new_encoded_ed25519_verifier_key(&name, &key.verifying_key());
+    (signed_note::Ed25519NoteSigner::new(name, key), vk)
 }
 fn pinned_request(byte: u8) -> AnchorRequest {
     let (_, vk) = note_key("rekor.example/log");
@@ -53,9 +44,8 @@ fn pinned_request(byte: u8) -> AnchorRequest {
     request_for(byte, pin.id().0)
 }
 fn response(request: &AnchorRequest, origin: &str) -> (PinnedContentLog, serde_json::Value) {
-    let (sk, vk) = note_key(origin);
+    let (signer, vk) = note_key(origin);
     let pin = PinnedContentLog::new(origin.into(), vk).expect("pin");
-    let signer = signed_note::StandardSigner::new(&sk).expect("signer");
     let root = request.leaf_hash();
     let text = format!("{origin}\n1\n{}\n", STANDARD.encode(root));
     let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("note");
@@ -307,7 +297,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     };
     let now = 1_750_000_000_000;
     let origin = "rekor.example/log";
-    let (note_sk, note_vk) = note_key(origin);
+    let (note_signer, note_vk) = note_key(origin);
     let pin = PinnedContentLog::new(origin.into(), note_vk).expect("pin");
     let log_id = pin.id();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
@@ -342,7 +332,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         hash.update([0]);
         hash.update(&canonical);
         let root = hash.finalize();
-        let signer = signed_note::StandardSigner::new(&note_sk).expect("signer");
+        let signer = note_signer;
         let text = format!("{origin}\n1\n{}\n", STANDARD.encode(root));
         let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("note");
         note.add_sigs(&[&signer]).expect("sign checkpoint");

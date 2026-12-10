@@ -7,7 +7,6 @@ use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use digest_0_10::Digest as _;
 use ed25519_dalek::{Sha512, SigningKey, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;

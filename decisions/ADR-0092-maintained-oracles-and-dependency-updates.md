@@ -1,5 +1,8 @@
 # ADR-0092 — Replace affected conformance oracles and update dependency paths
 
+**Dependency follow-up:** ADR-0093 updates Dalek/C2SP dependencies and classical
+PKCS#8 verification. Prior scan results below remain historical evidence.
+
 **Status:** Accepted
 **Date:** 2026-12-10
 **Related:** #84, #74, #81, ADR-0001, ADR-0006, ADR-0078, ADR-0089; L5, L6, L10, L12, L18, L22

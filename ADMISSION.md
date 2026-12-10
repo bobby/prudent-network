@@ -194,6 +194,20 @@ size plus one signed checkpoint does not prove append-only history. Until that
 path is implemented, the runtime rejects a receipt whose size/root differs from
 its selected cached checkpoint.
 
+**Checkpoint input profile (ADR-0093).** The current log pin uses the C2SP
+Ed25519 signature type `0x01`. The complete note is at most 16 KiB, with at most
+100 signatures, 255-byte key names, 512-byte origins, 4096-byte text/signature
+lines, and 32 extension lines; an encoded verifier key is at most 4096 bytes.
+Enforce byte/count bounds before the upstream note/checkpoint parsers allocate
+fields. Canonical decimal sizes, padded base64, fixed eight-character lowercase
+hexadecimal verifier hints, and complete framing are mandatory. Reject repeated
+(signer name, key ID) pairs even for unknown witnesses. Unknown signer pairs do
+not authenticate a note; an expected pair still requires verification using its
+full pinned key. Only the first two `+` characters delimit a verifier key;
+base64 key material can itself contain `+`. Signed extensions remain opaque and
+cannot supply the verifier's observation time. Other log signature suites and
+witness authorization require explicit profiles (#14/#79).
+
 **Issuance and retry.** Persist the same pending signed artifact, opening and
 public request across transient log failures. Never return an ordinary logged
 credential before its validated receipt is available. Validate requests before

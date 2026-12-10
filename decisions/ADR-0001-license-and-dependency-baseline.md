@@ -1,5 +1,8 @@
 # ADR-0001 — License and Dependency Baseline
 
+**Dependency follow-up:** ADR-0093 updates Dalek/C2SP dependencies and classical
+PKCS#8 verification. Prior scan results below remain historical evidence.
+
 **Oracle amendment:** ADR-0092 replaces the PQClean conformance dependencies
 with pinned libcrux dev-dependencies. The remaining decisions here stand.
 

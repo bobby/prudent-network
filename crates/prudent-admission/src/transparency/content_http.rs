@@ -3,6 +3,9 @@
 use super::content::{
     verify_content_inclusion, ContentLogError, ContentLogSubmitter, SubmitFuture,
 };
+use super::proof::{
+    checkpoint_verifier, MAX_CHECKPOINT_ORIGIN_BYTES, MAX_CHECKPOINT_VERIFIER_KEY_BYTES,
+};
 use super::{verify_signed_checkpoint, LogId, STHCache};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::StreamExt as _;
@@ -21,8 +24,6 @@ use url::Url;
 pub const MAX_CONTENT_RESPONSE_BYTES: usize = 64 * 1024;
 pub const CONTENT_TIMEOUT_SECS: u64 = 30;
 const MAX_NOTE_BYTES: usize = 16 * 1024;
-const MAX_ORIGIN_BYTES: usize = 512;
-const MAX_VERIFIER_KEY_BYTES: usize = 4096;
 /// Current stable private-log profile uses Ed25519 C2SP checkpoint notes.
 /// The full key ID is derived from the validated note verifier, not selected
 /// from server fields. Other checkpoint suites require an explicit profile.
@@ -35,24 +36,20 @@ pub struct PinnedContentLog {
 impl PinnedContentLog {
     pub fn new(origin: String, verifier_key: String) -> Result<Self, ContentLogError> {
         if origin.is_empty()
-            || origin.len() > MAX_ORIGIN_BYTES
+            || origin.len() > MAX_CHECKPOINT_ORIGIN_BYTES
             || origin.contains(['\r', '\n'])
-            || verifier_key.len() > MAX_VERIFIER_KEY_BYTES
+            || verifier_key.len() > MAX_CHECKPOINT_VERIFIER_KEY_BYTES
         {
             return Err(ContentLogError::Response("log configuration bounds"));
         }
-        signed_note::StandardVerifier::new(&verifier_key)
+        checkpoint_verifier(&verifier_key)
             .map_err(|_| ContentLogError::Response("invalid pinned C2SP verifier"))?;
-        let mut parts = verifier_key.rsplitn(3, '+');
-        let raw = parts
-            .next()
-            .ok_or(ContentLogError::Response("missing verifier key"))?;
-        let _hint = parts
-            .next()
-            .ok_or(ContentLogError::Response("missing verifier hint"))?;
-        let name = parts
-            .next()
+        let (name, rest) = verifier_key
+            .split_once('+')
             .ok_or(ContentLogError::Response("missing verifier name"))?;
+        let (_hint, raw) = rest
+            .split_once('+')
+            .ok_or(ContentLogError::Response("missing verifier key"))?;
         let key = STANDARD
             .decode(raw)
             .map_err(|_| ContentLogError::Response("verifier base64"))?;
