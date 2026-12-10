@@ -9,8 +9,6 @@ use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::crypto::primitives::verify_ed25519;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use subtle::ConstantTimeEq;
 
@@ -29,7 +27,7 @@ use super::types::{
 /// protocol that signs an unrelated structure under the same Ed25519
 /// key (RAC Message 3, Member VC, peer handshake — the Ed25519 key is
 /// reused across the L15-bound four-key identity).
-pub const POP_DOMAIN_TAG: &[u8] = b"prudent-oid4vci-pop-v1\0";
+pub const POP_PAYLOAD_TAG: &[u8] = b"prudent-oid4vci-pop-v1\0";
 
 /// Default pre-authorized-code TTL: 10 minutes.
 pub const DEFAULT_PRE_AUTH_CODE_TTL_MS: u64 = 10 * 60 * 1000;
@@ -322,15 +320,19 @@ impl OID4VCIIssuer {
             .decode(&req.proof.cose_sign1)
             .map_err(|e| OID4VCIError::ProofBase64(e.to_string()))?;
         let proof_env = Ed25519Envelope::decode(&proof_bytes)?;
-        let expected_payload = expected_proof_payload(&token_entry.c_nonce, &self.issuer_did);
-        if proof_env.payload != expected_payload {
+        let expected_payload = expected_proof_payload(&token_entry.c_nonce, &self.issuer_did)?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(
+            proof_env.payload.as_slice(),
+            expected_payload.as_slice(),
+        )) {
             return Err(OID4VCIError::ProofPayloadMismatch);
         }
         // The proof envelope is signed by the member's Ed25519 key
         // (the one inside `subject_keys`). Verify against that.
         let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(&subject_keys.ed25519)
             .map_err(|_| OID4VCIError::SubjectKeysDecode("ed25519 not on curve"))?;
-        verify_ed25519(&ed_pk, &proof_env.payload, &proof_env.signature)
+        proof_env
+            .verify(prudent_core::codec::CosePurpose::Oid4vciProof, &ed_pk)
             .map_err(|_| OID4VCIError::ProofSignatureFailed)?;
         // Every validation passed. NOW consume the access token
         // atomically. If `take` returns `None` here, a concurrent
@@ -356,16 +358,16 @@ impl OID4VCIIssuer {
             transparency_proof: inclusion,
         };
         let payload = final_vc.encode_payload();
-        // ADR-0033: hybrid signature is over the domain-separated
-        // signing input, not the bare payload. The verifier (and the
-        // conformance tests) call `member_vc_signing_input` on the
-        // envelope's payload to recompute the input on the verify side.
-        let signing_input = prudent_core::credentials::member_vc_signing_input(&payload);
-        let signature = sign_hybrid_44(
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
+        let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::MemberVc,
             &self.site_secret.ed25519,
             &self.site_secret.mldsa,
-            &signing_input,
-        );
+        )?
+        .signature;
         let envelope = HybridEnvelope44 { payload, signature };
         // Build response.
         let envelope_bytes = envelope.encode()?;
@@ -401,42 +403,36 @@ impl OID4VCIIssuer {
 /// Encoding (binary, sign-then-verify input):
 ///
 /// ```text
-///   POP_DOMAIN_TAG
+///   POP_PAYLOAD_TAG
 ///     ‖ 4-byte-be-len(c_nonce_utf8) ‖ c_nonce_utf8
 ///     ‖ 4-byte-be-len(issuer_did_utf8) ‖ issuer_did_utf8
 /// ```
 ///
-/// Why a structured payload rather than a bare `SHA-256(…)` digest:
-///
-/// - **Domain separation.** [`POP_DOMAIN_TAG`] is hashed-in so the
-///   Ed25519 signature cannot collide with any other Prudent protocol
-///   that signs under the same member key (the Ed25519 key is shared
-///   across Member VC / RAC / peer handshake via the L15 four-key
-///   binding).
-/// - **Length prefixes.** `c_nonce` and `issuer_did` are both
-///   variable-length; without explicit lengths, an adversary
-///   controlling either input can shift the boundary. With 4-byte
-///   big-endian prefixes the structure is unambiguous.
-/// - **Real COSE_Sign1.** The `proof_type` is
-///   `cose_sign1_admission_vc` — Ed25519 inside [`Ed25519Envelope`]
-///   signs the payload bytes directly (no separate hash step), so
-///   the payload IS the structured input rather than a digest of it.
-fn expected_proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Vec<u8> {
+/// The binary payload frames the bounded nonce and expected issuer DID with
+/// lengths. The signature authenticates the RFC COSE structure with the
+/// `Oid4vciProof` purpose; the payload tag is additional framing only.
+fn expected_proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Result<Vec<u8>, OID4VCIError> {
+    if c_nonce.len() > super::types::MAX_OID4VCI_TOKEN_STRING_BYTES {
+        return Err(OID4VCIError::ProofInputTooLarge {
+            actual: c_nonce.len(),
+            limit: super::types::MAX_OID4VCI_TOKEN_STRING_BYTES,
+        });
+    }
     let c_nonce_bytes = c_nonce.as_bytes();
     let issuer_bytes = issuer_did.as_str().as_bytes();
-    let mut buf =
-        Vec::with_capacity(POP_DOMAIN_TAG.len() + 4 + c_nonce_bytes.len() + 4 + issuer_bytes.len());
-    buf.extend_from_slice(POP_DOMAIN_TAG);
+    let mut buf = Vec::with_capacity(
+        POP_PAYLOAD_TAG.len() + 4 + c_nonce_bytes.len() + 4 + issuer_bytes.len(),
+    );
+    buf.extend_from_slice(POP_PAYLOAD_TAG);
     buf.extend_from_slice(&(c_nonce_bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(c_nonce_bytes);
     buf.extend_from_slice(&(issuer_bytes.len() as u32).to_be_bytes());
     buf.extend_from_slice(issuer_bytes);
-    buf
+    Ok(buf)
 }
 
-/// Decode a proof-of-possession envelope from the wire — exposed
-/// `pub` so tests + the HTTP wrapper can hand-build proofs.
-pub fn proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Vec<u8> {
+/// Construct the bounded proof payload for wallets and the HTTP wrapper.
+pub fn proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Result<Vec<u8>, OID4VCIError> {
     expected_proof_payload(c_nonce, issuer_did)
 }
 
@@ -446,20 +442,17 @@ pub fn build_proof(
     c_nonce: &str,
     issuer_did: &DidUri,
     member_ed25519_sk: &ed25519_dalek::SigningKey,
-) -> ProofOfPossession {
-    use ed25519_dalek::Signer;
-    let payload = expected_proof_payload(c_nonce, issuer_did);
-    let sig_bytes = member_ed25519_sk.sign(&payload).to_bytes();
-    let mut sig = [0u8; 64];
-    sig.copy_from_slice(&sig_bytes);
-    let env = Ed25519Envelope {
+) -> Result<ProofOfPossession, OID4VCIError> {
+    let payload = expected_proof_payload(c_nonce, issuer_did)?;
+    let env = Ed25519Envelope::sign(
         payload,
-        signature: sig,
-    };
-    ProofOfPossession {
+        prudent_core::codec::CosePurpose::Oid4vciProof,
+        member_ed25519_sk,
+    )?;
+    Ok(ProofOfPossession {
         proof_type: "cose_sign1_admission_vc".into(),
-        cose_sign1: B64URL.encode(env.encode().expect("envelope encodes")),
-    }
+        cose_sign1: B64URL.encode(env.encode()?),
+    })
 }
 
 #[cfg(test)]
@@ -509,8 +502,8 @@ mod tests {
     fn proof_payload_helper_matches_internal() {
         let did = DidUri::new("did:web:p.example").unwrap();
         let nonce = "test-nonce-abc";
-        let public = proof_payload(nonce, &did);
-        let internal = expected_proof_payload(nonce, &did);
+        let public = proof_payload(nonce, &did).expect("build test artifact");
+        let internal = expected_proof_payload(nonce, &did).expect("proof payload");
         assert_eq!(public, internal);
     }
 

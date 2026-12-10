@@ -33,7 +33,6 @@ use std::sync::Arc;
 
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
-use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::disaster::{
     verify_officer_quorum, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet, EntryType,
     IssuanceTarget, OfficerSig,
@@ -99,9 +98,9 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                 entry_type: EntryType::RoundOpen,
                 payload: vec![],
             };
-            let envelope = sign_entry_envelope(&entry, &secrets);
-            (entry, envelope)
-        });
+            let envelope = sign_entry_envelope(&entry, &secrets)?;
+            Ok((entry, envelope))
+        })?;
         Ok(seq)
     }
 
@@ -170,9 +169,9 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                 entry_type: EntryType::Issuance,
                 payload: payload.clone(),
             };
-            let envelope = sign_entry_envelope(&entry, &secrets);
-            (entry, envelope)
-        });
+            let envelope = sign_entry_envelope(&entry, &secrets)?;
+            Ok((entry, envelope))
+        })?;
         Ok((authorization, seq))
     }
 
@@ -200,22 +199,22 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                 entry_type: EntryType::RoundClose,
                 payload: vec![],
             };
-            let envelope = sign_entry_envelope(&entry, &secrets);
-            (entry, envelope)
-        });
+            let envelope = sign_entry_envelope(&entry, &secrets)?;
+            Ok((entry, envelope))
+        })?;
         Ok(seq)
     }
 }
 
-/// Sign a [`DisasterLogEntry`] under the Site root Ed25519 key
-/// against its domain-separated [`DisasterLogEntry::signing_input`]
-/// (see `DISASTER_LOG_ENTRY_DOMAIN_TAG`).
+/// Use the strict RFC COSE signing/verification API with the operation-selected
+/// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 fn sign_entry_envelope(
     entry: &DisasterLogEntry,
     site_secrets: &prudent_core::identity::SecretKeyBundle,
-) -> Ed25519Envelope {
-    let payload = entry.encode_payload();
-    let signing_input = entry.signing_input();
-    let signature = sign_ed25519(&site_secrets.ed25519, &signing_input);
-    Ed25519Envelope { payload, signature }
+) -> Result<Ed25519Envelope, prudent_core::disaster::DisasterError> {
+    Ok(Ed25519Envelope::sign(
+        entry.encode_payload(),
+        prudent_core::codec::CosePurpose::DisasterLogEntry,
+        &site_secrets.ed25519,
+    )?)
 }

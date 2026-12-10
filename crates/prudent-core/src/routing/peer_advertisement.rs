@@ -7,10 +7,8 @@
 //! view of the peer's position and use it for greedy-routing
 //! decisions.
 //!
-//! L25 day-one: the hybrid signature is over the canonical
-//! [`peer_advertisement_signing_input`] digest. The node's hybrid
-//! key signs many other artifacts (MemberVC, X-Site TC, etc.); the
-//! per-artifact tag prevents cross-protocol signature replay.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -22,7 +20,6 @@ use super::root_announcement::{decode_keyset_field_named, keyset_to_map};
 use super::tree_coordinate::TreeCoordinate;
 use crate::address::{AddressError, Ipv6Address, Ipv6Prefix};
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bool, extract_bytes16, extract_bytes32, extract_protocol_version,
     extract_string_capped, extract_u64, insert_bytes, CredentialError, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -36,9 +33,6 @@ use crate::identity::KeySetBytes;
 /// + a hybrid keyset.
 pub const MAX_PEER_ADVERTISEMENT_PAYLOAD: usize = 32 * 1024;
 
-/// L25 domain-separation tag for [`PeerAdvertisement`] signing (ADR-0041).
-pub const PEER_ADVERTISEMENT_DOMAIN_TAG: &[u8] = b"prudent-peer-advertisement-v1\0";
-
 /// L7 cap on `federated_prefixes` (M5, scoped federation adverts). A node
 /// federates to a handful of peer networks at most; a longer list is an
 /// adversarial signal, bounded at decode time. Each entry carries 17 bytes of
@@ -46,12 +40,6 @@ pub const PEER_ADVERTISEMENT_DOMAIN_TAG: &[u8] = b"prudent-peer-advertisement-v1
 /// `{"prefix": bstr .size 16, "prefix_len": uint}` (~37 wire bytes), so 16
 /// entries stay well inside [`MAX_PEER_ADVERTISEMENT_PAYLOAD`].
 pub const MAX_FEDERATED_PREFIXES: usize = 16;
-
-/// Compute the canonical 32-byte SHA-256 digest the node's hybrid key
-/// signs for a [`PeerAdvertisement`] per ADR-0041.
-pub fn peer_advertisement_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(PEER_ADVERTISEMENT_DOMAIN_TAG, canonical_payload)
-}
 
 /// `PeerAdvertisement` per `MESH_ROUTING.md §3.3`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -393,17 +381,16 @@ mod tests {
     }
 
     #[test]
-    fn gateway_flag_changes_signing_digest() {
+    fn gateway_flag_changes_authenticated_payload() {
         // ADR-0077 / L25: the flag is inside the signing input, so a
         // gateway claim cannot be stripped or forged off a legitimately
-        // signed advert — flipping it changes the digest the hybrid
-        // signature covers.
+        // signed advert — flipping it changes the payload authenticated by both COSE signatures.
         let mut off = sample();
         off.is_gateway = false;
         let mut on = sample();
         on.is_gateway = true;
-        let d_off = peer_advertisement_signing_input(&off.encode_payload());
-        let d_on = peer_advertisement_signing_input(&on.encode_payload());
+        let d_off = off.encode_payload();
+        let d_on = on.encode_payload();
         assert_ne!(d_off, d_on);
     }
 
@@ -533,15 +520,15 @@ mod tests {
     }
 
     #[test]
-    fn federated_prefixes_change_signing_digest() {
+    fn federated_prefixes_change_authenticated_payload() {
         // L25: the prefixes are inside the signing input, so a federation claim
         // cannot be stripped or forged off a legitimately-signed advert.
         let mut without = sample();
         without.federated_prefixes = Vec::new();
         let mut with = sample();
         with.federated_prefixes = sample_prefixes();
-        let d0 = peer_advertisement_signing_input(&without.encode_payload());
-        let d1 = peer_advertisement_signing_input(&with.encode_payload());
+        let d0 = without.encode_payload();
+        let d1 = with.encode_payload();
         assert_ne!(d0, d1);
     }
 
@@ -569,20 +556,5 @@ mod tests {
         let bytes = pa.encode_payload();
         let err = PeerAdvertisement::decode_payload(&bytes).expect_err("must reject");
         assert!(matches!(err, RoutingWireError::TreePathTooDeep { .. }));
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        use crate::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x77; 32]);
-        let payload = sample().encode_payload();
-        let digest = peer_advertisement_signing_input(&payload);
-        let bare_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let domain_sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &bare_sig).is_err());
-        assert!(verify_hybrid_44(&ks.ed25519, &ks.mldsa, &payload, &domain_sig).is_err());
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }

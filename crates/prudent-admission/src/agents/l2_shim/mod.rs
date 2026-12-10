@@ -20,15 +20,8 @@
 //!
 //! # Disciplines
 //!
-//! - **L25:** every control frame is signed over its
-//!   `*_signing_input` domain-separated digest (never the raw payload),
-//!   via the shared helpers in `prudent_core::l2`.
-//! - **L26:** all randomness is the caller's `rng`; the wall clock is
-//!   `AgentState::now_ms`. No `getrandom` / `SystemTime::now` inside.
-//! - **L10:** DEKs and derived keys are `Zeroizing`.
-//! - **L11:** every skip / suppression / teardown is a discriminated,
-//!   counted output field.
-//! - **L7:** the member set is capped at `MAX_MEMBERS_PER_STATE`.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 pub mod crypto;
 pub mod epoch;
@@ -43,13 +36,10 @@ use ::rand_core::Rng as RngTrait;
 use zeroize::Zeroizing;
 
 use prudent_core::capability::Scope;
-use prudent_core::crypto::hybrid::{sign_hybrid_44, HybridSignature44};
 use prudent_core::crypto::hybrid_kem::{hybrid_public_key, KEY_MATERIAL_LEN, PUBLIC_KEY_LEN};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, pairwise_init_signing_input,
-    pairwise_resp_signing_input, BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit,
-    PairwiseResp,
+    BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit, PairwiseResp,
 };
 
 use super::common::{Agent, AgentError, AgentState, MAX_MEMBERS_PER_STATE};
@@ -286,12 +276,10 @@ impl L2ShimAgent {
             boot_nonce,
             issued_at_ms: now_ms,
         };
-        let payload = msg.encode_payload();
-        let digest = boot_nonce_signing_input(&payload);
-        let sig = sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, &digest);
-        msg.encode_to_envelope(sig)
-            .encode()
-            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+        self.sign_l2(
+            msg.encode_payload(),
+            prudent_core::codec::CosePurpose::L2BootNonce,
+        )
     }
 
     /// Build + sign one epoch envelope for `recipient`.
@@ -324,12 +312,10 @@ impl L2ShimAgent {
             aead_nonce,
             issued_at_ms: now_ms,
         };
-        let payload = msg.encode_payload();
-        let digest = group_epoch_signing_input(&payload);
-        let sig = sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, &digest);
-        msg.encode_to_envelope(sig)
-            .encode()
-            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+        self.sign_l2(
+            msg.encode_payload(),
+            prudent_core::codec::CosePurpose::L2GroupEpoch,
+        )
     }
 
     /// Core tick logic (testable without the `Agent` trait's error
@@ -444,11 +430,22 @@ impl L2ShimAgent {
         Ok(out)
     }
 
-    /// Sign an L2 control-frame digest with this node's hybrid pair.
-    /// The `digest` MUST already be the L25 domain-separated signing
-    /// input for the specific frame type (never the raw payload).
-    fn sign_l2(&self, digest: &[u8; 32]) -> HybridSignature44 {
-        sign_hybrid_44(&self.signing.ed25519, &self.signing.mldsa, digest)
+    /// Sign and encode a typed L2 control operation with its expected purpose.
+    fn sign_l2(
+        &self,
+        payload: Vec<u8>,
+        purpose: prudent_core::codec::CosePurpose,
+    ) -> Result<Vec<u8>, L2ShimError> {
+        let envelope = prudent_core::codec::cose::HybridEnvelope44::sign(
+            payload,
+            purpose,
+            &self.signing.ed25519,
+            &self.signing.mldsa,
+        )
+        .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(e.to_string())))?;
+        envelope
+            .encode()
+            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(e.to_string())))
     }
 
     /// Frame-driven pairwise establishment — **initiator** side. Begin an
@@ -479,11 +476,10 @@ impl L2ShimAgent {
                 init_id,
             )
         };
-        let digest = pairwise_init_signing_input(&init.encode_payload());
-        let sig = self.sign_l2(&digest);
-        init.encode_to_envelope(sig)
-            .encode()
-            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))
+        self.sign_l2(
+            init.encode_payload(),
+            prudent_core::codec::CosePurpose::L2PairwiseInit,
+        )
     }
 
     /// Frame-driven pairwise establishment — **responder** side. Handle a
@@ -529,12 +525,10 @@ impl L2ShimAgent {
                 Err(e) => return Err(e),
             }
         };
-        let digest = pairwise_resp_signing_input(&resp.encode_payload());
-        let sig = self.sign_l2(&digest);
-        let bytes = resp
-            .encode_to_envelope(sig)
-            .encode()
-            .map_err(|e| L2ShimError::Common(AgentError::UpstreamRejected(format!("{e:?}"))))?;
+        let bytes = self.sign_l2(
+            resp.encode_payload(),
+            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+        )?;
         Ok(Some(bytes))
     }
 

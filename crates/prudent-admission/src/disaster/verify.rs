@@ -54,7 +54,6 @@
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
-use prudent_core::crypto::primitives::verify_ed25519;
 use prudent_core::disaster::{
     verify_officer_quorum, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet, EntryType,
 };
@@ -128,15 +127,10 @@ impl Verifier {
         // signature replay against any other Site-root-signed artifact.
         let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
-        let officer_set_digest =
-            prudent_core::disaster::disaster_officer_set_signing_input(&signed_officer_set.payload);
-        verify_ed25519(&ed_pk, &officer_set_digest, &signed_officer_set.signature).map_err(
-            |e| {
-                VerifierError::DisasterOfficerSetSigFailed(
-                    prudent_core::codec::cose_sign1::CoseSign1Error::Verify(e),
-                )
-            },
-        )?;
+
+        (signed_officer_set)
+            .verify(prudent_core::codec::CosePurpose::DisasterOfficerSet, &ed_pk)
+            .map_err(VerifierError::DisasterOfficerSetSigFailed)?;
         let officer_set = DisasterOfficerSet::decode_from_envelope(signed_officer_set)
             .map_err(VerifierError::DisasterQuorumFailed)?;
         if officer_set.site_did != auth.site_did {
@@ -199,19 +193,22 @@ fn decode_round_open_evidence(
     site_root_ed25519_pk: &ed25519_dalek::VerifyingKey,
     expected_round_id: [u8; 8],
 ) -> Result<DisasterLogEntry, VerifierError> {
-    // Signature verifies against the domain-separated signing input
-    // (NOT the raw envelope payload — see DisasterLogEntry::signing_input).
+    // Use the strict RFC COSE signing/verification API with the operation-selected
+    // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     let entry = DisasterLogEntry::decode_from_envelope(envelope).map_err(|_| {
         VerifierError::DisasterRoundOpenInvalid {
             reason: "round_open envelope did not decode as a DisasterLogEntry",
         }
     })?;
-    let digest = entry.signing_input();
-    verify_ed25519(site_root_ed25519_pk, &digest, &envelope.signature).map_err(|_| {
-        VerifierError::DisasterRoundOpenInvalid {
+
+    (envelope)
+        .verify(
+            prudent_core::codec::CosePurpose::DisasterLogEntry,
+            site_root_ed25519_pk,
+        )
+        .map_err(|_| VerifierError::DisasterRoundOpenInvalid {
             reason: "round_open envelope signature did not verify under trusted root",
-        }
-    })?;
+        })?;
     if entry.entry_type != EntryType::RoundOpen {
         return Err(VerifierError::DisasterRoundOpenInvalid {
             reason: "log entry is not of type round_open",

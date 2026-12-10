@@ -37,14 +37,11 @@ use prudent_conformance::{
 use prudent_core::codec::cbor::roundtrip_check;
 use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::offline_offer::offer_signing_input;
+
 use prudent_core::credentials::{
-    capability_delta_signing_input, federation_group_signing_input, member_vc_signing_input,
-    x_site_tc_signing_input, CapabilityDelta, CredentialError, DidUri, FederationGroup, MemberVC,
-    OfflineCredentialOffer, Rac, XSiteTC,
+    CapabilityDelta, CredentialError, DidUri, FederationGroup, MemberVC, OfflineCredentialOffer,
+    Rac, XSiteTC,
 };
-use prudent_core::crypto::hybrid::verify_hybrid_44;
-use prudent_core::crypto::primitives::verify_ed25519;
 use prudent_core::identity::derive_keyset_from_seed;
 
 // --- Issuer seed table (must match
@@ -109,8 +106,13 @@ fn positive_member_vc_round_trips_and_verifies() {
         // domain-separated signing input (ADR-0033).
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&vc.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        let signing_input = member_vc_signing_input(&env.payload);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::MemberVc,
+                &ed_pk,
+                &mldsa_pk,
+            )
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -126,8 +128,13 @@ fn positive_x_site_tc_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&tc.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        let signing_input = x_site_tc_signing_input(&env.payload);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::XSiteTrust,
+                &ed_pk,
+                &mldsa_pk,
+            )
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -143,8 +150,13 @@ fn positive_federation_group_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&group.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        let signing_input = federation_group_signing_input(&env.payload);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::FederationGroup,
+                &ed_pk,
+                &mldsa_pk,
+            )
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -160,8 +172,13 @@ fn positive_capability_delta_round_trips_and_verifies() {
         assert_bytes_eq(&re_payload, &env.payload, vector);
         let (ed_pk, mldsa_pk_bytes) = issuer_pubkeys_for(&delta.issuer);
         let mldsa_pk = ml_dsa_pk_from_bytes(&mldsa_pk_bytes);
-        let signing_input = capability_delta_signing_input(&env.payload);
-        verify_hybrid_44(&ed_pk, &mldsa_pk, &signing_input, &env.signature)
+
+        (env)
+            .verify(
+                prudent_core::codec::CosePurpose::CapabilityDelta,
+                &ed_pk,
+                &mldsa_pk,
+            )
             .unwrap_or_else(|e| panic!("hybrid-44 sig verify failed [{vector}]: {e:?}"));
     }
 }
@@ -175,11 +192,12 @@ fn positive_rac_round_trips_and_verifies() {
         let rac = Rac::decode_from_envelope(&env).expect("decode RAC");
         let re_payload = rac.encode_payload();
         assert_bytes_eq(&re_payload, &env.payload, vector);
-        // RAC's Ed25519 sig is over the L25 domain-separated signing
-        // input (ADR-0038) — `rac_signing_input(&payload)`.
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
         let (ed_pk, _) = issuer_pubkeys_for(&rac.issuer_did);
-        let signing_input = prudent_core::credentials::rac_signing_input(&env.payload);
-        verify_ed25519(&ed_pk, &signing_input, &env.signature)
+
+        (env)
+            .verify(prudent_core::codec::CosePurpose::Reaffirmation, &ed_pk)
             .unwrap_or_else(|e| panic!("RAC Ed25519 verify failed [{vector}]: {e:?}"));
     }
 }
@@ -194,12 +212,12 @@ fn positive_offline_offer_round_trips_and_verifies() {
             .expect("decode OfflineCredentialOffer");
         let re_payload = offer.encode_payload();
         assert_bytes_eq(&re_payload, &env.payload, vector);
-        // Offline offer signs the domain-separated digest, NOT the
-        // canonical payload — verify accordingly per
-        // `OFFLINE_OFFER_DOMAIN_TAG`.
-        let digest = offer_signing_input(&env.payload);
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
         let (ed_pk, _) = issuer_pubkeys_for(&offer.issuer_did);
-        verify_ed25519(&ed_pk, &digest, &env.signature)
+        (env)
+            .verify(prudent_core::codec::CosePurpose::OfflineOffer, &ed_pk)
             .unwrap_or_else(|e| panic!("offline-offer Ed25519 verify failed [{vector}]: {e:?}"));
     }
 }

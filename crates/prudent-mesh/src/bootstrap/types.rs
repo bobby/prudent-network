@@ -78,6 +78,8 @@ impl Default for BootstrapConfig {
 /// Discriminated errors for the bootstrap module (L11).
 #[derive(Debug, Error)]
 pub enum BootstrapError {
+    #[error("COSE signing rejected: {0}")]
+    Cose(#[from] prudent_core::codec::cose::EnvelopeError),
     /// dCBOR decode failure.
     #[error("bootstrap decode failed: {0}")]
     Decode(String),
@@ -223,30 +225,6 @@ impl BootstrapList {
 // SignedBootstrapList (ADR-0064)
 // ------------------------------------------------------------------
 
-/// L25 domain-separation tag for the hybrid signature over a
-/// [`BootstrapList`] (ADR-0064).
-///
-/// The full signing input is:
-/// `b"prudent-bootstrap-list-v1\0" ‖ len_be(payload_bytes) ‖ payload_bytes`,
-/// where `payload_bytes` is the canonical-dCBOR encoding of the
-/// `BootstrapList`. The `"v"` field inside the canonical encoding is
-/// defence-in-depth, never primary defence (L25).
-pub const BOOTSTRAP_LIST_DOMAIN_TAG: &[u8] = b"prudent-bootstrap-list-v1\0";
-
-/// Build the L25 signing input for a [`BootstrapList`] payload.
-///
-/// `payload_bytes` is the canonical-dCBOR encoding of the inner
-/// `BootstrapList`. Signer and verifier MUST call this helper rather
-/// than computing their own framing — drift between the two would break
-/// every signed list silently.
-pub fn bootstrap_list_signing_input(payload_bytes: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(BOOTSTRAP_LIST_DOMAIN_TAG.len() + 8 + payload_bytes.len());
-    buf.extend_from_slice(BOOTSTRAP_LIST_DOMAIN_TAG);
-    buf.extend_from_slice(&(payload_bytes.len() as u64).to_be_bytes());
-    buf.extend_from_slice(payload_bytes);
-    buf
-}
-
 /// Admission-layer-served signed `BootstrapList` envelope per ADR-0064.
 ///
 /// Wire layout (CDDL at `spec/cddl/bootstrap/signed-bootstrap-list.cddl`):
@@ -269,9 +247,8 @@ pub fn bootstrap_list_signing_input(payload_bytes: &[u8]) -> Vec<u8> {
 pub struct SignedBootstrapList {
     /// Format version (currently 1).
     pub version: u8,
-    /// Hybrid-signed envelope. Payload is the canonical-dCBOR encoding
-    /// of the inner [`BootstrapList`]; signature is over
-    /// [`bootstrap_list_signing_input`]`(payload)`.
+    /// Use the strict RFC COSE signing/verification API with the operation-selected
+    /// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     pub envelope: HybridEnvelope44,
     /// The signer's `MemberVC` envelope, carrying the `mesh.bootstrap`
     /// capability. Verified via the admission `Verifier::verify`

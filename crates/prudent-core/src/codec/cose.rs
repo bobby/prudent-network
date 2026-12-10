@@ -1,636 +1,304 @@
-//! COSE_Sign hybrid envelope (ADR-0005).
-//!
-//! Wraps `coset 0.4.2` with the four envelope-structural rejection
-//! rules from `PROTOCOLS §3.1`. The envelope types
-//! [`HybridEnvelope44`] / [`HybridEnvelope65`] carry the existing
-//! [`crate::crypto::hybrid::HybridSignature44`] /
-//! [`crate::crypto::hybrid::HybridSignature65`] payloads — the
-//! type-level L4 stripping defence from the crypto layer flows through
-//! unchanged into the envelope layer.
-//!
-//! # Decoder rejection rules (`PROTOCOLS §3.1`)
-//!
-//! Per the rules enumerated in `PROTOCOLS §3.1`,
-//! [`HybridEnvelope44::decode`] and [`HybridEnvelope65::decode`]
-//! reject (in order):
-//!
-//! 1. **Outer `alg` not the hybrid identifier** → [`EnvelopeError::UnknownHybridAlg`].
-//! 2. **`signatures` array length not 2** → [`EnvelopeError::WrongSignatureCount`].
-//!    This catches the envelope-level stripping attack (single-entry
-//!    `COSE_Sign`) and closes the 6th L6 case deferred from the crypto
-//!    layer.
-//! 3. **Inner-sig `alg` mismatch** (`signatures[0]` not `-8`, or
-//!    `signatures[1]` not `-48`/`-49`) → [`EnvelopeError::WrongInnerAlg`].
-//! 4. **Inner-sig wrong length** → [`EnvelopeError::WrongSigLength`].
-//! 5. **Detached payload (`payload = nil`)** → [`EnvelopeError::DetachedPayloadRejected`].
-//!    The COSE spec permits `nil` payloads for detached signatures;
-//!    Prudent's profile rejects them at the structural layer. Every
-//!    signed Prudent artifact carries its payload inline — a detached
-//!    envelope is stripping-adjacent (a relying party that ignores
-//!    `nil` and re-attaches the wrong payload trivially forges a
-//!    "valid" signature over different content).
-//!
-//! All rules fire on **structural** properties before any cryptographic
-//! verification runs. Crypto verification is performed downstream by
-//! calling [`crate::crypto::hybrid::verify_hybrid_44`] /
-//! [`crate::crypto::hybrid::verify_hybrid_65`] with the decoded
-//! envelope's `payload` and `signature` fields.
+//! Strict RFC 9052 two-signature COSE profile (PROTOCOLS §3.1 / ADR-0090).
+//! Each leg covers its own Sig_structure, including its protected algorithm
+//! header, the fixed body header, and operation-selected external AAD.
+//! Decoding uses the bounded strict CBOR parser, never a permissive COSE parser.
 
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec;
-use alloc::vec::Vec;
-
+use alloc::{string::ToString, vec, vec::Vec};
 use coset::{
-    iana, Algorithm, CborSerializable, CoseSign, CoseSignature, CoseSignatureBuilder, Header,
-    HeaderBuilder, ProtectedHeader, RegisteredLabelWithPrivate,
+    iana, CborSerializable, CoseSign, CoseSignatureBuilder, Header, HeaderBuilder, ProtectedHeader,
 };
+use dcbor::{CBORCase, CBOR};
 use thiserror::Error;
 
 use super::cbor::{validate_cose_resources, CodecError, MAX_DECODE_BYTES};
-use crate::crypto::hybrid::{HybridSigError, HybridSignature44, HybridSignature65};
-use crate::crypto::primitives::{ED25519_SIG_LEN, MLDSA44_SIG_LEN, MLDSA65_SIG_LEN};
+pub use super::cose_context::{CoseContext, CosePurpose};
+use crate::crypto::hybrid::{
+    HybridSigError, HybridSignature44, HybridSignature65, HybridVerifyError,
+};
+use crate::crypto::primitives::{
+    sign_ed25519, sign_mldsa44, sign_mldsa65, verify_ed25519, verify_mldsa44, verify_mldsa65,
+    ED25519_SIG_LEN, MLDSA44_SIG_LEN, MLDSA65_SIG_LEN,
+};
 
-// --- COSE algorithm codepoints (PROTOCOLS §3.1) -------------------------
-
-/// COSE `alg` for Ed25519 / EdDSA (IANA-assigned).
-pub const COSE_ALG_ED25519: i64 = -8;
-/// COSE `alg` for ML-DSA-44 (private-use until IANA allocation; see
-/// `PROTOCOLS §3.1` and `draft-ietf-cose-dilithium`).
+pub const COSE_ALG_ED25519: i64 = -19;
 pub const COSE_ALG_MLDSA44: i64 = -48;
-/// COSE `alg` for ML-DSA-65 (private-use until IANA allocation).
 pub const COSE_ALG_MLDSA65: i64 = -49;
-/// COSE `alg` for the Ed25519 + ML-DSA-44 hybrid (private-use; this
-/// spec). Per RFC 9053 §10 the COSE algorithm private-use range is
-/// `i < -65536`; earlier `PROTOCOLS §3.1` drafts proposed `-65010`,
-/// which sits outside that range. See ADR-0005 §"Codepoint
-/// correction" for the rationale.
-pub const COSE_ALG_HYBRID_ED25519_MLDSA44: i64 = -65537;
-/// COSE `alg` for the Ed25519 + ML-DSA-65 hybrid (private-use; this
-/// spec).
-pub const COSE_ALG_HYBRID_ED25519_MLDSA65: i64 = -65538;
+pub const COSE_CONTENT_TYPE: &str = "application/octet-stream";
+/// Reserve enough framing space for either supported signature pair.
+pub const MAX_COSE_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_COSE_ENVELOPE_BYTES: usize = MAX_COSE_PAYLOAD_BYTES + 4096;
+pub(crate) const BODY_PROTECTED: &[u8] = b"\xa1\x03\x78\x18application/octet-stream";
+pub(crate) const ED_PROTECTED: &[u8] = b"\xa1\x01\x32";
+pub(crate) const ML44_PROTECTED: &[u8] = b"\xa1\x01\x38\x2f";
+pub(crate) const ML65_PROTECTED: &[u8] = b"\xa1\x01\x38\x30";
+pub(crate) const SIGN1_PROTECTED: &[u8] = b"\xa2\x01\x32\x03\x78\x18application/octet-stream";
 
-// --- Envelope-decode error ----------------------------------------------
-
-/// Errors specific to the COSE_Sign hybrid envelope structure. These
-/// catch envelope-level malformations *before* cryptographic
-/// verification runs.
 #[derive(Debug, Error)]
 pub enum EnvelopeError {
-    /// The outer `protected.alg` was not `-65537` (44) or `-65538` (65).
-    #[error("unknown hybrid algorithm in outer protected header: {0}")]
-    UnknownHybridAlg(i64),
-
-    /// The outer `protected.alg` was missing entirely.
-    #[error("outer protected header missing `alg`")]
-    MissingOuterAlg,
-
-    /// `signatures` array did not have exactly 2 entries. **L4 / L6
-    /// case 6:** catches single-entry envelope stripping at the
-    /// structural layer, before any inner sig verifies.
-    #[error("COSE_Sign must carry exactly 2 signatures; got {0}")]
+    #[error("COSE profile rejected {0}")]
+    Profile(&'static str),
+    #[error("COSE_Sign requires exactly two signatures, got {0}")]
     WrongSignatureCount(usize),
-
-    /// Inner signature `alg` did not match the expected slot. For
-    /// hybrid-44: `signatures[0].alg` must be `-8` and
-    /// `signatures[1].alg` must be `-48`; for hybrid-65 the second
-    /// must be `-49`.
-    #[error("inner signature {index} has unexpected alg: expected {expected}, got {actual:?}")]
-    WrongInnerAlg {
-        index: usize,
-        expected: i64,
-        actual: Option<i64>,
-    },
-
-    /// An inner signature buffer had the wrong byte length for its alg.
-    #[error("inner signature {index} has wrong length: expected {expected}, got {actual}")]
+    #[error("signature {index} has {actual} bytes, expected {expected}")]
     WrongSigLength {
         index: usize,
         expected: usize,
         actual: usize,
     },
-
-    /// `COSE_Sign.payload` was `nil` (detached signature). The Prudent
-    /// profile rejects detached signatures: every signed artifact must
-    /// carry its payload inline. A relying party that re-attaches the
-    /// wrong payload to a `nil`-payload envelope would forge a "valid"
-    /// signature over different content — a stripping-adjacent attack.
-    /// Note the asymmetry from "empty payload": `Some(vec![])` is a
-    /// well-formed zero-byte payload and decodes normally.
-    #[error("COSE_Sign with detached payload (payload = nil) is rejected by the Prudent profile")]
+    #[error("detached COSE payload is not supported")]
     DetachedPayloadRejected,
-
-    /// `coset` failed to parse the bytes as a `COSE_Sign` structure.
-    /// Distinct from [`CodecError::Decode`] — that's CBOR-level; this
-    /// is COSE-level.
-    #[error("COSE_Sign structural parse failed: {0}")]
-    StructuralParse(String),
-
-    /// `coset` failed to serialise the envelope (rare).
-    #[error("COSE_Sign serialisation failed: {0}")]
-    StructuralEncode(String),
-
-    /// The hybrid-signature constructor rejected the inner bytes (e.g.,
-    /// the ML-DSA length-check fired). Carries the underlying
-    /// [`HybridSigError`] for diagnostic continuity.
-    #[error("hybrid signature construction failed: {0}")]
+    #[error("COSE serialization failed: {0}")]
+    StructuralEncode(alloc::string::String),
+    #[error("invalid {algorithm} public key ({actual} bytes, expected {expected})")]
+    KeyDecode {
+        algorithm: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    #[error(transparent)]
     HybridSig(#[from] HybridSigError),
-
-    /// A CBOR-level failure wrapping a [`CodecError`] — used by the
-    /// canonicality check on the input bytes.
-    #[error("CBOR layer rejected envelope bytes: {0}")]
+    #[error(transparent)]
+    Verify(#[from] HybridVerifyError),
+    #[error(transparent)]
     Cbor(#[from] CodecError),
 }
 
-// --- Hybrid envelopes ---------------------------------------------------
-
-/// COSE_Sign envelope carrying a [`HybridSignature44`] payload.
-///
-/// **L4 enforcement at two layers.** The inner [`HybridSignature44`]
-/// is itself a two-non-optional-fields struct (single-entry crypto-
-/// layer construction is a compile error). The envelope layer
-/// additionally enforces:
-///
-/// - Outer `alg = -65537` (set by the constructor, verified by the
-///   decoder).
-/// - `signatures` array has exactly 2 entries (envelope-level L6
-///   case 6).
-/// - `signatures[0].alg = -8` (Ed25519), `signatures[1].alg = -48` (ML-DSA-44).
-/// - `payload` is always inline (`Some` at COSE level). Detached
-///   signatures (COSE `payload = nil`) are rejected at decode time
-///   with [`EnvelopeError::DetachedPayloadRejected`]. An empty
-///   payload — `Vec::new()` — is still well-formed and encodes as
-///   `Some(bstr "")` on the wire.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HybridEnvelope44 {
-    /// Bytes being signed. dCBOR-encoded credential or wire artifact.
-    /// Always inline at the COSE layer; detached envelopes are
-    /// rejected at decode (see [`EnvelopeError::DetachedPayloadRejected`]).
-    /// `Vec::new()` is permitted and represents a zero-byte payload.
-    pub payload: Vec<u8>,
-    /// The hybrid signature pair. Type-enforced two-entry shape from
-    /// the crypto layer.
-    pub signature: HybridSignature44,
-}
-
-impl HybridEnvelope44 {
-    /// Encode to dCBOR-canonical COSE_Sign bytes. See module docs for
-    /// the encode-time canonicality caveat (Phase 0.G will close the
-    /// gap via locked vectors + cross-impl byte-equality).
-    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeError> {
-        let cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &self.payload,
-            COSE_ALG_ED25519,
-            &self.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &self.signature.mldsa,
-        );
-        cose_sign
-            .to_vec()
-            .map_err(|e| EnvelopeError::StructuralEncode(e.to_string()))
-    }
-
-    /// Decode from COSE_Sign bytes. Applies the four structural
-    /// rejection rules from `PROTOCOLS §3.1` before returning.
-    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
-        decode_envelope(
-            bytes,
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            COSE_ALG_MLDSA44,
-            MLDSA44_SIG_LEN,
-            |payload, ed_sig, ml_sig| {
-                let signature = HybridSignature44::new(ed_sig, ml_sig)?;
-                Ok(Self { payload, signature })
-            },
-        )
-    }
-}
-
-/// COSE_Sign envelope carrying a [`HybridSignature65`] payload. Used
-/// for Site root signatures per `ADMISSION §5.1` (Level 3 long-
-/// validity credentials).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HybridEnvelope65 {
-    pub payload: Vec<u8>,
-    pub signature: HybridSignature65,
-}
-
-impl HybridEnvelope65 {
-    pub fn encode(&self) -> Result<Vec<u8>, EnvelopeError> {
-        let cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA65,
-            &self.payload,
-            COSE_ALG_ED25519,
-            &self.signature.ed25519,
-            COSE_ALG_MLDSA65,
-            &self.signature.mldsa,
-        );
-        cose_sign
-            .to_vec()
-            .map_err(|e| EnvelopeError::StructuralEncode(e.to_string()))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, EnvelopeError> {
-        decode_envelope(
-            bytes,
-            COSE_ALG_HYBRID_ED25519_MLDSA65,
-            COSE_ALG_MLDSA65,
-            MLDSA65_SIG_LEN,
-            |payload, ed_sig, ml_sig| {
-                let signature = HybridSignature65::new(ed_sig, ml_sig)?;
-                Ok(Self { payload, signature })
-            },
-        )
-    }
-}
-
-// --- Shared encode/decode plumbing --------------------------------------
-
-/// Build a [`CoseSign`] from raw byte components — used by the
-/// vector generator (`crates/prudent-core/examples/gen-cose-vectors.rs`)
-/// to produce both well-formed positive vectors and the deliberately-
-/// malformed negative vectors. **Not** part of the stable public API;
-/// the doc-hidden `pub` surface is the standard pattern for "exposed
-/// for our test binaries" in the Rust ecosystem.
-#[doc(hidden)]
-pub fn build_cose_sign_for_tests(
-    outer_alg: i64,
-    payload: &[u8],
-    ed_alg: i64,
-    ed_sig: &[u8],
-    ml_alg: i64,
-    ml_sig: &[u8],
-) -> CoseSign {
-    build_cose_sign(outer_alg, payload, ed_alg, ed_sig, ml_alg, ml_sig)
-}
-
-fn build_cose_sign(
-    outer_alg: i64,
-    payload: &[u8],
-    ed_alg: i64,
-    ed_sig: &[u8],
-    ml_alg: i64,
-    ml_sig: &[u8],
-) -> CoseSign {
-    let protected = ProtectedHeader {
-        header: HeaderBuilder::new()
-            .algorithm_label(alg_label(outer_alg))
-            .build(),
-        original_data: None,
-    };
-    let ed_sig_entry = CoseSignatureBuilder::new()
-        .protected(
-            HeaderBuilder::new()
-                .algorithm_label(alg_label(ed_alg))
-                .build(),
-        )
-        .signature(ed_sig.to_vec())
-        .build();
-    let ml_sig_entry = CoseSignatureBuilder::new()
-        .protected(
-            HeaderBuilder::new()
-                .algorithm_label(alg_label(ml_alg))
-                .build(),
-        )
-        .signature(ml_sig.to_vec())
-        .build();
-    CoseSign {
-        protected,
-        unprotected: Header::default(),
-        payload: Some(payload.to_vec()),
-        signatures: vec![ed_sig_entry, ml_sig_entry],
-    }
-}
-
-fn decode_envelope<E>(
-    bytes: &[u8],
-    expected_outer_alg: i64,
-    expected_inner_mldsa_alg: i64,
-    expected_mldsa_len: usize,
-    construct: impl FnOnce(Vec<u8>, [u8; ED25519_SIG_LEN], Vec<u8>) -> Result<E, EnvelopeError>,
-) -> Result<E, EnvelopeError> {
-    validate_cose_resources(bytes, MAX_DECODE_BYTES, true)?;
-    // Structural parse via coset.
-    let cose_sign = CoseSign::from_slice(bytes)
-        .map_err(|e| EnvelopeError::StructuralParse(format!("{e:?}")))?;
-
-    // Rule 1: outer alg must match.
-    let outer_alg = cose_sign
-        .protected
-        .header
-        .alg
-        .as_ref()
-        .ok_or(EnvelopeError::MissingOuterAlg)?;
-    let outer_alg_int = alg_int(outer_alg).ok_or(EnvelopeError::MissingOuterAlg)?;
-    if outer_alg_int != expected_outer_alg {
-        return Err(EnvelopeError::UnknownHybridAlg(outer_alg_int));
-    }
-
-    // Rule 2: signatures must have exactly 2 entries.
-    if cose_sign.signatures.len() != 2 {
-        return Err(EnvelopeError::WrongSignatureCount(
-            cose_sign.signatures.len(),
-        ));
-    }
-
-    // Rule 3: inner algs must match the expected pair.
-    check_inner_alg(&cose_sign.signatures[0], 0, COSE_ALG_ED25519)?;
-    check_inner_alg(&cose_sign.signatures[1], 1, expected_inner_mldsa_alg)?;
-
-    // Rule 4: inner sig lengths must match.
-    let ed_sig_bytes = &cose_sign.signatures[0].signature;
-    let ml_sig_bytes = &cose_sign.signatures[1].signature;
-    if ed_sig_bytes.len() != ED25519_SIG_LEN {
-        return Err(EnvelopeError::WrongSigLength {
-            index: 0,
-            expected: ED25519_SIG_LEN,
-            actual: ed_sig_bytes.len(),
-        });
-    }
-    if ml_sig_bytes.len() != expected_mldsa_len {
-        return Err(EnvelopeError::WrongSigLength {
-            index: 1,
-            expected: expected_mldsa_len,
-            actual: ml_sig_bytes.len(),
-        });
-    }
-
-    // Rule 5: detached payload (COSE `payload = nil`) rejected. See
-    // EnvelopeError::DetachedPayloadRejected for the rationale. Note
-    // `Some(vec![])` (empty inline payload) flows through unchanged.
-    let payload = cose_sign
-        .payload
-        .ok_or(EnvelopeError::DetachedPayloadRejected)?;
-    let ed_sig_arr: [u8; ED25519_SIG_LEN] = ed_sig_bytes
-        .as_slice()
-        .try_into()
-        .expect("length-checked above");
-    construct(payload, ed_sig_arr, ml_sig_bytes.clone())
-}
-
-fn check_inner_alg(sig: &CoseSignature, index: usize, expected: i64) -> Result<(), EnvelopeError> {
-    let alg_int_opt = sig.protected.header.alg.as_ref().and_then(alg_int);
-    if alg_int_opt != Some(expected) {
-        return Err(EnvelopeError::WrongInnerAlg {
-            index,
-            expected,
-            actual: alg_int_opt,
+pub(crate) fn check_payload(payload: &[u8]) -> Result<(), CodecError> {
+    if payload.len() > MAX_COSE_PAYLOAD_BYTES {
+        return Err(CodecError::TooLarge {
+            actual: payload.len(),
+            limit: MAX_COSE_PAYLOAD_BYTES,
         });
     }
     Ok(())
 }
-
-/// Build a `coset::Algorithm` from a raw i64 codepoint. Maps to the
-/// `Assigned` variant for IANA-known algs, `PrivateUse` for the
-/// private-use range (everything else negative). Positive integers
-/// (which are not used by the algs we care about) round-trip as
-/// `Assigned` if known, otherwise PrivateUse — coset's encoder
-/// handles both.
-pub(crate) fn alg_label(alg: i64) -> RegisteredLabelWithPrivate<iana::Algorithm> {
-    // -8 is EdDSA; the rest of the hybrid algs are private-use until
-    // IANA allocates real codepoints (see PROTOCOLS §3.1).
-    match alg {
-        -8 => RegisteredLabelWithPrivate::Assigned(iana::Algorithm::EdDSA),
-        other => RegisteredLabelWithPrivate::PrivateUse(other),
+pub(crate) fn bytes<'a>(value: &'a CBOR, field: &'static str) -> Result<&'a [u8], EnvelopeError> {
+    match value.as_case() {
+        CBORCase::ByteString(value) => Ok(value.data()),
+        _ => Err(EnvelopeError::Profile(field)),
     }
 }
-
-/// Project a `coset::Algorithm` back to a plain i64 codepoint.
-pub(crate) fn alg_int(alg: &Algorithm) -> Option<i64> {
-    match alg {
-        RegisteredLabelWithPrivate::PrivateUse(i) => Some(*i),
-        // `iana::Algorithm` is a `#[repr(i32)]` enum of IANA-assigned
-        // COSE alg codepoints; the `as i64` widening is lossless and
-        // can't overflow.
-        RegisteredLabelWithPrivate::Assigned(a) => Some(*a as i64),
-        RegisteredLabelWithPrivate::Text(_) => None,
+pub(crate) fn array<'a>(value: &'a CBOR, field: &'static str) -> Result<&'a [CBOR], EnvelopeError> {
+    match value.as_case() {
+        CBORCase::Array(value) => Ok(value),
+        _ => Err(EnvelopeError::Profile(field)),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::hybrid::sign_hybrid_44;
-    use crate::identity::derive_keyset_from_seed;
-
-    fn sample_envelope_44() -> HybridEnvelope44 {
-        let (_ks, sks) = derive_keyset_from_seed([77u8; 32]);
-        let payload = b"prudent codec::cose round-trip payload".to_vec();
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        HybridEnvelope44 {
-            payload,
-            signature: sig,
-        }
+pub(crate) fn empty_map(value: &CBOR) -> Result<(), EnvelopeError> {
+    match value.as_case() {
+        CBORCase::Map(map) if map.is_empty() => Ok(()),
+        _ => Err(EnvelopeError::Profile(
+            "nonempty or invalid unprotected header",
+        )),
     }
-
-    #[test]
-    fn envelope44_encode_decode_round_trip() {
-        let env = sample_envelope_44();
-        let bytes = env.encode().expect("encodes");
-        let decoded = HybridEnvelope44::decode(&bytes).expect("decodes");
-        assert_eq!(decoded, env);
-    }
-
-    #[test]
-    fn envelope44_rejects_oversize_input() {
-        let oversize = vec![0u8; MAX_DECODE_BYTES + 1];
-        let err = HybridEnvelope44::decode(&oversize).unwrap_err();
-        assert!(matches!(
-            err,
-            EnvelopeError::Cbor(CodecError::TooLarge { .. })
+}
+pub(crate) fn exact_header(value: &CBOR, expected: &[u8]) -> Result<(), EnvelopeError> {
+    if bytes(value, "protected header must be a byte string")? != expected {
+        return Err(EnvelopeError::Profile(
+            "unsupported or misplaced protected header",
         ));
     }
-
-    /// L6 case 6 — envelope-level stripping. A `COSE_Sign` with a
-    /// single signature entry must be rejected at the structural
-    /// layer, before any crypto runs.
-    #[test]
-    fn envelope44_rejects_single_signature_stripping() {
-        let env = sample_envelope_44();
-        let mut cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &env.signature.mldsa,
-        );
-        // Strip the ML-DSA entry, leaving only the Ed25519 inner sig.
-        cose_sign.signatures.pop();
-        let stripped_bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&stripped_bytes).unwrap_err();
-        assert!(
-            matches!(err, EnvelopeError::WrongSignatureCount(1)),
-            "case 6 (L6): single-entry COSE_Sign must reject; got {err:?}"
-        );
+    Ok(())
+}
+pub(crate) fn payload(value: &CBOR) -> Result<Vec<u8>, EnvelopeError> {
+    if matches!(value.as_case(), CBORCase::Simple(dcbor::Simple::Null)) {
+        return Err(EnvelopeError::DetachedPayloadRejected);
     }
-
-    #[test]
-    fn envelope44_rejects_three_signatures() {
-        let env = sample_envelope_44();
-        let mut cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &env.signature.mldsa,
-        );
-        // Duplicate the second signature to get a 3-entry envelope.
-        cose_sign.signatures.push(cose_sign.signatures[1].clone());
-        let bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(err, EnvelopeError::WrongSignatureCount(3)),
-            "3-entry COSE_Sign must reject; got {err:?}"
-        );
+    let data = bytes(value, "inline payload must be a byte string")?;
+    check_payload(data)?;
+    Ok(data.to_vec())
+}
+fn sig_bytes(
+    value: &CBOR,
+    header: &[u8],
+    index: usize,
+    len: usize,
+) -> Result<Vec<u8>, EnvelopeError> {
+    let fields = array(value, "signature must be an array")?;
+    if fields.len() != 3 {
+        return Err(EnvelopeError::Profile("signature array length"));
     }
-
-    #[test]
-    fn envelope44_rejects_wrong_outer_alg() {
-        let env = sample_envelope_44();
-        let cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA65, // wrong! 44 envelope expects -65537
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &env.signature.mldsa,
-        );
-        let bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                EnvelopeError::UnknownHybridAlg(COSE_ALG_HYBRID_ED25519_MLDSA65)
-            ),
-            "wrong outer alg must reject; got {err:?}"
-        );
+    exact_header(&fields[0], header)?;
+    empty_map(&fields[1])?;
+    let sig = bytes(&fields[2], "signature must be a byte string")?;
+    check_signature_len(sig, index, len)?;
+    Ok(sig.to_vec())
+}
+fn check_signature_len(sig: &[u8], index: usize, expected: usize) -> Result<(), EnvelopeError> {
+    if sig.len() != expected {
+        return Err(EnvelopeError::WrongSigLength {
+            index,
+            expected,
+            actual: sig.len(),
+        });
     }
-
-    #[test]
-    fn envelope44_rejects_inner_alg_mismatch() {
-        let env = sample_envelope_44();
-        // Build a hybrid-44 envelope but with ML-DSA-65 as the inner
-        // alg on signatures[1]. Structural mismatch.
-        let cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA65, // wrong inner alg
-            &env.signature.mldsa,
-        );
-        let bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                EnvelopeError::WrongInnerAlg {
-                    index: 1,
-                    expected: COSE_ALG_MLDSA44,
-                    actual: Some(COSE_ALG_MLDSA65),
-                }
-            ),
-            "inner alg mismatch must reject; got {err:?}"
-        );
-    }
-
-    #[test]
-    fn envelope44_rejects_detached_payload() {
-        let env = sample_envelope_44();
-        let mut cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &env.signature.mldsa,
-        );
-        // Detach the payload — COSE-spec-permitted, Prudent-rejected.
-        cose_sign.payload = None;
-        let bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(err, EnvelopeError::DetachedPayloadRejected),
-            "detached-payload envelope must reject; got {err:?}"
-        );
-    }
-
-    #[test]
-    fn envelope44_accepts_empty_inline_payload() {
-        // The asymmetry from DetachedPayloadRejected: a zero-byte inline
-        // payload (`Some(vec![])`) is well-formed and decodes normally.
-        let (_ks, sks) = derive_keyset_from_seed([99u8; 32]);
-        let payload: Vec<u8> = Vec::new();
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &payload);
-        let env = HybridEnvelope44 {
-            payload,
-            signature: sig,
-        };
-        let bytes = env.encode().expect("encodes");
-        let decoded = HybridEnvelope44::decode(&bytes).expect("empty inline payload decodes");
-        assert!(decoded.payload.is_empty());
-    }
-
-    #[test]
-    fn envelope44_rejects_wrong_inner_sig_length() {
-        let env = sample_envelope_44();
-        let mut truncated_ml = env.signature.mldsa.clone();
-        truncated_ml.pop(); // 2419 bytes, not 2420
-        let cose_sign = build_cose_sign(
-            COSE_ALG_HYBRID_ED25519_MLDSA44,
-            &env.payload,
-            COSE_ALG_ED25519,
-            &env.signature.ed25519,
-            COSE_ALG_MLDSA44,
-            &truncated_ml,
-        );
-        let bytes = cose_sign.to_vec().expect("encodes");
-        let err = HybridEnvelope44::decode(&bytes).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                EnvelopeError::WrongSigLength {
-                    index: 1,
-                    expected: MLDSA44_SIG_LEN,
-                    actual: 2419,
-                }
-            ),
-            "wrong inner sig length must reject; got {err:?}"
-        );
-    }
-
-    #[test]
-    fn envelope65_round_trip() {
-        use crate::crypto::hybrid::sign_hybrid_65;
-        use ml_dsa::Keypair as _;
-        let (_ks, sks) = derive_keyset_from_seed([78u8; 32]);
-        let ml_seed: ml_dsa::B32 = [78u8; 32].into();
-        let ml_sk = ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&ml_seed);
-        let _ml_pk = ml_sk.verifying_key();
-        let payload = b"hybrid-65 round-trip".to_vec();
-        let sig = sign_hybrid_65(&sks.ed25519, &ml_sk, &payload);
-        let env = HybridEnvelope65 {
-            payload,
-            signature: sig,
-        };
-        let bytes = env.encode().expect("encodes");
-        let decoded = HybridEnvelope65::decode(&bytes).expect("decodes");
-        assert_eq!(decoded, env);
-    }
-
-    #[test]
-    fn envelope_byte_string_invariant() {
-        // L3 reminder: the inner signature bytes survive the encode/
-        // decode cycle byte-for-byte. The ed25519 [u8; 64] and ML-DSA
-        // Vec<u8> are encoded as CBOR byte-strings (major type 2),
-        // not arrays of small ints.
-        let env = sample_envelope_44();
-        let bytes = env.encode().expect("encodes");
-        let decoded = HybridEnvelope44::decode(&bytes).expect("decodes");
-        assert_eq!(decoded.signature.ed25519, env.signature.ed25519);
-        assert_eq!(decoded.signature.mldsa, env.signature.mldsa);
+    Ok(())
+}
+fn combine(ed: bool, ml: bool) -> Result<(), HybridVerifyError> {
+    match (ed, ml) {
+        (true, true) => Ok(()),
+        (false, true) => Err(HybridVerifyError::Ed25519Failed),
+        (true, false) => Err(HybridVerifyError::MlDsaFailed),
+        (false, false) => Err(HybridVerifyError::BothFailed),
     }
 }
+fn profile(payload: &[u8], ml_alg: i64) -> CoseSign {
+    let entry = |alg| {
+        CoseSignatureBuilder::new()
+            .protected(HeaderBuilder::new().algorithm(alg).build())
+            .build()
+    };
+    CoseSign {
+        protected: ProtectedHeader {
+            header: HeaderBuilder::new()
+                .content_type(COSE_CONTENT_TYPE.into())
+                .build(),
+            original_data: None,
+        },
+        unprotected: Header::default(),
+        payload: Some(payload.to_vec()),
+        signatures: vec![
+            entry(iana::Algorithm::Ed25519),
+            entry(if ml_alg == COSE_ALG_MLDSA44 {
+                iana::Algorithm::ML_DSA_44
+            } else {
+                iana::Algorithm::ML_DSA_65
+            }),
+        ],
+    }
+}
+
+macro_rules! envelope {
+    ($name:ident, $sig:ident, $params:ty, $alg:ident, $header:ident, $len:ident, $pk_len:expr, $sign:ident, $verify:ident) => {
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct $name {
+            pub payload: Vec<u8>,
+            pub signature: $sig,
+        }
+        impl $name {
+            /// Sign two distinct RFC Sig_structures with the expected context.
+            pub fn sign<'a>(
+                payload: Vec<u8>,
+                context: impl Into<CoseContext<'a>>,
+                ed: &ed25519_dalek::SigningKey,
+                ml: &ml_dsa::SigningKey<$params>,
+            ) -> Result<Self, EnvelopeError> {
+                check_payload(&payload)?;
+                let cose = profile(&payload, $alg);
+                let aad = context.into().external_aad();
+                let ed_input = cose.tbs_data(&aad, &cose.signatures[0]);
+                let ml_input = cose.tbs_data(&aad, &cose.signatures[1]);
+                let signature = $sig::new(sign_ed25519(ed, &ed_input), $sign(ml, &ml_input))?;
+                Ok(Self { payload, signature })
+            }
+            pub fn encode(&self) -> Result<Vec<u8>, EnvelopeError> {
+                check_payload(&self.payload)?;
+                check_signature_len(&self.signature.mldsa, 1, $len)?;
+                let mut cose = profile(&self.payload, $alg);
+                cose.signatures[0].signature = self.signature.ed25519.to_vec();
+                cose.signatures[1].signature = self.signature.mldsa.clone();
+                cose.to_vec()
+                    .map_err(|e| EnvelopeError::StructuralEncode(e.to_string()))
+            }
+            /// Structural acceptance does not authorize the signer. Call verify.
+            pub fn decode(data: &[u8]) -> Result<Self, EnvelopeError> {
+                Self::decode_with_limit(data, MAX_DECODE_BYTES)
+            }
+            /// The typed receiver selects its artifact budget, never the sender.
+            /// Default decode stays at 1 MiB; explicit larger budgets support
+            /// bounded disaster batches without widening ordinary receive paths.
+            pub fn decode_with_limit(data: &[u8], max_bytes: usize) -> Result<Self, EnvelopeError> {
+                let value =
+                    validate_cose_resources(data, max_bytes.min(MAX_COSE_ENVELOPE_BYTES), true)?;
+                let fields = array(&value, "COSE_Sign must be an array")?;
+                if fields.len() != 4 {
+                    return Err(EnvelopeError::Profile("COSE_Sign array length"));
+                }
+                exact_header(&fields[0], BODY_PROTECTED)?;
+                empty_map(&fields[1])?;
+                let sigs = array(&fields[3], "signatures must be an array")?;
+                if sigs.len() != 2 {
+                    return Err(EnvelopeError::WrongSignatureCount(sigs.len()));
+                }
+                let ed_bytes = sig_bytes(&sigs[0], ED_PROTECTED, 0, ED25519_SIG_LEN)?;
+                let ml_bytes = sig_bytes(&sigs[1], $header, 1, $len)?;
+                let mut ed = [0; ED25519_SIG_LEN];
+                ed.copy_from_slice(&ed_bytes);
+                Ok(Self {
+                    payload: payload(&fields[2])?,
+                    signature: $sig::new(ed, ml_bytes)?,
+                })
+            }
+            pub fn verify<'a>(
+                &self,
+                context: impl Into<CoseContext<'a>>,
+                ed: &ed25519_dalek::VerifyingKey,
+                ml: &ml_dsa::VerifyingKey<$params>,
+            ) -> Result<(), EnvelopeError> {
+                check_payload(&self.payload)?;
+                check_signature_len(&self.signature.mldsa, 1, $len)?;
+                let cose = profile(&self.payload, $alg);
+                let aad = context.into().external_aad();
+                let ed_ok = verify_ed25519(
+                    ed,
+                    &cose.tbs_data(&aad, &cose.signatures[0]),
+                    &self.signature.ed25519,
+                )
+                .is_ok();
+                let ml_ok = $verify(
+                    ml,
+                    &cose.tbs_data(&aad, &cose.signatures[1]),
+                    &self.signature.mldsa,
+                )
+                .is_ok();
+                combine(ed_ok, ml_ok).map_err(EnvelopeError::Verify)
+            }
+            pub fn verify_bytes<'a>(
+                &self,
+                context: impl Into<CoseContext<'a>>,
+                ed: &[u8; 32],
+                ml: &[u8],
+            ) -> Result<(), EnvelopeError> {
+                let ed = ed25519_dalek::VerifyingKey::from_bytes(ed).map_err(|_| {
+                    EnvelopeError::KeyDecode {
+                        algorithm: "Ed25519",
+                        expected: 32,
+                        actual: 32,
+                    }
+                })?;
+                let encoded =
+                    ml_dsa::EncodedVerifyingKey::<$params>::try_from(ml).map_err(|_| {
+                        EnvelopeError::KeyDecode {
+                            algorithm: "ML-DSA",
+                            expected: $pk_len,
+                            actual: ml.len(),
+                        }
+                    })?;
+                let ml = ml_dsa::VerifyingKey::<$params>::decode(&encoded);
+                self.verify(context, &ed, &ml)
+            }
+        }
+    };
+}
+envelope!(
+    HybridEnvelope44,
+    HybridSignature44,
+    ml_dsa::MlDsa44,
+    COSE_ALG_MLDSA44,
+    ML44_PROTECTED,
+    MLDSA44_SIG_LEN,
+    1312,
+    sign_mldsa44,
+    verify_mldsa44
+);
+envelope!(
+    HybridEnvelope65,
+    HybridSignature65,
+    ml_dsa::MlDsa65,
+    COSE_ALG_MLDSA65,
+    ML65_PROTECTED,
+    MLDSA65_SIG_LEN,
+    1952,
+    sign_mldsa65,
+    verify_mldsa65
+);

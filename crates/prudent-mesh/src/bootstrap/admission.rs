@@ -24,11 +24,9 @@ use prudent_admission::did_resolver::{DidResolver, ResolverError};
 use prudent_admission::verifier::{Verifier, VerifierError, VerifierInput};
 use prudent_core::address::NetworkGid;
 use prudent_core::capability::Scope;
-use prudent_core::crypto::hybrid::{verify_hybrid_44_bytes, HybridVerifyBytesError};
 
 use super::types::{
-    bootstrap_list_signing_input, BootstrapError, BootstrapList, SignedBootstrapList,
-    MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
+    BootstrapError, BootstrapList, SignedBootstrapList, MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
 
 /// Service type identifier for mesh-routing bootstrap endpoints.
@@ -141,14 +139,14 @@ pub fn verify_signed_bootstrap_list(
 
     // 6. Verify the bootstrap envelope's hybrid signature against the
     //    signer's pubkeys, with the L25 signing input.
-    let signing_input = bootstrap_list_signing_input(&signed.envelope.payload);
-    verify_hybrid_44_bytes(
-        &signer_claim.claim.subject_keys.ed25519,
-        &signer_claim.claim.subject_keys.mldsa,
-        &signing_input,
-        &signed.envelope.signature,
-    )
-    .map_err(AdmissionBootstrapError::EnvelopeSignature)?;
+
+    (signed.envelope)
+        .verify_bytes(
+            prudent_core::codec::CosePurpose::BootstrapList,
+            &signer_claim.claim.subject_keys.ed25519,
+            &signer_claim.claim.subject_keys.mldsa,
+        )
+        .map_err(AdmissionBootstrapError::EnvelopeSignature)?;
 
     // 7. Decode the inner BootstrapList.
     let list = BootstrapList::decode(&signed.envelope.payload)?;
@@ -222,7 +220,7 @@ pub enum AdmissionBootstrapError {
     /// The bootstrap envelope's hybrid signature did not verify against
     /// the verified signer's pubkeys.
     #[error("bootstrap envelope signature failed: {0}")]
-    EnvelopeSignature(HybridVerifyBytesError),
+    EnvelopeSignature(prudent_core::codec::cose::EnvelopeError),
 
     /// `now_ms` is earlier than `BootstrapList::valid_from`.
     #[error("bootstrap list not yet valid: now={now_ms}, valid_from={valid_from}")]

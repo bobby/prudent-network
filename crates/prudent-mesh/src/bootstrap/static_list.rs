@@ -480,7 +480,6 @@ mod tests {
 #[cfg(test)]
 mod signed_tests {
     use super::*;
-    use crate::bootstrap::types::{bootstrap_list_signing_input, BOOTSTRAP_LIST_DOMAIN_TAG};
     use prudent_core::codec::cose::HybridEnvelope44;
     use prudent_core::crypto::hybrid::HybridSignature44;
 
@@ -494,27 +493,6 @@ mod signed_tests {
                 mldsa: vec![0u8; 2420],
             },
         }
-    }
-
-    #[test]
-    fn signing_input_is_domain_tag_prefixed() {
-        let payload = b"hello";
-        let input = bootstrap_list_signing_input(payload);
-        assert!(input.starts_with(BOOTSTRAP_LIST_DOMAIN_TAG));
-        // After the tag come 8 big-endian length bytes, then the payload.
-        let tag_end = BOOTSTRAP_LIST_DOMAIN_TAG.len();
-        let len_bytes = &input[tag_end..tag_end + 8];
-        let parsed_len = u64::from_be_bytes(len_bytes.try_into().unwrap());
-        assert_eq!(parsed_len, payload.len() as u64);
-        assert_eq!(&input[tag_end + 8..], payload);
-    }
-
-    #[test]
-    fn signing_input_is_unique_per_length() {
-        // Length prefix prevents `aaa | bbb` from colliding with `aabb | b`.
-        let a = bootstrap_list_signing_input(b"abc");
-        let b = bootstrap_list_signing_input(b"ab");
-        assert_ne!(a, b);
     }
 
     #[test]

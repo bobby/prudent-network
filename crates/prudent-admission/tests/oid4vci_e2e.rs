@@ -122,7 +122,8 @@ fn full_flow_round_trip_with_no_pin() {
         &token_resp.c_nonce,
         &fx.issuer_did,
         &fx.member_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -420,7 +421,8 @@ fn rejects_wrong_credential_configuration_id() {
             &token_resp.c_nonce,
             &fx.issuer_did,
             &fx.member_secrets.ed25519,
-        ),
+        )
+        .expect("build test artifact"),
         subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
             &fx.member_bytes,
         ),
@@ -469,7 +471,8 @@ fn rejects_l15_thumbprint_mismatch() {
             &token_resp.c_nonce,
             &fx.issuer_did,
             &other_member.1.ed25519, // signed with other_member, payload matches expected
-        ),
+        )
+        .expect("build test artifact"),
         subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
             &other_bytes, // wrong keys
         ),
@@ -512,7 +515,8 @@ fn rejects_wrong_c_nonce_in_proof() {
         "totally-wrong-nonce",
         &fx.issuer_did,
         &fx.member_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -561,7 +565,8 @@ fn rejects_bad_proof_signature() {
         &token_resp.c_nonce,
         &fx.issuer_did,
         &other_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -688,7 +693,8 @@ fn access_token_survives_failed_validation_for_retry() {
         &token_resp.c_nonce,
         &fx.issuer_did,
         &fx.member_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     let good_cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -781,7 +787,8 @@ fn rejects_cross_issuer_proof_transplant() {
         &token_a.c_nonce,
         &fx_a.issuer_did,
         &fx_a.member_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     // Try to redeem at B with B's access token but A's proof.
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
@@ -834,7 +841,8 @@ fn rejects_expired_access_token_distinct_from_not_found() {
         &token_resp.c_nonce,
         &fx.issuer_did,
         &fx.member_secrets.ed25519,
-    );
+    )
+    .expect("build test artifact");
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),

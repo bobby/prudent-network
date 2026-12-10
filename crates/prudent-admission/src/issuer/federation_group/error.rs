@@ -5,6 +5,8 @@ use thiserror::Error;
 /// Errors returned by [`super::build_federation_group`].
 #[derive(Debug, Error)]
 pub enum FederationGroupIssueError {
+    #[error("COSE signing rejected: {0}")]
+    Cose(#[from] prudent_core::codec::cose::EnvelopeError),
     /// `valid_until <= valid_from`. A zero-or-negative validity window
     /// is meaningless; refuse pre-sign so the issuer never emits a
     /// credential the verifier would reject on temporal grounds.

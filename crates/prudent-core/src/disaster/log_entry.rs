@@ -14,7 +14,6 @@ use super::{
     MAX_ROUGHTIME_PROOF_BYTES,
 };
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes, extract_bytes_capped, extract_protocol_version, extract_string_capped,
     extract_u64, insert_bytes, open_map_with_limit, CredentialError, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -172,31 +171,6 @@ impl DisasterLogEntry {
         a.copy_from_slice(&out);
         a
     }
-
-    /// Compute the canonical 32-byte SHA-256 digest the Site root
-    /// Ed25519 key signs for this log entry per `ADMISSION.md §8.4`.
-    ///
-    /// The hash input is
-    /// `DISASTER_LOG_ENTRY_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
-    ///
-    /// Distinct from [`Self::canonical_hash`]: the chain-linkage hash
-    /// covers ONLY the canonical bytes (so a verifier can recompute
-    /// `prev_hash` deterministically without knowing about signing
-    /// inputs), whereas the *signing* input is domain-separated so a
-    /// log-entry signature cannot be cross-replayed as another
-    /// Site-signed artifact (Member VC, RAC, status mutation, etc.)
-    /// under the L15-shared Ed25519 root key.
-    pub fn signing_input(&self) -> [u8; 32] {
-        signing_input_over(&self.encode_payload())
-    }
-}
-
-/// Compute the disaster-log-entry signing input over an already-
-/// encoded canonical payload. Shared between the chain verifier (which
-/// reads `envelope.payload` directly) and entry callers that have a
-/// typed [`DisasterLogEntry`] in hand.
-pub(crate) fn signing_input_over(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(super::DISASTER_LOG_ENTRY_DOMAIN_TAG, canonical_payload)
 }
 
 impl DisasterLogEntry {

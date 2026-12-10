@@ -3,26 +3,16 @@
 //!
 //! Three test surfaces, mirroring `routing_vectors.rs`:
 //!
-//! 1. **Positive round-trip** for each control-frame type: decode the
-//!    envelope + payload through the production API; re-encode; assert
-//!    byte-equality with the locked fixture (L5).
-//! 2. **Hybrid signature verification** — recompute the signing input
-//!    via the L25 `*_signing_input` helpers and assert
-//!    `verify_hybrid_44` accepts (dual-verify, day-one L25).
-//! 3. **Negative variants** asserting the discriminated errors:
-//!    envelope stripping (L4), cross-tag replay (L25), non-canonical
-//!    dCBOR (L2), wrong-length fields (L7), epoch out of range, wrong
-//!    protocol version.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_conformance::{harness::assert_bytes_eq, load_vector};
 use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44};
+use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::CredentialError;
-use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::identity::derive_keyset_from_seed;
 use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, pairwise_init_signing_input,
-    pairwise_resp_signing_input, BootNonceAnnouncement, GroupEpochEnvelope, L2WireError,
-    PairwiseInit, PairwiseResp,
+    BootNonceAnnouncement, GroupEpochEnvelope, L2WireError, PairwiseInit, PairwiseResp,
 };
 
 const PAIRWISE_INIT_VECTORS: &[(&str, [u8; 32])] = &[
@@ -57,7 +47,7 @@ const GROUP_EPOCH_VECTORS: &[(&str, [u8; 32])] = &[
 fn decode_and_verify(
     vector: &str,
     signer_seed: [u8; 32],
-    signing_input: fn(&[u8]) -> [u8; 32],
+    purpose: CosePurpose,
 ) -> HybridEnvelope44 {
     let bytes = load_vector(vector).expect("vector load");
     let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
@@ -68,8 +58,7 @@ fn decode_and_verify(
 
     // L25: recompute the signing input from the payload and dual-verify.
     let (ks, _) = derive_keyset_from_seed(signer_seed);
-    let digest = signing_input(&env.payload);
-    verify_hybrid_44(&ks.ed25519, &ks.mldsa, &digest, &env.signature)
+    env.verify(purpose, &ks.ed25519, &ks.mldsa)
         .unwrap_or_else(|e| panic!("hybrid verify failed for {vector}: {e}"));
     env
 }
@@ -77,7 +66,7 @@ fn decode_and_verify(
 #[test]
 fn positive_pairwise_init_round_trips_and_verifies() {
     for (vector, seed) in PAIRWISE_INIT_VECTORS {
-        let env = decode_and_verify(vector, *seed, pairwise_init_signing_input);
+        let env = decode_and_verify(vector, *seed, CosePurpose::L2PairwiseInit);
         let msg = PairwiseInit::decode_from_envelope(&env).expect("decode payload");
         // The payload re-encodes byte-identically (L5, payload layer).
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
@@ -90,7 +79,7 @@ fn positive_pairwise_init_round_trips_and_verifies() {
 #[test]
 fn positive_pairwise_resp_round_trips_and_verifies() {
     for (vector, seed) in PAIRWISE_RESP_VECTORS {
-        let env = decode_and_verify(vector, *seed, pairwise_resp_signing_input);
+        let env = decode_and_verify(vector, *seed, CosePurpose::L2PairwiseResponse);
         let msg = PairwiseResp::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
     }
@@ -99,7 +88,7 @@ fn positive_pairwise_resp_round_trips_and_verifies() {
 #[test]
 fn positive_boot_nonce_round_trips_and_verifies() {
     for (vector, seed) in BOOT_NONCE_VECTORS {
-        let env = decode_and_verify(vector, *seed, boot_nonce_signing_input);
+        let env = decode_and_verify(vector, *seed, CosePurpose::L2BootNonce);
         let msg = BootNonceAnnouncement::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
         let (ks, _) = derive_keyset_from_seed(*seed);
@@ -110,7 +99,7 @@ fn positive_boot_nonce_round_trips_and_verifies() {
 #[test]
 fn positive_group_epoch_round_trips_and_verifies() {
     for (i, (vector, seed)) in GROUP_EPOCH_VECTORS.iter().enumerate() {
-        let env = decode_and_verify(vector, *seed, group_epoch_signing_input);
+        let env = decode_and_verify(vector, *seed, CosePurpose::L2GroupEpoch);
         let msg = GroupEpochEnvelope::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
         let (ks, _) = derive_keyset_from_seed(*seed);
@@ -152,13 +141,18 @@ fn negative_cross_tag_replay_fails_verification() {
     PairwiseInit::decode_from_envelope(&env).expect("payload decodes fine");
 
     let (ks, _) = derive_keyset_from_seed([0xD0; 32]);
-    let init_digest = pairwise_init_signing_input(&env.payload);
     assert!(
-        verify_hybrid_44(&ks.ed25519, &ks.mldsa, &init_digest, &env.signature).is_err(),
+        env.verify(CosePurpose::L2PairwiseInit, &ks.ed25519, &ks.mldsa)
+            .is_err(),
         "signature made under the resp tag must NOT verify as an init"
     );
-    let resp_digest = pairwise_resp_signing_input(&env.payload);
-    verify_hybrid_44(&ks.ed25519, &ks.mldsa, &resp_digest, &env.signature)
+
+    (env)
+        .verify(
+            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            &ks.ed25519,
+            &ks.mldsa,
+        )
         .expect("vector must be a real resp-tagged signature (non-vacuous)");
 }
 

@@ -1,5 +1,7 @@
 # ADR-0011 — `prudent_core::credentials` + `capability` (Phase 1A.1)
 
+**COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

@@ -187,8 +187,15 @@ fn build_vc_with_id(
         transparency_proof: proof,
     };
     let payload = vc.encode_payload();
-    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.secret.ed25519,
+        &issuer.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     let envelope = HybridEnvelope44 {
         payload,
         signature: sig,
@@ -233,8 +240,15 @@ fn build_chain_link(
         transparency_proof: proof,
     };
     let payload = tc.encode_payload();
-    let digest = prudent_core::credentials::x_site_tc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::XSiteTrust,
+        &issuer.secret.ed25519,
+        &issuer.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     let envelope = HybridEnvelope44 {
         payload,
         signature: sig,
@@ -907,12 +921,15 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
         },
     };
     let spoof_payload = spoof_tc.encode_payload();
-    let spoof_digest = prudent_core::credentials::x_site_tc_signing_input(&spoof_payload);
-    let spoof_sig = sign_hybrid_44(
+
+    let spoof_sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        spoof_payload.to_vec(),
+        prudent_core::codec::CosePurpose::XSiteTrust,
         &attacker.secret.ed25519,
         &attacker.secret.mldsa,
-        &spoof_digest,
-    );
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     let spoof_link = ChainLink {
         envelope: HybridEnvelope44 {
             payload: spoof_payload,
@@ -1185,8 +1202,15 @@ fn build_capability_delta(
         },
     };
     let payload = delta.encode_payload();
-    let digest = prudent_core::credentials::capability_delta_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::CapabilityDelta,
+        &issuer.secret.ed25519,
+        &issuer.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     HybridEnvelope44 {
         payload,
         signature: sig,
@@ -1221,8 +1245,15 @@ fn build_federation_group(
         },
     };
     let payload = group.encode_payload();
-    let digest = prudent_core::credentials::federation_group_signing_input(&payload);
-    let sig = sign_hybrid_44(&admin.secret.ed25519, &admin.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::FederationGroup,
+        &admin.secret.ed25519,
+        &admin.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     HybridEnvelope44 {
         payload,
         signature: sig,

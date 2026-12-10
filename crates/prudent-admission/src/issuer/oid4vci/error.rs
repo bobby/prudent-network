@@ -10,6 +10,8 @@ use thiserror::Error;
 /// Top-level error returned by [`super::OID4VCIIssuer`] methods.
 #[derive(Debug, Error)]
 pub enum OID4VCIError {
+    #[error("proof input has {actual} bytes, limit {limit}")]
+    ProofInputTooLarge { actual: usize, limit: usize },
     // --- Generic --------------------------------------------------
     /// JSON parsing failed for any of the wire types. Stringified
     /// since `serde_json::Error` doesn't have stable error codes
@@ -150,9 +152,11 @@ impl OID4VCIError {
             MissingAccessToken | AccessTokenNotFound | AccessTokenExpired => "invalid_token",
             UnsupportedConfiguration(_) => "unsupported_credential_format",
             UnsupportedProofType(_) => "invalid_proof",
-            ProofBase64(_) | ProofEnvelope(_) | ProofPayloadMismatch | ProofSignatureFailed => {
-                "invalid_proof"
-            }
+            ProofBase64(_)
+            | ProofEnvelope(_)
+            | ProofInputTooLarge { .. }
+            | ProofPayloadMismatch
+            | ProofSignatureFailed => "invalid_proof",
             SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
             // Server-side issuance failures — not the client's fault.
             HybridSig(_) | CredentialBuild(_) | EnvelopeEncode(_) | Rekor(_) | Json(_) => {

@@ -70,7 +70,6 @@ use crate::codec::cbor::CodecError;
 use crate::codec::cose::EnvelopeError;
 use crate::codec::cose_sign1::CoseSign1Error;
 use crate::credentials::CredentialError;
-use crate::crypto::primitives::VerifyError;
 
 pub mod authorization;
 pub mod batch;
@@ -83,13 +82,10 @@ pub use authorization::{
     officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
     DISASTER_AUTH_DOMAIN_TAG,
 };
-pub use batch::{disaster_batch_signing_input, DisasterBatch, DISASTER_BATCH_DOMAIN_TAG};
+pub use batch::DisasterBatch;
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
-pub use officer_set::{
-    disaster_officer_set_signing_input, DisasterOfficerSet, Officer,
-    DISASTER_OFFICER_SET_DOMAIN_TAG,
-};
+pub use officer_set::{DisasterOfficerSet, Officer};
 pub use quorum::verify_officer_quorum;
 
 // --- L7 caps ------------------------------------------------------------
@@ -153,20 +149,6 @@ pub const MAX_DISASTER_AUTH_VALIDITY_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// The genesis entry (`seq: 0`) carries `prev_hash =
 /// SHA-256("disaster-log-v1-genesis")`. Pre-computed at module load.
 pub const DISASTER_LOG_GENESIS_TAG: &[u8] = b"disaster-log-v1-genesis";
-
-/// Domain-separation tag prefixed onto the canonical CBOR before
-/// hashing for Site-root signatures on a [`DisasterLogEntry`].
-///
-/// Even though the entry's canonical encoding carries `"type":
-/// "disaster_log_entry"`, the project's crypto-design discipline
-/// (CLAUDE.md "Crypto + state-machine design discipline") requires an
-/// explicit length-prefixed domain tag whenever a key is shared
-/// across protocols. The Site root Ed25519 key signs Member VCs,
-/// RACs, status mutations, offline offers, AND disaster log entries
-/// (L15 cross-protocol binding); the tag puts the replay defense at
-/// the signing-input layer rather than at the decode-and-check-type
-/// layer.
-pub const DISASTER_LOG_ENTRY_DOMAIN_TAG: &[u8] = b"prudent-disaster-log-v1\0";
 
 // --- error type --------------------------------------------------------
 
@@ -251,7 +233,7 @@ pub enum DisasterError {
     /// `verify_log_chain`: an entry's site-root Ed25519 envelope
     /// signature failed verification.
     #[error("log entry site_root_sig failed at seq={at_seq}: {source}")]
-    LogEntrySigFailed { at_seq: u64, source: VerifyError },
+    LogEntrySigFailed { at_seq: u64, source: CoseSign1Error },
 
     /// Slice supplied to [`verify_log_chain`] was empty.
     #[error("disaster log chain is empty")]

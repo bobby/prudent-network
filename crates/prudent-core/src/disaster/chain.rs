@@ -6,10 +6,9 @@ use alloc::vec::Vec;
 
 use ed25519_dalek::VerifyingKey;
 
-use super::log_entry::{signing_input_over, DisasterLogEntry};
+use super::log_entry::DisasterLogEntry;
 use super::{DisasterError, MAX_LOG_ENTRIES_PER_BATCH};
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::crypto::primitives::verify_ed25519;
 
 /// Verify a hash-chained, site-signed disaster log per
 /// `ADMISSION.md §8.4`.
@@ -99,7 +98,7 @@ pub fn verify_log_chain(
 
 /// Verify that `envelope.payload` re-encodes to `entry`'s canonical
 /// bytes and that `envelope.signature` verifies under `site_root_pk`
-/// against the domain-separated signing input.
+/// against the RFC COSE structure and expected disaster-log purpose.
 fn verify_envelope(
     entry: &DisasterLogEntry,
     envelope: &Ed25519Envelope,
@@ -109,16 +108,15 @@ fn verify_envelope(
     if envelope.payload != expected {
         return Err(DisasterError::LogChainBroken { at_seq: entry.seq });
     }
-    // Signature is over the domain-separated digest, NOT the raw
-    // envelope payload. See `DISASTER_LOG_ENTRY_DOMAIN_TAG` /
-    // `DisasterLogEntry::signing_input`.
-    let digest = signing_input_over(&envelope.payload);
-    verify_ed25519(site_root_pk, &digest, &envelope.signature).map_err(|source| {
-        DisasterError::LogEntrySigFailed {
+    // Use the strict RFC COSE signing/verification API with the operation-selected
+    // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
+    (envelope)
+        .verify(crate::codec::CosePurpose::DisasterLogEntry, site_root_pk)
+        .map_err(|source| DisasterError::LogEntrySigFailed {
             at_seq: entry.seq,
             source,
-        }
-    })?;
+        })?;
     Ok(())
 }
 
@@ -129,32 +127,34 @@ fn verify_envelope(
 pub fn sign_entry(
     entry: DisasterLogEntry,
     site_root_sk: &ed25519_dalek::SigningKey,
-) -> (DisasterLogEntry, Ed25519Envelope) {
-    use crate::crypto::primitives::sign_ed25519;
-    let payload = entry.encode_payload();
-    let digest = signing_input_over(&payload);
-    let sig = sign_ed25519(site_root_sk, &digest);
-    let envelope = Ed25519Envelope {
-        payload,
-        signature: sig,
-    };
-    (entry, envelope)
+) -> Result<(DisasterLogEntry, Ed25519Envelope), DisasterError> {
+    let envelope = Ed25519Envelope::sign(
+        entry.encode_payload(),
+        crate::codec::CosePurpose::DisasterLogEntry,
+        site_root_sk,
+    )?;
+    Ok((entry, envelope))
 }
 
-/// Convenience: sign every entry under `site_root_sk` and return
-/// paired vectors.
+/// Sign a bounded batch of entries, returning no partial result on failure.
 pub fn sign_entries(
     entries: Vec<DisasterLogEntry>,
     site_root_sk: &ed25519_dalek::SigningKey,
-) -> (Vec<DisasterLogEntry>, Vec<Ed25519Envelope>) {
+) -> Result<(Vec<DisasterLogEntry>, Vec<Ed25519Envelope>), DisasterError> {
+    if entries.len() > MAX_LOG_ENTRIES_PER_BATCH {
+        return Err(DisasterError::LogChainTooLong {
+            count: entries.len(),
+            max: MAX_LOG_ENTRIES_PER_BATCH,
+        });
+    }
     let mut out_entries = Vec::with_capacity(entries.len());
     let mut envelopes = Vec::with_capacity(entries.len());
     for e in entries {
-        let (e, env) = sign_entry(e, site_root_sk);
+        let (e, env) = sign_entry(e, site_root_sk)?;
         out_entries.push(e);
         envelopes.push(env);
     }
-    (out_entries, envelopes)
+    Ok((out_entries, envelopes))
 }
 
 #[cfg(test)]
@@ -198,14 +198,14 @@ mod tests {
     #[test]
     fn happy_path_two_entries() {
         let (pk, sk) = site_keys();
-        let (entries, envelopes) = sign_entries(sample_chain(2), &sk);
+        let (entries, envelopes) = sign_entries(sample_chain(2), &sk).expect("sign test chain");
         verify_log_chain(&entries, &envelopes, &pk).expect("chain must verify");
     }
 
     #[test]
     fn happy_path_many_entries() {
         let (pk, sk) = site_keys();
-        let (entries, envelopes) = sign_entries(sample_chain(5), &sk);
+        let (entries, envelopes) = sign_entries(sample_chain(5), &sk).expect("sign test chain");
         verify_log_chain(&entries, &envelopes, &pk).expect("chain must verify");
     }
 
@@ -221,7 +221,7 @@ mod tests {
         let (pk, sk) = site_keys();
         let mut chain = sample_chain(2);
         chain[0].prev_hash = [0u8; 32]; // not the genesis tag
-        let (entries, envelopes) = sign_entries(chain, &sk);
+        let (entries, envelopes) = sign_entries(chain, &sk).expect("sign test chain");
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogGenesisWrong));
     }
@@ -231,7 +231,7 @@ mod tests {
         let (pk, sk) = site_keys();
         let mut chain = sample_chain(2);
         chain[0].seq = 1; // first entry must be seq 0
-        let (entries, envelopes) = sign_entries(chain, &sk);
+        let (entries, envelopes) = sign_entries(chain, &sk).expect("sign test chain");
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogSeqWrong { .. }));
     }
@@ -244,7 +244,7 @@ mod tests {
                           // re-chain hash after seq tweak so the chain check itself
                           // doesn't fire first.
         chain[2].prev_hash = chain[1].canonical_hash();
-        let (entries, envelopes) = sign_entries(chain, &sk);
+        let (entries, envelopes) = sign_entries(chain, &sk).expect("sign test chain");
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogSeqWrong { .. }));
     }
@@ -254,7 +254,7 @@ mod tests {
         let (pk, sk) = site_keys();
         let mut chain = sample_chain(3);
         chain[2].prev_hash = [0xFF; 32]; // wrong
-        let (entries, envelopes) = sign_entries(chain, &sk);
+        let (entries, envelopes) = sign_entries(chain, &sk).expect("sign test chain");
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogChainBroken { at_seq: 2 }));
     }
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn rejects_wrong_envelope_pairing() {
         let (pk, sk) = site_keys();
-        let (entries, mut envelopes) = sign_entries(sample_chain(3), &sk);
+        let (entries, mut envelopes) = sign_entries(sample_chain(3), &sk).expect("sign test chain");
         // Swap envelopes[1] and envelopes[2] — envelopes claim payloads
         // that don't match the entries at those positions.
         envelopes.swap(1, 2);
@@ -277,7 +277,8 @@ mod tests {
             let (ks, sks) = derive_keyset_from_seed([0x99; 32]);
             (ks.ed25519, sks.ed25519.clone())
         };
-        let (entries, envelopes) = sign_entries(sample_chain(2), &wrong_sk);
+        let (entries, envelopes) =
+            sign_entries(sample_chain(2), &wrong_sk).expect("sign test chain");
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogEntrySigFailed { .. }));
     }
@@ -285,7 +286,7 @@ mod tests {
     #[test]
     fn rejects_length_mismatch() {
         let (pk, sk) = site_keys();
-        let (entries, mut envelopes) = sign_entries(sample_chain(3), &sk);
+        let (entries, mut envelopes) = sign_entries(sample_chain(3), &sk).expect("sign test chain");
         envelopes.pop(); // one fewer envelope than entries
         let err = verify_log_chain(&entries, &envelopes, &pk).unwrap_err();
         assert!(matches!(err, DisasterError::LogChainBroken { .. }));

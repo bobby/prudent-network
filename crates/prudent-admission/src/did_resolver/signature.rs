@@ -57,14 +57,13 @@ pub fn verify_did_sig(
     if envelope.payload != did_json_body {
         return Err(DidSigError::PayloadMismatch);
     }
-    envelope.verify(pk)?;
+    envelope.verify(prudent_core::codec::CosePurpose::DidDocument, pk)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_core::crypto::primitives::sign_ed25519;
     use prudent_core::identity::derive_keyset_from_seed;
 
     fn sample_did_body() -> Vec<u8> {
@@ -76,7 +75,13 @@ mod tests {
     fn valid_sig_verifies() {
         let (ks, sks) = derive_keyset_from_seed([0xD1; 32]);
         let body = sample_did_body();
-        let signature = sign_ed25519(&sks.ed25519, &body);
+        let signature = Ed25519Envelope::sign(
+            body.clone(),
+            prudent_core::codec::CosePurpose::DidDocument,
+            &sks.ed25519,
+        )
+        .expect("sign DID fixture")
+        .signature;
         let envelope = Ed25519Envelope {
             payload: body.clone(),
             signature,
@@ -89,7 +94,13 @@ mod tests {
     fn tampered_body_rejects_with_payload_mismatch() {
         let (ks, sks) = derive_keyset_from_seed([0xD2; 32]);
         let body = sample_did_body();
-        let signature = sign_ed25519(&sks.ed25519, &body);
+        let signature = Ed25519Envelope::sign(
+            body.clone(),
+            prudent_core::codec::CosePurpose::DidDocument,
+            &sks.ed25519,
+        )
+        .expect("sign DID fixture")
+        .signature;
         let envelope = Ed25519Envelope {
             payload: body.clone(),
             signature,
@@ -107,7 +118,13 @@ mod tests {
         let (_ks_signer, sks_signer) = derive_keyset_from_seed([0xD3; 32]);
         let (ks_other, _) = derive_keyset_from_seed([0xD4; 32]);
         let body = sample_did_body();
-        let signature = sign_ed25519(&sks_signer.ed25519, &body);
+        let signature = Ed25519Envelope::sign(
+            body.clone(),
+            prudent_core::codec::CosePurpose::DidDocument,
+            &sks_signer.ed25519,
+        )
+        .expect("sign DID fixture")
+        .signature;
         let envelope = Ed25519Envelope {
             payload: body.clone(),
             signature,
@@ -141,7 +158,13 @@ mod tests {
         use super::super::document::MAX_DID_DOCUMENT_BYTES;
         let (ks, sks) = derive_keyset_from_seed([0xD6; 32]);
         let huge_body = vec![b'A'; MAX_DID_DOCUMENT_BYTES + 4096];
-        let signature = sign_ed25519(&sks.ed25519, &huge_body);
+        let signature = Ed25519Envelope::sign(
+            huge_body.clone(),
+            prudent_core::codec::CosePurpose::DidDocument,
+            &sks.ed25519,
+        )
+        .expect("sign DID fixture")
+        .signature;
         let envelope = Ed25519Envelope {
             payload: huge_body.clone(),
             signature,

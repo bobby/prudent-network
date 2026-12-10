@@ -59,10 +59,8 @@ use prudent_core::clock::FixedClock;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
-use prudent_core::crypto::hybrid::sign_hybrid_44;
-use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
-use prudent_core::status_list::{status_list_bucket_signing_input, StatusListBucket};
+use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::bootstrap::BootstrapPeer;
 use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext, RevocationSource};
 use prudent_mesh::metrics::MeshMetrics;
@@ -181,8 +179,15 @@ fn build_vc(
         transparency_proof: proof,
     };
     let payload = vc.encode_payload();
-    let digest = prudent_core::credentials::member_vc_signing_input(&payload);
-    let sig = sign_hybrid_44(&issuer.secret.ed25519, &issuer.secret.mldsa, &digest);
+
+    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.secret.ed25519,
+        &issuer.secret.mldsa,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     HybridEnvelope44 {
         payload,
         signature: sig,
@@ -856,13 +861,18 @@ async fn revocation_signal_evicts_connected_peer() {
 
 // ---- M4.2b: the RevocationPoller as the production revocation SOURCE ---------
 
-/// A Site-signed status-bucket `Ed25519Envelope` (COSE_Sign1) — the shape the
-/// file-backed status provider verifies. Signs the bucket payload over the L25
-/// domain-separated `status_list_bucket_signing_input`.
+/// Use the strict RFC COSE signing/verification API with the operation-selected
+/// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
     let payload = make_bucket(issuer, revoked).encode_payload();
-    let digest = status_list_bucket_signing_input(&payload);
-    let signature = sign_ed25519(&issuer.secret.ed25519, &digest);
+
+    let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+        payload.to_vec(),
+        prudent_core::codec::CosePurpose::StatusBucket,
+        &issuer.secret.ed25519,
+    )
+    .expect("COSE payload must fit the profile")
+    .signature;
     Ed25519Envelope { payload, signature }
         .encode()
         .expect("envelope encode")

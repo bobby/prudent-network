@@ -13,7 +13,7 @@
 //! Both messages ride a hybrid-signed
 //! [`HybridEnvelope44`](crate::codec::cose::HybridEnvelope44) signed by
 //! the sender's member Ed25519 + ML-DSA-44 keys over the
-//! L25-domain-separated digest — never the bare payload.
+//! RFC COSE signing structure and operation-selected purpose (ADR-0090).
 
 use alloc::boxed::Box;
 use alloc::string::ToString;
@@ -23,32 +23,12 @@ use dcbor::{Map, CBOR};
 
 use super::{extract_bytes_boxed, extract_mac, L2WireError, MacAddr};
 use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, open_map_with_limit, MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::hybrid::HybridSignature44;
 use crate::crypto::hybrid_kem::{CIPHERTEXT_LEN, PUBLIC_KEY_LEN};
-
-/// L25 domain-separation tag for [`PairwiseInit`] signing. Pinned in
-/// the project-wide table in `codec::domain_separated`.
-pub const L2_PAIRWISE_INIT_DOMAIN_TAG: &[u8] = b"prudent-l2-pairwise-init-v1\0";
-
-/// L25 domain-separation tag for [`PairwiseResp`] signing.
-pub const L2_PAIRWISE_RESP_DOMAIN_TAG: &[u8] = b"prudent-l2-pairwise-resp-v1\0";
-
-/// Compute the 32-byte digest the initiator's hybrid pair signs for a
-/// [`PairwiseInit`]. Both signer and verifier call this helper (L25).
-pub fn pairwise_init_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(L2_PAIRWISE_INIT_DOMAIN_TAG, canonical_payload)
-}
-
-/// Compute the 32-byte digest the responder's hybrid pair signs for a
-/// [`PairwiseResp`]. Both signer and verifier call this helper (L25).
-pub fn pairwise_resp_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(L2_PAIRWISE_RESP_DOMAIN_TAG, canonical_payload)
-}
 
 /// Pairwise exchange message 1 (control tag 0x01).
 ///
@@ -77,16 +57,13 @@ pub struct PairwiseInit {
 }
 
 impl PairwiseInit {
-    /// Canonical dCBOR encoding — the byte sequence the
-    /// L25-domain-separated signing input wraps.
+    /// Canonical payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap in a [`HybridEnvelope44`]. The caller MUST have computed
-    /// the signature over [`pairwise_init_signing_input`] of the
-    /// canonical payload, never the raw payload.
+    /// Wrap an existing COSE signature; this helper does not sign or verify.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
             payload: self.encode_payload(),
@@ -94,10 +71,8 @@ impl PairwiseInit {
         }
     }
 
-    /// Decode from an already-decoded envelope. Does NOT verify the
-    /// signature — callers MUST separately recompute
-    /// [`pairwise_init_signing_input`] over `env.payload` and
-    /// `verify_hybrid_44` against the initiator's member keys.
+    /// Decode the typed payload only; verify with the operation-selected
+    /// `CosePurpose::L2PairwiseInit` or `L2PairwiseResponse` before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }
@@ -167,15 +142,13 @@ pub struct PairwiseResp {
 }
 
 impl PairwiseResp {
-    /// Canonical dCBOR encoding — the byte sequence the
-    /// L25-domain-separated signing input wraps.
+    /// Canonical payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap in a [`HybridEnvelope44`]; signature MUST be over
-    /// [`pairwise_resp_signing_input`] of the canonical payload.
+    /// Wrap an existing COSE signature; this helper does not sign or verify.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
             payload: self.encode_payload(),
@@ -183,7 +156,8 @@ impl PairwiseResp {
         }
     }
 
-    /// Decode from an envelope. Does NOT verify the signature.
+    /// Decode the typed payload only; verify with the operation-selected
+    /// `CosePurpose::L2PairwiseInit` or `L2PairwiseResponse` before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }
@@ -263,31 +237,6 @@ mod tests {
         let bytes = m.encode_payload();
         let back = PairwiseResp::decode_payload(&bytes).expect("decode");
         assert_eq!(back, m);
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // The signing input MUST be the domain-separated digest, not
-        // the raw payload, and the two pairwise tags MUST diverge on
-        // identical canonical bytes (cross-message replay).
-        let payload = sample_init().encode_payload();
-        let a = pairwise_init_signing_input(&payload);
-        let b = pairwise_resp_signing_input(&payload);
-        assert_ne!(a, b, "init/resp tags must produce distinct digests");
-        assert_ne!(a.as_slice(), &payload[..32.min(payload.len())]);
-        assert_eq!(a, pairwise_init_signing_input(&payload), "deterministic");
-    }
-
-    #[test]
-    fn signing_input_distinct_from_meshcore_for_same_payload() {
-        // Cross-protocol replay regression (security checklist 4(c)):
-        // a MeshCore-signed payload presented as a pairwise init must
-        // not verify — the tags diverge at the digest layer.
-        let payload = sample_init().encode_payload();
-        assert_ne!(
-            pairwise_init_signing_input(&payload),
-            crate::credentials::psk_envelope_signing_input(&payload),
-        );
     }
 
     #[test]

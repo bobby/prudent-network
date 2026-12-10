@@ -5,23 +5,12 @@
 //! The runner is the boundary between bytes-on-the-wire and the pure
 //! state machine. It:
 //!
-//! 1. Decodes inbound [`RoutingFrame`]s into typed
-//!    [`RootAnnouncement`] / [`PeerAdvertisement`] values.
-//! 2. Verifies the hybrid envelope per L4 (single-signature
-//!    acceptance rejected) and L25 (signature is over
-//!    [`root_announcement_signing_input`] /
-//!    [`peer_advertisement_signing_input`]).
-//! 3. Mints witnesses via
-//!    [`super::election::new_verified_root_announcement`] /
-//!    [`super::election::new_verified_peer_advertisement`] and feeds
-//!    them into [`ElectionState::step`].
-//! 4. On periodic tick (driven by `Arc<dyn Clock>`) calls
-//!    `step` with [`ElectionInput::Tick`]; if the state machine
-//!    elects this node as root, mints + signs + floods a fresh
-//!    [`RootAnnouncement`].
-//! 5. On boot, immediately self-elects: every node starts as its own
-//!    root view; lex-min election emerges as the fleet exchanges
-//!    announcements.
+//! 1. Decode inbound routing frames into root announcements and peer adverts.
+//! 2. Verify both COSE signature legs with the expected operation purpose.
+//! 3. Mint verified witnesses and feed them to `ElectionState::step`.
+//! 4. Drive election ticks with the injected clock, sign and disseminate updates.
+//! 5. Self-elect on boot; lexicographic root election converges as peers exchange
+//!    announcements. Sender identity and network binding checks remain mandatory.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -30,12 +19,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use prudent_core::clock::Clock;
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::crypto::hybrid::{sign_hybrid_44, verify_hybrid_44_bytes};
 use prudent_core::identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle};
-use prudent_core::routing::{
-    peer_advertisement_signing_input, root_announcement_signing_input, PeerAdvertisement,
-    RootAnnouncement, TreeCoordinate,
-};
+use prudent_core::routing::{PeerAdvertisement, RootAnnouncement, TreeCoordinate};
 // ADR-0070 Wave B.1: these types relocated INTO prudent-mesh from
 // prudent-sim. Production code no longer touches `prudent-sim`.
 use crate::routing::runner_traits::{TreeRunnerLike, TreeSnapshotLike};
@@ -2295,14 +2280,12 @@ async fn handle_frame(
                     return Err(());
                 }
             };
-            // L25: verify the hybrid envelope against the
-            // domain-separated digest, not the bare payload.
-            let digest = root_announcement_signing_input(&env.payload);
-            if let Err(e) = verify_hybrid_44_bytes(
+            // Verify the RFC structure with the expected root-announcement purpose.
+
+            if let Err(e) = (env).verify_bytes(
+                prudent_core::codec::CosePurpose::RootAnnouncement,
                 &ann.root_keyset.ed25519,
                 &ann.root_keyset.mldsa,
-                &digest,
-                &env.signature,
             ) {
                 tracing::warn!(
                     thumb = %s.self_thumb.short_hex(),
@@ -2533,12 +2516,11 @@ async fn handle_frame(
                     return Err(());
                 }
             };
-            let digest = peer_advertisement_signing_input(&env.payload);
-            if let Err(e) = verify_hybrid_44_bytes(
+
+            if let Err(e) = (env).verify_bytes(
+                prudent_core::codec::CosePurpose::PeerAdvertisement,
                 &adv.node_keyset.ed25519,
                 &adv.node_keyset.mldsa,
-                &digest,
-                &env.signature,
             ) {
                 tracing::warn!(
                     thumb = %s.self_thumb.short_hex(),
@@ -2820,11 +2802,18 @@ async fn mint_and_flood_self_root(
         .step(ElectionInput::RootAnnouncement(witness), now_ms);
 
     let payload = ann.encode_payload();
-    let digest = root_announcement_signing_input(&payload);
-    let sig = sign_hybrid_44(&s.secrets.ed25519, &s.secrets.mldsa, &digest);
-    let env = HybridEnvelope44 {
+
+    let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        signature: sig,
+        prudent_core::codec::CosePurpose::RootAnnouncement,
+        &s.secrets.ed25519,
+        &s.secrets.mldsa,
+    ) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            tracing::warn!(error = %error, "routing artifact COSE signing rejected");
+            return false;
+        }
     };
     // ADR-0083: cache for targeted replay to future joining peers.
     s.last_root_ann = Some((env.clone(), ann.announced_at));
@@ -2877,11 +2866,18 @@ async fn emit_root_announcement_for_current_root(
         epoch_id,
     };
     let payload = ann.encode_payload();
-    let digest = root_announcement_signing_input(&payload);
-    let sig = sign_hybrid_44(&s.secrets.ed25519, &s.secrets.mldsa, &digest);
-    let env = HybridEnvelope44 {
+
+    let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        signature: sig,
+        prudent_core::codec::CosePurpose::RootAnnouncement,
+        &s.secrets.ed25519,
+        &s.secrets.mldsa,
+    ) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            tracing::warn!(error = %error, "routing artifact COSE signing rejected");
+            return false;
+        }
     };
     // ADR-0083: cache for targeted replay to future joining peers.
     s.last_root_ann = Some((env.clone(), ann.announced_at));
@@ -3303,11 +3299,18 @@ async fn emit_peer_advertisement(
         metrics.inc_federation_advertised();
     }
     let payload = adv.encode_payload();
-    let digest = peer_advertisement_signing_input(&payload);
-    let sig = sign_hybrid_44(&s.secrets.ed25519, &s.secrets.mldsa, &digest);
-    let env = HybridEnvelope44 {
+
+    let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        signature: sig,
+        prudent_core::codec::CosePurpose::PeerAdvertisement,
+        &s.secrets.ed25519,
+        &s.secrets.mldsa,
+    ) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            tracing::warn!(error = %error, "routing artifact COSE signing rejected");
+            return false;
+        }
     };
     // ADR-0083 (issue #22): cache the signed envelope for targeted replay
     // to future joining peers. `adv.advertised_at == now_ms` is the age

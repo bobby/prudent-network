@@ -15,29 +15,22 @@
 //! 4. Renders the resulting envelope via [`super::qr::encode_qr`] for
 //!    QR / DataMatrix transport.
 //!
-//! The signing input is the SHA-256 digest of
-//! `OFFLINE_OFFER_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`
-//! (computed by
-//! [`prudent_core::credentials::offer_signing_input`]). The explicit
-//! domain tag puts the cross-protocol replay defense at the signing
-//! layer, not at the decode-and-check-type layer — important because
-//! the Site root Ed25519 key signs many other Prudent artifacts
-//! (Member VCs, RACs, status mutations, disaster log entries) under
-//! the L15 cross-protocol binding.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use ed25519_dalek::SigningKey;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{offer_signing_input, OfflineCredentialOffer};
-use prudent_core::crypto::primitives::sign_ed25519;
+use prudent_core::credentials::OfflineCredentialOffer;
 
 /// Sign an offer payload with the Site root Ed25519 signing key and
 /// return the envelope ready for QR transport.
 pub fn build_offer(
     offer: &OfflineCredentialOffer,
     site_signing_key: &SigningKey,
-) -> Ed25519Envelope {
-    let payload = offer.encode_payload();
-    let signing_input = offer_signing_input(&payload);
-    let signature = sign_ed25519(site_signing_key, &signing_input);
-    Ed25519Envelope { payload, signature }
+) -> Result<Ed25519Envelope, super::error::OfferError> {
+    Ok(Ed25519Envelope::sign(
+        offer.encode_payload(),
+        prudent_core::codec::CosePurpose::OfflineOffer,
+        site_signing_key,
+    )?)
 }

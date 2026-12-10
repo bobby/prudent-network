@@ -199,7 +199,7 @@ pub struct TokenResponse {
     pub expires_in: u64,
     /// Proof-of-possession challenge — the wallet signs
     /// a domain-tagged, length-prefixed payload built from
-    /// `(c_nonce, issuer_did)` per `super::issuer::POP_DOMAIN_TAG`.
+    /// `(c_nonce, issuer_did)` per `super::issuer::POP_PAYLOAD_TAG`.
     #[serde(deserialize_with = "de_token_string")]
     pub c_nonce: String,
     /// `c_nonce` lifetime in seconds (Phase 1B: 300 = 5 min).
@@ -313,7 +313,7 @@ pub struct ProofOfPossession {
     pub proof_type: String,
     /// Base64url-encoded `Ed25519Envelope` bytes. The envelope's
     /// payload MUST equal the domain-tagged, length-prefixed
-    /// `POP_DOMAIN_TAG ‖ len(c_nonce) ‖ c_nonce ‖ len(issuer_did) ‖
+    /// `POP_PAYLOAD_TAG ‖ len(c_nonce) ‖ c_nonce ‖ len(issuer_did) ‖
     /// issuer_did` structure built by `super::issuer::proof_payload`;
     /// signature MUST be the member's Ed25519 over those bytes.
     #[serde(deserialize_with = "de_envelope_string")]

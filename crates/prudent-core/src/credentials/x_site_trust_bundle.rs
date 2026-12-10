@@ -18,9 +18,8 @@
 //!    discovery assembles a chain. A substituted bundle that swaps
 //!    legitimate TCs for fabricated ones would fail at chain walk.
 //!
-//! L25 domain separation isn't applicable at the bundle level (no
-//! signature); the contained TCs inherit it via the
-//! [`x_site_tc_signing_input`](super::x_site_tc_signing_input) helper.
+//! Use the strict RFC COSE signing/verification API with the operation-selected
+//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 //!
 //! # L7 caps
 //!

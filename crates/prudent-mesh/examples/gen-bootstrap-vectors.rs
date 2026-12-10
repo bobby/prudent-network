@@ -31,15 +31,9 @@
 //! path against the signer credential needs a trusted-root setup that
 //! the bootstrap loader test does not need.
 //!
-//! - **What this vector locks (L5):** the dCBOR encoding of the
-//!   `SignedBootstrapList` wrapper + the inner `BootstrapList` payload
-//!   + the L25 signing-input contract that signer and verifier share
-//!     (`bootstrap_list_signing_input`).
-//! - **What it does NOT lock:** the admission-Verifier 8-step pipeline
-//!   on the signer credential — that's covered by
-//!   `crates/prudent-mesh/tests/bootstrap_signature.rs` which already
-//!   tests every negative path (revoked signer, missing capability,
-//!   expired, wrong network GID, stripped signature) end-to-end.
+//! This locks wrapper and payload encoding plus the RFC COSE structure with
+//! `CosePurpose::BootstrapList`. It does not authenticate the placeholder signer
+//! credential; `tests/bootstrap_signature.rs` exercises the full admission path.
 //!
 //! Future vectors that exercise the full Verifier path can be added
 //! alongside this one as `signed-bootstrap-list-002.cbor` etc.

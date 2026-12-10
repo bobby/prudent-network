@@ -1,5 +1,7 @@
 # ADR-0005 — `prudent_core::codec::cbor` + `codec::cose` (Phase 0.F)
 
+**COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

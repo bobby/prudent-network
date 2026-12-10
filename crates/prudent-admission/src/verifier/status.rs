@@ -195,12 +195,11 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
                     bucket.issuer_did
                 ))
             })?;
-        // Verify over the L25 domain-separated signing input (ADR-0038)
-        // — bucket envelopes are signed via
-        // `status_list_bucket_signing_input` on both sides.
-        let signing_input =
-            prudent_core::status_list::status_list_bucket_signing_input(&envelope.payload);
-        prudent_core::crypto::primitives::verify_ed25519(key, &signing_input, &envelope.signature)
+        // Use the strict RFC COSE signing/verification API with the operation-selected
+        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+
+        (envelope)
+            .verify(prudent_core::codec::CosePurpose::StatusBucket, key)
             .map_err(|e| StatusError::SignatureRejected(format!("bucket envelope verify: {e}")))?;
         Ok(bucket)
     }
@@ -307,7 +306,6 @@ mod tests {
 
     // --- SignedStatusProvider tests ---
 
-    use prudent_core::crypto::primitives::sign_ed25519;
     use prudent_core::identity::derive_keyset_from_seed;
 
     fn signed_envelope_for(
@@ -318,8 +316,14 @@ mod tests {
         let payload = bucket.encode_payload();
         // Sign the L25 domain-separated signing input (ADR-0038) —
         // matches what `SignedStatusProvider::fetch` verifies against.
-        let signing_input = prudent_core::status_list::status_list_bucket_signing_input(&payload);
-        let signature = sign_ed25519(&secrets.ed25519, &signing_input);
+
+        let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::StatusBucket,
+            &secrets.ed25519,
+        )
+        .expect("COSE payload must fit the profile")
+        .signature;
         let envelope = Ed25519Envelope { payload, signature };
         (envelope, typed.ed25519)
     }

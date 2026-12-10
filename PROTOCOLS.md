@@ -56,43 +56,98 @@ Per-field schema limits remain mandatory and may be tighter.
 
 ## 3. COSE algorithm registry
 
-The COSE registry for post-quantum algorithms is in flux as of mid-2026. The table below names the algorithms used by both protocols, indicates IANA status, and specifies the **private-use codepoints** to use until standard allocations are final. When an allocation is finalised, implementations MUST migrate (the wire incompatibility is intentional — a clean cutover is preferable to undefined behaviour during transition).
+The signing profile uses assigned, fully specified algorithms. The current
+pre-release contract replaces prior envelope/signing conventions atomically;
+there is no legacy acceptance or algorithm negotiation inside these envelopes.
 
-### 3.1 Signing algorithms
+### 3.1 Signing algorithms and envelope profile
 
-| Algorithm | Standard | IANA COSE alg | Status | Private-use until allocated |
-|-----------|----------|---------------|--------|-----------------------------|
-| Ed25519 | RFC 8032 | -8 (EdDSA over Ed25519) | Finalised | Use IANA value |
-| ML-DSA-44 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft, not yet IANA-allocated | `-48` |
-| ML-DSA-65 | FIPS 204 | TBD via draft-ietf-cose-dilithium | Draft | `-49` |
-| Ed25519 + ML-DSA-44 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65537` |
-| Ed25519 + ML-DSA-65 hybrid | This spec + draft-ietf-pquip-hybrid-signature-spectrums | TBD | Proposed | `-65538` |
+| Algorithm | Standard | COSE alg |
+|---|---|---|
+| Ed25519 | RFC 8032 / RFC 9864 | `-19` |
+| ML-DSA-44 | FIPS 204 / RFC 9964 | `-48` |
+| ML-DSA-65 | FIPS 204 / RFC 9964 | `-49` |
 
-**Note on private-use range.** RFC 9053 §10 defines the COSE algorithm private-use range as `i < -65536` (codepoint integers strictly less than `-65536`). Earlier drafts of this spec proposed `-65010` / `-65011`; those values sit outside the COSE private-use range and would be rejected by any RFC-9053-conformant decoder (including `coset 0.4.2`, the Rust implementation we use). The actual codepoints for the hybrid algorithms are `-65537` (44) and `-65538` (65). Any future spec rev that introduces additional hybrid algs must allocate from `< -65536` to stay private-use-conformant until IANA assigns a real codepoint.
+**Strict profile (ADR-0090).** Envelopes are untagged RFC 9052 arrays, with
+inline byte-string payloads. All unprotected maps MUST be empty. Hybrid
+`COSE_Sign` body protected headers are exactly
+`{3: "application/octet-stream"}`; the two signature protected maps are
+exactly `{1: -19}` and `{1: -48}` (44) or `{1: -49}` (65), in that order.
+The typed receiving operation selects the required pair; neither entry is
+optional. There is no outer hybrid `alg`. `COSE_Sign1` has protected headers
+exactly `{1: -19, 3: "application/octet-stream"}` and one 64-byte signature;
+its uses remain restricted by the artifact's validity/security policy.
 
-**Hybrid encoding rule.** A hybrid signature is a `COSE_Sign` (not `COSE_Sign1`) envelope with exactly two `COSE_Signature` entries:
-- Entry 1: Ed25519 signature, `alg = -8`
-- Entry 2: ML-DSA-44 or ML-DSA-65 signature, `alg` = `-48` or `-49` respectively
+The content type describes an opaque payload (CBOR or canonical JSON, as the
+artifact contract requires). The expected application purpose is authenticated
+separately. Header extensions, `crit`, `kid`, duplicate/moved headers, other
+algorithms, noncanonical encodings, and detached (`nil`) payloads MUST be
+rejected. Validate raw outer and embedded CBOR against §2.1 before dependency
+parsing. Header bytes must match the exact canonical profile; do not discard
+unknown parameters and then reconstruct a different signing input.
 
-The envelope's outer `alg` field is the hybrid algorithm identifier (`-65537` or `-65538`). Verifiers MUST:
-1. Reject if the outer `alg` does not match a recognised hybrid identifier
-2. Reject if either inner `COSE_Signature` is missing
-3. Reject if either inner `COSE_Signature` fails verification
-4. Reject if the inner `alg` values do not match the outer hybrid identifier's specification
+**Standard signing computation.** Each leg signs its own RFC 9052 §4.4
+`Sig_structure`: `["Signature", body_protected, sign_protected, external_aad,
+payload]`; Sign1 uses `["Signature1", body_protected, external_aad, payload]`.
+The two hybrid inputs differ because their protected algorithm headers differ.
+Both signatures MUST verify against the expected party's corresponding keys.
+Do not prehash with a Prudent digest or prepend a tag to the RFC structure.
+ML-DSA uses the pure FIPS 204 algorithm with empty ML-DSA context per RFC 9964;
+Prudent's context is in COSE external AAD, not the ML-DSA context argument.
 
-Single-signature acceptance is a **stripping attack** and is non-conformant.
+**Authenticated purpose/context.** External AAD is
+`b"prudent-cose-v1\0" || u64_be(len(purpose)) || purpose ||
+u64_be(len(binding)) || binding`. Purpose is a closed, operation-selected
+ASCII identifier from the codec registry; binding is at most 1024 bytes and is
+supplied from the verifier's expected context. Current callers use an empty external binding; the authenticated purpose is
+mandatory. Consumers must still validate signed issuer, audience, network, and
+peer fields wherever the artifact defines them. An empty binding does not add
+network isolation to artifacts that omit such fields (notably root announcements
+and some L2 controls). The scoped-identity and cross-network replay review in
+#62/#79 must disposition those cases before sensitive deployment; this COSE
+repair does not establish that broader property. A verifier MUST NOT select its
+expected purpose or binding solely from untrusted envelope content. This is the
+maintainer-approved COSE-only L25 amendment (ADR-0087); raw non-COSE signatures
+retain their literal tag-and-length-prefix rule.
 
-**Pre-release COSE signing correction (ADR-0087, #69).** Standard COSE signatures
-MUST cover the RFC 9052 `Sig_structure`, including protected headers and
-application-purpose/context external AAD. The expected purpose is supplied by
-its typed verifying operation, not inferred solely from an untrusted payload.
-For COSE only, this authenticated binding replaces L25's literal leading-tag
-requirement, as explicitly approved by the maintainer. Non-COSE signing retains
-the tag-and-length-prefix rule. The existing payload-digest signature convention
-is being replaced; do not claim standard COSE interoperability until independent
-verification passes. Replace the affected pre-release schemas, vectors, and
-provisioned artifacts together; no legacy acceptance or dual verification is
-required.
+Receive operations enforce their artifact-specific encoded byte budget;
+ordinary codec decoding defaults to 1 MiB. An explicit receiver-selected budget
+may support a larger artifact, including the 4 MiB disaster batch. The codec
+hard ceiling is a 4 MiB inline payload plus 4096 bytes of framing/signature
+headroom. Never obtain a larger receive budget from sender-controlled content.
+
+The purpose registry is closed:
+
+| Artifact | Purpose bytes (ASCII) |
+|---|---|
+| Issuance proof of possession | `oid4vci-proof` |
+| Re-affirmation challenge | `reaffirmation-challenge` |
+| Member VC | `member-vc` |
+| Cross-Site trust credential | `x-site-trust` |
+| Federation group | `federation-group` |
+| Capability delta | `capability-delta` |
+| Re-affirmation credential | `reaffirmation` |
+| Offline offer | `offline-offer` |
+| MeshCore PSK envelope | `meshcore-psk` |
+| Status bucket | `status-bucket` |
+| Status snapshot | `status-snapshot` |
+| Status mutation | `status-mutation` |
+| DID document companion | `did-document` |
+| Disaster officer set | `disaster-officer-set` |
+| Disaster log entry | `disaster-log-entry` |
+| Disaster batch | `disaster-batch` |
+| Root announcement | `root-announcement` |
+| Peer advertisement | `peer-advertisement` |
+| Bootstrap list | `bootstrap-list` |
+| L2 boot nonce | `l2-boot-nonce` |
+| L2 group epoch | `l2-group-epoch` |
+| L2 pairwise initiation | `l2-pairwise-init` |
+| L2 pairwise response | `l2-pairwise-response` |
+
+The normative wire shapes live in `spec/cddl/core/cose.cddl`. This is a Prudent
+credential/application profile carried in standard COSE, not a claim of general
+W3C VC/CWT compatibility. Replace all pre-release test/provisioned artifacts
+with the current profile; no dual verification, fallback, or migration shim.
 
 ### 3.2 KEM (key encapsulation) algorithms
 
@@ -305,7 +360,7 @@ codec's unit tests in the `prudent-l2` crate own round-trip correctness):
 |------|-----------|-----------|-------|
 | Frame + envelope AEAD | ChaCha20-Poly1305 | COSE 24 | §3.3 universal AEAD choice; an AES-256-GCM alternate codepoint is **deferred to Gate V1** (RK3528A crypto-extensions check) |
 | Pairwise + envelope KEM | X25519 + ML-KEM-768 hybrid | TLS `0x11EC`; internal combiner id `0x0F44` | the ADR-0078 concatenation combiner, promoted to `prudent_core::crypto::hybrid_kem`; secret 96 B, public 1216 B, enc 1120 B |
-| Control-frame signing | Ed25519 + ML-DSA-44 hybrid | COSE −65537 | `COSE_Sign` two-entry dual-verify (L4). **All four** control frames are hybrid-signed — an epoch persists until the next membership change, past the ≤ 24 h ceiling §3.1 sets for single-algorithm `COSE_Sign1` |
+| Control-frame signing | Ed25519 + ML-DSA-44 hybrid | COSE −19 and −48 | `COSE_Sign` two-entry dual-verify (L4). **All four** control frames are hybrid-signed — an epoch persists until the next membership change, past the ≤ 24 h ceiling §3.1 sets for single-algorithm `COSE_Sign1` |
 | KDF | HKDF-SHA-256 | inline | info strings in §9.7 |
 
 ### 9.4 Nonce discipline and replay window

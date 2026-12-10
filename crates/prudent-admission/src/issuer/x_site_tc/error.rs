@@ -9,6 +9,8 @@ use thiserror::Error;
 /// developer-error metric without needing the full inputs.
 #[derive(Debug, Error)]
 pub enum XSiteTCIssueError {
+    #[error("COSE signing rejected: {0}")]
+    Cose(#[from] prudent_core::codec::cose::EnvelopeError),
     /// `recognised_capabilities` is NOT a subset of the issuer's own
     /// parent capability scope. The wire-format decode is permissive
     /// (the chain walker enforces L8 against the *parent* chain link),

@@ -9,6 +9,8 @@ use crate::verifier::status::StatusError;
 /// Top-level error returned by [`super::RacServer`] methods.
 #[derive(Debug, Error)]
 pub enum RacError {
+    #[error("COSE signing rejected: {0}")]
+    Cose(#[from] prudent_core::codec::cose_sign1::CoseSign1Error),
     // --- Message 1 (request) ----------------------------------------
     /// Request decode failed (CBOR, type field, or size cap).
     #[error("re-affirmation request decode failed: {0}")]

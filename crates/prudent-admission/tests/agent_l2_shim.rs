@@ -18,12 +18,8 @@ use prudent_admission::agents::{Agent, AgentState, MemberView};
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, StatusListRef};
-use prudent_core::crypto::hybrid::verify_hybrid_44;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
-use prudent_core::l2::{
-    boot_nonce_signing_input, group_epoch_signing_input, BootNonceAnnouncement, GroupEpochEnvelope,
-    MacAddr, PairwiseInit,
-};
+use prudent_core::l2::{BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
@@ -79,8 +75,13 @@ fn distributor_envelope_verifies_and_recipient_opens_dek() {
     // Decode envelope, verify hybrid signature over the L25 digest
     // against the DISTRIBUTOR's identity.
     let env = HybridEnvelope44::decode(bytes).expect("decode env");
-    let digest = group_epoch_signing_input(&env.payload);
-    verify_hybrid_44(&dist_ks.ed25519, &dist_ks.mldsa, &digest, &env.signature)
+
+    (env)
+        .verify(
+            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            &dist_ks.ed25519,
+            &dist_ks.mldsa,
+        )
         .expect("distributor signature verifies");
 
     let msg = GroupEpochEnvelope::decode_from_envelope(&env).expect("decode payload");
@@ -116,8 +117,13 @@ fn boot_nonce_announcement_verifies() {
         .boot_nonce_announcement
         .expect("boot nonce on first tick");
     let env = HybridEnvelope44::decode(&bytes).expect("decode");
-    let digest = boot_nonce_signing_input(&env.payload);
-    verify_hybrid_44(&dist_ks.ed25519, &dist_ks.mldsa, &digest, &env.signature)
+
+    (env)
+        .verify(
+            prudent_core::codec::CosePurpose::L2BootNonce,
+            &dist_ks.ed25519,
+            &dist_ks.mldsa,
+        )
         .expect("boot-nonce signature verifies");
     let msg = BootNonceAnnouncement::decode_from_envelope(&env).expect("payload");
     assert_eq!(msg.sender_thumbprint, dist_ks.thumbprint().0);

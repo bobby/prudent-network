@@ -14,7 +14,6 @@ use dcbor::{CBORCase, Map, CBOR};
 use thiserror::Error;
 
 use crate::codec::cbor::CodecError;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{CredentialError, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN};
 
 /// Maximum number of buckets per snapshot (L7). 1024 buckets ×
@@ -194,29 +193,6 @@ impl StatusSnapshot {
         crate::credentials::insert_bytes(&mut map, "roughtime_proof", &self.roughtime_proof);
         map
     }
-}
-
-/// L25 domain-separation tag for [`StatusSnapshot`] signing (ADR-0035,
-/// inheriting the discipline locked in ADR-0033 for the four hybrid-
-/// signed credentials). The Site root Ed25519 key signs many other
-/// Prudent artifacts (MemberVC + the other three hybrid credentials
-/// via their hybrid pair, OfflineOffer, DID Documents) and snapshots
-/// MUST be cryptographically distinguishable at the signing-input
-/// layer — not via the canonical-CBOR `"type"` discriminator alone,
-/// which is defense-in-depth only.
-pub const STATUS_SNAPSHOT_DOMAIN_TAG: &[u8] = b"prudent-status-snapshot-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
-/// key signs for a [`StatusSnapshot`] per ADR-0035.
-///
-/// The hash input is
-/// `STATUS_SNAPSHOT_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`.
-///
-/// Both the signer (`prudent_admission::operations::snapshot_signer`)
-/// and every verifier path call this helper so the signing input is
-/// byte-identical on both sides.
-pub fn status_snapshot_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(STATUS_SNAPSHOT_DOMAIN_TAG, canonical_payload)
 }
 
 fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {

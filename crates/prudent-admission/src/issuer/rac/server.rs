@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{rac_signing_input, DidUri, Rac, StatusListRef};
-use prudent_core::crypto::primitives::{sign_ed25519, verify_ed25519};
+use prudent_core::credentials::{DidUri, Rac, StatusListRef};
+use prudent_core::crypto::primitives::verify_ed25519;
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::reaffirmation::{
     proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
@@ -198,28 +198,11 @@ impl RacServer {
             valid_until,
             challenge_id: nonce.challenge_id,
         };
-        let payload = challenge.encode_payload();
-        // Bare-payload Site-root Ed25519 signing (pre-ADR-0038);
-        // ReAffirmChallenge is the lone remaining bare-payload signing
-        // flow in-tree. Safety today does NOT depend on "no in-tree
-        // verifier exists yet" — the envelope is consumed by an
-        // out-of-tree wallet (member-side) on the public OID4VCI
-        // surface, so the signature IS being checked, just not by
-        // this codebase. The freshness/replay-resistance properties
-        // come from `challenge_id` + `nonce` + `site_timestamp` +
-        // `valid_until` fields that the member echoes verbatim in
-        // `ReAffirmProof` (Message 3) — the proof verifier (this
-        // same module's `handle_proof`) re-derives the challenge
-        // from those echoes and validates them under the
-        // single-use challenge store and the domain-separated
-        // RAC_PROOF helper. So the bare-payload signature on this
-        // envelope authenticates the channel for the wallet but
-        // does NOT participate in the security gates this server
-        // enforces. The fix lands when the audit-side verifier
-        // ships so helper + caller + verifier migrate atomically
-        // (ADR-0038 §"Open issues" item 1).
-        let signature = sign_ed25519(&self.site_signing_key, &payload);
-        let envelope = Ed25519Envelope { payload, signature };
+        let envelope = Ed25519Envelope::sign(
+            challenge.encode_payload(),
+            prudent_core::codec::CosePurpose::ReaffirmationChallenge,
+            &self.site_signing_key,
+        )?;
         // Cache challenge.
         self.challenge_store.insert(CachedChallenge {
             challenge_id: nonce.challenge_id,
@@ -289,10 +272,15 @@ impl RacServer {
             valid_until: now_ms.saturating_add(self.rac_validity_ms),
             issuer_did: self.site_did.clone(),
         };
-        // Sign the L25 domain-separated signing input (ADR-0038).
+        // Authenticate the RAC payload with its expected COSE purpose.
         let payload = rac.encode_payload();
-        let signing_input = rac_signing_input(&payload);
-        let signature = sign_ed25519(&self.site_signing_key, &signing_input);
+
+        let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+            payload.to_vec(),
+            prudent_core::codec::CosePurpose::Reaffirmation,
+            &self.site_signing_key,
+        )?
+        .signature;
         let envelope = Ed25519Envelope { payload, signature };
         Ok(IssuedRac { rac, envelope })
     }

@@ -9,7 +9,6 @@ use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use super::{DisasterError, MAX_OFFICERS_PER_SET, MAX_OFFICER_ID_LEN, MAX_OFFICER_SET_PAYLOAD};
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::codec::domain_separated_digest;
 use crate::credentials::{
     extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
     open_map_with_limit, CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -148,22 +147,6 @@ impl DisasterOfficerSet {
     pub fn find_officer(&self, officer_id: &str) -> Option<&Officer> {
         self.officers.iter().find(|o| o.officer_id == officer_id)
     }
-}
-
-/// L25 domain-separation tag for [`DisasterOfficerSet`] signing
-/// (ADR-0038). The Site root Ed25519 key signs many Prudent
-/// artifacts; the officer set's signing input MUST carry an explicit
-/// `prudent-disaster-officer-set-v1` tag.
-pub const DISASTER_OFFICER_SET_DOMAIN_TAG: &[u8] = b"prudent-disaster-officer-set-v1\0";
-
-/// Compute the canonical 32-byte SHA-256 digest the Site root Ed25519
-/// key signs for a [`DisasterOfficerSet`] per ADR-0038.
-///
-/// The hash input is
-/// `DISASTER_OFFICER_SET_DOMAIN_TAG ‖ len_be(canonical_payload) ‖
-/// canonical_payload`.
-pub fn disaster_officer_set_signing_input(canonical_payload: &[u8]) -> [u8; 32] {
-    domain_separated_digest(DISASTER_OFFICER_SET_DOMAIN_TAG, canonical_payload)
 }
 
 fn officer_to_map(o: &Officer) -> Map {
@@ -349,21 +332,5 @@ mod tests {
         let set = sample_set();
         assert!(set.find_officer("alice").is_some());
         assert!(set.find_officer("eve").is_none());
-    }
-
-    #[test]
-    fn l25_domain_tag_is_load_bearing() {
-        // Locks ADR-0038 at the helper layer for DisasterOfficerSet.
-        use crate::crypto::primitives::{sign_ed25519, verify_ed25519};
-        use crate::identity::derive_keyset_from_seed;
-        let (ks, sks) = derive_keyset_from_seed([0x77; 32]);
-        let payload = sample_set().encode_payload();
-        let digest = disaster_officer_set_signing_input(&payload);
-        let bare_sig = sign_ed25519(&sks.ed25519, &payload);
-        let domain_sig = sign_ed25519(&sks.ed25519, &digest);
-        assert!(verify_ed25519(&ks.ed25519, &digest, &bare_sig).is_err());
-        assert!(verify_ed25519(&ks.ed25519, &payload, &domain_sig).is_err());
-        verify_ed25519(&ks.ed25519, &digest, &domain_sig)
-            .expect("matched domain-tagged pair verifies");
     }
 }
