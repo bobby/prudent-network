@@ -12,6 +12,9 @@
 //! sites (including the `test_support` fixtures mesh's daemon tests consume)
 //! keep working unchanged.
 
+#[cfg(test)]
+#[path = "../../../prudent-admission/tests/support/content.rs"]
+mod content_log;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -60,6 +63,7 @@ pub fn build_file_status_provider(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use prudent_core::transparency::LoggedEnvelope44;
 
     use flate2::write::GzEncoder;
     use flate2::Compression;
@@ -73,13 +77,12 @@ pub(crate) mod test_support {
 
     use prudent_core::capability::{Scope, ScopeSet};
     use prudent_core::codec::cose::HybridEnvelope44;
-    use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+    use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 
     use prudent_core::identity::{
         derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle,
     };
     use prudent_core::status_list::StatusListBucket;
-    use sha2::{Digest, Sha256};
 
     const LOG_BYTE: u8 = 0xCC;
     const NOW_MS: u64 = 1_750_000_000_000;
@@ -108,13 +111,6 @@ pub(crate) mod test_support {
                 bytes,
             }
         }
-    }
-
-    fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update([0u8]);
-        h.update(data);
-        h.finalize().into()
     }
 
     fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
@@ -161,19 +157,7 @@ pub(crate) mod test_support {
         issuer: &Party,
         caps: ScopeSet,
         bucket_index: u32,
-    ) -> HybridEnvelope44 {
-        let leaf = rfc6962_leaf(vc_id);
-        let proof = InclusionProof {
-            log_id: [LOG_BYTE; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: SthRef {
-                tree_size: 1,
-                root_hash: leaf,
-                timestamp: NOW_MS,
-                sig: vec![],
-            },
-        };
+    ) -> LoggedEnvelope44 {
         let vc = MemberVC {
             vc_id: *vc_id,
             issuer: issuer.did.clone(),
@@ -184,7 +168,6 @@ pub(crate) mod test_support {
             valid_until: VALID_UNTIL,
             status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
                 .expect("URL within cap"),
-            transparency_proof: proof,
         };
         let payload = vc.encode_payload();
 
@@ -196,10 +179,23 @@ pub(crate) mod test_support {
         )
         .expect("COSE payload must fit the profile")
         .signature;
-        HybridEnvelope44 { payload, signature }
+        super::content_log::logged(
+            HybridEnvelope44 { payload, signature },
+            prudent_core::codec::CosePurpose::MemberVc,
+            &issuer.bytes,
+            prudent_admission::transparency::LogId([LOG_BYTE; 32]),
+        )
     }
 
     fn snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> AdmissionSnapshot {
+        let member = Party::from_seed(0x41, "member.snap.example");
+        let logged = member_vc(
+            vc_id,
+            &member,
+            issuer,
+            ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+            10,
+        );
         AdmissionSnapshot {
             version: ADMISSION_SNAPSHOT_VERSION,
             log_id: [LOG_BYTE; 32],
@@ -210,7 +206,7 @@ pub(crate) mod test_support {
             }],
             rekor_sth: Some(SnapshotSth {
                 tree_size: 1,
-                root_hash: rfc6962_leaf(vc_id),
+                root_hash: logged.receipt.inclusion.checkpoint.root_hash,
                 observed_at_ms: NOW_MS,
             }),
         }
@@ -226,7 +222,7 @@ pub(crate) mod test_support {
     /// `mesh.peer`-scoped member VC envelope, the Site root trust anchor,
     /// and a `now_ms` inside the VC's validity window. The single source of
     /// truth for "a snapshot that admits this member".
-    pub(crate) fn legit_member_setup() -> (AdmissionSnapshot, HybridEnvelope44, SiteRootPubkey, u64)
+    pub(crate) fn legit_member_setup() -> (AdmissionSnapshot, LoggedEnvelope44, SiteRootPubkey, u64)
     {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
         let member = Party::from_seed(0x41, "member.snap.example");

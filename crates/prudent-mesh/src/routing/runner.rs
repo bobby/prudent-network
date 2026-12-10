@@ -391,7 +391,7 @@ struct RunnerState {
     /// Fired by `exit_disaster_mode_with_batch` and then cleared.
     /// Only present when the `admission-trust` feature is enabled.
     #[cfg(feature = "admission-trust")]
-    disaster_batch_submitter: Option<Arc<dyn prudent_admission::disaster::BatchSubmitter>>,
+    disaster_batch_submitter: Option<Arc<dyn prudent_admission::transparency::ContentLogSubmitter>>,
     /// ADR-0077: per-VC-admitted-peer gateway authorization. Presence of
     /// a key means the peer was admitted via a Member VC; the value is
     /// whether that VC's `effective_capabilities` include `mesh.gateway`.
@@ -1686,7 +1686,7 @@ impl TreeRunner {
     /// Exit Disaster Mode (unconditional variant).
     ///
     /// Clears `disaster_entered_at_ms` and (under the `admission-trust`
-    /// feature) drops any stored `BatchSubmitter` so a subsequent
+    /// feature) drops any stored `ContentLogSubmitter` so a subsequent
     /// `enter_disaster_mode_with_config` starts from a clean slate. Does
     /// NOT trigger retroactive batch submission; use
     /// [`exit_disaster_mode_with_batch`] for that.
@@ -1851,12 +1851,15 @@ impl TreeRunner {
     }
 
     /// Exit Disaster Mode, submitting `batch_envelope` retroactively to Rekor.
+    /// Returns the validated detached bundle for protected audit persistence;
+    /// completion metrics do not replace retaining this evidence. An explicit
+    /// batch without a configured submitter is an error, not a silent skip.
     ///
     /// Steps:
-    /// 1. Takes the stored `BatchSubmitter` (set by
+    /// 1. Takes the stored `ContentLogSubmitter` (set by
     ///    [`enter_disaster_mode_with_config`]).
     /// 2. If both `batch_envelope` and a submitter are present, calls
-    ///    `submitter.submit(batch_envelope)`. On `Ok` bumps
+    ///    `batch_envelope.submit(submitter, now_ms / 1000).await`. On `Ok` bumps
     ///    `retroactive_ingestions_completed`; on `Err` bumps
     ///    `retroactive_ingestion_failures` and emits `tracing::error!`
     ///    so the failure is visible (L11) without making the runner
@@ -1866,8 +1869,11 @@ impl TreeRunner {
     ///    batch externally; the routing plane must not stay pinned in
     ///    disaster mode because submission failed.
     ///
-    /// `batch_envelope` is the [`prudent_core::codec::cose::HybridEnvelope44`]
-    /// returned by [`prudent_admission::disaster::build_batch`]. Pass `None`
+    /// `batch_envelope` is a retryable [`prudent_admission::transparency::PendingLogged44`]
+    /// prepared from [`prudent_admission::disaster::build_batch`] with its actual
+    /// Site keys, private opening, and selected log. Retain it for retry on
+    /// submission failure. `now_ms` is the caller's trusted observation clock.
+    /// Pass `None`
     /// to skip retroactive submission (useful when the caller handles
     /// submission externally or no credentials were issued during the
     /// partition).
@@ -1878,8 +1884,12 @@ impl TreeRunner {
     #[cfg(feature = "admission-trust")]
     pub async fn exit_disaster_mode_with_batch(
         &self,
-        batch_envelope: Option<&prudent_core::codec::cose::HybridEnvelope44>,
-    ) {
+        batch_envelope: Option<&prudent_admission::transparency::PendingLogged44>,
+        now_ms: u64,
+    ) -> Result<
+        Option<prudent_core::transparency::LoggedEnvelope44>,
+        prudent_admission::transparency::ContentLogError,
+    > {
         let mut s = self.state.lock().await;
         s.disaster_entered_at_ms = None;
         let submitter = s.disaster_batch_submitter.take();
@@ -1918,23 +1928,23 @@ impl TreeRunner {
         };
         drop(s); // release the lock before any potentially-blocking I/O
 
-        if let (Some(submitter), Some(envelope)) = (submitter, batch_envelope) {
-            match submitter.submit(envelope) {
-                Ok(_) => self.metrics.inc_retroactive_ingestion_completed(),
-                Err(err) => {
-                    // L11: the failure is bumped on a dedicated counter
-                    // AND logged. The differential between
-                    // `retroactive_ingestions_completed` and a "this exit
-                    // intended to submit" is not the operator's signal;
-                    // `retroactive_ingestion_failures` is.
-                    self.metrics.inc_retroactive_ingestion_failure();
-                    tracing::error!(
-                        target: "prudent_mesh::disaster",
-                        error = %err,
-                        "retroactive Rekor batch submission failed on exit_disaster_mode_with_batch; \
-                         operator must retry externally",
-                    );
-                }
+        let submission = match (submitter, batch_envelope) {
+            (Some(submitter), Some(pending)) => pending
+                .submit(submitter.as_ref(), now_ms / 1000)
+                .await
+                .map(Some),
+            (None, Some(_)) => Err(prudent_admission::transparency::ContentLogError::Response(
+                "no content log submitter configured for requested batch",
+            )),
+            (_, None) => Ok(None),
+        };
+        match &submission {
+            Ok(Some(_)) => self.metrics.inc_retroactive_ingestion_completed(),
+            Ok(None) => {}
+            Err(error) => {
+                self.metrics.inc_retroactive_ingestion_failure();
+                tracing::error!(target:"prudent_mesh::disaster",error=%error,
+                    "retroactive batch submission failed; retain pending artifact and retry externally");
             }
         }
         self.metrics.set_disaster_mode_active(false);
@@ -1953,6 +1963,7 @@ impl TreeRunner {
             // case and would otherwise mask the wiring fault.
             self.metrics.inc_endpoint_trust_mode_restore_declined();
         }
+        submission
     }
 
     /// Caller must check

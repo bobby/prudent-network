@@ -60,11 +60,17 @@ fn locked_signed_bootstrap_list_001_decodes() {
     // where the placeholder payload changes in only one of the
     // generator / fixture sources before the round-trip test fires.
     assert_eq!(
-        decoded.signer_credential.payload, FIXTURE_SIGNER_CREDENTIAL_PAYLOAD,
+        decoded.signer_credential.envelope.payload, FIXTURE_SIGNER_CREDENTIAL_PAYLOAD,
         "signer_credential.payload bytes do not match the locked fixture",
     );
-    assert_eq!(decoded.signer_credential.signature.ed25519, [0u8; 64]);
-    assert_eq!(decoded.signer_credential.signature.mldsa, vec![0u8; 2420]);
+    assert_eq!(
+        decoded.signer_credential.envelope.signature.ed25519,
+        [0u8; 64]
+    );
+    assert_eq!(
+        decoded.signer_credential.envelope.signature.mldsa,
+        vec![0u8; 2420]
+    );
 
     // Envelope payload must be non-empty (the inner BootstrapList encoded
     // as bytes). Exact-byte fidelity is covered by the round-trip test.

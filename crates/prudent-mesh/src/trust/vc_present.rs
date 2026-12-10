@@ -44,7 +44,7 @@ use prudent_core::capability::Scope;
 #[cfg(feature = "admission-trust")]
 use prudent_core::codec::cbor::decode_with_limit;
 #[cfg(feature = "admission-trust")]
-use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::transparency::LoggedEnvelope44;
 #[cfg(feature = "admission-trust")]
 use quinn::{RecvStream, SendStream};
 
@@ -436,13 +436,13 @@ fn verify_peer_vc(
     now_ms: u64,
 ) -> Result<VerifiedClaim, TrustError> {
     let envelope =
-        HybridEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
+        LoggedEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
 
     let chain: Vec<ChainLink> = peer_vc
         .chain_cbor
         .iter()
         .map(|bytes| {
-            HybridEnvelope44::decode(bytes)
+            LoggedEnvelope44::decode(bytes)
                 .map(ChainLink::new)
                 .map_err(|e| TrustError::Codec(e.to_string()))
         })

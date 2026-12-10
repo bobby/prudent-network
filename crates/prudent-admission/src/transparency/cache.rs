@@ -47,10 +47,9 @@ pub const NOMINAL_TTL_SECS: u64 = 24 * 60 * 60;
 /// validate.
 pub const DISASTER_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
-/// SHA-256 over the Rekor log's public key. The verifier (1A.5)
-/// derives this from the issuer Site's `did:web` `RekorV2` service
-/// entry; the credential's [`prudent_core::credentials::InclusionProof`]
-/// embeds the same value at `log_id`.
+/// Full C2SP log-key identifier: SHA-256(name || newline ||
+/// algorithm-prefixed key bytes), derived by PinnedContentLog from validated
+/// verifier configuration. A detached ContentInclusion references this ID.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LogId(pub [u8; 32]);
 

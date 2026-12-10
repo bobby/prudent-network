@@ -11,11 +11,9 @@ use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
 
-use super::member_vc::decode_inclusion_proof;
 use super::{
     extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
-    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
-    MAX_DID_URI_LEN,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -41,8 +39,6 @@ pub struct FederationGroup {
     pub valid_until: u64,
     /// Group admin Site that issued this credential.
     pub issuer: DidUri,
-    /// Rekor v2 inclusion proof.
-    pub transparency_proof: InclusionProof,
 }
 
 impl FederationGroup {
@@ -90,17 +86,22 @@ impl FederationGroup {
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
-        let transparency_proof = decode_inclusion_proof(&map)?;
 
-        Ok(Self {
+        let claim = Self {
             group_id,
             member_sites,
             unified_capabilities,
             valid_from,
             valid_until,
             issuer,
-            transparency_proof,
-        })
+        };
+        if claim.encode_payload() != payload {
+            return Err(CredentialError::WrongField {
+                field: "credential",
+                reason: "unexpected fields or noncanonical claim shape",
+            });
+        }
+        Ok(claim)
     }
 
     fn to_map(&self) -> Map {
@@ -121,28 +122,6 @@ impl FederationGroup {
         map.insert("valid_until", self.valid_until);
         map.insert("issuer", self.issuer.as_str().to_string());
 
-        let mut tp_map = Map::new();
-        insert_bytes(&mut tp_map, "log_id", &self.transparency_proof.log_id);
-        tp_map.insert("log_index", self.transparency_proof.log_index);
-        let path_bytes: Vec<dcbor::ByteString> = self
-            .transparency_proof
-            .merkle_path
-            .iter()
-            .map(|h| dcbor::ByteString::from(h.as_slice()))
-            .collect();
-        tp_map.insert("merkle_path", path_bytes);
-        let mut sth_map = Map::new();
-        sth_map.insert("tree_size", self.transparency_proof.sth_ref.tree_size);
-        insert_bytes(
-            &mut sth_map,
-            "root_hash",
-            &self.transparency_proof.sth_ref.root_hash,
-        );
-        sth_map.insert("timestamp", self.transparency_proof.sth_ref.timestamp);
-        insert_bytes(&mut sth_map, "sig", &self.transparency_proof.sth_ref.sig);
-        tp_map.insert("sth_ref", sth_map);
-        map.insert("transparency_proof", tp_map);
-
         map
     }
 }
@@ -150,7 +129,6 @@ impl FederationGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::SthRef;
 
     fn sample_group() -> FederationGroup {
         FederationGroup {
@@ -164,17 +142,6 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 365 * 24 * 60 * 60 * 1000,
             issuer: DidUri::new("did:web:admin.example").unwrap(),
-            transparency_proof: InclusionProof {
-                log_id: [0x33; 32],
-                log_index: 555,
-                merkle_path: vec![[0x44; 32]],
-                sth_ref: SthRef {
-                    tree_size: 1_000,
-                    root_hash: [0x55; 32],
-                    timestamp: 1_700_000_100_000,
-                    sig: vec![0x66; 64],
-                },
-            },
         }
     }
 

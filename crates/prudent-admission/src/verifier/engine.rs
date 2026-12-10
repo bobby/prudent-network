@@ -1,5 +1,5 @@
 //! `Verifier::verify` orchestrator: an 8-step state machine that
-//! turns a presented `HybridEnvelope44` + optional X-Site TC chain
+//! turns a presented `LoggedEnvelope44` + optional X-Site TC chain
 //! into either an accepted `VerifiedClaim` or a discriminated
 //! `VerifierError`.
 //!
@@ -13,18 +13,17 @@
 use std::sync::Arc;
 
 use prudent_core::capability::{Scope, ScopeSet};
-use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC};
 use prudent_core::identity::KeySetBytes;
+use prudent_core::transparency::LoggedEnvelope44;
 
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
 use super::status::StatusBucketProvider;
-use crate::transparency::{
-    check_proof_matches_sth, verify_inclusion_proof, LogId, STHCache, STHLookup,
-};
+use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 
 /// Input to a single verification call.
 ///
@@ -54,20 +53,20 @@ use crate::transparency::{
 /// whose admin is not a trusted root are silently skipped (the
 /// verifier cannot authenticate them).
 pub struct VerifierInput {
-    pub envelope: HybridEnvelope44,
+    pub envelope: LoggedEnvelope44,
     pub chain: Vec<ChainLink>,
     pub required_capability: Scope,
     pub now_ms: u64,
     /// Phase 1B.0: Capability Deltas the caller wants applied.
-    pub active_deltas: Vec<HybridEnvelope44>,
+    pub active_deltas: Vec<LoggedEnvelope44>,
     /// Phase 1B.0: Federation Groups the caller wants considered.
-    pub federation_groups: Vec<HybridEnvelope44>,
+    pub federation_groups: Vec<LoggedEnvelope44>,
 }
 
 impl VerifierInput {
     /// Convenience constructor for the simple case — no Deltas, no
     /// Federation Groups, no chain. Matches the pre-1B.0 ergonomics.
-    pub fn new(envelope: HybridEnvelope44, required_capability: Scope, now_ms: u64) -> Self {
+    pub fn new(envelope: LoggedEnvelope44, required_capability: Scope, now_ms: u64) -> Self {
         Self {
             envelope,
             chain: vec![],
@@ -145,8 +144,7 @@ impl Verifier {
     ///   re-checking the signature here).
     /// - `sth_cache`: pre-warmed Rekor STH cache for inclusion-proof
     ///   verification.
-    /// - `rekor_log_id`: SHA-256 over the pinned Rekor log's public
-    ///   key. All credentials presented to this verifier must
+    /// - `rekor_log_id`: full C2SP ID derived from the pinned log verifier. All credentials presented to this verifier must
     ///   reference this log. (Phase 1A: single-log scope. Federation
     ///   in Phase 1D.)
     pub fn new(
@@ -173,7 +171,7 @@ impl Verifier {
     /// each step short-circuits with one of ~20 discriminated
     /// `VerifierError` variants per L11:
     ///
-    /// 1. **Envelope decode.** `HybridEnvelope44::decode` enforces L4
+    /// 1. **Envelope decode.** `LoggedEnvelope44::decode` enforces L4
     ///    stripping defence + L7 size caps + detached-payload
     ///    rejection. → [`VerifierError::EnvelopeDecode`].
     /// 2. **Claim decode.** `MemberVC::decode_from_envelope` extracts
@@ -211,7 +209,7 @@ impl Verifier {
     ///    [`VerifierError::StatusBucket`] /
     ///    [`VerifierError::Revoked`].
     /// 7. **Rekor inclusion.** Verify the credential's
-    ///    `transparency_proof` against the cached STH for the pinned
+    ///    detached content-bound receipt against the cached checkpoint for the pinned
     ///    log. → [`VerifierError::Rekor`] /
     ///    [`VerifierError::Proof`].
     /// 8. **Capability match.** Confirm `required_capability ∈
@@ -220,14 +218,15 @@ impl Verifier {
     pub fn verify(&self, input: VerifierInput) -> Result<VerifiedClaim, VerifierError> {
         // Step 1 + 2: re-run envelope decode on the caller-provided
         // typed value, then extract the claim. The re-encode-decode
-        // round-trip is deliberate: `HybridEnvelope44` exposes a
+        // round-trip is deliberate: `LoggedEnvelope44` exposes a
         // public `payload: Vec<u8>` field, so a literal-constructed
         // value can bypass the L4 stripping / L7 size-cap /
         // detached-payload rejection that `decode` enforces. The
         // round-trip forces those checks to run on every verify
         // call regardless of how the caller built the value.
-        let envelope = HybridEnvelope44::decode(&input.envelope.encode()?)?;
-        let claim = MemberVC::decode_from_envelope(&envelope)?;
+        let logged = LoggedEnvelope44::decode(&input.envelope.encode()?)?;
+        let envelope = &logged.envelope;
+        let claim = MemberVC::decode_from_envelope(envelope)?;
 
         // Step 3: temporal validity.
         if input.now_ms < claim.valid_from {
@@ -343,50 +342,36 @@ impl Verifier {
             });
         }
 
-        // Step 7: Rekor inclusion proof. The pinned `rekor_log_id`
-        // must match the credential's `transparency_proof.log_id`.
-        let proof = &claim.transparency_proof;
-        if proof.log_id != self.rekor_log_id.0 {
-            // Surface the log-id mismatch via the transparency error
-            // type so operators see a single discriminator family for
-            // "the proof points at a log this verifier doesn't trust."
-            return Err(VerifierError::Rekor(
-                crate::transparency::RekorError::LogIdMismatch {
-                    client: self.rekor_log_id.0,
-                    proof: proof.log_id,
-                },
-            ));
+        // Detached receipt binds the exact signed artifact and authenticated issuer.
+        self.verify_receipt(
+            &logged,
+            CosePurpose::MemberVc,
+            &issuer_pubkeys,
+            input.now_ms,
+        )?;
+        // The chain walk authenticates each hop's signing keys; every hop must
+        // also carry a content-bound receipt under those exact keys.
+        if chain_ceiling.is_some() {
+            let mut keys = self
+                .trusted_roots
+                .iter()
+                .find(|root| {
+                    prudent_core::credentials::XSiteTC::decode_from_envelope(
+                        &input.chain[0].envelope.envelope,
+                    )
+                    .is_ok_and(|tc| tc.issuer == root.site)
+                })
+                .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?
+                .root_pubkeys
+                .clone();
+            for link in &input.chain {
+                self.verify_receipt(&link.envelope, CosePurpose::XSiteTrust, &keys, input.now_ms)?;
+                keys = prudent_core::credentials::XSiteTC::decode_from_envelope(
+                    &link.envelope.envelope,
+                )?
+                .subject_root_pubkeys;
+            }
         }
-        // Cache lookup using seconds (the STH cache TTL is in
-        // seconds). The credential's `now_ms` divides by 1000.
-        let now_secs = input.now_ms / 1000;
-        let sth = match self.sth_cache.lookup(&self.rekor_log_id, now_secs) {
-            STHLookup::Fresh(s) => s,
-            STHLookup::Stale => {
-                return Err(VerifierError::Rekor(
-                    crate::transparency::RekorError::STHStale,
-                ))
-            }
-            STHLookup::Missing => {
-                return Err(VerifierError::Rekor(
-                    crate::transparency::RekorError::NoCachedSTH,
-                ))
-            }
-        };
-        check_proof_matches_sth(proof, &sth)?;
-        // Leaf-hash convention (Phase 1A minimum). The Rekor entry
-        // body for a credential issuance receipt is the credential's
-        // `vc_id` (the 16-byte UUIDv7). Hashing the full envelope
-        // would be circular — the envelope encodes the
-        // `transparency_proof.sth_ref.root_hash`, which itself is the
-        // tree root that the leaf must reconstruct to. Using `vc_id`
-        // gives a stable, proof-independent leaf input that survives
-        // re-stamping. Phase 1D may swap in a richer Rekor body
-        // (e.g., a HashedRekordV2 over a vc_payload digest) once the
-        // issuer's submission flow is in place; the verifier surface
-        // changes accordingly at that point.
-        let leaf = crate::transparency::leaf_hash(&claim.vc_id);
-        verify_inclusion_proof(&leaf, proof, &sth.root_hash)?;
 
         // Step 8a: Capability Delta application (Phase 1B.0).
         // Deltas apply FIRST, against the chain-/issuer-bounded
@@ -456,6 +441,25 @@ impl Verifier {
             effective_capabilities: effective_caps,
             issuer,
         })
+    }
+
+    /// Check the private commitment and Merkle path against independently
+    /// selected, locally fresh authenticated checkpoint state.
+    fn verify_receipt(
+        &self,
+        logged: &LoggedEnvelope44,
+        purpose: CosePurpose,
+        issuer: &KeySetBytes,
+        now_ms: u64,
+    ) -> Result<(), VerifierError> {
+        let leaf = logged.expected_leaf(purpose, issuer, &self.rekor_log_id.0)?;
+        let checkpoint = match self.sth_cache.lookup(&self.rekor_log_id, now_ms / 1000) {
+            STHLookup::Fresh(cp) => cp,
+            STHLookup::Stale => return Err(crate::transparency::RekorError::STHStale.into()),
+            STHLookup::Missing => return Err(crate::transparency::RekorError::NoCachedSTH.into()),
+        };
+        verify_content_inclusion(&leaf, &logged.receipt.inclusion, &checkpoint)?;
+        Ok(())
     }
 
     /// Verify a Re-Affirmation Credential as proof-of-liveness for a
@@ -534,15 +538,16 @@ impl Verifier {
     /// by `expand_groups`'s own admin-must-be-trusted check.
     fn decode_and_verify_groups(
         &self,
-        envelopes: &[HybridEnvelope44],
+        envelopes: &[LoggedEnvelope44],
         now_ms: u64,
     ) -> Result<Vec<FederationGroup>, VerifierError> {
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
             // Re-encode/decode for L4 + L7 discipline (matches the
             // step-1 round-trip in `verify`).
-            let env = HybridEnvelope44::decode(&env.encode()?)?;
-            let group = FederationGroup::decode_from_envelope(&env)
+            let logged = LoggedEnvelope44::decode(&env.encode()?)?;
+            let env = &logged.envelope;
+            let group = FederationGroup::decode_from_envelope(env)
                 .map_err(VerifierError::FederationGroupDecode)?;
             // Skip groups whose admin isn't a trusted root — we
             // can't authenticate them.
@@ -568,6 +573,12 @@ impl Verifier {
                 .map_err(|_| VerifierError::FederationGroupSignature {
                     group_id: group.group_id,
                 })?;
+            self.verify_receipt(
+                &logged,
+                CosePurpose::FederationGroup,
+                &admin.root_pubkeys,
+                now_ms,
+            )?;
             out.push(group);
         }
         Ok(out)
@@ -580,16 +591,17 @@ impl Verifier {
     /// also error so the caller knows their input was stale.
     fn decode_and_verify_deltas(
         &self,
-        envelopes: &[HybridEnvelope44],
+        envelopes: &[LoggedEnvelope44],
         base: &MemberVC,
         issuer_pubkeys: &KeySetBytes,
         now_ms: u64,
     ) -> Result<Vec<CapabilityDelta>, VerifierError> {
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
-            let env = HybridEnvelope44::decode(&env.encode()?)?;
+            let logged = LoggedEnvelope44::decode(&env.encode()?)?;
+            let env = &logged.envelope;
             let delta =
-                CapabilityDelta::decode_from_envelope(&env).map_err(VerifierError::DeltaDecode)?;
+                CapabilityDelta::decode_from_envelope(env).map_err(VerifierError::DeltaDecode)?;
             if delta.vc_id_ref != base.vc_id {
                 return Err(VerifierError::DeltaWrongVcId {
                     delta_id: delta.delta_id,
@@ -615,6 +627,12 @@ impl Verifier {
                 .map_err(|_| VerifierError::DeltaSignature {
                     delta_id: delta.delta_id,
                 })?;
+            self.verify_receipt(
+                &logged,
+                CosePurpose::CapabilityDelta,
+                issuer_pubkeys,
+                now_ms,
+            )?;
             out.push(delta);
         }
         Ok(out)

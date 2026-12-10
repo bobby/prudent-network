@@ -2,11 +2,14 @@
 //! retroactive batch submission, verifier acceptance, and the STH
 //! cache disaster-mode toggle (ADR-0022).
 
+use futures_util::FutureExt as _;
+use prudent_admission::transparency::MemoryContentLog;
+use prudent_admission::transparency::{ContentLogSubmitter, PendingLogged44};
+use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
 use std::sync::Arc;
 
 use prudent_admission::disaster::{
-    build_batch, BatchSubmitter, DisasterIssuer, DisasterIssuerError, DisasterLog,
-    InMemoryBatchSubmitter, InMemoryDisasterLog,
+    build_batch, DisasterIssuer, DisasterIssuerError, DisasterLog, InMemoryDisasterLog,
 };
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
@@ -223,9 +226,22 @@ fn happy_path_round_issuance_batch_and_verify() {
     assert_eq!(batch.round_id, round_id);
 
     // Submit batch to in-memory submitter.
-    let submitter = InMemoryBatchSubmitter::new();
-    let receipt = submitter.submit(&envelope).expect("submit");
-    assert_eq!(receipt.rekor_log_index, 0);
+    let submitter = MemoryContentLog::new(prudent_admission::transparency::LogId([0xAB; 32]));
+    let pending = PendingLogged44::prepare(
+        envelope.clone(),
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &KeySetBytes::from(&site_secrets.public_keys()),
+        submitter.log_id(),
+        CommitmentOpening::new([0x31; 32]),
+        AnchorEntropy::new([0x32; 32]),
+    )
+    .expect("prepare batch");
+    let receipt = pending
+        .submit(&submitter, NOW_MS / 1000)
+        .now_or_never()
+        .expect("model has no I/O")
+        .expect("submit");
+    assert_eq!(receipt.receipt.inclusion.log_index, 0);
 
     // Verifier accepts the disaster-issued credential.
     let (site_ks, site_sks_for_chain) = derive_keyset_from_seed([0x77; 32]);
@@ -505,12 +521,79 @@ fn batch_submission_captures_canonical_envelope_bytes() {
 
     let (batch, envelope) =
         build_batch(&*log, site_did.clone(), &site_secrets).expect("build_batch");
-    let submitter = InMemoryBatchSubmitter::new();
-    let receipt = submitter.submit(&envelope).expect("submit");
+    let submitter = MemoryContentLog::new(prudent_admission::transparency::LogId([0xAB; 32]));
+    let pending = PendingLogged44::prepare(
+        envelope.clone(),
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &KeySetBytes::from(&site_secrets.public_keys()),
+        submitter.log_id(),
+        CommitmentOpening::new([0x31; 32]),
+        AnchorEntropy::new([0x32; 32]),
+    )
+    .expect("prepare batch");
+    let receipt = pending
+        .submit(&submitter, NOW_MS / 1000)
+        .now_or_never()
+        .expect("model has no I/O")
+        .expect("submit");
 
     // The submitter captured exactly the canonical batch bytes.
-    assert_eq!(receipt.batch_bytes, batch.encode_payload());
-    assert_eq!(receipt.batch_bytes, envelope.payload);
+    assert_eq!(
+        receipt.envelope.payload,
+        batch.encode_payload().expect("bounded batch")
+    );
+    assert_eq!(receipt.envelope.payload, envelope.payload);
+    let cache = MemorySTHCache::new();
+    let cp = &receipt.receipt.inclusion.checkpoint;
+    cache
+        .advance(
+            &submitter.log_id(),
+            prudent_admission::transparency::SignedCheckpoint {
+                origin: "explicit model trust".into(),
+                tree_size: cp.tree_size,
+                root_hash: cp.root_hash,
+                note_bytes: vec![],
+                observed_at: NOW_MS / 1000,
+            },
+        )
+        .expect("model checkpoint");
+    let root = TrustedRoot {
+        site: site_did,
+        root_pubkeys: KeySetBytes::from(&site_secrets.public_keys()),
+    };
+    let checked = prudent_admission::disaster::verify_logged_batch(
+        &receipt,
+        &root,
+        submitter.log_id(),
+        &cache,
+        NOW_MS / 1000,
+    )
+    .expect("audit verification");
+    assert_eq!(checked, batch);
+    // Every original signature survives the batch encode/decode path.
+    for (record, (_, original)) in checked.log_entries.iter().zip(log.snapshot()) {
+        assert_eq!(record.envelope(), &original);
+    }
+    let mut replacement = batch;
+    replacement.round_closed_at += 1;
+    let mut replay = receipt;
+    replay.envelope = prudent_core::codec::cose::HybridEnvelope44::sign(
+        replacement.encode_payload().expect("bounded replacement"),
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &site_secrets.ed25519,
+        &site_secrets.mldsa,
+    )
+    .expect("fresh genuine signature");
+    assert!(matches!(
+        prudent_admission::disaster::verify_logged_batch(
+            &replay,
+            &root,
+            submitter.log_id(),
+            &cache,
+            NOW_MS / 1000
+        ),
+        Err(DisasterIssuerError::ContentLog(_))
+    ));
 }
 
 #[test]

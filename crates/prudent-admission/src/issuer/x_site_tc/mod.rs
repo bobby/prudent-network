@@ -14,7 +14,7 @@
 //!   self-issued, positive validity window), then hybrid-signs the
 //!   canonical payload with the issuing Site's root
 //!   [`SecretKeyBundle`](prudent_core::identity::SecretKeyBundle).
-//! - [`issuer::IssuedXSiteTC`] — typed credential + envelope so callers
+//! - [`issuer::SignedXSiteTC`] — typed credential + envelope so callers
 //!   can hand one to the verifier (cache, gossip) and serialise the
 //!   other (Rekor submission, federation publish).
 //! - [`error::XSiteTCIssueError`] — discriminated rejections (L11).
@@ -36,4 +36,4 @@ pub mod error;
 pub mod issuer;
 
 pub use error::XSiteTCIssueError;
-pub use issuer::{build_x_site_tc, IssuedXSiteTC, XSiteTCIssuanceInput};
+pub use issuer::{build_x_site_tc, SignedXSiteTC, XSiteTCIssuanceInput};

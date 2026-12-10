@@ -25,6 +25,10 @@ use super::status::StatusError;
 /// preserved across the conversion boundary (no `Box<dyn Error>`).
 #[derive(Debug, Error)]
 pub enum VerifierError {
+    #[error("detached transparency bundle rejected: {0}")]
+    TransparencyBundle(#[from] prudent_core::transparency::BundleError),
+    #[error("content-bound transparency verification failed: {0}")]
+    ContentLog(#[from] crate::transparency::ContentLogError),
     // --- Step 1: envelope decode -------------------------------------
     /// `HybridEnvelope44::decode` rejected the bytes — typically L4
     /// stripping (single-entry COSE_Sign), non-canonical CBOR,

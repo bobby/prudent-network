@@ -1,0 +1,459 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use prudent_admission::transparency::{
+    verify_content_inclusion, ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache,
+    PinnedContentLog, STHCache, STHLookup,
+};
+use prudent_core::{
+    codec::{cose::HybridEnvelope44, CosePurpose},
+    identity::{derive_keyset_from_seed, KeySetBytes},
+    transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening, LogBinding},
+};
+use serde_json::json;
+use std::sync::Arc;
+
+fn request(byte: u8) -> AnchorRequest {
+    request_for(byte, [0x42; 32])
+}
+fn request_for(byte: u8, log: [u8; 32]) -> AnchorRequest {
+    let (pk, sk) = derive_keyset_from_seed([0x69; 32]);
+    let issuer: KeySetBytes = (&pk).into();
+    let artifact = HybridEnvelope44::sign(
+        vec![byte; 32],
+        CosePurpose::MemberVc,
+        &sk.ed25519,
+        &sk.mldsa,
+    )
+    .expect("sign")
+    .encode()
+    .expect("encode");
+    let opening = CommitmentOpening::new([byte; 32]);
+    let binding = LogBinding::new(&artifact, CosePurpose::MemberVc, &issuer, &log, &opening)
+        .expect("binding");
+    AnchorRequest::prepare(&binding, AnchorEntropy::new([byte.wrapping_add(1); 32]))
+        .expect("request")
+}
+fn note_key(origin: &str) -> (String, String) {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[0xe1; 32]);
+    let mut pk = vec![1];
+    pk.extend_from_slice(&sk.verifying_key().to_bytes());
+    let mut secret = vec![1];
+    secret.extend_from_slice(&sk.to_bytes());
+    (
+        format!(
+            "PRIVATE+KEY+{origin}+{:08x}+{}",
+            signed_note::key_id(origin, &pk),
+            STANDARD.encode(secret)
+        ),
+        signed_note::new_ed25519_verifier_key(origin, &sk.verifying_key()),
+    )
+}
+fn pinned_request(byte: u8) -> AnchorRequest {
+    let (_, vk) = note_key("rekor.example/log");
+    let pin = PinnedContentLog::new("rekor.example/log".into(), vk).expect("pin");
+    request_for(byte, pin.id().0)
+}
+fn response(request: &AnchorRequest, origin: &str) -> (PinnedContentLog, serde_json::Value) {
+    let (sk, vk) = note_key(origin);
+    let pin = PinnedContentLog::new(origin.into(), vk).expect("pin");
+    let signer = signed_note::StandardSigner::new(&sk).expect("signer");
+    let root = request.leaf_hash();
+    let text = format!("{origin}\n1\n{}\n", STANDARD.encode(root));
+    let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("note");
+    note.add_sigs(&[&signer]).expect("sign note");
+    let note = String::from_utf8(note.to_bytes()).expect("note utf8");
+    let body = json!({"logIndex":"0","logId":{"keyId":STANDARD.encode(pin.id().0)},"kindVersion":{"kind":"hashedrekord","version":"0.0.2"},"integratedTime":"0","canonicalizedBody":STANDARD.encode(request.canonicalized_body()),"inclusionProof":{"hashes":[],"checkpoint":{"envelope":note}}});
+    (pin, body)
+}
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn model_builds_real_multi_entry_trees_and_refreshes_old_receipts() {
+    let log = MemoryContentLog::new(LogId([0x42; 32]));
+    let mut requests = Vec::new();
+    for byte in 1..=17 {
+        let req = request(byte);
+        let receipt = log.submit(&req, 100).await.expect("submit");
+        assert_eq!(receipt.inclusion.log_index, (byte - 1) as u64);
+        assert_eq!(receipt.inclusion.checkpoint.tree_size, byte as u64);
+        requests.push(req);
+    }
+    for (index, request) in requests.iter().enumerate() {
+        let receipt = log.proof_at_latest(index as u64).expect("refresh");
+        let cp = prudent_admission::transparency::SignedCheckpoint {
+            origin: "trusted local test model".into(),
+            tree_size: 17,
+            root_hash: receipt.inclusion.checkpoint.root_hash,
+            note_bytes: vec![],
+            observed_at: 100,
+        };
+        verify_content_inclusion(&request.leaf_hash(), &receipt.inclusion, &cp)
+            .expect("real odd/even RFC6962 paths");
+        let retry = log.submit(request, 101).await.expect("retry");
+        assert_eq!(retry, receipt);
+    }
+    assert_eq!(log.len().expect("len"), 17);
+}
+#[test]
+fn pinned_response_checks_content_log_checkpoint_and_negative_cases_before_cache_advance() {
+    let request = pinned_request(0xa1);
+    let (pin, body) = response(&request, "rekor.example/log");
+    for mutation in 0..8 {
+        let cache = MemorySTHCache::new();
+        let mut body = body.clone();
+        match mutation {
+            0 => {}
+            1 => body["canonicalizedBody"] = json!(STANDARD.encode(b"wrong entry")),
+            2 => body["logId"]["keyId"] = json!(STANDARD.encode([0; 32])),
+            3 => body["kindVersion"]["version"] = json!("0.0.1"),
+            4 => body["inclusionProof"]["hashes"] = json!(vec![STANDARD.encode([0; 32]); 33]),
+            5 => body["inclusionProof"]["checkpoint"]["envelope"] = json!("forged checkpoint"),
+            6 => body["logIndex"] = json!("1"),
+            7 => body["canonicalizedBody"] = json!("A".repeat(1401)),
+            _ => unreachable!(),
+        }
+        let result = pin.verify_response(
+            &serde_json::to_vec(&body).expect("json"),
+            &request,
+            100,
+            &cache,
+        );
+        if mutation == 0 {
+            result.expect("real-format response");
+            assert!(matches!(cache.lookup(&pin.id(), 100), STHLookup::Fresh(_)));
+        } else {
+            assert!(result.is_err(), "mutation {mutation} accepted");
+            assert!(matches!(cache.lookup(&pin.id(), 100), STHLookup::Missing));
+        }
+    }
+    // Current Rekor can omit canonicalizedBody; local reconstruction is authoritative.
+    let mut compact = body;
+    compact
+        .as_object_mut()
+        .expect("object")
+        .remove("canonicalizedBody");
+    pin.verify_response(
+        &serde_json::to_vec(&compact).expect("json"),
+        &request,
+        100,
+        &MemorySTHCache::new(),
+    )
+    .expect("standard compact response");
+}
+
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn http_submitter_posts_real_request_and_verifies_signed_response() {
+    use prudent_admission::transparency::HttpContentLog;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let request = pinned_request(0xa1);
+    let (pin, body) = response(&request, "rekor.example/log");
+    let log_id = pin.id();
+    let body = serde_json::to_vec(&body).expect("response");
+    let expected = request.create_entry_request();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let addr = listener.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut received = Vec::new();
+        loop {
+            let byte = socket.read_u8().await.expect("header");
+            received.push(byte);
+            assert!(received.len() < 16384);
+            if received.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(received.starts_with(b"POST /api/v2/log/entries HTTP/1.1\r\n"));
+        let mut payload = vec![0; expected.len()];
+        socket.read_exact(&mut payload).await.expect("payload");
+        assert_eq!(payload, expected);
+        let header=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+        socket.write_all(header.as_bytes()).await.expect("header");
+        socket.write_all(&body).await.expect("body");
+    });
+    let cache = Arc::new(MemorySTHCache::new());
+    let client = HttpContentLog::loopback(
+        url::Url::parse(&format!("http://{addr}/api/v2/log/entries")).expect("URL"),
+        pin,
+        cache.clone(),
+    )
+    .expect("client");
+    let receipt = client
+        .submit(&request, 100)
+        .await
+        .expect("real HTTP protocol path");
+    assert_eq!(receipt.inclusion.log_id, log_id.0);
+    assert!(matches!(cache.lookup(&log_id, 100), STHLookup::Fresh(_)));
+    task.await.expect("server");
+}
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_event() {
+    use prudent_admission::issuer::status_mutation::{
+        prepare_status_mutation, verify_status_mutation, MAX_MUTATION_AGE_MS,
+    };
+    use prudent_core::{codec::cose_sign1::Ed25519Envelope, status_list::StatusMutation};
+    let (pk, sk) = derive_keyset_from_seed([0x69; 32]);
+    let keys = KeySetBytes::from(&pk);
+    let site = prudent_admission::verifier::TrustedRoot {
+        site: prudent_core::credentials::DidUri::new("did:web:issuer.example").expect("Site"),
+        root_pubkeys: keys.clone(),
+    };
+    let context = prudent_core::codec::CoseContext::with_binding(
+        CosePurpose::StatusMutation,
+        site.site.as_str().as_bytes(),
+    )
+    .expect("context");
+    let log = MemoryContentLog::new(LogId([0x42; 32]));
+    let now = 1_750_000_000_000;
+    let mutation = StatusMutation {
+        seq: 7,
+        bucket: 0,
+        index: 42,
+        new_value: true,
+        timestamp: now,
+    };
+    let pending = prepare_status_mutation(
+        &mutation,
+        &sk,
+        &site.site,
+        log.log_id(),
+        CommitmentOpening::new([0x31; 32]),
+        AnchorEntropy::new([0x32; 32]),
+        now,
+    )
+    .expect("prepare");
+    let mut logged = pending.submit(&log, now / 1000).await.expect("log");
+    let cp = &logged.receipt.inclusion.checkpoint;
+    let cache = MemorySTHCache::new();
+    // Explicitly trusted model checkpoint, not a production signature claim.
+    cache
+        .advance(
+            &log.log_id(),
+            prudent_admission::transparency::SignedCheckpoint {
+                origin: "model".into(),
+                tree_size: cp.tree_size,
+                root_hash: cp.root_hash,
+                note_bytes: vec![],
+                observed_at: now / 1000,
+            },
+        )
+        .expect("model trust");
+    assert_eq!(
+        verify_status_mutation(&logged, &site, log.log_id(), &cache, now).expect("verify"),
+        mutation
+    );
+    assert!(verify_status_mutation(
+        &logged,
+        &site,
+        log.log_id(),
+        &cache,
+        now + MAX_MUTATION_AGE_MS + 1
+    )
+    .is_err());
+    let mut other_site = site.clone();
+    other_site.site =
+        prudent_core::credentials::DidUri::new("did:web:other.example").expect("other Site");
+    assert!(
+        verify_status_mutation(&logged, &other_site, log.log_id(), &cache, now).is_err(),
+        "shared keys must not allow cross-Site event replay"
+    );
+    let mut replacement = mutation;
+    replacement.index += 1;
+    logged.envelope = Ed25519Envelope::sign(replacement.encode_payload(), context, &sk.ed25519)
+        .expect("fresh authorized signature");
+    assert!(verify_status_mutation(&logged, &site, log.log_id(), &cache, now).is_err());
+    replacement.new_value = false;
+    assert!(prepare_status_mutation(
+        &replacement,
+        &sk,
+        &site.site,
+        log.log_id(),
+        CommitmentOpening::new([0x41; 32]),
+        AnchorEntropy::new([0x42; 32]),
+        now
+    )
+    .is_err());
+}
+
+/// Full production issuance/codec/HTTP/checkpoint/verifier path. The loopback
+/// server speaks real Rekor v2 wire format; upstream algorithm/canonical-entry
+/// acceptance is independently checked by dev/rekor-oracle.
+#[cfg(not(madsim))]
+#[tokio::test]
+async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use prudent_admission::{
+        issuer::oid4vci::{
+            self, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuerBuilder,
+        },
+        transparency::HttpContentLog,
+        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierInput},
+    };
+    use prudent_core::{
+        capability::{Scope, ScopeSet},
+        credentials::{DidUri, StatusListRef},
+        status_list::StatusListBucket,
+        transparency::LoggedEnvelope44,
+    };
+    use sha2::{Digest as _, Sha256};
+    use std::io::Write as _;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+    let now = 1_750_000_000_000;
+    let origin = "rekor.example/log";
+    let (note_sk, note_vk) = note_key(origin);
+    let pin = PinnedContentLog::new(origin.into(), note_vk).expect("pin");
+    let log_id = pin.id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+    let addr = listener.local_addr().expect("address");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            headers.push(socket.read_u8().await.expect("header"));
+            assert!(headers.len() < 8192);
+        }
+        let header = String::from_utf8(headers).expect("HTTP header");
+        assert!(header.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
+        let length: usize = header
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|n| n.trim().parse().expect("length"))
+            })
+            .expect("content length");
+        assert!(length <= 1024);
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.expect("request");
+        assert!(!String::from_utf8_lossy(&body).contains("did:web:"));
+        let request: serde_json::Value = serde_json::from_slice(&body).expect("Rekor request");
+        let submitted = &request["hashedRekordRequestV002"];
+        let entry = json!({"apiVersion":"0.0.2","kind":"hashedrekord","spec":{"hashedRekordV002":{
+            "data":{"algorithm":"SHA2_512","digest":submitted["digest"]},"signature":submitted["signature"]}}});
+        let canonical = serde_json::to_vec(&entry).expect("canonical restricted ASCII entry");
+        let mut hash = Sha256::new();
+        hash.update([0]);
+        hash.update(&canonical);
+        let root = hash.finalize();
+        let signer = signed_note::StandardSigner::new(&note_sk).expect("signer");
+        let text = format!("{origin}\n1\n{}\n", STANDARD.encode(root));
+        let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("note");
+        note.add_sigs(&[&signer]).expect("sign checkpoint");
+        let response = json!({"logIndex":"0","logId":{"keyId":STANDARD.encode(log_id.0)},
+            "kindVersion":{"kind":"hashedrekord","version":"0.0.2"},
+            "canonicalizedBody":STANDARD.encode(canonical),
+            "inclusionProof":{"hashes":[],"checkpoint":{"envelope":String::from_utf8(note.to_bytes()).expect("UTF8 note")}}});
+        let response = serde_json::to_vec(&response).expect("response");
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).as_bytes()).await.expect("headers");
+        socket.write_all(&response).await.expect("body");
+    });
+    let cache = Arc::new(MemorySTHCache::new());
+    let client = Arc::new(
+        HttpContentLog::loopback(
+            url::Url::parse(&format!("http://{addr}/api/v2/log/entries")).expect("URL"),
+            pin,
+            cache.clone(),
+        )
+        .expect("client"),
+    );
+    let (issuer_pk, issuer_sk) = derive_keyset_from_seed([0x69; 32]);
+    let issuer_keys = KeySetBytes::from(&issuer_pk);
+    let (member_pk, member_sk) = derive_keyset_from_seed([0x55; 32]);
+    let member_keys = KeySetBytes::from(&member_pk);
+    let did = DidUri::new("did:web:issuer.example").expect("DID");
+    let issuer = OID4VCIIssuerBuilder::new(
+        did.clone(),
+        issuer_sk,
+        Arc::new(InMemoryPreAuthCodeStore::new()),
+        Arc::new(InMemoryAccessTokenStore::new()),
+        client,
+    )
+    .build();
+    let bucket_url = "https://issuer.example/status/0.cbor";
+    let offer = issuer.generate_offer(
+        [0x11; 32],
+        member_pk.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+        StatusListRef::new(bucket_url, 42).expect("status"),
+        now - 1000,
+        now + 100_000,
+        None,
+        now,
+    );
+    let token = issuer
+        .handle_token_request(
+            &oid4vci::TokenRequest {
+                grant_type: oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0x22; 32],
+            [0x23; 32],
+            now,
+        )
+        .expect("token");
+    let request = oid4vci::CredentialRequest {
+        credential_configuration_id: oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof: oid4vci::issuer::build_proof(&token.c_nonce, &did, &member_sk.ed25519).expect("PoP"),
+        subject_keys: oid4vci::types::SubjectKeysWire::from_keyset_bytes(&member_keys),
+    };
+    let issued = issuer
+        .handle_credential_request(
+            &token.access_token,
+            &request,
+            [0xaa; 16],
+            CommitmentOpening::new([0x31; 32]),
+            AnchorEntropy::new([0x32; 32]),
+            now,
+        )
+        .await
+        .expect("logged issuance");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(&issued.response.credential)
+        .expect("credential response");
+    let presented = LoggedEnvelope44::decode(&bytes).expect("production bundle decode");
+    assert_eq!(presented, issued.envelope);
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&[0; 16]).expect("bits");
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(
+        bucket_url,
+        StatusListBucket {
+            bucket: 0,
+            issuer_did: did.clone(),
+            size: 128,
+            frozen: false,
+            issued_at: now,
+            bitstring: gzip.finish().expect("gzip"),
+        },
+    );
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: did,
+            root_pubkeys: issuer_keys,
+        }],
+        status,
+        cache.clone(),
+        log_id,
+    );
+    let verified = verifier
+        .verify(VerifierInput::new(
+            presented,
+            Scope::admission("mesh.peer").expect("scope"),
+            now,
+        ))
+        .expect("full verification");
+    assert_eq!(verified.claim, issued.vc);
+    assert!(matches!(
+        cache.lookup(&log_id, now / 1000),
+        STHLookup::Fresh(_)
+    ));
+    server.await.expect("server");
+}

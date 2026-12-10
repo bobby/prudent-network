@@ -1,5 +1,7 @@
 # ADR-0016 — `prudent_admission::verifier` state machine (Phase 1A.5)
 
+**Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

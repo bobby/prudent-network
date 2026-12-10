@@ -36,7 +36,7 @@
 //! # What this walker does NOT do
 //!
 //! - **No transparency-proof verification on each TC.** Each TC
-//!   embeds an `InclusionProof`; verifying them is the caller's job
+//!   embeds an `ContentInclusion`; verifying them is the caller's job
 //!   via the transparency client. Reason: the chain walker is sync /
 //!   deterministic; the inclusion-proof verifier needs the Rekor
 //!   client + cache, which are owned at the verifier-engine layer.
@@ -46,9 +46,9 @@
 //!   discovery (walking did:web service entries) is Phase 1B.
 
 use prudent_core::capability::ScopeSet;
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, XSiteTC};
 use prudent_core::identity::KeySetBytes;
+use prudent_core::transparency::LoggedEnvelope44;
 
 use super::error::VerifierError;
 
@@ -81,12 +81,12 @@ pub struct TrustedRoot {
 /// signed bytes is the only correct discipline.
 #[derive(Clone, Debug)]
 pub struct ChainLink {
-    pub envelope: HybridEnvelope44,
+    pub envelope: LoggedEnvelope44,
 }
 
 impl ChainLink {
     /// Convenience: construct a link from an envelope.
-    pub fn new(envelope: HybridEnvelope44) -> Self {
+    pub fn new(envelope: LoggedEnvelope44) -> Self {
         Self { envelope }
     }
 }
@@ -170,7 +170,7 @@ pub fn walk_chain(
         // Use the strict RFC COSE signing/verification API with the operation-selected
         // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
-        (link.envelope)
+        (link.envelope.envelope)
             .verify_bytes(
                 prudent_core::codec::CosePurpose::XSiteTrust,
                 &prior_subject_pubkeys.ed25519,
@@ -208,31 +208,20 @@ pub fn walk_chain(
 /// the underlying credential decode error in a hop-tagged
 /// [`VerifierError::ChainDecode`] for L11 visibility.
 fn decode_link(link: &ChainLink, hop: usize) -> Result<XSiteTC, VerifierError> {
-    XSiteTC::decode_from_envelope(&link.envelope)
+    XSiteTC::decode_from_envelope(&link.envelope.envelope)
         .map_err(|source| VerifierError::ChainDecode { hop, source })
 }
 
 #[cfg(test)]
+use crate::content_test;
+#[cfg(test)]
 mod tests {
     use super::*;
     use prudent_core::capability::ScopeSet;
-    use prudent_core::credentials::{InclusionProof, StatusListRef, SthRef};
+    use prudent_core::codec::cose::HybridEnvelope44;
+    use prudent_core::credentials::StatusListRef;
     use prudent_core::crypto::hybrid::sign_hybrid_44;
     use prudent_core::identity::{derive_keyset_from_seed, KeySetTyped, SecretKeyBundle};
-
-    fn sample_proof() -> InclusionProof {
-        InclusionProof {
-            log_id: [0u8; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: SthRef {
-                tree_size: 1,
-                root_hash: [0u8; 32],
-                timestamp: 1_700_000_000_000,
-                sig: vec![],
-            },
-        }
-    }
 
     fn build_link(
         issuer: &str,
@@ -251,7 +240,6 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until,
             status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
-            transparency_proof: sample_proof(),
         };
         let payload = tc.encode_payload();
 
@@ -267,7 +255,17 @@ mod tests {
             payload,
             signature: sig,
         };
-        (ChainLink { envelope }, tc)
+        (
+            ChainLink {
+                envelope: content_test::logged(
+                    envelope,
+                    prudent_core::codec::CosePurpose::XSiteTrust,
+                    &KeySetBytes::from(&signer.public_keys()),
+                    crate::transparency::LogId([0; 32]),
+                ),
+            },
+            tc,
+        )
     }
 
     fn site(seed: u8) -> (DidUri, KeySetTyped, SecretKeyBundle, KeySetBytes) {
@@ -535,7 +533,14 @@ mod tests {
             signature: sig,
         };
         let err = walk_chain(
-            &[ChainLink { envelope }],
+            &[ChainLink {
+                envelope: content_test::logged(
+                    envelope,
+                    prudent_core::codec::CosePurpose::XSiteTrust,
+                    &keys_a,
+                    crate::transparency::LogId([0; 32]),
+                ),
+            }],
             &[trusted_root(&did_a, &keys_a)],
             1_700_500_000_000,
         )

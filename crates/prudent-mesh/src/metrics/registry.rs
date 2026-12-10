@@ -605,7 +605,7 @@ pub struct MeshMetrics {
     /// Rekor log.
     retroactive_ingestions_completed: AtomicU64,
     /// Retroactive Rekor batch submissions that returned an error from
-    /// `BatchSubmitter::submit` on `exit_disaster_mode_with_batch`
+    /// `ContentLogSubmitter::submit` on `exit_disaster_mode_with_batch`
     /// (Phase 3D, ADR-0062). Distinct from the absence of a
     /// `retroactive_ingestions_completed` increment — the failure path
     /// must be visible (L11), not inferred by diffing two counters.

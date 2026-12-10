@@ -1,5 +1,7 @@
 # ADR-0021 — Disaster Mode wire types + officer quorum + log chain (Phase 1B.4)
 
+**Batch entry retention and transparency profile: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Batches retain original signed log-entry artifacts and use detached, private content receipts.
+
 **Status:** Accepted
 **Date:** 2026-05-19
 **Deciders:** Bobby Calderwood (Evident Systems)

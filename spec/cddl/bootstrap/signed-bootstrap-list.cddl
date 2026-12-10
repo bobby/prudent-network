@@ -14,14 +14,12 @@
 ;;;   4. Check valid_from <= now_ms < valid_until.
 ;;;   5. Check network_gid matches the consumer's expected GID.
 ;;;
-;;; The L25 signing input is:
-;;;   b"prudent-bootstrap-list-v1\0" || len_be(payload) || payload
-;;; where `payload` is the canonical-dCBOR encoding of the inner
-;;; BootstrapList (per bootstrap-list.cddl).
+ ;;; COSE follows RFC 9052 with CosePurpose::BootstrapList external AAD.
+;;; Credential/chain bytes are detached logged bundles (ADR-0091).
 
 signed-bootstrap-list = {
     "v"                 : uint,           ; format version (currently 1)
     "envelope"          : bytes,          ; encoded HybridEnvelope44 over BootstrapList
-    "signer_credential" : bytes,          ; encoded HybridEnvelope44 (MemberVC)
-    "chain"             : [0*8 bytes],    ; X-Site TC envelopes (MAX 8 per L7)
+    "signer_credential" : bytes,          ; encoded LoggedEnvelope44 (MemberVC)
+    "chain"             : [0*8 bytes],    ; LoggedEnvelope44 X-Site TC bundles (MAX 8 per L7)
 }

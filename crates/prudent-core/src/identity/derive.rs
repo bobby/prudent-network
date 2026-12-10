@@ -37,7 +37,6 @@
 
 #![cfg(feature = "crypto")]
 
-use ml_dsa::Keypair as _;
 use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
@@ -64,20 +63,17 @@ pub fn derive_keyset_from_seed(seed: [u8; 32]) -> (KeySetTyped, SecretKeyBundle)
     let mut ed_seed = [0u8; 32];
     rng.fill_bytes(&mut ed_seed);
     let ed_sk = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
-    let ed_pk = ed_sk.verifying_key();
 
     // 2. ML-DSA-44 — 32-byte seed → SigningKey::from_seed.
     let mut ml_seed = [0u8; 32];
     rng.fill_bytes(&mut ml_seed);
     let ml_seed_arr: ml_dsa::B32 = ml_seed.into();
     let ml_sk = ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&ml_seed_arr);
-    let ml_pk = ml_sk.verifying_key();
 
     // 3. X25519 — 32-byte seed → StaticSecret::from.
     let mut x_seed = [0u8; 32];
     rng.fill_bytes(&mut x_seed);
     let x_sk = x25519_dalek::StaticSecret::from(x_seed);
-    let x_pk = x25519_dalek::PublicKey::from(&x_sk);
 
     // 4. ML-KEM-768 — 64-byte seed → DecapsulationKey::from_seed.
     //    ml-kem 0.3.2 takes a 64-byte Seed (d || z).
@@ -85,21 +81,14 @@ pub fn derive_keyset_from_seed(seed: [u8; 32]) -> (KeySetTyped, SecretKeyBundle)
     rng.fill_bytes(&mut mlkem_seed_bytes);
     let mlkem_seed: ml_kem::Seed = mlkem_seed_bytes.into();
     let mlkem_dk = ml_kem::DecapsulationKey768::from_seed(mlkem_seed);
-    let mlkem_pk = mlkem_dk.encapsulation_key().clone();
 
-    let keyset = KeySetTyped {
-        ed25519: ed_pk,
-        mldsa: ml_pk,
-        x25519: x_pk,
-        mlkem: mlkem_pk,
-    };
     let secrets = SecretKeyBundle {
         ed25519: ed_sk,
         mldsa: ml_sk,
         x25519: x_sk,
         mlkem: mlkem_dk,
     };
-    (keyset, secrets)
+    (secrets.public_keys(), secrets)
 }
 
 #[cfg(test)]

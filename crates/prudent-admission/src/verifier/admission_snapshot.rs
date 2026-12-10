@@ -119,7 +119,7 @@ pub struct SnapshotBucket {
 }
 
 /// Seeded Rekor Signed Tree Head. `root_hash` + `tree_size` must match the
-/// `sth_ref` inside each admitted VC's `transparency_proof`.
+/// checkpoint reference in each admitted credential's detached receipt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SnapshotSth {
     /// Number of leaves in the pinned log at capture time.
@@ -135,7 +135,7 @@ pub struct SnapshotSth {
 pub struct AdmissionSnapshot {
     /// Format version (currently [`ADMISSION_SNAPSHOT_VERSION`]).
     pub version: u8,
-    /// SHA-256 of the pinned Rekor log's public key. Becomes the verifier's
+    /// Full C2SP checkpoint-key ID derived from the pinned Rekor verifier. Becomes the verifier's
     /// [`LogId`] — this is what resolves the fail-closed stub's all-zero
     /// LogId for the seeded path.
     pub log_id: [u8; 32],

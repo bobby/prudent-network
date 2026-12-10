@@ -1,5 +1,7 @@
 # ADR-0011 — `prudent_core::credentials` + `capability` (Phase 1A.1)
 
+**Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
+
 **COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
 
 **Status:** Accepted

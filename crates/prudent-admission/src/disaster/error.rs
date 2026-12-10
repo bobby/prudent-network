@@ -17,6 +17,12 @@ use thiserror::Error;
 /// re-add the variants then.
 #[derive(Debug, Error)]
 pub enum DisasterIssuerError {
+    #[error("disaster audit rejected: {0}")]
+    Audit(&'static str),
+    #[error(transparent)]
+    ContentLog(#[from] crate::transparency::ContentLogError),
+    #[error("disaster batch bounds rejected: {0}")]
+    Credential(#[from] prudent_core::credentials::CredentialError),
     /// The caller invoked `record_issuance` / `close_round` against
     /// a log that hasn't had `open_round` called yet.
     #[error("disaster log is in pre-genesis state: open_round must be called first")]

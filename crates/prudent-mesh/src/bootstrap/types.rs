@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use prudent_core::address::NetworkGid;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::PubkeyThumbprint;
+use prudent_core::transparency::LoggedEnvelope44;
 use thiserror::Error;
 
 // ------------------------------------------------------------------
@@ -253,11 +254,11 @@ pub struct SignedBootstrapList {
     /// The signer's `MemberVC` envelope, carrying the `mesh.bootstrap`
     /// capability. Verified via the admission `Verifier::verify`
     /// pipeline before the bootstrap envelope's signature is checked.
-    pub signer_credential: HybridEnvelope44,
+    pub signer_credential: LoggedEnvelope44,
     /// X-Site TC envelopes for cross-Site signing. Empty for the
     /// typical within-Site case. Capped at
     /// [`MAX_SIGNED_BOOTSTRAP_CHAIN_LEN`] (L7).
-    pub chain: Vec<HybridEnvelope44>,
+    pub chain: Vec<LoggedEnvelope44>,
 }
 
 impl SignedBootstrapList {

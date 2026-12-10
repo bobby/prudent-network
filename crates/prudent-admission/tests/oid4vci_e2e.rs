@@ -7,13 +7,14 @@
 //! test (replayed code, wrong PIN, wrong proof, L15 mismatch,
 //! expired tokens, etc.).
 
+use prudent_admission::transparency::MemoryContentLog;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use prudent_admission::issuer::oid4vci::{
-    InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, InMemoryRekorSubmitter, OID4VCIError,
-    OID4VCIIssuer, OID4VCIIssuerBuilder,
+    InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError, OID4VCIIssuer,
+    OID4VCIIssuerBuilder,
 };
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 use prudent_admission::verifier::{
@@ -56,7 +57,7 @@ struct Fixture {
     member_secrets: prudent_core::identity::SecretKeyBundle,
     member_bytes: KeySetBytes,
     issuer: OID4VCIIssuer,
-    rekor: Arc<InMemoryRekorSubmitter>,
+    rekor: Arc<MemoryContentLog>,
 }
 
 fn fixture(site_seed: u8, member_seed: u8) -> Fixture {
@@ -65,13 +66,13 @@ fn fixture(site_seed: u8, member_seed: u8) -> Fixture {
     let site_bytes = KeySetBytes::from(&site_typed);
     let (member_typed, member_secrets) = derive_keyset_from_seed([member_seed; 32]);
     let member_bytes = KeySetBytes::from(&member_typed);
-    let rekor = Arc::new(InMemoryRekorSubmitter::new([LOG_BYTE; 32]));
+    let rekor = Arc::new(MemoryContentLog::new(LogId([LOG_BYTE; 32])));
     let issuer = OID4VCIIssuerBuilder::new(
         issuer_did.clone(),
         site_secrets,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
-        rekor.clone() as Arc<dyn prudent_admission::issuer::oid4vci::RekorSubmitter>,
+        rekor.clone() as Arc<dyn prudent_admission::transparency::ContentLogSubmitter>,
     )
     .build();
     Fixture {
@@ -88,8 +89,9 @@ fn fixture(site_seed: u8, member_seed: u8) -> Fixture {
 
 // --- happy path ---------------------------------------------------------
 
-#[test]
-fn full_flow_round_trip_with_no_pin() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn full_flow_round_trip_with_no_pin() {
     let fx = fixture(0x10, 0x20);
     // Step 1: issuer generates offer.
     let offer = fx.issuer.generate_offer(
@@ -138,8 +140,11 @@ fn full_flow_round_trip_with_no_pin() {
             &token_resp.access_token,
             &cred_req,
             [0xAA; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
             NOW_MS + 200,
         )
+        .await
         .expect("/credential");
     assert_eq!(issued.vc.vc_id, [0xAA; 16]);
     assert_eq!(issued.vc.issuer, fx.issuer_did);
@@ -149,12 +154,12 @@ fn full_flow_round_trip_with_no_pin() {
     );
     assert_eq!(issued.response.format, "cose_sign_admission_vc");
     // The issuer logged one credential.
-    assert_eq!(fx.rekor.submissions().len(), 1);
+    assert_eq!(fx.rekor.len().expect("model length"), 1);
 
     // The issued credential verifies cleanly against the verifier.
     let sth_cache = Arc::new(MemorySTHCache::new());
     let log_id = LogId([LOG_BYTE; 32]);
-    let leaf_hash = prudent_admission::transparency::leaf_hash(&issued.vc.vc_id);
+    let leaf_hash = issued.envelope.receipt.inclusion.checkpoint.root_hash;
     sth_cache
         .advance(
             &log_id,
@@ -367,8 +372,9 @@ fn rejects_wrong_tx_code() {
     assert!(matches!(err, OID4VCIError::TxCodeMismatch));
 }
 
-#[test]
-fn rejects_unknown_access_token() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_unknown_access_token() {
     let fx = fixture(0x18, 0x28);
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
@@ -383,13 +389,22 @@ fn rejects_unknown_access_token() {
     };
     let err = fx
         .issuer
-        .handle_credential_request("nonexistent-token", &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            "nonexistent-token",
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::AccessTokenNotFound));
 }
 
-#[test]
-fn rejects_wrong_credential_configuration_id() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_wrong_credential_configuration_id() {
     let fx = fixture(0x19, 0x29);
     // Drive through to a valid access token.
     let offer = fx.issuer.generate_offer(
@@ -429,13 +444,22 @@ fn rejects_wrong_credential_configuration_id() {
     };
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::UnsupportedConfiguration(_)));
 }
 
-#[test]
-fn rejects_l15_thumbprint_mismatch() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_l15_thumbprint_mismatch() {
     let fx = fixture(0x21, 0x2A);
     let other_member = derive_keyset_from_seed([0x99; 32]);
     let other_bytes = KeySetBytes::from(&other_member.0);
@@ -479,13 +503,22 @@ fn rejects_l15_thumbprint_mismatch() {
     };
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::L15ThumbprintMismatch));
 }
 
-#[test]
-fn rejects_wrong_c_nonce_in_proof() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_wrong_c_nonce_in_proof() {
     let fx = fixture(0x22, 0x2B);
     let offer = fx.issuer.generate_offer(
         [0x73; 32],
@@ -527,13 +560,22 @@ fn rejects_wrong_c_nonce_in_proof() {
     };
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::ProofPayloadMismatch));
 }
 
-#[test]
-fn rejects_bad_proof_signature() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_bad_proof_signature() {
     let fx = fixture(0x23, 0x2C);
     let offer = fx.issuer.generate_offer(
         [0x94; 32],
@@ -577,13 +619,22 @@ fn rejects_bad_proof_signature() {
     };
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::ProofSignatureFailed));
 }
 
-#[test]
-fn rejects_unsupported_proof_type() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_unsupported_proof_type() {
     let fx = fixture(0x24, 0x2D);
     let offer = fx.issuer.generate_offer(
         [0xA5; 32],
@@ -621,7 +672,15 @@ fn rejects_unsupported_proof_type() {
     };
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], NOW_MS)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::UnsupportedProofType(_)));
 }
@@ -637,8 +696,9 @@ fn rejects_unsupported_proof_type() {
 /// to read-only `get` → validate → atomic `take` → sign, so a
 /// validation failure leaves the token intact for retry. This test
 /// asserts the new behaviour.
-#[test]
-fn access_token_survives_failed_validation_for_retry() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn access_token_survives_failed_validation_for_retry() {
     let fx = fixture(0x30, 0x40);
     let offer = fx.issuer.generate_offer(
         [0x42; 32],
@@ -683,8 +743,11 @@ fn access_token_survives_failed_validation_for_retry() {
             &token_resp.access_token,
             &bad_cred_req,
             [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
             NOW_MS + 10,
         )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::UnsupportedProofType(_)));
     // Attempt 2: the SAME access token, now with a valid proof.
@@ -708,8 +771,11 @@ fn access_token_survives_failed_validation_for_retry() {
             &token_resp.access_token,
             &good_cred_req,
             [0xAA; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
             NOW_MS + 20,
         )
+        .await
         .expect("retry against same token succeeds");
     // After a successful issuance the token IS consumed; a third
     // attempt now fails with AccessTokenNotFound.
@@ -719,14 +785,18 @@ fn access_token_survives_failed_validation_for_retry() {
             &token_resp.access_token,
             &good_cred_req,
             [0xBB; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
             NOW_MS + 30,
         )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::AccessTokenNotFound));
 }
 
-#[test]
-fn rejects_cross_issuer_proof_transplant() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_cross_issuer_proof_transplant() {
     // Issuer A and Issuer B; wallet builds a proof against A's
     // c_nonce + A's issuer_did, then tries to redeem it at B against
     // a fresh access_token from B. The proof's payload differs from
@@ -800,15 +870,24 @@ fn rejects_cross_issuer_proof_transplant() {
     };
     let err = fx_b
         .issuer
-        .handle_credential_request(&token_b.access_token, &cred_req, [0; 16], NOW_MS + 5)
+        .handle_credential_request(
+            &token_b.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            NOW_MS + 5,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::ProofPayloadMismatch));
     // Cross-issuer transplant maps to the standard OAuth invalid_proof.
     assert_eq!(err.as_oauth_code(), "invalid_proof");
 }
 
-#[test]
-fn rejects_expired_access_token_distinct_from_not_found() {
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn rejects_expired_access_token_distinct_from_not_found() {
     // The access token TTL is 5 min (300_000 ms). After expiry,
     // /credential surfaces AccessTokenExpired — distinct from
     // AccessTokenNotFound so the wallet knows whether to re-run
@@ -856,7 +935,15 @@ fn rejects_expired_access_token_distinct_from_not_found() {
     let well_past = NOW_MS + 10 * 60 * 1000;
     let err = fx
         .issuer
-        .handle_credential_request(&token_resp.access_token, &cred_req, [0; 16], well_past)
+        .handle_credential_request(
+            &token_resp.access_token,
+            &cred_req,
+            [0; 16],
+            prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+            prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+            well_past,
+        )
+        .await
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::AccessTokenExpired));
     assert_eq!(err.as_oauth_code(), "invalid_token");
@@ -934,4 +1021,176 @@ fn _unused() -> (
     let bytes = KeySetBytes::from(&typed);
     let thumb = typed.thumbprint();
     (bytes, typed, thumb, secrets)
+}
+
+/// Transient log failure must preserve one exact prepared artifact and the
+/// legitimate user's allowance. Retry inputs cannot silently change it.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn log_failure_retries_same_content_without_consuming_allowance() {
+    use prudent_admission::transparency::{ContentLogError, ContentLogSubmitter, SubmitFuture};
+    use prudent_core::transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening};
+    use std::sync::Mutex;
+    struct FailOnce {
+        log: MemoryContentLog,
+        attempts: Mutex<Vec<AnchorRequest>>,
+    }
+    impl ContentLogSubmitter for FailOnce {
+        fn log_id(&self) -> LogId {
+            self.log.log_id()
+        }
+        fn submit<'a>(&'a self, request: &'a AnchorRequest, now: u64) -> SubmitFuture<'a> {
+            Box::pin(async move {
+                let first = {
+                    let mut attempts = self.attempts.lock().expect("test mutex");
+                    attempts.push(request.clone());
+                    attempts.len() == 1
+                };
+                if first {
+                    return Err(ContentLogError::Transport("synthetic outage".into()));
+                }
+                self.log.submit(request, now).await
+            })
+        }
+    }
+    let mut fx = fixture(0x10, 0x20);
+    let log = Arc::new(FailOnce {
+        log: MemoryContentLog::new(LogId([LOG_BYTE; 32])),
+        attempts: Mutex::new(vec![]),
+    });
+    let (_, sk) = derive_keyset_from_seed([0x10; 32]);
+    fx.issuer = OID4VCIIssuerBuilder::new(
+        fx.issuer_did.clone(),
+        sk,
+        Arc::new(InMemoryPreAuthCodeStore::new()),
+        Arc::new(InMemoryAccessTokenStore::new()),
+        log.clone(),
+    )
+    .build();
+    let offer = fx.issuer.generate_offer(
+        [0x42; 32],
+        fx.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+        StatusListRef::new("https://test-issuer.example/status/0.cbor", 5).expect("status"),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        None,
+        NOW_MS,
+    );
+    let token = fx
+        .issuer
+        .handle_token_request(
+            &prudent_admission::issuer::oid4vci::TokenRequest {
+                grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+                pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+                tx_code: None,
+            },
+            [0x55; 32],
+            [0x66; 32],
+            NOW_MS,
+        )
+        .expect("token");
+    let request = prudent_admission::issuer::oid4vci::CredentialRequest {
+        credential_configuration_id:
+            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+        proof: prudent_admission::issuer::oid4vci::issuer::build_proof(
+            &token.c_nonce,
+            &fx.issuer_did,
+            &fx.member_secrets.ed25519,
+        )
+        .expect("proof"),
+        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
+            &fx.member_bytes,
+        ),
+    };
+    let failed = fx
+        .issuer
+        .handle_credential_request(
+            &token.access_token,
+            &request,
+            [0xaa; 16],
+            CommitmentOpening::new([0x31; 32]),
+            AnchorEntropy::new([0x32; 32]),
+            NOW_MS,
+        )
+        .await;
+    assert!(matches!(
+        failed,
+        Err(OID4VCIError::ContentLog(ContentLogError::Transport(_)))
+    ));
+    assert_eq!(log.log.len().expect("length"), 0);
+    let issued = fx
+        .issuer
+        .handle_credential_request(
+            &token.access_token,
+            &request,
+            [0xbb; 16],
+            CommitmentOpening::new([0x41; 32]),
+            AnchorEntropy::new([0x42; 32]),
+            NOW_MS + 1,
+        )
+        .await
+        .expect("retry");
+    assert_eq!(issued.vc.vc_id, [0xaa; 16]);
+    assert_eq!(issued.envelope.opening, CommitmentOpening::new([0x31; 32]));
+    assert_eq!(log.log.len().expect("length"), 1);
+    {
+        let attempts = log.attempts.lock().expect("attempts");
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+    }
+    let replay = fx
+        .issuer
+        .handle_credential_request(
+            &token.access_token,
+            &request,
+            [0xcc; 16],
+            CommitmentOpening::new([0x51; 32]),
+            AnchorEntropy::new([0x52; 32]),
+            NOW_MS + 2,
+        )
+        .await;
+    assert!(matches!(replay, Err(OID4VCIError::AccessTokenNotFound)));
+    assert_eq!(log.attempts.lock().expect("attempts").len(), 2);
+}
+
+#[test]
+fn invalid_pin_does_not_consume_offer_and_oversize_codes_are_explicit_errors() {
+    let fx = fixture(0x10, 0x20);
+    let offer = fx.issuer.generate_offer(
+        [0x42; 32],
+        fx.member_typed.thumbprint(),
+        ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+        StatusListRef::new("https://test-issuer.example/status/0.cbor", 5).expect("status"),
+        VC_VALID_FROM,
+        VC_VALID_UNTIL,
+        Some("123456".into()),
+        NOW_MS,
+    );
+    let mut request = prudent_admission::issuer::oid4vci::TokenRequest {
+        grant_type: prudent_admission::issuer::oid4vci::PRE_AUTHORIZED_CODE_GRANT.into(),
+        pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+        tx_code: Some("654321".into()),
+    };
+    assert!(matches!(
+        fx.issuer
+            .handle_token_request(&request, [0x51; 32], [0x52; 32], NOW_MS),
+        Err(OID4VCIError::TxCodeMismatch)
+    ));
+    request.tx_code = Some("123456".into());
+    fx.issuer
+        .handle_token_request(&request, [0x61; 32], [0x62; 32], NOW_MS)
+        .expect("valid request still redeems original allowance");
+    assert!(matches!(
+        fx.issuer
+            .handle_token_request(&request, [0x71; 32], [0x72; 32], NOW_MS),
+        Err(OID4VCIError::PreAuthCodeNotFound)
+    ));
+    request.pre_authorized_code =
+        "x".repeat(prudent_admission::issuer::oid4vci::types::MAX_OID4VCI_TOKEN_STRING_BYTES + 1);
+    assert!(matches!(
+        fx.issuer
+            .handle_token_request(&request, [0x81; 32], [0x82; 32], NOW_MS),
+        Err(OID4VCIError::TokenInputTooLarge)
+    ));
 }

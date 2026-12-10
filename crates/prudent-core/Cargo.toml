@@ -24,6 +24,7 @@ std = [
     "dcbor/std",
     "coset/std",
     "ed25519-dalek?/std",
+    "base64?/std",
     "rand_core?/std",
     "rand_chacha?/std",
     "thiserror/std",
@@ -42,6 +43,9 @@ crypto = [
     "dep:ml-kem",
     "dep:rand_chacha",
     "dep:rand_core",
+    "dep:base64",
+    "dep:digest_0_10",
+    "dep:subtle",
 ]
 
 [dependencies]
@@ -87,6 +91,10 @@ flate2    = { workspace = true, optional = true }
 # component's seed constructor, drawing the seed bytes from a single
 # rand_chacha 0.3 / rand_core 0.6 ChaCha20Rng.
 ed25519-dalek = { workspace = true, optional = true }
+# Private content-bound Rekor anchors (ADR-0091); alloc-only in the embedded lane.
+base64       = { workspace = true, optional = true }
+digest_0_10  = { workspace = true, optional = true }
+subtle       = { workspace = true, optional = true }
 ml-dsa        = { workspace = true, optional = true }
 x25519-dalek  = { workspace = true, optional = true }
 ml-kem        = { workspace = true, optional = true }
@@ -95,6 +103,8 @@ rand_core     = { version = "0.6", default-features = false, optional = true }
 # turn its `std` feature on only via the prudent-core `std` feature.
 rand_chacha   = { version = "0.3", default-features = false, optional = true }
 [dev-dependencies]
+# Independent public transparency witness manifests (ADR-0091).
+serde_json = "1.0.157"
 proptest = { workspace = true }
 hex = "0.4"
 # `tempfile` backs the `identity::keyfile` PKCS#8 round-trip tests (moved

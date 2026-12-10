@@ -13,7 +13,8 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use prudent_core::credentials::InclusionProof;
+use prudent_core::transparency::ContentInclusion;
+
 use sigstore_merkle::proof::verify_inclusion_proof as merkle_verify;
 use sigstore_types::Sha256Hash;
 use thiserror::Error;
@@ -34,8 +35,8 @@ pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024;
 /// `sigstore-merkle` enforces a tight `expected_inclusion_proof_length`
 /// internally; we additionally pre-cap here so an attacker can't make
 /// us allocate a giant `Vec<Sha256Hash>` before the math runs. The
-/// `prudent_core::credentials::InclusionProof` shape caps at
-/// `MAX_MERKLE_PATH_LEN = 32` for decoded credentials; we mirror that.
+/// `prudent_core::transparency::ContentInclusion` shape caps at
+/// `MAX_CONTENT_PROOF_HASHES = 32` for decoded credentials; we mirror that.
 pub const MAX_INCLUSION_PROOF_HASHES: usize = 32;
 
 /// Errors returned by inclusion-proof and checkpoint verification.
@@ -97,28 +98,28 @@ pub enum ProofError {
 }
 
 /// Wraps `sigstore-merkle::proof::verify_inclusion_proof` with L7 caps
-/// and adapts the credentials-embedded [`InclusionProof`] shape to
+/// and adapts the detached [`ContentInclusion`] shape to
 /// the `sigstore-merkle` API.
 ///
 /// The verifier (1A.5) calls this with:
-/// - `leaf_hash` = SHA-256 of the credential's CBOR payload, prefixed
-///   per RFC 6962 §2 (`0x00 ‖ leaf-data`). The caller does the prefix
-///   step; this method receives the already-hashed leaf.
-/// - `proof` = the credentials-embedded `InclusionProof`.
+/// - `leaf_hash` = SHA-256(0x00 || canonical Rekor entry JSON), reconstructed
+///   from the exact signed artifact/private commitment per ADR-0091. Never a
+///   UUID, raw commitment, or bare credential-payload hash.
+/// - `proof` = the detached `ContentInclusion`.
 /// - `expected_root` = the cached `SignedCheckpoint`'s `root_hash`.
 ///
 /// Returns `Ok(())` if and only if the proof reconstructs to the
 /// expected root.
 pub fn verify_inclusion_proof(
     leaf_hash: &[u8; 32],
-    proof: &InclusionProof,
+    proof: &ContentInclusion,
     expected_root: &[u8; 32],
 ) -> Result<(), ProofError> {
     if proof.merkle_path.len() > MAX_INCLUSION_PROOF_HASHES {
         return Err(ProofError::ProofTooLong(proof.merkle_path.len()));
     }
 
-    let tree_size = proof.sth_ref.tree_size;
+    let tree_size = proof.checkpoint.tree_size;
     if tree_size == 0 || proof.log_index >= tree_size {
         return Err(ProofError::IndexOutOfRange {
             index: proof.log_index,
@@ -199,26 +200,20 @@ pub fn verify_signed_checkpoint(
 /// `tree_size` and want to cross-check a proof against a cached STH
 /// before invoking `verify_inclusion_proof`.
 ///
-/// Note: the embedded `proof.sth_ref.sig` and `proof.sth_ref.timestamp`
-/// fields are **deliberately not** validated here. The authenticated
-/// STH is the cached [`SignedCheckpoint`] (whose `note_bytes` carry a
-/// `signed_note`-verified Rekor signature); the embedded `sth_ref.sig`
-/// is preserved for offline-replay use cases where a verifier wants
-/// to re-prove a credential without a live cache (Phase 1D). Treating
-/// the embedded sig as authoritative here would let a credential that
-/// embeds a forged STH bypass the cache check — the cache lookup
-/// is the security boundary, the embedded ref is opaque metadata.
+/// Receipt checkpoint references contain only size/root. Authenticate a note
+/// independently against the pinned key and origin before selecting this cache
+/// state; the reference cannot authenticate itself or establish freshness.
 pub fn check_proof_matches_sth(
-    proof: &InclusionProof,
+    proof: &ContentInclusion,
     sth: &SignedCheckpoint,
 ) -> Result<(), ProofError> {
-    if proof.sth_ref.tree_size != sth.tree_size {
+    if proof.checkpoint.tree_size != sth.tree_size {
         return Err(ProofError::CheckpointSizeMismatch {
-            proof: proof.sth_ref.tree_size,
+            proof: proof.checkpoint.tree_size,
             sth: sth.tree_size,
         });
     }
-    if proof.sth_ref.root_hash != sth.root_hash {
+    if proof.checkpoint.root_hash != sth.root_hash {
         return Err(ProofError::CheckpointRootMismatch {
             tree_size: sth.tree_size,
         });
@@ -237,7 +232,7 @@ pub fn leaf_hash(data: &[u8]) -> [u8; 32] {
     *sigstore_merkle::tree::hash_leaf(data).as_bytes()
 }
 
-/// Base64-decode the `root_hash` field a Rekor V2 `InclusionProofV2`
+/// Base64-decode the `root_hash` field a Rekor V2 `ContentInclusionV2`
 /// returns (the API gives back a 32-byte SHA-256 as standard base64).
 /// Surfaces L11-discriminated errors so callers don't paper over a
 /// malformed response.
@@ -259,7 +254,7 @@ pub fn parse_base64_root_hash(s: &str) -> Result<[u8; 32], ProofError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_core::credentials::SthRef;
+    use prudent_core::transparency::CheckpointRef;
     use sha2::{Digest, Sha256};
 
     fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
@@ -297,15 +292,13 @@ mod tests {
         let l1 = rfc6962_leaf(b"leaf-1");
         let root = rfc6962_node(&l0, &l1);
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![l1],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         verify_inclusion_proof(&l0, &proof, &root).expect("left-leaf proof verifies");
@@ -317,15 +310,13 @@ mod tests {
         let l1 = rfc6962_leaf(b"leaf-1");
         let root = rfc6962_node(&l0, &l1);
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 1,
             merkle_path: vec![l0],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         verify_inclusion_proof(&l1, &proof, &root).expect("right-leaf proof verifies");
@@ -340,15 +331,13 @@ mod tests {
         let mut tampered = l1;
         tampered[0] ^= 0xFF;
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![tampered],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &root).unwrap_err();
@@ -358,15 +347,13 @@ mod tests {
     #[test]
     fn verify_inclusion_proof_rejects_index_out_of_range() {
         let l0 = rfc6962_leaf(b"leaf-0");
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 5,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1,
                 root_hash: l0,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &l0).unwrap_err();
@@ -382,15 +369,13 @@ mod tests {
     #[test]
     fn verify_inclusion_proof_rejects_zero_tree_size() {
         let l0 = rfc6962_leaf(b"leaf-0");
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 0,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &[0u8; 32]).unwrap_err();
@@ -407,15 +392,13 @@ mod tests {
     fn verify_inclusion_proof_rejects_oversize_path() {
         let l0 = rfc6962_leaf(b"leaf-0");
         let path = vec![[0u8; 32]; MAX_INCLUSION_PROOF_HASHES + 1];
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: path,
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1 << 33,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &[0u8; 32]).unwrap_err();
@@ -514,15 +497,13 @@ mod tests {
 
     #[test]
     fn check_proof_matches_sth_size_mismatch() {
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 5,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let sth = SignedCheckpoint {
@@ -541,15 +522,13 @@ mod tests {
 
     #[test]
     fn check_proof_matches_sth_root_mismatch() {
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 5,
                 root_hash: [0xAB; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let sth = SignedCheckpoint {

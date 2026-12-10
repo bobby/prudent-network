@@ -20,6 +20,7 @@ use super::types::{
     MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
 use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::transparency::LoggedEnvelope44;
 
 // ------------------------------------------------------------------
 // Encode
@@ -145,7 +146,7 @@ impl SignedBootstrapList {
         let signer_bs: ByteString = map
             .extract::<&str, ByteString>("signer_credential")
             .map_err(|e| BootstrapError::Decode(format!("signer_credential: {e}")))?;
-        let signer_credential = HybridEnvelope44::decode(signer_bs.data())
+        let signer_credential = LoggedEnvelope44::decode(signer_bs.data())
             .map_err(|e| BootstrapError::Decode(format!("signer_credential decode: {e}")))?;
 
         let chain_cbor = map
@@ -162,7 +163,7 @@ impl SignedBootstrapList {
     }
 }
 
-fn decode_chain(cbor: &CBOR) -> Result<Vec<HybridEnvelope44>, BootstrapError> {
+fn decode_chain(cbor: &CBOR) -> Result<Vec<LoggedEnvelope44>, BootstrapError> {
     let arr = match cbor.as_case() {
         CBORCase::Array(a) => a,
         _ => return Err(BootstrapError::Decode("chain must be array".into())),
@@ -176,7 +177,7 @@ fn decode_chain(cbor: &CBOR) -> Result<Vec<HybridEnvelope44>, BootstrapError> {
             .clone()
             .try_into()
             .map_err(|e| BootstrapError::Decode(format!("chain entry: {e}")))?;
-        let env = HybridEnvelope44::decode(bs.data())
+        let env = LoggedEnvelope44::decode(bs.data())
             .map_err(|e| BootstrapError::Decode(format!("chain envelope decode: {e}")))?;
         out.push(env);
     }
@@ -500,7 +501,9 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
             chain: vec![],
         };
         let encoded = signed.encode().expect("encode");
@@ -513,8 +516,13 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
-            chain: vec![fixture_envelope(0xC3), fixture_envelope(0xD4)],
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
+            chain: vec![
+                super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC3)),
+                super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xD4)),
+            ],
         };
         let encoded = signed.encode().expect("encode");
         let decoded = SignedBootstrapList::decode(&encoded).expect("decode");
@@ -536,9 +544,13 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
             chain: (0..=MAX_SIGNED_BOOTSTRAP_CHAIN_LEN)
-                .map(|i| fixture_envelope(i as u8))
+                .map(|i| {
+                    super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(i as u8))
+                })
                 .collect(),
         };
         let err = signed.validate().unwrap_err();

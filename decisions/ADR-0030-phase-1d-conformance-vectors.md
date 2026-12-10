@@ -1,5 +1,7 @@
 # ADR-0030 — Phase 1D.0 credential conformance vectors + Go-impl deferral
 
+**Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
+
 **Status:** Accepted
 **Date:** 2026-05-20
 **Deciders:** Bobby Calderwood (Evident Systems)

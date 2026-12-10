@@ -2,7 +2,9 @@
 ; Phase 1A.2 landing per ADR-0012.
 ;
 ; Monotonically-sequenced revocation event. Each entry wrapped in
-; COSE_Sign1 (Ed25519, site root key) and logged to Rekor.
+; COSE_Sign1 (Ed25519, site root key) in logged_sign1 (ADR-0091).
+; CosePurpose::StatusMutation external AAD binds the expected Site DID UTF-8.
+; Reject empty/different Site contexts, even when two Sites share signing keys.
 
 epoch_ms = uint .size 8
 

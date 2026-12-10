@@ -13,13 +13,15 @@ use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use subtle::ConstantTimeEq;
 
 use super::error::OID4VCIError;
-use super::rekor::RekorSubmitter;
 use super::store::{AccessTokenEntry, AccessTokenStore, PreAuthCodeEntry, PreAuthCodeStore};
 use super::types::{
     CredentialOffer, CredentialRequest, CredentialResponse, GrantConfig, GrantParams,
     ProofOfPossession, TokenRequest, TokenResponse, TxCodeConfig, PRE_AUTHORIZED_CODE_GRANT,
     SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
 };
+use crate::transparency::{ContentLogSubmitter, PendingLogged44};
+use prudent_core::identity::KeySetBytes;
+use prudent_core::transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44};
 
 /// Domain-separation tag for the Pre-Authorized Code Flow proof-of-
 /// possession payload. Prefixed inside the COSE_Sign1 payload so the
@@ -48,7 +50,7 @@ pub const DEFAULT_CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
 #[derive(Debug)]
 pub struct IssuedCredential {
     pub vc: MemberVC,
-    pub envelope: HybridEnvelope44,
+    pub envelope: LoggedEnvelope44,
     /// The [`CredentialResponse`] body — fully built so the HTTP
     /// wrapper just serialises to JSON. Convenience.
     pub response: CredentialResponse,
@@ -67,7 +69,7 @@ pub struct OID4VCIIssuerBuilder {
     site_secret: SecretKeyBundle,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
-    rekor_submitter: Arc<dyn RekorSubmitter>,
+    rekor_submitter: Arc<dyn ContentLogSubmitter>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -79,7 +81,7 @@ impl OID4VCIIssuerBuilder {
         site_secret: SecretKeyBundle,
         pre_auth_store: Arc<dyn PreAuthCodeStore>,
         access_token_store: Arc<dyn AccessTokenStore>,
-        rekor_submitter: Arc<dyn RekorSubmitter>,
+        rekor_submitter: Arc<dyn ContentLogSubmitter>,
     ) -> Self {
         Self {
             issuer_did,
@@ -118,6 +120,18 @@ impl OID4VCIIssuerBuilder {
     }
 }
 
+/// In-progress issuance is retained with the token until a logged credential
+/// is delivered. Debug output never reveals the credential or opening.
+pub(crate) struct PreparedCredential {
+    vc: MemberVC,
+    pending: PendingLogged44,
+}
+impl std::fmt::Debug for PreparedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedCredential([REDACTED])")
+    }
+}
+
 /// The OID4VCI issuer state machine. Clone-cheap (every field is
 /// `Arc`-shared); spawn one instance and share across worker tasks.
 #[derive(Clone)]
@@ -126,7 +140,7 @@ pub struct OID4VCIIssuer {
     site_secret: Arc<SecretKeyBundle>,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
-    rekor_submitter: Arc<dyn RekorSubmitter>,
+    rekor_submitter: Arc<dyn ContentLogSubmitter>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -207,12 +221,13 @@ impl OID4VCIIssuer {
         c_nonce_bytes: [u8; 32],
         now_ms: u64,
     ) -> Result<TokenResponse, OID4VCIError> {
+        check_token_input(&req.pre_authorized_code)?;
         if req.grant_type != PRE_AUTHORIZED_CODE_GRANT {
             return Err(OID4VCIError::UnsupportedGrant(req.grant_type.clone()));
         }
         let pre_auth = self
             .pre_auth_store
-            .take(&req.pre_authorized_code)
+            .get(&req.pre_authorized_code)
             .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
         // Allow a small clock-skew window so a wallet running on a
         // slightly fast clock isn't denied at the boundary.
@@ -241,11 +256,15 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
+        self.pre_auth_store
+            .take(&req.pre_authorized_code)
+            .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
         self.access_token_store.insert(
             access_token.clone(),
             AccessTokenEntry {
+                pending: Default::default(),
                 c_nonce: c_nonce.clone(),
                 expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
                 issuer_did: self.issuer_did.clone(),
@@ -269,13 +288,16 @@ impl OID4VCIIssuer {
     /// `Authorization` header (HTTP wrapper extracts it; the state
     /// machine takes it directly). `vc_id` is the UUIDv7 the
     /// credential will carry — caller supplies deterministically.
-    pub fn handle_credential_request(
+    pub async fn handle_credential_request(
         &self,
         access_token: &str,
         req: &CredentialRequest,
         vc_id: [u8; 16],
+        opening: CommitmentOpening,
+        anchor_entropy: AnchorEntropy,
         now_ms: u64,
     ) -> Result<IssuedCredential, OID4VCIError> {
+        check_token_input(access_token)?;
         // VALIDATE-BEFORE-TAKE. Peek at the access token first and
         // run every check that can fail BEFORE consuming the token.
         // A wallet whose proof is rejected (wrong proof_type, bad
@@ -334,47 +356,58 @@ impl OID4VCIIssuer {
         proof_env
             .verify(prudent_core::codec::CosePurpose::Oid4vciProof, &ed_pk)
             .map_err(|_| OID4VCIError::ProofSignatureFailed)?;
-        // Every validation passed. NOW consume the access token
-        // atomically. If `take` returns `None` here, a concurrent
-        // request beat us to the punch — surface as AccessTokenNotFound.
-        let token_entry = self
-            .access_token_store
-            .take(access_token)
-            .ok_or(OID4VCIError::AccessTokenNotFound)?;
-        // Build credential. The Rekor leaf is hashed over `vc_id`
-        // alone (per ADR-0016 leaf-hashing convention) so the
-        // submitter doesn't need the envelope bytes — we can submit
-        // before encoding the envelope.
-        let inclusion = self.rekor_submitter.submit(&vc_id, now_ms)?;
-        let final_vc = MemberVC {
-            vc_id,
-            issuer: self.issuer_did.clone(),
-            subject_pubkey_thumbprint: token_entry.pre_auth.subject_pubkey_thumbprint,
-            subject_keys: subject_keys.clone(),
-            capabilities: token_entry.pre_auth.capabilities.clone(),
-            valid_from: token_entry.pre_auth.vc_valid_from_ms,
-            valid_until: token_entry.pre_auth.vc_valid_until_ms,
-            status_list_ref: token_entry.pre_auth.status_list_ref.clone(),
-            transparency_proof: inclusion,
-        };
-        let payload = final_vc.encode_payload();
-        // Use the strict RFC COSE signing/verification API with the operation-selected
-        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
-
-        let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
-            payload.to_vec(),
-            prudent_core::codec::CosePurpose::MemberVc,
-            &self.site_secret.ed25519,
-            &self.site_secret.mldsa,
-        )?
-        .signature;
-        let envelope = HybridEnvelope44 { payload, signature };
+        // Serialize validated requests for this token. A transient log failure
+        // retains the identical signed artifact/opening/anchor for the retry.
+        // No lock or token is consumed before proof validation completes.
+        let mut state = token_entry.pending.lock().await;
+        if self.access_token_store.get(access_token).is_none() {
+            return Err(OID4VCIError::AccessTokenNotFound);
+        }
+        if state.is_none() {
+            let vc = MemberVC {
+                vc_id,
+                issuer: self.issuer_did.clone(),
+                subject_pubkey_thumbprint: token_entry.pre_auth.subject_pubkey_thumbprint,
+                subject_keys,
+                capabilities: token_entry.pre_auth.capabilities.clone(),
+                valid_from: token_entry.pre_auth.vc_valid_from_ms,
+                valid_until: token_entry.pre_auth.vc_valid_until_ms,
+                status_list_ref: token_entry.pre_auth.status_list_ref.clone(),
+            };
+            let artifact = HybridEnvelope44::sign(
+                vc.encode_payload(),
+                prudent_core::codec::CosePurpose::MemberVc,
+                &self.site_secret.ed25519,
+                &self.site_secret.mldsa,
+            )?;
+            let keys = KeySetBytes::from(&self.site_secret.public_keys());
+            let pending = PendingLogged44::prepare(
+                artifact,
+                prudent_core::codec::CosePurpose::MemberVc,
+                &keys,
+                self.rekor_submitter.log_id(),
+                opening,
+                anchor_entropy,
+            )?;
+            *state = Some(PreparedCredential { vc, pending });
+        }
+        let prepared = state.as_ref().ok_or(OID4VCIError::PendingIssuanceMissing)?;
+        let envelope = prepared
+            .pending
+            .submit(self.rekor_submitter.as_ref(), now_ms / 1000)
+            .await?;
+        let final_vc = prepared.vc.clone();
         // Build response.
         let envelope_bytes = envelope.encode()?;
         let response = CredentialResponse {
             format: "cose_sign_admission_vc".into(),
             credential: B64URL.encode(&envelope_bytes),
         };
+        // Only a complete, logged response consumes the single-use allowance.
+        self.access_token_store
+            .take(access_token)
+            .ok_or(OID4VCIError::AccessTokenNotFound)?;
+        *state = None;
         Ok(IssuedCredential {
             vc: final_vc,
             envelope,
@@ -395,6 +428,13 @@ impl OID4VCIIssuer {
     pub fn issuer_did(&self) -> &DidUri {
         &self.issuer_did
     }
+}
+
+fn check_token_input(input: &str) -> Result<(), OID4VCIError> {
+    if input.len() > super::types::MAX_OID4VCI_TOKEN_STRING_BYTES {
+        return Err(OID4VCIError::TokenInputTooLarge);
+    }
+    Ok(())
 }
 
 /// Compute the canonical proof payload that the wallet's
@@ -458,8 +498,8 @@ pub fn build_proof(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::issuer::oid4vci::rekor::InMemoryRekorSubmitter;
     use crate::issuer::oid4vci::store::{InMemoryAccessTokenStore, InMemoryPreAuthCodeStore};
+    use crate::transparency::{LogId, MemoryContentLog};
     use prudent_core::identity::derive_keyset_from_seed;
 
     fn build_issuer(site_seed: u8) -> (OID4VCIIssuer, DidUri) {
@@ -470,7 +510,7 @@ mod tests {
             secrets,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
-            Arc::new(InMemoryRekorSubmitter::new([0xAB; 32])),
+            Arc::new(MemoryContentLog::new(LogId([0xAB; 32]))),
         )
         .build();
         (issuer, did)

@@ -1,0 +1,6 @@
+source "https://rubygems.org"
+
+gem "cddl", "= 0.12.14"
+# Extracted standard-library gems needed by cddl on Ruby 3.4.
+gem "base64"
+gem "pp"

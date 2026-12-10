@@ -21,18 +21,28 @@
 
 #![cfg(feature = "admission-trust")]
 
+#[path = "../../prudent-admission/tests/support/content.rs"]
+mod content_log;
+use prudent_admission::transparency::{ContentLogSubmitter, MemoryContentLog};
+use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
+fn fixture_checkpoint() -> CheckpointRef {
+    // Control-state tests without a presented credential need only a cached
+    // test root. This fixture makes no content-inclusion claim.
+    CheckpointRef {
+        tree_size: 1,
+        root_hash: [0x88; 32],
+    }
+}
 use std::sync::Arc;
 use std::time::Duration;
 
-use prudent_admission::disaster::{
-    build_batch, BatchSubmitter, DisasterIssuer, InMemoryBatchSubmitter, InMemoryDisasterLog,
-};
+use prudent_admission::disaster::{build_batch, DisasterIssuer, InMemoryDisasterLog};
 use prudent_admission::transparency::LogId;
 use prudent_admission::verifier::{TrustedRoot, Verifier, VerifierInput};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::disaster::{
     officer_signing_input, DisasterAuthorization, DisasterOfficerSet, IssuanceTarget, Officer,
     OfficerSig,
@@ -49,7 +59,6 @@ use prudent_sim::aggregator::TickReport;
 use prudent_sim::link::LinkKind;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 // ── constants ──────────────────────────────────────────────────────────────
@@ -85,29 +94,6 @@ impl Party {
     }
 }
 
-fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0u8]);
-    h.update(data);
-    h.finalize().into()
-}
-
-fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
-    let leaf = rfc6962_leaf(vc_id);
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: leaf,
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
-    (leaf, proof)
-}
-
 fn gzip_bits(size: u32) -> Vec<u8> {
     use std::io::Write as _;
     let bytes_needed = (size as usize).div_ceil(8);
@@ -134,12 +120,11 @@ fn build_vc_envelope(
     issuer: &Party,
     caps: ScopeSet,
     bucket_index: u32,
-) -> HybridEnvelope44 {
+) -> LoggedEnvelope44 {
     let subject_thumb = subject
         .keyset_bytes
         .thumbprint()
         .expect("keyset_bytes has canonical lengths");
-    let (_root, proof) = one_leaf_proof(vc_id);
     let vc = MemberVC {
         vc_id: *vc_id,
         issuer: issuer.did.clone(),
@@ -150,7 +135,6 @@ fn build_vc_envelope(
         valid_until: VALID_UNTIL,
         status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
             .expect("URL within cap"),
-        transparency_proof: proof,
     };
     let payload = vc.encode_payload();
 
@@ -163,14 +147,22 @@ fn build_vc_envelope(
     .expect("COSE payload must fit the profile")
     .signature;
     // (secrets is Arc<SecretKeyBundle>; deref is automatic for field access)
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.keyset_bytes,
+        log_id(),
+    )
 }
 
-fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) -> CachedSnapshot {
-    let (root, _) = one_leaf_proof(vc_id);
+fn build_cached_snapshot(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    captured_at_ms: u64,
+) -> CachedSnapshot {
     CachedSnapshot {
         captured_at_ms,
         status_buckets: vec![CachedStatusBucket {
@@ -179,8 +171,8 @@ fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) 
         }],
         rekor_sth: Some(CachedRekorSth {
             log_id: [LOG_BYTE; 32],
-            tree_size: 1,
-            root_hash: root,
+            tree_size: checkpoint.tree_size,
+            root_hash: checkpoint.root_hash,
             timestamp_ms: captured_at_ms,
         }),
     }
@@ -221,15 +213,16 @@ async fn cached_snapshot_builds_working_verifier() {
     let subject = Party::from_seed(0xD1, "member.example");
     let vc_id = [0xD1u8; 16];
 
-    let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
-    assert!(snap.is_valid_at(NOW_MS + 25 * 24 * 60 * 60 * 1_000));
-
-    let disaster_verifier = build_verifier_from_snapshot(&issuer, &snap);
-
     // Build a VC signed by the issuer, with subject = issuer (self-issued for
     // simplicity — the verifier checks the signing key, not the subject path).
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-    let vc_envelope = build_vc_envelope(&vc_id, &subject, &issuer, mesh_peer, 10);
+    let mut vc_envelope = build_vc_envelope(&vc_id, &subject, &issuer, mesh_peer, 10);
+    let checkpoint = content_log::checkpoint(&mut [&mut vc_envelope]);
+
+    let snap = build_cached_snapshot(&issuer, &checkpoint, NOW_MS);
+    assert!(snap.is_valid_at(NOW_MS + 25 * 24 * 60 * 60 * 1_000));
+
+    let disaster_verifier = build_verifier_from_snapshot(&issuer, &snap);
 
     let required_scope = Scope::admission("mesh.peer").expect("valid scope");
     // 25 days into the partition: would fail live (STH too old), passes in disaster mode.
@@ -357,7 +350,7 @@ async fn enter_exit_disaster_mode_metrics() {
 }
 
 /// `enter_disaster_mode_with_config` + `exit_disaster_mode_with_batch` must
-/// fire the `InMemoryBatchSubmitter` and bump `retroactive_ingestions_completed`.
+/// fire the `MemoryContentLog` and bump `retroactive_ingestions_completed`.
 ///
 /// The batch is assembled via `DisasterIssuer` with a 1-of-1 officer quorum
 /// so the test is self-contained.
@@ -372,15 +365,17 @@ async fn exit_with_batch_submits_retroactively() {
     let node = spawn_test_node(1, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xD2, "disaster-issuer.example");
-    let vc_id = [0xD2u8; 16];
-    let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
+    let _vc_id = [0xD2u8; 16];
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
-    let submitter = Arc::new(InMemoryBatchSubmitter::new());
+    let submitter = Arc::new(MemoryContentLog::new(
+        prudent_admission::transparency::LogId([0xAB; 32]),
+    ));
 
     let config = DisasterModeConfig {
         verifier,
         cached_snapshot: snap,
-        batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn BatchSubmitter>),
+        batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn ContentLogSubmitter>),
     };
     node.runner()
         .enter_disaster_mode_with_config(config, NOW_MS)
@@ -392,9 +387,12 @@ async fn exit_with_batch_submits_retroactively() {
     // Build a disaster batch via DisasterIssuer (1-of-1 quorum).
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
 
-    node.runner()
-        .exit_disaster_mode_with_batch(Some(&envelope))
-        .await;
+    let logged = node
+        .runner()
+        .exit_disaster_mode_with_batch(Some(&envelope), NOW_MS)
+        .await
+        .expect("logged exit")
+        .expect("audit bundle is returned to caller");
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
     assert_eq!(
@@ -410,16 +408,21 @@ async fn exit_with_batch_submits_retroactively() {
         0
     );
     assert_eq!(
-        submitter.len(),
+        submitter.len().expect("model length"),
         1,
         "submitter must have received exactly one batch"
     );
-    // Content check: the submitter received the exact envelope payload we built.
-    let receipts = submitter.receipts();
+    // The Merkle leaf is the exact blinded canonical entry.
+    let receipt = submitter.proof_at_latest(0).expect("submitted inclusion");
     assert_eq!(
-        receipts[0].batch_bytes, envelope.payload,
-        "submitter must have received the same envelope payload",
+        logged.receipt, receipt,
+        "caller can retain complete audit evidence"
     );
+    assert_eq!(
+        receipt.inclusion.checkpoint.root_hash,
+        envelope.public_request().leaf_hash()
+    );
+    assert_eq!(receipt.anchor, envelope.public_request().anchor());
 
     node.shutdown().await;
     drop(agg_tx);
@@ -428,7 +431,10 @@ async fn exit_with_batch_submits_retroactively() {
 
 /// Build a signed `HybridEnvelope44` wrapping a minimal closed disaster
 /// batch. Uses a 1-of-1 officer quorum so the helper is self-contained.
-fn build_minimal_disaster_batch(issuer: &Party, now_ms: u64) -> HybridEnvelope44 {
+fn build_minimal_disaster_batch(
+    issuer: &Party,
+    now_ms: u64,
+) -> prudent_admission::transparency::PendingLogged44 {
     let (officer_typed, officer_secrets) = derive_keyset_from_seed([0xD3u8; 32]);
     let officer_set = DisasterOfficerSet {
         site_did: issuer.did.clone(),
@@ -499,7 +505,15 @@ fn build_minimal_disaster_batch(issuer: &Party, now_ms: u64) -> HybridEnvelope44
 
     let (_batch, envelope) =
         build_batch(&*log, issuer.did.clone(), &issuer.secrets).expect("build batch");
-    envelope
+    prudent_admission::transparency::PendingLogged44::prepare(
+        envelope,
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &issuer.keyset_bytes,
+        LogId([0xAB; 32]),
+        prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
+        prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
+    )
+    .expect("prepare batch")
 }
 
 // ── Full lifecycle: 7-day partition + 24-hour recovery ────────────────────
@@ -564,13 +578,17 @@ async fn seven_day_partition_and_24h_recovery() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let issuer = Party::from_seed(0xD6, "disaster-issuer.example");
-    let vc_id = [0xD6u8; 16];
+    let _vc_id = [0xD6u8; 16];
     // Snapshot captured at the start (before the partition began).
-    let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
 
     // ── Phase 2: all nodes enter disaster mode ─────────────────────────
-    let submitters: Vec<Arc<InMemoryBatchSubmitter>> = (0..N)
-        .map(|_| Arc::new(InMemoryBatchSubmitter::new()))
+    let submitters: Vec<Arc<MemoryContentLog>> = (0..N)
+        .map(|_| {
+            Arc::new(MemoryContentLog::new(
+                prudent_admission::transparency::LogId([0xAB; 32]),
+            ))
+        })
         .collect();
 
     for (i, node) in nodes.iter().enumerate() {
@@ -578,7 +596,7 @@ async fn seven_day_partition_and_24h_recovery() {
         let config = DisasterModeConfig {
             verifier,
             cached_snapshot: snap.clone(),
-            batch_submitter: Some(Arc::clone(&submitters[i]) as Arc<dyn BatchSubmitter>),
+            batch_submitter: Some(Arc::clone(&submitters[i]) as Arc<dyn ContentLogSubmitter>),
         };
         node.runner()
             .enter_disaster_mode_with_config(config, NOW_MS + SEVEN_DAYS_MS)
@@ -597,9 +615,12 @@ async fn seven_day_partition_and_24h_recovery() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     for node in &nodes {
-        node.runner()
-            .exit_disaster_mode_with_batch(Some(&envelope))
-            .await;
+        assert!(node
+            .runner()
+            .exit_disaster_mode_with_batch(Some(&envelope), NOW_MS)
+            .await
+            .expect("logged exit")
+            .is_some());
     }
 
     // ── Assertions ────────────────────────────────────────────────────
@@ -628,7 +649,7 @@ async fn seven_day_partition_and_24h_recovery() {
             "node {i}: retroactive_ingestion_failures must remain 0 on the success path",
         );
         assert_eq!(
-            submitters[i].len(),
+            submitters[i].len().expect("model length"),
             1,
             "node {i}: submitter must have received one batch"
         );
@@ -654,20 +675,25 @@ async fn seven_day_partition_and_24h_recovery() {
 
 // ── Negative paths (review follow-up) ─────────────────────────────────────
 
-/// A `BatchSubmitter` that always returns `Err(EmptyLog)`. Used to verify
+/// A `ContentLogSubmitter` that always returns `Err(EmptyLog)`. Used to verify
 /// that the runner bumps the failure counter and clears disaster mode
 /// regardless of the submission outcome.
-struct FailingBatchSubmitter;
+struct FailingContentLogSubmitter;
 
-impl BatchSubmitter for FailingBatchSubmitter {
-    fn submit(
-        &self,
-        _envelope: &HybridEnvelope44,
-    ) -> Result<
-        prudent_admission::disaster::BatchSubmissionReceipt,
-        prudent_admission::disaster::error::DisasterIssuerError,
-    > {
-        Err(prudent_admission::disaster::error::DisasterIssuerError::EmptyLog)
+impl ContentLogSubmitter for FailingContentLogSubmitter {
+    fn log_id(&self) -> LogId {
+        LogId([0xAB; 32])
+    }
+    fn submit<'a>(
+        &'a self,
+        _request: &'a prudent_core::transparency::AnchorRequest,
+        _now_secs: u64,
+    ) -> prudent_admission::transparency::SubmitFuture<'a> {
+        Box::pin(async {
+            Err(prudent_admission::transparency::ContentLogError::Transport(
+                "synthetic outage".into(),
+            ))
+        })
     }
 }
 
@@ -716,8 +742,8 @@ async fn enter_rejects_expired_snapshot() {
     let node = spawn_test_node(0xE1, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xE1, "expired-issuer.example");
-    let vc_id = [0xE1u8; 16];
-    let snap = build_cached_snapshot(&issuer, &vc_id, NOW_MS);
+    let _vc_id = [0xE1u8; 16];
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     // now_ms is 1 ms past the snapshot's 30-day window.
     let now_after_window = NOW_MS + CachedSnapshot::MAX_AGE_MS + 1;
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
@@ -775,7 +801,7 @@ async fn enter_rejects_oversized_snapshot() {
     // Build a small verifier so we can construct the config; oversize is
     // a runner-boundary check, not a verifier-construction one (the
     // verifier never sees the bloated snapshot).
-    let small_snap = build_cached_snapshot(&issuer, &[0xE2u8; 16], NOW_MS);
+    let small_snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &small_snap);
 
     let config = DisasterModeConfig {
@@ -843,13 +869,15 @@ async fn re_entry_is_rejected() {
 
     // Re-entry with config also rejected, and rejected before we touch state.
     let issuer = Party::from_seed(0xE3, "reentry-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &[0xE3u8; 16], NOW_MS);
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
-    let submitter = Arc::new(InMemoryBatchSubmitter::new());
+    let submitter = Arc::new(MemoryContentLog::new(
+        prudent_admission::transparency::LogId([0xAB; 32]),
+    ));
     let config = DisasterModeConfig {
         verifier,
         cached_snapshot: snap,
-        batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn BatchSubmitter>),
+        batch_submitter: Some(Arc::clone(&submitter) as Arc<dyn ContentLogSubmitter>),
     };
     let err = node
         .runner()
@@ -881,7 +909,7 @@ async fn re_entry_is_rejected() {
     let _ = drain.await;
 }
 
-/// When `BatchSubmitter::submit` returns `Err`, the runner must:
+/// When `ContentLogSubmitter::submit` returns `Err`, the runner must:
 ///   1. Bump `retroactive_ingestion_failures_total`.
 ///   2. NOT bump `retroactive_ingestions_completed_total`.
 ///   3. Clear `disaster_mode_active` (the routing plane cannot stay
@@ -897,9 +925,9 @@ async fn exit_with_failing_submitter_bumps_failure_counter() {
     let node = spawn_test_node(0xE4, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xE4, "failing-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &[0xE4u8; 16], NOW_MS);
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
-    let failing: Arc<dyn BatchSubmitter> = Arc::new(FailingBatchSubmitter);
+    let failing: Arc<dyn ContentLogSubmitter> = Arc::new(FailingContentLogSubmitter);
     let config = DisasterModeConfig {
         verifier,
         cached_snapshot: snap,
@@ -911,9 +939,11 @@ async fn exit_with_failing_submitter_bumps_failure_counter() {
         .expect("enter ok");
 
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
-    node.runner()
-        .exit_disaster_mode_with_batch(Some(&envelope))
-        .await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(Some(&envelope), NOW_MS)
+        .await
+        .is_err());
 
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
@@ -953,13 +983,15 @@ async fn unconditional_exit_drops_stored_submitter() {
     let node = spawn_test_node(0xE5, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xE5, "leak-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &[0xE5u8; 16], NOW_MS);
+    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
-    let leaked = Arc::new(InMemoryBatchSubmitter::new());
+    let leaked = Arc::new(MemoryContentLog::new(
+        prudent_admission::transparency::LogId([0xAB; 32]),
+    ));
     let config = DisasterModeConfig {
         verifier,
         cached_snapshot: snap,
-        batch_submitter: Some(Arc::clone(&leaked) as Arc<dyn BatchSubmitter>),
+        batch_submitter: Some(Arc::clone(&leaked) as Arc<dyn ContentLogSubmitter>),
     };
     node.runner()
         .enter_disaster_mode_with_config(config, NOW_MS)
@@ -978,12 +1010,14 @@ async fn unconditional_exit_drops_stored_submitter() {
 
     // exit_with_batch with an envelope must NOT fire the previously-leaked submitter.
     let envelope = build_minimal_disaster_batch(&issuer, NOW_MS);
-    node.runner()
-        .exit_disaster_mode_with_batch(Some(&envelope))
-        .await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(Some(&envelope), NOW_MS)
+        .await
+        .is_err());
 
     assert_eq!(
-        leaked.len(),
+        leaked.len().expect("model length"),
         0,
         "submitter stored in the prior enter_with_config must have been dropped by unconditional exit",
     );
@@ -997,7 +1031,7 @@ async fn unconditional_exit_drops_stored_submitter() {
         node.runner()
             .metrics()
             .retroactive_ingestion_failures_total(),
-        0,
+        1, // Explicit batch intent without a configured log is a visible failure.
     );
 
     node.shutdown().await;

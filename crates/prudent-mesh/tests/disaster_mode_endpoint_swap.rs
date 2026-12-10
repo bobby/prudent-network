@@ -39,6 +39,17 @@
 
 #![cfg(all(not(madsim), feature = "admission-trust"))]
 
+#[path = "../../prudent-admission/tests/support/content.rs"]
+mod content_log;
+use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
+fn fixture_checkpoint() -> CheckpointRef {
+    // Control-state tests without a presented credential need only a cached
+    // test root. This fixture makes no content-inclusion claim.
+    CheckpointRef {
+        tree_size: 1,
+        root_hash: [0x88; 32],
+    }
+}
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -50,7 +61,7 @@ use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{Clock, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::metrics::MeshMetrics;
@@ -65,7 +76,6 @@ use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
 use rand_chacha::rand_core::SeedableRng;
 use rand_chacha::ChaCha20Rng;
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 // ── constants ──────────────────────────────────────────────────────────────
@@ -102,29 +112,6 @@ impl Party {
     }
 }
 
-fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0u8]);
-    h.update(data);
-    h.finalize().into()
-}
-
-fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
-    let leaf = rfc6962_leaf(vc_id);
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: leaf,
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
-    (leaf, proof)
-}
-
 fn gzip_bits(size: u32) -> Vec<u8> {
     let bytes_needed = (size as usize).div_ceil(8);
     let bits = vec![0u8; bytes_needed];
@@ -150,12 +137,11 @@ fn build_vc_envelope(
     issuer: &Party,
     caps: ScopeSet,
     bucket_index: u32,
-) -> HybridEnvelope44 {
+) -> LoggedEnvelope44 {
     let subject_thumb = subject
         .keyset_bytes
         .thumbprint()
         .expect("keyset_bytes has canonical lengths");
-    let (_root, proof) = one_leaf_proof(vc_id);
     let vc = MemberVC {
         vc_id: *vc_id,
         issuer: issuer.did.clone(),
@@ -166,7 +152,6 @@ fn build_vc_envelope(
         valid_until: VALID_UNTIL,
         status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
             .expect("URL within cap"),
-        transparency_proof: proof,
     };
     let payload = vc.encode_payload();
 
@@ -178,22 +163,26 @@ fn build_vc_envelope(
     )
     .expect("COSE payload must fit the profile")
     .signature;
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.keyset_bytes,
+        log_id(),
+    )
 }
 
-fn build_live_verifier(issuer: &Party, vc_id: &[u8; 16]) -> Arc<Verifier> {
+fn build_live_verifier(issuer: &Party, checkpoint: &CheckpointRef) -> Arc<Verifier> {
     let sth_cache = Arc::new(MemorySTHCache::new());
-    let (root, _) = one_leaf_proof(vc_id);
     sth_cache
         .advance(
             &log_id(),
             SignedCheckpoint {
                 origin: "test-log".into(),
-                tree_size: 1,
-                root_hash: root,
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
                 note_bytes: vec![],
                 observed_at: NOW_MS / 1000,
             },
@@ -214,8 +203,11 @@ fn build_live_verifier(issuer: &Party, vc_id: &[u8; 16]) -> Arc<Verifier> {
     ))
 }
 
-fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) -> CachedSnapshot {
-    let (root, _) = one_leaf_proof(vc_id);
+fn build_cached_snapshot(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    captured_at_ms: u64,
+) -> CachedSnapshot {
     CachedSnapshot {
         captured_at_ms,
         status_buckets: vec![CachedStatusBucket {
@@ -224,8 +216,8 @@ fn build_cached_snapshot(issuer: &Party, vc_id: &[u8; 16], captured_at_ms: u64) 
         }],
         rekor_sth: Some(CachedRekorSth {
             log_id: [LOG_BYTE; 32],
-            tree_size: 1,
-            root_hash: root,
+            tree_size: checkpoint.tree_size,
+            root_hash: checkpoint.root_hash,
             timestamp_ms: captured_at_ms,
         }),
     }
@@ -322,7 +314,7 @@ fn spawn_idle_node(
     NodeActor::spawn(actor_cfg, agg_tx)
 }
 
-fn envelope_to_cbor(env: &HybridEnvelope44) -> Vec<u8> {
+fn envelope_to_cbor(env: &LoggedEnvelope44) -> Vec<u8> {
     env.encode().expect("envelope encode ok")
 }
 
@@ -332,8 +324,8 @@ fn envelope_to_cbor(env: &HybridEnvelope44) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
     let issuer = Party::from_seed(0x10, "issuer.example");
-    let vc_id = [0x01u8; 16];
-    let live = build_live_verifier(&issuer, &vc_id);
+    let _vc_id = [0x01u8; 16];
+    let live = build_live_verifier(&issuer, &fixture_checkpoint());
 
     // Share one MeshMetrics between the endpoint and the runner so we
     // can read the swap counters off either side.
@@ -360,8 +352,8 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
         .await
         .expect("attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
-    let disaster_verifier = build_live_verifier(&issuer, &vc_id);
+    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let disaster_verifier = build_live_verifier(&issuer, &fixture_checkpoint());
     let config = DisasterModeConfig {
         verifier: Arc::clone(&disaster_verifier),
         cached_snapshot: snapshot.clone(),
@@ -394,7 +386,12 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
     // L27 negative: handle was attached, so no skips.
     assert_eq!(metrics.endpoint_trust_mode_switch_skipped_total(), 0);
 
-    node.runner().exit_disaster_mode_with_batch(None).await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(None, NOW_MS)
+        .await
+        .expect("exit restores endpoint")
+        .is_none());
 
     // The endpoint is restored to the original AdmissionGated mode.
     let after_exit = endpoint.trust_mode();
@@ -426,9 +423,9 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runner_enter_disaster_mode_with_no_handle_bumps_skipped() {
     let issuer = Party::from_seed(0x10, "issuer.example");
-    let vc_id = [0x02u8; 16];
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
-    let disaster_verifier = build_live_verifier(&issuer, &vc_id);
+    let _vc_id = [0x02u8; 16];
+    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let disaster_verifier = build_live_verifier(&issuer, &fixture_checkpoint());
 
     let metrics = MeshMetrics::arc();
     let (agg_tx, mut agg_rx) = mpsc::channel(8);
@@ -452,7 +449,12 @@ async fn runner_enter_disaster_mode_with_no_handle_bumps_skipped() {
         "no handle attached → no snapshot to fetch"
     );
 
-    node.runner().exit_disaster_mode_with_batch(None).await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(None, NOW_MS)
+        .await
+        .expect("exit restores endpoint")
+        .is_none());
 
     // Both enter + exit ran without a handle → skipped == 2,
     // set_to_disaster + restored stay 0.
@@ -474,8 +476,8 @@ async fn runner_enter_disaster_mode_with_no_handle_bumps_skipped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconditional_exit_after_enter_with_config_restores_endpoint() {
     let issuer = Party::from_seed(0x10, "issuer.example");
-    let vc_id = [0x03u8; 16];
-    let live = build_live_verifier(&issuer, &vc_id);
+    let _vc_id = [0x03u8; 16];
+    let live = build_live_verifier(&issuer, &fixture_checkpoint());
 
     let metrics = MeshMetrics::arc();
     let endpoint = live_verifier_endpoint(
@@ -493,9 +495,9 @@ async fn unconditional_exit_after_enter_with_config_restores_endpoint() {
         .await
         .expect("attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &vc_id),
+        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };
@@ -538,8 +540,9 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
 
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let vc_id = [0x04u8; 16];
-    let alice_env = build_vc_envelope(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc_envelope(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc_envelope(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc_envelope(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
@@ -552,8 +555,8 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
         rac_cbor: None,
     };
 
-    let alice_live = build_live_verifier(&issuer, &vc_id);
-    let bob_live = build_live_verifier(&issuer, &vc_id);
+    let alice_live = build_live_verifier(&issuer, &checkpoint);
+    let bob_live = build_live_verifier(&issuer, &checkpoint);
 
     let alice_metrics = MeshMetrics::arc();
     let bob_metrics = MeshMetrics::arc();
@@ -584,8 +587,8 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
     // Flip alice into disaster mode BEFORE the handshake. The disaster
     // verifier is a distinct Arc from the live one; we assert the swap
     // by pointer identity on the loaded mode.
-    let alice_disaster_verifier = build_live_verifier(&issuer, &vc_id);
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
+    let alice_disaster_verifier = build_live_verifier(&issuer, &checkpoint);
+    let snapshot = build_cached_snapshot(&issuer, &checkpoint, NOW_MS - 1_000);
     alice_node
         .runner()
         .enter_disaster_mode_with_config(
@@ -631,10 +634,12 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
 
     // Now exit. Subsequent handshakes would go back through the live
     // verifier.
-    alice_node
+    assert!(alice_node
         .runner()
-        .exit_disaster_mode_with_batch(None)
-        .await;
+        .exit_disaster_mode_with_batch(None, NOW_MS)
+        .await
+        .expect("exit restores endpoint")
+        .is_none());
     match &*alice_ep.trust_mode() {
         TrustMode::AdmissionGated { verifier, .. } => {
             assert!(
@@ -661,8 +666,8 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
     let issuer = Party::from_seed(0x10, "issuer.example");
-    let vc_id = [0x05u8; 16];
-    let live = build_live_verifier(&issuer, &vc_id);
+    let _vc_id = [0x05u8; 16];
+    let live = build_live_verifier(&issuer, &fixture_checkpoint());
 
     let metrics = MeshMetrics::arc();
     let endpoint = live_verifier_endpoint(
@@ -677,9 +682,9 @@ async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
     let node = spawn_idle_node(0x28, Arc::clone(&metrics), agg_tx.clone());
     // Note: NO attach yet.
 
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &vc_id),
+        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };
@@ -699,7 +704,12 @@ async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
         .attach_endpoint_trust_mode(Some(endpoint.trust_mode_handle()))
         .await
         .expect("attach ok");
-    node.runner().exit_disaster_mode_with_batch(None).await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(None, NOW_MS)
+        .await
+        .expect("exit restores endpoint")
+        .is_none());
 
     // The endpoint must STILL be in AdmissionGated — the runner declined
     // to restore a mode it never captured.
@@ -735,8 +745,8 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
     use prudent_mesh::trust::disaster::DisasterModeError;
 
     let issuer = Party::from_seed(0x10, "issuer.example");
-    let vc_id = [0x06u8; 16];
-    let live = build_live_verifier(&issuer, &vc_id);
+    let _vc_id = [0x06u8; 16];
+    let live = build_live_verifier(&issuer, &fixture_checkpoint());
 
     let metrics = MeshMetrics::arc();
     let endpoint_a = live_verifier_endpoint(
@@ -763,9 +773,9 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
         .await
         .expect("initial attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &vc_id, NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &vc_id),
+        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };
@@ -824,7 +834,12 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
 
     // Exit restores A exactly — proves the runner's captured prior was
     // preserved across the refused swap attempts.
-    node.runner().exit_disaster_mode_with_batch(None).await;
+    assert!(node
+        .runner()
+        .exit_disaster_mode_with_batch(None, NOW_MS)
+        .await
+        .expect("exit restores endpoint")
+        .is_none());
     match &*endpoint_a.trust_mode() {
         TrustMode::AdmissionGated { verifier, .. } => {
             assert!(

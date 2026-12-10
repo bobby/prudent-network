@@ -12,6 +12,7 @@
 
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::SecretKeyBundle;
+use prudent_core::transparency::LoggedEnvelope44;
 
 use super::types::{
     BootstrapError, BootstrapList, SignedBootstrapList, MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
@@ -42,8 +43,8 @@ use super::types::{
 pub fn sign_bootstrap_list(
     payload: &BootstrapList,
     signer_secrets: &SecretKeyBundle,
-    signer_credential: HybridEnvelope44,
-    chain: Vec<HybridEnvelope44>,
+    signer_credential: LoggedEnvelope44,
+    chain: Vec<LoggedEnvelope44>,
 ) -> Result<SignedBootstrapList, BootstrapError> {
     // Validate the payload + chain at the public boundary so a signer
     // never produces a SignedBootstrapList the verifier would reject
@@ -117,7 +118,8 @@ mod tests {
     fn signed_envelope_verifies_against_signer_pubkeys() {
         let (typed, secrets) = derive_keyset_from_seed([0x42; 32]);
         let signer_keys: KeySetBytes = (&typed).into();
-        let signer_cred = fixture_envelope(0xC1);
+        let signer_cred =
+            super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC1));
 
         let payload = fixture_payload();
         let signed =
@@ -151,8 +153,13 @@ mod tests {
         let signer_keys: KeySetBytes = (&typed).into();
 
         let payload = fixture_payload();
-        let signed = sign_bootstrap_list(&payload, &secrets, fixture_envelope(0xC1), vec![])
-            .expect("sign ok");
+        let signed = sign_bootstrap_list(
+            &payload,
+            &secrets,
+            super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC1)),
+            vec![],
+        )
+        .expect("sign ok");
 
         // Verify with the bare payload (no L25 framing) must FAIL.
         let bare_err = verify_hybrid_44_bytes(
@@ -189,10 +196,17 @@ mod tests {
         let (_, secrets) = derive_keyset_from_seed([0x44; 32]);
         let payload = fixture_payload();
         let chain: Vec<_> = (0..=MAX_SIGNED_BOOTSTRAP_CHAIN_LEN)
-            .map(|i| fixture_envelope(i as u8))
+            .map(|i| {
+                super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(i as u8))
+            })
             .collect();
-        let err =
-            sign_bootstrap_list(&payload, &secrets, fixture_envelope(0xC1), chain).unwrap_err();
+        let err = sign_bootstrap_list(
+            &payload,
+            &secrets,
+            super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC1)),
+            chain,
+        )
+        .unwrap_err();
         assert!(
             matches!(err, BootstrapError::ChainTooLong(_)),
             "got {err:?}"
@@ -204,8 +218,13 @@ mod tests {
         let (_, secrets) = derive_keyset_from_seed([0x45; 32]);
         let mut payload = fixture_payload();
         payload.valid_until = payload.valid_from; // degenerate
-        let err =
-            sign_bootstrap_list(&payload, &secrets, fixture_envelope(0xC1), vec![]).unwrap_err();
+        let err = sign_bootstrap_list(
+            &payload,
+            &secrets,
+            super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC1)),
+            vec![],
+        )
+        .unwrap_err();
         assert!(
             matches!(err, BootstrapError::InvalidValidityWindow { .. }),
             "got {err:?}"

@@ -1,7 +1,7 @@
 name: Conformance
 
-# ADR-0090: independent RFC COSE verification and reciprocal byte equality.
-# This covers the envelope profile only. Full Go credential authorization and
+# ADR-0090/0091: independent COSE and content-transparency witnesses.
+# This covers envelope and commitment formats. Full Go credential authorization and
 # every-vector parity remain the #74 / v1-freeze gate; do not claim them here.
 on:
   push:
@@ -12,6 +12,11 @@ on:
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/transparency/**"
+      - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "dev/check-transparency-cddl.py"
+      - "dev/rekor-oracle/**"
+      - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
@@ -22,6 +27,11 @@ on:
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/transparency/**"
+      - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "dev/check-transparency-cddl.py"
+      - "dev/rekor-oracle/**"
+      - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
@@ -52,6 +62,11 @@ jobs:
         run: cargo test -p prudent-core --all-features --test cose_standard_profile
       - name: Rust verifies locked codec corpus
         run: cargo test -p prudent-conformance --test codec_vectors
+      - name: Rust verifies content commitments and detached bundle corpus
+        run: cargo test -p prudent-core --all-features --test transparency_commitment
+      - name: Upstream Rekor verifies both independent anchor formats
+        working-directory: dev/rekor-oracle
+        run: go run -mod=readonly . ../../spec/vectors/transparency
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test ./... -count=1 -race
@@ -59,10 +74,22 @@ jobs:
         run: cargo install cddl --version 0.10.5 --locked
       - name: CDDL validates the actual COSE shape corpus
         run: python3 dev/check-cose-cddl.py
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+          working-directory: dev/cddl-oracle
+      - name: Independent CDDL oracle checks empty, nonempty and bounded paths
+        run: python3 dev/check-transparency-cddl.py
+      - name: Rust transparency fixture regeneration is deterministic
+        run: cargo run -p prudent-core --example gen-transparency-vectors
+      - name: Go transparency fixture regeneration is deterministic
+        working-directory: crates/reference-impl-go
+        run: go run ./cmd/transparency-fixtures
       - name: Rust fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-cose-witness
       - name: Go fixture regeneration is deterministic
         working-directory: crates/reference-impl-go
         run: go run ./cmd/cose-fixtures
       - name: Locked reciprocal bytes are unchanged
-        run: git diff --exit-code -- spec/vectors/cose/interop
+        run: git diff --exit-code -- spec/vectors/cose/interop spec/vectors/transparency

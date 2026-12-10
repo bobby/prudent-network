@@ -7,16 +7,15 @@
 ; `urn:admission:disaster_batch:v1` entry. Site-root hybrid-signed
 ; (Ed25519 + ML-DSA-44) — long-validity audit trail.
 ;
-; Each entry in `log_entries` is the byte string of the entry's
-; canonical encoding, NOT a nested map. This keeps the hash-chain
-; verification simple: a verifier hashes each `log_entries[i]` byte
-; string directly to compute the `prev_hash` that `log_entries[i+1]`
-; must contain.
+ ; Each entry retains its complete COSE_Sign1 artifact, including signature.
+; The hash chain still hashes the decoded canonical entry payload per §8.4.
+; The outer hybrid-signed batch is committed using ADR-0091 and packaged as a
+; detached logged_hybrid44 bundle; no custom Rekor entry type is used.
 ;
 ; L7 caps (enforced at decode):
-;   log_entries list: ≤ 4096 entries (MAX_LOG_ENTRIES_PER_BATCH)
-;   each entry bytes: ≤ 24 KiB       (MAX_DISASTER_LOG_ENTRY_PAYLOAD)
-;   outer payload:    ≤ 1 MiB        (MAX_DISASTER_BATCH_PAYLOAD)
+;   log_entries list: ≤ 160 entries (MAX_LOG_ENTRIES_PER_BATCH)
+;   each entry bytes: ≤ 24 KiB + 256 B       (MAX_DISASTER_LOG_ENTRY_PAYLOAD)
+;   outer payload:    ≤ 4 MiB        (MAX_DISASTER_BATCH_PAYLOAD)
 
 did_uri = tstr
 epoch_ms = uint .size 8
@@ -28,6 +27,6 @@ disaster_batch_claim = {
   "round_id":         bstr .size 8,
   "round_opened_at":  epoch_ms,
   "round_closed_at":  epoch_ms,
-  "log_entries":      [* bstr],     ; each is canonical(disaster_log_entry_claim)
+  "log_entries":      [0*160 bstr], ; each is canonical COSE_Sign1(disaster_log_entry_claim)
   "log_head_hash":    bstr .size 32
 }

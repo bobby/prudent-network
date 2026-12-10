@@ -243,6 +243,7 @@ madsim = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 tempfile = { workspace = true }
 # vc_handshake integration test: gzip bitstrings + SHA-256 leaf hashes
 # (same helpers as prudent-admission/tests/verifier_e2e.rs).

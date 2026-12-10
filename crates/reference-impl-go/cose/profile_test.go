@@ -73,7 +73,7 @@ func TestIndependentRustAndGoFixtures(t *testing.T) {
 					}
 					(*part)[0] ^= 1
 				}
-				external, _ := aad(fields[2], binding)
+				external, _ := ExternalAAD(fields[2], binding)
 				if ed25519.Verify(ed, env.Payload, env.EdSignature) {
 					t.Fatal("bare payload signature")
 				}
@@ -139,10 +139,10 @@ func TestBoundsAndHeaderMovement(t *testing.T) {
 	if _, e = Decode(changed, Hybrid44, 1024*1024); e == nil {
 		t.Fatal("unprotected algorithm accepted")
 	}
-	if _, e = aad("member-vc", make([]byte, MaxBinding+1)); e == nil {
+	if _, e = ExternalAAD("member-vc", make([]byte, MaxBinding+1)); e == nil {
 		t.Fatal("unbounded binding")
 	}
-	if _, e = aad("sender-chosen", nil); e == nil {
+	if _, e = ExternalAAD("sender-chosen", nil); e == nil {
 		t.Fatal("unregistered purpose")
 	}
 }
