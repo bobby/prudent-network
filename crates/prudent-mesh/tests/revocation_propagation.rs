@@ -1,16 +1,16 @@
 //! Revocation propagation integration test (Phase 3B.3, ADR-0060).
 //!
 //! Gate: a `RevocationMutation` injected at one node reaches every node in
-//! a 200-node ring topology within a bounded propagation window.
+//! a 200-node ring topology within a bounded propagation window. This is
+//! routing observation only: it does not measure verified revocation or
+//! session/credential enforcement latency (issue #75).
 //!
 //! Topology: ring (each node wired to its two cyclic neighbours). Diameter
-//! is 100 hops — the worst-case connected topology at this size. Flood
-//! from one node propagates to all 200 in ≤100 hops, each hop being one
-//! async task-schedule step.
+//! is 100 hops. Flood from one node traverses up to 100 async hops,
+//! including transport, scheduling, and runner work.
 //!
-//! The test runs under the default tokio lane (real async scheduler,
-//! wall-clock time). No QUIC / TLS / madsim required — the runner uses
-//! the actor-sim transport (`TransportRegistry<RoutingFrame>`).
+//! Runs under both tokio (wall-clock time) and madsim (virtual time), using
+//! the production runner with actor-sim transport, without QUIC/TLS.
 //!
 //! ROADMAP §7.1 Phase 3B gate: "revocation latency p95 < 90s across
 //! 1k-node federation under nominal conditions." This test validates
@@ -91,7 +91,10 @@ fn spawn_node(
         metrics: None,
         election_mode: Default::default(),
         initial_authorized_roots: Vec::new(),
-        aem_tick_interval: Duration::from_millis(50),
+        // Match the production steady-state AEM cadence. A 50ms AEM
+        // timer accidentally made this quiet flood fixture reconcile
+        // 600 times more often than production (issue #75).
+        aem_tick_interval: Duration::from_secs(30),
     };
     let cfg = AdapterConfig::with_secrets(keyset_bytes, secrets, runner_cfg);
     let mut actor_cfg = NodeActorConfig::<TreeRunner>::for_test(thumb, cfg);
@@ -127,23 +130,59 @@ async fn wire_ring(nodes: &[Node]) {
     }
 }
 
+// Observation is monotonic and deadline-bounded. Queries can wait on the
+// production runner mutex, so bound the whole scan, not just the poll sleep.
+// Never take a second, late sample to decide whether the gate passed.
+async fn observe_revocation_until(
+    nodes: &[Node],
+    mid: [u8; 32],
+    deadline: tokio::time::Instant,
+    poll_interval: Duration,
+) -> Vec<bool> {
+    let mut observed = vec![false; nodes.len()];
+    // madsim exposes timeout rather than timeout_at; derive the remaining
+    // duration from the same virtualizable clock in both runtime lanes.
+    let _ = tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        async {
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
+                for (node, seen) in nodes.iter().zip(&mut observed) {
+                    if !*seen {
+                        let received = node.actor.runner().seen_revocation(mid).await;
+                        if tokio::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        *seen = received;
+                    }
+                }
+                if observed.iter().all(|seen| *seen) {
+                    return;
+                }
+                tokio::time::sleep(poll_interval).await;
+            }
+        },
+    )
+    .await;
+    observed
+}
+
 // ---- tests ------------------------------------------------------------------
 
 /// Parametric ring-flood runner shared by the 200-node and 1k/5k/10k tests.
 ///
-/// Spawns `n` nodes wired in a ring (diameter = n/2), injects a
-/// `RevocationMutation` at node 0 from a fictional origin, polls until
-/// every node has seen it (bailing at `propagation_budget` as the
-/// regression deadline), then asserts the per-node receive/forward/dedup
-/// counters add up to the expected ring-flood shape. The poll-then-assert
-/// pattern means wall-clock under healthy conditions tracks real flood
-/// time — a regression that doubles the flood is visible in the
-/// `eprintln!` summary even when it stays inside the budget.
+/// Spawns `n` nodes wired in a ring (diameter = n/2), waits for a
+/// bounded topology-readiness barrier, then injects a `RevocationMutation`
+/// at node 0. Every recipient must be observed within `propagation_budget`;
+/// missing recipients fail the test even if they arrive after the deadline.
+/// This measures routing observation, not admission verification or eviction.
 async fn run_ring_propagation(
     n: usize,
     seed_byte: u8,
     nonce_rng_seed: u64,
-    settle_budget: Duration,
+    setup_budget: Duration,
     propagation_budget: Duration,
 ) {
     let top_seed = [seed_byte; 32];
@@ -169,71 +208,72 @@ async fn run_ring_propagation(
 
     wire_ring(&nodes).await;
 
-    // Let topology settle: PeerUp events delivered and processed by each runner.
-    // With tick_interval=30s, there is no initial RootAnn storm.
-    tokio::time::sleep(settle_budget).await;
+    // Setup is a separate bounded phase. A sleep does not prove that all
+    // PeerUp events were processed, especially with debug-cost bootstrap
+    // signatures competing for the runner locks.
+    tokio::time::timeout(setup_budget, async {
+        while nodes
+            .iter()
+            .any(|node| node.actor.snapshot().registered_peer_count != 2)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ring topology did not become ready within the setup budget");
 
     let body = b"phase-3b-revocation-propagation-test-body".to_vec();
     let mid = mutation_id_for(&body);
     let mutation = RevocationMutation::new(body);
     let frame_bytes = Bytes::from(mutation.encode_dcbor());
 
-    // Use a fictional "origin" thumbprint not present in the ring so that
-    // node 0 floods to ALL its direct peers (direct_peers - {origin} = all).
+    // Include mailbox admission in the deadline, and keep the observed
+    // recipient bitmap at that deadline. Re-reading after timeout used to
+    // let late arrivals turn a missed latency target into a passing test.
+    let start = tokio::time::Instant::now();
+    let deadline = start + propagation_budget;
     let fictional_origin = PubkeyThumbprint([0xFFu8; 32]);
-    nodes[0]
-        .actor
-        .mailbox_tx()
-        .send(TransportEvent::Frame {
+    tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        nodes[0].actor.mailbox_tx().send(TransportEvent::Frame {
             from: fictional_origin,
             frame: RoutingFrame::RevMut(frame_bytes),
-        })
-        .await
-        .expect("node 0 mailbox must not be closed");
+        }),
+    )
+    .await
+    .expect("injection exceeded propagation deadline")
+    .expect("node 0 mailbox must not be closed");
 
-    // Poll-until-all-seen with `propagation_budget` as the deadline.
-    // Replaces the original blanket `sleep(propagation_budget)`; the
-    // budget remains the regression bound, but the healthy path ends
-    // as soon as the flood completes — wall-clock for the final
-    // per-node assertions reflects real flood time, not the sleep,
-    // so a regression that doubles the flood is visible in CI output
-    // even while staying inside the budget.
     let poll_interval = if n >= 5000 {
         Duration::from_millis(1_000)
     } else if n >= 1000 {
         Duration::from_millis(250)
     } else {
-        Duration::from_millis(100)
+        Duration::from_millis(10)
     };
-    let start = std::time::Instant::now();
-    let deadline = start + propagation_budget;
-    let last_seen: usize = loop {
-        let mut seen: usize = 0;
-        for node in nodes.iter() {
-            if node.actor.runner().seen_revocation(mid).await {
-                seen += 1;
-            }
-        }
-        if seen == n || std::time::Instant::now() >= deadline {
-            break seen;
-        }
-        tokio::time::sleep(poll_interval).await;
-    };
+    let observed = observe_revocation_until(&nodes, mid, deadline, poll_interval).await;
+    let last_seen = observed.iter().filter(|seen| **seen).count();
+    let aem_ticks: u64 = nodes
+        .iter()
+        .map(|node| node.actor.runner().metrics().aem_ticks_elapsed_total())
+        .sum();
     eprintln!(
-        "[revocation_propagation n={n}] flood reached {last_seen}/{n} after {:?} \
-         (budget {:?}, poll {:?})",
+        "[revocation_propagation n={n}] observed {last_seen}/{n} after {:?} \
+         (budget {:?}, poll {:?}, complete={}, AEM ticks={aem_ticks})",
         start.elapsed(),
         propagation_budget,
         poll_interval,
+        last_seen == n,
     );
-
-    for (i, node) in nodes.iter().enumerate() {
-        assert!(
-            node.actor.runner().seen_revocation(mid).await,
-            "node {i} (thumb={}) did not see revocation within propagation window",
-            node.thumb.short_hex(),
-        );
-    }
+    let missing: Vec<_> = observed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, seen)| (!seen).then_some(i))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "revocation not observed by deadline at nodes {missing:?}; {last_seen}/{n} observed",
+    );
 
     // Ring-flood accounting under fictional-origin injection at node 0:
     //
@@ -304,90 +344,117 @@ async fn revocation_propagates_to_all_200_nodes() {
         N,
         0x3B,
         0x3B3B_3B3B,
-        Duration::from_millis(50),
+        Duration::from_secs(10),
         Duration::from_millis(2_000),
     )
     .await;
 }
 
-/// 1k-node version of the propagation gate — Phase 3B's deferred
-/// `1k-node production gate` per ROADMAP §7.1. Ring diameter is 500 hops;
-/// the flood takes more wall-clock time and the worker-pool jitter at
-/// the antipodal meeting point grows with √n.
-///
-/// Measured baseline (release build, M1 16 GB, `worker_threads = 8`):
-/// - 30 s **propagation-budget ceiling**; healthy-run wall-clock tracks
-///   real flood time via the poll-until-all-seen loop and is well under
-///   the budget. Use `--nocapture` to see the `eprintln!` summary
-///   ("flood reached N/N after T").
-/// - 162 MB `vmmap --summary` Physical footprint (peak == steady-state).
-///   `ps RSS` reads ~167 MB at this scale; L20's vmmap/RSS divergence is a
-///   memory-pressure phenomenon and does not trigger here.
-/// - No swap pressure; L21's "EC2 c8g.4xlarge for 10k+ node sims" guidance
-///   remains the right move for 10k, but 1k is comfortably local.
+/// An absent recipient stays missing at timeout, and a later successful
+/// receipt cannot retroactively satisfy the old deadline. Uses the production
+/// mailbox/cache surface under both tokio and deterministic virtual time.
+#[tokio::test]
+async fn late_receipt_does_not_satisfy_expired_deadline() {
+    let clock = FixedClock::new(1_700_000_000_000);
+    let (aggregator_tx, _aggregator_rx) = mpsc::channel(16);
+    let node = spawn_node(
+        0,
+        [0x75; 32],
+        &clock,
+        Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(75))),
+        aggregator_tx,
+    );
+    let nodes = [node];
+    let body = b"late-revocation".to_vec();
+    let mid = mutation_id_for(&body);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+    let observed = observe_revocation_until(&nodes, mid, deadline, Duration::from_millis(1)).await;
+    assert_eq!(
+        observed,
+        [false],
+        "missing recipient must count as a failure"
+    );
+
+    nodes[0]
+        .actor
+        .mailbox_tx()
+        .send(TransportEvent::Frame {
+            from: PubkeyThumbprint([0xFF; 32]),
+            frame: RoutingFrame::RevMut(Bytes::from(RevocationMutation::new(body).encode_dcbor())),
+        })
+        .await
+        .expect("mailbox open");
+    let later_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    assert_eq!(
+        observe_revocation_until(&nodes, mid, later_deadline, Duration::from_millis(1)).await,
+        [true],
+        "fixture must actually receive the late mutation",
+    );
+    assert_eq!(
+        observe_revocation_until(&nodes, mid, deadline, Duration::from_millis(1)).await,
+        [false],
+        "a fresh query after the old deadline must not turn a miss into success",
+    );
+}
+
+/// Optimized 1k-node routing-observation benchmark (ring diameter 500).
+/// The strict observation budget is 30 seconds, excluding bounded setup.
+/// This does not establish ROADMAP's production enforcement-latency gate.
+/// ADR-0088 supersedes the previous poller's timing claims.
 ///
 /// Run with:
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_1000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "1k-node ring; 30s budget + ~162MB. Run with --ignored."]
+#[ignore = "1k-node ring; 30s observation budget. Run optimized with --ignored."]
 async fn revocation_propagates_to_all_1000_nodes() {
     run_ring_propagation(
         1000,
         0x3C,
         0x3C3C_3C3C,
-        Duration::from_millis(200),
+        Duration::from_secs(30),
         Duration::from_millis(30_000),
     )
     .await;
 }
 
-/// 5k-node version — pushes the limits of local M1 hardware per L21
-/// ("Local M1 swap-thrashes at >5k nodes for sylvan's working set").
-/// The revocation-propagation working set is much smaller than sylvan's
-/// full multi-tier state, so 5k fits comfortably on 16 GB Apple Silicon
-/// for this specific test; do not generalise the result to other 5k
-/// scenarios without re-measuring.
-///
-/// Ring diameter = 2500. Propagation budget = 150 s. Worker threads
-/// bumped to 10 to keep scheduler overhead in check.
+/// Optimized 5k-node routing-observation benchmark (ring diameter 2500).
+/// Strict observation budget: 150 seconds, excluding bounded setup.
+/// Historical memory measurements predate ADR-0088's corrected timing;
+/// check memory pressure before running this on a constrained machine (L21).
 ///
 /// Run with:
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_5000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
-#[ignore = "5k-node ring; 150s budget + ~840MB Physical footprint. Run with --ignored."]
+#[ignore = "5k-node ring; 150s observation budget. Check memory; run optimized with --ignored."]
 async fn revocation_propagates_to_all_5000_nodes() {
     run_ring_propagation(
         5000,
         0x3D,
         0x3D3D_3D3D,
-        Duration::from_millis(500),
+        Duration::from_secs(60),
         Duration::from_millis(150_000),
     )
     .await;
 }
 
-/// 10k-node version — explicitly past L21's local-M1 caution line
-/// ("Local M1 swap-thrashes at >5k nodes for sylvan's working set").
-/// Stays local because the per-node working set for revocation flood
-/// is much smaller than sylvan's full multi-tier state; measure swap
-/// pressure (`vmmap --summary` Physical footprint vs. ps RSS divergence
-/// per L20) if you re-run this on different hardware.
-///
-/// Ring diameter = 5000. Propagation budget = 360 s. Worker threads = 12.
+/// Optimized 10k-node routing-observation benchmark (ring diameter 5000).
+/// Strict observation budget: 360 seconds, excluding bounded setup.
+/// Use the EC2 scale environment per L21; do not infer hardware readiness
+/// from a smaller ring or from timings collected before ADR-0088.
 ///
 /// Run with:
 ///     `cargo test --release -p prudent-mesh --test revocation_propagation \
 ///      revocation_propagates_to_all_10000_nodes -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 12)]
-#[ignore = "10k-node ring; 360s budget + ~1.7GB Physical footprint. Run with --ignored."]
+#[ignore = "10k-node ring; 360s observation budget. EC2 per L21; run optimized with --ignored."]
 async fn revocation_propagates_to_all_10000_nodes() {
     run_ring_propagation(
         10_000,
         0x3E,
         0x3E3E_3E3E,
-        Duration::from_millis(1_000),
+        Duration::from_secs(120),
         Duration::from_millis(360_000),
     )
     .await;

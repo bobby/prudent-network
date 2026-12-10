@@ -11,6 +11,7 @@ on:
       - ".github/workflows/rust.yml"
       - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
+      - "dev/run-madsim-tests.sh"
   pull_request:
     paths:
       - "crates/**"
@@ -20,6 +21,7 @@ on:
       - ".github/workflows/rust.yml"
       - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
+      - "dev/run-madsim-tests.sh"
   workflow_dispatch:
 
 # Cancel in-flight runs for the same PR on new push.
@@ -96,14 +98,15 @@ jobs:
   # Phase 0.J (ADR-0009) added multi-seed coverage via env vars
   # (madsim-macros 0.2.12):
   #   MADSIM_TEST_SEED=1            fixed base seed (reproducible across CI runs)
-  #   MADSIM_TEST_NUM=10            each test runs at seeds 1, 2, …, 10
+  #   MADSIM_TEST_NUM=10            wrapper explicitly checks seeds 1..10
   #   MADSIM_TEST_CHECK_DETERMINISM each run is repeated at the same seed
   #                                 to detect non-determinism
-  # Effective coverage: 20 iterations per test, all under deterministic
-  # virtual time. Wall-clock cost is ~5s for the whole workspace.
+  # The pinned madsim ignores TEST_NUM in check mode, so the wrapper
+  # invokes each seed separately: 20 iterations per async simulation test.
+  # These use deterministic virtual time; host cost depends on the suite.
   #
-  # Failing seeds reproduce byte-identically across machines and become
-  # committable regression vectors at `spec/vectors/sim-regressions/`.
+  # Failing seeds and shared output are captured under
+  # `spec/vectors/sim-regressions/` for reproducible reruns.
   test-madsim:
     name: cargo test (deterministic madsim runtime, multi-seed)
     runs-on: ubuntu-24.04
@@ -134,7 +137,7 @@ jobs:
         # other madsim-compatible feature added to the group module here.
         run: |
           set -o pipefail
-          cargo test --workspace --release --features prudent-mesh/group 2>&1 | tee /tmp/madsim-test-output.log
+          dev/run-madsim-tests.sh 2>&1 | tee /tmp/madsim-test-output.log
       # ADR-0002 §5 / lesson L18: on failure, the script captures every
       # `FAIL seed=0x<hex>` line into spec/vectors/sim-regressions/seeds.txt
       # alongside one shared output.log. Phase 0.C plumbing — the next
