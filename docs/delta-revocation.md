@@ -30,7 +30,8 @@ signature, reference, time, rollback and single-use behavior.
 
 This does not discover a restrictive Delta omitted by the presenter. Complete
 authoritative Delta feeds and mandatory deployment policy remain #14/#63/#72.
-Cached RAC/previously verified authority still needs a known-local-revocation
-guard. Existing-session withdrawal, trusted time/uncertainty, complete outage
-policy, restore/key migration, full Go credential semantics, independent review
+ADR-0106's retained-status check includes the Delta references originally used
+by cached membership, so a newly observed local Delta revocation rejects later
+RAC verification without a remote fetch. Existing-session withdrawal, trusted
+time/uncertainty, complete outage policy, restore/key migration, full Go credential semantics, independent review
 and the physical pilot remain separate milestone requirements.

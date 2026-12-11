@@ -21,7 +21,7 @@
 //! - `verifier::chain` walks the X-Site TC chain enforcing L8
 //!   capability subsetting at each hop (this module).
 //!
-//! # 1A.5 surface
+//! # Original 1A.5 surface
 //!
 //! - [`Verifier`] holds trusted-root pubkeys, the status provider,
 //!   the STH cache, and the pinned Rekor `LogId`.
@@ -29,7 +29,9 @@
 //!   chain, required capability, and `now`.
 //! - [`Verifier::verify`] is the synchronous, deterministic
 //!   pipeline. All HTTP-bearing work happens before the call (cache
-//!   pre-warm + chain prefetch); the verifier itself is pure.
+//!   pre-warm + chain prefetch) in that original fixture-only configuration.
+//!   Current providers may perform blocking source/history I/O; async callers
+//!   use the dispatching APIs described below.
 //! - [`VerifierError`] discriminates every failure mode per L11 —
 //!   one variant per pipeline step.
 //!
@@ -58,13 +60,17 @@
 //! [`MembershipEvidence`] is shared by full scope authorization and mandatory
 //! RAC request/proof authentication. [`AuthenticatedMembership`] cannot be
 //! fabricated from a raw key; [`VerifiedRac`] supplies bounded liveness only.
-//! Full stale-trust, local revocation and durable state policy remains #63/#80.
+//! ADR-0106 privately retains every checked VC/TC/Delta/Group reference and
+//! rechecks retained local status at final authentication and every RAC use.
+//! [`Verifier::verify_rac_async`] dispatches durable reads off async workers.
+//! Full stale-trust/time/recovery and continuous-session policy remains #63/#80/#72.
 
 pub mod admission_snapshot;
 pub mod chain;
 pub mod engine;
 pub mod error;
 pub mod federation;
+pub mod known_status;
 pub mod status;
 pub mod status_history;
 pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
@@ -82,6 +88,9 @@ pub use engine::{
 };
 pub use error::VerifierError;
 pub use federation::expand_groups;
+pub use known_status::{
+    KnownStatusCeiling, KnownStatusRef, KnownStatusReferences, MAX_KNOWN_STATUS_REFERENCES,
+};
 pub use status::{
     InMemoryRawStatusProvider, InMemoryStatusProvider, RawStatusBucketProvider,
     SignedStatusProvider, StatusBucketProvider, StatusError, StatusRollback,

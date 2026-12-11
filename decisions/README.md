@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0106](ADR-0106-cached-authority-revocation.md) | Bounded retained-status snapshots before final membership/RAC verification; preserve original authority and async I/O boundaries | Accepted | 2026-12-11 |
 | [0105](ADR-0105-revocable-capability-deltas.md) | Mandatory signed Capability Delta revocation references, status checks and captured freshness ceilings | Accepted | 2026-12-11 |
 | [0104](ADR-0104-consumer-enforcement-evidence.md) | Consumer-specific enforcement contracts and complete, explicitly observation-only testbed measurement | Accepted | 2026-12-11 |
 | [0103](ADR-0103-authorization-time-boundaries.md) | Live injected decision clocks, captured authority deadlines and final checks across source/storage/peer I/O | Accepted | 2026-12-11 |

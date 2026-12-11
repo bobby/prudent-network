@@ -29,6 +29,18 @@ struct BlockingSource {
     panic: bool,
 }
 impl StatusBucketProvider for BlockingSource {
+    fn check_known(
+        &self,
+        references: &prudent_admission::verifier::KnownStatusReferences,
+        now: u64,
+    ) -> Result<prudent_admission::verifier::KnownStatusCeiling, StatusError> {
+        assert!(!self.panic, "injected trusted-provider panic");
+        std::thread::sleep(Duration::from_millis(100));
+        self.seen
+            .store(self.progress.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.inner.check_known(references, now)
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,
@@ -65,6 +77,49 @@ fn source(
 async fn progress(flag: Arc<AtomicBool>) {
     tokio::time::sleep(Duration::from_millis(10)).await;
     flag.store(true, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cached_rac_leaves_the_async_worker_available_during_retained_history_io() {
+    let w = support::World::new(0);
+    let (provider, flag, seen) = source(&w, false);
+    let verifier = Verifier::new(
+        vec![w.sites[0].root()],
+        provider,
+        w.cache.clone(),
+        support::LOG,
+    );
+    let server = w.server(Arc::new(
+        prudent_admission::issuer::rac::InMemoryChallengeStore::new(),
+    ));
+    let challenge = w.challenge(&server, support::NOW);
+    let rac = server
+        .handle_proof(
+            &w.proof(&challenge, support::NOW).encode(),
+            &w.evidence,
+            FixedClock::new(support::NOW).decision(),
+            [0x66; 16],
+        )
+        .unwrap()
+        .envelope;
+    let member = Arc::new(
+        verifier
+            .authenticate_member(&w.evidence, FixedClock::new(support::NOW).decision())
+            .unwrap(),
+    );
+    flag.store(false, Ordering::SeqCst);
+    seen.store(false, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(
+        verifier.verify_rac_async(
+            rac,
+            member,
+            w.sites[0].did.clone(),
+            FixedClock::new(support::NOW).decision()
+        ),
+        progress(flag)
+    );
+    result.unwrap();
+    assert!(seen.load(Ordering::SeqCst));
 }
 #[tokio::test(flavor = "current_thread")]
 async fn verifier_and_poller_leave_the_async_worker_available_during_status_io() {

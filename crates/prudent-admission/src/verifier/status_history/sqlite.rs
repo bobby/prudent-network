@@ -195,6 +195,63 @@ fn schema(conn: &Connection) -> Result<(), StatusError> {
     Ok(())
 }
 impl Store {
+    pub(super) fn check_known(
+        &mut self,
+        references: &KnownStatusReferences,
+        now: u64,
+        pins: &HashMap<DidUri, VerifyingKey>,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        if self.poisoned {
+            return Err(StatusError::HistoryUnavailable);
+        }
+        // First read fixes the complete batch's snapshot, including independent
+        // connections/processes. No source I/O and no process-local row cache.
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let meta = meta_read(&tx, self.id)?;
+        if now < meta.time_floor {
+            return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+        }
+        let mut selected = HashMap::new();
+        let mut deadline = u64::MAX;
+        for query in references.as_slice() {
+            let key = status_identity(
+                &query.issuer,
+                &query.reference.bucket_url,
+                query.reference.bucket,
+            );
+            if key.len() > MAX_HISTORY_KEY_BYTES {
+                return Err(StatusHistoryError::Format("identity byte cap").into());
+            }
+            let observation = match selected.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let bytes = tx
+                        .query_row(SELECT_ROW, [entry.key()], |r| {
+                            blob(r, 0, MAX_HISTORY_RECORD_BYTES)
+                        })
+                        .optional()?
+                        .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
+                    let observation = Observation::decode(&bytes, pins)?;
+                    if observation.identity() != *entry.key() {
+                        return Err(StatusHistoryError::Format("selected record identity").into());
+                    }
+                    if meta.count == 0 || observation.observed_at > meta.time_floor {
+                        return Err(StatusHistoryError::Format(
+                            "selected observation accounting/time floor",
+                        )
+                        .into());
+                    }
+                    entry.insert(observation)
+                }
+            };
+            deadline = deadline.min(observation.check_known(query)?);
+        }
+        tx.commit()?;
+        Ok(KnownStatusCeiling::new(deadline))
+    }
+
     pub(super) fn initialize(path: &Path, id: StatusHistoryId) -> Result<(), StatusError> {
         protected_path(path, false)?;
         let mut options = OpenOptions::new();

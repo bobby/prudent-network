@@ -25,6 +25,8 @@ use super::status::StatusError;
 /// preserved across the conversion boundary (no `Box<dyn Error>`).
 #[derive(Debug, Error)]
 pub enum VerifierError {
+    #[error("retained local status rejected: {0}")]
+    KnownStatusRejected(#[source] StatusError),
     #[error("authorization time rejected: {0}")]
     DecisionTime(#[from] prudent_core::clock::DecisionTimeError),
     #[error("verification worker panicked")]

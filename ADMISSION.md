@@ -173,6 +173,19 @@ and relevant locks are acquired. A disaster snapshot also supplies an outer
 half-open deadline and cannot be future-dated. Existing-session enforcement and
 queued downstream consumers remain #72 delivery gates.
 
+**Retained local status (ADR-0106).** Before completing authentication and each
+RAC verification, the verifier MUST recheck every consumed VC/TC/Delta/Group
+issuer/URL/bucket/index against a coherent retained local snapshot. The private
+cached membership retains 1–97 checked references. A provider MUST implement this
+query explicitly; there is no default success, empty-history or remote-fetch
+fallback. Known revocations, missing/corrupt state and observation-time rollback
+reject the decision. Reauthenticate selected disk observations at their original
+accepted times; expired retained revocations remain authoritative denials.
+The earliest retained status expiry can further tighten the original captured
+ceiling, but cannot renew it. Recheck live time after the query. This is a local
+point-in-time observation; updates after its read point require renewal or
+withdrawal under the consumer's session policy (#72).
+
 The poller checks end-time status validity, culls members that expire during
 fetching and atomically publishes time/generation/active-set accounting. Failed
 time checks preserve its prior publication (#57); they do not establish that
@@ -678,6 +691,14 @@ must match the verifier (clones share it); another policy instance must validate
 its own evidence. Usable liveness expiry is clamped to local path authority.
 Clock regression before that authentication fails closed.
 
+The helper rechecks all privately retained authority references through the
+configured provider's local history, including updates committed by independent
+SQLite connections (ADR-0106). It does not fetch a remote source while checking
+cached liveness. A shorter current retained expiry tightens the result; a later
+refresh cannot extend the original membership/RAC ceiling or revive an already
+returned expired result. Use `verify_rac_async` on async workers; synchronous
+verification may perform blocking local storage I/O.
+
 A RAC is **liveness evidence, not an application capability grant**. Empty scopes
 can be authenticated/re-affirmed without granting a service. Relying parties must
 still enforce known local revocations, current capability policy and explicit
@@ -1035,7 +1056,7 @@ expired or revoked status rejects the decision; no optional or implicit
 reference and no silent dropping of failed Deltas is permitted. Consumed Delta
 status expiry also bounds membership and RAC authority.
 
-Composition remains `(base ∪ added) \\ removed` in Delta validity order, followed
+Composition remains `(base ∪ added) ∖ removed` in Delta validity order, followed
 by the chain-tail authority ceiling and finally the Federation Group ceiling.
 This does not discover omitted restrictive Deltas: an authoritative complete
 Delta feed and operation-specific policy remain #14/#63/#72 requirements.
