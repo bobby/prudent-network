@@ -224,7 +224,7 @@ impl World {
         let mut input = VerifierInput::new(
             self.member.clone(),
             Scope::admission("mesh.peer").unwrap(),
-            NOW,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
         );
         input.evidence.chain = self.chain.clone();
         input.evidence.federation_groups = self.groups.clone();

@@ -155,7 +155,12 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
 
         // Tick the poller against the refreshed provider.
         let now = now_ms();
-        let state = poller.tick(now).map_err(|e| format!("poller.tick: {e}"))?;
+        let state = poller
+            .tick_async(prudent_core::clock::DecisionTime::new(Arc::new(
+                SystemClock,
+            )))
+            .await
+            .map_err(|e| format!("poller.tick: {e}"))?;
 
         // Run each agent. Per-agent failures are surfaced into the
         // JSON event line and do NOT abort the tick loop — under

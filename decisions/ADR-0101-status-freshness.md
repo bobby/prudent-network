@@ -1,6 +1,6 @@
 # ADR-0101 — Signed status freshness and in-process rollback rejection
 
-**Status:** Accepted; storage/constructor decision superseded by ADR-0102 (freshness and transition rules retained)
+**Status:** Accepted; storage/constructor decision superseded by ADR-0102 (freshness and transition rules retained); time/publication API superseded by ADR-0103 (other rules retained)
 **Date:** 2026-12-11
 **Related:** #80, #63, #14, #57, #67, #72, #79; ADR-0098, ADR-0100
 

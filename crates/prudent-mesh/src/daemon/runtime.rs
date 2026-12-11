@@ -209,8 +209,20 @@ impl QuicPeerLinks {
         ipv6: prudent_core::address::Ipv6Address,
         conn: PeerConnection,
     ) {
+        let _: Result<(), core::convert::Infallible> =
+            self.register_if(peer, ipv6, conn, || Ok(()));
+    }
+
+    fn register_if<E>(
+        &self,
+        peer: PubkeyThumbprint,
+        ipv6: prudent_core::address::Ipv6Address,
+        conn: PeerConnection,
+        check: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
         let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
+        check()?;
         // If a prior entry for this thumb is being replaced under a
         // different IPv6 (shouldn't happen given L15 injectivity,
         // but possible if a caller passes mismatched args), drop
@@ -223,6 +235,7 @@ impl QuicPeerLinks {
         thumb.by_thumb.insert(peer, conn.clone());
         thumb.by_thumb_to_ipv6.insert(peer, ipv6);
         ipv6_map.insert(ipv6, conn);
+        Ok(())
     }
 
     /// Remove `peer` from the registry under both indexes. Returns
@@ -1167,6 +1180,8 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     // failed. `requires_vc_exchange()` cheaply rules out TofuOpen
     // mode (the only case where the gate is a true no-op).
     #[cfg(feature = "admission-trust")]
+    let mut verified_admission = None;
+    #[cfg(feature = "admission-trust")]
     if let Some(admission) = &admission {
         if conn.endpoint().trust_mode().requires_vc_exchange() {
             // L26: now_ms is sourced from the caller-supplied
@@ -1175,9 +1190,9 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
             // `SystemClock` at `run_daemon` boot; the determinism
             // lane (if a future change ever lands the gate under
             // madsim) would wire `FixedClock`.
-            let now_ms = admission.clock.now_ms();
+            let time = prudent_core::clock::DecisionTime::new(admission.clock.clone());
             match conn
-                .vc_negotiate(is_initiator, &admission.local_vc, now_ms)
+                .vc_negotiate(is_initiator, &admission.local_vc, time)
                 .await
             {
                 Ok(claim) => {
@@ -1189,21 +1204,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
-                    // M4.2b: retain the admitted peer's MemberView so the
-                    // RevocationPoller can track it against the live status
-                    // source and evict it mid-session if its VC is revoked.
-                    let view = prudent_admission::agents::MemberView {
-                        vc_id: claim.claim.vc_id,
-                        issuer: claim.issuer.clone(),
-                        subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
-                        subject_keys: claim.claim.subject_keys.clone(),
-                        capabilities: claim.effective_capabilities.clone(),
-                        valid_until: claim.claim.valid_until,
-                        status_list_ref: claim.claim.status_list_ref.clone(),
-                    };
-                    if let Ok(mut reg) = admission.admitted_members.lock() {
-                        reg.insert(peer_thumb, view);
-                    }
                     // ADR-0077 (#1): carry the peer's gateway-role
                     // authorization into runner state, keyed on the
                     // AUTHENTICATED thumbprint, so the advert-downgrade gate
@@ -1245,6 +1245,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                             "VcFederationAuthorization send: {e}"
                         )));
                     }
+                    verified_admission = Some(claim);
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);
@@ -1268,27 +1269,55 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         }
     }
 
-    // Register first so a frame arriving immediately after PeerUp
-    // (a fast peer sending Hello-equivalents) finds the connection
-    // ready in the registry.
-    peers.register(peer_thumb, peer_ipv6, conn.clone());
-    metrics.inc_production_peer_connected();
-
-    tracing::info!(
-        peer = %hex::encode(peer_thumb.0),
-        remote = %remote_addr,
-        peer_count = peers.len(),
-        "accept_loop: peer connected"
-    );
-
-    // Emit PeerUp before spawning the inbound task so the runner
-    // sees the peer announcement before any frames it might send.
-    if let Err(e) = mailbox_tx.send(TransportEvent::PeerUp(peer_thumb)).await {
-        // Mailbox closed — runner has exited. Clean up our
-        // registration and bail.
-        peers.unregister(peer_thumb);
-        return Err(DaemonError::MailboxClosed(format!("PeerUp send: {e}")));
+    // Reserve mailbox capacity before any peer becomes usable. A stalled
+    // runner must not turn an expired verified result into a fresh admission.
+    let peer_up = mailbox_tx
+        .clone()
+        .reserve_owned()
+        .await
+        .map_err(|e| DaemonError::MailboxClosed(format!("PeerUp reserve: {e}")))?;
+    #[cfg(feature = "admission-trust")]
+    let registered = if let (Some(claim), Some(admission)) = (&verified_admission, &admission) {
+        let mut reg = admission
+            .admitted_members
+            .lock()
+            .map_err(|_| DaemonError::MailboxClosed("admission registry poisoned".into()))?;
+        let result = peers.register_if(peer_thumb, peer_ipv6, conn.clone(), || {
+            // This is the local admission commit point: capacity and all
+            // registry locks are acquired; no blocking I/O follows publication.
+            claim.check_time()?;
+            reg.insert(
+                peer_thumb,
+                prudent_admission::agents::MemberView {
+                    vc_id: claim.claim.vc_id,
+                    issuer: claim.issuer.clone(),
+                    subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
+                    subject_keys: claim.claim.subject_keys.clone(),
+                    capabilities: claim.effective_capabilities.clone(),
+                    valid_until: claim.valid_until(),
+                    status_list_ref: claim.claim.status_list_ref.clone(),
+                },
+            );
+            Ok::<(), prudent_admission::verifier::VerifierError>(())
+        });
+        if result.is_err() {
+            metrics.inc_production_vc_negotiation_peer_vc_invalid();
+            conn.quinn()
+                .close(1u32.into(), b"admission evidence expired");
+            return Ok(());
+        }
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "admission-trust"))]
+    let registered = false;
+    if !registered {
+        peers.register(peer_thumb, peer_ipv6, conn.clone());
     }
+    peer_up.send(TransportEvent::PeerUp(peer_thumb));
+    metrics.inc_production_peer_connected();
+    tracing::info!(peer = %hex::encode(peer_thumb.0), remote = %remote_addr, peer_count = peers.len(), "accept_loop: peer connected");
 
     // M4.2b: hand the per-peer task a handle to the admitted-member registry
     // so it can prune this peer's MemberView on disconnect. Without this the
@@ -2582,7 +2611,7 @@ async fn revocation_poll_loop(
             biased;
             _ = shutdown_rx.recv() => return,
             _ = ticker.tick() => {
-                let now_ms = clock.now_ms();
+                let time = prudent_core::clock::DecisionTime::new(clock.clone());
 
                 // Reconcile the poller registry with the admitted-member set.
                 // A poisoned lock must NOT be read as "no members" — that
@@ -2650,7 +2679,7 @@ async fn revocation_poll_loop(
                 // `registered` (i.e. disconnects). We only send when the set
                 // is non-empty AND changed, so a steady state doesn't wake the
                 // sweep every tick.
-                match poller.tick_async(now_ms).await {
+                match poller.tick_async(time).await {
                     Ok(state) => {
                         let active: std::collections::HashSet<PubkeyThumbprint> = state
                             .members

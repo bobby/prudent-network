@@ -67,7 +67,7 @@ pub async fn fetch_signed_bootstrap_list(
     client: &reqwest::Client,
     verifier: &Verifier,
     expected_network_gid: NetworkGid,
-    now_ms: u64,
+    time: prudent_core::clock::DecisionTime,
 ) -> Result<BootstrapList, AdmissionBootstrapError> {
     // 1. Resolve the issuer's DID Document.
     let doc = resolver
@@ -88,7 +88,21 @@ pub async fn fetch_signed_bootstrap_list(
     // 4. Decode SignedBootstrapList.
     let signed = SignedBootstrapList::decode(&body)?;
 
-    verify_signed_bootstrap_list(signed, verifier, expected_network_gid, now_ms)
+    #[cfg(not(madsim))]
+    let (list, validity) = {
+        let verifier = verifier.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_bootstrap_inner(signed, &verifier, expected_network_gid, time)
+        })
+        .await
+        .map_err(|_| AdmissionBootstrapError::VerificationWorker)?
+    }?;
+    #[cfg(madsim)]
+    let (list, validity) = verify_bootstrap_inner(signed, verifier, expected_network_gid, time)?;
+    validity
+        .check()
+        .map_err(|e| AdmissionBootstrapError::SignerVerify(e.into()))?;
+    Ok(list)
 }
 
 /// Private transport boundary, also exercised with chunked HTTP responses.
@@ -141,8 +155,17 @@ pub fn verify_signed_bootstrap_list(
     signed: SignedBootstrapList,
     verifier: &Verifier,
     expected_network_gid: NetworkGid,
-    now_ms: u64,
+    time: prudent_core::clock::DecisionTime,
 ) -> Result<BootstrapList, AdmissionBootstrapError> {
+    Ok(verify_bootstrap_inner(signed, verifier, expected_network_gid, time)?.0)
+}
+
+fn verify_bootstrap_inner(
+    signed: SignedBootstrapList,
+    verifier: &Verifier,
+    expected_network_gid: NetworkGid,
+    time: prudent_core::clock::DecisionTime,
+) -> Result<(BootstrapList, prudent_core::clock::DecisionValidity), AdmissionBootstrapError> {
     // Typed callers cannot bypass the wire version/count/byte limits.
     signed.validate()?;
     // 5. Verify the signer's MemberVC via the admission 8-step pipeline.
@@ -151,7 +174,7 @@ pub fn verify_signed_bootstrap_list(
     let required_capability = Scope::admission(MESH_BOOTSTRAP_SCOPE)
         .map_err(|e| AdmissionBootstrapError::ScopeBuild(e.to_string()))?;
     let mut signer_input =
-        VerifierInput::new(signed.signer_credential, required_capability, now_ms);
+        VerifierInput::new(signed.signer_credential, required_capability, time.clone());
     signer_input.evidence.chain = signed
         .chain
         .into_iter()
@@ -176,7 +199,13 @@ pub fn verify_signed_bootstrap_list(
     // 7. Decode the inner BootstrapList.
     let list = BootstrapList::decode(&signed.envelope.payload)?;
 
-    // 8a. Validity-window check (L26: caller-supplied now_ms).
+    // Recheck after all source/crypto work with the original decision clock.
+    let now_ms = time
+        .now_ms()
+        .map_err(|e| AdmissionBootstrapError::SignerVerify(e.into()))?;
+    signer_claim
+        .check_time()
+        .map_err(AdmissionBootstrapError::SignerVerify)?;
     if now_ms < list.valid_from {
         return Err(AdmissionBootstrapError::NotYetValid {
             now_ms,
@@ -200,7 +229,12 @@ pub fn verify_signed_bootstrap_list(
 
     // 8c. L7 caps on the inner list.
     list.validate()?;
-    Ok(list)
+    let validity = prudent_core::clock::DecisionValidity::new(
+        time,
+        list.valid_until.min(signer_claim.valid_until()),
+    )
+    .map_err(|e| AdmissionBootstrapError::SignerVerify(e.into()))?;
+    Ok((list, validity))
 }
 
 /// Discriminated errors for the admission-layer signed bootstrap path
@@ -208,6 +242,8 @@ pub fn verify_signed_bootstrap_list(
 /// each independently.
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionBootstrapError {
+    #[error("bootstrap verification worker failed")]
+    VerificationWorker,
     /// DID Document resolution failed.
     #[error("DID resolution failed: {0}")]
     Resolve(#[from] ResolverError),

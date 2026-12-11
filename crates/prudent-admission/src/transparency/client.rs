@@ -100,6 +100,8 @@ pub enum RekorError {
     /// "log connectivity recently lost" vs. "never observed."
     #[error("cached STH expired against TTL; refresh required")]
     STHStale,
+    #[error("checkpoint observation time is future or its deadline overflows")]
+    STHTimeInvalid,
 
     /// Inclusion-proof verification failed.
     #[error("inclusion-proof verification failed: {0}")]
@@ -251,7 +253,8 @@ impl<C: STHCache> RekorClient<'_, C> {
             });
         }
         let sth = match self.cache.lookup(&self.log_id, now_secs) {
-            STHLookup::Fresh(s) => s,
+            STHLookup::Fresh(s, _) => s,
+            STHLookup::InvalidTime => return Err(RekorError::STHTimeInvalid),
             STHLookup::Stale => return Err(RekorError::STHStale),
             STHLookup::Missing => return Err(RekorError::NoCachedSTH),
         };

@@ -1,6 +1,6 @@
 # ADR-0024 — Agents module scaffold: trait + RevocationPoller (Phase 1C.0)
 
-**Status:** Accepted
+**Status:** Accepted; time/publication API superseded by ADR-0103 (other rules retained)
 **Date:** 2026-05-19
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0003 (crate consolidation — agents as feature-gated modules under `prudent_admission::agents`, not separate crates), ADR-0010 (prudent-admission crate scaffold; the `pub mod agents { /* TODO */ }` stub block), ADR-0016 (verifier state machine — produces `VerifiedClaim`, the agent input contract); ADMISSION.md §10 (Consumer integration overview); lessons **L11** (discriminated errors), **L18** (madsim virtual-clock determinism), **L22** (per-feature CI matrix)

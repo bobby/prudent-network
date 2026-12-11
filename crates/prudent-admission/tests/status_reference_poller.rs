@@ -126,7 +126,10 @@ fn signed_wrong_issuer_or_number_preserves_last_good_state_and_recovers() {
         let mut w = World::new();
         let member = w.member(1, 0);
         w.poller.register_member(member.clone()).unwrap();
-        let first = w.poller.tick(NOW).unwrap();
+        let first = w
+            .poller
+            .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+            .unwrap();
         assert_eq!(first.members.len(), 1);
         w.rx.borrow_and_update();
         assert!(!w.rx.has_changed().unwrap());
@@ -135,7 +138,10 @@ fn signed_wrong_issuer_or_number_preserves_last_good_state_and_recovers() {
             if foreign { 0 } else { 1 },
             false,
         );
-        let error = w.poller.tick(NOW + 1).unwrap_err();
+        let error = w
+            .poller
+            .tick(prudent_core::clock::FixedClock::new(NOW + 1).decision())
+            .unwrap_err();
         assert!(match error {
             AgentError::StatusFetch(StatusError::IssuerMismatch { .. }) => foreign,
             AgentError::StatusFetch(StatusError::BucketMismatch {
@@ -147,7 +153,10 @@ fn signed_wrong_issuer_or_number_preserves_last_good_state_and_recovers() {
         assert!(!w.rx.has_changed().unwrap());
         assert_eq!(*w.rx.borrow(), first);
         w.replace(did("site"), 0, true);
-        let next = w.poller.tick(NOW + 2).unwrap();
+        let next = w
+            .poller
+            .tick(prudent_core::clock::FixedClock::new(NOW + 2).decision())
+            .unwrap();
         assert_eq!(next.generation, first.generation + 1);
         assert!(next.members.is_empty());
         assert!(next
@@ -166,7 +175,8 @@ fn one_locator_cannot_satisfy_mixed_issuer_or_bucket_expectations() {
         }
         w.poller.register_member(other).unwrap();
         assert!(matches!(
-            w.poller.tick(NOW),
+            w.poller
+                .tick(prudent_core::clock::FixedClock::new(NOW).decision()),
             Err(AgentError::StatusFetch(
                 StatusError::IssuerMismatch { .. } | StatusError::BucketMismatch { .. }
             ))
@@ -183,9 +193,23 @@ fn an_opaque_locator_can_carry_an_explicit_nonzero_bucket_once_per_tick() {
     for i in 1..=8 {
         w.poller.register_member(w.member(i, 7)).unwrap();
     }
-    assert_eq!(w.poller.tick(NOW).unwrap().members.len(), 8);
+    assert_eq!(
+        w.poller
+            .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+            .unwrap()
+            .members
+            .len(),
+        8
+    );
     assert_eq!(w.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(w.poller.tick(NOW + 1).unwrap().members.len(), 8);
+    assert_eq!(
+        w.poller
+            .tick(prudent_core::clock::FixedClock::new(NOW + 1).decision())
+            .unwrap()
+            .members
+            .len(),
+        8
+    );
     assert_eq!(w.calls.load(Ordering::SeqCst), 2);
 }
 #[test]
@@ -207,11 +231,17 @@ fn expired_member_keeps_the_prior_fetch_posture_without_querying_its_bit() {
     member.valid_until = NOW;
     member.status_list_ref.bucket_index = 99;
     w.poller.register_member(member).unwrap();
-    assert!(w.poller.tick(NOW).unwrap().members.is_empty());
+    assert!(w
+        .poller
+        .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+        .unwrap()
+        .members
+        .is_empty());
     assert_eq!(w.calls.load(Ordering::SeqCst), 1);
     w.raw.remove(URL);
     assert!(matches!(
-        w.poller.tick(NOW + 1),
+        w.poller
+            .tick(prudent_core::clock::FixedClock::new(NOW + 1).decision()),
         Err(AgentError::StatusFetch(StatusError::NotFound(_)))
     ));
 }
@@ -221,11 +251,15 @@ fn signed_same_issuer_and_number_at_another_list_uri_cannot_refresh_the_poller()
     let mut w = World::new();
     let member = w.member(1, 0);
     w.poller.register_member(member.clone()).unwrap();
-    let first = w.poller.tick(NOW).unwrap();
+    let first = w
+        .poller
+        .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+        .unwrap();
     w.rx.borrow_and_update();
     w.replace_uri(did("site"), 0, false, "https://site.example/another-list");
     assert!(matches!(
-        w.poller.tick(NOW + 1),
+        w.poller
+            .tick(prudent_core::clock::FixedClock::new(NOW + 1).decision()),
         Err(AgentError::StatusFetch(
             StatusError::BucketUrlMismatch { .. }
         ))
@@ -233,7 +267,10 @@ fn signed_same_issuer_and_number_at_another_list_uri_cannot_refresh_the_poller()
     assert!(!w.rx.has_changed().unwrap());
     assert_eq!(*w.rx.borrow(), first);
     w.replace(did("site"), 0, true);
-    let next = w.poller.tick(NOW + 2).unwrap();
+    let next = w
+        .poller
+        .tick(prudent_core::clock::FixedClock::new(NOW + 2).decision())
+        .unwrap();
     assert!(next
         .revoked_thumbprints
         .contains(&member.subject_pubkey_thumbprint));

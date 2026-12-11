@@ -108,7 +108,7 @@ fn pinned_response_checks_content_log_checkpoint_and_negative_cases_before_cache
         );
         if mutation == 0 {
             result.expect("real-format response");
-            assert!(matches!(cache.lookup(&pin.id(), 100), STHLookup::Fresh(_)));
+            assert!(matches!(cache.lookup(&pin.id(), 100), STHLookup::Fresh(..)));
         } else {
             assert!(result.is_err(), "mutation {mutation} accepted");
             assert!(matches!(cache.lookup(&pin.id(), 100), STHLookup::Missing));
@@ -175,7 +175,7 @@ async fn http_submitter_posts_real_request_and_verifies_signed_response() {
         .await
         .expect("real HTTP protocol path");
     assert_eq!(receipt.inclusion.log_id, log_id.0);
-    assert!(matches!(cache.lookup(&log_id, 100), STHLookup::Fresh(_)));
+    assert!(matches!(cache.lookup(&log_id, 100), STHLookup::Fresh(..)));
     task.await.expect("server");
 }
 
@@ -440,13 +440,13 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         .verify(VerifierInput::new(
             presented,
             Scope::admission("mesh.peer").expect("scope"),
-            now,
+            prudent_core::clock::FixedClock::new(now).decision(),
         ))
         .expect("full verification");
     assert_eq!(verified.claim, issued.vc);
     assert!(matches!(
         cache.lookup(&log_id, now / 1000),
-        STHLookup::Fresh(_)
+        STHLookup::Fresh(..)
     ));
     server.await.expect("server");
 }

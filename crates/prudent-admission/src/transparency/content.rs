@@ -198,7 +198,10 @@ pub fn verify_logged_hybrid44(
         .verify_bytes(purpose, &issuer.ed25519, &issuer.mldsa)?;
     let leaf = logged.expected_leaf(purpose, issuer, &log.0)?;
     let checkpoint = match cache.lookup(&log, now_secs) {
-        super::STHLookup::Fresh(checkpoint) => checkpoint,
+        super::STHLookup::Fresh(checkpoint, _) => checkpoint,
+        super::STHLookup::InvalidTime => {
+            return Err(ContentLogError::Rekor(super::RekorError::STHTimeInvalid))
+        }
         super::STHLookup::Stale => return Err(ContentLogError::Rekor(super::RekorError::STHStale)),
         super::STHLookup::Missing => {
             return Err(ContentLogError::Rekor(super::RekorError::NoCachedSTH))

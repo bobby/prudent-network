@@ -226,6 +226,12 @@ pub trait Agent: Send + Sync {
 /// variants every agent can hit.
 #[derive(Debug, Error)]
 pub enum AgentError {
+    #[error("poll publication state unavailable")]
+    PollerStateUnavailable,
+    #[error("poll publication generation exhausted")]
+    GenerationExhausted,
+    #[error("poll decision time rejected: {0}")]
+    DecisionTime(#[from] prudent_core::clock::DecisionTimeError),
     #[error("revocation polling worker panicked")]
     WorkerPanicked,
     #[error("revocation polling worker was cancelled")]

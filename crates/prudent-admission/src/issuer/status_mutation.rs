@@ -83,7 +83,12 @@ pub fn verify_status_mutation(
     logged.envelope.verify(context, &key)?;
     let leaf = logged.expected_leaf(context, issuer, &log.0)?;
     let checkpoint = match cache.lookup(&log, now_ms / 1000) {
-        STHLookup::Fresh(checkpoint) => checkpoint,
+        STHLookup::Fresh(checkpoint, _) => checkpoint,
+        STHLookup::InvalidTime => {
+            return Err(MutationLogError::Invalid(
+                "invalid checkpoint observation time",
+            ))
+        }
         STHLookup::Missing => {
             return Err(MutationLogError::Invalid(
                 "missing authenticated checkpoint",

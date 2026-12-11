@@ -1,6 +1,6 @@
 # ADR-0099: Bounded, validate-before-redeem RAC challenges
 
-**Status:** Accepted
+**Status:** Accepted; time/publication API superseded by ADR-0103 (other rules retained)
 
 **Partially superseded by ADR-0100:** full membership evidence replaces the raw
 registry/optional source and supplies content binding and authority ceilings. Its

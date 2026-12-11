@@ -11,6 +11,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
 use super::status_history::{StatusHistory, StatusHistoryError};
+use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef, MAX_BUCKET_URL_LEN};
 use prudent_core::status_list::{DecompressedBucket, StatusListBucket, StatusListBucketError};
@@ -130,21 +131,22 @@ pub trait StatusBucketProvider: Send + Sync {
 pub(crate) struct StatusChecks<'a> {
     provider: &'a dyn StatusBucketProvider,
     buckets: HashMap<String, (DidUri, u32, DecompressedBucket)>,
-    now_ms: u64,
+    time: DecisionTime,
     valid_until: u64,
 }
 
 pub(crate) enum StatusCheckError {
     Fetch(StatusError),
     Bucket(StatusListBucketError),
+    Time(DecisionTimeError),
 }
 
 impl<'a> StatusChecks<'a> {
-    pub(crate) fn new(provider: &'a dyn StatusBucketProvider, now_ms: u64) -> Self {
+    pub(crate) fn new(provider: &'a dyn StatusBucketProvider, time: DecisionTime) -> Self {
         Self {
             provider,
             buckets: HashMap::new(),
-            now_ms,
+            time,
             valid_until: u64::MAX,
         }
     }
@@ -177,21 +179,28 @@ impl<'a> StatusChecks<'a> {
                 reference.bucket_url.len(),
             )));
         }
+        let now_ms = self
+            .time
+            .check_until(self.valid_until)
+            .map_err(StatusCheckError::Time)?;
         let (bucket_issuer, number, bits) = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let bucket = self
                     .provider
-                    .fetch(issuer, reference, self.now_ms)
+                    .fetch(issuer, reference, now_ms)
                     .map_err(|error| match error {
                         StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
                         other => StatusCheckError::Fetch(other),
                     })?;
                 bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
                 bucket
-                    .validate_at(self.now_ms)
+                    .validate_at(self.time.now_ms().map_err(StatusCheckError::Time)?)
                     .map_err(StatusCheckError::Bucket)?;
                 let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
+                self.time
+                    .check_until(bucket.valid_until)
+                    .map_err(StatusCheckError::Time)?;
                 self.valid_until = self.valid_until.min(bucket.valid_until);
                 entry.insert((bucket.issuer_did, bucket.bucket, bits))
             }

@@ -62,7 +62,12 @@ impl Fixture {
     fn redeem(&self, proof: &ReAffirmProof, now: u64) {
         let issued = self
             .server
-            .handle_proof(&proof.encode(), &self.world.evidence, now, [0x66; 16])
+            .handle_proof(
+                &proof.encode(),
+                &self.world.evidence,
+                prudent_core::clock::FixedClock::new(now).decision(),
+                [0x66; 16],
+            )
             .unwrap();
         assert_eq!(issued.rac.vc_id_ref, VC_ID);
         assert_eq!(issued.rac.valid_until, now + DEFAULT_RAC_VALIDITY_MS);
@@ -74,8 +79,12 @@ impl Fixture {
             )
             .unwrap();
         assert!(matches!(
-            self.server
-                .handle_proof(&proof.encode(), &self.world.evidence, now, [0x77; 16]),
+            self.server.handle_proof(
+                &proof.encode(),
+                &self.world.evidence,
+                prudent_core::clock::FixedClock::new(now).decision(),
+                [0x77; 16]
+            ),
             Err(RacError::ChallengeNotFound)
         ));
     }
@@ -106,7 +115,12 @@ fn invalid_proof_fields_preserve_a_legitimate_challenge() {
         }
         let error = f
             .server
-            .handle_proof(&bad.encode(), &f.world.evidence, NOW + 1, [0; 16])
+            .handle_proof(
+                &bad.encode(),
+                &f.world.evidence,
+                prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+                [0; 16],
+            )
             .unwrap_err();
         assert!(matches!(
             (case, error),
@@ -125,8 +139,12 @@ fn malformed_and_oversized_proofs_do_not_consume() {
     let proof = f.proof(&f.challenge(NOW));
     for bytes in [vec![0xff], vec![0; 4097]] {
         assert!(matches!(
-            f.server
-                .handle_proof(&bytes, &f.world.evidence, NOW, [0; 16]),
+            f.server.handle_proof(
+                &bytes,
+                &f.world.evidence,
+                prudent_core::clock::FixedClock::new(NOW).decision(),
+                [0; 16]
+            ),
             Err(RacError::ProofDecode(_))
         ));
         assert!(store.get(&ID).unwrap().is_some());
@@ -142,7 +160,12 @@ fn invalid_full_membership_signature_does_not_consume() {
     let mut bad = f.world.evidence.clone();
     bad.envelope.envelope.signature.ed25519[0] ^= 1;
     assert!(matches!(
-        f.server.handle_proof(&proof.encode(), &bad, NOW, [0; 16]),
+        f.server.handle_proof(
+            &proof.encode(),
+            &bad,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
+            [0; 16]
+        ),
         Err(RacError::Membership(_))
     ));
     assert!(store.get(&ID).unwrap().is_some());
@@ -156,15 +179,23 @@ fn future_challenge_and_exact_expiry_reject_without_consuming() {
     let challenge = f.challenge(NOW);
     let proof = f.proof(&challenge);
     assert!(matches!(
-        f.server
-            .handle_proof(&proof.encode(), &f.world.evidence, NOW - 1, [0; 16]),
+        f.server.handle_proof(
+            &proof.encode(),
+            &f.world.evidence,
+            prudent_core::clock::FixedClock::new(NOW - 1).decision(),
+            [0; 16]
+        ),
         Err(RacError::ClockBeforeChallenge { .. })
     ));
     assert!(store.get(&ID).unwrap().is_some());
     for now in [challenge.valid_until, challenge.valid_until + 1] {
         assert!(matches!(
-            f.server
-                .handle_proof(&proof.encode(), &f.world.evidence, now, [0; 16]),
+            f.server.handle_proof(
+                &proof.encode(),
+                &f.world.evidence,
+                prudent_core::clock::FixedClock::new(now).decision(),
+                [0; 16]
+            ),
             Err(RacError::ChallengeExpired { .. })
         ));
         assert!(store.get(&ID).unwrap().is_some());
@@ -175,7 +206,7 @@ fn future_challenge_and_exact_expiry_reject_without_consuming() {
         f.server.handle_proof(
             &proof.encode(),
             &f.world.evidence,
-            challenge.valid_until,
+            prudent_core::clock::FixedClock::new(challenge.valid_until).decision(),
             [0; 16]
         ),
         Err(RacError::ChallengeNotFound)
@@ -218,7 +249,7 @@ fn duplicate_request_ids_and_nonces_never_overwrite_the_original() {
                         nonce,
                         challenge_id: id,
                     },
-                    NOW,
+                    prudent_core::clock::FixedClock::new(NOW).decision(),
                 )
                 .unwrap_err();
             assert!(matches!(err, RacError::ChallengeStore(ref error) if *error == expected));
@@ -245,7 +276,7 @@ fn capacity_rejection_preserves_active_and_redeemed_records_then_recovers() {
                     nonce: [1; 16],
                     challenge_id: [2; 16]
                 },
-                NOW
+                prudent_core::clock::FixedClock::new(NOW).decision()
             ),
             Err(RacError::ChallengeStore(ChallengeStoreError::AtCapacity))
         ));
@@ -264,6 +295,21 @@ fn challenge_and_rac_deadline_overflow_preserve_state() {
     let now = u64::MAX - DEFAULT_CHALLENGE_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::at(store.clone(), now);
+    // The receipt itself needs a representable freshness deadline near u64::MAX.
+    // Keep that independent guard valid while exercising the RAC arithmetic.
+    let cp = &f.world.evidence.envelope.receipt.inclusion.checkpoint;
+    prudent_admission::transparency::STHCache::advance(
+        f.world.cache.as_ref(),
+        &support::LOG,
+        prudent_admission::transparency::SignedCheckpoint {
+            origin: "test-model".into(),
+            tree_size: cp.tree_size,
+            root_hash: cp.root_hash,
+            note_bytes: vec![],
+            observed_at: now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+        },
+    )
+    .unwrap();
     assert!(matches!(
         f.server.handle_request(
             &f.request.encode(),
@@ -272,7 +318,7 @@ fn challenge_and_rac_deadline_overflow_preserve_state() {
                 nonce: NONCE,
                 challenge_id: ID
             },
-            now
+            prudent_core::clock::FixedClock::new(now).decision()
         ),
         Err(RacError::DeadlineOverflow)
     ));
@@ -280,10 +326,29 @@ fn challenge_and_rac_deadline_overflow_preserve_state() {
     let now = u64::MAX - DEFAULT_RAC_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::at(store.clone(), now);
+    // The receipt itself needs a representable freshness deadline near u64::MAX.
+    // Keep that independent guard valid while exercising the RAC arithmetic.
+    let cp = &f.world.evidence.envelope.receipt.inclusion.checkpoint;
+    prudent_admission::transparency::STHCache::advance(
+        f.world.cache.as_ref(),
+        &support::LOG,
+        prudent_admission::transparency::SignedCheckpoint {
+            origin: "test-model".into(),
+            tree_size: cp.tree_size,
+            root_hash: cp.root_hash,
+            note_bytes: vec![],
+            observed_at: now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+        },
+    )
+    .unwrap();
     let proof = f.proof(&f.challenge(now));
     assert!(matches!(
-        f.server
-            .handle_proof(&proof.encode(), &f.world.evidence, now, [0; 16]),
+        f.server.handle_proof(
+            &proof.encode(),
+            &f.world.evidence,
+            prudent_core::clock::FixedClock::new(now).decision(),
+            [0; 16]
+        ),
         Err(RacError::DeadlineOverflow)
     ));
     assert!(store.get(&ID).unwrap().is_some());
@@ -306,17 +371,41 @@ fn stale_or_altered_snapshots_cannot_redeem_replacement_records() {
             6 => changed.cached.authority_valid_until += 1,
             _ => changed.revision += 1,
         }
-        assert!(!store.redeem(&changed).unwrap());
+        assert!(!store
+            .redeem(
+                &changed,
+                &prudent_core::clock::FixedClock::new(NOW).decision(),
+                u64::MAX
+            )
+            .unwrap());
         assert!(store.get(&ID).unwrap().is_some());
     }
     store.evict_expired(original.cached.valid_until_ms).unwrap();
     store.insert(cached()).unwrap(); // deliberately byte-identical replacement
     let replacement = store.get(&ID).unwrap().unwrap();
     assert_ne!(replacement.revision, original.revision);
-    assert!(!store.redeem(&original).unwrap());
+    assert!(!store
+        .redeem(
+            &original,
+            &prudent_core::clock::FixedClock::new(NOW).decision(),
+            u64::MAX
+        )
+        .unwrap());
     assert!(store.get(&ID).unwrap().is_some());
-    assert!(store.redeem(&replacement).unwrap());
-    assert!(!store.redeem(&replacement).unwrap());
+    assert!(store
+        .redeem(
+            &replacement,
+            &prudent_core::clock::FixedClock::new(NOW).decision(),
+            u64::MAX
+        )
+        .unwrap());
+    assert!(!store
+        .redeem(
+            &replacement,
+            &prudent_core::clock::FixedClock::new(NOW).decision(),
+            u64::MAX
+        )
+        .unwrap());
 }
 
 #[test]
@@ -352,7 +441,13 @@ fn absolute_resource_bound_rejects_growth_without_losing_existing_state() {
         MAX_RETAINED_CHALLENGES
     );
     store.insert(cached()).unwrap();
-    assert!(store.redeem(&store.get(&ID).unwrap().unwrap()).unwrap());
+    assert!(store
+        .redeem(
+            &store.get(&ID).unwrap().unwrap(),
+            &prudent_core::clock::FixedClock::new(NOW).decision(),
+            u64::MAX
+        )
+        .unwrap());
 }
 
 // Inject failures at backend boundaries; the production server must propagate
@@ -377,7 +472,12 @@ impl ChallengeStore for InjectedStore {
         }
         self.inner.get(id)
     }
-    fn redeem(&self, snapshot: &ChallengeSnapshot) -> Result<bool, ChallengeStoreError> {
+    fn redeem(
+        &self,
+        snapshot: &ChallengeSnapshot,
+        time: &prudent_core::clock::DecisionTime,
+        authority_valid_until: u64,
+    ) -> Result<bool, ChallengeStoreError> {
         if self.failure.load(Ordering::SeqCst) == 3 {
             return Err(ChallengeStoreError::Poisoned);
         }
@@ -385,7 +485,7 @@ impl ChallengeStore for InjectedStore {
             self.inner.evict_expired(snapshot.cached.valid_until_ms)?;
             self.inner.insert(snapshot.cached.clone())?;
         }
-        self.inner.redeem(snapshot)
+        self.inner.redeem(snapshot, time, authority_valid_until)
     }
     fn evict_expired(&self, now: u64) -> Result<usize, ChallengeStoreError> {
         if self.failure.load(Ordering::SeqCst) == 4 {
@@ -411,7 +511,7 @@ fn server_propagates_store_failures_without_losing_challenges() {
                 nonce: NONCE,
                 challenge_id: ID
             },
-            NOW
+            prudent_core::clock::FixedClock::new(NOW).decision()
         ),
         Err(RacError::ChallengeStore(ChallengeStoreError::Poisoned))
     ));
@@ -421,8 +521,12 @@ fn server_propagates_store_failures_without_losing_challenges() {
     for failure in [2, 3] {
         store.failure.store(failure, Ordering::SeqCst);
         assert!(matches!(
-            f.server
-                .handle_proof(&proof.encode(), &f.world.evidence, NOW, [0; 16]),
+            f.server.handle_proof(
+                &proof.encode(),
+                &f.world.evidence,
+                prudent_core::clock::FixedClock::new(NOW).decision(),
+                [0; 16]
+            ),
             Err(RacError::ChallengeStore(ChallengeStoreError::Poisoned))
         ));
         assert!(store.inner.get(&ID).unwrap().is_some());
@@ -444,8 +548,12 @@ fn server_rejects_a_lost_redemption_without_consuming_the_replacement() {
     let proof = f.proof(&f.challenge(NOW));
     store.replace_on_redeem.store(true, Ordering::SeqCst);
     assert!(matches!(
-        f.server
-            .handle_proof(&proof.encode(), &f.world.evidence, NOW, [0; 16]),
+        f.server.handle_proof(
+            &proof.encode(),
+            &f.world.evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
+            [0; 16]
+        ),
         Err(RacError::ChallengeChanged)
     ));
     assert!(store.inner.get(&ID).unwrap().is_some());
@@ -466,7 +574,13 @@ async fn concurrent_snapshot_workers_redeem_at_most_once() {
                 return false;
             };
             tokio::task::yield_now().await;
-            store.redeem(&snapshot).unwrap()
+            store
+                .redeem(
+                    &snapshot,
+                    &prudent_core::clock::FixedClock::new(NOW).decision(),
+                    u64::MAX,
+                )
+                .unwrap()
         }));
     }
     let mut successes = 0;
@@ -496,8 +610,13 @@ fn concurrent_production_proofs_release_exactly_one_signed_rac() {
             self.barrier.wait();
             Ok(snapshot)
         }
-        fn redeem(&self, s: &ChallengeSnapshot) -> Result<bool, ChallengeStoreError> {
-            self.inner.redeem(s)
+        fn redeem(
+            &self,
+            s: &ChallengeSnapshot,
+            time: &prudent_core::clock::DecisionTime,
+            authority_valid_until: u64,
+        ) -> Result<bool, ChallengeStoreError> {
+            self.inner.redeem(s, time, authority_valid_until)
         }
         fn evict_expired(&self, now: u64) -> Result<usize, ChallengeStoreError> {
             self.inner.evict_expired(now)
@@ -518,7 +637,14 @@ fn concurrent_production_proofs_release_exactly_one_signed_rac() {
             let server = &f.server;
             let bytes = &bytes;
             let evidence = &f.world.evidence;
-            workers.push(scope.spawn(move || server.handle_proof(bytes, evidence, NOW, [n; 16])));
+            workers.push(scope.spawn(move || {
+                server.handle_proof(
+                    bytes,
+                    evidence,
+                    prudent_core::clock::FixedClock::new(NOW).decision(),
+                    [n; 16],
+                )
+            }));
         }
         workers
             .into_iter()

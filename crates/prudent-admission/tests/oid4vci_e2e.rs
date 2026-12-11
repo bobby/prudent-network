@@ -201,7 +201,7 @@ async fn full_flow_round_trip_with_no_pin() {
         .verify(VerifierInput::new(
             issued.envelope.clone(),
             req.clone(),
-            NOW_MS + 1000,
+            prudent_core::clock::FixedClock::new(NOW_MS + 1000).decision(),
         ))
         .expect("verifier accepts the issued credential");
     assert!(verified.effective_capabilities.contains(&req));

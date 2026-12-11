@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use prudent_admission::agents::nebula::{NebulaAgent, NebulaAgentConfig, NebulaAgentOutput};
-use prudent_admission::agents::{Agent, PollerConfig, RevocationPoller, SystemClock};
+use prudent_admission::agents::{Agent, FixedClock, PollerConfig, RevocationPoller};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 
 use common::{bucket, view};
@@ -29,7 +29,7 @@ fn poller_state_drives_nebula_manifests() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xAA, &["mesh.peer"], 0))
@@ -40,7 +40,9 @@ fn poller_state_drives_nebula_manifests() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()));
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let out: NebulaAgentOutput = agent.apply_state(&state).unwrap();
     assert_eq!(out.manifests.len(), 2);
     let groups_set: HashSet<_> = out
@@ -60,7 +62,7 @@ fn revoked_member_yields_removal_marker() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xCC, &["mesh.peer"], 0))
@@ -68,13 +70,17 @@ fn revoked_member_yields_removal_marker() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()));
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let _ = agent.apply_state(&s1).unwrap();
 
     // Revoke bit 0.
     let (_, b2) = bucket("https://site.example/status/0.cbor", &[0]);
     provider.insert("https://site.example/status/0.cbor", b2);
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
     let out = agent.apply_state(&s2).unwrap();
     assert!(out.manifests.is_empty());
     assert_eq!(out.removals.len(), 1);
@@ -93,7 +99,7 @@ fn re_apply_is_idempotent_on_static_state() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xDD, &["mesh.peer"], 0))
@@ -101,7 +107,9 @@ fn re_apply_is_idempotent_on_static_state() {
     let dir = tempfile::tempdir().unwrap();
     let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()));
 
-    let s = poller.tick(1_700_000_500_000).unwrap();
+    let s = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let first = agent.apply_state(&s).unwrap();
     let second = agent.apply_state(&s).unwrap();
     assert_eq!(first, second);

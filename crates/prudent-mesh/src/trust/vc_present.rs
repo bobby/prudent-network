@@ -377,7 +377,7 @@ pub async fn negotiate_vc(
     local_vc: &VcPresentation,
     verifier: &Arc<Verifier>,
     required_scope: &Scope,
-    now_ms: u64,
+    time: prudent_core::clock::DecisionTime,
 ) -> Result<VerifiedClaim, TrustError> {
     let inner = negotiate_vc_inner(
         connection,
@@ -385,7 +385,7 @@ pub async fn negotiate_vc(
         local_vc,
         verifier,
         required_scope,
-        now_ms,
+        time,
     );
     match tokio::time::timeout(Duration::from_millis(VC_NEGOTIATION_TIMEOUT_MS), inner).await {
         Ok(res) => res,
@@ -400,7 +400,7 @@ async fn negotiate_vc_inner(
     local_vc: &VcPresentation,
     verifier: &Arc<Verifier>,
     required_scope: &Scope,
-    now_ms: u64,
+    time: prudent_core::clock::DecisionTime,
 ) -> Result<VerifiedClaim, TrustError> {
     // Validate caller-controlled evidence before opening a stream.
     let local_bytes = local_vc.encode()?;
@@ -438,7 +438,7 @@ async fn negotiate_vc_inner(
     // presentation itself didn't decode, propagate that codec error (it's
     // more informative than a generic PeerVcInvalid).
     let verify_outcome: Result<VerifiedClaim, TrustError> = match &presentation_result {
-        Ok(p) => verify_peer_vc(p, verifier, required_scope, now_ms).await,
+        Ok(p) => verify_peer_vc(p, verifier, required_scope, time).await,
         Err(e) => Err(TrustError::Codec(format!(
             "peer VcPresentation could not be decoded: {e}"
         ))),
@@ -492,8 +492,10 @@ async fn negotiate_vc_inner(
         });
     }
 
-    // Propagate our own verify (or codec) failure after delivering our VcResult.
-    verify_outcome
+    // The peer exchange/FIN acknowledgement may outlive the evidence window.
+    let claim = verify_outcome?;
+    claim.check_time().map_err(|_| TrustError::PeerVcInvalid)?;
+    Ok(claim)
 }
 
 /// Verify `peer_vc` against the admission verifier and return the
@@ -503,7 +505,7 @@ async fn verify_peer_vc(
     peer_vc: &VcPresentation,
     verifier: &Arc<Verifier>,
     required_scope: &Scope,
-    now_ms: u64,
+    time: prudent_core::clock::DecisionTime,
 ) -> Result<VerifiedClaim, TrustError> {
     let envelope =
         LoggedEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
@@ -532,7 +534,7 @@ async fn verify_peer_vc(
                 .collect::<Result<_, _>>()?,
         },
         required_capability: required_scope.clone(),
-        now_ms,
+        time,
     };
 
     verifier

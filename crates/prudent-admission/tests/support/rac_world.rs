@@ -361,7 +361,7 @@ impl World {
                     nonce: NONCE,
                     challenge_id: ID,
                 },
-                now,
+                prudent_core::clock::FixedClock::new(now).decision(),
             )
             .unwrap()
     }

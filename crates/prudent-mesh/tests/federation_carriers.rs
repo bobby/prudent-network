@@ -60,25 +60,46 @@ fn signed_bootstrap_round_trip_accepts_valid_multi_hop_and_denies_bad_groups() {
     let decoded = SignedBootstrapList::decode(&encoded).unwrap();
     assert_eq!(decoded.federation_groups, w.groups);
     assert_eq!(
-        verify_signed_bootstrap_list(decoded, &w.verifier, GID, NOW)
-            .unwrap()
-            .network_gid,
+        verify_signed_bootstrap_list(
+            decoded,
+            &w.verifier,
+            GID,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        )
+        .unwrap()
+        .network_gid,
         GID
     );
     let mut missing = artifact.clone();
     missing.federation_groups.clear();
     assert!(matches!(
-        verify_signed_bootstrap_list(missing, &w.verifier, GID, NOW),
+        verify_signed_bootstrap_list(
+            missing,
+            &w.verifier,
+            GID,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(AdmissionBootstrapError::SignerVerify(
             VerifierError::TransitivityNotAuthorized { .. }
         ))
     ));
     let mut invalid = artifact.clone();
     invalid.federation_groups[0].envelope.signature.ed25519[0] ^= 1;
-    assert!(verify_signed_bootstrap_list(invalid, &w.verifier, GID, NOW).is_err());
+    assert!(verify_signed_bootstrap_list(
+        invalid,
+        &w.verifier,
+        GID,
+        prudent_core::clock::FixedClock::new(NOW).decision()
+    )
+    .is_err());
     w.revoke_group();
     assert!(matches!(
-        verify_signed_bootstrap_list(artifact, &w.verifier, GID, NOW),
+        verify_signed_bootstrap_list(
+            artifact,
+            &w.verifier,
+            GID,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(AdmissionBootstrapError::SignerVerify(
             VerifierError::FederationGroupRevoked { .. }
         ))
@@ -97,7 +118,13 @@ fn signed_bootstrap_rejects_unlogged_link_content_at_each_hop() {
         artifact.chain[hop].envelope = w.sites[hop]
             .logged(tc.encode_payload(), CosePurpose::XSiteTrust)
             .envelope;
-        assert!(verify_signed_bootstrap_list(artifact, &w.verifier, GID, NOW).is_err());
+        assert!(verify_signed_bootstrap_list(
+            artifact,
+            &w.verifier,
+            GID,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        )
+        .is_err());
     }
 }
 #[test]
@@ -108,7 +135,12 @@ fn decode_free_bootstrap_verification_cannot_skip_carrier_limits() {
     let mut artifact = signed(&w);
     artifact.federation_groups = vec![w.groups[0].clone(); 33];
     assert!(matches!(
-        verify_signed_bootstrap_list(artifact, &w.verifier, GID, NOW),
+        verify_signed_bootstrap_list(
+            artifact,
+            &w.verifier,
+            GID,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(AdmissionBootstrapError::Decode(
             BootstrapError::GroupsTooLong(33)
         ))
@@ -169,10 +201,21 @@ async fn negotiate(case: &str) {
     }
     let task = tokio::spawn(async move {
         let conn = accept(&local).await.unwrap().unwrap();
-        conn.vc_negotiate(false, &local_vc, NOW).await
+        conn.vc_negotiate(
+            false,
+            &local_vc,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
+        )
+        .await
     });
     let conn = connect(&remote, local_addr, "127.0.0.1").await.unwrap();
-    let remote_result = conn.vc_negotiate(true, &remote_vc, NOW).await;
+    let remote_result = conn
+        .vc_negotiate(
+            true,
+            &remote_vc,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
+        )
+        .await;
     let local_result = task.await.unwrap();
     if case == "valid" {
         assert!(remote_result.is_ok(), "{remote_result:?}");

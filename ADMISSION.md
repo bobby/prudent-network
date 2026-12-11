@@ -154,6 +154,32 @@ and cleared known revocations. Rejected updates preserve history.
 Membership/RAC authority is also capped by every consumed bucket's signed expiry.
 The poller preserves its existing all-or-nothing publication behavior on failure.
 
+**Authorization time boundaries (ADR-0103).** Membership verification, RAC
+issuance, polling and peer admission use a live caller-injected clock through a
+shared `DecisionTime` context. A timestamp captured before source/storage I/O or
+worker dispatch is insufficient. Sample after blocking work, reject observed
+clock regression, and require current time strictly before the earliest consumed
+VC/TC/Group/Delta expiry, status expiry and checkpoint freshness deadline before
+publishing success. Status consumption also resamples around fetch/inflation.
+Raw-time evidence queries remain snapshots, never application grants.
+
+Authenticated membership, application verification and RAC liveness results
+carry private time validity. `check_time()` checks that captured deadline and
+clock floor; it does not fetch new revocations or recompute capability policy.
+Refreshing a source cannot extend an already-verified result or an issued
+challenge's original authority. Peer admission rechecks after the symmetric
+result exchange and at the local registration boundary, after queued capacity
+and relevant locks are acquired. A disaster snapshot also supplies an outer
+half-open deadline and cannot be future-dated. Existing-session enforcement and
+queued downstream consumers remain #72 delivery gates.
+
+The poller checks end-time status validity, culls members that expire during
+fetching and atomically publishes time/generation/active-set accounting. Failed
+time checks preserve its prior publication (#57); they do not establish that
+existing sessions have been withdrawn. All clock values here remain caller
+assertions: authenticated time, uncertainty, reboot continuity and external
+rollback anchors are separately required by #63/#80.
+
 **Durable observations (ADR-0102).** History is an explicit storage choice.
 Production seeded daemon provisioning MUST use the existing configured protected
 store; missing, corrupt, mismatched or incompatible state MUST fail closed,
@@ -245,8 +271,11 @@ issuer/key context, opening, purpose or log invalidates the original receipt.
 **Checkpoint and cache rules.** Authenticate C2SP notes, preserve the pinned
 origin and key, and enforce monotonic tree size with equal-size root equality.
 A cached checkpoint expires after 24 hours; authorized Disaster Mode extends
-that window to 30 days. Use the verifier's trusted local observation clock,
-never a presenter's claimed observation time. A receipt for another checkpoint
+that window to 30 days. The cache exports the actual consumed checkpoint's
+half-open freshness deadline. Future observations and overflowing deadlines
+fail closed (ADR-0103); an unsigned observation field is not a time attestation.
+Use the verifier's configured local observation source, never a presenter's
+claimed observation time. Authenticity/uncertainty of that clock remains #63. A receipt for another checkpoint
 must be refreshed to the selected authenticated checkpoint, or verified using
 an authenticated append-only consistency path. Complete historical consistency,
 tile/mirror reconstruction and witness policy remain required by #14; monotonic
@@ -558,7 +587,9 @@ reaffirm_challenge = {
 
 `authority_valid_until` is the minimum signed expiry of the member VC, every
 TC in the authenticated path, presented Groups/Deltas, and every consumed status
-bucket (ADR-0101). `valid_until` is the
+bucket (ADR-0101), further bounded by consumed checkpoint freshness (ADR-0103).
+This includes local freshness constraints, not just signed credential expiry.
+`valid_until` is the
 minimum of that ceiling and five minutes after issuance. The client verifies
 the expected Site DID and pinned COSE key/purpose, exact credential/subject key,
 and bounded time interval before signing. It must not sign an arbitrary
@@ -615,7 +646,12 @@ status freshness, trusted time or durable rollback policy (§8).
   availability under unauthenticated Message 1 traffic.
 - Lookup must not consume. Validate current full membership and proof, prepare
   the signed response, then atomically redeem the exact active snapshot/revision.
-  Only successful redemption releases the response. Invalid proofs or source
+  The backend rechecks the shared decision clock and current authority/challenge
+  deadline inside its atomic consumption boundary, after preceding I/O. Expiry
+  or regression there preserves the challenge. Recheck after response storage
+  and signing; release no expired response. If a valid redemption committed but
+  its response is delayed past expiry, suppress the response without resurrecting
+  the single-use token (ADR-0103). Invalid proofs or pre-consumption source
   failures preserve legitimate challenges. Concurrent workers release at most
   one response; stale snapshots cannot consume replacements. Backends must
   implement this contract transactionally and surface failures explicitly.

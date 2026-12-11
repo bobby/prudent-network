@@ -1433,13 +1433,25 @@ impl TreeRunner {
         &self,
         peer_thumb: PubkeyThumbprint,
         conn: quinn::Connection,
-    ) -> bool {
+        claim: &prudent_admission::verifier::VerifiedClaim,
+    ) -> Result<bool, crate::trust::TrustError> {
         let mut s = self.state.lock().await;
+        claim
+            .check_time()
+            .map_err(|_| crate::trust::TrustError::PeerVcInvalid)?;
         if !admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics) {
-            return false;
+            return Ok(false);
         }
+        s.vc_gateway_authorization.insert(
+            peer_thumb,
+            crate::trust::vc_authorizes_gateway(&claim.effective_capabilities),
+        );
+        s.vc_federation_authorization.insert(
+            peer_thumb,
+            crate::trust::vc_authorizes_federation(&claim.effective_capabilities),
+        );
         s.peer_connections.insert(peer_thumb, conn);
-        true
+        Ok(true)
     }
 
     /// Admit a new directly-connected peer after running the
@@ -1978,30 +1990,12 @@ impl TreeRunner {
         peer_thumb: PubkeyThumbprint,
         is_initiator: bool,
         local_vc: &crate::trust::VcPresentation,
-        now_ms: u64,
+        time: prudent_core::clock::DecisionTime,
     ) -> Result<(), crate::trust::TrustError> {
         let verified_claim = peer_conn
-            .vc_negotiate(is_initiator, local_vc, now_ms)
+            .vc_negotiate(is_initiator, local_vc, time)
             .await
             .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?;
-        // ADR-0077: record whether this peer's VC authorizes it to act
-        // as an internet gateway (the `mesh.gateway` scope). The advert-
-        // ingest path consults this set to downgrade an unauthorized
-        // `is_gateway` claim (L15: the signed flag is authentic to the
-        // keyset, but authorization is a VC-scoped property).
-        let authorized =
-            crate::trust::vc_authorizes_gateway(&verified_claim.effective_capabilities);
-        // M5: same recording for the federation-carrier role (the
-        // `mesh.federation` scope); the advert-ingest path clears an
-        // unauthorized `federated_prefixes` claim.
-        let federation_authorized =
-            crate::trust::vc_authorizes_federation(&verified_claim.effective_capabilities);
-        {
-            let mut s = self.state.lock().await;
-            s.vc_gateway_authorization.insert(peer_thumb, authorized);
-            s.vc_federation_authorization
-                .insert(peer_thumb, federation_authorized);
-        }
         // Phase 3F (ADR-0066) sub-batch 3F.3: atomic admit + QUIC
         // registration via `admit_direct_peer_with_quic` — both inserts
         // happen under a single lock acquisition, closing the two-lock
@@ -2010,8 +2004,9 @@ impl TreeRunner {
         // internally; the clone is cheap. Re-admission overwrites any
         // existing entry — a peer reconnecting overwrites the stale handle.
         if self
-            .admit_direct_peer_with_quic(peer_thumb, peer_conn.quinn().clone())
+            .admit_direct_peer_with_quic(peer_thumb, peer_conn.quinn().clone(), &verified_claim)
             .await
+            .inspect_err(|_| self.metrics.inc_vc_presentation_rejected())?
         {
             self.metrics.inc_vc_presentation_accepted();
             Ok(())
