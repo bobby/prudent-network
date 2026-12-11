@@ -33,6 +33,7 @@ pub mod tor;
 pub mod l2_shim;
 
 pub use common::{
-    hex_lower, write_atomic, Agent, AgentError, AgentState, Clock, FixedClock, MemberView,
-    PollerConfig, RevocationPoller, SystemClock, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE,
+    hex_lower, write_atomic, Agent, AgentError, AgentState, Clock, ConfirmedWithdrawals,
+    FixedClock, MemberView, PollerConfig, RevocationPoller, SystemClock, MAX_ISSUERS_PER_POLLER,
+    MAX_MEMBERS_PER_STATE,
 };

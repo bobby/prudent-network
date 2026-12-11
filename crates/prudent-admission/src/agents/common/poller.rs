@@ -45,7 +45,7 @@
 //! (`feedback_no_internal_random`): non-deterministic inputs to
 //! library code are always caller-supplied.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,7 +55,9 @@ use tokio::sync::watch;
 
 use super::clock::Clock;
 use super::{AgentError, AgentState, MemberView, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE};
-use crate::verifier::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+use crate::verifier::status::{
+    CheckedStatusBucket, StatusBucketProvider, StatusCheckError, StatusChecks,
+};
 use crate::verifier::{KnownStatusRef, KnownStatusReferences, VerifiedClaim};
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 
@@ -114,6 +116,15 @@ struct RevocationPollerInner {
 struct RegisteredMember {
     view: MemberView,
     references: KnownStatusReferences,
+}
+
+/// Results from a native poll that can withdraw existing sessions without
+/// publishing an active member list.
+#[derive(Debug, Default)]
+pub struct ConfirmedWithdrawals {
+    pub revoked: HashSet<PubkeyThumbprint>,
+    pub unavailable_buckets: usize,
+    pub invalid_references: usize,
 }
 
 struct Publication {
@@ -356,6 +367,92 @@ impl RevocationPoller {
         Ok(state)
     }
 
+    /// Check registered status references for confirmed revocations. Source
+    /// failure is scoped to the unavailable bucket. A caller may withdraw
+    /// existing use from this outcome but must not treat it as new authority.
+    pub fn confirmed_withdrawals(
+        &self,
+        time: DecisionTime,
+    ) -> Result<ConfirmedWithdrawals, AgentError> {
+        let inner = &*self.inner;
+        let members: Vec<_> = inner
+            .members
+            .lock()
+            .map_err(|_| AgentError::PollerStateUnavailable)?
+            .values()
+            .cloned()
+            .collect();
+        let mut outcome = ConfirmedWithdrawals::default();
+        let mut buckets = HashMap::new();
+
+        for member in &members {
+            for query in member.references.as_slice() {
+                let identity = (
+                    &query.issuer,
+                    query.reference.bucket_url.as_str(),
+                    query.reference.bucket,
+                );
+                let observation = match buckets.entry(identity) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let value = match CheckedStatusBucket::fetch(
+                            inner.provider.as_ref(),
+                            &query.issuer,
+                            &query.reference,
+                            &time,
+                            time.now_ms()?,
+                        ) {
+                            Ok(bucket) => Some(bucket),
+                            Err(StatusCheckError::Time(
+                                error @ DecisionTimeError::Regression { .. },
+                            )) => {
+                                return Err(error.into());
+                            }
+                            Err(_) => {
+                                outcome.unavailable_buckets += 1;
+                                None
+                            }
+                        };
+                        entry.insert(value)
+                    }
+                };
+
+                let Some(bucket) = observation else { continue };
+                match bucket.is_revoked_at(query.reference.bucket_index, &time) {
+                    Ok(true) => {
+                        outcome
+                            .revoked
+                            .insert(member.view.subject_pubkey_thumbprint);
+                    }
+                    Ok(false) => {}
+                    Err(StatusCheckError::Time(error @ DecisionTimeError::Regression { .. })) => {
+                        return Err(error.into());
+                    }
+                    Err(StatusCheckError::Time(DecisionTimeError::Expired { .. })) => {
+                        outcome.unavailable_buckets += 1;
+                        *observation = None;
+                    }
+                    Err(_) => outcome.invalid_references += 1,
+                }
+            }
+        }
+
+        let mut publication = inner
+            .publication
+            .lock()
+            .map_err(|_| AgentError::PollerStateUnavailable)?;
+        let end = time.now_ms()?;
+        if end < publication.now_ms {
+            return Err(DecisionTimeError::Regression {
+                now: end,
+                last: publication.now_ms,
+            }
+            .into());
+        }
+        publication.now_ms = end;
+        Ok(outcome)
+    }
+
     /// Dispatch blocking status/durability I/O off production async workers.
     /// The deterministic lane executes the identical memory policy inline.
     pub async fn tick_async(&self, time: DecisionTime) -> Result<AgentState, AgentError> {
@@ -528,6 +625,39 @@ mod tests {
             .contains(&PubkeyThumbprint([1; 32])));
         // Generation increments monotonically.
         assert!(second.generation > first.generation);
+    }
+
+    #[test]
+    fn confirmed_withdrawals_preserve_denial_across_unavailable_buckets() {
+        let provider = crate::verifier::status::InMemoryStatusProvider::new();
+        provider.insert("https://site.example/status/0.cbor", sample_bucket(&[0]));
+        let clock = Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000));
+        let (poller, watcher) =
+            RevocationPoller::new(Arc::new(provider), PollerConfig::default(), clock.clone());
+
+        poller.register_member(sample_view(1, 0)).unwrap();
+        for member in [2, 3] {
+            let mut unavailable = sample_view(member, 1);
+            unavailable.status_list_ref.bucket_url = "https://site.example/unavailable".into();
+            poller.register_member(unavailable).unwrap();
+        }
+        let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
+        assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
+        assert_eq!(outcome.unavailable_buckets, 1);
+        assert_eq!(outcome.invalid_references, 0);
+        assert_eq!(watcher.borrow().generation, 0);
+
+        assert!(matches!(
+            poller.tick(clock.decision()),
+            Err(AgentError::StatusFetch(_))
+        ));
+        assert_eq!(watcher.borrow().generation, 0);
+
+        poller.register_member(sample_view(4, 1024)).unwrap();
+        let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
+        assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
+        assert_eq!(outcome.unavailable_buckets, 1);
+        assert_eq!(outcome.invalid_references, 1);
     }
 
     #[test]

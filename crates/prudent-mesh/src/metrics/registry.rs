@@ -336,6 +336,8 @@ pub struct MeshMetrics {
     /// Failed daemon status checks, poller registrations or registry reads.
     /// Each error may delay enforcement for one or more active connections.
     revocation_poll_failed: AtomicU64,
+    revocation_poll_unavailable_buckets: AtomicU64,
+    revocation_poll_invalid_references: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
     /// Successful inbound or outbound QUIC handshakes — i.e., a hybrid
@@ -1083,6 +1085,18 @@ impl MeshMetrics {
         self.revocation_poll_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record the scope of a partial native poll failure.
+    pub fn record_revocation_poll_evidence_failures(
+        &self,
+        unavailable_buckets: usize,
+        invalid_references: usize,
+    ) {
+        self.revocation_poll_unavailable_buckets
+            .fetch_add(unavailable_buckets as u64, Ordering::Relaxed);
+        self.revocation_poll_invalid_references
+            .fetch_add(invalid_references as u64, Ordering::Relaxed);
+    }
+
     /// Phase 3F (ADR-0066) sub-batch 3F.3: bump on
     /// `disconnect_peer` calls where no registered
     /// `quinn::Connection` was found for the peer. Sim path bumps
@@ -1451,6 +1465,16 @@ impl MeshMetrics {
     /// Cumulative failures during native status polling or reconciliation.
     pub fn revocation_poll_failed_total(&self) -> u64 {
         self.revocation_poll_failed.load(Ordering::Relaxed)
+    }
+
+    pub fn revocation_poll_unavailable_buckets_total(&self) -> u64 {
+        self.revocation_poll_unavailable_buckets
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn revocation_poll_invalid_references_total(&self) -> u64 {
+        self.revocation_poll_invalid_references
+            .load(Ordering::Relaxed)
     }
     /// Phase 3F (ADR-0066) 3F.3: cumulative `disconnect_peer` calls.
     pub fn aem_peer_disconnected_total(&self) -> u64 {

@@ -216,6 +216,10 @@ impl World {
         self.status(&link.status_list_ref.bucket_url, hop, Some(2));
     }
 
+    pub fn remove_remote_member_status(&self) {
+        self.raw.remove("https://d.example/status/0.cbor").unwrap();
+    }
+
     pub fn revoke_group(&self) {
         self.status(GROUP_URL, 0, Some(7));
     }

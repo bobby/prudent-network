@@ -2629,13 +2629,23 @@ async fn revocation_poll_loop(
                     }
                 }
 
-                match poller.tick_async(time).await {
-                    Ok(state) => {
-                        let active: std::collections::HashSet<_> = state.members.iter()
-                            .map(|view| view.subject_pubkey_thumbprint)
-                            .collect();
+                let worker = poller.clone();
+                match tokio::task::spawn_blocking(move || worker.confirmed_withdrawals(time)).await {
+                    Ok(Ok(outcome)) => {
+                        if outcome.unavailable_buckets > 0 || outcome.invalid_references > 0 {
+                            metrics.inc_revocation_poll_failed();
+                            metrics.record_revocation_poll_evidence_failures(
+                                outcome.unavailable_buckets,
+                                outcome.invalid_references,
+                            );
+                            tracing::warn!(
+                                unavailable_buckets = outcome.unavailable_buckets,
+                                invalid_references = outcome.invalid_references,
+                                "revocation poll completed with unavailable evidence"
+                            );
+                        }
                         for (thumb, (_, conn)) in sessions {
-                            if registered.contains_key(&thumb) && !active.contains(&thumb) {
+                            if outcome.revoked.contains(&thumb) {
                                 peers.with_owner(thumb, &conn, || {
                                     if conn.quinn().close_reason().is_none() {
                                         conn.mark_retired();
@@ -2646,12 +2656,13 @@ async fn revocation_poll_loop(
                             }
                         }
                     }
-                    Err(e) => {
-                        // A failed tick (e.g. an un-fetchable status bucket)
-                        // means NO revocation is applied this cycle — a
-                        // silent-drop path made visible per L28.
+                    Ok(Err(error)) => {
                         metrics.inc_revocation_poll_failed();
-                        tracing::warn!(?e, "revocation poll: tick failed");
+                        tracing::warn!(?error, "revocation poll failed");
+                    }
+                    Err(error) => {
+                        metrics.inc_revocation_poll_failed();
+                        tracing::warn!(?error, "revocation poll worker failed");
                     }
                 }
             }

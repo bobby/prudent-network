@@ -151,7 +151,7 @@ pub trait StatusBucketProvider: Send + Sync {
 /// the poller bounds its registered member count. Never reuse across operations.
 pub(crate) struct StatusChecks<'a> {
     provider: &'a dyn StatusBucketProvider,
-    buckets: HashMap<String, (DidUri, u32, DecompressedBucket)>,
+    buckets: HashMap<String, CheckedStatusBucket>,
     time: DecisionTime,
     valid_until: u64,
     known_refs: Vec<KnownStatusRef>,
@@ -161,6 +161,56 @@ pub(crate) enum StatusCheckError {
     Fetch(StatusError),
     Bucket(StatusListBucketError),
     Time(DecisionTimeError),
+}
+
+/// The decoded bits and immutable identity of one authenticated observation.
+pub(crate) struct CheckedStatusBucket {
+    issuer: DidUri,
+    number: u32,
+    valid_until: u64,
+    bits: DecompressedBucket,
+}
+
+impl CheckedStatusBucket {
+    pub(crate) fn fetch(
+        provider: &dyn StatusBucketProvider,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        time: &DecisionTime,
+        now_ms: u64,
+    ) -> Result<Self, StatusCheckError> {
+        let bucket = provider
+            .fetch(issuer, reference, now_ms)
+            .map_err(|error| match error {
+                StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
+                other => StatusCheckError::Fetch(other),
+            })?;
+        bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
+        bucket
+            .validate_at(time.now_ms().map_err(StatusCheckError::Time)?)
+            .map_err(StatusCheckError::Bucket)?;
+        let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
+        time.check_until(bucket.valid_until)
+            .map_err(StatusCheckError::Time)?;
+        Ok(Self {
+            issuer: bucket.issuer_did,
+            number: bucket.bucket,
+            valid_until: bucket.valid_until,
+            bits,
+        })
+    }
+
+    pub(crate) fn is_revoked_at(
+        &self,
+        index: u32,
+        time: &DecisionTime,
+    ) -> Result<bool, StatusCheckError> {
+        time.check_until(self.valid_until)
+            .map_err(StatusCheckError::Time)?;
+        self.bits
+            .is_revoked(index)
+            .map_err(StatusCheckError::Bucket)
+    }
 }
 
 impl<'a> StatusChecks<'a> {
@@ -223,41 +273,33 @@ impl<'a> StatusChecks<'a> {
             .time
             .check_until(self.valid_until)
             .map_err(StatusCheckError::Time)?;
-        let (bucket_issuer, number, bits) = match self.buckets.entry(reference.bucket_url.clone()) {
+        let bucket = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let bucket = self
-                    .provider
-                    .fetch(issuer, reference, now_ms)
-                    .map_err(|error| match error {
-                        StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
-                        other => StatusCheckError::Fetch(other),
-                    })?;
-                bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
-                bucket
-                    .validate_at(self.time.now_ms().map_err(StatusCheckError::Time)?)
-                    .map_err(StatusCheckError::Bucket)?;
-                let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
-                self.time
-                    .check_until(bucket.valid_until)
-                    .map_err(StatusCheckError::Time)?;
+                let bucket = CheckedStatusBucket::fetch(
+                    self.provider,
+                    issuer,
+                    reference,
+                    &self.time,
+                    now_ms,
+                )?;
                 self.valid_until = self.valid_until.min(bucket.valid_until);
-                entry.insert((bucket.issuer_did, bucket.bucket, bits))
+                entry.insert(bucket)
             }
         };
-        if bucket_issuer != issuer {
+        if &bucket.issuer != issuer {
             return Err(StatusCheckError::Fetch(StatusError::IssuerMismatch {
                 expected: issuer.clone(),
-                actual: bucket_issuer.clone(),
+                actual: bucket.issuer.clone(),
             }));
         }
-        if *number != reference.bucket {
+        if bucket.number != reference.bucket {
             return Err(StatusCheckError::Fetch(StatusError::BucketMismatch {
                 expected: reference.bucket,
-                actual: *number,
+                actual: bucket.number,
             }));
         }
-        Ok(bits)
+        Ok(&bucket.bits)
     }
 }
 
