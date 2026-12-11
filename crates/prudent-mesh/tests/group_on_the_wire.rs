@@ -240,6 +240,13 @@ async fn group_forms_delivers_and_evicts_over_quic() {
     assert_eq!(delivered.group_id, GID);
     assert_eq!(delivered.sender, alice_thumb, "L15 sender identity");
     assert_eq!(delivered.payload, b"situational awareness");
+    // A successful try_send can wake this receiver before the group task
+    // increments its outcome counter. Await that separate publication too.
+    let bob_metrics = Arc::clone(&bob.metrics);
+    wait_until("bob records the delivered payload", || {
+        bob_metrics.group_payload_delivered_total() == 1
+    })
+    .await;
     assert_eq!(bob.metrics.group_payload_delivered_total(), 1);
 
     // --- 3. eviction: remove bob, prove FS/PCS on the wire ---
