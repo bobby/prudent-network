@@ -117,8 +117,7 @@ impl fmt::Display for ThumbprintError {
     }
 }
 
-#[cfg(feature = "std")]
-impl std::error::Error for ThumbprintError {}
+impl core::error::Error for ThumbprintError {}
 
 /// Tag for which pubkey slot mismatched length.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

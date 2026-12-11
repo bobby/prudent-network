@@ -32,6 +32,7 @@ pub enum CosePurpose {
     L2GroupEpoch,
     L2PairwiseInit,
     L2PairwiseResponse,
+    TlsKeyDelegation,
 }
 impl CosePurpose {
     pub const fn label(self) -> &'static [u8] {
@@ -59,6 +60,7 @@ impl CosePurpose {
             Self::L2GroupEpoch => b"l2-group-epoch",
             Self::L2PairwiseInit => b"l2-pairwise-init",
             Self::L2PairwiseResponse => b"l2-pairwise-response",
+            Self::TlsKeyDelegation => b"tls-key-delegation",
         }
     }
 }

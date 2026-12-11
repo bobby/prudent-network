@@ -194,7 +194,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 |--------|-----------|------|
 | 0-RTT replay | RFC 9001 anti-replay semantics; application-layer idempotency required for 0-RTT data | MESH_ROUTING §4 |
 | Hybrid KEX downgrade | TLS allocation `0x11EC` (X25519MLKEM768) is the *only* accepted group; classical-only groups rejected | PROTOCOLS §3.2, MESH_ROUTING §4.1 |
-| Hybrid signature downgrade | Verifier MUST require both Ed25519 + ML-DSA-44 signatures; single-sig rejected at type level (L4) | PROTOCOLS §3.1 |
+| Hybrid identity/control signature downgrade | COSE verification requires both Ed25519 + ML-DSA-44 legs (L4). The current separate TLS live proof is delegated Ed25519, not active PQ authentication (#65). ADR-0108's COSE successor contract does not upgrade a connection until the following runtime migration adopts standard ML-DSA live proofs. | PROTOCOLS §3.1, MESH_ROUTING §4.1 |
 | Connection migration spoofing | QUIC path validation per RFC 9000 §8 | MESH_ROUTING §4.2 |
 | Self-signed cert / address binding bypass | Subject CN MUST equal the IPv6 address derived from the cert's hybrid public key per MESH_ROUTING §2.1 | MESH_ROUTING §4.1 |
 

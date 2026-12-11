@@ -50,6 +50,14 @@
 
 use crate::codec::domain_separated_digest;
 
+// ADR-0108's successor contract. The raw helper below is removed with the
+// immediately following runtime migration; it is still used by today's TLS.
+mod delegation;
+pub use delegation::{
+    TlsDelegationError, TlsKeyDelegation, MAX_TLS_DELEGATION_ENVELOPE_BYTES,
+    MAX_TLS_DELEGATION_PAYLOAD_BYTES, MAX_TLS_UNIX_SECONDS, TLS_MLDSA44_SIGNATURE_SCHEME,
+};
+
 /// Domain tag for the hybrid TLS-cert delegation signing input.
 ///
 /// This is the project-wide L25 tag for binding a dedicated TLS

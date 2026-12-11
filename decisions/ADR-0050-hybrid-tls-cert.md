@@ -1,6 +1,13 @@
 # ADR-0050 — Hybrid Ed25519+ML-DSA-44 self-signed end-entity cert + verifier (Phase 2C.3)
 
 **Status:** Accepted
+**Correction and staged successor:** ADR-0108 specifies standard ML-DSA live
+authentication and COSE key delegation. The current dedicated Ed25519
+CertificateVerify remains a classical live proof; a hybrid delegation does not
+make it PQ authentication. An attacker holding that delegated secret can reuse
+an existing valid certificate without forging its delegation. The core successor
+contract is implemented before the separate runtime migration; this ADR is
+marked superseded when that migration removes its old runtime path (#65/#79).
 **Date:** 2026-05-22
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0049 (TLS 1.3 hybrid KEX config), ADR-0047 (Yggdrasil-class IP overlay), ADR-0039 (`prudent_core::address`), ADR-0040 (project-wide L25 tag-and-length-prefix pin), `MESH_ROUTING.md §4.1` (inter-peer TLS); lessons **L4** (hybrid is mandatory — single-sig stripping rejected at the type system), **L7** (size caps), **L11** (discriminated outcomes), **L15** (cross-protocol identity binding), **L25** (domain separation on signing inputs — no structural-separation exceptions), **L26** (no internal non-determinism), **L27** (negative invariants in tests)

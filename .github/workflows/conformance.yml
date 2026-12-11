@@ -30,6 +30,9 @@ on:
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
       - "spec/cddl/local/**"
+      - "spec/cddl/tls/**"
+      - "spec/vectors/tls-delegation/**"
+      - "dev/check-tls-delegation-cddl.py"
       - "spec/local/**"
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
@@ -67,6 +70,9 @@ on:
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
       - "spec/cddl/local/**"
+      - "spec/cddl/tls/**"
+      - "spec/vectors/tls-delegation/**"
+      - "dev/check-tls-delegation-cddl.py"
       - "spec/local/**"
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
@@ -168,6 +174,11 @@ jobs:
           cargo run -p prudent-core --example gen-status-vectors
           cargo run -p prudent-core --example gen-credential-vectors
           cargo run -p prudent-core --example gen-reaffirmation-vectors
+      - name: Bounded TLS-key delegation contract and independent CDDL
+        run: |
+          cargo test -p prudent-conformance --test tls_delegation_vectors
+          cargo run -p prudent-core --example gen-tls-delegation-vectors
+          python3 dev/check-tls-delegation-cddl.py
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0108](ADR-0108-tls-key-delegation-and-live-pq-authentication.md) | Bounded COSE TLS-key delegation; staged standard ML-DSA live-authentication migration | Accepted; staged | 2026-12-11 |
 | [0106](ADR-0106-cached-authority-revocation.md) | Bounded retained-status snapshots before final membership/RAC verification; preserve original authority and async I/O boundaries | Accepted | 2026-12-11 |
 | [0105](ADR-0105-revocable-capability-deltas.md) | Mandatory signed Capability Delta revocation references, status checks and captured freshness ceilings | Accepted | 2026-12-11 |
 | [0104](ADR-0104-consumer-enforcement-evidence.md) | Consumer-specific enforcement contracts and complete, explicitly observation-only testbed measurement | Accepted | 2026-12-11 |
