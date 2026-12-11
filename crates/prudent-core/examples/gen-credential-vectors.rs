@@ -93,6 +93,7 @@ fn main() {
     write_negative_x_site_tcs(negative_dir);
     write_negative_federation_groups(negative_dir);
     write_missing_bucket_references(positive_dir, negative_dir);
+    write_legacy_delta(positive_dir, negative_dir);
 
     println!("\nGenerated credential conformance vectors under spec/vectors/credentials/");
 }
@@ -545,6 +546,12 @@ fn write_positive_capability_deltas(dir: &Path) {
             valid_from,
             valid_until: valid_from + 30 * ONE_DAY_MS,
             issuer: issuer_a.clone(),
+            status_list_ref: StatusListRef::new(
+                "https://site-a.example/delta-status/0.cbor",
+                0,
+                i as u32,
+            )
+            .unwrap(),
         };
         let payload = delta.encode_payload();
 
@@ -937,6 +944,11 @@ fn write_missing_bucket_references(positive: &Path, negative: &Path) {
             "missing-bucket-fg-001.cbor",
             CosePurpose::FederationGroup,
         ),
+        (
+            "capability-delta-001.cbor",
+            "missing-bucket-delta-001.cbor",
+            CosePurpose::CapabilityDelta,
+        ),
     ] {
         let envelope = HybridEnvelope44::decode(&fs::read(positive.join(input)).unwrap()).unwrap();
         let payload = decode_with_limit(&envelope.payload, 64 * 1024).unwrap();
@@ -970,4 +982,35 @@ fn write_missing_bucket_references(positive: &Path, negative: &Path) {
         .unwrap();
         write_bytes(negative, output, &signed.encode().unwrap());
     }
+}
+
+fn write_legacy_delta(positive: &Path, negative: &Path) {
+    use dcbor::{CBORCase, Map, CBOR};
+    use prudent_core::codec::cose::HybridEnvelope44;
+    let current =
+        HybridEnvelope44::decode(&fs::read(positive.join("capability-delta-001.cbor")).unwrap())
+            .unwrap();
+    let value = prudent_core::codec::cbor::decode_with_limit(&current.payload, 64 * 1024).unwrap();
+    let CBORCase::Map(map) = value.as_case() else {
+        unreachable!()
+    };
+    let mut legacy = Map::new();
+    for (key, value) in map.iter() {
+        if !matches!(key.as_case(), CBORCase::Text(s) if s == "status_list_ref") {
+            legacy.insert(key.clone(), value.clone());
+        }
+    }
+    let (_, signer) = derive_keyset_from_seed(SEED_ISSUER_A);
+    let signed = HybridEnvelope44::sign(
+        CBOR::from(legacy).to_cbor_data(),
+        prudent_core::codec::CosePurpose::CapabilityDelta,
+        &signer.ed25519,
+        &signer.mldsa,
+    )
+    .unwrap();
+    write_bytes(
+        negative,
+        "missing-status-ref-delta-001.cbor",
+        &signed.encode().unwrap(),
+    );
 }

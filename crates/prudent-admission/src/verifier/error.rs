@@ -240,6 +240,21 @@ pub enum VerifierError {
     #[error("capability delta {delta_id:?} signature failed to verify")]
     DeltaSignature { delta_id: [u8; 16] },
 
+    #[error("capability delta {delta_id:?} status rejected: {source}")]
+    DeltaStatusFetch {
+        delta_id: [u8; 16],
+        #[source]
+        source: StatusError,
+    },
+    #[error("capability delta {delta_id:?} status bitstring rejected: {source}")]
+    DeltaStatusBucket {
+        delta_id: [u8; 16],
+        #[source]
+        source: StatusListBucketError,
+    },
+    #[error("capability delta {delta_id:?} is revoked")]
+    DeltaRevoked { delta_id: [u8; 16] },
+
     // --- Phase 1B.0 Federation Group ---------------------------------
     /// A presented Federation Group envelope did not decode.
     #[error("federation group envelope did not decode: {0}")]

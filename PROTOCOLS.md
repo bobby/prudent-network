@@ -89,6 +89,10 @@ work, half-open captured authority/freshness deadlines, and final time checks
 before publishing success. Future checkpoint/snapshot observations and deadline
 overflow fail closed. This local API discipline neither authenticates a clock
 nor supplies uncertainty/restore policy; it introduces no new wire format.
+ADR-0105 requires a signed revocation reference on every Capability Delta and
+checks its own status before composition. Delta status freshness bounds the same
+authority ceiling as VC/TC/Group status; old Delta claims without the reference
+are rejected. COSE purpose, algorithms and signing structures remain unchanged.
 
 The content type describes an opaque payload (CBOR or canonical JSON, as the
 artifact contract requires). The expected application purpose is authenticated

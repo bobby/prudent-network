@@ -625,7 +625,7 @@ impl Verifier {
             &evidence.active_deltas,
             &claim,
             &issuer_pubkeys,
-            now_ms,
+            &mut statuses,
             &time,
             &mut authority_valid_until,
         )?;
@@ -887,10 +887,11 @@ impl Verifier {
         envelopes: &[LoggedEnvelope44],
         base: &MemberVC,
         issuer_pubkeys: &KeySetBytes,
-        now_ms: u64,
+        statuses: &mut StatusChecks<'_>,
         time: &DecisionTime,
         deadline: &mut u64,
     ) -> Result<Vec<CapabilityDelta>, VerifierError> {
+        let now_ms = time.now_ms()?;
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
             let logged = LoggedEnvelope44::decode(&env.encode()?)?;
@@ -922,6 +923,21 @@ impl Verifier {
                 .map_err(|_| VerifierError::DeltaSignature {
                     delta_id: delta.delta_id,
                 })?;
+            let delta_id = delta.delta_id;
+            let revoked = statuses
+                .is_revoked(&delta.issuer, &delta.status_list_ref)
+                .map_err(|error| match error {
+                    StatusCheckError::Time(source) => VerifierError::DecisionTime(source),
+                    StatusCheckError::Fetch(source) => {
+                        VerifierError::DeltaStatusFetch { delta_id, source }
+                    }
+                    StatusCheckError::Bucket(source) => {
+                        VerifierError::DeltaStatusBucket { delta_id, source }
+                    }
+                })?;
+            if revoked {
+                return Err(VerifierError::DeltaRevoked { delta_id });
+            }
             *deadline = (*deadline).min(self.verify_receipt(
                 &logged,
                 CosePurpose::CapabilityDelta,

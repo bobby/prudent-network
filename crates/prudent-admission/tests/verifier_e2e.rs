@@ -1222,6 +1222,15 @@ fn build_capability_delta(
         valid_from,
         valid_until,
         issuer: issuer.did.clone(),
+        status_list_ref: StatusListRef::new(
+            format!(
+                "https://{}/status/0.cbor",
+                issuer.did.as_str().strip_prefix("did:web:").unwrap()
+            ),
+            0,
+            63,
+        )
+        .unwrap(),
     };
     let payload = delta.encode_payload();
 

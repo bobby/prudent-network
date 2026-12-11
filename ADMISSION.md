@@ -1023,7 +1023,22 @@ Capabilities are strings; the v1 starter set is registered in `spec/registry/cap
 
 **Composability.** A VC's capabilities are a flat list; the verifier matches the requested operation against the list. Hierarchical scope semantics (e.g., `admin` implies `admin.site` implies `mesh.peer`) are NOT defined at the protocol layer — verifiers MAY implement local expansion rules, but on-the-wire scopes are literal.
 
-**Scope updates without re-issuance.** A Site MAY issue a **Capability Delta Credential** that augments or restricts an existing VC's scope. The Delta references the original VC ID, names the change, and is itself a VC with normal validity and revocation semantics. Verifiers union the original VC's scope with active Deltas before evaluating.
+**Scope updates without re-issuance.** A Site MAY issue a **Capability Delta
+Credential** that augments or restricts an existing VC's scope. The Delta
+references the original VC ID, names the change, and has normal validity and
+revocation semantics. Its signed claim MUST carry a bounded `status_list_ref`
+with canonical bucket URL, explicit bucket number and selected index (ADR-0105;
+`spec/cddl/credentials/capability-delta.cddl`). A verifier MUST check every
+presented Delta's authenticated issuer/reference, revocation bit, signed
+freshness and retained rollback state before applying it. Missing, foreign,
+expired or revoked status rejects the decision; no optional or implicit
+reference and no silent dropping of failed Deltas is permitted. Consumed Delta
+status expiry also bounds membership and RAC authority.
+
+Composition remains `(base ∪ added) \\ removed` in Delta validity order, followed
+by the chain-tail authority ceiling and finally the Federation Group ceiling.
+This does not discover omitted restrictive Deltas: an authoritative complete
+Delta feed and operation-specific policy remain #14/#63/#72 requirements.
 
 ## 12. Wire formats and conformance
 
