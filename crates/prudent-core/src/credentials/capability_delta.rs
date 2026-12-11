@@ -2,18 +2,19 @@
 //!
 //! Augments or restricts an existing VC's scope without re-issuance.
 //! Verifiers union the original VC's scope with active deltas before
-//! evaluating. ADMISSION.md leaves the wire-format under-specified;
-//! the shape here follows the credential pattern with delta-specific
-//! `added_capabilities` / `removed_capabilities` fields.
+//! evaluating. ADR-0105 requires a signed status reference so a presented
+//! Delta can be individually revoked before its original expiry.
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
+use super::member_vc::decode_status_list_ref;
 use dcbor::{Map, CBOR};
 
 use super::{
     extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
-    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, MAX_DID_URI_LEN,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, StatusListRef,
+    MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -38,6 +39,8 @@ pub struct CapabilityDelta {
     pub valid_until: u64,
     /// Issuing Site's DID.
     pub issuer: DidUri,
+    /// Issuer-bound revocation evidence for this Delta, independent of the base VC.
+    pub status_list_ref: StatusListRef,
 }
 
 impl CapabilityDelta {
@@ -68,6 +71,7 @@ impl CapabilityDelta {
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
+        let status_list_ref = decode_status_list_ref(&map)?;
 
         let claim = Self {
             delta_id,
@@ -77,6 +81,7 @@ impl CapabilityDelta {
             valid_from,
             valid_until,
             issuer,
+            status_list_ref,
         };
         if claim.encode_payload() != payload {
             return Err(CredentialError::WrongField {
@@ -103,6 +108,7 @@ impl CapabilityDelta {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
         map.insert("issuer", self.issuer.as_str().to_string());
+        map.insert("status_list_ref", self.status_list_ref.to_map());
 
         map
     }
@@ -176,6 +182,7 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 30 * 24 * 60 * 60 * 1000,
             issuer: DidUri::new("did:web:site.example").unwrap(),
+            status_list_ref: StatusListRef::new("https://site.example/delta-status", 0, 3).unwrap(),
         }
     }
 
@@ -185,6 +192,41 @@ mod tests {
         let bytes = d.encode_payload();
         let decoded = CapabilityDelta::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, d);
+    }
+
+    #[test]
+    fn status_reference_is_mandatory_bounded_and_strict() {
+        let sample = sample_delta();
+        let mut legacy = Map::new();
+        for (key, value) in sample.to_map().iter() {
+            if !matches!(key.as_case(), dcbor::CBORCase::Text(s) if s == "status_list_ref") {
+                legacy.insert(key.clone(), value.clone());
+            }
+        }
+        assert!(matches!(
+            CapabilityDelta::decode_payload(&CBOR::from(legacy).to_cbor_data()),
+            Err(CredentialError::MissingField("status_list_ref"))
+        ));
+        let mut oversized = sample.clone();
+        oversized.status_list_ref.bucket_url = "x".repeat(super::super::MAX_BUCKET_URL_LEN + 1);
+        assert!(matches!(
+            CapabilityDelta::decode_payload(&oversized.encode_payload()),
+            Err(CredentialError::StringTooLong {
+                field: "bucket_url",
+                ..
+            })
+        ));
+        for field in ["bucket", "bucket_index"] {
+            let mut reference = Map::new();
+            for (key, value) in sample.status_list_ref.to_map().iter() {
+                if !matches!(key.as_case(), dcbor::CBORCase::Text(s) if s == field) {
+                    reference.insert(key.clone(), value.clone());
+                }
+            }
+            let mut map = sample.to_map();
+            map.insert("status_list_ref", reference);
+            assert!(CapabilityDelta::decode_payload(&CBOR::from(map).to_cbor_data()).is_err());
+        }
     }
 
     fn delta_with(valid_from: u64, added: &[&str], removed: &[&str]) -> CapabilityDelta {

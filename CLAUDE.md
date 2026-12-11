@@ -49,6 +49,13 @@ RAC stores recheck time inside atomic redemption. Poll publication serializes
 generation/time/set accounting and retains the latest state without receivers.
 These checks do not supply authenticated time/uncertainty or session renewal.
 
+**Capability Delta revocation (ADR-0105):** the signed Delta claim requires its
+own `status_list_ref`. The verifier checks it through the same bound/fresh/history
+status boundary as VC/TC/Group evidence before applying scope changes; failed
+status rejects the whole presented evidence and caps authority by its expiry.
+There is no legacy missing-reference shape. Complete discovery of restrictive
+Deltas and cached-RAC known-local-revocation overrides remain separate gates.
+
 ## Document Map
 
 | File | Role | Read when… |

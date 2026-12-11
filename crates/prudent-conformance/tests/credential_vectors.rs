@@ -352,6 +352,10 @@ fn signed_legacy_status_references_without_a_bucket_number_are_rejected() {
             "credentials/negative/missing-bucket-fg-001.cbor",
             CosePurpose::FederationGroup,
         ),
+        (
+            "credentials/negative/missing-bucket-delta-001.cbor",
+            CosePurpose::CapabilityDelta,
+        ),
     ] {
         let env = assert_envelope_roundtrip_hybrid44(path);
         let keys: prudent_core::identity::KeySetBytes = (&issuer).into();
@@ -361,8 +365,25 @@ fn signed_legacy_status_references_without_a_bucket_number_are_rejected() {
             CosePurpose::MemberVc => MemberVC::decode_payload(&env.payload).is_err(),
             CosePurpose::XSiteTrust => XSiteTC::decode_payload(&env.payload).is_err(),
             CosePurpose::FederationGroup => FederationGroup::decode_payload(&env.payload).is_err(),
+            CosePurpose::CapabilityDelta => CapabilityDelta::decode_payload(&env.payload).is_err(),
             _ => unreachable!(),
         };
         assert!(rejected, "legacy reference accepted: {path}");
     }
+}
+
+#[test]
+fn signed_legacy_delta_cannot_omit_its_revocation_reference() {
+    use prudent_core::codec::CosePurpose;
+    let env = assert_envelope_roundtrip_hybrid44(
+        "credentials/negative/missing-status-ref-delta-001.cbor",
+    );
+    let (issuer, _) = derive_keyset_from_seed(SEED_ISSUER_A);
+    let keys: prudent_core::identity::KeySetBytes = (&issuer).into();
+    env.verify_bytes(CosePurpose::CapabilityDelta, &keys.ed25519, &keys.mldsa)
+        .expect("legacy fixture has a valid issuer hybrid signature");
+    assert!(matches!(
+        CapabilityDelta::decode_from_envelope(&env),
+        Err(CredentialError::MissingField("status_list_ref"))
+    ));
 }

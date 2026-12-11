@@ -262,6 +262,8 @@ fn every_consumed_credential_authority_must_still_cover_the_finished_decision() 
                 valid_from: NOW - 1,
                 valid_until: deadline,
                 issuer: w.vc.issuer.clone(),
+                status_list_ref: StatusListRef::new(w.vc.status_list_ref.bucket_url.clone(), 0, 11)
+                    .unwrap(),
             }),
             _ => unreachable!(),
         }

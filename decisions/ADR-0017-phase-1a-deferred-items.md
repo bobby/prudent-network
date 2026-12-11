@@ -3,6 +3,10 @@
 **Group admission semantics: Superseded by [ADR-0096](ADR-0096-revocable-federation-path-authorization.md).** Presented groups require explicit validity, status and transparency validation; multi-hop paths require an anchor-issued group covering every path Site. Historical silent-skip behavior is removed. Presented scope ceilings are not a global mandatory group policy.
 
 **Status:** Accepted
+
+**Partially superseded by ADR-0105:** presented Capability Deltas require their
+own status/freshness/history checks before scope composition. Signature and
+validity checks alone do not establish that a Delta remains unrevoked.
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0011 (`prudent_core::credentials::{CapabilityDelta, FederationGroup}` wire types, Phase 1A.1), ADR-0012 (status list + `Ed25519Envelope`-wrapped buckets, Phase 1A.2), ADR-0016 (verifier state machine — this ADR closes the four "follow-up items" the verifier ADR enumerated); ADMISSION.md §5.2 (Federation Group + chain discovery), §11 (Capability scope registry + Delta semantics); lessons **L7** (size caps), **L8** (capability subset discipline), **L11** (discriminated error variants)

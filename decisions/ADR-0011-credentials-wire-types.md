@@ -7,6 +7,9 @@
 **COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.
 
 **Status:** Accepted
+
+**Partially superseded by ADR-0105:** Capability Delta claims now require their
+own signed `status_list_ref`; the earlier missing-reference shape is rejected.
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0005 (codec::cose hybrid envelope), ADR-0010 (prudent-admission crate scaffold); ADMISSION.md §3.2 (Member VC), §5.1 (X-Site TC), §7.1 (RAC), §11 (Capability scope registry), §5.2 (Federation Group); ROADMAP §5.1 (Phase 1A deliverables); lessons **L4** (hybrid envelope two-entry), **L7** (size caps at decode time), **L8** (chain ⊆ parent capability), **L11** (silent failures visible), **L15** (cross-protocol identity binding)

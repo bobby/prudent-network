@@ -207,6 +207,12 @@ fn each_signed_authority_expiry_caps_challenge_and_issued_rac() {
                 delta_id: [0x77; 16],
                 vc_id_ref: world.vc.vc_id,
                 issuer: world.vc.issuer.clone(),
+                status_list_ref: prudent_core::credentials::StatusListRef::new(
+                    world.vc.status_list_ref.bucket_url.clone(),
+                    0,
+                    11,
+                )
+                .unwrap(),
                 added_capabilities: ScopeSet::new(),
                 removed_capabilities: ScopeSet::new(),
                 valid_from: NOW - 1,

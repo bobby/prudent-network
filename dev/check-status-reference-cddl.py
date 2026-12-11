@@ -34,6 +34,7 @@ def main():
         ("member-vc", "member_vc_claim", "member", 10),
         ("x-site-tc", "x_site_tc_claim", "xsite", 10),
         ("federation-group", "federation_group_claim", "fg", 5),
+        ("capability-delta", "capability_delta_claim", "delta", 5),
     ]
     accepted = rejected = 0
     with tempfile.TemporaryDirectory(prefix="prudent-reference-cddl-") as temp:
@@ -46,6 +47,8 @@ def main():
                 raise SystemExit(f"unexpected positive {prefix} count: {len(positive)}")
             cases = [(p, True) for p in positive]
             cases.append((corpus / f"negative/missing-bucket-{short}-001.cbor", False))
+            if prefix == "capability-delta":
+                cases.append((corpus / "negative/missing-status-ref-delta-001.cbor", False))
             counts = check_cases(command, root, schema, cases)
             accepted += counts[0]
             rejected += counts[1]
@@ -62,9 +65,9 @@ def main():
         counts = check_cases(command, root, schema, cases)
         accepted += counts[0]
         rejected += counts[1]
-    if (accepted, rejected) != (32, 9):
+    if (accepted, rejected) != (37, 11):
         raise SystemExit(f"unexpected corpus counts: {accepted}, {rejected}")
-    print("Status reference CDDL: 32 shape-valid signed claims/buckets accepted; 9 invalid reference/bucket shapes rejected (lifetime/transition semantics checked separately)")
+    print("Status reference CDDL: 37 shape-valid signed claims/buckets accepted; 11 invalid reference/bucket shapes rejected (lifetime/transition semantics checked separately)")
 
 
 if __name__ == "__main__":
