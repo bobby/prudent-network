@@ -86,6 +86,18 @@ async fn next_event(
         .expect("mailbox sender still alive")
 }
 
+// PeerUp is published before the connection counter (runtime::post_connect).
+// Wait for that separate observation; the exact-count assertions still follow.
+async fn wait_for_connected_metric(metrics: &MeshMetrics) {
+    timeout(Duration::from_secs(3), async {
+        while metrics.production_peer_connected_total() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("connection metric is published after PeerUp");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
     let daemon_a = build_endpoint([0x91; 32], [0x92; 32]);
@@ -170,9 +182,11 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
             .production_bootstrap_connect_failures_total(),
         0
     );
+    wait_for_connected_metric(&daemon_b.metrics).await;
     assert_eq!(daemon_b.metrics.production_peer_connected_total(), 1);
 
     // Daemon-A's accept side reflects one peer connected.
+    wait_for_connected_metric(&daemon_a.metrics).await;
     assert_eq!(daemon_a.metrics.production_peer_connected_total(), 1);
 
     // Shut both down.
@@ -387,10 +401,8 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         other => panic!("daemon-B expected PeerUp, got {other:?}"),
     }
 
-    // Counters: 2 attempts (one per address) and at least 1 failure
-    // (the first, unreachable attempt). Could also be 2 failures
-    // depending on timing — what matters is that the connection
-    // succeeded despite the first failing.
+    // Counters: 2 attempts (one per address) and exactly 1 failure
+    // (the first, unreachable attempt), followed by one successful fallback.
     let attempts = daemon_b
         .metrics
         .production_bootstrap_connect_attempts_total();
@@ -399,6 +411,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         .production_bootstrap_connect_failures_total();
     assert_eq!(attempts, 2, "two address attempts: unreachable + real");
     assert_eq!(failures, 1, "first attempt failed (timeout/refused)");
+    wait_for_connected_metric(&daemon_b.metrics).await;
     assert_eq!(daemon_b.metrics.production_peer_connected_total(), 1);
 
     let _ = a_shutdown_tx.send(());
