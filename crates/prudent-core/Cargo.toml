@@ -114,3 +114,7 @@ workspace = true
 [[example]]
 name = "gen-keyfile-witness"
 required-features = ["std", "crypto"]
+
+[[example]]
+name = "gen-status-vectors"
+required-features = ["crypto", "std"]

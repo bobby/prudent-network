@@ -85,6 +85,7 @@ fn gzip_bits(size: u32, revoked: &[u32]) -> Vec<u8> {
 fn make_bucket(issuer_did: &DidUri, revoked: &[u32]) -> StatusListBucket {
     StatusListBucket {
         bucket: 0,
+        bucket_url: BUCKET_URL.to_string(),
         issuer_did: issuer_did.clone(),
         size: 1024,
         frozen: false,
@@ -114,7 +115,7 @@ fn mint_member_vc(
         capabilities,
         valid_from: VC_VALID_FROM,
         valid_until: VC_VALID_UNTIL,
-        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
+        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), 0, bucket_index)
             .expect("URL within cap"),
     };
     let payload = vc.encode_payload();

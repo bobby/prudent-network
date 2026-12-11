@@ -205,7 +205,7 @@ mod tests {
                 .unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 7)
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 0, 7)
                 .unwrap(),
         }
     }
@@ -343,7 +343,7 @@ mod tests {
             unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 8)
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 0, 8)
                 .unwrap(),
         };
         let issued = build_federation_group(input, &secrets).expect("admin-as-member is legal");

@@ -68,6 +68,7 @@ pub fn member_view(tag: u8, caps: &[&str]) -> MemberView {
         valid_until: 1_900_000_000_000,
         status_list_ref: StatusListRef::new(
             "https://prudent-interop.example/status/0.cbor",
+            0,
             tag as u32,
         )
         .unwrap(),

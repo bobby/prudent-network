@@ -15,7 +15,7 @@ use prudent_core::reaffirmation::{
 
 use super::error::RacError;
 use super::store::{CachedChallenge, ChallengeStore};
-use crate::verifier::status::StatusBucketProvider;
+use crate::verifier::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 
 /// Member-key store entry. The RAC server looks these up by `vc_id`
 /// at Message 1 to find the member's Ed25519 signing pubkey + the
@@ -183,9 +183,14 @@ impl RacServer {
         }
         // VC liveness check (optional).
         if let Some(provider) = &self.status_provider {
-            let bucket = provider.fetch(&entry.status_list_ref.bucket_url)?;
-            let decompressed = bucket.decompress()?;
-            if decompressed.is_revoked(entry.status_list_ref.bucket_index)? {
+            let mut statuses = StatusChecks::new(provider.as_ref());
+            let revoked = statuses
+                .is_revoked(&self.site_did, &entry.status_list_ref)
+                .map_err(|error| match error {
+                    StatusCheckError::Fetch(error) => RacError::StatusFetch(error),
+                    StatusCheckError::Bucket(error) => RacError::StatusBucket(error),
+                })?;
+            if revoked {
                 return Err(RacError::VcRevoked);
             }
         }

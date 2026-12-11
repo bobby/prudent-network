@@ -20,7 +20,7 @@
 //! # Common types
 //!
 //! Every credential carries some subset of [`DidUri`] (issuer/subject),
-//! [`StatusListRef`] (`(bucket_url, bucket_index)` per §3.3), and
+//! [`StatusListRef`] (`(bucket_url, bucket, bucket_index)` per §3.3), and
 //! detached transparency evidence in `crate::transparency` (§3.4). Shared types live
 //! at the module root so each credential file stays focused on its
 //! credential-specific fields.
@@ -142,27 +142,43 @@ impl core::fmt::Display for DidUri {
 
 // --- StatusListRef -----------------------------------------------------
 
-/// `(bucket_url, bucket_index)` pointer into a status list bucket per
+/// `(bucket_url, bucket, bucket_index)` pointer into a status list bucket per
 /// `ADMISSION.md §3.3`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StatusListRef {
     /// URL of the bucket file (e.g., `https://site.example/status/0.cbor`).
     pub bucket_url: String,
-    /// Bit index inside the bucket.
+    /// Authenticated expected bucket number, independent of URL spelling.
+    pub bucket: u32,
+    /// Bit index inside the selected bucket.
     pub bucket_index: u32,
 }
 
 impl StatusListRef {
     /// Construct + validate URL length (L7).
-    pub fn new(bucket_url: impl Into<String>, bucket_index: u32) -> Result<Self, CredentialError> {
+    pub fn new(
+        bucket_url: impl Into<String>,
+        bucket: u32,
+        bucket_index: u32,
+    ) -> Result<Self, CredentialError> {
         let bucket_url = bucket_url.into();
         if bucket_url.len() > MAX_BUCKET_URL_LEN {
             return Err(CredentialError::BucketUrlTooLong(bucket_url.len()));
         }
         Ok(Self {
             bucket_url,
+            bucket,
             bucket_index,
         })
+    }
+
+    /// Canonical shared representation used by every credential kind.
+    pub(crate) fn to_map(&self) -> Map {
+        let mut map = Map::new();
+        map.insert("bucket_url", self.bucket_url.clone());
+        map.insert("bucket", self.bucket as u64);
+        map.insert("bucket_index", self.bucket_index as u64);
+        map
     }
 }
 
@@ -470,4 +486,42 @@ pub(crate) fn extract_scope_set(map: &Map, key: &'static str) -> Result<ScopeSet
 /// Render a scope set as a `Vec<String>` for CBOR encoding.
 pub(crate) fn scope_set_strings(set: &ScopeSet) -> Vec<String> {
     set.as_slice().iter().map(|s| s.as_string()).collect()
+}
+
+#[cfg(test)]
+mod status_reference_tests {
+    use super::*;
+    fn decode(reference: Map) -> Result<StatusListRef, CredentialError> {
+        let mut outer = Map::new();
+        outer.insert("status_list_ref", reference);
+        member_vc::decode_status_list_ref(&outer)
+    }
+    #[test]
+    fn status_reference_requires_a_number_independent_of_the_locator() {
+        let reference =
+            StatusListRef::new("https://site.example/opaque-resource", u32::MAX, u32::MAX).unwrap();
+        assert_eq!(decode(reference.to_map()).unwrap(), reference);
+        let mut legacy = Map::new();
+        legacy.insert("bucket_url", "https://site.example/status/0.cbor");
+        legacy.insert("bucket_index", 0u64);
+        assert!(decode(legacy).is_err());
+    }
+    #[test]
+    fn status_reference_rejects_unknown_fields_and_non_u32_numbers() {
+        for value in [
+            CBOR::from(u64::from(u32::MAX) + 1),
+            CBOR::from(true),
+            CBOR::from("0"),
+        ] {
+            let mut m = StatusListRef::new("u", 0, 0).unwrap().to_map();
+            m.insert("bucket", value);
+            assert!(decode(m).is_err());
+        }
+        let mut extra = StatusListRef::new("u", 0, 0).unwrap().to_map();
+        extra.insert("unknown", 0u64);
+        assert!(decode(extra).is_err());
+        let mut big = StatusListRef::new("u", 0, 0).unwrap().to_map();
+        big.insert("bucket_url", "x".repeat(MAX_BUCKET_URL_LEN + 1));
+        assert!(decode(big).is_err());
+    }
 }

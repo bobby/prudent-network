@@ -92,7 +92,7 @@ A Member VC carries:
 | `capabilities` | Scope[] | Capability scopes per §11 |
 | `valid_from` | epoch ms | Issuance time |
 | `valid_until` | epoch ms | Expiry (typically issuance + 1 year) |
-| `status_list_ref` | StatusListRef | `(bucket_url, bucket_index)` tuple per §3.3 |
+| `status_list_ref` | StatusListRef | `(bucket_url, bucket, bucket_index)` reference per §3.3 |
 
 The whole VC is COSE_Sign with the hybrid issuer signature per §4.1.
 
@@ -109,18 +109,36 @@ A single Bitstring Status List has practical limits (the spec recommends ~131,07
 - Frozen buckets are immutable in size (the index allocation is fixed) but the underlying bitstring remains mutable — revocation toggles bits, never unsets them
 - Verifiers cache frozen buckets aggressively; the active bucket is fetched fresh on each verification or via a published mutation feed (§3.5)
 
-**Bucket-rollover wire format:**
+**Authenticated reference binding (ADR-0098).** Each signed `StatusListRef`
+is exactly `{ "bucket_url": tstr, "bucket": u32, "bucket_index": u32 }`.
+The URL is at most 512 UTF-8 bytes. It becomes an authenticated logical list
+identifier only when the returned signed bucket carries the same `bucket_url`.
+Compare issuer, full canonical URL and bucket number on every use, including
+cache hits; different list namespaces may reuse a number. Physical mirrors/file
+adapters retain the canonical signed URL. Changing that identifier requires
+credential reissuance and is not an implicit cache migration. Reject a missing
+number, foreign issuer or wrong bucket; never infer the number from the URL or
+default an old reference to zero. The common revocation poller applies the same
+checks before emitting any state; a mismatch preserves its previous snapshot
+and fails the whole tick. Per-bucket failure isolation remains #57's decision.
+This binding does not establish freshness or prevent same-bucket rollback;
+#80's signed time, durable generation/known-revocation and production-source
+gates remain required.
+
+**Bucket-rollover claim payload** (exactly eight fields, wrapped in RFC COSE
+with the expected `StatusBucket` purpose/context; the signature is outside
+this payload per *Prudent Protocols* §3.1):
 
 ```
 StatusListBucket = {
   "v": 1,
-  "bucket": <uint, monotonic>,
+  "bucket": <uint, monotonic within the logical list>,
+  "bucket_url": <canonical logical list URI, at most 512 UTF-8 bytes>,
   "issuer_did": "did:web:site.example",
   "size": <uint, number of entry slots>,
   "frozen": <bool>,                 // true once the bucket can no longer accept new VCs
   "issued_at": <epoch ms>,
-  "bitstring": <bstr, GZIP-compressed bitstring per Bitstring Status List 2025>,
-  "site_sig": <COSE_Sign1>
+  "bitstring": <bstr, GZIP-compressed bitstring per Bitstring Status List 2025>
 }
 ```
 
@@ -348,7 +366,7 @@ The mandatory payload fields are:
 | `member_sites` | 1–64 unique Site DIDs, each at most 256 UTF-8 bytes |
 | `unified_capabilities` | At most 64 scopes, each at most 256 UTF-8 bytes |
 | `valid_from`, `valid_until` | Epoch milliseconds; positive validity window |
-| `status_list_ref` | Administrator-issued bucket URL (at most 512 bytes) and u32 bit index |
+| `status_list_ref` | Administrator-issued bucket URL (at most 512 bytes), u32 bucket number and u32 bit index |
 
 Use the `FederationGroup` COSE purpose and a detached private logged bundle
 under §3.4. The issuer allocates a distinct status entry; the signed reference

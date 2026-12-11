@@ -1,5 +1,7 @@
 # ADR-0012 — `prudent_core::status_list` (Phase 1A.2)
 
+**Status reference/bucket identity layout: Superseded by [ADR-0098](ADR-0098-status-reference-binding.md).** References require an explicit bucket number; signed buckets bind the canonical list URL. Historical two-field references below are not accepted.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

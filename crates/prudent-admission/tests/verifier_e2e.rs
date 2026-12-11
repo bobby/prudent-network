@@ -145,7 +145,7 @@ fn build_vc_with_id(
         capabilities,
         valid_from,
         valid_until,
-        status_list_ref: StatusListRef::new(bucket_url.to_string(), bucket_index)
+        status_list_ref: StatusListRef::new(bucket_url.to_string(), 0, bucket_index)
             .expect("URL within cap"),
     };
     let payload = vc.encode_payload();
@@ -187,7 +187,7 @@ fn build_chain_link(
         recognised_capabilities: caps,
         valid_from,
         valid_until,
-        status_list_ref: StatusListRef::new(chain_status_url(issuer), 0).unwrap(),
+        status_list_ref: StatusListRef::new(chain_status_url(issuer), 0, 0).unwrap(),
     };
     let payload = tc.encode_payload();
 
@@ -217,9 +217,10 @@ fn chain_status_url(issuer: &Party) -> String {
 
 /// One bucket at `url` whose bitstring marks each index in
 /// `revoked_indices` as revoked.
-fn make_bucket(issuer: &Party, size: u32, revoked_indices: &[u32]) -> StatusListBucket {
+fn make_bucket(url: &str, issuer: &Party, size: u32, revoked_indices: &[u32]) -> StatusListBucket {
     StatusListBucket {
         bucket: 0,
+        bucket_url: url.to_string(),
         issuer_did: issuer.did.clone(),
         size,
         frozen: false,
@@ -267,7 +268,10 @@ impl World {
 
         let status = Arc::new(InMemoryStatusProvider::new());
         // 128-bit bucket, nothing revoked.
-        status.insert(bucket_url.clone(), make_bucket(&issuer, 128, &[]));
+        status.insert(
+            bucket_url.clone(),
+            make_bucket(&bucket_url, &issuer, 128, &[]),
+        );
 
         let verifier = Verifier::new(
             vec![TrustedRoot {
@@ -340,8 +344,11 @@ fn accepts_happy_path_one_hop_chain() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&chain_b, 128, &[]));
-    status.insert(chain_status_url(&root), make_bucket(&root, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &chain_b, 128, &[]));
+    status.insert(
+        chain_status_url(&root),
+        make_bucket(&chain_status_url(&root), &root, 128, &[]),
+    );
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root.did.clone(),
@@ -411,10 +418,19 @@ fn accepts_two_hop_chain_with_anchor_issued_group() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&issuer_c, 128, &[]));
-    status.insert(chain_status_url(&root_a), make_bucket(&root_a, 128, &[]));
-    status.insert(chain_status_url(&site_b), make_bucket(&site_b, 128, &[]));
-    status.insert(group_status_url(&root_a), make_bucket(&root_a, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &issuer_c, 128, &[]));
+    status.insert(
+        chain_status_url(&root_a),
+        make_bucket(&chain_status_url(&root_a), &root_a, 128, &[]),
+    );
+    status.insert(
+        chain_status_url(&site_b),
+        make_bucket(&chain_status_url(&site_b), &site_b, 128, &[]),
+    );
+    status.insert(
+        group_status_url(&root_a),
+        make_bucket(&group_status_url(&root_a), &root_a, 128, &[]),
+    );
 
     // Hop 1: A→B with caps_ab. Hop 2: B→C with caps_bc ⊆ caps_ab.
     let l_ab = build_chain_link(&root_a, &site_b, caps_ab, VALID_FROM, VALID_UNTIL);
@@ -529,8 +545,10 @@ fn rejects_tampered_mldsa_signature() {
 fn rejects_revoked_credential() {
     let w = World::happy();
     // Revoke bucket index 42 (the index this VC points at).
-    w.status
-        .insert(w.bucket_url.clone(), make_bucket(&w.issuer, 128, &[42]));
+    w.status.insert(
+        w.bucket_url.clone(),
+        make_bucket(&w.bucket_url, &w.issuer, 128, &[42]),
+    );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verify(req);
     assert!(matches!(
@@ -733,7 +751,7 @@ fn rejects_chain_l8_subset_violation() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&chain_b, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &chain_b, 128, &[]));
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: chain_a.did.clone(),
@@ -784,7 +802,7 @@ fn rejects_chain_tail_subject_mismatch() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&real_issuer, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &real_issuer, 128, &[]));
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root.did.clone(),
@@ -871,7 +889,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &site_b, 128, &[]));
 
     // The "spoof" chain link claims issuer = root_a (the trusted
     // root) and grants caps to site_b, but is signed by the
@@ -887,7 +905,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
         recognised_capabilities: caps,
         valid_from: VALID_FROM,
         valid_until: VALID_UNTIL,
-        status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
+        status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0, 0).unwrap(),
     };
     let spoof_payload = spoof_tc.encode_payload();
 
@@ -957,7 +975,7 @@ fn rejects_chain_link_outside_temporal_validity() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &site_b, 128, &[]));
 
     // Expired chain hop: valid_until before NOW_MS.
     let link = build_chain_link(&root_a, &site_b, caps, VALID_FROM, NOW_MS - 1);
@@ -1007,7 +1025,7 @@ fn rejects_chain_link_garbage_envelope_payload() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&root_a, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &root_a, 128, &[]));
 
     // Build a "chain link" whose payload is garbage. Sign it with
     // root_a's keys so the failure is strictly the decode step,
@@ -1121,7 +1139,7 @@ fn rejects_chain_too_long() {
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(bucket_url, make_bucket(&site_b, 128, &[]));
+    status.insert(bucket_url, make_bucket(bucket_url, &site_b, 128, &[]));
 
     let link = build_chain_link(&root_a, &site_b, caps, VALID_FROM, VALID_UNTIL);
     let oversize_chain: Vec<ChainLink> = std::iter::repeat_n(link, MAX_CHAIN_HOPS + 1).collect();
@@ -1205,7 +1223,7 @@ fn build_federation_group(
         valid_from,
         valid_until,
         issuer: admin.did.clone(),
-        status_list_ref: StatusListRef::new(group_status_url(admin), 7).unwrap(),
+        status_list_ref: StatusListRef::new(group_status_url(admin), 0, 7).unwrap(),
     };
     let payload = group.encode_payload();
 
@@ -1413,8 +1431,10 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     // add audit.read via a Delta, the group restricts it back out.
     let admin = Party::new(0xF0, "fed-admin.example");
     let mut w = World::happy();
-    w.status
-        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
+    w.status.insert(
+        group_status_url(&admin),
+        make_bucket(&group_status_url(&admin), &admin, 128, &[]),
+    );
     // Add `admin` to trusted roots by reconstructing the verifier.
     let trusted = vec![
         TrustedRoot {
@@ -1570,8 +1590,10 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
     // World has the issuer trusted as a root.
     let admin = Party::new(0xCA, "fed-admin-ceiling.example");
     let mut w = World::happy();
-    w.status
-        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
+    w.status.insert(
+        group_status_url(&admin),
+        make_bucket(&group_status_url(&admin), &admin, 128, &[]),
+    );
     w.verifier = Verifier::new(
         vec![
             TrustedRoot {
@@ -1731,8 +1753,10 @@ fn rejects_freshly_signed_changed_claims_with_original_log_receipt() {
             4 => {
                 w.issuer.did = DidUri::new("did:web:issuer-alias.example").expect("alias");
                 w.vc.issuer = w.issuer.did.clone();
-                w.status
-                    .insert(w.bucket_url.clone(), make_bucket(&w.issuer, 128, &[]));
+                w.status.insert(
+                    w.bucket_url.clone(),
+                    make_bucket(&w.bucket_url, &w.issuer, 128, &[]),
+                );
             }
             5 => {
                 let replacement = Party::new(0x34, "replacement-kem.example");

@@ -371,7 +371,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         [0x11; 32],
         member_pk.thumbprint(),
         ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
-        StatusListRef::new(bucket_url, 42).expect("status"),
+        StatusListRef::new(bucket_url, 0, 42).expect("status"),
         now - 1000,
         now + 100_000,
         None,
@@ -417,6 +417,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         bucket_url,
         StatusListBucket {
             bucket: 0,
+            bucket_url: bucket_url.to_string(),
             issuer_did: did.clone(),
             size: 128,
             frozen: false,

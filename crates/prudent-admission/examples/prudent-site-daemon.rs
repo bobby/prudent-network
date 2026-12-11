@@ -97,7 +97,7 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
 
     // Register members.
     for m in &config.members {
-        let view = m.to_member_view(&config.bucket_url)?;
+        let view = m.to_member_view(&config.bucket_url, &site_did)?;
         poller
             .register_member(view)
             .map_err(|e| format!("register_member: {e}"))?;
@@ -135,6 +135,7 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
         let revoked_indices = read_chaos(&args.chaos_path).unwrap_or_default();
         let bucket = StatusListBucket {
             bucket: 0,
+            bucket_url: config.bucket_url.clone(),
             issuer_did: site_did.clone(),
             size: bucket_size,
             frozen: false,
@@ -300,7 +301,7 @@ struct MemberCfg {
 }
 
 impl MemberCfg {
-    fn to_member_view(&self, bucket_url: &str) -> Result<MemberView, String> {
+    fn to_member_view(&self, bucket_url: &str, issuer: &DidUri) -> Result<MemberView, String> {
         let thumb_bytes =
             decode_hex_32(&self.thumbprint_hex).map_err(|e| format!("thumbprint_hex: {e}"))?;
         let ed = decode_hex_32(&self.ed25519_hex).map_err(|e| format!("ed25519_hex: {e}"))?;
@@ -315,8 +316,7 @@ impl MemberCfg {
         vc_id.copy_from_slice(&thumb_bytes[..16]);
         Ok(MemberView {
             vc_id,
-            issuer: DidUri::new("did:web:testbed.local")
-                .map_err(|e| format!("issuer DID: {e:?}"))?,
+            issuer: issuer.clone(),
             subject_pubkey_thumbprint: PubkeyThumbprint(thumb_bytes),
             subject_keys: KeySetBytes {
                 ed25519: ed,
@@ -326,7 +326,7 @@ impl MemberCfg {
             },
             capabilities: caps,
             valid_until: self.valid_until,
-            status_list_ref: StatusListRef::new(bucket_url, self.bucket_index)
+            status_list_ref: StatusListRef::new(bucket_url, 0, self.bucket_index)
                 .map_err(|e| format!("status_list_ref: {e:?}"))?,
         })
     }

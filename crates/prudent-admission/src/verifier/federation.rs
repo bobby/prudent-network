@@ -98,6 +98,7 @@ mod tests {
             issuer: DidUri::new(admin_did).unwrap(),
             status_list_ref: prudent_core::credentials::StatusListRef::new(
                 "https://admin.example/group-status/0.cbor",
+                0,
                 7,
             )
             .unwrap(),

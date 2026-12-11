@@ -52,6 +52,9 @@ pub enum StatusListBucketError {
         actual_bytes: usize,
     },
 
+    #[error("status bucket URL exceeds the credential reference byte cap: {0}")]
+    BucketUrlTooLong(usize),
+
     #[error("bucket size {0} exceeds MAX_BUCKET_SIZE")]
     BucketSizeTooLarge(u32),
 
@@ -75,10 +78,13 @@ pub enum StatusListBucketError {
 /// surrounding [`crate::codec::cose_sign1::Ed25519Envelope`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StatusListBucket {
-    /// Monotonic bucket identifier per issuer. Buckets fill in
+    /// Monotonic bucket identifier within the issuer's logical list. Buckets fill in
     /// issuance order; once a bucket reaches `size`, it freezes and
     /// a new bucket becomes active.
     pub bucket: u32,
+    /// Canonical logical list URI, authenticated with the bucket contents.
+    /// Match the credential reference exactly; mirrors retain this identifier.
+    pub bucket_url: alloc::string::String,
     /// DID of the issuing Site (e.g., `did:web:site.example`).
     pub issuer_did: crate::credentials::DidUri,
     /// Number of credential slots in this bucket (typically 131_072).
@@ -105,6 +111,13 @@ impl StatusListBucket {
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusListBucketError> {
         let map = crate::credentials::open_map_with_limit(payload, MAX_BUCKET_PAYLOAD)?;
         crate::credentials::extract_protocol_version(&map, 1)?;
+        if map.len() != 8 {
+            return Err(CredentialError::WrongField {
+                field: "status_list_bucket",
+                reason: "expected exactly eight fields",
+            }
+            .into());
+        }
 
         let bucket_u64 = crate::credentials::extract_u64(&map, "bucket")?;
         let bucket: u32 = bucket_u64
@@ -129,6 +142,11 @@ impl StatusListBucket {
         if size > MAX_BUCKET_SIZE {
             return Err(StatusListBucketError::BucketSizeTooLarge(size));
         }
+        let bucket_url = crate::credentials::extract_string_capped(
+            &map,
+            "bucket_url",
+            crate::credentials::MAX_BUCKET_URL_LEN,
+        )?;
         let frozen = extract_bool(&map, "frozen")?;
         let issued_at = crate::credentials::extract_u64(&map, "issued_at")?;
         let bitstring =
@@ -142,6 +160,7 @@ impl StatusListBucket {
 
         Ok(Self {
             bucket,
+            bucket_url,
             issuer_did,
             size,
             frozen,
@@ -179,6 +198,20 @@ impl StatusListBucket {
     /// this lower-level accessor exists for callers that need to hand
     /// the raw bytes to a Merkle hasher or similar.
     pub fn decompressed_bits(&self) -> Result<Vec<u8>, StatusListBucketError> {
+        // Typed providers must respect the same resource limits as decoders.
+        if self.bucket_url.len() > crate::credentials::MAX_BUCKET_URL_LEN {
+            return Err(StatusListBucketError::BucketUrlTooLong(
+                self.bucket_url.len(),
+            ));
+        }
+        if self.size > MAX_BUCKET_SIZE {
+            return Err(StatusListBucketError::BucketSizeTooLarge(self.size));
+        }
+        if self.bitstring.len() > MAX_BITSTRING_COMPRESSED {
+            return Err(StatusListBucketError::BitstringTooLarge(
+                self.bitstring.len(),
+            ));
+        }
         let needed_bytes = (self.size as usize).div_ceil(8);
         // `self.size > MAX_BUCKET_SIZE` already rejected at decode
         // (BucketSizeTooLarge), so `needed_bytes` ≤ MAX_BUCKET_SIZE/8.
@@ -220,6 +253,7 @@ impl StatusListBucket {
         let mut map = Map::new();
         map.insert("v", 1u64);
         map.insert("bucket", self.bucket as u64);
+        map.insert("bucket_url", self.bucket_url.clone());
         map.insert("issuer_did", self.issuer_did.as_str().to_string());
         map.insert("size", self.size as u64);
         map.insert("frozen", self.frozen);
@@ -308,6 +342,7 @@ mod tests {
     fn sample_bucket() -> StatusListBucket {
         StatusListBucket {
             bucket: 0,
+            bucket_url: "https://issuer.example/status/0.cbor".into(),
             issuer_did: crate::credentials::DidUri::new("did:web:site.example").unwrap(),
             size: 131_072,
             frozen: false,
@@ -438,5 +473,42 @@ mod tests {
         // Out-of-range index still rejected by the handle.
         let err = handle.is_revoked(131_072).unwrap_err();
         assert!(matches!(err, StatusListBucketError::IndexOutOfRange { .. }));
+    }
+
+    #[test]
+    fn typed_bucket_limits_are_checked_before_decompression_allocation() {
+        let mut bucket = sample_bucket();
+        bucket.size = MAX_BUCKET_SIZE + 1;
+        assert!(matches!(
+            bucket.decompressed_bits(),
+            Err(StatusListBucketError::BucketSizeTooLarge(_))
+        ));
+        let mut bucket = sample_bucket();
+        bucket.bitstring = vec![0; MAX_BITSTRING_COMPRESSED + 1];
+        assert!(matches!(
+            bucket.decompressed_bits(),
+            Err(StatusListBucketError::BitstringTooLarge(_))
+        ));
+        let mut bucket = sample_bucket();
+        bucket.bucket_url = "x".repeat(crate::credentials::MAX_BUCKET_URL_LEN + 1);
+        assert!(matches!(
+            bucket.decompressed_bits(),
+            Err(StatusListBucketError::BucketUrlTooLong(_))
+        ));
+    }
+
+    #[test]
+    fn bucket_payload_requires_its_signed_url_and_rejects_unknown_fields() {
+        let sample = sample_bucket();
+        let mut legacy = Map::new();
+        for (k, v) in sample.to_map().iter() {
+            if !matches!(k.as_case(), CBORCase::Text(s) if s=="bucket_url") {
+                legacy.insert(k.clone(), v.clone());
+            }
+        }
+        assert!(StatusListBucket::decode_payload(&CBOR::from(legacy).to_cbor_data()).is_err());
+        let mut extra = sample.to_map();
+        extra.insert("unknown", true);
+        assert!(StatusListBucket::decode_payload(&CBOR::from(extra).to_cbor_data()).is_err());
     }
 }

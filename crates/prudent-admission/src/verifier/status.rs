@@ -11,7 +11,7 @@ use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, StatusListRef};
+use prudent_core::credentials::{DidUri, StatusListRef, MAX_BUCKET_URL_LEN};
 use prudent_core::status_list::{DecompressedBucket, StatusListBucket, StatusListBucketError};
 use thiserror::Error;
 
@@ -42,6 +42,15 @@ pub enum StatusError {
     /// revocation evidence for the credential being checked.
     #[error("status bucket issuer mismatch: expected {expected}, got {actual}")]
     IssuerMismatch { expected: DidUri, actual: DidUri },
+
+    #[error("status bucket URL mismatch: expected {expected}, got {actual}")]
+    BucketUrlMismatch { expected: String, actual: String },
+
+    #[error("status bucket number mismatch: expected {expected}, got {actual}")]
+    BucketMismatch { expected: u32, actual: u32 },
+
+    #[error("status reference URL exceeds {MAX_BUCKET_URL_LEN} bytes: {0}")]
+    ReferenceTooLong(usize),
 }
 
 /// Trait the verifier consumes to fetch + cache W3C BSL 2025 buckets.
@@ -61,9 +70,9 @@ pub enum StatusError {
 /// [`InMemoryStatusProvider`] is exempt only because it's a test
 /// injection point — its callers control bucket provenance.
 ///
-/// A future `SignedStatusProvider` wrapper (Phase 1B) may enforce
-/// this at the type system level for production deployments. For
-/// now, the contract is documented and the engine depends on it.
+/// [`SignedStatusProvider`] supplies the stock signature-verifying wrapper.
+/// The verifier and poller independently rebind issuer/bucket at every use;
+/// signature verification alone does not establish reference identity or freshness.
 pub trait StatusBucketProvider: Send + Sync {
     /// Resolve `bucket_url` → typed `StatusListBucket`. The provider
     /// MUST have verified the bucket's signature before returning;
@@ -71,34 +80,50 @@ pub trait StatusBucketProvider: Send + Sync {
     fn fetch(&self, bucket_url: &str) -> Result<StatusListBucket, StatusError>;
 }
 
-/// Per-verification evidence only: at most one member, MAX_CHAIN_HOPS links and
-/// MAX_PRESENTED_GROUPS groups. Never reuse this cache across authorization calls.
-pub(super) struct StatusChecks<'a> {
+/// Per-operation evidence only. The verifier bounds credential/link/Group counts;
+/// the poller bounds its registered member count. Never reuse across operations.
+pub(crate) struct StatusChecks<'a> {
     provider: &'a dyn StatusBucketProvider,
-    buckets: HashMap<String, (DidUri, DecompressedBucket)>,
+    buckets: HashMap<String, (DidUri, u32, DecompressedBucket)>,
 }
 
-pub(super) enum StatusCheckError {
+pub(crate) enum StatusCheckError {
     Fetch(StatusError),
     Bucket(StatusListBucketError),
 }
 
 impl<'a> StatusChecks<'a> {
-    pub(super) fn new(provider: &'a dyn StatusBucketProvider) -> Self {
+    pub(crate) fn new(provider: &'a dyn StatusBucketProvider) -> Self {
         Self {
             provider,
             buckets: HashMap::new(),
         }
     }
 
-    /// Authenticate/inflate once per URL, bind the issuer at every use, then
-    /// query the credential's own bit. Freshness/rollback remains #80.
-    pub(super) fn is_revoked(
+    /// Query the selected bit after issuer/number binding.
+    pub(crate) fn is_revoked(
         &mut self,
         issuer: &DidUri,
         reference: &StatusListRef,
     ) -> Result<bool, StatusCheckError> {
-        let (bucket_issuer, bits) = match self.buckets.entry(reference.bucket_url.clone()) {
+        self.bucket(issuer, reference)?
+            .is_revoked(reference.bucket_index)
+            .map_err(StatusCheckError::Bucket)
+    }
+
+    /// Authenticate/inflate once per URL, bind the issuer at every use, then
+    /// query the credential's own bucket and bit. Freshness/rollback remains #80.
+    pub(crate) fn bucket(
+        &mut self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+    ) -> Result<&DecompressedBucket, StatusCheckError> {
+        if reference.bucket_url.len() > MAX_BUCKET_URL_LEN {
+            return Err(StatusCheckError::Fetch(StatusError::ReferenceTooLong(
+                reference.bucket_url.len(),
+            )));
+        }
+        let (bucket_issuer, number, bits) = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let bucket = self
@@ -111,8 +136,20 @@ impl<'a> StatusChecks<'a> {
                         actual: bucket.issuer_did,
                     }));
                 }
+                if bucket.bucket_url != reference.bucket_url {
+                    return Err(StatusCheckError::Fetch(StatusError::BucketUrlMismatch {
+                        expected: reference.bucket_url.clone(),
+                        actual: bucket.bucket_url,
+                    }));
+                }
+                if bucket.bucket != reference.bucket {
+                    return Err(StatusCheckError::Fetch(StatusError::BucketMismatch {
+                        expected: reference.bucket,
+                        actual: bucket.bucket,
+                    }));
+                }
                 let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
-                entry.insert((bucket.issuer_did, bits))
+                entry.insert((bucket.issuer_did, bucket.bucket, bits))
             }
         };
         if bucket_issuer != issuer {
@@ -121,8 +158,13 @@ impl<'a> StatusChecks<'a> {
                 actual: bucket_issuer.clone(),
             }));
         }
-        bits.is_revoked(reference.bucket_index)
-            .map_err(StatusCheckError::Bucket)
+        if *number != reference.bucket {
+            return Err(StatusCheckError::Fetch(StatusError::BucketMismatch {
+                expected: reference.bucket,
+                actual: *number,
+            }));
+        }
+        Ok(bits)
     }
 }
 
@@ -261,6 +303,12 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
         (envelope)
             .verify(prudent_core::codec::CosePurpose::StatusBucket, key)
             .map_err(|e| StatusError::SignatureRejected(format!("bucket envelope verify: {e}")))?;
+        if bucket.bucket_url != bucket_url {
+            return Err(StatusError::BucketUrlMismatch {
+                expected: bucket_url.to_string(),
+                actual: bucket.bucket_url,
+            });
+        }
         Ok(bucket)
     }
 }
@@ -328,6 +376,7 @@ mod tests {
         // provider's `fetch` side, not in this struct.
         StatusListBucket {
             bucket: 0,
+            bucket_url: "https://issuer.example/status/0.cbor".to_string(),
             issuer_did: prudent_core::credentials::DidUri::new("did:web:issuer.example").unwrap(),
             size: 8,
             frozen: false,

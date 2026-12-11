@@ -149,10 +149,7 @@ impl FederationGroup {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
         map.insert("issuer", self.issuer.as_str().to_string());
-        let mut status = Map::new();
-        status.insert("bucket_url", self.status_list_ref.bucket_url.clone());
-        status.insert("bucket_index", self.status_list_ref.bucket_index as u64);
-        map.insert("status_list_ref", status);
+        map.insert("status_list_ref", self.status_list_ref.to_map());
 
         map
     }
@@ -174,7 +171,7 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 365 * 24 * 60 * 60 * 1000,
             issuer: DidUri::new("did:web:admin.example").unwrap(),
-            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 7)
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 0, 7)
                 .unwrap(),
         }
     }

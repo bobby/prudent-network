@@ -428,6 +428,7 @@ mod tests {
             valid_until: 1_900_000_000_000,
             status_list_ref: StatusListRef::new(
                 "https://site.example/status/0.cbor",
+                0,
                 u32::from(thumbprint),
             )
             .unwrap(),

@@ -483,7 +483,7 @@ fn synthetic_member_view(thumb: PubkeyThumbprint, keys: KeySetBytes) -> MemberVi
         capabilities: ScopeSet::from_strings(vec![L2_SCOPE.to_string()])
             .expect("static mesh.l2e2e scope"),
         valid_until: u64::MAX,
-        status_list_ref: StatusListRef::new("https://prudent-l2.invalid/status/0.cbor", 0)
+        status_list_ref: StatusListRef::new("https://prudent-l2.invalid/status/0.cbor", 0, 0)
             .expect("static status ref"),
     }
 }

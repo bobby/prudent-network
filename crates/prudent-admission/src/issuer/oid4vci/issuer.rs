@@ -523,7 +523,7 @@ mod tests {
             [0x42; 32],
             PubkeyThumbprint([0x11; 32]),
             ScopeSet::from_strings(["mesh.peer"]).unwrap(),
-            StatusListRef::new("https://x/0.cbor", 0).unwrap(),
+            StatusListRef::new("https://x/0.cbor", 0, 0).unwrap(),
             1_700_000_000_000,
             1_800_000_000_000,
             None,

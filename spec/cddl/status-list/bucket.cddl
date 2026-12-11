@@ -9,6 +9,7 @@ epoch_ms = uint .size 8
 status_list_bucket_claim = {
   "v":          1,
   "bucket":     uint .size 4,
+  "bucket_url": tstr .size (0..512), ; signed canonical logical list URI (ADR-0098)
   "issuer_did": did_uri,
   "size":       uint .size 4,
   "frozen":     bool,

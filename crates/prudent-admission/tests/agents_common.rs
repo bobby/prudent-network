@@ -37,6 +37,7 @@ fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
 fn bucket(url: &str, issuer: &str, revoked: &[u32]) -> (String, StatusListBucket) {
     let b = StatusListBucket {
         bucket: 0,
+        bucket_url: url.to_string(),
         issuer_did: DidUri::new(issuer).unwrap(),
         size: 1024,
         frozen: false,
@@ -59,7 +60,7 @@ fn view(thumb: u8, issuer: &str, bucket_url: &str, idx: u32) -> MemberView {
         },
         capabilities: ScopeSet::from_strings(vec!["mesh.peer".to_string()]).unwrap(),
         valid_until: 1_900_000_000_000,
-        status_list_ref: StatusListRef::new(bucket_url, idx).unwrap(),
+        status_list_ref: StatusListRef::new(bucket_url, 0, idx).unwrap(),
     }
 }
 
@@ -218,7 +219,7 @@ fn view_u16(idx: u16, issuer: &str) -> MemberView {
         },
         capabilities: ScopeSet::from_strings(vec!["mesh.peer".to_string()]).unwrap(),
         valid_until: 1_900_000_000_000,
-        status_list_ref: StatusListRef::new("https://x.example/status/0.cbor", 0).unwrap(),
+        status_list_ref: StatusListRef::new("https://x.example/status/0.cbor", 0, 0).unwrap(),
     }
 }
 
