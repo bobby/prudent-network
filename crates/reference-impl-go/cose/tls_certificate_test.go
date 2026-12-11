@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -161,6 +162,29 @@ func TestIndependentMLDSACertificates(t *testing.T) {
 			}
 		})
 	}
+
+	// A frozen negative must remain a genuinely signed historical certificate,
+	// not merely malformed input that would fail regardless of the new policy.
+	legacy, err := os.ReadFile(filepath.Join(certDir, "negative", "delegated-ed25519.der"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(legacy)
+	if hex.EncodeToString(digest[:]) != "2ef946009ad6c5e15dc3034dc172dd9c4280d46675e1a00c7577a79db626cca7" {
+		t.Fatal("historical certificate drift")
+	}
+	old, err := x509.ParseCertificate(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x65}, 32)).Public().(ed25519.PublicKey)
+	if old.SignatureAlgorithm != x509.PureEd25519 || !bytes.Equal(old.PublicKey.(ed25519.PublicKey), oldKey) {
+		t.Fatal("historical classical key")
+	}
+	if err := old.CheckSignature(old.SignatureAlgorithm, old.RawTBSCertificate, old.Signature); err != nil {
+		t.Fatal("historical standard self-signature", err)
+	}
+
 	files, err := filepath.Glob(filepath.Join(certDir, "negative", "*.der"))
 	if err != nil || len(files) != 4 {
 		t.Fatal("negative corpus", err, len(files))
