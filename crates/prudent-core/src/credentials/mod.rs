@@ -49,6 +49,7 @@ use crate::codec::cbor::{decode_with_limit, CodecError};
 
 pub mod capability_delta;
 pub mod federation_group;
+pub mod member_digest;
 pub mod member_vc;
 pub mod meshcore_psk;
 pub mod offline_offer;
@@ -58,6 +59,7 @@ pub mod x_site_trust_bundle;
 
 pub use capability_delta::CapabilityDelta;
 pub use federation_group::FederationGroup;
+pub use member_digest::MemberCredentialDigest;
 pub use member_vc::MemberVC;
 pub use meshcore_psk::{
     PskDistributionEnvelope, AEAD_NONCE_LEN, MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES,

@@ -1,6 +1,12 @@
 # ADR-0099: Bounded, validate-before-redeem RAC challenges
 
 **Status:** Accepted
+
+**Partially superseded by ADR-0100:** full membership evidence replaces the raw
+registry/optional source and supplies content binding and authority ceilings. Its
+wire/profile revision replaces the old proof input. Bounded snapshot redemption
+and exact nonce/ID retention remain in effect. The remaining-gate inventory below
+records the state at ADR-0099, not current completion.
 **Date:** 2026-12-11
 **Deciders:** Prudent maintainers (implementation review)
 **Related:** ADR-0018, ADR-0098, #63, #80

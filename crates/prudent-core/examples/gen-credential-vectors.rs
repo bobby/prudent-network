@@ -573,6 +573,14 @@ fn write_positive_racs(dir: &Path) {
         let rac = Rac {
             rac_id: [0xE0 + i as u8; 16],
             vc_id_ref: [0x01 + i as u8; 16],
+            credential_digest: prudent_core::credentials::MemberCredentialDigest::from_envelope(
+                &prudent_core::codec::cose::HybridEnvelope44::decode(
+                    &fs::read(dir.join(format!("member-vc-{:03}.cbor", i + 1)))
+                        .expect("member witness"),
+                )
+                .expect("member COSE"),
+            )
+            .expect("credential digest"),
             issued_at,
             valid_until: issued_at + ONE_HOUR_MS,
             issuer_did: issuer_a.clone(),

@@ -38,22 +38,27 @@
 //! - HTTP fetch of status buckets / DID Documents inside `verify()`.
 //!   The 1A.5 wiremock surface wires the pre-warm steps;
 //!   production-shaped fetch lives in the consumer caller.
-//! - `Rac` (Re-Affirmation Credential) verification. Phase 1B —
-//!   ships with the RAC challenge-response flow.
 //! - Multi-log federation in the Rekor surface. Phase 1D.
 //!
 //! # 1B.0 additions (ADR-0017)
 //!
-//! - Capability Delta consumption in `VerifierInput::active_deltas`,
+//! - Capability Delta consumption in `MembershipEvidence::active_deltas`,
 //!   applied via `prudent_core::credentials::capability_delta::apply_deltas`
 //!   with `(base ∪ added) \ removed` semantics in `valid_from` order.
 //! - Federation Group transitive expansion in
-//!   `VerifierInput::federation_groups`, applied via
+//!   `MembershipEvidence::federation_groups`, applied via
 //!   [`federation::expand_groups`] (one-way declaration).
 //!   ADR-0096 requires one current, unrevoked anchor-issued group covering
 //!   every Site in a multi-hop path, and validates all presented group evidence.
 //! - [`status::SignedStatusProvider`] wrapper enforcing bucket
 //!   site-signature verify at the provider boundary.
+
+//! # Membership and liveness (ADR-0100)
+//!
+//! [`MembershipEvidence`] is shared by full scope authorization and mandatory
+//! RAC request/proof authentication. [`AuthenticatedMembership`] cannot be
+//! fabricated from a raw key; [`VerifiedRac`] supplies bounded liveness only.
+//! Full stale-trust, local revocation and durable state policy remains #63/#80.
 
 pub mod admission_snapshot;
 pub mod chain;
@@ -69,7 +74,10 @@ pub use admission_snapshot::{
     MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
 };
 pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
-pub use engine::{VerifiedClaim, Verifier, VerifierInput};
+pub use engine::{
+    AuthenticatedMembership, MembershipEvidence, VerifiedClaim, VerifiedRac, Verifier,
+    VerifierInput, MAX_MEMBERSHIP_ARTIFACT_BYTES, MAX_MEMBERSHIP_EVIDENCE_BYTES,
+};
 pub use error::VerifierError;
 pub use federation::expand_groups;
 pub use status::{

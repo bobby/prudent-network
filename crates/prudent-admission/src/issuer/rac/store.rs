@@ -1,9 +1,8 @@
 //! Pluggable RAC stores. Challenge lookup is non-consuming; successful
 //! proof validation is followed by atomic conditional redemption (ADR-0099).
-//! The separate member registry does not provide atomic membership
-//! authorization or a production-ready cross-Site verification path (#63).
+//! Full signed evidence is re-authenticated at both messages; no raw member
+//! registry exists (ADR-0100). Freshness/rollback policy remains #63/#80.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -11,7 +10,10 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use super::server::{MemberKeyEntry, MemberKeyStore};
+use prudent_core::{
+    credentials::{DidUri, MemberCredentialDigest},
+    reaffirmation::ReAffirmChallenge,
+};
 
 /// Absolute count cap, including redeemed records retained for nonce/ID
 /// uniqueness. All records have fixed-size fields; no caller-sized allocation.
@@ -33,6 +35,8 @@ pub struct CachedChallenge {
     /// Message 3's `vc_id` matches this to detect a member who
     /// swapped VC IDs between Message 1 and Message 3.
     pub vc_id: [u8; 16],
+    pub credential_digest: MemberCredentialDigest,
+    pub authority_valid_until: u64,
 }
 
 impl fmt::Debug for CachedChallenge {
@@ -45,13 +49,28 @@ impl fmt::Debug for CachedChallenge {
 }
 
 impl CachedChallenge {
+    pub(crate) fn challenge(&self, site_did: &DidUri) -> ReAffirmChallenge {
+        ReAffirmChallenge {
+            nonce: self.nonce,
+            site_timestamp: self.site_timestamp_ms,
+            site_did: site_did.clone(),
+            valid_until: self.valid_until_ms,
+            challenge_id: self.challenge_id,
+            vc_id: self.vc_id,
+            credential_digest: self.credential_digest,
+            authority_valid_until: self.authority_valid_until,
+        }
+    }
+
     fn matches(&self, other: &Self) -> bool {
         let secrets = self.challenge_id.ct_eq(&other.challenge_id)
             & self.nonce.ct_eq(&other.nonce)
-            & self.vc_id.ct_eq(&other.vc_id);
+            & self.vc_id.ct_eq(&other.vc_id)
+            & self.credential_digest.0.ct_eq(&other.credential_digest.0);
         bool::from(secrets)
             && self.site_timestamp_ms == other.site_timestamp_ms
             && self.valid_until_ms == other.valid_until_ms
+            && self.authority_valid_until == other.authority_valid_until
     }
 }
 
@@ -170,7 +189,9 @@ impl InMemoryChallengeStore {
 
 impl ChallengeStore for InMemoryChallengeStore {
     fn insert(&self, cached: CachedChallenge) -> Result<(), ChallengeStoreError> {
-        if cached.site_timestamp_ms >= cached.valid_until_ms {
+        if cached.site_timestamp_ms >= cached.valid_until_ms
+            || cached.valid_until_ms > cached.authority_valid_until
+        {
             return Err(ChallengeStoreError::InvalidInterval);
         }
         let mut state = self
@@ -268,61 +289,6 @@ impl ChallengeStore for InMemoryChallengeStore {
     }
 }
 
-/// In-memory [`MemberKeyStore`] keyed by `vc_id`. Tests insert
-/// entries with [`Self::insert`]; production deployments back
-/// this with their member-roster database.
-#[derive(Clone, Debug, Default)]
-pub struct InMemoryMemberKeyStore {
-    inner: Arc<Mutex<HashMap<[u8; 16], MemberKeyEntry>>>,
-}
-
-impl InMemoryMemberKeyStore {
-    /// Construct empty.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Insert (or replace) an entry for `vc_id`.
-    pub fn insert(&self, vc_id: [u8; 16], entry: MemberKeyEntry) {
-        self.inner
-            .lock()
-            .expect("member key store mutex poisoned")
-            .insert(vc_id, entry);
-    }
-
-    /// Remove the entry at `vc_id`. Used by tests that simulate
-    /// "member's keys rotated" scenarios.
-    pub fn remove(&self, vc_id: &[u8; 16]) -> Option<MemberKeyEntry> {
-        self.inner
-            .lock()
-            .expect("member key store mutex poisoned")
-            .remove(vc_id)
-    }
-
-    /// Count — operator visibility (L11).
-    pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("member key store mutex poisoned")
-            .len()
-    }
-
-    /// True when the store has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-impl MemberKeyStore for InMemoryMemberKeyStore {
-    fn lookup(&self, vc_id: &[u8; 16]) -> Option<MemberKeyEntry> {
-        self.inner
-            .lock()
-            .expect("member key store mutex poisoned")
-            .get(vc_id)
-            .cloned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +300,8 @@ mod tests {
             site_timestamp_ms: 10,
             valid_until_ms: 20,
             vc_id: [0; 16],
+            credential_digest: MemberCredentialDigest([1; 32]),
+            authority_valid_until: 30,
         }
     }
 

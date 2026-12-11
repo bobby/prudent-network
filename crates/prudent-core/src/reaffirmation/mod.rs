@@ -1,55 +1,11 @@
-//! Re-Affirmation Credential challenge-response wire types
-//! (`ADMISSION.md §7.1`).
-//!
-//! Three messages on the wire:
-//!
-//! 1. [`ReAffirmRequest`] (member → site) — NOT signed. Carries the
-//!    member's timestamp + VC reference + the expected Site DID. The
-//!    request itself is unauthenticated; Message 3 proves possession of
-//!    the member signing key for the cached VC, not Message 1's origin.
-//!
-//! 2. [`ReAffirmChallenge`] (site → member) — Ed25519-signed
-//!    ([`crate::codec::cose_sign1::Ed25519Envelope`]). Carries a
-//!    16-byte random `nonce`, the
-//!    site's timestamp, the site DID, a `valid_until = site_timestamp
-//!    + 300_000` (5-minute window per §7.2), and a UUIDv7
-//!    `challenge_id`. The site root key signs the envelope.
-//!
-//! 3. [`ReAffirmProof`] (member → site) — plain 64-byte Ed25519
-//!    signature (NOT an envelope; size matters at QR scale per
-//!    `PROTOCOLS §3.1`). Member signs
-//!    the digest returned by [`proof_signing_input`] with the
-//!    member's Ed25519 signing key. Echoes `challenge_id`,
-//!    `nonce`, and `site_timestamp` so the server can match against
-//!    its in-memory challenge cache.
-//!
-//! On valid Message 3, the server issues a [`crate::credentials::Rac`]
-//! per `ADMISSION.md §7.1` (Phase 1A.1 wire type; this module + the
-//! `prudent_admission::issuer::rac` server tie the protocol around it).
-//!
-//! # Replay protection (per §7.2)
-//!
-//! - **Member timestamp ±60s** of site's wall-clock — server-enforced.
-//! - **Challenge validity 5 minutes.** Accept only
-//!   `site_timestamp <= now < valid_until`.
-//! - **Nonce/ID uniqueness** — bounded exact store, including redeemed
-//!   records until expiry (ADR-0099).
-//! - **Challenge-ID single-use** — validate then atomically redeem.
-//! - **VC liveness** — current issuer checks only when its optional
-//!   source is configured; full issuance authorization remains #63.
-//!
-//! # L7 cap
-//!
-//! Every message decodes via a crate-private `open_message_with_limit`
-//! helper capped at [`MAX_REAFFIRM_MESSAGE_BYTES`] = 4 KiB. The
-//! largest realistic message ([`ReAffirmChallenge`]) is ~300 bytes
-//! including framing; 4 KiB leaves comfortable headroom.
+//! Bounded, credential-bound RAC challenge flow (ADR-0100).
+//! Member proofs bind every signed challenge field using the raw L25 layout.
 
 use dcbor::{CBORCase, Map};
 use thiserror::Error;
 
 use crate::codec::cbor::{decode_with_limit, CodecError};
-use crate::credentials::{CredentialError, DidUri};
+use crate::credentials::CredentialError;
 
 pub mod challenge;
 pub mod proof;
@@ -63,8 +19,10 @@ pub use request::ReAffirmRequest;
 /// (request, challenge, or proof). L7 cap at the decode boundary.
 pub const MAX_REAFFIRM_MESSAGE_BYTES: usize = 4 * 1024;
 
-/// Default validity window for a [`ReAffirmChallenge`] in milliseconds
-/// (5 minutes per `ADMISSION.md §7.2`).
+/// Maximum permitted request/locally future challenge clock skew (60 seconds).
+pub const DEFAULT_TIMESTAMP_TOLERANCE_MS: u64 = 60_000;
+
+/// Maximum local challenge lifetime.
 pub const DEFAULT_CHALLENGE_VALIDITY_MS: u64 = 5 * 60 * 1000;
 
 /// Default validity for the issued [`crate::credentials::Rac`] in
@@ -79,6 +37,17 @@ pub const DEFAULT_RAC_VALIDITY_MS: u64 = 60 * 60 * 1000;
 /// per-message cap differs from `MAX_CREDENTIAL_PAYLOAD`.
 #[derive(Debug, Error)]
 pub enum ReAffirmError {
+    #[error("re-affirmation map has {actual} fields, expected {expected}")]
+    FieldCount { expected: usize, actual: usize },
+    #[error("challenge signature rejected: {0}")]
+    ChallengeSignature(#[from] crate::codec::cose_sign1::CoseSign1Error),
+    #[error("member envelope rejected: {0}")]
+    MemberEnvelope(#[from] crate::codec::cose::EnvelopeError),
+    #[error("challenge does not match expected {0}")]
+    ChallengeMismatch(&'static str),
+    #[error("challenge is outside its bounded validity interval")]
+    ChallengeTime,
+
     /// Message exceeded the L7 size cap.
     #[error("re-affirmation message exceeds {MAX_REAFFIRM_MESSAGE_BYTES} bytes: {0} bytes")]
     MessageTooLarge(usize),
@@ -94,69 +63,51 @@ pub enum ReAffirmError {
 
 /// Open a re-affirmation protocol message: enforce the L7 size cap
 /// then decode the outer CBOR map.
-pub(crate) fn open_message_with_limit(payload: &[u8]) -> Result<Map, ReAffirmError> {
+pub(crate) fn open_message_with_limit(
+    payload: &[u8],
+    expected_fields: usize,
+) -> Result<Map, ReAffirmError> {
     let cbor = decode_with_limit(payload, MAX_REAFFIRM_MESSAGE_BYTES)?;
     match cbor.into_case() {
-        CBORCase::Map(m) => Ok(m),
+        CBORCase::Map(m) if m.len() == expected_fields => Ok(m),
+        CBORCase::Map(m) => Err(ReAffirmError::FieldCount {
+            expected: expected_fields,
+            actual: m.len(),
+        }),
         _ => Err(ReAffirmError::Credential(CredentialError::NotAMap(
             "re-affirmation top-level CBOR is not a map",
         ))),
     }
 }
 
-/// Domain-separation tag for the Message 3 signing input. Prefixed
-/// inside the hash so the member's Ed25519 signature over the
-/// resulting digest cannot collide with any other Prudent protocol
-/// that signs a 32-byte SHA-256 digest under the same member key
-/// (the Ed25519 key is shared across Member VC issuance, peer
-/// handshake, AEM adverts, RAC — L15 cross-protocol binding).
-///
-/// The trailing NUL byte makes the tag self-terminating so a future
-/// protocol that uses a longer tag (e.g. `prudent-rac-v2`) cannot
-/// be a prefix-of/suffix-of this one.
+/// Raw member proof preimage prefix (L25); all fields are individually
+/// u32-length-prefixed, including each eight-byte big-endian timestamp.
 pub const RAC_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v1\0";
-/// Compute the canonical hash the member signs in Message 3.
-///
-/// The hash input is
-/// `RAC_PROOF_DOMAIN_TAG ‖ len_be(nonce) ‖ nonce ‖
-///  site_timestamp_be ‖ len_be(vc_id) ‖ vc_id ‖
-///  len_be(site_did) ‖ site_did_bytes`.
-///
-/// All length prefixes are 4-byte big-endian; the domain tag is the
-/// constant [`RAC_PROOF_DOMAIN_TAG`]; `site_timestamp` is 8-byte
-/// big-endian u64; `vc_id` is the 16-byte UUIDv7; `site_did` is the
-/// UTF-8 byte sequence of the site's DID URI.
-///
-/// Both the member (when building Message 3) and the RAC server
-/// (when verifying Message 3) call this helper so the canonical
-/// input is byte-identical on both sides.
-///
-/// # Why length prefixes
-///
-/// Without them, `nonce=b"abc" ‖ ts=… ‖ vc_id=…` is indistinguishable
-/// on the wire from `nonce=b"ab" ‖ ts'=c…`. The lengths are fixed for
-/// `nonce` (16) / `site_timestamp` (8) / `vc_id` (16) today, but
-/// `site_did` is variable-length; prefixing every field defends
-/// against future schema additions that might also be variable-length.
-pub fn proof_signing_input(
-    nonce: &[u8; 16],
-    site_timestamp_ms: u64,
-    vc_id: &[u8; 16],
-    site_did: &DidUri,
-) -> [u8; 32] {
+
+/// SHA-256 of tag and length-prefixed challenge ID, nonce, Site timestamp,
+/// challenge expiry, authority expiry, VC ID, credential digest, Site DID and the pinned Site Ed25519 public key.
+/// Both the production member builder and issuer use this exact helper.
+pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(RAC_PROOF_DOMAIN_TAG);
-    h.update((nonce.len() as u32).to_be_bytes());
-    h.update(nonce);
-    h.update(site_timestamp_ms.to_be_bytes());
-    h.update((vc_id.len() as u32).to_be_bytes());
-    h.update(vc_id);
-    let site_did_bytes = site_did.as_str().as_bytes();
-    h.update((site_did_bytes.len() as u32).to_be_bytes());
-    h.update(site_did_bytes);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
+    let issued = challenge.site_timestamp.to_be_bytes();
+    let expires = challenge.valid_until.to_be_bytes();
+    let authority = challenge.authority_valid_until.to_be_bytes();
+    let fields: [&[u8]; 9] = [
+        &challenge.challenge_id,
+        &challenge.nonce,
+        &issued,
+        &expires,
+        &authority,
+        &challenge.vc_id,
+        &challenge.credential_digest.0,
+        challenge.site_did.as_str().as_bytes(),
+        site_ed25519,
+    ];
+    let mut hash = Sha256::new();
+    hash.update(RAC_PROOF_DOMAIN_TAG);
+    for field in fields {
+        hash.update((field.len() as u32).to_be_bytes());
+        hash.update(field);
+    }
+    hash.finalize().into()
 }

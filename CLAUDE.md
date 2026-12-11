@@ -19,6 +19,16 @@ The project name and branding were chosen via the clearance analysis in `BRAND.m
 
 The companion **sylvan** project (`../sylvan/`) is the prior-art implementation whose Phase 1–5.3 work surfaced the lessons distilled in `ROADMAP §2`. Sylvan is **the source of lessons**, not the source of code: do not copy sylvan code into prudent without re-deriving it against the prudent specs. (Cross-binding identity, addressing semantics, and the strict-subset CBOR discipline differ in non-obvious ways between the two projects.)
 
+**RAC current API (ADR-0100):** `MembershipEvidence` feeds one shared full verifier
+pipeline. `authenticate_member` returns private `AuthenticatedMembership` liveness
+basis, while `verify` additionally requires an application capability. `RacServer`
+requires its own single-root verifier and full evidence at request/proof; there
+is no raw member-key registry or optional liveness source. Request/challenge/RAC
+bind the full member-envelope digest; compact proofs bind all challenge fields.
+Original/current signed authority ceilings bound issuance. `verify_rac` returns
+`VerifiedRac`, never an application grant. Signed freshness, local known-revocation
+policy, trusted time, durable rollback and complete outage admission remain #63/#80.
+
 ## Document Map
 
 | File | Role | Read when… |

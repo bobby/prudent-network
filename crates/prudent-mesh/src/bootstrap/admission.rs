@@ -152,12 +152,12 @@ pub fn verify_signed_bootstrap_list(
         .map_err(|e| AdmissionBootstrapError::ScopeBuild(e.to_string()))?;
     let mut signer_input =
         VerifierInput::new(signed.signer_credential, required_capability, now_ms);
-    signer_input.chain = signed
+    signer_input.evidence.chain = signed
         .chain
         .into_iter()
         .map(prudent_admission::verifier::ChainLink::new)
         .collect();
-    signer_input.federation_groups = signed.federation_groups;
+    signer_input.evidence.federation_groups = signed.federation_groups;
     let signer_claim = verifier
         .verify(signer_input)
         .map_err(AdmissionBootstrapError::SignerVerify)?;

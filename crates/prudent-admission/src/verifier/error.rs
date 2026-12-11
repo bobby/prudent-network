@@ -25,6 +25,18 @@ use super::status::StatusError;
 /// preserved across the conversion boundary (no `Box<dyn Error>`).
 #[derive(Debug, Error)]
 pub enum VerifierError {
+    #[error("directly trusted issuer must not carry an unused TC path")]
+    UnusedDirectTrustChain,
+
+    #[error("membership evidence exceeds limit: {0}")]
+    EvidenceTooLarge(&'static str),
+    #[error("membership belongs to another verifier policy context")]
+    MembershipContextMismatch,
+    #[error("RAC does not bind the expected full member credential")]
+    RacWrongCredential,
+    #[error("RAC use is outside the authenticated authority time window")]
+    RacAuthorityTime,
+
     #[error("detached transparency bundle rejected: {0}")]
     TransparencyBundle(#[from] prudent_core::transparency::BundleError),
     #[error("content-bound transparency verification failed: {0}")]

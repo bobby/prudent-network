@@ -1,841 +1,695 @@
-//! End-to-end coverage for the RAC challenge-response server +
-//! verifier integration (Phase 1B.1, ADR-0018).
-//!
-//! Each test drives the three-message flow through `RacServer` and
-//! `Verifier::verify_rac`. Positive paths exercise the happy round
-//! trip; negative paths exercise one specific attack class per test.
-
-use std::sync::Arc;
-
-use ed25519_dalek::{Signer, SigningKey};
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use prudent_admission::issuer::rac::{
-    InMemoryChallengeStore, InMemoryMemberKeyStore, IssuedRac, MemberKeyEntry, NonceMaterial,
-    RacError, RacServer,
+//! ADR-0100: full membership authority through the production RAC flow.
+#[path = "support/rac_world.rs"]
+mod support;
+use prudent_admission::{
+    issuer::rac::{ChallengeStore, InMemoryChallengeStore, NonceMaterial, RacError, RacServer},
+    verifier::{Verifier, VerifierError, VerifierInput},
 };
-use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
-use prudent_admission::verifier::status::{InMemoryStatusProvider, StatusBucketProvider};
-use prudent_admission::verifier::{
-    InMemoryRawStatusProvider, SignedStatusProvider, TrustedRoot, Verifier, VerifierError,
+use prudent_core::{
+    capability::{Scope, ScopeSet},
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::CapabilityDelta,
+    reaffirmation::ReAffirmProof,
 };
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, StatusListRef};
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, PubkeyThumbprint};
-use prudent_core::reaffirmation::{
-    proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
-};
-use prudent_core::status_list::StatusListBucket;
-use std::io::Write;
+use std::sync::{atomic::Ordering, Arc};
+use support::*;
 
-const NOW_MS: u64 = 1_700_500_000_000;
-
-fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
-    let bytes_needed = (size as usize).div_ceil(8);
-    let mut bits = vec![0u8; bytes_needed];
-    for idx in revoked {
-        let byte = (*idx / 8) as usize;
-        let bit_in_byte = 7 - (*idx % 8) as u8;
-        bits[byte] |= 1 << bit_in_byte;
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&bits).expect("encode");
-    enc.finish().expect("gzip finalise")
-}
-
-/// Site or member with deterministic Ed25519 + four-keyset keys.
-#[allow(dead_code)]
-struct Party {
-    did: DidUri,
-    site_signing: SigningKey,
-    typed: KeySetTyped,
-    bytes: KeySetBytes,
-}
-
-impl Party {
-    fn new(seed: u8, host: &str) -> Self {
-        let (typed, secret) = derive_keyset_from_seed([seed; 32]);
-        let bytes = KeySetBytes::from(&typed);
-        let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        // Use the same ed25519 signing key from the four-keyset
-        // pipeline so the site root sig and the member key share
-        // the byte representation already enforced by L15 / L10
-        // tests.
-        let site_signing = secret.ed25519.clone();
-        Self {
-            did,
-            site_signing,
-            typed,
-            bytes,
-        }
-    }
-
-    fn thumbprint(&self) -> PubkeyThumbprint {
-        self.typed.thumbprint()
-    }
-}
-
-/// Build a `RacServer` with deterministic site key + an empty
-/// in-memory member key store + in-memory challenge store.
-fn build_server_with_member(
-    site: &Party,
-    member_vc_id: [u8; 16],
-    member: &Party,
-    bucket_url: &str,
-    bucket_index: u32,
-) -> (RacServer, Arc<InMemoryMemberKeyStore>) {
-    let member_store = Arc::new(InMemoryMemberKeyStore::new());
-    member_store.insert(
-        member_vc_id,
-        MemberKeyEntry {
-            member_ed25519_pub: member.typed.ed25519,
-            status_list_ref: StatusListRef::new(bucket_url.to_string(), 0, bucket_index)
-                .expect("URL within cap"),
-            subject_pubkey_thumbprint: member.thumbprint(),
-        },
+fn flow(world: &World) {
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let envelope = world.challenge(&server, NOW);
+    let proof = world.proof(&envelope, NOW);
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0x66; 16])
+        .unwrap();
+    assert_eq!(
+        issued.rac.credential_digest,
+        world.request(NOW).credential_digest
     );
-    let server = RacServer::new(
-        site.did.clone(),
-        site.site_signing.clone(),
-        Arc::new(InMemoryChallengeStore::new()),
-        member_store.clone(),
-    );
-    (server, member_store)
+    let member = world
+        .verifier
+        .authenticate_member(&world.evidence, NOW)
+        .unwrap();
+    let live = world
+        .verifier
+        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2)
+        .unwrap();
+    assert_eq!(live.claim(), &issued.rac);
+    assert!(live.valid_until() <= member.authority_valid_until());
+    assert!(store.get(&ID).unwrap().is_none());
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+        Err(RacError::ChallengeNotFound)
+    ));
+}
+#[test]
+fn within_site_full_signed_round_trip() {
+    flow(&World::new(0));
+}
+#[test]
+fn foreign_home_requires_and_accepts_full_one_hop_path() {
+    flow(&World::new(1));
+}
+#[test]
+fn foreign_home_accepts_complete_transitive_group_authority() {
+    flow(&World::new(2));
 }
 
-/// Build a Message 3 that the test member signs over the canonical
-/// SHA-256 input.
-fn build_proof(
-    member: &Party,
-    site: &Party,
-    challenge: &ReAffirmChallenge,
-    vc_id: [u8; 16],
-) -> ReAffirmProof {
-    let signing_input = proof_signing_input(
-        &challenge.nonce,
-        challenge.site_timestamp,
-        &vc_id,
-        &site.did,
-    );
-    let sig_bytes = member.site_signing.sign(&signing_input).to_bytes();
-    let mut member_sig = [0u8; 64];
-    member_sig.copy_from_slice(&sig_bytes);
-    ReAffirmProof {
-        challenge_id: challenge.challenge_id,
-        nonce_echo: challenge.nonce,
-        site_timestamp_echo: challenge.site_timestamp,
-        vc_id,
-        member_sig,
+#[test]
+fn liveness_for_empty_capabilities_does_not_grant_an_application_scope() {
+    let mut world = World::new(0);
+    world.vc.capabilities = ScopeSet::new();
+    world.publish(NOW);
+    flow(&world);
+    assert!(matches!(
+        world.verifier.verify(VerifierInput::new(
+            world.evidence.envelope.clone(),
+            Scope::admission("mesh.peer").unwrap(),
+            NOW
+        )),
+        Err(VerifierError::CapabilityNotGranted(_))
+    ));
+}
+#[test]
+fn revocation_between_messages_preserves_challenge_and_denies_rac() {
+    for hops in 0..=2 {
+        let world = World::new(hops);
+        let store = Arc::new(InMemoryChallengeStore::new());
+        let server = world.server(store.clone());
+        let challenge = world.challenge(&server, NOW);
+        let proof = world.proof(&challenge, NOW);
+        world.publish_status(&world.vc.status_list_ref, hops, Some(9), NOW + 1);
+        assert!(matches!(
+            server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+            Err(RacError::Membership(VerifierError::Revoked { .. }))
+        ));
+        assert!(store.get(&ID).unwrap().is_some());
     }
 }
-
-// --- positive paths -----------------------------------------------------
-
 #[test]
-fn accepts_full_round_trip() {
-    let site = Party::new(0x10, "site.example");
-    let member = Party::new(0x20, "member.example");
-    let vc_id = [0x11u8; 16];
-    let (server, _) = build_server_with_member(
-        &site,
-        vc_id,
-        &member,
-        "https://site.example/status/0.cbor",
-        7,
-    );
-
-    // Message 1.
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0xCC; 16],
-                challenge_id: [0xDD; 16],
-            },
-            NOW_MS,
-        )
-        .expect("Message 1 accepted");
-    let challenge =
-        ReAffirmChallenge::decode_from_envelope(&challenge_envelope).expect("Message 2 decodes");
-    assert_eq!(challenge.challenge_id, [0xDD; 16]);
-    assert_eq!(challenge.nonce, [0xCC; 16]);
-
-    // Message 3.
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let IssuedRac { rac, envelope: _ } = server
-        .handle_proof(&proof.encode(), NOW_MS + 1_000, [0xEE; 16])
-        .expect("Message 3 accepted");
-    assert_eq!(rac.vc_id_ref, vc_id);
-    assert_eq!(rac.rac_id, [0xEE; 16]);
-    assert_eq!(rac.issuer_did, site.did);
-}
-
-#[test]
-fn verifier_accepts_issued_rac() {
-    let site = Party::new(0x30, "site2.example");
-    let member = Party::new(0x40, "member2.example");
-    let vc_id = [0x22u8; 16];
-    let (server, _) = build_server_with_member(
-        &site,
-        vc_id,
-        &member,
-        "https://site2.example/status/0.cbor",
-        0,
-    );
-    // Drive the flow.
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x33; 16],
-                challenge_id: [0x44; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let issued = server
-        .handle_proof(&proof.encode(), NOW_MS + 100, [0x55; 16])
-        .unwrap();
-
-    // Verifier consumes the RAC envelope.
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    let status = Arc::new(InMemoryStatusProvider::new());
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: site.did.clone(),
-            root_pubkeys: site.bytes.clone(),
-        }],
-        status as Arc<dyn StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        LogId([0u8; 32]),
-    );
-    let verified = verifier
-        .verify_rac(&issued.envelope, &vc_id, &site.did, NOW_MS + 200)
-        .expect("verify_rac");
-    assert_eq!(verified.rac_id, [0x55; 16]);
-}
-
-#[test]
-fn vc_liveness_check_with_status_provider_accepts_unrevoked() {
-    let site = Party::new(0x50, "site3.example");
-    let member = Party::new(0x60, "member3.example");
-    let vc_id = [0x33u8; 16];
-    let bucket_url = "https://site3.example/status/0.cbor";
-    let (server, _) = build_server_with_member(&site, vc_id, &member, bucket_url, 5);
-    let provider = Arc::new(InMemoryStatusProvider::new());
-    provider.insert(
-        bucket_url,
-        StatusListBucket {
-            bucket: 0,
-            bucket_url: bucket_url.to_string(),
-            issuer_did: site.did.clone(),
-            size: 128,
-            frozen: false,
-            issued_at: NOW_MS,
-            bitstring: gzip_bitstring(128, &[]),
-        },
-    );
-    let server = server.with_status_provider(provider as Arc<dyn StatusBucketProvider>);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x77; 16],
-                challenge_id: [0x88; 16],
-            },
-            NOW_MS,
-        )
-        .expect("liveness check passes for unrevoked VC");
-}
-
-// --- negative paths -----------------------------------------------------
-
-#[test]
-fn rejects_timestamp_out_of_tolerance() {
-    let site = Party::new(0x70, "site4.example");
-    let member = Party::new(0x80, "member4.example");
-    let vc_id = [0x44u8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site4.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    // Server's now is 5 minutes off — well past the ±60s window.
-    let now = NOW_MS + 5 * 60 * 1000;
-    let err = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0; 16],
-                challenge_id: [0; 16],
-            },
-            now,
-        )
-        .unwrap_err();
-    assert!(matches!(err, RacError::TimestampOutOfTolerance { .. }));
-}
-
-#[test]
-fn rejects_target_site_mismatch() {
-    let site = Party::new(0x90, "site5.example");
-    let member = Party::new(0xA0, "member5.example");
-    let vc_id = [0x55u8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site5.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: DidUri::new("did:web:other.example").unwrap(),
-    };
-    let err = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0; 16],
-                challenge_id: [0; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap_err();
-    assert!(matches!(err, RacError::TargetSiteMismatch { .. }));
-}
-
-#[test]
-fn rejects_unknown_member() {
-    let site = Party::new(0xB0, "site6.example");
-    let server = RacServer::new(
-        site.did.clone(),
-        site.site_signing.clone(),
-        Arc::new(InMemoryChallengeStore::new()),
-        Arc::new(InMemoryMemberKeyStore::new()), // empty
-    );
-    let req = ReAffirmRequest {
-        vc_id: [0xFF; 16],
-        subject_pubkey_thumbprint: PubkeyThumbprint([0; 32]),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let err = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0; 16],
-                challenge_id: [0; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap_err();
-    assert!(matches!(err, RacError::MemberNotKnown));
-}
-
-#[test]
-fn rejects_subject_thumbprint_mismatch() {
-    let site = Party::new(0xC0, "site7.example");
-    let member = Party::new(0xD0, "member7.example");
-    let vc_id = [0x66u8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site7.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: PubkeyThumbprint([0xFF; 32]), // wrong
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let err = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0; 16],
-                challenge_id: [0; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap_err();
-    assert!(matches!(err, RacError::SubjectThumbprintMismatch));
-}
-
-#[test]
-fn rejects_revoked_vc_at_request_time() {
-    let site = Party::new(0xE0, "site8.example");
-    let member = Party::new(0xF0, "member8.example");
-    let vc_id = [0x77u8; 16];
-    let bucket_url = "https://site8.example/0.cbor";
-    let (server, _) = build_server_with_member(&site, vc_id, &member, bucket_url, 9);
-    let provider = Arc::new(InMemoryStatusProvider::new());
-    provider.insert(
-        bucket_url,
-        StatusListBucket {
-            bucket: 0,
-            bucket_url: bucket_url.to_string(),
-            issuer_did: site.did.clone(),
-            size: 128,
-            frozen: false,
-            issued_at: NOW_MS,
-            bitstring: gzip_bitstring(128, &[9]), // bit 9 set
-        },
-    );
-    let server = server.with_status_provider(provider as Arc<dyn StatusBucketProvider>);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let err = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0; 16],
-                challenge_id: [0; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap_err();
-    assert!(matches!(err, RacError::VcRevoked));
-}
-
-#[test]
-fn rejects_replayed_proof_via_single_use() {
-    let site = Party::new(0x11, "site9.example");
-    let member = Party::new(0x12, "member9.example");
-    let vc_id = [0x88u8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site9.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x99; 16],
-                challenge_id: [0xAA; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    // First redemption succeeds.
-    server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0xBB; 16])
-        .unwrap();
-    // Second redemption of the same challenge_id is single-use rejected.
-    let err = server
-        .handle_proof(&proof.encode(), NOW_MS + 20, [0xCC; 16])
-        .unwrap_err();
-    assert!(matches!(err, RacError::ChallengeNotFound));
-}
-
-#[test]
-fn rejects_expired_challenge_in_proof() {
-    let site = Party::new(0x21, "site10.example");
-    let member = Party::new(0x22, "member10.example");
-    let vc_id = [0x99u8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site10.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0xDE; 16],
-                challenge_id: [0xAD; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    // Now is past challenge.valid_until.
-    let too_late = challenge.valid_until + 1;
-    let err = server
-        .handle_proof(&proof.encode(), too_late, [0xEF; 16])
-        .unwrap_err();
-    assert!(matches!(err, RacError::ChallengeExpired { .. }));
-}
-
-#[test]
-fn rejects_nonce_echo_mismatch() {
-    let site = Party::new(0x31, "site11.example");
-    let member = Party::new(0x32, "member11.example");
-    let vc_id = [0xAAu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site11.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0xAB; 16],
-                challenge_id: [0xCD; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let mut proof = build_proof(&member, &site, &challenge, vc_id);
-    // Tamper with the nonce echo.
-    proof.nonce_echo = [0xFF; 16];
-    let err = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0; 16])
-        .unwrap_err();
-    assert!(matches!(err, RacError::NonceEchoMismatch));
-}
-
-#[test]
-fn rejects_member_signature_failure() {
-    let site = Party::new(0x41, "site12.example");
-    let member = Party::new(0x42, "member12.example");
-    let other = Party::new(0x43, "other12.example");
-    let vc_id = [0xBBu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://site12.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x12; 16],
-                challenge_id: [0x34; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    // Build proof with the WRONG signing party.
-    let proof = build_proof(&other, &site, &challenge, vc_id);
-    let err = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0; 16])
-        .unwrap_err();
-    assert!(matches!(err, RacError::MemberSignatureFailed));
-}
-
-// --- verifier-side negatives --------------------------------------------
-
-#[test]
-fn verifier_rejects_rac_with_wrong_vc_id() {
-    let site = Party::new(0x51, "vsite1.example");
-    let member = Party::new(0x52, "vmember1.example");
-    let vc_id = [0xCCu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://vsite1.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x56; 16],
-                challenge_id: [0x78; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let issued = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0x99; 16])
-        .unwrap();
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    let status = Arc::new(InMemoryStatusProvider::new());
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: site.did.clone(),
-            root_pubkeys: site.bytes.clone(),
-        }],
-        status as Arc<dyn StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        LogId([0u8; 32]),
-    );
-    let err = verifier
-        .verify_rac(&issued.envelope, &[0xFF; 16], &site.did, NOW_MS + 100)
-        .unwrap_err();
-    assert!(matches!(err, VerifierError::RacWrongVcId));
-}
-
-#[test]
-fn verifier_rejects_rac_from_untrusted_issuer() {
-    let site = Party::new(0x61, "vsite2.example");
-    let member = Party::new(0x62, "vmember2.example");
-    let other = Party::new(0x63, "other-trust.example");
-    let vc_id = [0xDDu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://vsite2.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x77; 16],
-                challenge_id: [0x66; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let issued = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0xAB; 16])
-        .unwrap();
-    // Verifier trusts `other`, not `site`.
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    let status = Arc::new(InMemoryStatusProvider::new());
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: other.did.clone(),
-            root_pubkeys: other.bytes.clone(),
-        }],
-        status as Arc<dyn StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        LogId([0u8; 32]),
-    );
-    // Asking for verification against `site.did` fires
-    // `IssuerPubkeysUnauthenticated` because the verifier has no
-    // pinned root for that DID.
-    let err = verifier
-        .verify_rac(&issued.envelope, &vc_id, &site.did, NOW_MS + 100)
-        .unwrap_err();
-    assert!(matches!(err, VerifierError::IssuerPubkeysUnauthenticated));
-}
-
-#[test]
-fn verifier_rejects_expired_rac() {
-    let site = Party::new(0x71, "vsite3.example");
-    let member = Party::new(0x72, "vmember3.example");
-    let vc_id = [0xEEu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://vsite3.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x88; 16],
-                challenge_id: [0x99; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let issued = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0xCD; 16])
-        .unwrap();
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    let status = Arc::new(InMemoryStatusProvider::new());
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: site.did.clone(),
-            root_pubkeys: site.bytes.clone(),
-        }],
-        status as Arc<dyn StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        LogId([0u8; 32]),
-    );
-    // 2 hours later — past the 1-hour RAC validity.
-    let err = verifier
-        .verify_rac(
-            &issued.envelope,
-            &vc_id,
-            &site.did,
-            NOW_MS + 2 * 60 * 60 * 1000 + 1,
-        )
-        .unwrap_err();
-    assert!(matches!(err, VerifierError::RacExpired { .. }));
-}
-
-#[test]
-fn verifier_rejects_rac_not_yet_valid() {
-    // Symmetry with `verifier_rejects_expired_rac` — a `now_ms` in
-    // the past relative to `rac.issued_at` (caller's clock badly
-    // skewed or fabricated timestamp).
-    let site = Party::new(0x73, "vsite4.example");
-    let member = Party::new(0x74, "vmember4.example");
-    let vc_id = [0xDDu8; 16];
-    let (server, _) =
-        build_server_with_member(&site, vc_id, &member, "https://vsite4.example/0.cbor", 0);
-    let req = ReAffirmRequest {
-        vc_id,
-        subject_pubkey_thumbprint: member.thumbprint(),
-        member_timestamp: NOW_MS,
-        target_site_did: site.did.clone(),
-    };
-    let challenge_envelope = server
-        .handle_request(
-            &req.encode(),
-            NonceMaterial {
-                nonce: [0x77; 16],
-                challenge_id: [0x66; 16],
-            },
-            NOW_MS,
-        )
-        .unwrap();
-    let challenge = ReAffirmChallenge::decode_from_envelope(&challenge_envelope).unwrap();
-    let proof = build_proof(&member, &site, &challenge, vc_id);
-    let issued = server
-        .handle_proof(&proof.encode(), NOW_MS + 10, [0xAB; 16])
-        .unwrap();
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    let status = Arc::new(InMemoryStatusProvider::new());
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: site.did.clone(),
-            root_pubkeys: site.bytes.clone(),
-        }],
-        status as Arc<dyn StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        LogId([0u8; 32]),
-    );
-    // 1 hour BEFORE issuance — verifier's clock is behind.
-    let now_in_past = issued.rac.issued_at.saturating_sub(60 * 60 * 1000);
-    let err = verifier
-        .verify_rac(&issued.envelope, &vc_id, &site.did, now_in_past)
-        .unwrap_err();
-    assert!(matches!(err, VerifierError::RacNotYetValid { .. }));
-}
-
-// --- silence the linter on unused test helpers --------------------------
-
-#[allow(dead_code)]
-fn _signed_status_helper(
-    site: &Party,
-    bucket: &StatusListBucket,
-) -> SignedStatusProvider<InMemoryRawStatusProvider> {
-    let payload = bucket.encode_payload();
-    let sig = site.site_signing.sign(&payload).to_bytes();
-    let mut sig_arr = [0u8; 64];
-    sig_arr.copy_from_slice(&sig);
-    let envelope = Ed25519Envelope {
-        payload,
-        signature: sig_arr,
-    };
-    let raw = InMemoryRawStatusProvider::new();
-    raw.insert("https://x/0.cbor", envelope);
-    let mut keys = std::collections::HashMap::new();
-    keys.insert(site.did.clone(), site.typed.ed25519);
-    SignedStatusProvider::new(raw, keys)
-}
-
-#[test]
-fn configured_rac_liveness_rejects_foreign_issuer_list_or_number() {
-    use prudent_admission::verifier::StatusError;
-    use prudent_core::codec::CosePurpose;
-    use std::collections::HashMap;
-    let site = Party::new(0x98, "site-reference.example");
-    let member = Party::new(0x99, "member-reference.example");
-    let url = "https://site-reference.example/status/0.cbor";
-    let id = [0x98; 16];
-    for failure in ["issuer", "url", "number"] {
-        let (server, _) = build_server_with_member(&site, id, &member, url, 0);
-        let foreign = DidUri::new("did:web:foreign-reference.example").unwrap();
-        let bucket = StatusListBucket {
-            bucket: if failure == "number" { 1 } else { 0 },
-            bucket_url: if failure == "url" {
-                "https://site-reference.example/other/0.cbor"
-            } else {
-                url
-            }
-            .into(),
-            issuer_did: if failure == "issuer" {
-                foreign.clone()
-            } else {
-                site.did.clone()
-            },
-            size: 8,
-            frozen: false,
-            issued_at: NOW_MS,
-            bitstring: gzip_bitstring(8, &[]),
-        };
-        let raw = InMemoryRawStatusProvider::new();
-        raw.insert(
-            url,
-            Ed25519Envelope::sign(
-                bucket.encode_payload(),
-                CosePurpose::StatusBucket,
-                &site.site_signing,
-            )
-            .unwrap(),
+fn every_federation_link_is_rechecked_at_proof_time() {
+    for hop in 0..2 {
+        let world = World::new(2);
+        let store = Arc::new(InMemoryChallengeStore::new());
+        let server = world.server(store.clone());
+        let proof = world.proof(&world.challenge(&server, NOW), NOW);
+        world.publish_status(&world.tcs[hop].status_list_ref, hop, Some(5), NOW + 1);
+        assert!(
+            matches!(server.handle_proof(&proof.encode(),&world.evidence,NOW+1,[0;16]),Err(RacError::Membership(VerifierError::ChainRevoked{hop:actual,..})) if actual==hop)
         );
-        let roots = HashMap::from([
-            (site.did.clone(), site.typed.ed25519),
-            (foreign, site.typed.ed25519),
-        ]);
-        let server = server.with_status_provider(Arc::new(SignedStatusProvider::new(raw, roots)));
-        let request = ReAffirmRequest {
-            vc_id: id,
-            subject_pubkey_thumbprint: member.thumbprint(),
-            member_timestamp: NOW_MS,
-            target_site_did: site.did.clone(),
-        };
-        let nonce = NonceMaterial {
-            nonce: [0x98; 16],
-            challenge_id: [0x99; 16],
-        };
-        let error = server
-            .handle_request(&request.encode(), nonce, NOW_MS)
-            .unwrap_err();
-        assert!(match error {
-            RacError::StatusFetch(StatusError::IssuerMismatch { .. }) => failure == "issuer",
-            RacError::StatusFetch(StatusError::BucketUrlMismatch { .. }) => failure == "url",
-            RacError::StatusFetch(StatusError::BucketMismatch { .. }) => failure == "number",
-            _ => false,
-        });
+        assert!(store.get(&ID).unwrap().is_some());
     }
+}
+#[test]
+fn group_revocation_and_source_failure_are_not_optional_at_proof_time() {
+    let world = World::new(2);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    world.source.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+        Err(RacError::Membership(VerifierError::StatusFetch(_)))
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    world.source.fail.store(false, Ordering::SeqCst);
+    world.publish_status(&world.groups[0].status_list_ref, 0, Some(7), NOW + 2);
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+        Err(RacError::Membership(
+            VerifierError::FederationGroupRevoked { .. }
+        ))
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+}
+#[test]
+fn omitting_group_or_corrupting_receipt_cannot_reaffirm_foreign_member() {
+    let world = World::new(2);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    let mut bad = world.evidence.clone();
+    bad.federation_groups.clear();
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &bad, NOW + 1, [0; 16]),
+        Err(RacError::Membership(
+            VerifierError::TransitivityNotAuthorized { .. }
+        ))
+    ));
+    bad = world.evidence.clone();
+    bad.chain[1].envelope.receipt.anchor.signature[0] ^= 1;
+    assert!(server
+        .handle_proof(&proof.encode(), &bad, NOW + 1, [0; 16])
+        .is_err());
+    assert!(store.get(&ID).unwrap().is_some());
+    server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16])
+        .unwrap();
+}
+#[test]
+fn each_signed_authority_expiry_caps_challenge_and_issued_rac() {
+    for kind in 0..4 {
+        let mut world = World::new(2);
+        let deadline = NOW + 120_000;
+        match kind {
+            0 => world.vc.valid_until = deadline,
+            1 => world.tcs[1].valid_until = deadline,
+            2 => world.groups[0].valid_until = deadline,
+            _ => world.deltas.push(CapabilityDelta {
+                delta_id: [0x77; 16],
+                vc_id_ref: world.vc.vc_id,
+                issuer: world.vc.issuer.clone(),
+                added_capabilities: ScopeSet::new(),
+                removed_capabilities: ScopeSet::new(),
+                valid_from: NOW - 1,
+                valid_until: deadline,
+            }),
+        }
+        world.publish(NOW);
+        let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+        let envelope = world.challenge(&server, NOW);
+        let c = World::decode_challenge(&envelope);
+        assert_eq!(c.authority_valid_until, deadline);
+        assert_eq!(c.valid_until, deadline);
+        let proof = world.proof(&envelope, NOW);
+        let issued = server
+            .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+            .unwrap();
+        assert_eq!(issued.rac.valid_until, deadline, "authority kind {kind}");
+    }
+}
+#[test]
+fn proof_time_new_authority_cannot_extend_original_challenge_ceiling() {
+    let mut world = World::new(1);
+    world.tcs[0].valid_until = NOW + 120_000;
+    world.publish(NOW);
+    let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+    let envelope = world.challenge(&server, NOW);
+    let proof = world.proof(&envelope, NOW);
+    world.tcs[0].valid_until = NOW + 86_400_000;
+    world.publish(NOW + 1);
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .unwrap();
+    assert_eq!(issued.rac.valid_until, NOW + 120_000);
+}
+#[test]
+fn same_uuid_different_signed_content_cannot_reuse_challenge_or_rac() {
+    let mut world = World::new(0);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let envelope = world.challenge(&server, NOW);
+    let proof = world.proof(&envelope, NOW);
+    let old = world.evidence.clone();
+    let old_member = world.verifier.authenticate_member(&old, NOW).unwrap();
+    world.vc.capabilities = ScopeSet::new();
+    world.publish(NOW + 1);
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+        Err(RacError::CredentialMismatch)
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    // Refresh only the detachable old proof against the new append-only head.
+    let mut refreshed = old;
+    refreshed.envelope.receipt = world
+        .log
+        .proof_at_latest(refreshed.envelope.receipt.inclusion.log_index)
+        .unwrap();
+    let issued = server
+        .handle_proof(&proof.encode(), &refreshed, NOW + 2, [0; 16])
+        .unwrap();
+    let new_member = world
+        .verifier
+        .authenticate_member(&world.evidence, NOW + 2)
+        .unwrap();
+    assert!(matches!(
+        world
+            .verifier
+            .verify_rac(&issued.envelope, &new_member, &world.sites[0].did, NOW + 3),
+        Err(VerifierError::RacWrongCredential)
+    ));
+    world
+        .verifier
+        .verify_rac(&issued.envelope, &old_member, &world.sites[0].did, NOW + 3)
+        .unwrap();
+}
+#[test]
+fn wrong_request_digest_key_thumbprint_timestamp_and_site_reject_without_insertion() {
+    let world = World::new(0);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    for case in 0..5 {
+        let mut req = world.request(NOW);
+        match case {
+            0 => req.credential_digest.0[0] ^= 1,
+            1 => req.vc_id[0] ^= 1,
+            2 => req.subject_pubkey_thumbprint.0[0] ^= 1,
+            3 => req.member_timestamp -= 60_001,
+            _ => {
+                req.target_site_did =
+                    prudent_core::credentials::DidUri::new("did:web:wrong.example").unwrap()
+            }
+        }
+        assert!(server
+            .handle_request(
+                &req.encode(),
+                &world.evidence,
+                NonceMaterial {
+                    nonce: NONCE,
+                    challenge_id: ID
+                },
+                NOW
+            )
+            .is_err());
+        assert!(store.is_empty().unwrap());
+    }
+}
+#[test]
+fn issuer_requires_its_own_matching_single_anchor() {
+    let world = World::new(1);
+    assert!(matches!(
+        RacServer::new(
+            world.verifier.clone(),
+            world.sites[1].secret.ed25519.clone(),
+            Arc::new(InMemoryChallengeStore::new())
+        ),
+        Err(RacError::IssuerPolicy)
+    ));
+    let mixed = Verifier::new(
+        world.sites.iter().map(|s| s.root()).collect(),
+        world.source.clone(),
+        world.cache.clone(),
+        LOG,
+    );
+    assert!(matches!(
+        RacServer::new(
+            mixed,
+            world.sites[0].secret.ed25519.clone(),
+            Arc::new(InMemoryChallengeStore::new())
+        ),
+        Err(RacError::IssuerPolicy)
+    ));
+}
+#[test]
+fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
+    let mut world = World::new(1);
+    let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .unwrap();
+    let member = world
+        .verifier
+        .authenticate_member(&world.evidence, NOW)
+        .unwrap();
+    let other = Verifier::new(
+        vec![world.sites[0].root()],
+        world.source.clone(),
+        world.cache.clone(),
+        LOG,
+    );
+    assert!(matches!(
+        other.verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2),
+        Err(VerifierError::MembershipContextMismatch)
+    ));
+    let clone = world.verifier.clone();
+    clone
+        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2)
+        .unwrap();
+    assert!(world
+        .verifier
+        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW - 1)
+        .is_err());
+    world.tcs[0].valid_until = NOW + 100;
+    world.publish(NOW + 2);
+    let shorter = world
+        .verifier
+        .authenticate_member(&world.evidence, NOW + 2)
+        .unwrap();
+    assert_eq!(
+        world
+            .verifier
+            .verify_rac(&issued.envelope, &shorter, &world.sites[0].did, NOW + 3)
+            .unwrap()
+            .valid_until(),
+        NOW + 100
+    );
+    assert!(world
+        .verifier
+        .verify_rac(&issued.envelope, &shorter, &world.sites[0].did, NOW + 100)
+        .is_err());
+}
+#[test]
+fn member_builder_verifies_pinned_purpose_site_key_content_and_window() {
+    let world = World::new(0);
+    let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+    let envelope = world.challenge(&server, NOW);
+    for case in 0..6 {
+        let mut ch = World::decode_challenge(&envelope);
+        match case {
+            0 => ch.credential_digest.0[0] ^= 1,
+            1 => {
+                ch.site_did =
+                    prudent_core::credentials::DidUri::new("did:web:wrong.example").unwrap()
+            }
+            2 => ch.authority_valid_until = world.vc.valid_until + 1,
+            3 => ch.valid_until = ch.site_timestamp,
+            4 => ch.valid_until += 1,
+            _ => ch.site_timestamp += 60_001,
+        }
+        let purpose = if case == 4 {
+            CosePurpose::Reaffirmation
+        } else {
+            CosePurpose::ReaffirmationChallenge
+        };
+        let bad =
+            Ed25519Envelope::sign(ch.encode_payload(), purpose, &world.sites[0].secret.ed25519)
+                .unwrap();
+        assert!(
+            ReAffirmProof::from_challenge(
+                &bad,
+                &world.sites[0].did,
+                &world.sites[0].secret.ed25519.verifying_key(),
+                &world.evidence.envelope.envelope,
+                &world.member.secret.ed25519,
+                NOW
+            )
+            .is_err(),
+            "case {case}"
+        );
+    }
+    let wrong = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+    assert!(ReAffirmProof::from_challenge(
+        &envelope,
+        &world.sites[0].did,
+        &wrong.verifying_key(),
+        &world.evidence.envelope.envelope,
+        &world.member.secret.ed25519,
+        NOW
+    )
+    .is_err());
+    assert!(ReAffirmProof::from_challenge(
+        &envelope,
+        &world.sites[0].did,
+        &world.sites[0].secret.ed25519.verifying_key(),
+        &world.evidence.envelope.envelope,
+        &wrong,
+        NOW
+    )
+    .is_err());
+}
+#[test]
+fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
+    let world = World::new(0);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let envelope = world.challenge(&server, NOW);
+    for field in 0..5 {
+        let mut ch = World::decode_challenge(&envelope);
+        match field {
+            0 => ch.challenge_id[0] ^= 1,
+            1 => ch.nonce[0] ^= 1,
+            2 => ch.site_timestamp += 1,
+            3 => ch.valid_until -= 1,
+            _ => ch.authority_valid_until -= 1,
+        }
+        let changed = Ed25519Envelope::sign(
+            ch.encode_payload(),
+            CosePurpose::ReaffirmationChallenge,
+            &world.sites[0].secret.ed25519,
+        )
+        .unwrap();
+        let mut proof = world.proof(&changed, NOW);
+        proof.challenge_id = ID;
+        assert!(
+            matches!(
+                server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+                Err(RacError::MemberSignatureFailed)
+            ),
+            "field {field}"
+        );
+        assert!(store.get(&ID).unwrap().is_some());
+    }
+    server
+        .handle_proof(
+            &world.proof(&envelope, NOW).encode(),
+            &world.evidence,
+            NOW + 2,
+            [0; 16],
+        )
+        .unwrap();
+}
+#[test]
+fn membership_evidence_resource_limits_precede_decode_and_signature_work() {
+    let world = World::new(0);
+    let mut evidence = world.evidence.clone();
+    evidence.active_deltas = vec![world.evidence.envelope.clone(); 33];
+    assert!(matches!(
+        world.verifier.authenticate_member(&evidence, NOW),
+        Err(VerifierError::TooManyPresented { .. })
+    ));
+    evidence = world.evidence.clone();
+    evidence.envelope.envelope.payload = vec![0; 64 * 1024 + 1];
+    assert!(matches!(
+        world.verifier.authenticate_member(&evidence, NOW),
+        Err(VerifierError::EvidenceTooLarge(_))
+    ));
+    evidence = world.evidence.clone();
+    let mut large = world.evidence.envelope.clone();
+    large.envelope.payload = vec![0; 48 * 1024];
+    evidence.active_deltas = vec![large; 12];
+    assert!(matches!(
+        world.verifier.authenticate_member(&evidence, NOW),
+        Err(VerifierError::EvidenceTooLarge("aggregate evidence"))
+    ));
+}
+
+#[test]
+fn recovered_status_source_retries_the_same_valid_challenge() {
+    let world = World::new(0);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    world.source.fail.store(true, Ordering::SeqCst);
+    assert!(server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .is_err());
+    assert!(store.get(&ID).unwrap().is_some());
+    world.source.fail.store(false, Ordering::SeqCst);
+    server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16])
+        .unwrap();
+}
+#[test]
+fn proof_time_shorter_authority_caps_the_new_rac() {
+    let mut world = World::new(1);
+    let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    world.tcs[0].valid_until = NOW + 120_000;
+    world.publish(NOW + 1);
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .unwrap();
+    assert_eq!(issued.rac.valid_until, NOW + 120_000);
+}
+#[test]
+fn expired_or_not_yet_valid_base_cannot_create_a_challenge() {
+    for future in [false, true] {
+        let mut world = World::new(0);
+        if future {
+            world.vc.valid_from = NOW + 1;
+        } else {
+            world.vc.valid_until = NOW - 1;
+        }
+        world.publish(NOW);
+        let store = Arc::new(InMemoryChallengeStore::new());
+        let server = world.server(store.clone());
+        assert!(matches!(
+            server.handle_request(
+                &world.request(NOW).encode(),
+                &world.evidence,
+                NonceMaterial {
+                    nonce: NONCE,
+                    challenge_id: ID
+                },
+                NOW
+            ),
+            Err(RacError::Membership(_))
+        ));
+        assert!(store.is_empty().unwrap());
+    }
+}
+
+#[test]
+fn source_failure_or_revocation_at_request_cannot_insert_a_challenge() {
+    let world = World::new(0);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    world.source.fail.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        server.handle_request(
+            &world.request(NOW).encode(),
+            &world.evidence,
+            NonceMaterial {
+                nonce: NONCE,
+                challenge_id: ID
+            },
+            NOW
+        ),
+        Err(RacError::Membership(VerifierError::StatusFetch(_)))
+    ));
+    assert!(store.is_empty().unwrap());
+    world.source.fail.store(false, Ordering::SeqCst);
+    world.publish_status(&world.vc.status_list_ref, 0, Some(9), NOW);
+    assert!(matches!(
+        server.handle_request(
+            &world.request(NOW).encode(),
+            &world.evidence,
+            NonceMaterial {
+                nonce: NONCE,
+                challenge_id: ID
+            },
+            NOW
+        ),
+        Err(RacError::Membership(VerifierError::Revoked { .. }))
+    ));
+    assert!(store.is_empty().unwrap());
+}
+#[test]
+fn missing_foreign_path_and_unused_direct_path_are_rejected() {
+    let world = World::new(1);
+    let mut evidence = world.evidence.clone();
+    evidence.chain.clear();
+    assert!(matches!(
+        world.verifier.authenticate_member(&evidence, NOW),
+        Err(VerifierError::ChainBreak(_))
+    ));
+    let world = World::new(0);
+    let mut evidence = world.evidence.clone();
+    evidence
+        .chain
+        .push(prudent_admission::verifier::ChainLink::new(
+            evidence.envelope.clone(),
+        ));
+    assert!(matches!(
+        world.verifier.authenticate_member(&evidence, NOW),
+        Err(VerifierError::UnusedDirectTrustChain)
+    ));
+}
+#[test]
+fn checkpoint_expiring_between_messages_requires_recovery_before_redemption() {
+    use prudent_admission::transparency::{RekorError, STHCache, SignedCheckpoint};
+    let mut world = World::new(0);
+    let cp = &world.evidence.envelope.receipt.inclusion.checkpoint;
+    world
+        .cache
+        .advance(
+            &LOG,
+            SignedCheckpoint {
+                origin: "test-model".into(),
+                tree_size: cp.tree_size,
+                root_hash: cp.root_hash,
+                note_bytes: vec![],
+                observed_at: NOW / 1000 - 86_400 + 1,
+            },
+        )
+        .unwrap();
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    assert!(matches!(
+        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2001, [0; 16]),
+        Err(RacError::Membership(VerifierError::Rekor(
+            RekorError::STHStale
+        )))
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    world.refresh_receipts(NOW + 2002);
+    server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 2002, [0; 16])
+        .unwrap();
+}
+#[test]
+fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
+    let world = World::new(0);
+    let server = world.server(Arc::new(InMemoryChallengeStore::new()));
+    let proof = world.proof(&world.challenge(&server, NOW), NOW);
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .unwrap();
+    let member = world
+        .verifier
+        .authenticate_member(&world.evidence, NOW)
+        .unwrap();
+    for case in 0..7 {
+        let mut rac = issued.rac.clone();
+        match case {
+            0 => rac.vc_id_ref[0] ^= 1,
+            1 => rac.credential_digest.0[0] ^= 1,
+            2 => {
+                rac.issuer_did =
+                    prudent_core::credentials::DidUri::new("did:web:wrong.example").unwrap()
+            }
+            3 => rac.issued_at = NOW + 100,
+            4 => {
+                rac.issued_at = NOW - 1000;
+                rac.valid_until = NOW + 2;
+            }
+            5 => rac.valid_until = rac.issued_at + 86_400_001,
+            _ => rac.valid_until = rac.issued_at,
+        }
+        let env = Ed25519Envelope::sign(
+            rac.encode_payload(),
+            CosePurpose::Reaffirmation,
+            &world.sites[0].secret.ed25519,
+        )
+        .unwrap();
+        let result = world
+            .verifier
+            .verify_rac(&env, &member, &world.sites[0].did, NOW + 2);
+        assert!(result.is_err(), "case {case}");
+    }
+    let mut env = issued.envelope;
+    env.signature[0] ^= 1;
+    assert!(world
+        .verifier
+        .verify_rac(&env, &member, &world.sites[0].did, NOW + 2)
+        .is_err());
+    env.payload = vec![0; 4097];
+    assert!(matches!(
+        world
+            .verifier
+            .verify_rac(&env, &member, &world.sites[0].did, NOW + 2),
+        Err(VerifierError::EvidenceTooLarge(_))
+    ));
+}
+
+#[test]
+fn in_flight_proof_cannot_transfer_to_another_site_signing_key() {
+    // Independent fixture log roots are explicit test anchors, as in World.
+    // Both policies fully authenticate the same foreign member; the Site key
+    // is the only intended difference in the proof's signing context.
+    let old = World::new(1);
+    let next = World::with_root_seed(1, NOW, 0x99);
+    assert_eq!(old.sites[0].did, next.sites[0].did);
+    assert_ne!(old.sites[0].keys.ed25519, next.sites[0].keys.ed25519);
+    assert_eq!(
+        old.evidence.envelope.envelope,
+        next.evidence.envelope.envelope
+    );
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let old_server = old.server(store.clone());
+    let next_server = next.server(store.clone());
+    let proof = old.proof(&old.challenge(&old_server, NOW), NOW);
+    next.verifier
+        .authenticate_member(&next.evidence, NOW + 1)
+        .unwrap();
+    assert!(matches!(
+        next_server.handle_proof(&proof.encode(), &next.evidence, NOW + 1, [0; 16]),
+        Err(RacError::MemberSignatureFailed)
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    old_server
+        .handle_proof(&proof.encode(), &old.evidence, NOW + 2, [0; 16])
+        .unwrap();
 }
