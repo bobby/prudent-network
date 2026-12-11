@@ -283,7 +283,11 @@ issuer/key context, opening, purpose or log invalidates the original receipt.
 
 **Checkpoint and cache rules.** Authenticate C2SP notes, preserve the pinned
 origin and key, and enforce monotonic tree size with equal-size root equality.
-A cached checkpoint expires after 24 hours; authorized Disaster Mode extends
+In the process-local cache, a checkpoint with unchanged size and root retains
+its original observation time and deadline (ADR-0119). A forward advance
+requires a nonregressing observation time. Online fetch records the
+observation after receiving the bounded response from the configured HTTPS
+origin. A cached checkpoint expires after 24 hours; authorized Disaster Mode extends
 that window to 30 days. The cache exports the actual consumed checkpoint's
 half-open freshness deadline. Future observations and overflowing deadlines
 fail closed (ADR-0103); an unsigned observation field is not a time attestation.

@@ -41,6 +41,7 @@
 //! - **Witness cosignature quorum.** Phase 1D.
 
 use futures_util::StreamExt;
+use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::transparency::ContentInclusion;
 
 use thiserror::Error;
@@ -103,6 +104,11 @@ pub enum RekorError {
     #[error("checkpoint observation time is future or its deadline overflows")]
     STHTimeInvalid,
 
+    #[error("invalid checkpoint endpoint")]
+    CheckpointEndpoint,
+    #[error("checkpoint refresh clock: {0}")]
+    RefreshTime(#[from] DecisionTimeError),
+
     /// Inclusion-proof verification failed.
     #[error("inclusion-proof verification failed: {0}")]
     Proof(#[from] ProofError),
@@ -142,10 +148,10 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
     /// path doesn't silently drop the last segment of a deployment-
     /// hosted prefix (e.g., `https://logs.example/prudent`).
     pub fn build(self) -> Result<RekorClient<'a, C>, RekorError> {
-        let http = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(RESPONSE_TIMEOUT_SECS))
+        if !valid_checkpoint_url(&self.base_url) {
+            return Err(RekorError::CheckpointEndpoint);
+        }
+        let http = checkpoint_client_builder()
             .build()
             .map_err(|e| RekorError::ClientBuildFailed(e.to_string()))?;
         Ok(RekorClient {
@@ -157,6 +163,24 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
             http,
         })
     }
+}
+
+fn checkpoint_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(RESPONSE_TIMEOUT_SECS))
+}
+
+fn valid_checkpoint_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// Ensure the base URL's path ends in `/` so `Url::join` against a
@@ -263,8 +287,8 @@ impl<C: STHCache> RekorClient<'_, C> {
         Ok(())
     }
 
-    /// Decode + signature-verify a raw checkpoint note and advance
-    /// the cache.
+    /// Decode and authenticate a raw checkpoint note, then return the
+    /// currently usable cached checkpoint.
     ///
     /// This is the synchronous half of `refresh_sth`: callers that
     /// already hold the bytes (e.g., from a wiremock test or from a
@@ -282,8 +306,13 @@ impl<C: STHCache> RekorClient<'_, C> {
             Some(&self.expected_origin),
             now_secs,
         )?;
-        self.cache.advance(&self.log_id, checkpoint.clone())?;
-        Ok(checkpoint)
+        self.cache.advance(&self.log_id, checkpoint)?;
+        match self.cache.lookup(&self.log_id, now_secs) {
+            STHLookup::Fresh(accepted, _) => Ok(accepted),
+            STHLookup::Stale => Err(RekorError::STHStale),
+            STHLookup::Missing => Err(RekorError::NoCachedSTH),
+            STHLookup::InvalidTime => Err(RekorError::STHTimeInvalid),
+        }
     }
 
     /// Fetch the log's current signed checkpoint, verify the note
@@ -294,7 +323,8 @@ impl<C: STHCache> RekorClient<'_, C> {
     /// `path` is appended to `base_url`. The Sigstore Rekor v2
     /// convention is `/api/v2/checkpoint`; we don't hard-code it
     /// because admission deployments may host the log at a different
-    /// well-known path.
+    /// well-known path. The resolved URL must use the configured origin.
+    /// Observe the decision clock after the response has been read.
     ///
     /// The response body is bounded by [`MAX_RESPONSE_BYTES`] via a
     /// streaming accumulator (per L7) so an adversarial server
@@ -303,12 +333,16 @@ impl<C: STHCache> RekorClient<'_, C> {
     pub async fn refresh_sth(
         &self,
         path: &str,
-        now_secs: u64,
+        time: DecisionTime,
     ) -> Result<SignedCheckpoint, RekorError> {
         let url = self
             .base_url
             .join(path)
-            .map_err(|e| RekorError::Transport(format!("url join: {e}")))?;
+            .map_err(|_| RekorError::CheckpointEndpoint)?;
+        if !valid_checkpoint_url(&url) || url.origin() != self.base_url.origin() {
+            return Err(RekorError::CheckpointEndpoint);
+        }
+        time.now_ms()?;
         let resp = self
             .http
             .get(url)
@@ -324,7 +358,7 @@ impl<C: STHCache> RekorClient<'_, C> {
         // Reject early on a misbehaved server that *does* advertise a
         // body bigger than our cap, before any bytes are pulled.
         if let Some(len) = resp.content_length() {
-            if len as usize > MAX_RESPONSE_BYTES {
+            if len > MAX_RESPONSE_BYTES as u64 {
                 return Err(RekorError::Transport(format!(
                     "response body too large: content-length {len}"
                 )));
@@ -337,14 +371,14 @@ impl<C: STHCache> RekorClient<'_, C> {
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| RekorError::Transport(e.to_string()))?;
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            if chunk.len() > MAX_RESPONSE_BYTES - buf.len() {
                 return Err(RekorError::Transport(format!(
                     "response body too large: would exceed {MAX_RESPONSE_BYTES} bytes"
                 )));
             }
             buf.extend_from_slice(&chunk);
         }
-        self.ingest_checkpoint(&buf, now_secs)
+        self.ingest_checkpoint(&buf, time.now_ms()? / 1_000)
     }
 
     /// Borrow the cache for callers that want to inspect stats /
@@ -661,6 +695,133 @@ mod tests {
             .latest(client.log_id(), 1_700_000_000)
             .unwrap();
         assert_eq!(cached.tree_size, 7);
+    }
+
+    #[test]
+    fn repeated_signed_checkpoint_does_not_renew_authority() {
+        let origin = "rekor.example.com/log-1";
+        let (original, vkey) = build_signed_checkpoint(origin, 7, [0x91; 32]);
+        let (advanced, _) = build_signed_checkpoint(origin, 8, [0x92; 32]);
+        let cache = MemorySTHCache::new();
+        let client = RekorClientBuilder::new(
+            Url::parse("https://rekor.example/").unwrap(),
+            super::super::PinnedContentLog::new(origin.into(), vkey).unwrap(),
+            &cache,
+        )
+        .build()
+        .unwrap();
+        let now = 1_700_000_000;
+        let expires = now + super::super::cache::NOMINAL_TTL_SECS;
+        client.ingest_checkpoint(&original, now).unwrap();
+        assert_eq!(
+            client
+                .ingest_checkpoint(&original, expires - 1)
+                .unwrap()
+                .observed_at,
+            now,
+        );
+        assert!(matches!(
+            client.ingest_checkpoint(&original, expires),
+            Err(RekorError::STHStale)
+        ));
+        assert_eq!(
+            client
+                .ingest_checkpoint(&advanced, expires)
+                .unwrap()
+                .observed_at,
+            expires
+        );
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn refresh_rejects_a_different_endpoint_origin_before_io() {
+        let cache = MemorySTHCache::new();
+        let client = make_client(0xaa, &cache);
+        let clock = prudent_core::clock::FixedClock::new(1_700_000_000_000);
+        for path in [
+            "https://other.example/checkpoint",
+            "//other.example/checkpoint",
+            "/checkpoint?member=example",
+        ] {
+            assert!(matches!(
+                client.refresh_sth(path, clock.decision()).await,
+                Err(RekorError::CheckpointEndpoint)
+            ));
+        }
+        assert_eq!(cache.cache_stats().entries, 0);
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn refresh_observes_time_after_the_signed_https_response() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let key = rcgen::generate_simple_self_signed(vec![host.ip().to_string()]).unwrap();
+        let root = reqwest::Certificate::from_der(key.cert.der()).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let origin = "rekor.example.com/log-1";
+        let (note, vkey) = build_signed_checkpoint(origin, 8, [0x91; 32]);
+        let local_time = prudent_core::clock::FixedClock::new(1_700_000_000_000);
+        let response_clock = local_time.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                assert!(request.len() < 2048);
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /checkpoint HTTP/1.1"));
+            response_clock.advance(2_000);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                note.len()
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(&note).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let cache = MemorySTHCache::new();
+        let mut client = RekorClientBuilder::new(
+            Url::parse(&format!("https://{host}/")).unwrap(),
+            super::super::PinnedContentLog::new(origin.into(), vkey).unwrap(),
+            &cache,
+        )
+        .build()
+        .unwrap();
+        client.http = checkpoint_client_builder()
+            .tls_certs_only([root])
+            .build()
+            .unwrap();
+        let installed = client
+            .refresh_sth("checkpoint", local_time.decision())
+            .await
+            .unwrap();
+        assert_eq!(installed.observed_at, 1_700_000_002);
+        assert_eq!(
+            cache
+                .latest(client.log_id(), installed.observed_at)
+                .unwrap()
+                .tree_size,
+            8
+        );
+        server.await.unwrap();
     }
 
     #[test]

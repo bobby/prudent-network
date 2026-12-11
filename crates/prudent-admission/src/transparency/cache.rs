@@ -100,6 +100,10 @@ pub enum STHError {
     /// view attack. Reject with L11 visibility.
     #[error("STH same-size split: tree_size {tree_size} root_hash differs from cached")]
     SameSizeRootMismatch { tree_size: u64 },
+
+    /// A forward checkpoint cannot move the last observation time backward.
+    #[error("checkpoint observation time regressed from {cached} to {new}")]
+    ObservationTimeRegression { new: u64, cached: u64 },
 }
 
 /// Cache-stat snapshot for L11 operator visibility.
@@ -192,8 +196,8 @@ pub trait STHCache: Send + Sync {
     /// would decrease, or `Err(STHError::SameSizeRootMismatch)` if
     /// `tree_size` matches but `root_hash` differs.
     ///
-    /// A re-insert of the exact same STH (same tree_size + root_hash)
-    /// is accepted as a no-op (just updates `observed_at`).
+    /// Re-observing the same tree size and root preserves the original
+    /// observation time. A larger checkpoint requires a nonregressing clock.
     fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError>;
 
     /// Snapshot of operator-visible cache state.
@@ -258,9 +262,18 @@ impl STHCache for MemorySTHCache {
                     cached: existing.tree_size,
                 });
             }
-            if new.tree_size == existing.tree_size && new.root_hash != existing.root_hash {
-                return Err(STHError::SameSizeRootMismatch {
-                    tree_size: new.tree_size,
+            if new.tree_size == existing.tree_size {
+                if new.root_hash != existing.root_hash {
+                    return Err(STHError::SameSizeRootMismatch {
+                        tree_size: new.tree_size,
+                    });
+                }
+                return Ok(());
+            }
+            if new.observed_at < existing.observed_at {
+                return Err(STHError::ObservationTimeRegression {
+                    new: new.observed_at,
+                    cached: existing.observed_at,
                 });
             }
         }
@@ -355,13 +368,27 @@ mod tests {
     }
 
     #[test]
-    fn same_size_same_root_is_noop_refresh() {
+    fn same_checkpoint_keeps_original_observation_and_expiry() {
         let c = MemorySTHCache::new();
         c.advance(&LOG, sth(5, 0x11, 100)).unwrap();
-        // Same size + same root → accept, refresh observed_at.
         c.advance(&LOG, sth(5, 0x11, 500)).unwrap();
         let got = c.latest(&LOG, 500).unwrap();
-        assert_eq!(got.observed_at, 500);
+        assert_eq!(got.observed_at, 100);
+        assert_eq!(c.lookup(&LOG, 100 + NOMINAL_TTL_SECS), STHLookup::Stale);
+    }
+
+    #[test]
+    fn later_tree_with_regressed_observation_time_preserves_existing_entry() {
+        let c = MemorySTHCache::new();
+        c.advance(&LOG, sth(5, 0x11, 200)).unwrap();
+        assert!(matches!(
+            c.advance(&LOG, sth(6, 0x12, 199)),
+            Err(STHError::ObservationTimeRegression {
+                new: 199,
+                cached: 200
+            })
+        ));
+        assert_eq!(c.latest(&LOG, 200).unwrap().tree_size, 5);
     }
 
     #[test]
@@ -455,7 +482,7 @@ mod tests {
         c.advance(&LOG, sth(5, 0x11, 1000)).unwrap();
         assert_eq!(c.lookup(&LOG, 500), STHLookup::InvalidTime);
         assert!(c.latest(&LOG, 500).is_none());
-        c.advance(&LOG, sth(5, 0x11, u64::MAX)).unwrap();
+        c.advance(&LOG, sth(6, 0x12, u64::MAX)).unwrap();
         assert_eq!(c.lookup(&LOG, u64::MAX), STHLookup::InvalidTime);
     }
 }
