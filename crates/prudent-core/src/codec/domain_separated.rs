@@ -153,7 +153,6 @@ mod tests {
     #[test]
     fn project_wide_tag_and_length_prefix_pin() {
         use crate::aem::PINSKETCH_FAILURE_DOMAIN_TAG;
-        use crate::cert::TLS_CERT_DELEGATION_DOMAIN_TAG;
 
         use crate::disaster::authorization::DISASTER_AUTH_DOMAIN_TAG;
 
@@ -167,11 +166,6 @@ mod tests {
                 DISASTER_AUTH_DOMAIN_TAG,
                 "prudent-disaster-auth-v1\0",
                 "bc75c3379e342a661cfff013317d6af1fd6a8097b86e30e3b8ca3e5c65e482fd",
-            ),
-            (
-                TLS_CERT_DELEGATION_DOMAIN_TAG,
-                "prudent-mesh-tls-cert-delegation-v1\0",
-                "05ee54ff3c289f64036032c126fe0ee5e90af0f9114e40fb907c42a4937a13c1",
             ),
             (
                 PINSKETCH_FAILURE_DOMAIN_TAG,

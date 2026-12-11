@@ -1,39 +1,49 @@
-# TLS key delegation contract and runtime migration (ADR-0108)
+# TLS identity delegation and live authentication (ADR-0108/0109)
 
-`prudent_core::cert::TlsKeyDelegation` implements the successor wire contract,
-not the runtime handshake. Current mesh connections still use delegated Ed25519
-CertificateVerify. A hybrid identity signature on that delegation does not make
-the live connection PQ authenticated. #65 remains open.
+Mesh connections require TLS 1.3, X25519MLKEM768 key exchange and standard mutual
+ML-DSA-44 CertificateVerify (`0x0904`). Each member has a dedicated ML-DSA TLS key,
+separate from its long-term four-key identity. Both long-term Ed25519 and ML-DSA
+keys sign its delegation in standard two-entry COSE. This gives PQ live
+authentication under the ML-DSA implementation/security assumption. It is not a
+dual-signature live hedge: the Ed25519 delegation cannot compensate for a broken
+ML-DSA live proof. Independent review #65/#77 remains required.
 
-Construct the expected successor binding with `TlsKeyDelegation::for_identity`
-from the full expected four-key identity, local network GID, dedicated ML-DSA-44
-TLS public key and the certificate's validity endpoints. It derives the full
-thumbprint and IPv6 address through the shared L15 functions. The scheme is
-fixed to TLS ML-DSA-44 (`0x0904`); unsupported schemes cannot be selected through
-the constructor.
+`prudent_core::cert::TlsKeyDelegation::for_identity` derives the full thumbprint
+and IPv6 address through the shared L15 functions, binding the four-key identity,
+local GID, dedicated TLS public key, fixed scheme and both certificate validity
+endpoints. It signs under `CosePurpose::TlsKeyDelegation` using RFC COSE signing
+structures, per the COSE-only L25 amendment. The old raw signing helper and
+classical TLS-key path have been deleted; no fallback or compatibility aliases.
+The historical raw tag is retired and must not be reused.
 
-Encode the claim and sign it with `HybridEnvelope44` under
-`CosePurpose::TlsKeyDelegation`, using both long-term signing keys and the
-standard RFC COSE signing structure. This is the existing COSE-only L25
-amendment. Do not sign the old tagged SHA-256 digest or wrap a raw signature.
+The single self-signed X.509 v3 profile requires absent parameters on ML-DSA
+SPKI/signature identifiers, a 1312-byte public key and 2420-byte self-signature.
+Its single CN and IPv6 SAN must match the derived address. Both delegation legs
+and the ordinary self-signature must verify. Validity is a nonempty half-open
+interval: `not_before <= now < not_after`. Intermediates, duplicate extension
+OIDs and critical extensions are rejected. The certificate is capped at 16 KiB,
+extensions at 16, delegation at 5120 bytes before copying/decoding and claim at
+2048 bytes. CN/SAN and subject counts have explicit budgets. The five custom
+extension OIDs remain provisional (PEN 99999).
 
-On receive, `decode_envelope` enforces 5120 encoded bytes before generic COSE
-decoding and the 2048-byte claim budget before parsing. The parser-only core
-build also exposes the bounded claim codec without enabling PQ dependencies.
-`verify_bound` verifies both COSE signatures, full identity/address consistency,
-all expected fields and the half-open validity interval. Decoding alone is not
-authentication. Never choose expected network/key/time context from the received
-claim. Callers supply current time; this pure codec does not authenticate a clock.
+Rustls performs the standard transcript-bound live proof with its stock
+aws-lc-rs provider. Both directions advertise and require ML-DSA-44; the owned
+certificate/key must match. Client resumption and early data, server session
+storage/tickets and server early data are disabled. Every new connection makes
+a fresh mutual proof. Time comes from the TLS caller; neither this verifier nor
+the pure delegation codec authenticates a clock. Active sessions still need
+separate authorization withdrawal; certificate expiry is not continuous admission.
 
-The four positive witnesses are independently encoded and signed by Rust and
-Go, with complete byte equality. Twenty-eight negatives distinguish signed-but-
-wrong bindings from malformed encodings and corrupt/stripped signatures. The
-independent CDDL oracle checks shape; Rust/Go check canonicality, cryptography,
-interval order and local expectations. This is not the full Go admission peer.
+The core contract corpus has four independently signed byte-equal Rust/Go
+positives and 28 negatives. The runtime corpus adds six deterministic standard
+ML-DSA certificates and a captured historical Ed25519 certificate as a frozen
+negative. Go independently checks standard X.509 self-signatures, embedded COSE
+cryptography, full L15 bindings, validity and embedded-envelope byte equality;
+it does not claim full DER writer parity or a complete Go admission/QUIC peer.
+Real QUIC tests reject classical peers in both directions using external stock
+rustls configurations, as well as testing mutual ML-DSA and independent TLS-key
+rotation. Pure certificate verification runs in the deterministic lane too.
 
-The following stacked runtime change must adopt this contract, use standard
-mutual ML-DSA CertificateVerify, disable resumption/0-RTT in that profile, preserve
-hybrid-only key exchange and purge the old raw/Ed25519 delegation path. There
-will be no dual-format fallback or compatibility alias. Independent TLS review,
-per-consumer security profiles, trusted-time/outage/recovery policy, effective
-session revocation and application E2E remain separate milestone gates.
+TLS attests the adjacent peer's key identity. Credentials, capabilities, status,
+trusted time/outage/recovery, session withdrawal, per-consumer security profiles,
+application E2E and physical deployment remain separate milestone gates.

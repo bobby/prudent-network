@@ -1,0 +1,15 @@
+{
+  "captured_from": "bb105c60101421490252d41c2589735c8f1b720e",
+  "certificate_sha256": "2ef946009ad6c5e15dc3034dc172dd9c4280d46675e1a00c7577a79db626cca7",
+  "certificate_bytes": 5488,
+  "network_gid_hex": "a102030405",
+  "identity_seed": "d8 repeated32",
+  "delegated_ed25519_seed": "65 repeated32",
+  "serial": "77 repeated20",
+  "not_before": 1600000000,
+  "not_after": 4102444800,
+  "evidence": "stock old real mutual QUIC succeeds with only delegated Ed25519 TLS secrets; long-term secret bundles dropped before connection",
+  "runtime_successor": "Reject this otherwise valid historical certificate and its dedicated classical key; no production legacy acceptance.",
+  "certificate": "negative/delegated-ed25519.der",
+  "historical_builder": "prudent_mesh::tls::build_self_signed_hybrid_cert at captured_from"
+}

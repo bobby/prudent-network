@@ -1,49 +1,6 @@
-//! TLS 1.3 hybrid handshake + hybrid self-signed end-entity cert
-//! per `MESH_ROUTING.md §4.1` (Phase 2C.2 + 2C.3, ADR-0049 + ADR-0050).
-//!
-//! Inter-peer QUIC sessions terminate over TLS 1.3 with **only** the
-//! hybrid `X25519MLKEM768` key-exchange group (IANA TLS group code
-//! `0x11EC`, draft-ietf-tls-ecdhe-mlkem-04). Classical-only fallback
-//! is **non-conformant**: a peer that offers only `X25519` (or any
-//! other non-hybrid group) is rejected at handshake time.
-//!
-//! Authentication is the node's long-term hybrid Ed25519 + ML-DSA-44
-//! signature, presented as a self-signed end-entity X.509 cert whose
-//! Subject Common Name is the node's IPv6 address (per §2.1). The
-//! cert's `SubjectPublicKeyInfo` is a **dedicated TLS Ed25519
-//! keypair** (separate from the long-term identity, per ADR-0050's
-//! L25 reasoning); five custom extensions carry the long-term four-
-//! pubkey set + a hybrid delegation signature that cryptographically
-//! binds the TLS key into the long-term identity (extensions are
-//! non-critical — see [`oid`] for the rationale).
-//!
-//! # Module layout
-//!
-//! | Submodule | Role |
-//! |-----------|------|
-//! | [`cert`] | Hybrid self-signed cert builder |
-//! | [`verifier`] | `rustls::client::danger::ServerCertVerifier` impl |
-//! | [`oid`] | X.509 custom-extension OID registry |
-//!
-//! # Discipline
-//!
-//! - **L4** — single-group `kx_groups = [X25519MLKEM768]` is the TLS-
-//!   layer stripping defence; hybrid is mandatory.
-//! - **L11** — every silent-drop path is a discriminated error variant.
-//! - **L15** — verifier reconstructs the four-pubkey thumbprint from
-//!   cert extensions, re-derives the expected IPv6 address from
-//!   `(thumbprint, network_gid)`, asserts SubjectCN match.
-//! - **L25** — hybrid delegation signature uses
-//!   [`prudent_core::cert::tls_cert_delegation_signing_input`] (domain-
-//!   tagged + length-prefixed). The dedicated TLS Ed25519 keypair
-//!   isolates per-handshake `CertificateVerify` signatures (governed
-//!   by RFC 8446's signing-input format, not Prudent's) from the
-//!   long-term identity.
-//! - **L26** — non-deterministic inputs (TLS seed, serial number,
-//!   timestamps) are caller-supplied via [`cert::HybridCertParams`].
-//!   The module's tests are `#[cfg(not(madsim))]`-gated because
-//!   `aws_lc_rs` internally consults `getrandom` during the TLS
-//!   handshake.
+//! TLS 1.3 with hybrid key exchange and standard mutual ML-DSA-44 live
+//! authentication (ADR-0108/0109). Identity delegation remains two-signature
+//! COSE. No classical key fallback, resumption or 0-RTT is enabled.
 
 use std::sync::Arc;
 
@@ -73,6 +30,12 @@ pub enum TlsConfigError {
     /// The underlying `rustls` builder rejected the inputs.
     #[error("rustls config build failed: {0}")]
     Rustls(#[from] rustls::Error),
+    #[error("TLS requires one end-entity certificate, got {0}")]
+    CertificateCount(usize),
+    #[error("TLS owned certificate profile rejected: {0}")]
+    Certificate(#[from] VerifyRejection),
+    #[error("TLS owned key must support ML-DSA-44 CertificateVerify")]
+    UnsupportedSigningKey,
 }
 
 /// Build a `CryptoProvider` restricted to the hybrid `X25519MLKEM768`
@@ -107,11 +70,14 @@ pub fn client_config_with_verifier(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<ClientConfig, TlsConfigError> {
-    let cfg = ClientConfig::builder_with_provider(provider_hybrid_only())
+    let certified = owned_certificate(cert_chain, key)?;
+    let mut cfg = ClientConfig::builder_with_provider(provider_hybrid_only())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(cert_chain, key)?;
+        .with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+    cfg.resumption = rustls::client::Resumption::disabled();
+    cfg.enable_early_data = false;
     Ok(cfg)
 }
 
@@ -130,11 +96,55 @@ pub fn server_config_with_cert(
     cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<ServerConfig, TlsConfigError> {
-    let cfg = ServerConfig::builder_with_provider(provider_hybrid_only())
+    let certified = owned_certificate(cert_chain, key)?;
+    let mut cfg = ServerConfig::builder_with_provider(provider_hybrid_only())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(cert_chain, key)?;
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(certified)));
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    cfg.ticketer = Arc::new(NoTickets);
+    cfg.send_tls13_tickets = 0;
+    cfg.max_early_data_size = 0;
     Ok(cfg)
+}
+
+/// Load the native backend from borrowed protected DER. The provider's generic
+/// ownership-taking loader would leave a serialized key copy unguarded on drop.
+fn owned_certificate(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<rustls::sign::CertifiedKey, TlsConfigError> {
+    let key = zeroize::Zeroizing::new(key);
+    if chain.len() != 1 {
+        return Err(TlsConfigError::CertificateCount(chain.len()));
+    }
+    verifier::validate_tls_spki(&chain[0])?;
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)?;
+    if signer
+        .choose_scheme(&[rustls::SignatureScheme::ML_DSA_44])
+        .is_none()
+    {
+        return Err(TlsConfigError::UnsupportedSigningKey);
+    }
+    let certified = rustls::sign::CertifiedKey::new(chain, signer);
+    certified.keys_match()?;
+    Ok(certified)
+}
+#[derive(Debug)]
+struct NoTickets;
+impl rustls::server::ProducesTickets for NoTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 #[cfg(all(test, not(madsim)))]
@@ -163,10 +173,10 @@ mod tests {
         let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
         let now: u64 = 1_900_000_000;
         let params = HybridCertParams {
-            not_before_unix_secs: now,
+            not_before_unix_secs: 1_600_000_000,
             not_after_unix_secs: now + 365 * 24 * 60 * 60,
             serial_number: [0x77; 20],
-            tls_ed25519_seed: tls_seed,
+            tls_mldsa_seed: tls_seed,
         };
         let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, gid, params).unwrap();
         (bundle, gid)
@@ -319,5 +329,75 @@ mod tests {
             u16::from(NamedGroup::X25519MLKEM768),
             X25519MLKEM768_NAMED_GROUP_CODE,
         );
+    }
+
+    #[test]
+    fn repeated_connections_require_full_mutual_proofs_without_tickets_or_early_data() {
+        let gid = NetworkGid([0xAB, 0xCD, 0xEF, 1, 2]);
+        let (server_bundle, _) = build_bundle([0x42; 32], [0x33; 32], gid);
+        let (client_bundle, _) = build_bundle([0x43; 32], [0x34; 32], gid);
+        let verifier = Arc::new(HybridCertVerifier::with_owned_mode(
+            gid,
+            TrustMode::TofuOpen,
+        ));
+        let server = server_config_with_cert(
+            verifier.clone(),
+            vec![server_bundle.cert.clone()],
+            server_bundle.tls_private_key.clone_key(),
+        )
+        .unwrap();
+        assert_eq!(server.send_tls13_tickets, 0);
+        assert_eq!(server.max_early_data_size, 0);
+        assert!(!server.ticketer.enabled());
+        assert!(!server.session_storage.can_cache());
+        assert!(server.ticketer.encrypt(b"synthetic session").is_none());
+        assert!(server.ticketer.decrypt(b"synthetic session").is_none());
+        let client = client_config_with_verifier(
+            verifier,
+            vec![client_bundle.cert.clone()],
+            client_bundle.tls_private_key.clone_key(),
+        )
+        .unwrap();
+        assert!(!client.enable_early_data);
+        let (client_config, server_config) = (Arc::new(client), Arc::new(server));
+        for _ in 0..2 {
+            let mut client = ClientConnection::new(
+                client_config.clone(),
+                server_bundle.ipv6_address_as_server_name(),
+            )
+            .unwrap();
+            let mut server = ServerConnection::new(server_config.clone()).unwrap();
+            assert!(client.early_data().is_none());
+            pump_handshake(&mut client, &mut server).unwrap();
+            assert_eq!(client.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
+            assert!(client.peer_certificates().is_some());
+            assert!(server.peer_certificates().is_some());
+        }
+    }
+
+    #[test]
+    fn owned_certificate_requires_exactly_one_matching_mldsa_key() {
+        let gid = NetworkGid([0xAB, 0xCD, 0xEF, 1, 2]);
+        let (bundle, _) = build_bundle([0x42; 32], [0x33; 32], gid);
+        let (other, _) = build_bundle([0x42; 32], [0x34; 32], gid);
+        for count in [0, 2] {
+            assert!(
+                matches!(owned_certificate(vec![bundle.cert.clone(); count], bundle.tls_private_key.clone_key()), Err(TlsConfigError::CertificateCount(n)) if n == count)
+            );
+        }
+        assert!(
+            owned_certificate(vec![bundle.cert.clone()], other.tls_private_key.clone_key())
+                .is_err()
+        );
+        use ed25519_dalek::pkcs8::EncodePrivateKey as _;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x65; 32])
+            .to_pkcs8_der()
+            .unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.as_bytes().to_vec());
+        assert!(matches!(
+            owned_certificate(vec![bundle.cert], key.into()),
+            Err(TlsConfigError::UnsupportedSigningKey)
+        ));
     }
 }

@@ -32,6 +32,7 @@ on:
       - "spec/cddl/local/**"
       - "spec/cddl/tls/**"
       - "spec/vectors/tls-delegation/**"
+      - "spec/vectors/tls/**"
       - "dev/check-tls-delegation-cddl.py"
       - "spec/local/**"
       - "spec/vectors/status-history/**"
@@ -72,6 +73,7 @@ on:
       - "spec/cddl/local/**"
       - "spec/cddl/tls/**"
       - "spec/vectors/tls-delegation/**"
+      - "spec/vectors/tls/**"
       - "dev/check-tls-delegation-cddl.py"
       - "spec/local/**"
       - "spec/vectors/status-history/**"
@@ -179,6 +181,10 @@ jobs:
           cargo test -p prudent-conformance --test tls_delegation_vectors
           cargo run -p prudent-core --example gen-tls-delegation-vectors
           python3 dev/check-tls-delegation-cddl.py
+      - name: Standard ML-DSA TLS runtime and deterministic DER witnesses
+        run: |
+          cargo test -p prudent-mesh --test tls_certificate_vectors --test tls_authentication
+          cargo run -p prudent-mesh --example gen-tls-cert-vectors
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

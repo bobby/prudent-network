@@ -237,10 +237,10 @@ fn build_daemon(long_term_seed: [u8; 32], tls_seed: [u8; 32], verifier: Arc<Veri
     let (typed, secrets) = derive_keyset_from_seed(long_term_seed);
     let now: u64 = 1_900_000_000;
     let params = HybridCertParams {
-        not_before_unix_secs: now,
+        not_before_unix_secs: 1_600_000_000,
         not_after_unix_secs: now + 365 * 24 * 60 * 60,
         serial_number: [0x77; 20],
-        tls_ed25519_seed: tls_seed,
+        tls_mldsa_seed: tls_seed,
     };
     let bundle =
         build_self_signed_hybrid_cert(&typed, &secrets, TEST_GID, params).expect("cert build");

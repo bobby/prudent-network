@@ -234,10 +234,10 @@ fn live_verifier_endpoint(
 ) -> PeerEndpoint {
     let (keyset, secrets) = derive_keyset_from_seed(long_term_seed);
     let params = HybridCertParams {
-        not_before_unix_secs: 1_900_000_000,
+        not_before_unix_secs: 1_600_000_000,
         not_after_unix_secs: 1_900_000_000 + 365 * 24 * 60 * 60,
         serial_number: [0x3E; 20],
-        tls_ed25519_seed: tls_seed,
+        tls_mldsa_seed: tls_seed,
     };
     let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();

@@ -36,10 +36,8 @@ group = [
     "dep:mls-rs-crypto-traits",
     "dep:mls-rs-crypto-hpke",
     "dep:mls-rs-crypto-rustcrypto",
-    "dep:ml-dsa",
     "dep:ml-kem",
     "dep:x25519-dalek",
-    "dep:zeroize",
     "dep:hkdf",
     "dep:rand_core",
 ]
@@ -59,10 +57,8 @@ daemon = [
     "prudent-admission?/durable-status",
     "dep:toml",
     "dep:serde",
-    "dep:ml-dsa",
     "dep:ml-kem",
     "dep:x25519-dalek",
-    "dep:zeroize",
     "dep:getrandom",
     "dep:clap",
     "dep:tracing-subscriber",
@@ -128,10 +124,8 @@ x509-cert   = { workspace = true }
 # our tree via `ml-dsa`/`ml-kem`, but those types are not interopable
 # with `x509-cert`'s 0.7-family API, so `tls/verifier.rs` uses 0.7.
 der         = { version = "0.7", default-features = false, features = ["std", "oid"] }
-# `ed25519-dalek` is consumed by `tls::cert` to derive the dedicated
-# TLS Ed25519 pubkey from the caller-supplied seed (the `KeyPair`
-# rcgen ultimately uses is loaded from PKCS#8 v1 DER built from the
-# same seed). Same workspace pin as prudent-core.
+# Long-term Ed25519 remains in group/control and admission snapshot signing;
+# dedicated TLS keys use ML-DSA-44, never the long-term signing key.
 ed25519-dalek = { workspace = true }
 # `time` is rcgen's `OffsetDateTime` type for the cert's not_before /
 # not_after fields; the builder converts caller-supplied UNIX seconds
@@ -202,10 +196,11 @@ serde        = { workspace = true, optional = true }
 # (SecretKeyBundle.{ed25519,mldsa,x25519,mlkem} hands us concrete
 # crate types). Adding them as direct optional deps keeps cargo's
 # dedup intact while putting the names in prudent-mesh's namespace.
-ml-dsa       = { workspace = true, optional = true }
+# ML-DSA and zeroize are unconditional because every mesh TLS profile uses them.
+ml-dsa       = { workspace = true }
 ml-kem       = { workspace = true, optional = true }
 x25519-dalek = { workspace = true, optional = true }
-zeroize      = { workspace = true, optional = true }
+zeroize      = { workspace = true }
 # Direct `getrandom` dep for the daemon's `genkey` seed + cert
 # serial / TLS seed sourcing. rand_core 0.10 dropped `OsRng`; the
 # kernel-RNG entry point now lives in getrandom. This is the L18

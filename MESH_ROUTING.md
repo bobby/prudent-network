@@ -162,11 +162,28 @@ The forwarding decision (§3.5) consumes the inner IPv6 packet's destination add
 
 ### 4.1 QUIC with TLS 1.3 hybrid handshake (inter-peer link)
 
-Inter-peer sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **draft-ietf-tls-ecdhe-mlkem-04** (X25519 + ML-KEM-768). The current ADR-0050 runtime presents a self-signed certificate whose Subject Common Name is the node's IPv6 address (per §2.1). Its long-term identity hybrid-signs a delegation to a dedicated Ed25519 TLS key, but the live CertificateVerify is Ed25519 only. This does **not** provide active PQ authentication (#65). ADR-0108 defines the bounded COSE successor delegation; its standard ML-DSA live-proof runtime migration is still required. A contract/fixture implementation alone does not upgrade an existing connection.
+Inter-peer sessions use QUIC (RFC 9000), TLS 1.3 and hybrid X25519MLKEM768-only
+key exchange. Per ADR-0108/0109, a dedicated ML-DSA-44 TLS key supplies standard
+CertificateVerify in both directions (scheme `0x0904`). A self-signed X.509 v3
+certificate binds that key to the full four-key identity, local network GID,
+derived IPv6 address and both validity endpoints through two-entry standard COSE.
+One CN and one IPv6 SAN must equal the derived address. Both identity-delegation
+legs and the ML-DSA certificate self-signature must verify. Enforce the half-open
+interval `not_before <= now < not_after`, absent algorithm parameters, the 16 KiB
+certificate/16-extension/5120-byte delegation limits and bounded subject/SAN
+fields. Reject intermediates, duplicate extension OIDs and critical extensions.
+No classical key or raw delegation fallback. Resumption, tickets and 0-RTT are
+disabled so each new connection completes a fresh mutual live proof.
 
 **Why QUIC over Noise.** QUIC has shipping production stacks (`quinn` for Rust, msquic, ngtcp2, quiche); built-in connection migration which this protocol uses for multihoming; standard 0-RTT with documented replay properties; congestion control well-tuned for diverse link types.
 
-**Hybrid identity delegation.** Distinct COSE/TLS algorithm identifiers are specified in *Prudent Protocols*. Both identity-delegation signatures MUST verify; single-leg acceptance is non-conformant. This requirement does not turn the separate classical CertificateVerify into a hybrid live proof. The ADR-0108 successor selects standard ML-DSA-44 for the live proof and retains both identity-delegation legs, with no classical fallback; its live proof is PQ authentication rather than a dual-signature live construction.
+**Hybrid identity delegation.** Distinct COSE/TLS algorithm identifiers are
+specified in *Prudent Protocols*. Both identity-delegation signatures MUST verify;
+single-leg acceptance is non-conformant. The separate ML-DSA live proof provides
+PQ authentication, not a dual-signature live hedge. An ML-DSA failure can defeat
+live authentication despite the classical identity-delegation leg. Independent
+review remains #65/#77. Credential admission and active-session withdrawal are
+separate from TLS identity authentication.
 
 **Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221), discriminated by a single leading byte:
 
@@ -554,8 +571,9 @@ Every top-level CBOR map carries `v` at key 0; keys [0, 23] spec-reserved; [24, 
 - **Authenticity of peer identity** against TOFU-pinned keys or admission-layer VCs
 - **Hybrid key establishment** for link sessions (X25519 + ML-KEM-768),
   with confidentiality subject to the component security assumptions. Live TLS
-  authentication currently uses a delegated Ed25519 key and does not establish
-  active post-quantum authentication; issue #65 tracks that boundary.
+  authentication requires a dedicated ML-DSA-44 key with hybrid COSE identity
+  delegation. This PQ live proof depends on ML-DSA; it is not a dual-signature
+  live hedge. Independent review remains #65/#77.
 - **Link confidentiality from non-participants.** Ordinary IPv6 forwarding
   decrypts and re-encrypts each adjacent-peer QUIC link. Intermediate relays can
   inspect the inner IPv6 packet, including any application plaintext. Sensitive

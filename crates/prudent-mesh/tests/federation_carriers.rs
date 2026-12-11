@@ -164,10 +164,10 @@ async fn negotiate(case: &str) {
             &secrets,
             GID,
             HybridCertParams {
-                not_before_unix_secs: 1_900_000_000,
+                not_before_unix_secs: 1_600_000_000,
                 not_after_unix_secs: 1_931_536_000,
                 serial_number: [0x97; 20],
-                tls_ed25519_seed: [seed + 1; 32],
+                tls_mldsa_seed: [seed + 1; 32],
             },
         )
         .unwrap();
