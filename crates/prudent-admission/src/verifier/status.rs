@@ -10,10 +10,10 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
+use super::status_history::{StatusHistory, StatusHistoryError};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef, MAX_BUCKET_URL_LEN};
 use prudent_core::status_list::{DecompressedBucket, StatusListBucket, StatusListBucketError};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Bounded history, retained without eviction until this provider is dropped.
@@ -42,6 +42,8 @@ pub enum StatusRollback {
 /// signed-provider stack.
 #[derive(Debug, Error)]
 pub enum StatusError {
+    #[error("status history rejected: {0}")]
+    History(#[from] StatusHistoryError),
     #[error("status bucket rejected: {0}")]
     InvalidBucket(#[from] StatusListBucketError),
 
@@ -107,9 +109,9 @@ pub enum StatusError {
 /// [`SignedStatusProvider`] supplies the stock signature-verifying wrapper.
 /// The verifier and poller independently rebind issuer/bucket at every use;
 /// The stock wrapper additionally enforces signed freshness and bounded,
-/// shared in-process rollback history (ADR-0101). Custom authenticated providers
+/// explicit memory or durable rollback history (ADR-0101/0102). Custom authenticated providers
 /// must preserve monotonic observations too; the typed in-memory fixture provider
-/// does not supply authentication or history. Durable restart protection remains
+/// does not supply authentication or history. Whole-store restore anchoring remains
 /// #80. `now_ms` is the caller's assertion of current time, not a time attestation.
 pub trait StatusBucketProvider: Send + Sync {
     /// Resolve the expected issuer and complete reference at current caller time.
@@ -300,8 +302,8 @@ pub trait RawStatusBucketProvider: Send + Sync {
 /// bucket signature" as an implementor contract, but in-tree there
 /// was no type-system guard. This wrapper enforces it.
 ///
-/// Construct with [`SignedStatusProvider::new`] and a map of pinned
-/// `(issuer DID → Ed25519 verifying key)`. On each `fetch`:
+/// Construct with [`SignedStatusProvider::new`] and an explicit [`StatusHistory`]
+/// holding the pinned `(issuer DID → Ed25519 verifying key)` map. On each `fetch`:
 ///
 /// 1. The inner provider returns an `Ed25519Envelope`.
 /// 2. The wrapper decodes the envelope's payload as a `StatusListBucket`
@@ -313,30 +315,14 @@ pub trait RawStatusBucketProvider: Send + Sync {
 /// 5. Bind the expected issuer/URL/number and index, check signed freshness,
 ///    decompress within caps and atomically reject rollback (ADR-0101).
 /// 6. On success, return the typed bucket. History is shared by clones and
-///    bounded without eviction; it is not durable across provider reconstruction.
+///    bounded without eviction; persistent history commits before return (ADR-0102).
 #[derive(Clone)]
 pub struct SignedStatusProvider<R: RawStatusBucketProvider> {
     inner: R,
-    issuer_root_keys: HashMap<DidUri, ed25519_dalek::VerifyingKey>,
-    history: Arc<Mutex<StatusHistory>>,
+    history: StatusHistory,
 }
 
-#[derive(Default)]
-struct StatusHistory {
-    buckets: HashMap<(DidUri, String, u32), AcceptedBucket>,
-    bytes: usize,
-}
-
-struct AcceptedBucket {
-    generation: u64,
-    issued_at: u64,
-    observed_at: u64,
-    frozen: bool,
-    digest: [u8; 32],
-    bits: DecompressedBucket,
-}
-
-fn bind_bucket(
+pub(crate) fn bind_bucket(
     bucket: &StatusListBucket,
     issuer: &DidUri,
     reference: &StatusListRef,
@@ -366,20 +352,12 @@ fn bind_bucket(
 }
 
 impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
-    /// Construct with pinned issuer-root keys and an empty, volatile history.
-    /// Clones share history; reconstruction/restart does not restore it. Durable
-    /// provisioning and trusted-clock uncertainty remain #80/#14 requirements.
-    pub fn new(inner: R, issuer_root_keys: HashMap<DidUri, ed25519_dalek::VerifyingKey>) -> Self {
-        Self {
-            inner,
-            issuer_root_keys,
-            history: Arc::new(Mutex::new(StatusHistory::default())),
-        }
+    /// Explicit history selection; production chooses an existing durable store.
+    pub fn new(inner: R, history: StatusHistory) -> Self {
+        Self { inner, history }
     }
-
-    /// Number of pinned issuer roots — operator visibility (L11).
     pub fn pinned_issuer_count(&self) -> usize {
-        self.issuer_root_keys.len()
+        self.history.pinned_issuer_count()
     }
 }
 
@@ -394,91 +372,8 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
             return Err(StatusError::ReferenceTooLong(reference.bucket_url.len()));
         }
         let envelope = self.inner.fetch_envelope(&reference.bucket_url)?;
-        // Decode the bucket from the envelope payload to learn the
-        // issuer DID. The decode itself enforces L7 caps; the
-        // signature check below proves the bytes are authentic.
-        let bucket = StatusListBucket::decode_payload(&envelope.payload)?;
-        let key = self
-            .issuer_root_keys
-            .get(&bucket.issuer_did)
-            .ok_or_else(|| {
-                StatusError::SignatureRejected(format!(
-                    "no pinned root key for bucket issuer {}",
-                    bucket.issuer_did
-                ))
-            })?;
-        // Use the strict RFC COSE signing/verification API with the operation-selected
-        // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
-
-        (envelope)
-            .verify(prudent_core::codec::CosePurpose::StatusBucket, key)
-            .map_err(|e| StatusError::SignatureRejected(format!("bucket envelope verify: {e}")))?;
-        bind_bucket(&bucket, issuer, reference)?;
-        bucket.validate_at(now_ms)?;
-        let bits = bucket.decompress()?;
-        // Fetch authenticates the complete bucket; selected-bit range checks are
-        // performed by consumers. Expired poller members still fetch/bind the
-        // bucket without querying their bit (ADR-0098 / #57).
-        let digest: [u8; 32] = Sha256::digest(&envelope.payload).into();
-        let id = (
-            issuer.clone(),
-            reference.bucket_url.clone(),
-            reference.bucket,
-        );
-        let mut history = self
-            .history
-            .lock()
-            .map_err(|_| StatusError::HistoryUnavailable)?;
-        let is_new = !history.buckets.contains_key(&id);
-        if let Some(previous) = history.buckets.get(&id) {
-            let rejected = if now_ms < previous.observed_at {
-                Some(StatusRollback::ObservationTime)
-            } else if bucket.generation < previous.generation {
-                Some(StatusRollback::Generation)
-            } else if bucket.generation == previous.generation && digest != previous.digest {
-                Some(StatusRollback::Equivocation)
-            } else if bucket.issued_at < previous.issued_at {
-                Some(StatusRollback::PublicationTime)
-            } else if bits.size() != previous.bits.size() {
-                Some(StatusRollback::Size)
-            } else if previous.frozen && !bucket.frozen {
-                Some(StatusRollback::Unfreeze)
-            } else if previous
-                .bits
-                .as_bytes()
-                .iter()
-                .zip(bits.as_bytes())
-                .any(|(old, new)| old & !new != 0)
-            {
-                Some(StatusRollback::RevocationCleared)
-            } else {
-                None
-            };
-            if let Some(reason) = rejected {
-                return Err(StatusError::Rollback(reason));
-            }
-        }
-        if is_new
-            && (history.buckets.len() >= MAX_TRACKED_STATUS_BUCKETS
-                || bits.as_bytes().len() > MAX_STATUS_HISTORY_BYTES.saturating_sub(history.bytes))
-        {
-            return Err(StatusError::HistoryFull);
-        }
-        if is_new {
-            history.bytes += bits.as_bytes().len();
-        }
-        history.buckets.insert(
-            id,
-            AcceptedBucket {
-                generation: bucket.generation,
-                issued_at: bucket.issued_at,
-                observed_at: now_ms,
-                frozen: bucket.frozen,
-                digest,
-                bits,
-            },
-        );
-        Ok(bucket)
+        self.history
+            .check_and_observe(envelope, issuer, reference, now_ms)
     }
 }
 
@@ -634,7 +529,8 @@ mod tests {
 
         let mut keys = HashMap::new();
         keys.insert(bucket.issuer_did.clone(), root_pk);
-        let signed = SignedStatusProvider::new(raw, keys);
+        let signed =
+            SignedStatusProvider::new(raw, crate::verifier::StatusHistory::in_memory(keys));
 
         let got = signed
             .fetch(
@@ -654,7 +550,10 @@ mod tests {
         let raw = InMemoryRawStatusProvider::new();
         raw.insert("u", envelope);
         // No pinned key for the bucket's issuer.
-        let signed = SignedStatusProvider::new(raw, HashMap::new());
+        let signed = SignedStatusProvider::new(
+            raw,
+            crate::verifier::StatusHistory::in_memory(HashMap::new()),
+        );
         let err = signed
             .fetch(
                 &sample_bucket().issuer_did,
@@ -678,7 +577,8 @@ mod tests {
         raw.insert("u", envelope);
         let mut keys = HashMap::new();
         keys.insert(bucket.issuer_did.clone(), other_typed.ed25519);
-        let signed = SignedStatusProvider::new(raw, keys);
+        let signed =
+            SignedStatusProvider::new(raw, crate::verifier::StatusHistory::in_memory(keys));
         let err = signed
             .fetch(
                 &sample_bucket().issuer_did,
@@ -697,7 +597,10 @@ mod tests {
     #[test]
     fn signed_provider_propagates_not_found() {
         let raw = InMemoryRawStatusProvider::new();
-        let signed = SignedStatusProvider::new(raw, HashMap::new());
+        let signed = SignedStatusProvider::new(
+            raw,
+            crate::verifier::StatusHistory::in_memory(HashMap::new()),
+        );
         let err = signed
             .fetch(
                 &sample_bucket().issuer_did,

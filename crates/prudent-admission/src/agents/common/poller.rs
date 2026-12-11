@@ -314,6 +314,28 @@ impl RevocationPoller {
         Ok(state)
     }
 
+    /// Dispatch blocking status/durability I/O off production async workers.
+    /// The deterministic lane executes the identical memory policy inline.
+    pub async fn tick_async(&self, now_ms: u64) -> Result<AgentState, AgentError> {
+        #[cfg(not(madsim))]
+        {
+            let poller = self.clone();
+            tokio::task::spawn_blocking(move || poller.tick(now_ms))
+                .await
+                .map_err(|error| {
+                    if error.is_panic() {
+                        AgentError::WorkerPanicked
+                    } else {
+                        AgentError::WorkerCancelled
+                    }
+                })?
+        }
+        #[cfg(madsim)]
+        {
+            self.tick(now_ms)
+        }
+    }
+
     /// Long-running poll loop. Returns only on the channel being
     /// closed (no subscribers AND the last sender dropped) or a
     /// fatal tick error. Production deployments spawn this on a
@@ -334,13 +356,17 @@ impl RevocationPoller {
             // Fatal: caller misuse (cap overflows). Transient: log
             // + continue — the watch channel keeps the last good
             // snapshot, so agents keep operating against it.
-            if let Err(e) = self.tick(now_ms) {
+            if let Err(e) = self.tick_async(now_ms).await {
                 if matches!(
                     e,
-                    AgentError::TooManyMembers { .. } | AgentError::TooManyIssuers { .. }
+                    AgentError::TooManyMembers { .. }
+                        | AgentError::TooManyIssuers { .. }
+                        | AgentError::WorkerPanicked
+                        | AgentError::WorkerCancelled
                 ) {
                     return Err(e);
                 }
+                tracing::warn!(error=%e,"revocation poll rejected; previous snapshot retained");
             }
         }
     }

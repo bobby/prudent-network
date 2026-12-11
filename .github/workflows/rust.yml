@@ -7,6 +7,8 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "spec/local/**"
+      - "spec/cddl/local/**"
       - "rust-toolchain.toml"
       - ".github/workflows/rust.yml"
       - "spec/vectors/parser/**"
@@ -17,6 +19,8 @@ on:
       - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "spec/local/**"
+      - "spec/cddl/local/**"
       - "rust-toolchain.toml"
       - ".github/workflows/rust.yml"
       - "spec/vectors/parser/**"
@@ -270,7 +274,7 @@ jobs:
   #     `--no-default-features` lane but per-crate scoped here).
   #   * Each agent alone — agent-nebula, agent-yggdrasil,
   #     agent-meshcore, agent-tor, agent-l2-shim.
-  #   * `all-agents` — all four together with `--no-default-features`
+  #   * `all-agents` — all five together with `--no-default-features`
   #     (cross-feature unification under the embedded-target shape).
   #   * `default+all-agents` — diagonal cell: default features ON plus
   #     every agent. Catches feature-unification breaks that only show
@@ -291,6 +295,8 @@ jobs:
       matrix:
         feature:
           - "none"
+          - "durable-status"
+          - "all-agents+durable"
           - "agent-nebula"
           - "agent-yggdrasil"
           - "agent-meshcore"
@@ -314,6 +320,10 @@ jobs:
               cargo check -p prudent-admission --no-default-features \
                 --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim"
               ;;
+            "all-agents+durable")
+              cargo check -p prudent-admission --no-default-features \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim,durable-status"
+              ;;
             "default+all-agents")
               cargo check -p prudent-admission \
                 --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim"
@@ -331,6 +341,10 @@ jobs:
             "all-agents")
               cargo test -p prudent-admission --no-default-features \
                 --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim" --no-run
+              ;;
+            "all-agents+durable")
+              cargo test -p prudent-admission --no-default-features \
+                --features "agent-nebula,agent-yggdrasil,agent-meshcore,agent-tor,agent-l2-shim,durable-status" --no-run
               ;;
             "default+all-agents")
               cargo test -p prudent-admission \

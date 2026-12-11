@@ -438,7 +438,7 @@ async fn negotiate_vc_inner(
     // presentation itself didn't decode, propagate that codec error (it's
     // more informative than a generic PeerVcInvalid).
     let verify_outcome: Result<VerifiedClaim, TrustError> = match &presentation_result {
-        Ok(p) => verify_peer_vc(p, verifier, required_scope, now_ms),
+        Ok(p) => verify_peer_vc(p, verifier, required_scope, now_ms).await,
         Err(e) => Err(TrustError::Codec(format!(
             "peer VcPresentation could not be decoded: {e}"
         ))),
@@ -499,7 +499,7 @@ async fn negotiate_vc_inner(
 /// Verify `peer_vc` against the admission verifier and return the
 /// [`VerifiedClaim`] on success.
 #[cfg(feature = "admission-trust")]
-fn verify_peer_vc(
+async fn verify_peer_vc(
     peer_vc: &VcPresentation,
     verifier: &Arc<Verifier>,
     required_scope: &Scope,
@@ -536,7 +536,8 @@ fn verify_peer_vc(
     };
 
     verifier
-        .verify(input)
+        .verify_async(input)
+        .await
         .map_err(|_| TrustError::PeerVcInvalid)
 }
 

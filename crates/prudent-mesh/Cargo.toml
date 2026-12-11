@@ -56,6 +56,7 @@ admission-trust = ["dep:prudent-admission", "dep:unicode-normalization"]
 # Gated so consumers that only want the routing library don't pull in
 # the daemon-specific deps (toml, pkcs8, serde-derive).
 daemon = [
+    "prudent-admission?/durable-status",
     "dep:toml",
     "dep:serde",
     "dep:ml-dsa",

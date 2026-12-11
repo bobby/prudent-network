@@ -1,7 +1,7 @@
 # Prudent — Phase 0 Dependency Survey
 
-**Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-10
-(ADR-0089, ADR-0092, ADR-0093, ADR-0094). Sections 1–3 preserve the initial survey; their historical green
+**Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-11
+(ADR-0089, ADR-0092, ADR-0093, ADR-0094, ADR-0102). Sections 1–3 preserve the initial survey; their historical green
 ratings and proposed dependencies are not current security acceptance. Section 4
 contains the current workspace pin block. Re-survey before every major-phase exit.
 
@@ -54,6 +54,20 @@ changed scopes and expiry fail the gate. See security/README.md; normal filtered
 scans alone do not validate this policy. #84 stays open pending maintainer
 review/merge and main-branch security verification. Independent security review
 and pilot readiness remain separate gates.
+
+ADR-0102 adds exact-pinned `rusqlite =0.44.0` with default features disabled,
+only `bundled` and `limits`, behind `prudent-admission/durable-status`. The lock
+adds `libsqlite3-sys 0.41.0` (bundled SQLite), `fallible-iterator 0.3.0`,
+`fallible-streaming-iterator 0.1.9` and `vcpkg 0.2.15`. The resolver also reuses
+already locked syn 3.0.10 for bindgen's `>=2, <4` range. Rusqlite's declared Rust
+1.89 floor matches the workspace. No extension loading or dependency-selected
+busy sleeps are enabled. Protected local SQLite is an additional native parsing
+and storage boundary, not a cryptographic primitive. Recheck SQLite advisories
+and the fresh unfiltered scope gate on upgrades; do not widen existing maintenance
+allowances. The stock seeded mesh daemon enables this feature; memory-only SDK
+and simulation consumers need no SQLite dependency. Durable mode currently
+requires Unix filesystem permission semantics. See ADR-0102 and
+[rusqlite's manifest](https://docs.rs/crate/rusqlite/0.44.0/source/Cargo.toml).
 
 ## 1. Executive summary
 
@@ -253,6 +267,7 @@ hex               = { version = "0.4", default-features = false, features = ["st
 futures-util      = { version = "0.3", default-features = false, features = ["std"] }
 subtle            = { version = "2.6", default-features = false }
 serde-saphyr      = { version = "3.0.0", default-features = false, features = ["serialize"] }
+rusqlite          = { version = "=0.44.0", default-features = false, features = ["bundled", "limits"] }
 tempfile          = { version = "3" }
 madsim            = { version = "0.2.34" }
 madsim-tokio      = { version = "0.2.30", default-features = false }

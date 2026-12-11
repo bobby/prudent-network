@@ -136,54 +136,59 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
 
 // ---- Admission Verifier construction (3-D.3c.1) --------------------------
 
-/// Build an admission [`prudent_admission::verifier::Verifier`]
-/// from a loaded [`SiteRootPubkey`].
-///
-/// The Verifier is seeded with:
-///   - **One trusted root** (the loaded Site root). Multi-Site
-///     federation lands later — for now the daemon trusts exactly
-///     the one Site whose pubkey is in `cfg.site_root_pubkey_path`.
-///   - **An empty in-process status provider** (`InMemoryStatusProvider`).
-///     No revocation buckets are wired; the verifier's status-list
-///     check will fail-closed on any credential whose status list
-///     it doesn't have. Production wiring (HTTPS fetch from the
-///     issuer's `did:web` `StatusList2025` service entry) is a
-///     deferred follow-up — 3-D.3c.4's admission-trust e2e will
-///     pre-seed the buckets explicitly.
-///   - **An empty in-process STH cache** (`MemorySTHCache`).
-///     Inclusion-proof verification will fail-closed without a
-///     pre-warmed checkpoint. Same production-wiring caveat as the
-///     status provider; 3-D.3c.4 pre-seeds.
-///   - **A caller-supplied `rekor_log_id`.** Until the daemon
-///     resolves the issuer Site's `did:web` `RekorV2` service
-///     entry, callers stub this with a fixed value (typically
-///     all-zeros for in-process tests). Wiring the real
-///     log-id discovery is a deferred follow-up.
-///
-/// **The returned verifier admits nothing in production yet.** It
-/// will fail every `verify()` at the status-list or Rekor step
-/// because the in-process stubs are empty. The structural intent
-/// is to land the Verifier-construction surface so 3-D.3c.2 can
-/// wire `TrustMode::AdmissionGated { verifier, required_scope }`
-/// without a follow-on signature change. Tests in 3-D.3c.4 pre-
-/// seed the stubs to drive end-to-end admission.
-///
-/// Feature-gated on `admission-trust` because `Verifier` lives in
-/// `prudent-admission` and the daemon's default build doesn't link
-/// it.
-///
-/// **M4.1 (ADR-0080): functional-or-stub.** When `snapshot_path` names a
-/// seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot), the
-/// verifier is built from it — status buckets verified against the Site
-/// root, STH cache seeded, real `LogId` — and admits legitimately-issued
-/// members. When `None`, the daemon keeps the historical **fail-closed
-/// stub** (empty providers + all-zero `LogId`) and emits a loud boot warn:
-/// it admits nobody. A production deployment MUST set
-/// `cfg.admission_snapshot_path`.
+/// Open protected history on the production blocking-I/O pool.
+#[cfg(all(feature = "admission-trust", not(madsim)))]
+pub async fn open_status_history_async(
+    site_root: SiteRootPubkey,
+    config: Option<super::config::StatusHistoryConfig>,
+) -> Result<prudent_admission::verifier::StatusHistory, DaemonError> {
+    tokio::task::spawn_blocking(move || open_status_history(&site_root, config.as_ref()))
+        .await
+        .map_err(|_| DaemonError::BlockingStartup("open status history"))?
+}
+
+/// Open existing configured history with the Site's explicit status key pin.
+/// Missing or invalid state fails closed; this function never initializes it.
+#[cfg(feature = "admission-trust")]
+pub fn open_status_history(
+    site_root: &SiteRootPubkey,
+    config: Option<&super::config::StatusHistoryConfig>,
+) -> Result<prudent_admission::verifier::StatusHistory, DaemonError> {
+    let config = config.ok_or(super::config::ConfigError::MissingStatusHistory)?;
+    config.validate()?;
+    let pins = crate::trust::admission_snapshot::pinned_site_key(site_root).map_err(|source| {
+        DaemonError::AdmissionSnapshotLoad {
+            path: config.path.clone(),
+            source,
+        }
+    })?;
+    let id = config
+        .id
+        .parse()
+        .map_err(|e: prudent_admission::verifier::StatusHistoryError| {
+            DaemonError::StatusHistory {
+                path: config.path.clone(),
+                source: Box::new(e.into()),
+            }
+        })?;
+    prudent_admission::verifier::StatusHistory::open_existing(&config.path, id, pins).map_err(
+        |source| DaemonError::StatusHistory {
+            path: config.path.clone(),
+            source: Box::new(source),
+        },
+    )
+}
+
+/// Build the single-Site admission verifier from configured seed evidence.
+/// With a snapshot, require explicit durable history, verify all seeded buckets
+/// against the Site pin, and use the live file-backed status/STH providers.
+/// Without a snapshot, retain the explicit admits-nobody boot stub (ADR-0080).
+/// Authoritative online source discovery remains a separate delivery gate.
 #[cfg(feature = "admission-trust")]
 pub fn build_admission_verifier(
     site_root: &SiteRootPubkey,
     snapshot_path: Option<&Path>,
+    status_history: Option<&super::config::StatusHistoryConfig>,
     now_ms: u64,
 ) -> Result<std::sync::Arc<prudent_admission::verifier::Verifier>, DaemonError> {
     match snapshot_path {
@@ -221,12 +226,14 @@ pub fn build_admission_verifier(
             // the file) propagates to the admission gate — a revoked peer can
             // no longer re-connect — without a daemon restart. The same
             // provider Arc is what the RevocationPoller (M4.2b) will share.
-            let provider =
-                crate::trust::admission_snapshot::build_file_status_provider(path, site_root)
-                    .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
+            let provider = crate::trust::admission_snapshot::build_file_status_provider(
+                path,
+                open_status_history(site_root, status_history)?,
+            )
+            .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                path: path.to_path_buf(),
+                source,
+            })?;
             // #6: a LIVE file-backed STH cache — re-reads the snapshot's
             // rekor_sth on every lookup, so an operator refreshing the STH
             // (bumping observed_at) resets the staleness window without a
@@ -303,6 +310,21 @@ fn build_stub_verifier(
 
 // ---- TrustMode selection (3-D.3c.2) -------------------------------------
 
+/// Build the startup trust mode on the production blocking-I/O pool.
+#[cfg(not(madsim))]
+pub async fn build_trust_mode_async(
+    site_root: SiteRootPubkey,
+    snapshot: Option<std::path::PathBuf>,
+    history: Option<super::config::StatusHistoryConfig>,
+    now_ms: u64,
+) -> Result<TrustMode, DaemonError> {
+    tokio::task::spawn_blocking(move || {
+        build_trust_mode(&site_root, snapshot.as_deref(), history.as_ref(), now_ms)
+    })
+    .await
+    .map_err(|_| DaemonError::BlockingStartup("build admission trust mode"))?
+}
+
 /// Build the [`TrustMode`] the daemon publishes into its
 /// [`crate::quic::PeerEndpoint`] at boot time.
 ///
@@ -344,13 +366,15 @@ fn build_stub_verifier(
 pub fn build_trust_mode(
     site_root: &SiteRootPubkey,
     admission_snapshot_path: Option<&Path>,
+    status_history: Option<&super::config::StatusHistoryConfig>,
     now_ms: u64,
 ) -> Result<TrustMode, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
         use prudent_core::capability::Scope;
 
-        let verifier = build_admission_verifier(site_root, admission_snapshot_path, now_ms)?;
+        let verifier =
+            build_admission_verifier(site_root, admission_snapshot_path, status_history, now_ms)?;
         let required_scope = Scope::admission("mesh.peer")
             .expect("mesh.peer is a valid admission scope (compile-time string)");
         Ok(TrustMode::AdmissionGated {
@@ -360,7 +384,7 @@ pub fn build_trust_mode(
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (site_root, admission_snapshot_path, now_ms);
+        let _ = (site_root, admission_snapshot_path, status_history, now_ms);
         Ok(TrustMode::TofuOpen)
     }
 }
@@ -587,7 +611,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot path → fail-closed stub, but the loaded Site root
         // is still the sole trusted root.
-        let verifier = build_admission_verifier(&site_root, None, 0).expect("stub builds");
+        let verifier = build_admission_verifier(&site_root, None, None, 0).expect("stub builds");
         let roots = verifier.trusted_roots();
         assert_eq!(roots.len(), 1, "single Site root deployment");
         assert_eq!(roots[0].site, site_root.site_did);
@@ -608,7 +632,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot → fail-closed stub, but still AdmissionGated with
         // the loaded Site root + mesh.peer required scope.
-        let mode = build_trust_mode(&site_root, None, 0).expect("build_trust_mode");
+        let mode = build_trust_mode(&site_root, None, None, 0).expect("build_trust_mode");
         match &mode {
             TrustMode::AdmissionGated {
                 verifier,
@@ -647,7 +671,14 @@ mod tests {
         let path = dir.path().join("admission-snapshot.cbor");
         std::fs::write(&path, snapshot.encode()).expect("write snapshot");
 
-        let mode = build_trust_mode(&site_root, Some(&path), now_ms)
+        let history_id = prudent_admission::verifier::StatusHistoryId::new([0xA2; 32]).unwrap();
+        let history_path = dir.path().join("status.sqlite");
+        prudent_admission::verifier::StatusHistory::initialize(&history_path, history_id).unwrap();
+        let history = super::super::config::StatusHistoryConfig {
+            path: history_path,
+            id: history_id.to_string(),
+        };
+        let mode = build_trust_mode(&site_root, Some(&path), Some(&history), now_ms)
             .expect("functional trust mode builds");
         let verifier = match mode {
             TrustMode::AdmissionGated { verifier, .. } => verifier,
@@ -677,7 +708,7 @@ mod tests {
         std::fs::write(&snap_path, b"\x00 not a valid snapshot").expect("write garbage");
 
         // `expect_err` would require `TrustMode: Debug` (it isn't), so match.
-        let err = match build_trust_mode(&site_root, Some(&snap_path), 0) {
+        let err = match build_trust_mode(&site_root, Some(&snap_path), None, 0) {
             Ok(_) => panic!("corrupt snapshot must be fatal at boot"),
             Err(e) => e,
         };
@@ -701,8 +732,72 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root, None, 0).expect("build_trust_mode");
+        let mode = build_trust_mode(&site_root, None, None, 0).expect("build_trust_mode");
         assert!(matches!(mode, TrustMode::TofuOpen));
         assert_eq!(trust_mode_label(&mode), "TofuOpen");
+    }
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn restarted_stock_provisioning_cannot_replay_a_pre_revocation_seed() {
+        use prudent_admission::verifier::{
+            StatusHistory, StatusHistoryId, VerifierError, VerifierInput,
+        };
+        use prudent_core::{
+            capability::Scope,
+            codec::{cose_sign1::Ed25519Envelope, CosePurpose},
+            status_list::StatusListBucket,
+        };
+        use std::io::Write as _;
+        let (mut snapshot, member, root, now) =
+            crate::trust::admission_snapshot::test_support::legit_member_setup();
+        let original = snapshot.encode();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admission.cbor");
+        let history_path = dir.path().join("status.sqlite");
+        let id = StatusHistoryId::new([0xB2; 32]).unwrap();
+        StatusHistory::initialize(&history_path, id).unwrap();
+        let config = super::super::config::StatusHistoryConfig {
+            path: history_path,
+            id: id.to_string(),
+        };
+        std::fs::write(&path, &original).unwrap();
+        let mode = build_trust_mode(&root, Some(&path), Some(&config), now).unwrap();
+        let TrustMode::AdmissionGated { verifier, .. } = mode else {
+            panic!("admission")
+        };
+        let input =
+            || VerifierInput::new(member.clone(), Scope::admission("mesh.peer").unwrap(), now);
+        verifier.verify(input()).unwrap();
+        let env = Ed25519Envelope::decode(&snapshot.buckets[0].envelope_bytes).unwrap();
+        let mut bucket = StatusListBucket::decode_payload(&env.payload).unwrap();
+        let vc =
+            prudent_core::credentials::MemberVC::decode_from_envelope(&member.envelope).unwrap();
+        let mut bits = bucket.decompressed_bits().unwrap();
+        let index = vc.status_list_ref.bucket_index as usize;
+        bits[index / 8] |= 1 << (7 - index % 8);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gzip.write_all(&bits).unwrap();
+        bucket.bitstring = gzip.finish().unwrap();
+        bucket.generation += 1;
+        let (keys, secret) = prudent_core::identity::derive_keyset_from_seed([0x40; 32]);
+        assert_eq!(keys.ed25519.as_bytes(), &root.root_keyset.ed25519);
+        snapshot.buckets[0].envelope_bytes = Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &secret.ed25519,
+        )
+        .unwrap()
+        .encode()
+        .unwrap();
+        std::fs::write(&path, snapshot.encode()).unwrap();
+        assert!(matches!(
+            verifier.verify(input()),
+            Err(VerifierError::Revoked { .. })
+        ));
+        drop(verifier);
+        std::fs::write(&path, original).unwrap();
+        assert!(
+            matches!(build_trust_mode(&root,Some(&path),Some(&config),now+1),Err(DaemonError::AdmissionSnapshotLoad {source:crate::trust::AdmissionSnapshotError::BucketVerify {reason,..},..}) if reason.contains("generation regressed"))
+        );
     }
 }

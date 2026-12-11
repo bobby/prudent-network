@@ -66,6 +66,8 @@ pub mod engine;
 pub mod error;
 pub mod federation;
 pub mod status;
+pub mod status_history;
+pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
 
 pub use admission_snapshot::{
     build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, AdmissionSnapshotError,

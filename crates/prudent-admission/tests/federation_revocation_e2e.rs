@@ -135,7 +135,10 @@ impl World {
             .iter()
             .map(|site| (site.did.clone(), site.secret.ed25519.verifying_key()))
             .collect();
-        let provider = Arc::new(SignedStatusProvider::new(raw.clone(), keys));
+        let provider = Arc::new(SignedStatusProvider::new(
+            raw.clone(),
+            prudent_admission::verifier::StatusHistory::in_memory(keys),
+        ));
         let cache = Arc::new(MemorySTHCache::new());
         let verifier = Verifier::new(
             vec![TrustedRoot {

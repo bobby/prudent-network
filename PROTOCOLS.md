@@ -80,6 +80,10 @@ its uses remain restricted by the artifact's validity/security policy. Status
 buckets enforce a positive signed interval of at most 24 hours and nominal
 consumption within that interval (ADR-0101 / *Prudent Admission* §3.3). Disaster
 activation does not override it; complete outage algorithm coverage remains #79.
+ADR-0102 commits authenticated status observations before returning evidence and
+retains them across ordinary restart/crash recovery. Local protected-store
+formats are separate from the inter-node registry; whole-store restore anchors
+and trusted-time uncertainty remain #80/#63.
 
 The content type describes an opaque payload (CBOR or canonical JSON, as the
 artifact contract requires). The expected application purpose is authenticated

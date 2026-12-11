@@ -1,0 +1,18 @@
+; ADR-0102: protected node-local state, not an inter-node protocol.
+status_history_artifact = status_history_metadata / status_history_observation / status_history_key
+status_history_key = [tstr .size (1..256), tstr .size (0..512), uint .size 4]
+status_history_metadata = {
+  "v": 1,
+  "type": "status-history",
+  "store_id": bstr .size 32,
+  "time_floor": uint .size 8,
+  "count": uint .size 4,
+  "inflated_bytes": uint .size 4
+}
+status_history_observation = {
+  "v": 1,
+  "type": "status-observation",
+  "root_ed25519": bstr .size 32,
+  "observed_at": uint .size 8,
+  "envelope": bstr .size (0..98304)
+}

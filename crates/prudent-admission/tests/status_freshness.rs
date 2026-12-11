@@ -32,8 +32,13 @@ impl Source {
     fn new() -> Self {
         let (keys, key) = derive_keyset_from_seed([0xA6; 32]);
         let raw = InMemoryRawStatusProvider::new();
-        let signed =
-            SignedStatusProvider::new(raw.clone(), HashMap::from([(Self::issuer(), keys.ed25519)]));
+        let signed = SignedStatusProvider::new(
+            raw.clone(),
+            prudent_admission::verifier::StatusHistory::in_memory(HashMap::from([(
+                Self::issuer(),
+                keys.ed25519,
+            )])),
+        );
         Self { raw, signed, key }
     }
     fn issuer() -> DidUri {
@@ -482,7 +487,10 @@ async fn concurrent_observations_leave_the_highest_accepted_generation() {
     )));
     let signed = Arc::new(SignedStatusProvider::new(
         queue.clone(),
-        HashMap::from([(Source::issuer(), s.key.public_keys().ed25519)]),
+        prudent_admission::verifier::StatusHistory::in_memory(HashMap::from([(
+            Source::issuer(),
+            s.key.public_keys().ed25519,
+        )])),
     ));
     for n in 0..16 {
         queue.0.lock().unwrap().push_back(
@@ -554,7 +562,10 @@ fn real_concurrent_equivocations_accept_exactly_one_payload() {
     }
     let signed = Arc::new(SignedStatusProvider::new(
         queue,
-        HashMap::from([(Source::issuer(), s.key.public_keys().ed25519)]),
+        prudent_admission::verifier::StatusHistory::in_memory(HashMap::from([(
+            Source::issuer(),
+            s.key.public_keys().ed25519,
+        )])),
     ));
     let barrier = Arc::new(std::sync::Barrier::new(8));
     let mut workers = Vec::new();
@@ -608,10 +619,10 @@ fn typed_provider_cannot_omit_consumption_time_checks() {
         let provider = Arc::new(WrongTimeCache {
             inner: SignedStatusProvider::new(
                 w.raw.clone(),
-                HashMap::from([(
+                prudent_admission::verifier::StatusHistory::in_memory(HashMap::from([(
                     w.sites[0].did.clone(),
                     w.sites[0].secret.public_keys().ed25519,
-                )]),
+                )])),
             ),
             checked_at: if future { NOW + 1 } else { NOW - 1 },
         });
@@ -668,8 +679,13 @@ fn locked_signed_vectors_preserve_revocations_through_rejected_and_fresh_updates
     let issuer = DidUri::new("did:web:site-a.example").unwrap();
     let reference = StatusListRef::new("https://site-a.example/opaque-status", 7, 0).unwrap();
     let raw = InMemoryRawStatusProvider::new();
-    let provider =
-        SignedStatusProvider::new(raw.clone(), HashMap::from([(issuer.clone(), keys.ed25519)]));
+    let provider = SignedStatusProvider::new(
+        raw.clone(),
+        prudent_admission::verifier::StatusHistory::in_memory(HashMap::from([(
+            issuer.clone(),
+            keys.ed25519,
+        )])),
+    );
     let at = 1_700_000_000_000;
     raw.insert(&reference.bucket_url, read("positive/bucket-revoked.cbor"));
     assert!(provider
