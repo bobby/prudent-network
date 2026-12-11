@@ -197,17 +197,28 @@ fn concurrent_sql_queries_observe_one_batch_snapshot_not_mixed_row_versions() {
             .unwrap();
     }
     let reader = w.provider();
-    let refs = KnownStatusReferences::new(vec![
-        KnownStatusRef {
+    let mut refs = vec![KnownStatusRef {
+        issuer: World::did(),
+        reference: StatusListRef::new(URL, 0, 0).unwrap(),
+    }];
+    // Exercise the full bounded batch. Distinct authenticated records between
+    // the changing endpoints expose mixed snapshots without adding test hooks
+    // or sleeps to production code; the total read work remains bounded.
+    for index in 0..prudent_admission::verifier::MAX_KNOWN_STATUS_REFERENCES - 2 {
+        let url = format!("https://site.example/status/padding/{index}");
+        publish_window(&w, &url, 0, NOW + 30);
+        let reference = StatusListRef::new(url, 0, 0).unwrap();
+        writer.fetch(&World::did(), &reference, NOW).unwrap();
+        refs.push(KnownStatusRef {
             issuer: World::did(),
-            reference: StatusListRef::new(URL, 0, 0).unwrap(),
-        },
-        KnownStatusRef {
-            issuer: World::did(),
-            reference: StatusListRef::new(other, 0, 0).unwrap(),
-        },
-    ])
-    .unwrap();
+            reference,
+        });
+    }
+    refs.push(KnownStatusRef {
+        issuer: World::did(),
+        reference: StatusListRef::new(other, 0, 0).unwrap(),
+    });
+    let refs = KnownStatusReferences::new(refs).unwrap();
     let start = std::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -231,7 +242,7 @@ fn concurrent_sql_queries_observe_one_batch_snapshot_not_mixed_row_versions() {
             }
         });
         start.wait();
-        for _ in 0..400 {
+        for _ in 0..8 {
             assert_eq!(
                 reader.check_known(&refs, NOW).unwrap().valid_until(),
                 NOW + 10
