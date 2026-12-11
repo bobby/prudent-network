@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0118](ADR-0118-daemon-https-status-source.md) | Share a configured status provider between admission and session polling with opt-in bounded HTTPS refresh | Accepted | 2026-12-11 |
 | [0117](ADR-0117-native-status-failure-isolation.md) | Apply confirmed native session withdrawals when a different status bucket is unavailable | Accepted | 2026-12-11 |
 | [0116](ADR-0116-retain-native-membership-status-references.md) | Keep the status references used to admit a native connection and close it after a poll confirms any is revoked | Accepted | 2026-12-11 |
 | [0115](ADR-0115-native-session-authority-expiry.md) | Enforce the original authority deadline on native mesh connections independently of live status polling | Accepted | 2026-12-11 |

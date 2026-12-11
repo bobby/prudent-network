@@ -73,7 +73,11 @@ pub mod federation;
 pub mod known_status;
 pub mod status;
 pub mod status_history;
+#[cfg(not(madsim))]
+mod status_https;
 pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
+#[cfg(not(madsim))]
+pub use status_https::HttpsStatusProvider;
 
 pub use admission_snapshot::{
     build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, AdmissionSnapshotError,
