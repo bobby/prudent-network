@@ -226,6 +226,7 @@ pub struct VerifiedClaim {
     pub effective_capabilities: ScopeSet,
     /// Issuer DID — equal to `claim.issuer`.
     pub issuer: DidUri,
+    known_status: KnownStatusReferences,
     validity: DecisionValidity,
 }
 impl VerifiedClaim {
@@ -243,6 +244,10 @@ impl VerifiedClaim {
     pub fn validity(&self) -> &DecisionValidity {
         &self.validity
     }
+    pub(crate) fn status_references(&self) -> &KnownStatusReferences {
+        &self.known_status
+    }
+
     pub fn valid_until(&self) -> u64 {
         self.validity.valid_until()
     }
@@ -413,6 +418,7 @@ impl Verifier {
             ));
         }
         Ok(VerifiedClaim {
+            known_status: member.known_status,
             validity: member.validity,
             issuer: member.claim.issuer.clone(),
             claim: member.claim,

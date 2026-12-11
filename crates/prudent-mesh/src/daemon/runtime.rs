@@ -973,14 +973,12 @@ pub struct RevocationSource {
     pub poll_interval: std::time::Duration,
 }
 
-/// Admitted member views for the current native connection owners. Admission
+/// Verified memberships for the current native connection owners. Admission
 /// and owner cleanup update this registry together with `QuicPeerLinks`.
 /// Always take this lock before accessing the connection indexes.
 #[cfg(feature = "admission-trust")]
 pub type AdmittedMemberRegistry = Arc<
-    std::sync::Mutex<
-        std::collections::HashMap<PubkeyThumbprint, prudent_admission::agents::MemberView>,
-    >,
+    std::sync::Mutex<HashMap<PubkeyThumbprint, Arc<prudent_admission::verifier::VerifiedClaim>>>,
 >;
 
 #[cfg(feature = "admission-trust")]
@@ -1006,8 +1004,7 @@ pub struct AdmissionContext {
     /// Configured status source for polling and retiring inactive member
     /// connections. Online authoritative refresh remains #14.
     pub revocation_source: Option<RevocationSource>,
-    /// M4.2b: registry of currently-connected VC-admitted peers' MemberViews,
-    /// populated at the admission chokepoint and read by the poll loop.
+    /// Verified claims retained by current connection owners for status polling.
     pub admitted_members: AdmittedMemberRegistry,
 }
 
@@ -1259,7 +1256,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
-                    verified_admission = Some(claim);
+                    verified_admission = Some(Arc::new(claim));
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);
@@ -1326,18 +1323,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
             || {
                 if let Some(registry) = registry.as_mut() {
                     if let Some(claim) = &verified_admission {
-                        registry.insert(
-                            peer_thumb,
-                            prudent_admission::agents::MemberView {
-                                vc_id: claim.claim.vc_id,
-                                issuer: claim.issuer.clone(),
-                                subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
-                                subject_keys: claim.claim.subject_keys.clone(),
-                                capabilities: claim.effective_capabilities.clone(),
-                                valid_until: claim.valid_until(),
-                                status_list_ref: claim.claim.status_list_ref.clone(),
-                            },
-                        );
+                        registry.insert(peer_thumb, Arc::clone(claim));
                     } else {
                         registry.remove(&peer_thumb);
                     }
@@ -2589,7 +2575,7 @@ async fn revocation_poll_loop(
         Arc::clone(&clock),
     );
 
-    let mut registered = HashMap::new();
+    let mut registered = HashMap::<_, Arc<_>>::new();
 
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2624,7 +2610,7 @@ async fn revocation_poll_loop(
                 });
 
                 for (&thumb, (view, _)) in &sessions {
-                    if registered.get(&thumb) == Some(view) {
+                    if registered.get(&thumb).is_some_and(|current| Arc::ptr_eq(current, view)) {
                         continue;
                     }
                     // Release old registration before replacing it. A failed
@@ -2632,7 +2618,7 @@ async fn revocation_poll_loop(
                     if registered.remove(&thumb).is_some() {
                         poller.unregister_member(&thumb);
                     }
-                    match poller.register_member(view.clone()) {
+                    match poller.register_verified_member(view) {
                         Ok(()) => {
                             registered.insert(thumb, view.clone());
                         }

@@ -50,6 +50,7 @@ pub struct World {
     pub chain: Vec<LoggedEnvelope44>,
     pub groups: Vec<LoggedEnvelope44>,
     pub verifier: Arc<Verifier>,
+    pub provider: Arc<SignedStatusProvider<InMemoryRawStatusProvider>>,
     raw: InMemoryRawStatusProvider,
 }
 impl World {
@@ -162,7 +163,7 @@ impl World {
                 site: sites[0].did.clone(),
                 root_pubkeys: sites[0].keys.clone(),
             }],
-            provider,
+            provider.clone(),
             cache,
             LOG,
         ));
@@ -175,6 +176,7 @@ impl World {
             chain,
             groups,
             verifier,
+            provider,
             raw,
         };
         for (i, name) in ["a", "b", "c", "d"].iter().enumerate() {
@@ -209,6 +211,11 @@ impl World {
         .unwrap();
         self.raw.insert(url, envelope);
     }
+    pub fn revoke_link(&self, hop: usize) {
+        let link = XSiteTC::decode_payload(&self.chain[hop].envelope.payload).unwrap();
+        self.status(&link.status_list_ref.bucket_url, hop, Some(2));
+    }
+
     pub fn revoke_group(&self) {
         self.status(GROUP_URL, 0, Some(7));
     }

@@ -147,44 +147,50 @@ fn decode_free_bootstrap_verification_cannot_skip_carrier_limits() {
     ));
 }
 #[cfg(not(madsim))]
-async fn negotiate(case: &str) {
+fn endpoint(w: &World, seed: u8) -> prudent_mesh::quic::PeerEndpoint {
     use prudent_core::{capability::Scope, identity::derive_keyset_from_seed};
     use prudent_mesh::{
         metrics::MeshMetrics,
-        quic::{accept, connect, PeerEndpoint},
+        quic::PeerEndpoint,
         tls::{build_self_signed_hybrid_cert, HybridCertParams},
-        trust::{TrustError, TrustMode},
+        trust::TrustMode,
     };
-    use std::sync::Arc;
+
+    let (keys, secrets) = derive_keyset_from_seed([seed; 32]);
+    let cert = build_self_signed_hybrid_cert(
+        &keys,
+        &secrets,
+        GID,
+        HybridCertParams {
+            not_before_unix_secs: 1_600_000_000,
+            not_after_unix_secs: 1_931_536_000,
+            serial_number: [0x97; 20],
+            tls_mldsa_seed: [seed + 1; 32],
+        },
+    )
+    .unwrap();
+    PeerEndpoint::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cert,
+        GID,
+        TrustMode::AdmissionGated {
+            verifier: w.verifier.clone(),
+            required_scope: Scope::admission("mesh.peer").unwrap(),
+        },
+        MeshMetrics::arc(),
+    )
+    .unwrap()
+}
+
+#[cfg(not(madsim))]
+async fn negotiate(case: &str) {
+    use prudent_mesh::{
+        quic::{accept, connect},
+        trust::TrustError,
+    };
     let w = World::new();
-    let endpoint = |seed: u8| {
-        let (keys, secrets) = derive_keyset_from_seed([seed; 32]);
-        let cert = build_self_signed_hybrid_cert(
-            &keys,
-            &secrets,
-            GID,
-            HybridCertParams {
-                not_before_unix_secs: 1_600_000_000,
-                not_after_unix_secs: 1_931_536_000,
-                serial_number: [0x97; 20],
-                tls_mldsa_seed: [seed + 1; 32],
-            },
-        )
-        .unwrap();
-        PeerEndpoint::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            cert,
-            GID,
-            TrustMode::AdmissionGated {
-                verifier: Arc::clone(&w.verifier),
-                required_scope: Scope::admission("mesh.peer").unwrap(),
-            },
-            MeshMetrics::arc(),
-        )
-        .unwrap()
-    };
-    let remote = endpoint(0x94);
-    let local = endpoint(0x95);
+    let remote = endpoint(&w, 0x94);
+    let local = endpoint(&w, 0x95);
     let local_addr = local.local_addr().unwrap();
     let mut remote_vc = presentation(&w, true);
     let local_vc = presentation(&w, false);
@@ -237,6 +243,151 @@ async fn real_quic_admission_requires_valid_unrevoked_group_evidence() {
     for case in ["valid", "missing", "revoked", "invalid"] {
         negotiate(case).await;
     }
+}
+
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_is_withdrawn_when_any_federation_link_is_revoked() {
+    for hop in 0..3 {
+        native_withdrawal(Some(hop)).await;
+    }
+}
+
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_is_withdrawn_when_federation_group_is_revoked() {
+    native_withdrawal(None).await;
+}
+
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+async fn native_withdrawal(hop: Option<usize>) {
+    use prudent_core::{
+        address::derive_address_rfc4193, clock::FixedClock, identity::derive_keyset_from_seed,
+    };
+    use prudent_mesh::{
+        daemon::runtime::{run_runtime, AdmissionContext, RevocationSource, BOOTSTRAP_SERVER_NAME},
+        quic::connect,
+        trust::TrustError,
+        tun::MemoryTunDevice,
+    };
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+    use tokio::{
+        sync::{broadcast, watch},
+        time::timeout,
+    };
+
+    let w = World::new();
+    let remote = endpoint(&w, 0x94);
+    let local = endpoint(&w, 0x95);
+    let listen = local.local_addr().unwrap();
+    let metrics = local.metrics().clone();
+    let (_, local_secrets) = derive_keyset_from_seed([0x95; 32]);
+    let clock = Arc::new(FixedClock::new(NOW));
+    let remote_vc = presentation(&w, true);
+    let (tun, mut packets) = MemoryTunDevice::new();
+    let (shutdown, shutdown_rx) = broadcast::channel(4);
+    let runtime = tokio::spawn(run_runtime(
+        w.local.keys.thumbprint().unwrap(),
+        w.local.keys.clone(),
+        local_secrets,
+        vec![],
+        None,
+        local,
+        tun,
+        metrics.clone(),
+        false,
+        watch::channel(false).1,
+        vec![],
+        watch::channel(Vec::new()).1,
+        Some(AdmissionContext {
+            local_vc: Arc::new(presentation(&w, false)),
+            clock: clock.clone(),
+            revocation_source: Some(RevocationSource {
+                provider: w.provider.clone(),
+                poll_interval: Duration::from_millis(20),
+            }),
+            admitted_members: Arc::new(Mutex::new(Default::default())),
+        }),
+        shutdown_rx,
+    ));
+    let connection = timeout(
+        Duration::from_secs(5),
+        connect(&remote, listen, BOOTSTRAP_SERVER_NAME),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    connection
+        .vc_negotiate(true, &remote_vc, clock.decision())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while metrics.production_peer_connected_total() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("federated connection must be installed");
+
+    let mut packet = vec![0; 41];
+    packet[0] = 0x60;
+    packet[5] = 1;
+    packet[6] = 59;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&derive_address_rfc4193(GID, &w.remote.keys).unwrap().0);
+    packet[24..40].copy_from_slice(&derive_address_rfc4193(GID, &w.local.keys).unwrap().0);
+    packet[40] = 1;
+    connection.send_data(&packet).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), packets.recv_inbound())
+            .await
+            .unwrap(),
+        Some(packet.clone())
+    );
+
+    match hop {
+        Some(hop) => w.revoke_link(hop),
+        None => w.revoke_group(),
+    }
+    // The clock is fixed and the member's own status never changes.
+    let closed = timeout(Duration::from_secs(3), connection.quinn().closed())
+        .await
+        .expect("the unchanged member must lose its established native connection");
+    assert!(
+        matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
+        if close.reason.as_ref() == b"member inactive")
+    );
+    assert_eq!(metrics.peer_revocation_evicted_total(), 1);
+    assert_eq!(metrics.production_connection_authority_ended_total(), 0);
+    assert_eq!(metrics.revocation_poll_failed_total(), 0);
+    packet[40] = 2;
+    assert!(connection.send_data(&packet).is_err());
+    assert!(timeout(Duration::from_millis(100), packets.recv_inbound())
+        .await
+        .is_err());
+
+    let fresh = timeout(
+        Duration::from_secs(5),
+        connect(&remote, listen, BOOTSTRAP_SERVER_NAME),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let result = fresh.vc_negotiate(true, &remote_vc, clock.decision()).await;
+    assert!(
+        matches!(result, Err(TrustError::PeerRejected { .. })),
+        "{result:?}"
+    );
+    assert_eq!(metrics.production_peer_connected_total(), 1);
+    shutdown.send(()).unwrap();
+    timeout(Duration::from_secs(5), runtime)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[test]

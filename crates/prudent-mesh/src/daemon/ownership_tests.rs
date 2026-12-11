@@ -448,7 +448,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         matches!(next(&mut rx).await, TransportEvent::PeerReady { thumb:p, roles:Some(PeerRoles{gateway:true,federation:true}) } if p==thumb)
     );
     assert_eq!(
-        context.admitted_members.lock().unwrap()[&thumb].vc_id,
+        context.admitted_members.lock().unwrap()[&thumb].claim.vc_id,
         [2; 16]
     );
 
@@ -512,7 +512,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
     serve(&high, &rejected).await;
     assert_eq!(metrics.production_connection_duplicate_rejected_total(), 1);
     assert_eq!(
-        context.admitted_members.lock().unwrap()[&thumb].vc_id,
+        context.admitted_members.lock().unwrap()[&thumb].claim.vc_id,
         [2; 16]
     );
     assert!(rx.try_recv().is_err());
@@ -524,13 +524,13 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
     {
         let registry = context.admitted_members.lock().unwrap();
         assert_eq!(
-            registry.get(&thumb).map(|view| view.vc_id),
+            registry.get(&thumb).map(|verified| verified.claim.vc_id),
             Some([3; 16]),
             "stale cleanup must keep the current admission record"
         );
         let current = &registry[&thumb];
-        assert_eq!(current.capabilities, restricted);
-        assert_eq!(current.status_list_ref.bucket_index, 3);
+        assert_eq!(current.effective_capabilities, restricted);
+        assert_eq!(current.claim.status_list_ref.bucket_index, 3);
     }
     assert_eq!(
         peers.get(thumb).unwrap().quinn().stable_id(),

@@ -56,6 +56,7 @@ use tokio::sync::watch;
 use super::clock::Clock;
 use super::{AgentError, AgentState, MemberView, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE};
 use crate::verifier::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+use crate::verifier::{KnownStatusRef, KnownStatusReferences, VerifiedClaim};
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 
 /// Per-poller configuration. The Phase 1C default is a 30-second
@@ -99,7 +100,7 @@ struct RevocationPollerInner {
     clock: Arc<dyn Clock>,
     /// All registered members, keyed by their pubkey thumbprint so
     /// register/unregister is O(1).
-    members: Mutex<HashMap<PubkeyThumbprint, MemberView>>,
+    members: Mutex<HashMap<PubkeyThumbprint, RegisteredMember>>,
     /// Thumbprints that were non-revoked in the most recent emitted
     /// snapshot. The delta between this and the next tick's
     /// non-revoked set is what gets surfaced as
@@ -107,6 +108,12 @@ struct RevocationPollerInner {
     publication: Mutex<Publication>,
     /// The watch sender. Agents subscribe via [`Self::subscribe`].
     state_tx: watch::Sender<AgentState>,
+}
+
+#[derive(Clone)]
+struct RegisteredMember {
+    view: MemberView,
+    references: KnownStatusReferences,
 }
 
 struct Publication {
@@ -170,13 +177,34 @@ impl RevocationPoller {
     /// member count would exceed [`MAX_MEMBERS_PER_STATE`] or the
     /// distinct-issuer count would exceed [`MAX_ISSUERS_PER_POLLER`].
     pub fn register_member(&self, view: MemberView) -> Result<(), AgentError> {
-        if view.status_list_ref.bucket_url.len() > prudent_core::credentials::MAX_BUCKET_URL_LEN {
-            return Err(crate::verifier::StatusError::ReferenceTooLong(
-                view.status_list_ref.bucket_url.len(),
-            )
-            .into());
-        }
-        let thumbprint = view.subject_pubkey_thumbprint;
+        let references = KnownStatusReferences::new(vec![KnownStatusRef {
+            issuer: view.issuer.clone(),
+            reference: view.status_list_ref.clone(),
+        }])?;
+        self.register(RegisteredMember { view, references })
+    }
+
+    /// Register a verified membership with every status reference used to
+    /// authorize it. Updates can withdraw the membership but cannot extend
+    /// the decision's original deadline or grant new scopes.
+    pub fn register_verified_member(&self, verified: &VerifiedClaim) -> Result<(), AgentError> {
+        let view = MemberView {
+            vc_id: verified.claim.vc_id,
+            issuer: verified.issuer.clone(),
+            subject_pubkey_thumbprint: verified.claim.subject_pubkey_thumbprint,
+            subject_keys: verified.claim.subject_keys.clone(),
+            capabilities: verified.effective_capabilities.clone(),
+            valid_until: verified.valid_until(),
+            status_list_ref: verified.claim.status_list_ref.clone(),
+        };
+        self.register(RegisteredMember {
+            view,
+            references: verified.status_references().clone(),
+        })
+    }
+
+    fn register(&self, member: RegisteredMember) -> Result<(), AgentError> {
+        let thumbprint = member.view.subject_pubkey_thumbprint;
         let mut members = self.inner.members.lock().expect("poller members poisoned");
         let is_reregister = members.contains_key(&thumbprint);
 
@@ -195,23 +223,22 @@ impl RevocationPoller {
         // inserted. Avoids the rollback-on-failure pattern
         // (insert-then-undo) that would otherwise need to recover
         // the prior value of the slot, if any.
-        let new_issuer_count = {
-            let mut issuers: HashSet<&DidUri> = HashSet::new();
-            for m in members.values() {
-                if m.subject_pubkey_thumbprint != thumbprint {
-                    issuers.insert(&m.issuer);
-                }
-            }
-            issuers.insert(&view.issuer);
-            issuers.len()
-        };
+        let new_issuer_count = members
+            .iter()
+            .filter(|(current, _)| **current != thumbprint)
+            .map(|(_, member)| member)
+            .chain(std::iter::once(&member))
+            .flat_map(|member| member.references.as_slice())
+            .map(|query| &query.issuer)
+            .collect::<HashSet<&DidUri>>()
+            .len();
         if new_issuer_count > MAX_ISSUERS_PER_POLLER {
             return Err(AgentError::TooManyIssuers {
                 count: new_issuer_count,
                 max: MAX_ISSUERS_PER_POLLER,
             });
         }
-        members.insert(thumbprint, view);
+        members.insert(thumbprint, member);
         Ok(())
     }
 
@@ -250,7 +277,7 @@ impl RevocationPoller {
     pub fn tick(&self, time: DecisionTime) -> Result<AgentState, AgentError> {
         let now_ms = time.now_ms()?;
         let inner = &*self.inner;
-        let members_snapshot: Vec<MemberView> = {
+        let members_snapshot: Vec<RegisteredMember> = {
             let guard = inner.members.lock().expect("poller members poisoned");
             guard.values().cloned().collect()
         };
@@ -266,25 +293,25 @@ impl RevocationPoller {
         // member. All checks finish before committing any poller state (#57).
         let mut statuses = StatusChecks::new(inner.provider.as_ref(), time.clone());
         let mut active: Vec<MemberView> = Vec::with_capacity(members_snapshot.len());
-        for m in members_snapshot {
-            // Preserve the prior all-or-nothing fetch posture, including status
-            // evidence for expired registered members. Do not silently choose
-            // per-bucket failure isolation by skipping those references.
-            let bucket =
-                statuses
-                    .bucket(&m.issuer, &m.status_list_ref)
+        for member in members_snapshot {
+            // Finish checking all references even after an inactive result.
+            // A failed fetch still prevents publication under the #57 policy.
+            let mut revoked = false;
+            for query in member.references.as_slice() {
+                let bucket = statuses
+                    .bucket(&query.issuer, &query.reference)
                     .map_err(|error| match error {
                         StatusCheckError::Time(error) => AgentError::DecisionTime(error),
                         StatusCheckError::Fetch(error) => AgentError::StatusFetch(error),
                         StatusCheckError::Bucket(error) => AgentError::StatusBitstring(error),
                     })?;
-            if m.valid_until <= now_ms {
-                continue;
+                if member.view.valid_until > now_ms {
+                    revoked |= bucket.is_revoked(query.reference.bucket_index)?;
+                }
             }
-            if bucket.is_revoked(m.status_list_ref.bucket_index)? {
-                continue;
+            if !revoked && member.view.valid_until > now_ms {
+                active.push(member.view);
             }
-            active.push(m);
         }
 
         // The commit lock serializes generation, final time and publication.

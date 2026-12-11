@@ -332,7 +332,7 @@ impl FlowFixture {
             .await;
         assert_eq!(
             self.harness.context.admitted_members.lock().unwrap()[&self.b.typed.thumbprint()]
-                .capabilities,
+                .effective_capabilities,
             self.capabilities[stage],
         );
     }
