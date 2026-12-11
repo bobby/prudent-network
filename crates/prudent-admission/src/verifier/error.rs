@@ -25,6 +25,10 @@ use super::status::StatusError;
 /// preserved across the conversion boundary (no `Box<dyn Error>`).
 #[derive(Debug, Error)]
 pub enum VerifierError {
+    #[error("verification worker panicked")]
+    WorkerPanicked,
+    #[error("verification worker was cancelled")]
+    WorkerCancelled,
     #[error("directly trusted issuer must not carry an unused TC path")]
     UnusedDirectTrustChain,
 

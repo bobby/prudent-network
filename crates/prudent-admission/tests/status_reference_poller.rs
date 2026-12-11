@@ -57,7 +57,10 @@ impl World {
         // not rely on a federation enforcing global key disjointness.
         let roots = HashMap::from([(did("site"), keys.ed25519), (did("foreign"), keys.ed25519)]);
         let provider = Arc::new(CountingProvider {
-            inner: SignedStatusProvider::new(raw.clone(), roots),
+            inner: SignedStatusProvider::new(
+                raw.clone(),
+                prudent_admission::verifier::StatusHistory::in_memory(roots),
+            ),
             calls: calls.clone(),
         });
         let (poller, rx) = RevocationPoller::new(

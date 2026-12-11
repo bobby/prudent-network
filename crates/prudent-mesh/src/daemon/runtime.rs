@@ -2650,7 +2650,7 @@ async fn revocation_poll_loop(
                 // `registered` (i.e. disconnects). We only send when the set
                 // is non-empty AND changed, so a steady state doesn't wake the
                 // sweep every tick.
-                match poller.tick(now_ms) {
+                match poller.tick_async(now_ms).await {
                     Ok(state) => {
                         let active: std::collections::HashSet<PubkeyThumbprint> = state
                             .members

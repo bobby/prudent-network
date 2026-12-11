@@ -55,6 +55,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Explicitly initialize a new protected status history. Refuses overwrite.
+    #[cfg(feature = "admission-trust")]
+    InitStatusHistory {
+        #[arg(long, value_name = "ABSOLUTE_FILE")]
+        out: PathBuf,
+    },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
     /// stats UDS, and blocks until SIGTERM / SIGINT.
@@ -158,6 +164,29 @@ fn init_tracing() {
 
 fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.cmd {
+        #[cfg(feature = "admission-trust")]
+        Cmd::InitStatusHistory { out } => {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes)
+                .map_err(|e| DaemonError::StatusHistoryEntropy(e.to_string()))?;
+            let id = prudent_admission::verifier::StatusHistoryId::new(bytes).map_err(|e| {
+                DaemonError::StatusHistory {
+                    path: out.clone(),
+                    source: Box::new(e.into()),
+                }
+            })?;
+            prudent_admission::verifier::StatusHistory::initialize(&out, id).map_err(|source| {
+                DaemonError::StatusHistory {
+                    path: out.clone(),
+                    source: Box::new(source),
+                }
+            })?;
+            println!(
+                "initialized status history at {}\nstore_id={id}",
+                out.display()
+            );
+            Ok(())
+        }
         Cmd::Run { config } => cmd_run(&config),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),

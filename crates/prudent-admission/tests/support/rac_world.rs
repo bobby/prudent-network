@@ -164,7 +164,10 @@ impl World {
             .map(|s| (s.did.clone(), s.secret.ed25519.verifying_key()))
             .collect();
         let source = Arc::new(Source {
-            signed: SignedStatusProvider::new(raw.clone(), keys),
+            signed: SignedStatusProvider::new(
+                raw.clone(),
+                prudent_admission::verifier::StatusHistory::in_memory(keys),
+            ),
             fail: AtomicBool::new(false),
         });
         let cache = Arc::new(MemorySTHCache::new());

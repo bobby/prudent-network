@@ -35,6 +35,10 @@ all = { level = "warn", priority = -1 }
 
 # Normative pin block from DEPENDENCIES.md §4.
 [workspace.dependencies]
+# ADR-0102: maintained transactional status history; bundled engine and bounded
+# SQLite values, with no extension loading or unrelated SQL features.
+rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled", "limits"] }
+
 # A. CBOR / COSE — base pin is alloc-only (no std feature). The
 # prudent-core `std` feature re-enables `dcbor/std` + `coset/std` for
 # downstream consumers that want them; embedded targets (LoRa gateways

@@ -1,0 +1,57 @@
+//! Real initialization CLI and parse-time configuration requirements.
+#![cfg(all(feature = "daemon", feature = "admission-trust", unix, not(madsim)))]
+use prudent_admission::verifier::{StatusHistory, StatusHistoryId};
+use std::{collections::HashMap, process::Command};
+#[test]
+fn explicit_cli_initialization_produces_a_readable_store_and_refuses_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("status.sqlite");
+    let output = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        .args(["init-status-history", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let id: StatusHistoryId = stdout
+        .lines()
+        .find_map(|s| s.strip_prefix("store_id="))
+        .unwrap()
+        .parse()
+        .unwrap();
+    drop(StatusHistory::open_existing(&path, id, HashMap::new()).unwrap());
+    let again = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        .args(["init-status-history", "--out"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    drop(StatusHistory::open_existing(&path, id, HashMap::new()).unwrap());
+}
+#[test]
+fn config_rejects_missing_unknown_or_overlong_history_settings() {
+    let base="site_root_pubkey_path='root.cbor'\nbootstrap_list_path='bootstrap.cbor'\nmember_vc_paths=[]\nadmission_snapshot_path='/snapshot.cbor'\n";
+    assert!(matches!(
+        prudent_mesh::daemon::config::parse_config_str(base),
+        Err(prudent_mesh::daemon::config::ConfigError::MissingStatusHistory)
+    ));
+    for id in [
+        "0".repeat(64),
+        "a".repeat(65),
+        "A".repeat(64),
+        "z".repeat(64),
+    ] {
+        let text = format!("{base}[status_history]\npath='/private/status.sqlite'\nid='{id}'\n");
+        assert!(prudent_mesh::daemon::config::parse_config_str(&text).is_err());
+    }
+    let valid = format!(
+        "{base}[status_history]\npath='/private/status.sqlite'\nid='{}'\n",
+        "a".repeat(64)
+    );
+    prudent_mesh::daemon::config::parse_config_str(&valid).unwrap();
+    assert!(prudent_mesh::daemon::config::parse_config_str(&(valid + "unknown=true\n")).is_err());
+}

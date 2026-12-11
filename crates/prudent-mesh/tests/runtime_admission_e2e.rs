@@ -928,7 +928,13 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     let alice_verifier = clear_snapshot
         .build_verifier(
             vec![site_root.to_trusted_root()],
-            build_file_status_provider(&snap_path, &site_root).expect("A file provider"),
+            build_file_status_provider(
+                &snap_path,
+                prudent_admission::verifier::StatusHistory::in_memory(
+                    prudent_mesh::trust::admission_snapshot::pinned_site_key(&site_root).unwrap(),
+                ),
+            )
+            .expect("A file provider"),
             build_file_sth_cache(&snap_path),
             NOW_MS,
         )
@@ -958,7 +964,13 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         revoked_rx: a_revoked_rx,
         revoked_tx: a_revoked_tx,
         revocation_source: Some(RevocationSource {
-            provider: build_file_status_provider(&snap_path, &site_root).expect("poll provider"),
+            provider: build_file_status_provider(
+                &snap_path,
+                prudent_admission::verifier::StatusHistory::in_memory(
+                    prudent_mesh::trust::admission_snapshot::pinned_site_key(&site_root).unwrap(),
+                ),
+            )
+            .expect("poll provider"),
             poll_interval: Duration::from_millis(200),
         }),
         admitted_members: Arc::new(Mutex::new(HashMap::new())),

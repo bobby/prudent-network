@@ -28,6 +28,10 @@ on:
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
+      - "dev/check-status-history-cddl.py"
+      - "spec/cddl/local/**"
+      - "spec/local/**"
+      - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
       - "dev/check-transparency-cddl.py"
@@ -61,6 +65,10 @@ on:
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
+      - "dev/check-status-history-cddl.py"
+      - "spec/cddl/local/**"
+      - "spec/local/**"
+      - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
       - "dev/check-transparency-cddl.py"
@@ -142,6 +150,10 @@ jobs:
         run: |
           cargo run -p prudent-mesh --all-features --example gen-admission-carrier-vectors
           cargo run -p prudent-mesh --example gen-bootstrap-vectors
+      - name: Actual protected-store values and independent local CDDL
+        run: |
+          cargo run -p prudent-admission --features durable-status --example gen-status-history-vectors
+          python3 dev/check-status-history-cddl.py
       - name: Independent CDDL validates explicit status-reference identity
         run: python3 dev/check-status-reference-cddl.py
       - name: Independent CDDL validates revocable federation-group payloads

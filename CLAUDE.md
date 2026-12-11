@@ -28,9 +28,14 @@ bind the full member-envelope digest; compact proofs bind all challenge fields.
 Original/current signed authority ceilings, including status expiry, bound issuance. `verify_rac` returns
 `VerifiedRac`, never an application grant. ADR-0101 requires issuer/reference/current
 time on status fetches, signed <=24-hour bucket intervals and bounded in-process
-monotonic publication/revocation history. Durable restart protection, trusted-time
-uncertainty, cached-RAC local revocation policy and complete outage admission remain
-#63/#80. Disaster mode does not silently extend signed bucket expiry.
+monotonic publication/revocation history. ADR-0102 makes `StatusHistory` explicit:
+`in_memory(pins)` is volatile; optional `durable-status` enables separate
+`initialize(path, id)` / `open_existing(path, id, pins)`. Seeded mesh daemon
+provisioning requires existing configured durable history, shared by its gate and
+poller; no automatic reset/fallback. See `docs/status-history.md`. Normal restart
+and process-crash recovery retain known revocations; whole-store restore anchors,
+key migration, trusted-time uncertainty, cached-RAC local revocation policy and
+complete outage admission remain #63/#80. Disaster mode does not silently extend signed bucket expiry.
 
 ## Document Map
 

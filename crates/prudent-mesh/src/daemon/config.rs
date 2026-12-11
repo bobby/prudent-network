@@ -77,9 +77,57 @@ impl Default for DataPlaneKind {
     }
 }
 
+/// Explicit protected history configuration (ADR-0102). No file is created by
+/// parsing or normal daemon startup; use the initialization subcommand first.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StatusHistoryConfig {
+    #[serde(deserialize_with = "de_capped_path_req")]
+    pub path: PathBuf,
+    #[serde(deserialize_with = "de_status_history_id")]
+    pub id: String,
+}
+impl StatusHistoryConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.path.is_absolute()
+            || self.path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES
+            || !valid_history_id(&self.id)
+        {
+            return Err(ConfigError::StatusHistory);
+        }
+        Ok(())
+    }
+}
+fn valid_history_id(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && s.bytes().any(|b| b != b'0')
+}
+fn de_status_history_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    struct IdVisitor;
+    impl serde::de::Visitor<'_> for IdVisitor {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("64 lowercase nonzero history-ID hex characters")
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            if !valid_history_id(s) {
+                return Err(E::custom("invalid bounded status history ID"));
+            }
+            Ok(s.to_owned())
+        }
+    }
+    de.deserialize_str(IdVisitor)
+}
+
 /// Errors surfaced by [`load_config`] / [`validate_config`](super::validate_config).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("seeded admission requires explicit status_history.path and status_history.id")]
+    MissingStatusHistory,
+    #[error("status history requires an absolute bounded path and a nonzero 64-character lowercase hex ID")]
+    StatusHistory,
     #[error("config file read failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -164,6 +212,8 @@ struct DaemonConfigRaw {
     /// entirely in non-`admission-trust` (TOFU) builds.
     #[serde(default, deserialize_with = "de_capped_path")]
     admission_snapshot_path: Option<PathBuf>,
+    #[serde(default)]
+    status_history: Option<StatusHistoryConfig>,
 
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
@@ -230,6 +280,7 @@ pub struct DaemonConfig {
     /// functional-verifier provisioning source. Set from the raw config's
     /// `admission_snapshot_path` TOML key.
     pub admission_snapshot_path: Option<PathBuf>,
+    pub status_history: Option<StatusHistoryConfig>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
     /// ADR-0077: internet-gateway role — `true` when this node holds a
@@ -256,6 +307,15 @@ impl DaemonConfigRaw {
             });
         }
 
+        if let Some(history) = &self.status_history {
+            history.validate()?;
+        }
+        if cfg!(feature = "admission-trust")
+            && self.admission_snapshot_path.is_some()
+            && self.status_history.is_none()
+        {
+            return Err(ConfigError::MissingStatusHistory);
+        }
         let listen_str = self
             .listen
             .unwrap_or_else(|| format!("[::]:{DEFAULT_LISTEN_PORT}"));
@@ -282,6 +342,7 @@ impl DaemonConfigRaw {
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
             admission_snapshot_path: self.admission_snapshot_path,
+            status_history: self.status_history,
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,

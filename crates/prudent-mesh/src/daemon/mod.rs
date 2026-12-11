@@ -80,6 +80,18 @@ pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 /// "io error" wrapper (L11).
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    #[error("startup I/O worker failed: {0}")]
+    BlockingStartup(&'static str),
+    #[cfg(feature = "admission-trust")]
+    #[error("status history at {path}: {source}")]
+    StatusHistory {
+        path: PathBuf,
+        #[source]
+        source: Box<prudent_admission::verifier::StatusError>,
+    },
+    #[cfg(feature = "admission-trust")]
+    #[error("status history namespace entropy failed: {0}")]
+    StatusHistoryEntropy(String),
     #[error("config: {0}")]
     Config(#[from] ConfigError),
     #[error("keyfile: {0}")]
@@ -424,12 +436,18 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         // dormant, exactly as before M4.2.
         let revocation_source = match &cfg.admission_snapshot_path {
             Some(path) => {
-                let provider = crate::trust::build_file_status_provider(path, &site_root).map_err(
-                    |source| DaemonError::AdmissionSnapshotLoad {
-                        path: path.clone(),
-                        source,
-                    },
-                )?;
+                let provider = crate::trust::build_file_status_provider(
+                    path,
+                    trust_anchors::open_status_history_async(
+                        site_root.clone(),
+                        cfg.status_history.clone(),
+                    )
+                    .await?,
+                )
+                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                    path: path.clone(),
+                    source,
+                })?;
                 Some(runtime::RevocationSource {
                     provider,
                     poll_interval: std::time::Duration::from_millis(
@@ -469,11 +487,13 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // fail-closed stub (admits nobody, with a boot warn). A snapshot that
     // fails to load or whose bucket signatures don't verify is fatal at
     // boot (ADR-0068 §4). Without the feature → `TrustMode::TofuOpen`.
-    let trust_mode = trust_anchors::build_trust_mode(
-        &site_root,
-        cfg.admission_snapshot_path.as_deref(),
+    let trust_mode = trust_anchors::build_trust_mode_async(
+        site_root.clone(),
+        cfg.admission_snapshot_path.clone(),
+        cfg.status_history.clone(),
         prudent_core::clock::Clock::now_ms(&prudent_core::clock::SystemClock),
-    )?;
+    )
+    .await?;
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(
@@ -837,6 +857,9 @@ fn handle_sighup_reload(
         }
     };
     let probe_cfg: &DaemonConfig = reloaded_cfg.as_ref().unwrap_or(in_memory_cfg);
+    if probe_cfg.status_history != in_memory_cfg.status_history {
+        tracing::warn!("reload: status history path/ID changed; active history retained, restart and authorized migration required");
+    }
 
     // 2. Re-load the key set. Catches: operator rotated keys to a
     //    bad PEM, removed a file, dropped mode 0600.

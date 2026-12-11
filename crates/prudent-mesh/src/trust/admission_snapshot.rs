@@ -51,12 +51,11 @@ pub fn pinned_site_key(
 /// [`prudent_admission::verifier::admission_snapshot::build_file_status_provider`].
 pub fn build_file_status_provider(
     snapshot_path: &Path,
-    site_root: &SiteRootPubkey,
+    history: prudent_admission::verifier::StatusHistory,
 ) -> Result<Arc<dyn StatusBucketProvider>, AdmissionSnapshotError> {
-    let pinned = pinned_site_key(site_root)?;
     prudent_admission::verifier::admission_snapshot::build_file_status_provider(
         snapshot_path,
-        pinned,
+        history,
     )
 }
 
@@ -520,7 +519,13 @@ pub(crate) mod test_support {
         // Seed the file with the member's bucket bit CLEAR.
         std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[]).encode()).expect("write");
 
-        let provider = build_file_status_provider(&path, &site_root).expect("file provider");
+        let provider = build_file_status_provider(
+            &path,
+            prudent_admission::verifier::StatusHistory::in_memory(
+                pinned_site_key(&site_root).unwrap(),
+            ),
+        )
+        .expect("file provider");
         let boot = snapshot_for(&issuer, &vc_id, &[]);
         let sth = boot.in_memory_sth_cache().expect("sth cache builds");
         let verifier = boot
@@ -573,7 +578,13 @@ pub(crate) mod test_support {
         stale.rekor_sth.as_mut().unwrap().observed_at_ms = stale_observed_ms;
         std::fs::write(&path, stale.encode()).expect("write stale");
 
-        let status = build_file_status_provider(&path, &site_root).expect("status provider");
+        let status = build_file_status_provider(
+            &path,
+            prudent_admission::verifier::StatusHistory::in_memory(
+                pinned_site_key(&site_root).unwrap(),
+            ),
+        )
+        .expect("status provider");
         let sth = build_file_sth_cache(&path);
         let verifier = stale
             .build_verifier(vec![site_root.to_trusted_root()], status, sth, NOW_MS)

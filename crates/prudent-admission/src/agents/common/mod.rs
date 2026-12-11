@@ -226,6 +226,10 @@ pub trait Agent: Send + Sync {
 /// variants every agent can hit.
 #[derive(Debug, Error)]
 pub enum AgentError {
+    #[error("revocation polling worker panicked")]
+    WorkerPanicked,
+    #[error("revocation polling worker was cancelled")]
+    WorkerCancelled,
     /// `apply_state` was handed a state whose `members.len()` exceeds
     /// [`MAX_MEMBERS_PER_STATE`]. Agents refuse to iterate
     /// unbounded inputs.

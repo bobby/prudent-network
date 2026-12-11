@@ -150,13 +150,35 @@ issuer, complete reference and current caller time. Accept only
 24 hours. Re-reading a file or freezing allocation does not extend validity.
 The stock signed provider atomically rejects generation rollback, changed
 same-generation payloads, publication-time regression, size changes, unfreezing
-and cleared known revocations. Its bounded history is shared within one provider
-instance; it is not persisted across restart. Rejected updates preserve history.
+and cleared known revocations. Rejected updates preserve history.
 Membership/RAC authority is also capped by every consumed bucket's signed expiry.
 The poller preserves its existing all-or-nothing publication behavior on failure.
 
-Durable provenance/generation/known-revocation state, trusted-time uncertainty,
-post-I/O time validation and cold-start/restart policy remain #80/#14/#63 gates.
+**Durable observations (ADR-0102).** History is an explicit storage choice.
+Production seeded daemon provisioning MUST use the existing configured protected
+store; missing, corrupt, mismatched or incompatible state MUST fail closed,
+without a memory fallback or automatic initialization. Persist the full signed
+bucket, configured signing-key provenance and accepted observation time before
+returning a bucket. Transactions compare the latest committed observation across
+connections, enforcing a global accepted-time floor and all the constraints
+above. Re-authenticate retained records against configured pins on open. Expired
+observations still prevent known-revocation rollback; they never become fresh
+authorization evidence. Pin changes require a separately authorized migration.
+
+The bounded SQLite store uses durable WAL commits and retains at most 1024
+bucket identities / 16 MiB inflated status bits without eviction. Its local SQL
+and CBOR contracts are `spec/local/status-history.sql` and
+`spec/cddl/local/status-history.cddl`. Explicit initialization binds a nonzero
+32-byte namespace ID and refuses overwrite. See `docs/status-history.md` for
+operator setup, failure handling and the protected-filesystem assumption.
+Memory history is explicitly selected for simulations or process-lifetime SDK
+consumers, and provides no restart guarantee. Async production verification and
+polling dispatch blocking history/source work off the async executor.
+
+Ordinary restart/crash recovery does not detect restoration of an entire older
+database and its configuration. External monotonic anchors, authorized restore,
+key-epoch migration, trusted-time uncertainty, post-I/O time validation and full
+cold-start provenance remain #80/#14/#63 gates.
 Disaster activation does not extend this Ed25519 bucket's signed lifetime.
 The 30-day outage goal requires separately authenticated, explicitly authorized
 snapshot/policy evidence and algorithm coverage (#63/#79); this nominal check is
@@ -625,8 +647,10 @@ can be authenticated/re-affirmed without granting a service. Relying parties mus
 still enforce known local revocations, current capability policy and explicit
 stale-trust ceilings. The current helper returns `VerifiedRac`, never
 `VerifiedClaim`; it does not disable the normal verifier's status checks. Full
-outage admission, trusted-time uncertainty, persisted rollback protection and
-established-session withdrawal remain implementation/pilot gates. ADR-0101 adds
+outage admission, trusted-time uncertainty, adversarial whole-store rollback
+protection and established-session withdrawal remain implementation/pilot gates.
+ADR-0102 persists authenticated status observations across ordinary restart and
+crash recovery; it does not provide an external restore anchor. ADR-0101 adds
 nominal signed freshness and includes each consumed status expiry in authority.
 
 ## 8. Disaster mode

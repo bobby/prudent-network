@@ -3,12 +3,13 @@
 //! into either an accepted `VerifiedClaim` or a discriminated
 //! `VerifierError`.
 //!
-//! The whole pipeline is synchronous + side-effect-free given a
-//! pre-warmed `STHCache` and `StatusBucketProvider`. The HTTP-bearing
-//! refresh paths (`DidResolver::resolve`, `RekorClient::refresh_sth`,
-//! and the production status-bucket fetcher) are the verifier
-//! caller's responsibility — typically pre-walked before `verify` is
-//! invoked, as in the 1A.5 wiremock surface.
+//! Policy execution is synchronous; status providers may perform blocking I/O
+//! and commit authenticated observation history. Production async callers use
+//! `verify_async` to dispatch that work to the blocking pool. HTTP-bearing
+//! refresh paths (`DidResolver::resolve`, `RekorClient::refresh_sth`) remain the
+//! caller's responsibility. Time is always caller-supplied; offloading is not
+//! trusted-time or post-I/O expiry validation. Memory policy runs directly under
+//! madsim, exercising the same verification and transition rules.
 
 use std::sync::Arc;
 
@@ -289,6 +290,30 @@ impl Verifier {
             status_provider,
             sth_cache,
             rekor_log_id,
+        }
+    }
+
+    /// Run synchronous crypto/status persistence away from production async
+    /// workers. Evidence bounds precede dispatch; madsim uses the same policy
+    /// inline with caller-selected memory history and virtual scheduling.
+    pub async fn verify_async(&self, input: VerifierInput) -> Result<VerifiedClaim, VerifierError> {
+        input.evidence.validate_limits()?;
+        #[cfg(not(madsim))]
+        {
+            let verifier = self.clone();
+            tokio::task::spawn_blocking(move || verifier.verify(input))
+                .await
+                .map_err(|error| {
+                    if error.is_panic() {
+                        VerifierError::WorkerPanicked
+                    } else {
+                        VerifierError::WorkerCancelled
+                    }
+                })?
+        }
+        #[cfg(madsim)]
+        {
+            self.verify(input)
         }
     }
 

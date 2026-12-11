@@ -422,7 +422,10 @@ impl AdmissionSnapshot {
             })?;
             raw.insert(b.url.clone(), env);
         }
-        Ok(Arc::new(SignedStatusProvider::new(raw, pinned)))
+        Ok(Arc::new(SignedStatusProvider::new(
+            raw,
+            crate::verifier::StatusHistory::in_memory(pinned),
+        )))
     }
 
     /// Build a **functional** admission [`Verifier`] from this snapshot over
@@ -549,8 +552,9 @@ impl RawStatusBucketProvider for SnapshotFileStatusSource {
 }
 
 /// Build a **live, file-backed** status provider from the seeded snapshot at
-/// `snapshot_path`, pinned to the issuing Site's Ed25519 status key(s)
-/// (`{issuer_did → VerifyingKey}`). Unlike
+/// `snapshot_path`, using the explicitly supplied history and its pinned Site
+/// keys. Production callers select durable history; fixtures may explicitly
+/// select memory. Unlike
 /// [`AdmissionSnapshot::in_memory_status_provider`], it re-reads the file on
 /// every `fetch` (via [`SnapshotFileStatusSource`]), so out-of-band
 /// revocations propagate live to both the admission gate and the
@@ -558,10 +562,10 @@ impl RawStatusBucketProvider for SnapshotFileStatusSource {
 /// wrapper verifies every fetched bucket against the pinned key(s).
 pub fn build_file_status_provider(
     snapshot_path: &Path,
-    pinned: HashMap<DidUri, VerifyingKey>,
+    history: crate::verifier::StatusHistory,
 ) -> Result<Arc<dyn StatusBucketProvider>, AdmissionSnapshotError> {
     let raw = SnapshotFileStatusSource::new(snapshot_path.to_path_buf());
-    Ok(Arc::new(SignedStatusProvider::new(raw, pinned)))
+    Ok(Arc::new(SignedStatusProvider::new(raw, history)))
 }
 
 /// A [`STHCache`] that **re-reads the seeded snapshot file's `rekor_sth` on

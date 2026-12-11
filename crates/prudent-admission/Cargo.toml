@@ -44,6 +44,8 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
+# Explicit persistent history; memory-only parsers/sims need no SQLite.
+durable-status = ["dep:rusqlite"]
 # Phase 1C consumer-agent features. Each per-agent module under
 # `prudent_admission::agents` is gated by its own feature so the
 # `--no-default-features` lane (L22) confirms each compiles in
@@ -60,6 +62,7 @@ agent-tor        = ["dep:base32"]
 agent-l2-shim    = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core"]
 
 [dependencies]
+rusqlite = { workspace = true, optional = true }
 # Algorithms + wire types + identity primitives — all the L4/L7/L11/L15
 # discipline from Phase 0 flows in through here.
 prudent-core = { path = "../prudent-core", features = ["crypto"] }
@@ -147,3 +150,8 @@ workspace = true
 name              = "prudent-site-daemon"
 path              = "examples/prudent-site-daemon.rs"
 required-features = ["agent-nebula", "agent-yggdrasil", "agent-meshcore", "agent-tor"]
+
+# Export actual protected-store CBOR for an independent shape oracle (ADR-0102).
+[[example]]
+name = "gen-status-history-vectors"
+required-features = ["durable-status"]
