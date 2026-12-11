@@ -1,0 +1,367 @@
+#![allow(dead_code)]
+//! Synthetic full-membership RAC fixture. Production signatures, status
+//! provider, content submitter and inclusion proofs; the model checkpoint
+//! is an explicit test trust anchor, not a production log authentication claim.
+use flate2::{write::GzEncoder, Compression};
+use futures_util::FutureExt;
+use prudent_admission::{
+    issuer::rac::{ChallengeStore, NonceMaterial, RacServer},
+    transparency::{
+        ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache, STHCache, SignedCheckpoint,
+    },
+    verifier::{
+        InMemoryRawStatusProvider, MembershipEvidence, SignedStatusProvider, StatusBucketProvider,
+        StatusError, TrustedRoot, Verifier,
+    },
+};
+use prudent_core::{
+    capability::ScopeSet,
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::{
+        CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, StatusListRef,
+        XSiteTC,
+    },
+    identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
+    reaffirmation::{ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
+    status_list::StatusListBucket,
+    transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening, LogBinding, LoggedEnvelope44},
+};
+use std::{
+    collections::HashMap,
+    io::Write,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+pub const NOW: u64 = 1_700_500_000_000;
+pub const ID: [u8; 16] = [0x22; 16];
+pub const NONCE: [u8; 16] = [0x33; 16];
+pub const LOG: LogId = LogId([0xA9; 32]);
+
+pub struct Party {
+    pub did: DidUri,
+    pub keys: KeySetBytes,
+    pub secret: SecretKeyBundle,
+}
+impl Party {
+    pub fn new(seed: u8, name: &str) -> Self {
+        let (keys, secret) = derive_keyset_from_seed([seed; 32]);
+        Self {
+            did: DidUri::new(format!("did:web:{name}.example")).unwrap(),
+            keys: KeySetBytes::from(&keys),
+            secret,
+        }
+    }
+    pub fn root(&self) -> TrustedRoot {
+        TrustedRoot {
+            site: self.did.clone(),
+            root_pubkeys: self.keys.clone(),
+        }
+    }
+}
+pub struct Source {
+    pub signed: SignedStatusProvider<InMemoryRawStatusProvider>,
+    pub fail: AtomicBool,
+}
+impl StatusBucketProvider for Source {
+    fn fetch(&self, url: &str) -> Result<StatusListBucket, StatusError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(StatusError::Transport("injected source failure".into()));
+        }
+        self.signed.fetch(url)
+    }
+}
+pub struct World {
+    pub sites: Vec<Party>,
+    pub member: Party,
+    pub vc: MemberVC,
+    pub tcs: Vec<XSiteTC>,
+    pub groups: Vec<FederationGroup>,
+    pub deltas: Vec<CapabilityDelta>,
+    pub evidence: MembershipEvidence,
+    pub raw: InMemoryRawStatusProvider,
+    pub source: Arc<Source>,
+    pub cache: Arc<MemorySTHCache>,
+    pub verifier: Verifier,
+    pub log: MemoryContentLog,
+}
+impl World {
+    pub fn new(hops: usize) -> Self {
+        Self::at(hops, NOW)
+    }
+    pub fn at(hops: usize, now: u64) -> Self {
+        Self::with_root_seed(hops, now, 0x11)
+    }
+    pub fn with_root_seed(hops: usize, now: u64, root_seed: u8) -> Self {
+        assert!(hops <= 2);
+        let sites: Vec<_> = (0..=hops)
+            .map(|i| {
+                Party::new(
+                    if i == 0 { root_seed } else { 0x11 + i as u8 },
+                    &format!("site{i}"),
+                )
+            })
+            .collect();
+        let member = Party::new(0x44, "member");
+        let caps = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
+        let deadline = now.saturating_add(86_400_000);
+        let start = now.saturating_sub(1000);
+        let vc = MemberVC {
+            vc_id: [0x11; 16],
+            issuer: sites[hops].did.clone(),
+            subject_pubkey_thumbprint: member.keys.thumbprint().unwrap(),
+            subject_keys: member.keys.clone(),
+            capabilities: caps.clone(),
+            valid_from: start,
+            valid_until: deadline,
+            status_list_ref: StatusListRef::new(
+                format!("https://site{hops}.example/member-status"),
+                0,
+                9,
+            )
+            .unwrap(),
+        };
+        let tcs = (0..hops)
+            .map(|i| XSiteTC {
+                tc_id: [i as u8 + 1; 16],
+                issuer: sites[i].did.clone(),
+                subject: sites[i + 1].did.clone(),
+                subject_root_pubkeys: sites[i + 1].keys.clone(),
+                recognised_capabilities: caps.clone(),
+                valid_from: start,
+                valid_until: deadline,
+                status_list_ref: StatusListRef::new(
+                    format!("https://site{i}.example/tc-status"),
+                    0,
+                    5,
+                )
+                .unwrap(),
+            })
+            .collect();
+        let groups = if hops > 1 {
+            vec![FederationGroup {
+                group_id: [0x55; 16],
+                issuer: sites[0].did.clone(),
+                member_sites: sites.iter().map(|s| s.did.clone()).collect(),
+                unified_capabilities: caps,
+                valid_from: start,
+                valid_until: deadline,
+                status_list_ref: StatusListRef::new("https://site0.example/group-status", 0, 7)
+                    .unwrap(),
+            }]
+        } else {
+            vec![]
+        };
+        let raw = InMemoryRawStatusProvider::new();
+        let keys: HashMap<_, _> = sites
+            .iter()
+            .map(|s| (s.did.clone(), s.secret.ed25519.verifying_key()))
+            .collect();
+        let source = Arc::new(Source {
+            signed: SignedStatusProvider::new(raw.clone(), keys),
+            fail: AtomicBool::new(false),
+        });
+        let cache = Arc::new(MemorySTHCache::new());
+        let verifier = Verifier::new(vec![sites[0].root()], source.clone(), cache.clone(), LOG);
+        let log = MemoryContentLog::new(LOG);
+        let envelope = Self::anchor(
+            &log,
+            &sites[hops],
+            vc.encode_payload(),
+            CosePurpose::MemberVc,
+        );
+        let mut world = Self {
+            sites,
+            member,
+            vc,
+            tcs,
+            groups,
+            deltas: vec![],
+            evidence: MembershipEvidence::new(envelope),
+            raw,
+            source,
+            cache,
+            verifier,
+            log,
+        };
+        world.publish_status(&world.vc.status_list_ref.clone(), hops, None, now);
+        for i in 0..world.tcs.len() {
+            world.publish_status(&world.tcs[i].status_list_ref.clone(), i, None, now);
+        }
+        if !world.groups.is_empty() {
+            world.publish_status(&world.groups[0].status_list_ref.clone(), 0, None, now);
+        }
+        world.publish(now);
+        world
+    }
+    fn anchor(
+        log: &MemoryContentLog,
+        site: &Party,
+        payload: Vec<u8>,
+        purpose: CosePurpose,
+    ) -> LoggedEnvelope44 {
+        let envelope =
+            HybridEnvelope44::sign(payload, purpose, &site.secret.ed25519, &site.secret.mldsa)
+                .unwrap();
+        let opening = CommitmentOpening::new([0x71; 32]);
+        let encoded = envelope.encode().unwrap();
+        let binding = LogBinding::new(&encoded, purpose, &site.keys, &LOG.0, &opening).unwrap();
+        let req = AnchorRequest::prepare(&binding, AnchorEntropy::new([0x72; 32])).unwrap();
+        let receipt = log.submit(&req, 0).now_or_never().unwrap().unwrap();
+        LoggedEnvelope44 {
+            envelope,
+            opening,
+            receipt,
+        }
+    }
+    pub fn publish(&mut self, now: u64) {
+        let home = self.sites.len() - 1;
+        self.evidence = MembershipEvidence::new(Self::anchor(
+            &self.log,
+            &self.sites[home],
+            self.vc.encode_payload(),
+            CosePurpose::MemberVc,
+        ));
+        self.evidence.chain = self
+            .tcs
+            .iter()
+            .enumerate()
+            .map(|(i, tc)| {
+                prudent_admission::verifier::ChainLink::new(Self::anchor(
+                    &self.log,
+                    &self.sites[i],
+                    tc.encode_payload(),
+                    CosePurpose::XSiteTrust,
+                ))
+            })
+            .collect();
+        self.evidence.federation_groups = self
+            .groups
+            .iter()
+            .map(|g| {
+                Self::anchor(
+                    &self.log,
+                    &self.sites[0],
+                    g.encode_payload(),
+                    CosePurpose::FederationGroup,
+                )
+            })
+            .collect();
+        self.evidence.active_deltas = self
+            .deltas
+            .iter()
+            .map(|d| {
+                Self::anchor(
+                    &self.log,
+                    &self.sites[home],
+                    d.encode_payload(),
+                    CosePurpose::CapabilityDelta,
+                )
+            })
+            .collect();
+        self.refresh_receipts(now);
+    }
+    pub fn refresh_receipts(&mut self, now: u64) {
+        for e in core::iter::once(&mut self.evidence.envelope)
+            .chain(self.evidence.chain.iter_mut().map(|l| &mut l.envelope))
+            .chain(self.evidence.federation_groups.iter_mut())
+            .chain(self.evidence.active_deltas.iter_mut())
+        {
+            e.receipt = self
+                .log
+                .proof_at_latest(e.receipt.inclusion.log_index)
+                .unwrap();
+        }
+        let cp = &self.evidence.envelope.receipt.inclusion.checkpoint;
+        self.cache
+            .advance(
+                &LOG,
+                SignedCheckpoint {
+                    origin: "test-model".into(),
+                    tree_size: cp.tree_size,
+                    root_hash: cp.root_hash,
+                    note_bytes: vec![],
+                    observed_at: now / 1000,
+                },
+            )
+            .unwrap();
+    }
+    pub fn publish_status(
+        &self,
+        reference: &StatusListRef,
+        issuer: usize,
+        revoked: Option<u32>,
+        now: u64,
+    ) {
+        let mut bits = vec![0; 4];
+        if let Some(i) = revoked {
+            bits[i as usize / 8] |= 1 << (7 - i % 8);
+        }
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&bits).unwrap();
+        let bucket = StatusListBucket {
+            issuer_did: self.sites[issuer].did.clone(),
+            bucket: reference.bucket,
+            bucket_url: reference.bucket_url.clone(),
+            size: 32,
+            frozen: false,
+            issued_at: now,
+            bitstring: gzip.finish().unwrap(),
+        };
+        let envelope = Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &self.sites[issuer].secret.ed25519,
+        )
+        .unwrap();
+        self.raw.insert(&reference.bucket_url, envelope);
+    }
+    pub fn request(&self, now: u64) -> ReAffirmRequest {
+        ReAffirmRequest {
+            vc_id: self.vc.vc_id,
+            credential_digest: MemberCredentialDigest::from_envelope(
+                &self.evidence.envelope.envelope,
+            )
+            .unwrap(),
+            subject_pubkey_thumbprint: self.vc.subject_pubkey_thumbprint,
+            member_timestamp: now,
+            target_site_did: self.sites[0].did.clone(),
+        }
+    }
+    pub fn server(&self, store: Arc<dyn ChallengeStore>) -> RacServer {
+        RacServer::new(
+            self.verifier.clone(),
+            self.sites[0].secret.ed25519.clone(),
+            store,
+        )
+        .unwrap()
+    }
+    pub fn challenge(&self, server: &RacServer, now: u64) -> Ed25519Envelope {
+        server
+            .handle_request(
+                &self.request(now).encode(),
+                &self.evidence,
+                NonceMaterial {
+                    nonce: NONCE,
+                    challenge_id: ID,
+                },
+                now,
+            )
+            .unwrap()
+    }
+    pub fn proof(&self, envelope: &Ed25519Envelope, now: u64) -> ReAffirmProof {
+        ReAffirmProof::from_challenge(
+            envelope,
+            &self.sites[0].did,
+            &self.sites[0].secret.ed25519.verifying_key(),
+            &self.evidence.envelope.envelope,
+            &self.member.secret.ed25519,
+            now,
+        )
+        .unwrap()
+    }
+    pub fn decode_challenge(envelope: &Ed25519Envelope) -> ReAffirmChallenge {
+        ReAffirmChallenge::decode_from_envelope(envelope).unwrap()
+    }
+}

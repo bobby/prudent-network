@@ -215,8 +215,8 @@ impl World {
             Scope::admission("mesh.peer").unwrap(),
             NOW,
         );
-        input.chain = self.chain.clone();
-        input.federation_groups = self.groups.clone();
+        input.evidence.chain = self.chain.clone();
+        input.evidence.federation_groups = self.groups.clone();
         content_log::refresh(&mut input, &self.cache, NOW / 1_000);
         input
     }
@@ -371,7 +371,7 @@ fn a_foreign_signed_member_bucket_is_rejected_for_direct_and_chained_issuers() {
         LOG,
     );
     let mut input = world.input();
-    input.chain.clear();
+    input.evidence.chain.clear();
     assert!(matches!(
         direct.verify(input),
         Err(VerifierError::StatusFetch(
@@ -385,7 +385,7 @@ fn a_signature_valid_multi_hop_chain_requires_explicit_group_authorization() {
     let world = World::new();
     world.assert_accepted();
     let mut input = world.input();
-    input.federation_groups.clear();
+    input.evidence.federation_groups.clear();
     assert!(matches!(world.verifier.verify(input),
         Err(VerifierError::TransitivityNotAuthorized { anchor, issuer })
             if anchor == world.sites[0].did && issuer == world.sites[3].did));
@@ -396,8 +396,8 @@ fn direct_trust_and_one_hop_recognition_do_not_require_a_group() {
     let world = World::new();
     for (root, links_to_remove) in [(3, 3), (2, 2)] {
         let mut input = world.input();
-        drop(input.chain.drain(..links_to_remove));
-        input.federation_groups.clear();
+        drop(input.evidence.chain.drain(..links_to_remove));
+        input.evidence.federation_groups.clear();
         world.verifier_with_roots(&[root]).verify(input).unwrap();
     }
 }
@@ -437,7 +437,7 @@ fn another_trusted_administrator_cannot_authorize_this_anchor() {
     // A's group is valid and A remains trusted, but this presented path is
     // B→C→D. It requires B's explicit group authorization, not A's declaration.
     let mut input = world.input();
-    input.chain.remove(0);
+    input.evidence.chain.remove(0);
     assert!(matches!(world.verifier_with_roots(&[0, 1]).verify(input),
         Err(VerifierError::TransitivityNotAuthorized { anchor, .. }) if anchor == world.sites[1].did));
 }
@@ -446,7 +446,7 @@ fn another_trusted_administrator_cannot_authorize_this_anchor() {
 fn an_untrusted_presented_group_is_rejected_explicitly() {
     let world = World::new();
     let mut input = world.input();
-    input.chain.remove(0);
+    input.evidence.chain.remove(0);
     assert!(matches!(
         world.verifier_with_roots(&[1]).verify(input),
         Err(VerifierError::FederationGroupUntrusted { .. })

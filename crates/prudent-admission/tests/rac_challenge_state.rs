@@ -1,115 +1,70 @@
-//! ADR-0099: production request/proof APIs and the actual bounded backend.
-//! These fixtures isolate challenge state; full membership authorization and
-//! signed freshness remain #63/#80 and are not established by this suite.
-
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::Arc;
-
-use ed25519_dalek::{Signer, SigningKey};
+//! ADR-0099/0100: production full-membership issuance and snapshot redemption.
+#[path = "support/rac_world.rs"]
+mod support;
 use prudent_admission::issuer::rac::{
     CachedChallenge, ChallengeSnapshot, ChallengeStore, ChallengeStoreError,
-    InMemoryChallengeStore, InMemoryMemberKeyStore, MemberKeyEntry, NonceMaterial, RacError,
-    RacServer, MAX_RETAINED_CHALLENGES,
+    InMemoryChallengeStore, NonceMaterial, RacError, RacServer, MAX_RETAINED_CHALLENGES,
 };
-use prudent_core::codec::CosePurpose;
-use prudent_core::credentials::{DidUri, StatusListRef};
-use prudent_core::identity::derive_keyset_from_seed;
-use prudent_core::reaffirmation::{
-    proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
-    DEFAULT_CHALLENGE_VALIDITY_MS, DEFAULT_RAC_VALIDITY_MS,
+use prudent_core::{
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::MemberCredentialDigest,
+    reaffirmation::{
+        ReAffirmChallenge, ReAffirmProof, ReAffirmRequest, DEFAULT_CHALLENGE_VALIDITY_MS,
+        DEFAULT_RAC_VALIDITY_MS,
+    },
 };
-
+use std::sync::{
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    Arc,
+};
+use support::World;
 const NOW: u64 = 1_700_500_000_000;
 const VC_ID: [u8; 16] = [0x11; 16];
 const ID: [u8; 16] = [0x22; 16];
 const NONCE: [u8; 16] = [0x33; 16];
-
+struct Challenge {
+    envelope: Ed25519Envelope,
+    fields: ReAffirmChallenge,
+}
+impl std::ops::Deref for Challenge {
+    type Target = ReAffirmChallenge;
+    fn deref(&self) -> &Self::Target {
+        &self.fields
+    }
+}
 struct Fixture {
     server: RacServer,
-    members: Arc<InMemoryMemberKeyStore>,
-    member: SigningKey,
-    entry: MemberKeyEntry,
+    world: World,
     request: ReAffirmRequest,
 }
-
 impl Fixture {
     fn new(store: Arc<dyn ChallengeStore>) -> Self {
-        let site_did = DidUri::new("did:web:site.example").unwrap();
-        let (keys, secret) = derive_keyset_from_seed([0x44; 32]);
-        let entry = MemberKeyEntry {
-            member_ed25519_pub: keys.ed25519,
-            status_list_ref: StatusListRef::new("https://site.example/status", 0, 0).unwrap(),
-            subject_pubkey_thumbprint: keys.thumbprint(),
-        };
-        let request = ReAffirmRequest {
-            vc_id: VC_ID,
-            subject_pubkey_thumbprint: keys.thumbprint(),
-            member_timestamp: NOW,
-            target_site_did: site_did.clone(),
-        };
-        let members = Arc::new(InMemoryMemberKeyStore::new());
-        members.insert(VC_ID, entry.clone());
-        let server = RacServer::new(
-            site_did,
-            SigningKey::from_bytes(&[0x55; 32]),
-            store,
-            members.clone(),
-        );
+        Self::at(store, NOW)
+    }
+    fn at(store: Arc<dyn ChallengeStore>, now: u64) -> Self {
+        let world = World::at(0, now);
+        let server = world.server(store);
+        let request = world.request(now);
         Self {
             server,
-            members,
-            member: secret.ed25519.clone(),
-            entry,
+            world,
             request,
         }
     }
-
-    fn challenge(&self, now: u64) -> ReAffirmChallenge {
-        let mut req = self.request.clone();
-        req.member_timestamp = now;
-        let envelope = self
-            .server
-            .handle_request(
-                &req.encode(),
-                NonceMaterial {
-                    nonce: NONCE,
-                    challenge_id: ID,
-                },
-                now,
-            )
-            .unwrap();
-        envelope
-            .verify(
-                CosePurpose::ReaffirmationChallenge,
-                &self.server.site_verifying_key(),
-            )
-            .unwrap();
-        ReAffirmChallenge::decode_from_envelope(&envelope).unwrap()
+    fn challenge(&self, now: u64) -> Challenge {
+        let envelope = self.world.challenge(&self.server, now);
+        let fields = World::decode_challenge(&envelope);
+        Challenge { envelope, fields }
     }
-
-    fn proof(&self, challenge: &ReAffirmChallenge) -> ReAffirmProof {
-        let digest = proof_signing_input(
-            &challenge.nonce,
-            challenge.site_timestamp,
-            &VC_ID,
-            self.server.site_did(),
-        );
-        ReAffirmProof {
-            challenge_id: challenge.challenge_id,
-            nonce_echo: challenge.nonce,
-            site_timestamp_echo: challenge.site_timestamp,
-            vc_id: VC_ID,
-            member_sig: self.member.sign(&digest).to_bytes(),
-        }
+    fn proof(&self, ch: &Challenge) -> ReAffirmProof {
+        self.world.proof(&ch.envelope, ch.site_timestamp)
     }
-
     fn redeem(&self, proof: &ReAffirmProof, now: u64) {
         let issued = self
             .server
-            .handle_proof(&proof.encode(), now, [0x66; 16])
+            .handle_proof(&proof.encode(), &self.world.evidence, now, [0x66; 16])
             .unwrap();
         assert_eq!(issued.rac.vc_id_ref, VC_ID);
-        assert_eq!(issued.rac.issued_at, now);
         assert_eq!(issued.rac.valid_until, now + DEFAULT_RAC_VALIDITY_MS);
         issued
             .envelope
@@ -119,12 +74,12 @@ impl Fixture {
             )
             .unwrap();
         assert!(matches!(
-            self.server.handle_proof(&proof.encode(), now, [0x77; 16]),
+            self.server
+                .handle_proof(&proof.encode(), &self.world.evidence, now, [0x77; 16]),
             Err(RacError::ChallengeNotFound)
         ));
     }
 }
-
 fn cached() -> CachedChallenge {
     CachedChallenge {
         challenge_id: ID,
@@ -132,6 +87,8 @@ fn cached() -> CachedChallenge {
         site_timestamp_ms: NOW,
         valid_until_ms: NOW + DEFAULT_CHALLENGE_VALIDITY_MS,
         vc_id: VC_ID,
+        credential_digest: MemberCredentialDigest([0x44; 32]),
+        authority_valid_until: NOW + 86_400_000,
     }
 }
 
@@ -139,33 +96,23 @@ fn cached() -> CachedChallenge {
 fn invalid_proof_fields_preserve_a_legitimate_challenge() {
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::new(store.clone());
-    let challenge = f.challenge(NOW);
-    let proof = f.proof(&challenge);
-    for case in 0..5 {
+    let proof = f.proof(&f.challenge(NOW));
+    for case in 0..2 {
         let mut bad = proof.clone();
-        match case {
-            0 => bad.nonce_echo[0] ^= 1,
-            1 => bad.site_timestamp_echo += 1,
-            2 => bad.vc_id[0] ^= 1,
-            3 => bad.member_sig[0] ^= 1,
-            _ => bad.challenge_id[0] ^= 1,
+        if case == 0 {
+            bad.member_sig[0] ^= 1;
+        } else {
+            bad.challenge_id[0] ^= 1;
         }
         let error = f
             .server
-            .handle_proof(&bad.encode(), NOW + 1, [0; 16])
+            .handle_proof(&bad.encode(), &f.world.evidence, NOW + 1, [0; 16])
             .unwrap_err();
         assert!(matches!(
             (case, error),
-            (0, RacError::NonceEchoMismatch)
-                | (1, RacError::SiteTimestampEchoMismatch)
-                | (2, RacError::VcIdMismatch)
-                | (3, RacError::MemberSignatureFailed)
-                | (4, RacError::ChallengeNotFound)
+            (0, RacError::MemberSignatureFailed) | (1, RacError::ChallengeNotFound)
         ));
-        assert!(
-            store.get(&ID).unwrap().is_some(),
-            "case {case} consumed challenge"
-        );
+        assert!(store.get(&ID).unwrap().is_some());
         assert_eq!(store.len().unwrap(), 1);
     }
     f.redeem(&proof, NOW + 2);
@@ -178,7 +125,8 @@ fn malformed_and_oversized_proofs_do_not_consume() {
     let proof = f.proof(&f.challenge(NOW));
     for bytes in [vec![0xff], vec![0; 4097]] {
         assert!(matches!(
-            f.server.handle_proof(&bytes, NOW, [0; 16]),
+            f.server
+                .handle_proof(&bytes, &f.world.evidence, NOW, [0; 16]),
             Err(RacError::ProofDecode(_))
         ));
         assert!(store.get(&ID).unwrap().is_some());
@@ -187,25 +135,17 @@ fn malformed_and_oversized_proofs_do_not_consume() {
 }
 
 #[test]
-fn missing_or_changed_member_key_does_not_consume() {
+fn invalid_full_membership_signature_does_not_consume() {
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::new(store.clone());
     let proof = f.proof(&f.challenge(NOW));
-    f.members.remove(&VC_ID);
+    let mut bad = f.world.evidence.clone();
+    bad.envelope.envelope.signature.ed25519[0] ^= 1;
     assert!(matches!(
-        f.server.handle_proof(&proof.encode(), NOW, [0; 16]),
-        Err(RacError::MemberNotKnown)
+        f.server.handle_proof(&proof.encode(), &bad, NOW, [0; 16]),
+        Err(RacError::Membership(_))
     ));
     assert!(store.get(&ID).unwrap().is_some());
-    let mut changed = f.entry.clone();
-    changed.member_ed25519_pub = SigningKey::from_bytes(&[0x88; 32]).verifying_key();
-    f.members.insert(VC_ID, changed);
-    assert!(matches!(
-        f.server.handle_proof(&proof.encode(), NOW, [0; 16]),
-        Err(RacError::MemberSignatureFailed)
-    ));
-    assert!(store.get(&ID).unwrap().is_some());
-    f.members.insert(VC_ID, f.entry.clone());
     f.redeem(&proof, NOW);
 }
 
@@ -216,13 +156,15 @@ fn future_challenge_and_exact_expiry_reject_without_consuming() {
     let challenge = f.challenge(NOW);
     let proof = f.proof(&challenge);
     assert!(matches!(
-        f.server.handle_proof(&proof.encode(), NOW - 1, [0; 16]),
+        f.server
+            .handle_proof(&proof.encode(), &f.world.evidence, NOW - 1, [0; 16]),
         Err(RacError::ClockBeforeChallenge { .. })
     ));
     assert!(store.get(&ID).unwrap().is_some());
     for now in [challenge.valid_until, challenge.valid_until + 1] {
         assert!(matches!(
-            f.server.handle_proof(&proof.encode(), now, [0; 16]),
+            f.server
+                .handle_proof(&proof.encode(), &f.world.evidence, now, [0; 16]),
             Err(RacError::ChallengeExpired { .. })
         ));
         assert!(store.get(&ID).unwrap().is_some());
@@ -230,8 +172,12 @@ fn future_challenge_and_exact_expiry_reject_without_consuming() {
     assert_eq!(f.server.tick_evict(challenge.valid_until).unwrap(), 1);
     assert!(store.get(&ID).unwrap().is_none());
     assert!(matches!(
-        f.server
-            .handle_proof(&proof.encode(), challenge.valid_until, [0; 16]),
+        f.server.handle_proof(
+            &proof.encode(),
+            &f.world.evidence,
+            challenge.valid_until,
+            [0; 16]
+        ),
         Err(RacError::ChallengeNotFound)
     ));
 }
@@ -267,6 +213,7 @@ fn duplicate_request_ids_and_nonces_never_overwrite_the_original() {
                 .server
                 .handle_request(
                     &f.request.encode(),
+                    &f.world.evidence,
                     NonceMaterial {
                         nonce,
                         challenge_id: id,
@@ -293,6 +240,7 @@ fn capacity_rejection_preserves_active_and_redeemed_records_then_recovers() {
         assert!(matches!(
             f.server.handle_request(
                 &f.request.encode(),
+                &f.world.evidence,
                 NonceMaterial {
                     nonce: [1; 16],
                     challenge_id: [2; 16]
@@ -313,27 +261,29 @@ fn capacity_rejection_preserves_active_and_redeemed_records_then_recovers() {
 
 #[test]
 fn challenge_and_rac_deadline_overflow_preserve_state() {
+    let now = u64::MAX - DEFAULT_CHALLENGE_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
-    let f = Fixture::new(store.clone());
-    let mut req = f.request.clone();
-    req.member_timestamp = u64::MAX - DEFAULT_CHALLENGE_VALIDITY_MS + 1;
+    let f = Fixture::at(store.clone(), now);
     assert!(matches!(
         f.server.handle_request(
-            &req.encode(),
+            &f.request.encode(),
+            &f.world.evidence,
             NonceMaterial {
                 nonce: NONCE,
                 challenge_id: ID
             },
-            req.member_timestamp
+            now
         ),
         Err(RacError::DeadlineOverflow)
     ));
     assert!(store.is_empty().unwrap());
     let now = u64::MAX - DEFAULT_RAC_VALIDITY_MS + 1;
-    let challenge = f.challenge(now);
-    let proof = f.proof(&challenge);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let f = Fixture::at(store.clone(), now);
+    let proof = f.proof(&f.challenge(now));
     assert!(matches!(
-        f.server.handle_proof(&proof.encode(), now, [0; 16]),
+        f.server
+            .handle_proof(&proof.encode(), &f.world.evidence, now, [0; 16]),
         Err(RacError::DeadlineOverflow)
     ));
     assert!(store.get(&ID).unwrap().is_some());
@@ -344,7 +294,7 @@ fn stale_or_altered_snapshots_cannot_redeem_replacement_records() {
     let store = InMemoryChallengeStore::new();
     store.insert(cached()).unwrap();
     let original = store.get(&ID).unwrap().unwrap();
-    for field in 0..6 {
+    for field in 0..8 {
         let mut changed = original.clone();
         match field {
             0 => changed.cached.challenge_id[0] ^= 1,
@@ -352,6 +302,8 @@ fn stale_or_altered_snapshots_cannot_redeem_replacement_records() {
             2 => changed.cached.vc_id[0] ^= 1,
             3 => changed.cached.site_timestamp_ms += 1,
             4 => changed.cached.valid_until_ms += 1,
+            5 => changed.cached.credential_digest.0[0] ^= 1,
+            6 => changed.cached.authority_valid_until += 1,
             _ => changed.revision += 1,
         }
         assert!(!store.redeem(&changed).unwrap());
@@ -454,6 +406,7 @@ fn server_propagates_store_failures_without_losing_challenges() {
     assert!(matches!(
         f.server.handle_request(
             &f.request.encode(),
+            &f.world.evidence,
             NonceMaterial {
                 nonce: NONCE,
                 challenge_id: ID
@@ -468,7 +421,8 @@ fn server_propagates_store_failures_without_losing_challenges() {
     for failure in [2, 3] {
         store.failure.store(failure, Ordering::SeqCst);
         assert!(matches!(
-            f.server.handle_proof(&proof.encode(), NOW, [0; 16]),
+            f.server
+                .handle_proof(&proof.encode(), &f.world.evidence, NOW, [0; 16]),
             Err(RacError::ChallengeStore(ChallengeStoreError::Poisoned))
         ));
         assert!(store.inner.get(&ID).unwrap().is_some());
@@ -490,7 +444,8 @@ fn server_rejects_a_lost_redemption_without_consuming_the_replacement() {
     let proof = f.proof(&f.challenge(NOW));
     store.replace_on_redeem.store(true, Ordering::SeqCst);
     assert!(matches!(
-        f.server.handle_proof(&proof.encode(), NOW, [0; 16]),
+        f.server
+            .handle_proof(&proof.encode(), &f.world.evidence, NOW, [0; 16]),
         Err(RacError::ChallengeChanged)
     ));
     assert!(store.inner.get(&ID).unwrap().is_some());
@@ -562,7 +517,8 @@ fn concurrent_production_proofs_release_exactly_one_signed_rac() {
         for n in 0..8 {
             let server = &f.server;
             let bytes = &bytes;
-            workers.push(scope.spawn(move || server.handle_proof(bytes, NOW, [n; 16])));
+            let evidence = &f.world.evidence;
+            workers.push(scope.spawn(move || server.handle_proof(bytes, evidence, NOW, [n; 16])));
         }
         workers
             .into_iter()

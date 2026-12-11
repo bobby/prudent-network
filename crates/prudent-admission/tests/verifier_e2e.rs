@@ -296,12 +296,14 @@ impl World {
 
     fn verify(&self, required: Scope) -> Result<VerifiedClaim, VerifierError> {
         self.verifier.verify(VerifierInput {
-            envelope: self.envelope.clone(),
-            chain: vec![],
+            evidence: prudent_admission::verifier::MembershipEvidence {
+                envelope: self.envelope.clone(),
+                chain: vec![],
+                active_deltas: vec![],
+                federation_groups: vec![],
+            },
             required_capability: required,
             now_ms: NOW_MS,
-            active_deltas: vec![],
-            federation_groups: vec![],
         })
     }
 }
@@ -369,12 +371,14 @@ fn accepts_happy_path_one_hop_chain() {
     let verified = verifier
         .verify({
             let mut input = VerifierInput {
-                envelope,
-                chain,
+                evidence: prudent_admission::verifier::MembershipEvidence {
+                    envelope,
+                    chain,
+                    active_deltas: vec![],
+                    federation_groups: vec![],
+                },
                 required_capability: req.clone(),
                 now_ms: NOW_MS,
-                active_deltas: vec![],
-                federation_groups: vec![],
             };
             content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
             input
@@ -456,12 +460,14 @@ fn accepts_two_hop_chain_with_anchor_issued_group() {
     let verified = verifier
         .verify({
             let mut input = VerifierInput {
-                envelope,
-                chain: vec![l_ab, l_bc],
+                evidence: prudent_admission::verifier::MembershipEvidence {
+                    envelope,
+                    chain: vec![l_ab, l_bc],
+                    active_deltas: vec![],
+                    federation_groups: vec![group],
+                },
                 required_capability: req.clone(),
                 now_ms: NOW_MS,
-                active_deltas: vec![],
-                federation_groups: vec![group],
             };
             content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
             input
@@ -480,12 +486,14 @@ fn rejects_expired_credential() {
     let w = World::happy();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: VALID_UNTIL + 1,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::Expired { .. })));
 }
@@ -495,12 +503,14 @@ fn rejects_not_yet_valid_credential() {
     let w = World::happy();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: VALID_FROM - 1,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::NotYetValid { .. })));
 }
@@ -593,12 +603,14 @@ fn rejects_log_id_mismatch() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -624,12 +636,14 @@ fn rejects_missing_sth() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -664,12 +678,14 @@ fn rejects_stale_sth_distinct_from_missing() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -703,12 +719,14 @@ fn rejects_untrusted_issuer_with_no_chain() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -763,12 +781,14 @@ fn rejects_chain_l8_subset_violation() {
     );
     let req = Scope::admission("admin.site").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: vec![l1, l2],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: vec![l1, l2],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -814,12 +834,14 @@ fn rejects_chain_tail_subject_mismatch() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: vec![l1],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: vec![l1],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -834,12 +856,14 @@ fn rejects_envelope_bytes_corrupted_via_payload_mutation() {
     bad.envelope.payload.push(0xFF);
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: bad,
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: bad,
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     // Envelope decode may reject if the bytes are no longer valid
     // CBOR; if they are, hybrid verify will reject. Both are valid
@@ -940,12 +964,14 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: vec![spoof_link],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: vec![spoof_link],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainSignature { hop: 0 })));
 }
@@ -990,12 +1016,14 @@ fn rejects_chain_link_outside_temporal_validity() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: vec![link],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: vec![link],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainTemporal { hop: 0 })));
 }
@@ -1060,12 +1088,14 @@ fn rejects_chain_link_garbage_envelope_payload() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: vec![garbage_link],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: vec![garbage_link],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1100,12 +1130,14 @@ fn rejects_issuer_pubkeys_unauthenticated_when_trusted_root_pubkey_buffer_malfor
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1154,12 +1186,14 @@ fn rejects_chain_too_long() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = verifier.verify(VerifierInput {
-        envelope,
-        chain: oversize_chain,
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain: oversize_chain,
+            active_deltas: vec![],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::ChainTooLong(_))));
 }
@@ -1272,12 +1306,14 @@ fn accepts_capability_delta_pure_add_grants_extra_scope() {
         .verifier
         .verify({
             let mut input = VerifierInput {
-                envelope: w.envelope.clone(),
-                chain: vec![],
+                evidence: prudent_admission::verifier::MembershipEvidence {
+                    envelope: w.envelope.clone(),
+                    chain: vec![],
+                    active_deltas: vec![delta],
+                    federation_groups: vec![],
+                },
                 required_capability: req.clone(),
                 now_ms: NOW_MS,
-                active_deltas: vec![delta],
-                federation_groups: vec![],
             };
             content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
             input
@@ -1304,12 +1340,14 @@ fn rejects_capability_delta_removes_required_scope() {
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify({
         let mut input = VerifierInput {
-            envelope: w.envelope.clone(),
-            chain: vec![],
+            evidence: prudent_admission::verifier::MembershipEvidence {
+                envelope: w.envelope.clone(),
+                chain: vec![],
+                active_deltas: vec![delta],
+                federation_groups: vec![],
+            },
             required_capability: req,
             now_ms: NOW_MS,
-            active_deltas: vec![delta],
-            federation_groups: vec![],
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1331,12 +1369,14 @@ fn rejects_capability_delta_wrong_vc_id() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![delta],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::DeltaWrongVcId { .. })));
 }
@@ -1357,12 +1397,14 @@ fn rejects_capability_delta_issuer_mismatch() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![delta],
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1384,12 +1426,14 @@ fn rejects_capability_delta_outside_temporal() {
     );
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![], // now is well past valid_until
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        },
         required_capability: req,
-        now_ms: NOW_MS, // now is well past valid_until
-        active_deltas: vec![delta],
-        federation_groups: vec![],
+        now_ms: NOW_MS,
     });
     assert!(matches!(res, Err(VerifierError::DeltaTemporal { .. })));
 }
@@ -1412,12 +1456,14 @@ fn rejects_capability_delta_tampered_signature() {
     delta.envelope.signature = HybridSignature44::new(ed, delta.envelope.signature.mldsa).unwrap();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![delta],
-        federation_groups: vec![],
     });
     assert!(matches!(res, Err(VerifierError::DeltaSignature { .. })));
 }
@@ -1466,12 +1512,14 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     let req_mesh = Scope::admission("mesh.peer").unwrap();
     let res_mesh = w.verifier.verify({
         let mut input = VerifierInput {
-            envelope: w.envelope.clone(),
-            chain: vec![],
+            evidence: prudent_admission::verifier::MembershipEvidence {
+                envelope: w.envelope.clone(),
+                chain: vec![],
+                active_deltas: vec![],
+                federation_groups: vec![group.clone()],
+            },
             required_capability: req_mesh.clone(),
             now_ms: NOW_MS,
-            active_deltas: vec![],
-            federation_groups: vec![group.clone()],
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1482,12 +1530,14 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     let req_audit = Scope::admission("audit.read").unwrap();
     let res_audit = w.verifier.verify({
         let mut input = VerifierInput {
-            envelope: w.envelope.clone(),
-            chain: vec![],
+            evidence: prudent_admission::verifier::MembershipEvidence {
+                envelope: w.envelope.clone(),
+                chain: vec![],
+                active_deltas: vec![],
+                federation_groups: vec![group],
+            },
             required_capability: req_audit,
             now_ms: NOW_MS,
-            active_deltas: vec![],
-            federation_groups: vec![group],
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1515,12 +1565,14 @@ fn rejects_presented_federation_group_with_untrusted_admin() {
     // trusted root, so the group cannot be authenticated.
     let req = Scope::admission("audit.read").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![group],
+        },
         required_capability: req.clone(),
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![group],
     });
     assert!(
         matches!(res, Err(VerifierError::FederationGroupUntrusted { group_id })
@@ -1563,12 +1615,14 @@ fn rejects_federation_group_tampered_signature() {
 
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: vec![group],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![group],
     });
     assert!(matches!(
         res,
@@ -1636,12 +1690,14 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
     let req = Scope::admission("admin.site").unwrap();
     let res = w.verifier.verify({
         let mut input = VerifierInput {
-            envelope: w.envelope.clone(),
-            chain: vec![],
+            evidence: prudent_admission::verifier::MembershipEvidence {
+                envelope: w.envelope.clone(),
+                chain: vec![],
+                active_deltas: vec![delta],
+                federation_groups: vec![group],
+            },
             required_capability: req,
             now_ms: NOW_MS,
-            active_deltas: vec![delta],
-            federation_groups: vec![group],
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1668,12 +1724,14 @@ fn rejects_too_many_presented_deltas() {
         std::iter::repeat_n(delta, MAX_PRESENTED_DELTAS + 1).collect();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: many,
+            federation_groups: vec![],
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: many,
-        federation_groups: vec![],
     });
     assert!(matches!(
         res,
@@ -1716,12 +1774,14 @@ fn rejects_too_many_presented_groups() {
         std::iter::repeat_n(group, MAX_PRESENTED_GROUPS + 1).collect();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            active_deltas: vec![],
+            federation_groups: many,
+        },
         required_capability: req,
         now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: many,
     });
     assert!(matches!(
         res,

@@ -464,84 +464,148 @@ pubkey_thumbprint = SHA-256(ed25519_pub ‖ mldsa44_pub ‖ x25519_pub ‖ mlkem
 
 ## 7. Re-Affirmation Credential challenge-response
 
-### 7.1 Wire format
+### 7.1 Credential-bound messages
 
-Three messages, all CBOR-encoded with dCBOR deterministic profile:
+ADR-0100 replaces the pre-release UUID/key-registry flow. The issuer requires
+complete signed member evidence at **both** request and proof: the member VC,
+its TC path, presented Capability Deltas and Federation Groups, and detached
+content receipts. A local cache or confidential admission carrier may supply
+this package; the compact messages below identify it without repeating it.
+A raw key registration, signature-only chain walk or optional revocation check
+is insufficient. Caller-selected evidence does not establish completeness of
+an issuer's Delta feed; authoritative feed/publication policy remains required
+by §11 and the production-source gates.
 
-**Message 1 — Member → Site: Re-Affirmation Request**
+`credential_digest` is:
 
+```text
+SHA-256(b"prudent-member-credential-v1\0" || u32_be(len(inner_COSE)) || inner_COSE)
 ```
-ReAffirmRequest = {
-  "v": 1,                                  // protocol version
-  "type": "reaffirm_request",
-  "vc_id": <16 bytes>,                     // VC UUID
-  "subject_pubkey_thumbprint": <32 bytes>,
-  "member_timestamp": <epoch ms>,
-  "target_site_did": "did:web:..."         // verifier's expected DID
+
+`inner_COSE` is the exact canonical hybrid-signed member envelope. Its detached
+transparency receipt and opening are excluded, so refreshing inclusion paths
+preserves this binding. A reused VC UUID with different signed contents cannot
+reuse a challenge or RAC. All messages are strict dCBOR maps; there is no
+old-format/default-digest acceptance. Normative schemas are
+`spec/cddl/credentials/reaffirmation-flow.cddl` and `reaffirmation.cddl`.
+
+**Message 1 — Member → Site**, seven fields:
+
+```cddl
+reaffirm_request = {
+  "v": 1, "type": "reaffirm_request",
+  "vc_id": bstr .size 16, "credential_digest": bstr .size 32,
+  "subject_pubkey_thumbprint": bstr .size 32,
+  "member_timestamp": uint .size 8, "target_site_did": tstr .size (1..256)
 }
 ```
 
-**Message 2 — Site → Member: Challenge**
+**Message 2 — Site → Member**, a `COSE_Sign1` with authenticated purpose
+`reaffirmation-challenge`, whose payload has ten fields:
 
-```
-ReAffirmChallenge = {
-  "v": 1,
-  "type": "reaffirm_challenge",
-  "nonce": <16 bytes random>,
-  "site_timestamp": <epoch ms>,
-  "site_did": "did:web:site.example",
-  "valid_until": <site_timestamp + 300_000>,  // 5-minute window in ms
-  "challenge_id": <16 byte UUIDv7>,           // for replay-window correlation
-  "site_sig": <COSE_Sign1 over the above>     // Ed25519, site root key
+```cddl
+reaffirm_challenge = {
+  "v": 1, "type": "reaffirm_challenge",
+  "challenge_id": bstr .size 16, "nonce": bstr .size 16,
+  "site_timestamp": uint .size 8, "valid_until": uint .size 8,
+  "authority_valid_until": uint .size 8,
+  "vc_id": bstr .size 16, "credential_digest": bstr .size 32,
+  "site_did": tstr .size (1..256)
 }
 ```
 
-**Message 3 — Member → Site: Proof**
+`authority_valid_until` is the minimum signed expiry of the member VC, every
+TC in the authenticated path, and presented Groups/Deltas. `valid_until` is the
+minimum of that ceiling and five minutes after issuance. The client verifies
+the expected Site DID and pinned COSE key/purpose, exact credential/subject key,
+and bounded time interval before signing. It must not sign an arbitrary
+unverified challenge supplied by a peer.
 
-```
-ReAffirmProof = {
-  "v": 1,
-  "type": "reaffirm_proof",
-  "challenge_id": <16 bytes>,              // echoes Message 2 challenge_id
-  "nonce_echo": <16 bytes>,                // echoes Message 2 nonce
-  "site_timestamp_echo": <epoch ms>,       // echoes Message 2 timestamp
-  "vc_id": <16 bytes>,
-  "member_sig": <Ed25519 signature>        // over SHA-256(nonce ‖ site_timestamp ‖ vc_id ‖ site_did)
+**Message 3 — Member → Site**, four fields:
+
+```cddl
+reaffirm_proof = {
+  "v": 1, "type": "reaffirm_proof",
+  "challenge_id": bstr .size 16, "member_sig": bstr .size 64
 }
 ```
 
-**On valid Message 3, Site issues:**
+The raw Ed25519 member proof signs SHA-256 of
+`b"prudent-rac-proof-v1\0"` followed by a **u32 big-endian length before every
+field**, in this exact order: challenge ID, nonce, Site timestamp, challenge
+expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes). All
+three times are eight-byte big-endian values. The issuer reconstructs the
+challenge from immutable cached state; redundant nonce/time/VC echoes are
+removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input` (L25).
 
-```
-ReAffirmationCredential = {
-  "v": 1,
-  "type": "reaffirmation_credential",
-  "rac_id": <16 B UUIDv7>,
-  "vc_id_ref": <16 bytes>,                 // VC this affirms
-  "issued_at": <epoch ms>,
-  "valid_until": <issued_at + 3_600_000>,  // 1 hour default
-  "issuer_did": "did:web:site.example",
-  "site_sig": <COSE_Sign1>                 // Ed25519, site root key
+On a valid proof the issuer returns `COSE_Sign1` under purpose `reaffirmation`,
+with this eight-field payload:
+
+```cddl
+reaffirmation_credential_claim = {
+  "v": 1, "type": "reaffirmation_credential",
+  "rac_id": bstr .size 16, "vc_id_ref": bstr .size 16,
+  "credential_digest": bstr .size 32,
+  "issued_at": uint .size 8, "valid_until": uint .size 8,
+  "issuer_did": tstr .size (1..256)
 }
 ```
 
-### 7.2 Replay protection
+RAC expiry is the minimum of one hour after issuance, the original challenge's
+signed authority ceiling and the proof-time authenticated ceiling. A new path
+cannot extend the original ceiling, and a shorter current path shortens the RAC.
+Reject empty/reversed intervals and deadline overflow. All RAC decoders enforce
+the absolute ≤24-hour single-algorithm lifetime limit in *Prudent Protocols* §3.1.
+These are credential-authority ceilings; they do not substitute for signed
+status freshness, trusted time or durable rollback policy (§8).
 
-- **Time window:** Member timestamp in Message 1 MUST be within ±60 seconds of Site's current time; else reject with `4.00 Bad Request`.
-- **Challenge validity:** Accept Message 3 only for `site_timestamp <= now < valid_until` (5 minutes). Reject clock regression before issuance and exact expiry. Deadline arithmetic MUST fail closed on overflow.
-- **Nonce/ID uniqueness:** A bounded exact store retains every issued nonce and challenge ID until its original expiry, including redeemed records. Duplicate IDs/nonces and capacity exhaustion reject insertion without replacing existing state. ADR-0099 replaces the earlier proposed Bloom filter; the in-memory backend permits 1–4,096 fixed-size records and explicit expiry eviction. Admission rate limits remain necessary to manage availability under unauthenticated Message 1 traffic.
-- **Challenge-ID single-use:** Lookup MUST NOT consume. Validate the proof and prepare its signed response before atomically redeeming the exact active snapshot (including its insertion revision). Only a successful redemption releases the response. Invalid proofs preserve challenges; concurrent redemptions succeed at most once; stale snapshots MUST NOT consume replacement records. Store failures are explicit errors. Production backends must enforce this contract transactionally.
-- **VC liveness:** Site rejects Re-Affirmation Request if the VC is currently revoked in the active status list bucket. (A revoked VC cannot be re-affirmed.)
+### 7.2 Replay protection and resource limits
 
-### 7.3 Cross-Site Re-Affirmation
+- Member request timestamps must be within ±60 seconds of the Site clock.
+  Client challenge verification permits at most 60 seconds of future clock skew.
+  Server proof acceptance requires `site_timestamp <= now < valid_until`.
+- Retain every issued nonce and challenge ID until original expiry, including
+  redeemed records. Reject duplicate IDs/nonces and capacity exhaustion without
+  replacing existing state. ADR-0099's exact set replaces the earlier proposed
+  Bloom filter; the stock backend has 1–4,096 fixed-size records. Explicit
+  eviction frees expired records. Transport rate limits remain necessary for
+  availability under unauthenticated Message 1 traffic.
+- Lookup must not consume. Validate current full membership and proof, prepare
+  the signed response, then atomically redeem the exact active snapshot/revision.
+  Only successful redemption releases the response. Invalid proofs or source
+  failures preserve legitimate challenges. Concurrent workers release at most
+  one response; stale snapshots cannot consume replacements. Backends must
+  implement this contract transactionally and surface failures explicitly.
+- Messages are capped at 4 KiB. The programmatic membership package is capped
+  at 32 path links, 32 Deltas, 32 Groups, 64 KiB per signed artifact and 512 KiB
+  aggregate before copying/verification. Directly trusted issuers carry no
+  unused TC path. These limits match the deployed admission carrier budget.
 
-Any Site holding a non-revoked X-Site TC chain to the member's home Site MAY issue Re-Affirmation Credentials. The cross-Site issuing Site validates:
+### 7.3 Cross-Site issuance and relying-party use
 
-1. The member's VC chains to a home Site recognised by the issuing Site
-2. The home Site's revocation list, if reachable, does not list the VC
-3. If the home Site is unreachable: a cached status list bucket within Disaster Mode validity (§8) is acceptable
+The issuing Site authenticates membership under a policy rooted only in its own
+Site key. A foreign home Site therefore requires a complete, non-revoked TC path
+from that Site, content receipts and any required multi-hop Group authorization.
+The same production pipeline runs at request and proof; source failure or a
+revoked member/link/Group denies issuance. There is no mutable member-key
+registry to race or replace. Source signature/reference checks are mandatory;
+nominal/disaster freshness and durable observation consistency remain §8 gates.
+The RAC names the issuing Site, not the home Site.
 
-The Re-Affirmation Credential names the issuing Site, not the home Site, so downstream verifiers can audit which Site issued the re-affirmation.
+RAC verification requires the exact previously authenticated member, the expected
+pinned issuing Site and a current time within the token's half-open interval.
+A cached authentication may be used while disconnected, but its policy context
+must match the verifier (clones share it); another policy instance must validate
+its own evidence. Usable liveness expiry is clamped to local path authority.
+Clock regression before that authentication fails closed.
+
+A RAC is **liveness evidence, not an application capability grant**. Empty scopes
+can be authenticated/re-affirmed without granting a service. Relying parties must
+still enforce known local revocations, current capability policy and explicit
+stale-trust ceilings. The current helper returns `VerifiedRac`, never
+`VerifiedClaim`; it does not disable the normal verifier's status checks. Full
+outage admission, signed freshness, trusted-time uncertainty, persisted rollback
+protection and established-session withdrawal remain implementation/pilot gates.
 
 ## 8. Disaster mode
 

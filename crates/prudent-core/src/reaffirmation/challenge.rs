@@ -13,13 +13,14 @@ use dcbor::{Map, CBOR};
 use super::{open_message_with_limit, ReAffirmError};
 use crate::codec::cose_sign1::Ed25519Envelope;
 use crate::credentials::{
-    extract_bytes16, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
-    CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
+    extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
+    insert_bytes, CredentialError, DidUri, MemberCredentialDigest, MAX_DID_URI_LEN,
+    MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::crypto::primitives::ED25519_SIG_LEN;
 
 /// `ReAffirmChallenge` — Message 2 (site → member, signed).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct ReAffirmChallenge {
     /// 16 bytes of cryptographically-random nonce. Single-use per
     /// challenge; the bounded exact store retains nonce/ID uniqueness
@@ -29,6 +30,7 @@ pub struct ReAffirmChallenge {
     pub site_timestamp: u64,
     /// Site DID — member cross-checks against the target Site DID
     /// from Message 1.
+    #[zeroize(skip)]
     pub site_did: DidUri,
     /// `site_timestamp + DEFAULT_CHALLENGE_VALIDITY_MS` (5 min by
     /// default). Proof acceptance requires
@@ -37,8 +39,19 @@ pub struct ReAffirmChallenge {
     /// UUIDv7 — server's in-memory cache marks this single-use to
     /// prevent the same challenge being redeemed twice.
     pub challenge_id: [u8; 16],
+    pub vc_id: [u8; 16],
+    pub credential_digest: MemberCredentialDigest,
+    pub authority_valid_until: u64,
 }
 
+impl core::fmt::Debug for ReAffirmChallenge {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReAffirmChallenge")
+            .field("site_timestamp", &self.site_timestamp)
+            .field("valid_until", &self.valid_until)
+            .finish_non_exhaustive()
+    }
+}
 impl ReAffirmChallenge {
     /// Serialize the challenge map to canonical dCBOR bytes.
     pub fn encode_payload(&self) -> Vec<u8> {
@@ -64,7 +77,7 @@ impl ReAffirmChallenge {
 
     /// Decode from canonical dCBOR bytes.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, ReAffirmError> {
-        let map = open_message_with_limit(payload)?;
+        let map = open_message_with_limit(payload, 10)?;
         extract_protocol_version(&map, 1)?;
         let ty = extract_string_capped(&map, "type", MAX_TYPE_DISCRIMINATOR_LEN)?;
         if ty != "reaffirm_challenge" {
@@ -78,7 +91,13 @@ impl ReAffirmChallenge {
         let site_did = DidUri::new(extract_string_capped(&map, "site_did", MAX_DID_URI_LEN)?)?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let challenge_id = extract_bytes16(&map, "challenge_id")?;
+        let vc_id = extract_bytes16(&map, "vc_id")?;
+        let credential_digest = MemberCredentialDigest(extract_bytes32(&map, "credential_digest")?);
+        let authority_valid_until = extract_u64(&map, "authority_valid_until")?;
         Ok(Self {
+            vc_id,
+            credential_digest,
+            authority_valid_until,
             nonce,
             site_timestamp,
             site_did,
@@ -96,6 +115,9 @@ impl ReAffirmChallenge {
         map.insert("site_did", self.site_did.as_str().to_string());
         map.insert("valid_until", self.valid_until);
         insert_bytes(&mut map, "challenge_id", &self.challenge_id);
+        insert_bytes(&mut map, "vc_id", &self.vc_id);
+        insert_bytes(&mut map, "credential_digest", &self.credential_digest.0);
+        map.insert("authority_valid_until", self.authority_valid_until);
         map
     }
 }
@@ -111,6 +133,9 @@ mod tests {
             site_did: DidUri::new("did:web:site.example").unwrap(),
             valid_until: 1_700_000_000_000 + 5 * 60 * 1000,
             challenge_id: [0xCD; 16],
+            vc_id: [0xEF; 16],
+            credential_digest: MemberCredentialDigest([0x23; 32]),
+            authority_valid_until: 1_700_000_000_000 + 60 * 60 * 1000,
         }
     }
 
@@ -119,7 +144,7 @@ mod tests {
         let c = sample();
         let bytes = c.encode_payload();
         let decoded = ReAffirmChallenge::decode_payload(&bytes).expect("decode");
-        assert_eq!(decoded, c);
+        assert_eq!(decoded.encode_payload(), c.encode_payload());
     }
 
     #[test]

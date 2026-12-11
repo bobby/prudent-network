@@ -110,6 +110,13 @@ expected purpose or binding solely from untrusted envelope content. This is the
 maintainer-approved COSE-only L25 amendment (ADR-0087); raw non-COSE signatures
 retain their literal tag-and-length-prefix rule.
 
+ADR-0100 specifies the remaining raw RAC member proof in *Prudent Admission*
+§7: its tagged SHA-256 preimage includes a u32 big-endian length before each
+challenge field, including all timestamps. The Site's challenge and RAC still
+use standard COSE purposes. The credential-content digest is separately tagged
+and excludes detachable transparency metadata; neither digest is a capability
+grant or a claim to solve the #63/#80 time/freshness policy gates.
+
 Receive operations enforce their artifact-specific encoded byte budget;
 ordinary codec decoding defaults to 1 MiB. An explicit receiver-selected budget
 may support a larger artifact, including the 4 MiB disaster batch. The codec

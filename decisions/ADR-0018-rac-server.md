@@ -2,6 +2,10 @@
 
 **Status:** Accepted
 
+**Further partially superseded by ADR-0100:** full membership verification replaces
+the raw key registry/optional status path; credential-bound messages and liveness
+verification replace UUID-only binding. The old issuance APIs below are historical.
+
 **Partially superseded by ADR-0099:** validate-before-redeem challenge storage,
 bounded retained nonce/ID uniqueness and expiry semantics. The Bloom-filter and
 consume-on-lookup descriptions below are historical. Full current cross-Site

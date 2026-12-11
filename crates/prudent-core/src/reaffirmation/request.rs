@@ -16,15 +16,17 @@ use dcbor::{Map, CBOR};
 use super::{open_message_with_limit, ReAffirmError};
 use crate::credentials::{
     extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
-    insert_bytes, CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
+    insert_bytes, CredentialError, DidUri, MemberCredentialDigest, MAX_DID_URI_LEN,
+    MAX_TYPE_DISCRIMINATOR_LEN,
 };
 use crate::identity::PubkeyThumbprint;
 
 /// `ReAffirmRequest` — Message 1 (member → site).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ReAffirmRequest {
     /// UUIDv7 of the VC the member wants re-affirmed.
     pub vc_id: [u8; 16],
+    pub credential_digest: MemberCredentialDigest,
     /// The member's pubkey thumbprint — server cross-checks against
     /// the stored VC's `subject_pubkey_thumbprint` to detect
     /// `vc_id ↔ keys` swaps.
@@ -39,6 +41,11 @@ pub struct ReAffirmRequest {
     pub target_site_did: DidUri,
 }
 
+impl core::fmt::Debug for ReAffirmRequest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ReAffirmRequest { .. }")
+    }
+}
 impl ReAffirmRequest {
     /// Serialize to canonical dCBOR bytes.
     pub fn encode(&self) -> Vec<u8> {
@@ -48,7 +55,7 @@ impl ReAffirmRequest {
 
     /// Decode from canonical dCBOR bytes.
     pub fn decode(payload: &[u8]) -> Result<Self, ReAffirmError> {
-        let map = open_message_with_limit(payload)?;
+        let map = open_message_with_limit(payload, 7)?;
         extract_protocol_version(&map, 1)?;
         let ty = extract_string_capped(&map, "type", MAX_TYPE_DISCRIMINATOR_LEN)?;
         if ty != "reaffirm_request" {
@@ -58,6 +65,7 @@ impl ReAffirmRequest {
             }));
         }
         let vc_id = extract_bytes16(&map, "vc_id")?;
+        let credential_digest = MemberCredentialDigest(extract_bytes32(&map, "credential_digest")?);
         let thumbprint_bytes = extract_bytes32(&map, "subject_pubkey_thumbprint")?;
         let subject_pubkey_thumbprint = PubkeyThumbprint(thumbprint_bytes);
         let member_timestamp = extract_u64(&map, "member_timestamp")?;
@@ -68,6 +76,7 @@ impl ReAffirmRequest {
         )?)?;
         Ok(Self {
             vc_id,
+            credential_digest,
             subject_pubkey_thumbprint,
             member_timestamp,
             target_site_did,
@@ -79,6 +88,7 @@ impl ReAffirmRequest {
         map.insert("v", 1u64);
         map.insert("type", "reaffirm_request".to_string());
         insert_bytes(&mut map, "vc_id", &self.vc_id);
+        insert_bytes(&mut map, "credential_digest", &self.credential_digest.0);
         insert_bytes(
             &mut map,
             "subject_pubkey_thumbprint",
@@ -97,6 +107,7 @@ mod tests {
     fn sample() -> ReAffirmRequest {
         ReAffirmRequest {
             vc_id: [0x11; 16],
+            credential_digest: MemberCredentialDigest([0x33; 32]),
             subject_pubkey_thumbprint: PubkeyThumbprint([0x22; 32]),
             member_timestamp: 1_700_000_000_000,
             target_site_did: DidUri::new("did:web:site.example").unwrap(),

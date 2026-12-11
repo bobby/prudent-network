@@ -28,6 +28,8 @@ on:
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
+      - "dev/check-reaffirmation-cddl.py"
+      - "spec/vectors/reaffirmation/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -59,6 +61,8 @@ on:
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
+      - "dev/check-reaffirmation-cddl.py"
+      - "spec/vectors/reaffirmation/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -142,11 +146,16 @@ jobs:
         run: python3 dev/check-status-reference-cddl.py
       - name: Independent CDDL validates revocable federation-group payloads
         run: python3 dev/check-federation-group-cddl.py
+      - name: Credential-bound RAC witnesses and independent CDDL
+        run: |
+          python3 dev/check-reaffirmation-cddl.py
+          cargo test -p prudent-conformance --test reaffirmation_vectors
       - name: Signed status-bucket witnesses and regeneration
         run: |
           cargo test -p prudent-conformance --test status_bucket_vectors --test credential_vectors
           cargo run -p prudent-core --example gen-status-vectors
           cargo run -p prudent-core --example gen-credential-vectors
+          cargo run -p prudent-core --example gen-reaffirmation-vectors
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

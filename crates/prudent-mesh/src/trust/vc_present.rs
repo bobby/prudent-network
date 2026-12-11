@@ -519,18 +519,20 @@ fn verify_peer_vc(
         .collect::<Result<_, _>>()?;
 
     let input = VerifierInput {
-        envelope,
-        chain,
+        evidence: prudent_admission::verifier::MembershipEvidence {
+            envelope,
+            chain,
+            active_deltas: vec![],
+            federation_groups: peer_vc
+                .federation_groups_cbor
+                .iter()
+                .map(|bytes| {
+                    LoggedEnvelope44::decode(bytes).map_err(|e| TrustError::Codec(e.to_string()))
+                })
+                .collect::<Result<_, _>>()?,
+        },
         required_capability: required_scope.clone(),
         now_ms,
-        active_deltas: vec![],
-        federation_groups: peer_vc
-            .federation_groups_cbor
-            .iter()
-            .map(|bytes| {
-                LoggedEnvelope44::decode(bytes).map_err(|e| TrustError::Codec(e.to_string()))
-            })
-            .collect::<Result<_, _>>()?,
     };
 
     verifier

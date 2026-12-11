@@ -47,14 +47,14 @@ pub fn refresh(
     cache: &MemorySTHCache,
     now_secs: u64,
 ) {
-    let mut entries: Vec<&mut LoggedEnvelope44> = vec![&mut input.envelope];
-    entries.extend(input.chain.iter_mut().map(|l| &mut l.envelope));
-    entries.extend(input.active_deltas.iter_mut());
-    entries.extend(input.federation_groups.iter_mut());
+    let mut entries: Vec<&mut LoggedEnvelope44> = vec![&mut input.evidence.envelope];
+    entries.extend(input.evidence.chain.iter_mut().map(|l| &mut l.envelope));
+    entries.extend(input.evidence.active_deltas.iter_mut());
+    entries.extend(input.evidence.federation_groups.iter_mut());
     let cp = checkpoint(&mut entries);
     cache
         .advance(
-            &LogId(input.envelope.receipt.inclusion.log_id),
+            &LogId(input.evidence.envelope.receipt.inclusion.log_id),
             SignedCheckpoint {
                 origin: "test-model".into(),
                 tree_size: cp.tree_size,

@@ -15,7 +15,9 @@ use std::sync::Arc;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
-use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC, XSiteTC};
+use prudent_core::credentials::{
+    CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
+};
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
 
@@ -53,29 +55,147 @@ use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 /// group must be authenticated, current, unrevoked and logged. A multi-hop
 /// chain requires one anchor-issued group covering its entire Site path.
 /// Presented evidence is not a global mandatory group policy (ADR-0096).
-pub struct VerifierInput {
+/// Common signed evidence; carries no application authorization request.
+#[derive(Clone)]
+pub struct MembershipEvidence {
     pub envelope: LoggedEnvelope44,
     pub chain: Vec<ChainLink>,
-    pub required_capability: Scope,
-    pub now_ms: u64,
-    /// Phase 1B.0: Capability Deltas the caller wants applied.
     pub active_deltas: Vec<LoggedEnvelope44>,
-    /// Phase 1B.0: Federation Groups the caller wants considered.
     pub federation_groups: Vec<LoggedEnvelope44>,
 }
-
-impl VerifierInput {
-    /// Convenience constructor for the simple case — no Deltas, no
-    /// Federation Groups, no chain. Matches the pre-1B.0 ergonomics.
-    pub fn new(envelope: LoggedEnvelope44, required_capability: Scope, now_ms: u64) -> Self {
+impl MembershipEvidence {
+    pub fn new(envelope: LoggedEnvelope44) -> Self {
         Self {
             envelope,
             chain: vec![],
-            required_capability,
-            now_ms,
             active_deltas: vec![],
             federation_groups: vec![],
         }
+    }
+    /// Bound caller-built typed evidence before encoding/cloning/verification.
+    pub fn validate_limits(&self) -> Result<(), VerifierError> {
+        if self.chain.len() > super::chain::MAX_CHAIN_HOPS {
+            return Err(VerifierError::ChainTooLong(self.chain.len()));
+        }
+        for (kind, count, maximum) in [
+            (
+                "active_deltas",
+                self.active_deltas.len(),
+                super::MAX_PRESENTED_DELTAS,
+            ),
+            (
+                "federation_groups",
+                self.federation_groups.len(),
+                super::MAX_PRESENTED_GROUPS,
+            ),
+        ] {
+            if count > maximum {
+                return Err(VerifierError::TooManyPresented { kind, count });
+            }
+        }
+        let mut total = 0;
+        for entry in core::iter::once(&self.envelope)
+            .chain(self.chain.iter().map(|link| &link.envelope))
+            .chain(self.active_deltas.iter())
+            .chain(self.federation_groups.iter())
+        {
+            if entry.envelope.payload.len() > MAX_MEMBERSHIP_ARTIFACT_BYTES {
+                return Err(VerifierError::EvidenceTooLarge("artifact payload"));
+            }
+            // The only variable receipt field has its own cap before allocation.
+            entry.receipt.inclusion.validate()?;
+            let bytes = entry.encode()?;
+            if bytes.len() > MAX_MEMBERSHIP_ARTIFACT_BYTES {
+                return Err(VerifierError::EvidenceTooLarge("artifact"));
+            }
+            total += bytes.len(); // <=97 capped entries; cannot overflow usize.
+            if total > MAX_MEMBERSHIP_EVIDENCE_BYTES {
+                return Err(VerifierError::EvidenceTooLarge("aggregate evidence"));
+            }
+        }
+        Ok(())
+    }
+}
+impl core::fmt::Debug for MembershipEvidence {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MembershipEvidence")
+            .field("chain_count", &self.chain.len())
+            .field("delta_count", &self.active_deltas.len())
+            .field("group_count", &self.federation_groups.len())
+            .finish_non_exhaustive()
+    }
+}
+/// Same limits as the production peer admission carrier.
+pub const MAX_MEMBERSHIP_ARTIFACT_BYTES: usize = 64 * 1024;
+pub const MAX_MEMBERSHIP_EVIDENCE_BYTES: usize = 512 * 1024;
+
+pub struct VerifierInput {
+    pub evidence: MembershipEvidence,
+    pub required_capability: Scope,
+    pub now_ms: u64,
+}
+impl VerifierInput {
+    pub fn new(envelope: LoggedEnvelope44, required_capability: Scope, now_ms: u64) -> Self {
+        Self {
+            evidence: MembershipEvidence::new(envelope),
+            required_capability,
+            now_ms,
+        }
+    }
+}
+
+/// Authenticated membership, not an application scope grant. Private fields
+/// prevent fabricating one from a raw key/UUID. Cloned verifiers share its policy
+/// context; other verifier instances must authenticate their own evidence.
+pub struct AuthenticatedMembership {
+    claim: MemberVC,
+    effective_capabilities: ScopeSet,
+    credential_digest: MemberCredentialDigest,
+    authority_valid_until: u64,
+    authenticated_at: u64,
+    context: Arc<()>,
+}
+impl AuthenticatedMembership {
+    pub fn claim(&self) -> &MemberVC {
+        &self.claim
+    }
+    pub fn effective_capabilities(&self) -> &ScopeSet {
+        &self.effective_capabilities
+    }
+    pub fn credential_digest(&self) -> MemberCredentialDigest {
+        self.credential_digest
+    }
+    pub fn authority_valid_until(&self) -> u64 {
+        self.authority_valid_until
+    }
+}
+
+/// Liveness evidence with a local authority ceiling, not a capability grant.
+pub struct VerifiedRac {
+    claim: prudent_core::credentials::Rac,
+    valid_until: u64,
+}
+impl VerifiedRac {
+    pub fn claim(&self) -> &prudent_core::credentials::Rac {
+        &self.claim
+    }
+    pub fn valid_until(&self) -> u64 {
+        self.valid_until
+    }
+}
+
+impl core::fmt::Debug for AuthenticatedMembership {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AuthenticatedMembership")
+            .field("authority_valid_until", &self.authority_valid_until)
+            .finish_non_exhaustive()
+    }
+}
+impl core::fmt::Debug for VerifiedRac {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedRac")
+            .field("valid_until", &self.valid_until)
+            .finish_non_exhaustive()
     }
 }
 
@@ -96,6 +216,7 @@ pub struct VerifiedClaim {
 /// State the verifier carries across calls.
 #[derive(Clone)]
 pub struct Verifier {
+    policy_context: Arc<()>,
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
     sth_cache: Arc<dyn STHCache>,
@@ -161,6 +282,7 @@ impl Verifier {
              genuinely want a chain-only deployment.",
         );
         Self {
+            policy_context: Arc::new(()),
             trusted_roots,
             status_provider,
             sth_cache,
@@ -220,6 +342,31 @@ impl Verifier {
     ///    effective_capabilities`. →
     ///    [`VerifierError::CapabilityNotGranted`].
     pub fn verify(&self, input: VerifierInput) -> Result<VerifiedClaim, VerifierError> {
+        let member = self.authenticate_member(&input.evidence, input.now_ms)?;
+        if !member
+            .effective_capabilities
+            .contains(&input.required_capability)
+        {
+            return Err(VerifierError::CapabilityNotGranted(
+                input.required_capability,
+            ));
+        }
+        Ok(VerifiedClaim {
+            issuer: member.claim.issuer.clone(),
+            claim: member.claim,
+            effective_capabilities: member.effective_capabilities,
+        })
+    }
+
+    /// Full shared authentication pipeline: hybrid signatures, L15 binding,
+    /// validity, current configured status, receipts, TC/Group transitivity
+    /// and effective capability composition. Does not authorize a scope.
+    pub fn authenticate_member(
+        &self,
+        evidence: &MembershipEvidence,
+        now_ms: u64,
+    ) -> Result<AuthenticatedMembership, VerifierError> {
+        evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
         // typed value, then extract the claim. The re-encode-decode
         // round-trip is deliberate: `LoggedEnvelope44` exposes a
@@ -228,36 +375,38 @@ impl Verifier {
         // detached-payload rejection that `decode` enforces. The
         // round-trip forces those checks to run on every verify
         // call regardless of how the caller built the value.
-        let logged = LoggedEnvelope44::decode(&input.envelope.encode()?)?;
+        let logged = LoggedEnvelope44::decode(&evidence.envelope.encode()?)?;
         let envelope = &logged.envelope;
         let claim = MemberVC::decode_from_envelope(envelope)?;
 
+        let mut authority_valid_until = claim.valid_until;
+
         // Step 3: temporal validity.
-        if input.now_ms < claim.valid_from {
+        if now_ms < claim.valid_from {
             return Err(VerifierError::NotYetValid {
-                now: input.now_ms,
+                now: now_ms,
                 valid_from: claim.valid_from,
             });
         }
-        if input.now_ms > claim.valid_until {
+        if now_ms > claim.valid_until {
             return Err(VerifierError::Expired {
-                now: input.now_ms,
+                now: now_ms,
                 valid_until: claim.valid_until,
             });
         }
 
         // Cap presented Delta + Group counts (L7). Catch oversize
         // input before any decode work runs.
-        if input.active_deltas.len() > super::MAX_PRESENTED_DELTAS {
+        if evidence.active_deltas.len() > super::MAX_PRESENTED_DELTAS {
             return Err(VerifierError::TooManyPresented {
                 kind: "active_deltas",
-                count: input.active_deltas.len(),
+                count: evidence.active_deltas.len(),
             });
         }
-        if input.federation_groups.len() > super::MAX_PRESENTED_GROUPS {
+        if evidence.federation_groups.len() > super::MAX_PRESENTED_GROUPS {
             return Err(VerifierError::TooManyPresented {
                 kind: "federation_groups",
-                count: input.federation_groups.len(),
+                count: evidence.federation_groups.len(),
             });
         }
 
@@ -276,18 +425,20 @@ impl Verifier {
             ScopeSet,
             Option<ChainOutcome>,
         ) = if let Some(root) = self.trusted_roots.iter().find(|r| r.site == claim.issuer) {
+            if !evidence.chain.is_empty() {
+                return Err(VerifierError::UnusedDirectTrustChain);
+            }
             // Direct trust. Capabilities are whatever the credential
             // itself declares; no chain ceiling.
             (root.root_pubkeys.clone(), claim.capabilities.clone(), None)
-        } else if input.chain.is_empty() {
+        } else if evidence.chain.is_empty() {
             // Issuer not directly trusted AND no chain presented.
             return Err(VerifierError::ChainBreak(format!(
                 "issuer {} not directly trusted and no chain presented",
                 claim.issuer.as_str()
             )));
         } else {
-            let outcome: ChainOutcome =
-                walk_chain(&input.chain, &self.trusted_roots, input.now_ms)?;
+            let outcome: ChainOutcome = walk_chain(&evidence.chain, &self.trusted_roots, now_ms)?;
             if outcome.issuer != claim.issuer {
                 return Err(VerifierError::ChainBreak(format!(
                     "chain tail subject {} != credential issuer {}",
@@ -350,12 +501,7 @@ impl Verifier {
         }
 
         // Detached receipt binds the exact signed artifact and authenticated issuer.
-        self.verify_receipt(
-            &logged,
-            CosePurpose::MemberVc,
-            &issuer_pubkeys,
-            input.now_ms,
-        )?;
+        self.verify_receipt(&logged, CosePurpose::MemberVc, &issuer_pubkeys, now_ms)?;
         // The chain walk authenticates each hop's signing keys; every hop must
         // also carry a content-bound receipt under those exact keys.
         if let Some(outcome) = &chain_outcome {
@@ -366,9 +512,10 @@ impl Verifier {
                 .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?
                 .root_pubkeys
                 .clone();
-            for (hop, link) in input.chain.iter().enumerate() {
+            for (hop, link) in evidence.chain.iter().enumerate() {
                 let tc = XSiteTC::decode_from_envelope(&link.envelope.envelope)
                     .map_err(|source| VerifierError::ChainDecode { hop, source })?;
+                authority_valid_until = authority_valid_until.min(tc.valid_until);
                 // Signature/continuity/L8 were already verified by walk_chain.
                 // Every link's continued recognition is a separate status gate.
                 let revoked = statuses
@@ -388,7 +535,7 @@ impl Verifier {
                         bucket_index: tc.status_list_ref.bucket_index,
                     });
                 }
-                self.verify_receipt(&link.envelope, CosePurpose::XSiteTrust, &keys, input.now_ms)?;
+                self.verify_receipt(&link.envelope, CosePurpose::XSiteTrust, &keys, now_ms)?;
                 keys = tc.subject_root_pubkeys;
             }
         }
@@ -406,10 +553,10 @@ impl Verifier {
         // credential per the locked Phase 1B.0 discipline). Apply
         // `(base ∪ added) \ removed` in valid_from order.
         let deltas = self.decode_and_verify_deltas(
-            &input.active_deltas,
+            &evidence.active_deltas,
             &claim,
             &issuer_pubkeys,
-            input.now_ms,
+            now_ms,
         )?;
         let effective_caps = apply_deltas(&effective_caps, &deltas);
 
@@ -438,7 +585,7 @@ impl Verifier {
         // admin's pubkeys (which must be a trusted root), then enforce its
         // current status and content receipt. Invalid evidence is an error.
         let groups =
-            self.decode_and_verify_groups(&input.federation_groups, input.now_ms, &mut statuses)?;
+            self.decode_and_verify_groups(&evidence.federation_groups, now_ms, &mut statuses)?;
         if let Some(outcome) = &chain_outcome {
             // A single authenticated group must cover this entire path; a union
             // of partial declarations cannot confer transitive authority.
@@ -462,21 +609,21 @@ impl Verifier {
             &effective_caps,
             &groups,
             &self.trusted_roots,
-            input.now_ms,
+            now_ms,
         );
 
-        // Step 9: capability match.
-        if !effective_caps.contains(&input.required_capability) {
-            return Err(VerifierError::CapabilityNotGranted(
-                input.required_capability,
-            ));
-        }
-
-        let issuer = claim.issuer.clone();
-        Ok(VerifiedClaim {
+        authority_valid_until = deltas
+            .iter()
+            .map(|d| d.valid_until)
+            .chain(groups.iter().map(|g| g.valid_until))
+            .fold(authority_valid_until, u64::min);
+        Ok(AuthenticatedMembership {
+            credential_digest: MemberCredentialDigest::from_envelope(envelope)?,
             claim,
             effective_capabilities: effective_caps,
-            issuer,
+            authority_valid_until,
+            authenticated_at: now_ms,
+            context: self.policy_context.clone(),
         })
     }
 
@@ -499,40 +646,40 @@ impl Verifier {
         Ok(())
     }
 
-    /// Verify a Re-Affirmation Credential as proof-of-liveness for a
-    /// previously-issued Member VC (Phase 1B.1 / ADR-0018).
+    /// Verify credential-bound liveness for a member previously authenticated
+    /// under this same policy instance (clones share its context). The cached
+    /// authentication may predate an outage. Usable expiry is bounded by its
+    /// authority ceiling and the signed RAC. Clock regression fails closed.
     ///
-    /// A relying party uses this when a fresh status-list fetch isn't
-    /// available — e.g., a few hours into a partition before Disaster
-    /// Mode is formally declared. The RAC's 1-hour validity bounds
-    /// the trust window; the site-root signature is the authenticator.
-    ///
-    /// Pre-conditions:
-    /// - `rac_envelope` is an [`prudent_core::codec::cose_sign1::Ed25519Envelope`]
-    ///   over a canonical [`prudent_core::credentials::Rac`] payload.
-    /// - `expected_vc_id` is the `vc_id` of the Member VC the RP
-    ///   wants liveness for.
-    /// - `expected_issuer_did` is the Site DID the RP expects to have
-    ///   issued the RAC. The RP looks up that Site's root Ed25519 key
-    ///   from its trusted-roots set; if absent, returns
-    ///   `IssuerPubkeysUnauthenticated`.
-    /// - `now_ms` is the current epoch milliseconds.
+    /// This returns no application scope grant. Admission still requires local
+    /// known-revocation, capability and bounded stale-trust policy (#63/#80).
     pub fn verify_rac(
         &self,
         rac_envelope: &prudent_core::codec::cose_sign1::Ed25519Envelope,
-        expected_vc_id: &[u8; 16],
+        member: &AuthenticatedMembership,
         expected_issuer_did: &DidUri,
         now_ms: u64,
-    ) -> Result<prudent_core::credentials::Rac, VerifierError> {
-        // Re-decode for L7 + canonical-form discipline (matches the
-        // verify() step-1 round-trip).
+    ) -> Result<VerifiedRac, VerifierError> {
+        if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
+            return Err(VerifierError::EvidenceTooLarge("RAC payload"));
+        }
+        // Re-decode for L7 + canonical-form discipline.
         let env = prudent_core::codec::cose_sign1::Ed25519Envelope::decode(
             &rac_envelope.encode().map_err(VerifierError::CoseSign1)?,
         )
         .map_err(VerifierError::CoseSign1)?;
         let rac = prudent_core::credentials::Rac::decode_from_envelope(&env)?;
         // Cross-checks.
-        if &rac.vc_id_ref != expected_vc_id {
+        if !Arc::ptr_eq(&member.context, &self.policy_context) {
+            return Err(VerifierError::MembershipContextMismatch);
+        }
+        if now_ms < member.authenticated_at || now_ms >= member.authority_valid_until {
+            return Err(VerifierError::RacAuthorityTime);
+        }
+        if rac.credential_digest != member.credential_digest {
+            return Err(VerifierError::RacWrongCredential);
+        }
+        if rac.vc_id_ref != member.claim.vc_id {
             return Err(VerifierError::RacWrongVcId);
         }
         if &rac.issuer_did != expected_issuer_did {
@@ -541,7 +688,7 @@ impl Verifier {
                 actual: rac.issuer_did.as_str().to_string(),
             });
         }
-        if now_ms > rac.valid_until {
+        if now_ms >= rac.valid_until {
             return Err(VerifierError::RacExpired {
                 now: now_ms,
                 valid_until: rac.valid_until,
@@ -566,7 +713,10 @@ impl Verifier {
         (env)
             .verify(prudent_core::codec::CosePurpose::Reaffirmation, &pk)
             .map_err(VerifierError::CoseSign1)?;
-        Ok(rac)
+        Ok(VerifiedRac {
+            valid_until: rac.valid_until.min(member.authority_valid_until),
+            claim: rac,
+        })
     }
 
     /// Decode + verify the presented FederationGroup envelopes.

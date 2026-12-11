@@ -118,3 +118,7 @@ required-features = ["std", "crypto"]
 [[example]]
 name = "gen-status-vectors"
 required-features = ["crypto", "std"]
+
+[[example]]
+name = "gen-reaffirmation-vectors"
+required-features = ["crypto", "std"]
