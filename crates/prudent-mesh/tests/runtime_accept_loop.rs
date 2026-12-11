@@ -116,6 +116,18 @@ fn build_endpoint(long_term_seed: [u8; 32], tls_seed: [u8; 32]) -> EndpointFixtu
     }
 }
 
+// Lifecycle events precede their separately published metrics. Observe the
+// counter with a deadline before checking its exact value below.
+async fn wait_for_metric(read: impl Fn() -> u64) {
+    timeout(Duration::from_secs(3), async {
+        while read() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("lifecycle metric is published after its event");
+}
+
 /// Wait for one mailbox event with a generous timeout. Panics on
 /// timeout so the test failure mode is "specifically this event
 /// didn't arrive" rather than "test silently hung."
@@ -236,6 +248,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     );
 
     // Production counters reflect the connection.
+    wait_for_metric(|| server.metrics.production_peer_connected_total()).await;
     assert_eq!(server.metrics.production_peer_connected_total(), 1);
     assert_eq!(server.metrics.production_peer_disconnected_total(), 0);
     // accept_loop_iterations_total >= 1 (at least the iteration that
@@ -310,6 +323,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
         peers.get_by_ipv6(expected_client_ipv6).is_none(),
         "IPv6 index also unregisters on PeerDown"
     );
+    wait_for_metric(|| server.metrics.production_peer_disconnected_total()).await;
     assert_eq!(server.metrics.production_peer_disconnected_total(), 1);
 
     // 4. Shutdown.
