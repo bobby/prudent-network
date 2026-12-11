@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0115](ADR-0115-native-session-authority-expiry.md) | Enforce the original authority deadline on native mesh connections independently of live status polling | Accepted | 2026-12-11 |
 | [0114](ADR-0114-native-session-withdrawal.md) | Apply completed native member-status polls to the exact live QUIC connection checked, with ownership validation after source I/O | Accepted | 2026-12-11 |
 | [0112](ADR-0112-cached-role-withdrawal.md) | Withdraw cached gateway and federation claims on reduced admission | Accepted | 2026-12-11 |
 | [0111](ADR-0111-connection-scoped-peer-ownership.md) | Connection-scoped cleanup, duplicate arbitration and atomic native admission events | Accepted | 2026-12-11 |

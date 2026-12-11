@@ -59,6 +59,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "production_connection_authority_ended_total",
+        "Native connections retired at their admission deadline or after observed clock regression.",
+        metrics.production_connection_authority_ended_total(),
+    );
+    emit(
+        &mut s,
         "production_connection_retired_frame_total",
         "Frames discarded because their physical connection no longer owns the peer.",
         metrics.production_connection_retired_frame_total(),

@@ -123,6 +123,8 @@ pub struct PeerConnection {
     #[cfg(all(unix, feature = "daemon", not(madsim)))]
     selection: ConnectionSelectionId,
     retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "admission-trust")]
+    admission_validity: Option<prudent_core::clock::DecisionValidity>,
 }
 
 impl PeerConnection {
@@ -142,6 +144,8 @@ impl PeerConnection {
             #[cfg(all(unix, feature = "daemon", not(madsim)))]
             selection,
             retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "admission-trust")]
+            admission_validity: None,
         })
     }
 
@@ -167,12 +171,60 @@ impl PeerConnection {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn ensure_usable(&self) -> Result<(), QuicError> {
-        if self.is_retired() {
-            Err(QuicError::ConnectionRetired)
-        } else {
-            Ok(())
+    /// Attach before native registry publication, so every published clone
+    /// inherits the same decision clock and deadline.
+    #[cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
+    pub(crate) fn with_admission_validity(
+        mut self,
+        validity: prudent_core::clock::DecisionValidity,
+    ) -> Self {
+        self.admission_validity = Some(validity);
+        self
+    }
+
+    /// Monitor an idle native connection independently of status polling.
+    #[cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
+    pub(crate) async fn wait_for_admission_end(&self) -> QuicError {
+        let Some(validity) = &self.admission_validity else {
+            return std::future::pending().await;
+        };
+        loop {
+            match self.check_admission(validity) {
+                Ok(now) => {
+                    let wait_ms = (validity.valid_until() - now).min(1_000);
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                Err(error) => return error,
+            }
         }
+    }
+
+    #[cfg(feature = "admission-trust")]
+    fn check_admission(
+        &self,
+        validity: &prudent_core::clock::DecisionValidity,
+    ) -> Result<u64, QuicError> {
+        validity.check().map_err(|error| {
+            if !self.retired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                self.endpoint
+                    .metrics()
+                    .inc_production_connection_authority_ended();
+                self.connection
+                    .close(1u32.into(), b"member authority ended");
+            }
+            QuicError::AdmissionAuthority(error)
+        })
+    }
+
+    pub(crate) fn ensure_usable(&self) -> Result<(), QuicError> {
+        if self.is_retired() {
+            return Err(QuicError::ConnectionRetired);
+        }
+        #[cfg(feature = "admission-trust")]
+        if let Some(validity) = &self.admission_validity {
+            self.check_admission(validity)?;
+        }
+        Ok(())
     }
 
     /// Remote socket address (post-handshake, validated path).
@@ -387,10 +439,10 @@ impl PeerConnection {
     /// practice by the steady-state control-frame cadence + quinn's
     /// per-connection concurrent-uni-stream flow control.
     fn spawn_control_send(&self, framed: Vec<u8>, kind: FrameKind) {
-        let connection = self.connection.clone();
+        let connection = self.clone();
         let metrics = self.endpoint.metrics().clone();
         tokio::spawn(async move {
-            match send_framed_uni(&connection, &framed).await {
+            match connection.send_framed_uni(&framed).await {
                 Ok(()) => metrics.inc_inter_peer_frame_sent(kind),
                 Err(e) => {
                     metrics.inc_quic_stream_send_failed();
@@ -555,19 +607,17 @@ impl PeerConnection {
             }
         }
     }
-}
 
-/// Send one already-framed control frame over a fresh QUIC
-/// unidirectional stream: open → `write_all` → `finish`. One frame per
-/// stream keeps decode trivial (read-to-end == exactly one frame) and
-/// avoids cross-frame head-of-line blocking. `finish()` (sync in quinn
-/// 0.11) cleanly closes the stream so the buffered bytes are delivered
-/// by the connection driver even after the `SendStream` handle drops.
-async fn send_framed_uni(connection: &Connection, framed: &[u8]) -> Result<(), QuicError> {
-    let mut uni = connection.open_uni().await?;
-    uni.write_all(framed).await?;
-    uni.finish()?;
-    Ok(())
+    /// Recheck authority after waiting for an available stream, before handing
+    /// any bytes off. The idle watcher closes other in-flight stream work.
+    async fn send_framed_uni(&self, framed: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
+        let mut uni = self.connection.open_uni().await?;
+        self.ensure_usable()?;
+        uni.write_all(framed).await?;
+        uni.finish()?;
+        Ok(())
+    }
 }
 
 /// Map a decoded [`InterPeerDatagram`] to its owned [`ReceivedFrame`],

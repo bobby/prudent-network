@@ -820,6 +820,150 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         .unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_ends_at_authority_expiry_without_status_polling() {
+    session_authority_end(AuthorityEnd::IdleExpiry).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_ends_at_authority_expiry_when_status_polling_fails() {
+    session_authority_end(AuthorityEnd::ExpiryWithFailedStatus).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_ends_on_observed_clock_regression() {
+    session_authority_end(AuthorityEnd::ClockRegression).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuthorityEnd {
+    IdleExpiry,
+    ExpiryWithFailedStatus,
+    ClockRegression,
+}
+
+async fn session_authority_end(scenario: AuthorityEnd) {
+    use prudent_admission::verifier::InMemoryStatusProvider;
+    use prudent_core::clock::DecisionTime;
+    use prudent_mesh::quic::connect;
+
+    let issuer = Party::from_seed(0x60, "issuer.authority.example");
+    let alice = Party::from_seed(0x61, "alice.authority.example");
+    let bob = Party::from_seed(0x62, "bob.authority.example");
+    let scopes = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let mut alice_env = build_vc(&[1; 16], &alice, &issuer, scopes.clone(), 10);
+    let mut bob_env = build_vc(&[2; 16], &bob, &issuer, scopes, 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
+    let verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let daemon = build_daemon([0x61; 32], [0x64; 32], verifier.clone());
+    let client = build_daemon([0x62; 32], [0x65; 32], verifier);
+    let local_address = daemon.endpoint.local_addr().unwrap();
+    let dst = derive_address_rfc4193(TEST_GID, &daemon.self_keyset).unwrap();
+    let src = derive_address_rfc4193(TEST_GID, &client.self_keyset).unwrap();
+
+    let clock = Arc::new(FixedClock::new(NOW_MS));
+    let mut context = admission_ctx(&alice_env);
+    let failed_status = scenario == AuthorityEnd::ExpiryWithFailedStatus;
+    context.clock = clock.clone();
+    context.revocation_source = failed_status.then(|| RevocationSource {
+        provider: Arc::new(InMemoryStatusProvider::new()),
+        poll_interval: Duration::from_millis(10),
+    });
+    let admitted = context.admitted_members.clone();
+    let (tun, mut packets) = MemoryTunDevice::new();
+    let (shutdown, shutdown_rx) = broadcast::channel(4);
+    let metrics = daemon.metrics.clone();
+    let runtime = tokio::spawn(run_runtime(
+        daemon.thumb,
+        daemon.self_keyset,
+        daemon.secrets,
+        Vec::new(),
+        None,
+        daemon.endpoint,
+        tun,
+        metrics.clone(),
+        false,
+        tokio::sync::watch::channel(false).1,
+        Vec::new(),
+        tokio::sync::watch::channel(Vec::new()).1,
+        Some(context),
+        shutdown_rx,
+    ));
+
+    let connection = timeout(
+        Duration::from_secs(5),
+        connect(
+            &client.endpoint,
+            local_address,
+            prudent_mesh::daemon::runtime::BOOTSTRAP_SERVER_NAME,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let presentation = admission_ctx(&bob_env).local_vc;
+    connection
+        .vc_negotiate(true, &presentation, DecisionTime::new(clock.clone()))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while metrics.production_peer_connected_total() == 0
+            || (failed_status && metrics.revocation_poll_failed_total() == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the connection must be active under the configured source condition");
+    let deadline = admitted.lock().unwrap()[&client.thumb].valid_until;
+    clock.set(deadline - 1);
+
+    let mut packet = vec![0; 41];
+    packet[0] = 0x60;
+    packet[5] = 1;
+    packet[6] = 59;
+    packet[7] = 64;
+    packet[8..24].copy_from_slice(&src.0);
+    packet[24..40].copy_from_slice(&dst.0);
+    packet[40] = 1;
+    connection.send_data(&packet).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), packets.recv_inbound())
+            .await
+            .unwrap(),
+        Some(packet.clone()),
+    );
+
+    match scenario {
+        AuthorityEnd::IdleExpiry | AuthorityEnd::ExpiryWithFailedStatus => clock.set(deadline),
+        AuthorityEnd::ClockRegression => clock.set(deadline - 2),
+    }
+    if scenario != AuthorityEnd::IdleExpiry {
+        packet[40] = 2;
+        // The peer can attempt to send as its connection is closing.
+        let _ = connection.send_data(&packet);
+    }
+    let close = timeout(Duration::from_secs(3), connection.quinn().closed())
+        .await
+        .expect("the original decision clock must retire the native connection");
+    assert!(
+        matches!(close, quinn::ConnectionError::ApplicationClosed(close)
+        if close.reason.as_ref() == b"member authority ended")
+    );
+    assert_eq!(metrics.production_connection_authority_ended_total(), 1);
+    assert_eq!(metrics.peer_revocation_evicted_total(), 0);
+    assert!(timeout(Duration::from_millis(300), packets.recv_inbound())
+        .await
+        .is_err());
+
+    shutdown.send(()).unwrap();
+    timeout(Duration::from_secs(5), runtime)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// ADR-0077 gateway-authorization gate, wired end-to-end through the DAEMON
 /// admission path (#1 fix). daemon-B advertises `is_gateway = true` but its
 /// Member-VC grants only `mesh.peer` (no `mesh.gateway`). daemon-A admits B via

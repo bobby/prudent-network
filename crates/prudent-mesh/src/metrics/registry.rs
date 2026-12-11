@@ -80,6 +80,7 @@ pub struct MeshMetrics {
     production_connection_cap_rejected: AtomicU64,
     production_connection_conflict_rejected: AtomicU64,
     production_connection_retired_frame: AtomicU64,
+    production_connection_authority_ended: AtomicU64,
     /// Existing cached gateway claims removed by a reduced current role.
     gateway_cached_role_withdrawn: AtomicU64,
     /// Existing cached federation claims removed by a reduced current role.
@@ -1785,6 +1786,17 @@ impl MeshMetrics {
         self.production_connection_conflict_rejected
             .load(Ordering::Relaxed)
     }
+    /// Record a connection retired at its admission deadline or clock fault.
+    pub fn inc_production_connection_authority_ended(&self) {
+        self.production_connection_authority_ended
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn production_connection_authority_ended_total(&self) -> u64 {
+        self.production_connection_authority_ended
+            .load(Ordering::Relaxed)
+    }
+
     pub fn inc_production_connection_retired_frame(&self) {
         self.production_connection_retired_frame
             .fetch_add(1, Ordering::Relaxed);
