@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0104](ADR-0104-consumer-enforcement-evidence.md) | Consumer-specific enforcement contracts and complete, explicitly observation-only testbed measurement | Accepted | 2026-12-11 |
 | [0103](ADR-0103-authorization-time-boundaries.md) | Live injected decision clocks, captured authority deadlines and final checks across source/storage/peer I/O | Accepted | 2026-12-11 |
 | [0102](ADR-0102-durable-status-history.md) | Explicit authenticated status history; durable compare/commit, restart recovery and seeded daemon provisioning | Accepted | 2026-12-11 |
 | [0101](ADR-0101-status-freshness.md) | Signed status validity/generation, mandatory expected-reference/time fetches and bounded in-process rollback rejection | Accepted | 2026-12-11 |

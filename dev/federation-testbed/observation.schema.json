@@ -1,0 +1,137 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Prudent synthetic federation poller-observation summary",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "measurement",
+        "enforcement",
+        "expected_sites",
+        "event_count",
+        "noop_count",
+        "restore_count",
+        "expected_count",
+        "sample_count",
+        "missing_count",
+        "missing_sites",
+        "input_errors",
+        "agent_error_count",
+        "p95_ms",
+        "target_ms",
+        "observation_gate_pass"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "measurement": {
+          "const": "poller_observation"
+        },
+        "enforcement": {
+          "const": "not_measured"
+        },
+        "expected_sites": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        },
+        "event_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "noop_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "restore_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expected_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sample_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "missing_sites": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "input_errors": {
+          "type": "array",
+          "maxItems": 65,
+          "items": {
+            "type": "string",
+            "maxLength": 1024
+          }
+        },
+        "agent_error_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "p95_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "target_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 86400000
+        },
+        "observation_gate_pass": {
+          "type": "boolean"
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "v",
+        "measurement",
+        "enforcement",
+        "observation_gate_pass",
+        "error"
+      ],
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "measurement": {
+          "const": "poller_observation"
+        },
+        "enforcement": {
+          "const": "not_measured"
+        },
+        "observation_gate_pass": {
+          "const": false
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 1024
+        }
+      }
+    }
+  ]
+}

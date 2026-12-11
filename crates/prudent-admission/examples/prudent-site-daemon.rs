@@ -1,6 +1,6 @@
 //! Phase 1C.5 federation-testbed daemon (ADR-0029).
 //!
-//! Wires the verifier-output → poller → all four consumer agents
+//! Wires synthetic member views → poller → all four consumer agents
 //! pipeline into a single long-running binary. Each Site container
 //! in `dev/federation-testbed/docker-compose.yml` runs one instance.
 //!
@@ -13,7 +13,7 @@
 //! 3. Construct the four agents + the poller.
 //! 4. Loop forever on the configured tick interval:
 //!    - Re-read `chaos.json`, rebuild the bucket.
-//!    - `poller.tick(now_ms)` → fresh `AgentState`.
+//!    - `poller.tick_async(live_decision_clock)` → fresh `AgentState`.
 //!    - Run each agent's `apply_state` against the state.
 //!    - Emit one JSON event per tick to stdout (the
 //!      `measure.sh` script tails this).
@@ -154,7 +154,6 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
             .ok_or("status generation exhausted")?;
 
         // Tick the poller against the refreshed provider.
-        let now = now_ms();
         let state = poller
             .tick_async(prudent_core::clock::DecisionTime::new(Arc::new(
                 SystemClock,
@@ -199,7 +198,10 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
 
         let event = TickEvent {
             site_did: config.site_did.clone(),
-            now_ms: now,
+            // Record the poller's final publication time, after source/storage
+            // work. A timestamp sampled before tick_async undercounts latency.
+            // Agent application and downstream enforcement are separate events.
+            now_ms: state.now_ms,
             active_members: state.members.len(),
             revoked_this_tick: state.revoked_thumbprints.iter().map(hex32).collect(),
             agents: AgentSummary {

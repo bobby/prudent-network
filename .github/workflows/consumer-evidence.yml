@@ -1,0 +1,35 @@
+name: Consumer evidence
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "dev/federation-testbed/**"
+      - ".github/workflows/consumer-evidence.yml"
+  pull_request:
+    paths:
+      - "dev/federation-testbed/**"
+      - ".github/workflows/consumer-evidence.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  observation-contract:
+    name: Complete synthetic observations (not consumer enforcement)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell syntax
+        run: |
+          for script in dev/federation-testbed/scripts/*.sh; do
+            bash -n "$script"
+          done
+      - name: Exercise the real measurement CLI and failure contracts
+        run: python3 -m unittest discover -s dev/federation-testbed/tests -v

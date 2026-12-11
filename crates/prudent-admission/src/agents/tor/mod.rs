@@ -11,7 +11,10 @@
 //! padding), prepend `descriptor:x25519:`, write to
 //! `<output_dir>/authorized_clients/<thumbprint_hex>.auth`. The
 //! operator deploys the file into Tor's `HiddenServiceDir`
-//! authorized-clients directory and SIGHUPs `tor` to reload.
+//! authorized-clients directory. Verify lifecycle behavior against the pinned
+//! Tor binary; unlink/SIGHUP alone is not proof of effective revocation.
+//! An empty valid-client set can disable client authorization rather than deny
+//! all access. A private zero-member posture remains a pilot gate (ADR-0104).
 //!
 //! # Why thumbprint-keyed filenames, not vc_id-keyed
 //!
@@ -76,7 +79,8 @@ pub use error::TorError;
 pub struct TorAgentConfig {
     /// Output directory for `authorized_clients/*.auth` files. The
     /// operator's deploy script copies / symlinks this into Tor's
-    /// `HiddenServiceDir/authorized_clients/` and sends SIGHUP.
+    /// `HiddenServiceDir/authorized_clients/`. Actual activation, private
+    /// zero-member behavior and session withdrawal require a tested apply path.
     pub output_dir: PathBuf,
 }
 

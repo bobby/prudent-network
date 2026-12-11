@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Phase 1C.5 7-day full gate — the manual close-out per
-# ROADMAP §5.1. Delegates to run-smoke.sh with the long duration.
+# Seven-day synthetic observation soak (ADR-0104), not a release/pilot gate.
+# Delegates to run-smoke.sh with the long duration.
 #
 # This is per-release manual runtime, not CI. Operator records the
 # pass to `last-pass.txt` per the attestation discipline in

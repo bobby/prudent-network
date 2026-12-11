@@ -906,6 +906,17 @@ DisasterOfficerSet = {
 
 ## 10. Consumer integration
 
+**Enforcement contract (ADR-0104).** Credential verification, poller observation,
+artifact projection, upstream application and effective traffic denial are
+separate boundaries. `Agent::apply_state` does not by itself establish that a
+running consumer applied or enforced its output. The per-consumer identity,
+application/session, revocation and stale-state contracts are recorded in
+[`docs/consumer-enforcement.md`](docs/consumer-enforcement.md). Adapters remain
+experimental for the trusted-community pilot until their pinned upstream apply
+and actual traffic-denial tests pass (#71/#72). The synthetic federation testbed
+measures poller observation, not this enforcement gate. Its historic smoke
+artifacts do not establish complete consumer revocation or a seven-day gate.
+
 **Consumer taxonomy (ADR-0084 §1).** Admission's consumers split into three tiers, and where obligations attach differs by tier:
 
 - **Adapter agents** — thin projections of the admission decision into security machinery someone else builds and maintains: Nebula (§10.1), Yggdrasil (§10.2), MeshCore (§10.3), Tor (§10.4), and the prudent-l2 shim's control-plane module (`agent-l2-shim`). These carry adapter-tier obligations only.
@@ -914,17 +925,29 @@ DisasterOfficerSet = {
 
 ### 10.1 Nebula
 
-An admission-layer agent runs alongside the Nebula CA. The agent:
-- Receives VCs from the federation
-- Validates issuer chain, signatures, and revocation status
-- Issues short-lived (1–7 day) Nebula host certs from VC state
-- Manages Nebula's group memberships and firewall rules as a derived projection of admission-layer state
+The current agent projects caller-authenticated member views into manifests
+for a deployer to sign short-lived Nebula host certificates, with mapped group
+claims and bounded duration. It does not itself validate an incoming VC, invoke
+`nebula-cert`, configure receiver firewalls or distribute revocation blocklists.
+The admission verifier and authenticated enrollment path must establish those
+views before registration. Nebula remains the data-plane authority.
 
-Nebula remains the data-plane authority; this protocol replaces Nebula's static CA bootstrap.
+Revocation requires mapping each member to **all** still-valid issued certificate
+fingerprints, including renewal and CA overlap, and activating receiver-side
+blocklists throughout the relevant network. Deleting a CA-side file or emitting
+`NebulaRemovalMarker` cannot revoke a certificate retained by a client.
+Confirmed application, new-access denial and existing-tunnel behavior are #71
+requirements; the current manifest adapter does not satisfy them.
 
 ### 10.2 Yggdrasil
 
 Yggdrasil v0.5 supports peering allowlists by Ed25519 public key. An admission-layer agent maintains the allowlist from VC state. When a VC is issued, the agent adds the member's Yggdrasil pubkey; when a VC is revoked or expires, the agent removes it.
+
+The current agent emits that intended list; deployment/reconfiguration remains
+external. Incoming peering restrictions do not authorize services reached
+through another peer. An empty upstream `AllowedPublicKeys` list is not deny-all.
+Endpoint/service access control, existing-session behavior and transit tests are
+required before claiming a private membership boundary (#72).
 
 ### 10.3 MeshCore / Reticulum (LoRa edge)
 
@@ -935,9 +958,24 @@ Each LoRa group is a single trust domain identified by a rotating group PSK. The
 
 **Honest limitation.** Neither MeshCore nor Reticulum has first-class post-quantum primitives in 2026. The LoRa segment inherits whatever those protocols provide.
 
+The implemented adapter emits encrypted per-recipient PSK envelopes. It does
+not acknowledge their delivery or activation at radios. A native Reticulum
+integration, key-sharing limits, old-key cutoff, partition/restart recovery and
+effective removal still require explicit consumer profiles and tests (#72/#79).
+
 ### 10.4 Tor v3 onion services
 
-This protocol issues Tor v3 client authentication keys bound to member VCs. Sensitive Site-internal services run as v3 onions; only members with current X-Site TC chains to the service-operating Site can authenticate.
+The current agent projects `service.client` member views' existing X25519 public
+keys into Tor v3 client-authorization files. Authenticated enrollment and the
+verifier must establish the VC/path binding; the agent does not independently
+validate a federation chain or control Tor's process.
+
+A deployer must verify application and revocation using its pinned Tor version,
+including cached descriptors and existing circuits. Removing the last valid
+client file can disable client authorization rather than deny all access. A
+tested private zero-member posture, stale-file cleanup across restart and
+effective retained-key denial are pilot blockers (#72). File emission/unlink
+alone does not establish current-members-only access.
 
 ### 10.5 Nym (optional, v1.5)
 
@@ -951,6 +989,12 @@ An **in-house data plane** (not an adapter agent — see the taxonomy above), fo
 - The plane-tier `prudent-l2` crate + `prudent-l2d` daemon own the on-wire frame protocol (`PROTOCOLS.md §9`) and the forwarding path: packed AEAD data frames under experimental ethertype 0x88B5, seal/open, the replay window, and the substrate-resolver boundary (batman-adv TT lookup).
 
 Revocation is decoupled from the RF layer: a status-list update tears down pairwise SAs immediately and bumps the group epoch (seconds-to-minutes, no SAE rotation, no mesh re-formation). See ADR-0084 for the full design, the honest security boundary (group traffic authenticates to the membership, not the claimed sender), and the blocking verification gates.
+
+This is the target live-feed contract. The daemon on the ADR-0103 baseline uses
+static bench membership; #50/#56 live-feed integration, #58 persistent generation
+and #30/#49 physical gates must be reconciled and verified before claiming that
+a production status update enforces this behavior. No observation-only smoke
+closes those gates (ADR-0104).
 
 ## 11. Capability scope registry
 

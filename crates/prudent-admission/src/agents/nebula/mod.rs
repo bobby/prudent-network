@@ -205,7 +205,8 @@ impl NebulaAgent {
             write_yaml_atomic(&path, r)?;
             // Best-effort: unlink the stale active manifest. The
             // operator's deploy script then sees only the removal
-            // marker and removes the corresponding `*.crt`. If the
+            // intent. Effective revocation requires receiver-side certificate
+            // blocklists and acknowledged application (ADR-0104). If the
             // active manifest doesn't exist (first-tick revocation
             // before any active emit), `remove_file` returns NotFound
             // which we swallow.
