@@ -1,38 +1,14 @@
-//! `rustls::client::danger::ServerCertVerifier` impl for the
-//! prudent-mesh hybrid cert (Phase 2C.3, ADR-0050).
-//!
-//! The verifier walks the cert presented by an inter-peer server,
-//! reconstructs the L15 binding from the five custom extensions
-//! (see [`super::oid`] — non-critical, by deliberate choice
-//! documented there), and accepts only when every consistency check
-//! holds:
-//!
-//! 1. **Structure.** All five extensions present at the expected OIDs,
-//!    each with the expected length (Ed25519: 32 B, ML-DSA-44: 1312 B,
-//!    X25519: 32 B, ML-KEM-768: 1184 B, hybrid delegation: 2484 B).
-//! 2. **L15 address binding.** Compute the four-pubkey thumbprint
-//!    from the long-term pubkeys in extensions; derive the expected
-//!    IPv6 address via [`prudent_core::address::derive_address_rfc4193`]
-//!    against the verifier's `NetworkGid`; assert the cert's
-//!    SubjectCommonName parses to that exact IPv6 address.
-//! 3. **Hybrid delegation.** Reconstruct the delegation signing
-//!    input via [`prudent_core::cert::tls_cert_delegation_signing_input`]
-//!    over `(tls_ed25519_pub from SPKI, ipv6_address bytes,
-//!    not_after_unix_secs)`; verify the
-//!    [`prudent_core::crypto::hybrid::HybridSignature44`] in the
-//!    delegation extension against the long-term Ed25519+ML-DSA-44
-//!    pubkeys (L4 stripping defence in the verify helper).
-//!
-//! Any drift fails the cert with a discriminated [`VerifyRejection`]
-//! variant (L11). The TLS handshake aborts before user data flows.
+//! Strict mutual ML-DSA TLS certificate verification (ADR-0108/0109).
+//! The standard live proof uses a dedicated ML-DSA-44 key. Both long-term
+//! signing keys authenticate its bounded COSE delegation and complete L15
+//! identity/network/time binding. Admission is a separate post-handshake gate.
 
 use std::sync::Arc;
 
-use prudent_core::address::{derive_address_rfc4193, AddressError, Ipv6Address, NetworkGid};
-use prudent_core::cert::tls_cert_delegation_signing_input;
-use prudent_core::crypto::hybrid::{
-    verify_hybrid_44_bytes, HybridSigError, HybridSignature44, HybridVerifyBytesError,
-};
+use der::Encode as _;
+use prudent_core::address::{AddressError, Ipv6Address, NetworkGid};
+use prudent_core::cert::{TlsDelegationError, TlsKeyDelegation, MAX_TLS_DELEGATION_ENVELOPE_BYTES};
+use prudent_core::crypto::primitives::{verify_mldsa44, VerifyError, MLDSA44_SIG_LEN};
 use prudent_core::identity::{
     KeySetBytes, PubkeyThumbprint, ThumbprintError, ED25519_PUBKEY_LEN, MLDSA44_PUBKEY_LEN,
     MLKEM768_PUBKEY_LEN, X25519_PUBKEY_LEN,
@@ -47,13 +23,13 @@ use thiserror::Error;
 use x509_cert::Certificate;
 
 use super::oid::{
-    HYBRID_DELEGATION_SIG_LEN, OID_PRUDENT_TLS_EXT_HYBRID_DELEGATION_SIG,
-    OID_PRUDENT_TLS_EXT_LONG_TERM_ED25519_PUB, OID_PRUDENT_TLS_EXT_LONG_TERM_MLDSA44_PUB,
-    OID_PRUDENT_TLS_EXT_LONG_TERM_MLKEM768_PUB, OID_PRUDENT_TLS_EXT_LONG_TERM_X25519_PUB,
+    OID_MLDSA44, OID_PRUDENT_TLS_EXT_KEY_DELEGATION, OID_PRUDENT_TLS_EXT_LONG_TERM_ED25519_PUB,
+    OID_PRUDENT_TLS_EXT_LONG_TERM_MLDSA44_PUB, OID_PRUDENT_TLS_EXT_LONG_TERM_MLKEM768_PUB,
+    OID_PRUDENT_TLS_EXT_LONG_TERM_X25519_PUB,
 };
 
 /// L7 cap on the inbound cert DER. A hybrid prudent-mesh cert is
-/// roughly 5.5 KiB; the cap is generous to allow for future small
+/// roughly 11 KiB; the cap is generous to allow for future small
 /// extensions but tight enough to reject any obvious attack.
 pub const MAX_CERT_DER_LEN: usize = 16 * 1024;
 
@@ -135,95 +111,70 @@ impl HybridCertVerifier {
 /// with a descriptive message so operator logs surface the cause.
 #[derive(Debug, Error)]
 pub enum VerifyRejection {
-    /// The cert DER exceeded the L7 cap (`MAX_CERT_DER_LEN`).
     #[error("cert DER size {size} exceeds L7 cap {max}")]
     CertTooLarge { size: usize, max: usize },
-
-    /// The cert DER did not parse as X.509.
     #[error("X.509 parse failure: {0}")]
     DerParse(#[from] der::Error),
-
-    /// A required custom extension was missing from the cert.
+    #[error("certificate profile rejected {0}")]
+    CertificateProfile(&'static str),
     #[error("missing prudent-mesh custom extension at OID {oid}")]
     MissingExtension { oid: String },
-
-    /// A custom-extension byte length did not match the expected pin.
-    #[error("wrong length for extension at OID {oid}: expected {expected}, got {actual}")]
+    #[error("extension {oid}: expected {expected} bytes, got {actual}")]
     WrongExtensionLength {
         oid: String,
         expected: usize,
         actual: usize,
     },
-
-    /// The cert's `SubjectPublicKeyInfo` did not contain the expected
-    /// 32-byte Ed25519 raw key.
-    #[error("cert SPKI is not a 32-byte Ed25519 key (got {actual} bytes)")]
+    #[error("extension {oid}: {actual} bytes exceeds {max}")]
+    ExtensionTooLarge {
+        oid: String,
+        actual: usize,
+        max: usize,
+    },
+    #[error("duplicate certificate extension {oid}")]
+    DuplicateExtension { oid: String },
+    #[error("certificate extension count {actual} exceeds {MAX_CERT_EXTENSIONS}")]
+    ExtensionCount { actual: usize },
+    #[error("cert SPKI is not an ML-DSA-44 key ({actual} bytes)")]
     InvalidTlsSpki { actual: usize },
-
-    /// The four-pubkey identity → IPv6 derivation failed (a long-term
-    /// pubkey extension carried wrong-length bytes).
     #[error("address derive from extensions failed: {0}")]
     AddressDerive(#[from] AddressError),
-
-    /// The cert's SubjectCommonName did not parse to a valid IPv6.
-    #[error("cert SubjectCN {cn:?} did not parse as an IPv6 address")]
+    #[error("cert SubjectCN {cn:?} is not IPv6")]
     SubjectCnNotIpv6 { cn: String },
-
-    /// The cert's SubjectCommonName parsed to an IPv6 but it did not
-    /// match the L15-derived expected address (the most security-
-    /// relevant rejection — it means the cert is claiming an
-    /// identity inconsistent with its embedded four-pubkey set).
-    #[error(
-        "L15 address mismatch: cert claims SubjectCN {cn}, four-pubkey thumbprint derives {expected}"
-    )]
+    #[error("L15 address mismatch: cert claims {cn}, expected {expected}")]
     AddressMismatch { cn: String, expected: String },
-
-    /// The cert was missing a SubjectCommonName entirely.
-    #[error("cert has no SubjectCommonName")]
+    #[error("certificate has no SubjectCommonName")]
     MissingSubjectCn,
-
-    /// The hybrid delegation signature failed to construct (e.g.,
-    /// the bytes in the extension did not decode as
-    /// [`HybridSignature44`]).
-    #[error("hybrid delegation signature decode failed: {0}")]
-    DelegationSigDecode(#[from] HybridSigError),
-
-    /// The hybrid delegation signature did not verify.
-    #[error("hybrid delegation signature verify failed: {0}")]
-    DelegationSigVerify(#[from] HybridVerifyBytesError),
-
-    /// The cert's `not_after` timestamp is unrepresentable as a
-    /// non-negative u64 of seconds since epoch.
-    #[error("cert not_after timestamp out of range")]
-    NotAfterOutOfRange,
-
-    /// The cert's validity window has passed (`now > not_after`). In
-    /// TOFU mode, cert expiry is the primary revocation tool — an
-    /// expired cert must be rejected even when its hybrid delegation
-    /// signature is still valid.
-    #[error("cert expired: not_after {not_after} < now {now} (UNIX seconds)")]
+    #[error("TLS identity delegation rejected: {0}")]
+    Delegation(#[from] TlsDelegationError),
+    #[error("ML-DSA certificate self-signature rejected: {0}")]
+    SelfSignature(#[from] VerifyError),
+    #[error("cert starts in the future: {now} < {not_before}")]
+    CertNotYetValid { not_before: u64, now: u64 },
+    #[error("cert expired: {now} >= {not_after}")]
     CertExpired { not_after: u64, now: u64 },
-
-    /// `KeySetBytes::thumbprint()` rejected the four extracted pubkey
-    /// byte arrays. In principle unreachable from
-    /// `extract_long_term_thumbprint_from_cert` because
-    /// `pull_extension` already pins the byte lengths to the canonical
-    /// values; surfaced as a discriminated variant rather than
-    /// `expect`-panicked per L11.
     #[error("thumbprint compute failed: {0}")]
     ThumbprintCompute(#[from] ThumbprintError),
+    #[error("TLS signature scheme {0:?} is not ML-DSA-44")]
+    UnsupportedSignatureScheme(SignatureScheme),
 }
+pub const MAX_CERT_EXTENSIONS: usize = 16;
+const MAX_SUBJECT_RDNS: usize = 8;
+const MAX_SUBJECT_ATTRIBUTES: usize = 8;
+const MAX_CN_BYTES: usize = 64;
+const MAX_SAN_BYTES: usize = 64;
+const MAX_TLS_PROOF_BYTES: usize = 512;
 
 impl From<VerifyRejection> for rustls::Error {
     fn from(rejection: VerifyRejection) -> Self {
-        rustls::Error::General(format!("prudent-mesh cert rejected: {rejection}"))
+        rustls::Error::Other(rustls::OtherError(std::sync::Arc::new(rejection)))
     }
 }
 
 impl HybridCertVerifier {
     /// Internal verify path returning the discriminated
     /// [`VerifyRejection`] type. `verify_server_cert` wraps this and
-    /// erases the error into `rustls::Error::General`.
+    /// preserves the typed error in `rustls::Error::Other`.
     ///
     /// `now_secs` is the current time as UNIX seconds, forwarded from
     /// the rustls `UnixTime` parameter. It is used for the cert-expiry
@@ -233,129 +184,92 @@ impl HybridCertVerifier {
         end_entity: &CertificateDer<'_>,
         now_secs: u64,
     ) -> Result<(), VerifyRejection> {
-        // L7 — cap the cert DER before any allocation-heavy parse.
-        if end_entity.as_ref().len() > MAX_CERT_DER_LEN {
-            return Err(VerifyRejection::CertTooLarge {
-                size: end_entity.as_ref().len(),
-                max: MAX_CERT_DER_LEN,
-            });
+        let cert = parse_certificate(end_entity)?;
+        let tls_public = tls_public_key(&cert)?;
+        if cert.tbs_certificate.version != x509_cert::certificate::Version::V3
+            || cert.tbs_certificate.issuer != cert.tbs_certificate.subject
+        {
+            return Err(VerifyRejection::CertificateProfile(
+                "single self-signed X.509 v3",
+            ));
         }
-
-        // 1. Parse the X.509 DER.
-        use der::Decode;
-        let cert = Certificate::from_der(end_entity.as_ref())?;
-
-        // 2. Extract the SPKI (must be a 32-byte raw Ed25519).
-        let tls_ed25519_pub: [u8; ED25519_PUBKEY_LEN] = {
-            let spki_bytes = cert
-                .tbs_certificate
-                .subject_public_key_info
-                .subject_public_key
-                .as_bytes()
-                .ok_or(VerifyRejection::InvalidTlsSpki { actual: 0 })?;
-            if spki_bytes.len() != ED25519_PUBKEY_LEN {
-                return Err(VerifyRejection::InvalidTlsSpki {
-                    actual: spki_bytes.len(),
-                });
-            }
-            let mut out = [0u8; ED25519_PUBKEY_LEN];
-            out.copy_from_slice(spki_bytes);
-            out
-        };
-
-        // 3. Extract the five custom extensions.
-        let extensions = cert.tbs_certificate.extensions.as_ref().ok_or_else(|| {
-            VerifyRejection::MissingExtension {
-                oid: "<no extensions>".into(),
-            }
-        })?;
-
-        let ed_bytes = pull_extension(
-            extensions,
-            &OID_PRUDENT_TLS_EXT_LONG_TERM_ED25519_PUB,
-            ED25519_PUBKEY_LEN,
-        )?;
-        let mldsa_bytes = pull_extension(
-            extensions,
-            &OID_PRUDENT_TLS_EXT_LONG_TERM_MLDSA44_PUB,
-            MLDSA44_PUBKEY_LEN,
-        )?;
-        let x_bytes = pull_extension(
-            extensions,
-            &OID_PRUDENT_TLS_EXT_LONG_TERM_X25519_PUB,
-            X25519_PUBKEY_LEN,
-        )?;
-        let mlkem_bytes = pull_extension(
-            extensions,
-            &OID_PRUDENT_TLS_EXT_LONG_TERM_MLKEM768_PUB,
-            MLKEM768_PUBKEY_LEN,
-        )?;
-        let delegation_bytes = pull_extension(
-            extensions,
-            &OID_PRUDENT_TLS_EXT_HYBRID_DELEGATION_SIG,
-            HYBRID_DELEGATION_SIG_LEN,
-        )?;
-
-        // 4. L15 — reconstruct the four-pubkey identity, derive
-        //    expected IPv6, compare against cert SubjectCN.
-        let mut ed_arr = [0u8; ED25519_PUBKEY_LEN];
-        ed_arr.copy_from_slice(&ed_bytes);
-        let mut x_arr = [0u8; X25519_PUBKEY_LEN];
-        x_arr.copy_from_slice(&x_bytes);
-        let keyset_bytes = KeySetBytes {
-            ed25519: ed_arr,
-            mldsa: mldsa_bytes,
-            x25519: x_arr,
-            mlkem: mlkem_bytes,
-        };
-        let expected_address: Ipv6Address =
-            derive_address_rfc4193(self.network_gid, &keyset_bytes)?;
-
-        let cn = pull_subject_common_name(&cert)?;
-        let cn_parsed: std::net::Ipv6Addr = cn
-            .parse()
-            .map_err(|_| VerifyRejection::SubjectCnNotIpv6 { cn: cn.clone() })?;
-        if cn_parsed.octets() != expected_address.0 {
-            return Err(VerifyRejection::AddressMismatch {
-                cn: cn.clone(),
-                expected: std::net::Ipv6Addr::from(expected_address.0).to_string(),
-            });
-        }
-
-        // 5a. Expiry check — before the expensive delegation-sig verify.
-        //     In TOFU mode, cert expiry is the primary revocation tool:
-        //     an expired cert MUST be rejected even though its hybrid
-        //     delegation signature remains cryptographically valid.
-        let not_after_unix = cert
+        let before = cert
+            .tbs_certificate
+            .validity
+            .not_before
+            .to_unix_duration()
+            .as_secs();
+        let after = cert
             .tbs_certificate
             .validity
             .not_after
             .to_unix_duration()
             .as_secs();
-        if now_secs > not_after_unix {
-            return Err(VerifyRejection::CertExpired {
-                not_after: not_after_unix,
+        if now_secs < before {
+            return Err(VerifyRejection::CertNotYetValid {
+                not_before: before,
                 now: now_secs,
             });
         }
-
-        // 5b. Hybrid delegation signature verify (L4 — both legs).
-        let mut ed_sig = [0u8; 64];
-        ed_sig.copy_from_slice(&delegation_bytes[..64]);
-        let mldsa_sig = delegation_bytes[64..].to_vec();
-        let delegation = HybridSignature44::new(ed_sig, mldsa_sig)?;
-
-        let signing_input = tls_cert_delegation_signing_input(
-            &tls_ed25519_pub,
-            &expected_address.0,
-            not_after_unix,
-        );
-        verify_hybrid_44_bytes(
-            &keyset_bytes.ed25519,
-            &keyset_bytes.mldsa,
-            &signing_input,
-            &delegation,
+        if now_secs >= after {
+            return Err(VerifyRejection::CertExpired {
+                not_after: after,
+                now: now_secs,
+            });
+        }
+        let extensions = cert.tbs_certificate.extensions.as_ref().ok_or_else(|| {
+            VerifyRejection::MissingExtension {
+                oid: "<no extensions>".into(),
+            }
+        })?;
+        validate_extensions(extensions)?;
+        let identity = keyset_from_extensions(extensions)?;
+        let expected =
+            TlsKeyDelegation::for_identity(&identity, self.network_gid, tls_public, before, after)?;
+        let expected_address = expected.address();
+        let cn = pull_subject_common_name(&cert)?;
+        let address: std::net::Ipv6Addr = cn
+            .parse()
+            .map_err(|_| VerifyRejection::SubjectCnNotIpv6 { cn: cn.clone() })?;
+        if address.octets() != expected_address.0 {
+            return Err(VerifyRejection::AddressMismatch {
+                cn,
+                expected: std::net::Ipv6Addr::from(expected_address.0).to_string(),
+            });
+        }
+        validate_san(extensions, &expected_address)?;
+        let encoded = pull_extension_capped(
+            extensions,
+            &OID_PRUDENT_TLS_EXT_KEY_DELEGATION,
+            MAX_TLS_DELEGATION_ENVELOPE_BYTES,
         )?;
+        let envelope = TlsKeyDelegation::decode_envelope(&encoded)?;
+        expected.verify_bound(&envelope, &identity, now_secs)?;
+        // The outer self-signature is ordinary RFC 9881 ML-DSA, under the
+        // dedicated key. Root signatures remain in the standard COSE envelope.
+        let signature = cert
+            .signature
+            .as_bytes()
+            .ok_or(VerifyRejection::CertificateProfile(
+                "non-byte-aligned self-signature",
+            ))?;
+        if signature.len() != MLDSA44_SIG_LEN {
+            return Err(VerifyRejection::CertificateProfile("self-signature length"));
+        }
+        for algorithm in [&cert.signature_algorithm, &cert.tbs_certificate.signature] {
+            if algorithm.oid != OID_MLDSA44 || algorithm.parameters.is_some() {
+                return Err(VerifyRejection::CertificateProfile(
+                    "self-signature algorithm",
+                ));
+            }
+        }
+        let encoded_key =
+            ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa44>::try_from(tls_public.as_slice())
+                .map_err(|_| VerifyRejection::InvalidTlsSpki {
+                    actual: tls_public.len(),
+                })?;
+        let public = ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(&encoded_key);
+        verify_mldsa44(&public, &cert.tbs_certificate.to_der()?, signature)?;
 
         // 6. Trust-mode gate. TofuOpen accepts any L15-consistent cert.
         //    AdmissionGated and Disaster also accept here — the admission
@@ -379,11 +293,17 @@ impl ServerCertVerifier for HybridCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
+        if !intermediates.is_empty() {
+            return Err(VerifyRejection::CertificateProfile(
+                "intermediate certificates unsupported",
+            )
+            .into());
+        }
         self.verify_server_cert_inner(end_entity, now.as_secs())?;
         Ok(ServerCertVerified::assertion())
     }
@@ -408,23 +328,12 @@ impl ServerCertVerifier for HybridCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        // Delegate to the rustls helper: it verifies `dss` against the
-        // cert's SPKI using the supplied CryptoProvider's TLS-1.3
-        // signature schemes. SPKI is the dedicated TLS Ed25519 key
-        // (per ADR-0050); the long-term Ed25519 is not consulted at
-        // this layer, so L25 is preserved.
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.verify_handshake_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        // The dedicated TLS Ed25519 key in SPKI signs the TLS 1.3
-        // CertificateVerify with `ed25519` only.
-        vec![SignatureScheme::ED25519]
+        // Only the dedicated ML-DSA-44 key may prove possession.
+        vec![SignatureScheme::ML_DSA_44]
     }
 }
 
@@ -461,12 +370,18 @@ impl ClientCertVerifier for HybridCertVerifier {
     fn verify_client_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
+        intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
         // Identical validation to `verify_server_cert`: same hybrid
         // cert structure, same L15 binding, same delegation-sig
         // verify, same trust-mode gate.
+        if !intermediates.is_empty() {
+            return Err(VerifyRejection::CertificateProfile(
+                "intermediate certificates unsupported",
+            )
+            .into());
+        }
         self.verify_server_cert_inner(end_entity, now.as_secs())?;
         Ok(ClientCertVerified::assertion())
     }
@@ -488,6 +403,31 @@ impl ClientCertVerifier for HybridCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.verify_handshake_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ML_DSA_44]
+    }
+}
+
+impl HybridCertVerifier {
+    fn verify_handshake_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        if dss.scheme != SignatureScheme::ML_DSA_44 {
+            return Err(VerifyRejection::UnsupportedSignatureScheme(dss.scheme).into());
+        }
+        if message.len() > MAX_TLS_PROOF_BYTES || dss.signature().len() != MLDSA44_SIG_LEN {
+            return Err(VerifyRejection::CertificateProfile(
+                "CertificateVerify input/signature budget",
+            )
+            .into());
+        }
+        validate_tls_spki(cert)?;
         verify_tls13_signature(
             message,
             cert,
@@ -495,10 +435,80 @@ impl ClientCertVerifier for HybridCertVerifier {
             &self.provider.signature_verification_algorithms,
         )
     }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+}
+fn parse_certificate(cert: &CertificateDer<'_>) -> Result<Certificate, VerifyRejection> {
+    use der::Decode as _;
+    if cert.len() > MAX_CERT_DER_LEN {
+        return Err(VerifyRejection::CertTooLarge {
+            size: cert.len(),
+            max: MAX_CERT_DER_LEN,
+        });
     }
+    Ok(Certificate::from_der(cert.as_ref())?)
+}
+fn tls_public_key(cert: &Certificate) -> Result<[u8; MLDSA44_PUBKEY_LEN], VerifyRejection> {
+    let spki = &cert.tbs_certificate.subject_public_key_info;
+    let bytes = spki
+        .subject_public_key
+        .as_bytes()
+        .ok_or(VerifyRejection::InvalidTlsSpki { actual: 0 })?;
+    if spki.algorithm.oid != OID_MLDSA44 || spki.algorithm.parameters.is_some() {
+        return Err(VerifyRejection::InvalidTlsSpki {
+            actual: bytes.len(),
+        });
+    }
+    bytes
+        .try_into()
+        .map_err(|_| VerifyRejection::InvalidTlsSpki {
+            actual: bytes.len(),
+        })
+}
+pub(crate) fn validate_tls_spki(cert: &CertificateDer<'_>) -> Result<(), VerifyRejection> {
+    tls_public_key(&parse_certificate(cert)?).map(|_| ())
+}
+fn validate_extensions(extensions: &[x509_cert::ext::Extension]) -> Result<(), VerifyRejection> {
+    if extensions.len() > MAX_CERT_EXTENSIONS {
+        return Err(VerifyRejection::ExtensionCount {
+            actual: extensions.len(),
+        });
+    }
+    for (index, extension) in extensions.iter().enumerate() {
+        if extension.critical {
+            return Err(VerifyRejection::CertificateProfile(
+                "critical extensions unsupported in private profile",
+            ));
+        }
+        if extensions[..index]
+            .iter()
+            .any(|other| other.extn_id == extension.extn_id)
+        {
+            return Err(VerifyRejection::DuplicateExtension {
+                oid: extension.extn_id.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+fn validate_san(
+    extensions: &[x509_cert::ext::Extension],
+    address: &Ipv6Address,
+) -> Result<(), VerifyRejection> {
+    use der::Decode as _;
+    use x509_cert::ext::pkix::{name::GeneralName, SubjectAltName};
+    let extension = extensions
+        .iter()
+        .find(|value| value.extn_id == der::oid::ObjectIdentifier::new_unwrap("2.5.29.17"))
+        .ok_or(VerifyRejection::CertificateProfile("missing SAN"))?;
+    if extension.extn_value.as_bytes().len() > MAX_SAN_BYTES {
+        return Err(VerifyRejection::CertificateProfile("SAN budget"));
+    }
+    let names = SubjectAltName::from_der(extension.extn_value.as_bytes())?;
+    if names.0.len() != 1
+        || !matches!(&names.0[0], GeneralName::IpAddress(bytes) if bytes.as_bytes() == address.0)
+    {
+        return Err(VerifyRejection::CertificateProfile("single L15 IPv6 SAN"));
+    }
+    Ok(())
 }
 
 /// Extract the long-term [`PubkeyThumbprint`] from a peer's already-
@@ -574,22 +584,18 @@ pub(crate) fn extract_long_term_address_and_thumbprint_from_cert(
 fn extract_long_term_keyset_from_cert(
     cert: &CertificateDer<'_>,
 ) -> Result<KeySetBytes, VerifyRejection> {
-    use der::Decode as _;
-
-    if cert.as_ref().len() > MAX_CERT_DER_LEN {
-        return Err(VerifyRejection::CertTooLarge {
-            size: cert.as_ref().len(),
-            max: MAX_CERT_DER_LEN,
-        });
-    }
-
-    let parsed = Certificate::from_der(cert.as_ref())?;
+    let parsed = parse_certificate(cert)?;
     let extensions = parsed.tbs_certificate.extensions.as_ref().ok_or_else(|| {
         VerifyRejection::MissingExtension {
             oid: "<no extensions>".into(),
         }
     })?;
-
+    validate_extensions(extensions)?;
+    keyset_from_extensions(extensions)
+}
+fn keyset_from_extensions(
+    extensions: &[x509_cert::ext::Extension],
+) -> Result<KeySetBytes, VerifyRejection> {
     let ed_bytes = pull_extension(
         extensions,
         &OID_PRUDENT_TLS_EXT_LONG_TERM_ED25519_PUB,
@@ -631,99 +637,90 @@ fn extract_long_term_keyset_from_cert(
 /// are an ASN.1 value (`OCTET STRING { <raw bytes> }` in our case).
 /// `x509_cert::Certificate` already strips the outer X.509 OCTET
 /// STRING wrapper, so `extn.extn_value.as_bytes()` is the inner DER
-/// encoding — i.e., `04 LL <raw bytes>`. We hand-decode that.
+/// encoding, decoded with the strict DER OCTET STRING parser.
 fn pull_extension(
     extensions: &[x509_cert::ext::Extension],
     target_oid: &der::oid::ObjectIdentifier,
     expected_len: usize,
 ) -> Result<Vec<u8>, VerifyRejection> {
-    let mut found = None;
-    for ext in extensions {
-        if &ext.extn_id == target_oid {
-            found = Some(ext);
-            break;
-        }
-    }
-    let ext = found.ok_or_else(|| VerifyRejection::MissingExtension {
-        oid: target_oid.to_string(),
-    })?;
-
-    let inner = ext.extn_value.as_bytes();
-    let raw =
-        strip_octet_string_wrapper(inner).ok_or_else(|| VerifyRejection::WrongExtensionLength {
-            oid: target_oid.to_string(),
-            expected: expected_len,
-            actual: inner.len(),
-        })?;
-    if raw.len() != expected_len {
+    let bytes = pull_extension_capped(extensions, target_oid, expected_len)?;
+    if bytes.len() != expected_len {
         return Err(VerifyRejection::WrongExtensionLength {
             oid: target_oid.to_string(),
             expected: expected_len,
-            actual: raw.len(),
+            actual: bytes.len(),
         });
     }
-    Ok(raw.to_vec())
+    Ok(bytes)
 }
-
-/// Strip the leading `04 LL` OCTET STRING DER wrapper and return the
-/// inner bytes. Returns `None` on malformed input.
-///
-/// Supports short-form (`< 128`), 1-byte long-form (`0x81 LL`),
-/// 2-byte long-form (`0x82 LH LL`), and 3-byte long-form
-/// (`0x83 LH LM LL`). The largest prudent-mesh extension (2484-byte
-/// delegation sig) needs 2-byte long-form; 3-byte is reserve for any
-/// future extension up to ~16 MiB.
-fn strip_octet_string_wrapper(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.first().copied()? != 0x04 {
-        return None;
+fn pull_extension_capped(
+    extensions: &[x509_cert::ext::Extension],
+    target_oid: &der::oid::ObjectIdentifier,
+    max: usize,
+) -> Result<Vec<u8>, VerifyRejection> {
+    use der::Decode as _;
+    validate_extensions(extensions)?;
+    let extension = extensions
+        .iter()
+        .find(|ext| ext.extn_id == *target_oid)
+        .ok_or_else(|| VerifyRejection::MissingExtension {
+            oid: target_oid.to_string(),
+        })?;
+    let encoded = extension.extn_value.as_bytes();
+    if encoded.len() > max + 4 {
+        return Err(VerifyRejection::ExtensionTooLarge {
+            oid: target_oid.to_string(),
+            actual: encoded.len(),
+            max,
+        });
     }
-    let (start, len) = match bytes.get(1).copied()? {
-        l if l < 0x80 => (2, l as usize),
-        0x81 => (3, *bytes.get(2)? as usize),
-        0x82 => (
-            4,
-            ((*bytes.get(2)? as usize) << 8) | (*bytes.get(3)? as usize),
-        ),
-        0x83 => (
-            5,
-            ((*bytes.get(2)? as usize) << 16)
-                | ((*bytes.get(3)? as usize) << 8)
-                | (*bytes.get(4)? as usize),
-        ),
-        _ => return None,
-    };
-    let inner = bytes.get(start..start + len)?;
-    Some(inner)
+    let octets = der::asn1::OctetStringRef::from_der(encoded)?;
+    let bytes = octets.as_bytes();
+    if bytes.len() > max {
+        return Err(VerifyRejection::ExtensionTooLarge {
+            oid: target_oid.to_string(),
+            actual: bytes.len(),
+            max,
+        });
+    }
+    Ok(bytes.to_vec())
 }
-
 /// Find the SubjectCommonName attribute in the cert's Subject DN.
 fn pull_subject_common_name(cert: &Certificate) -> Result<String, VerifyRejection> {
-    use der::asn1::Utf8StringRef;
+    use der::asn1::{PrintableStringRef, Utf8StringRef};
     use der::oid::db::rfc4519::COMMON_NAME;
-
-    for rdn in cert.tbs_certificate.subject.0.iter() {
-        for atv in rdn.0.iter() {
-            if atv.oid == COMMON_NAME {
-                // CN can be encoded as UTF8String / PrintableString.
-                if let Ok(s) = atv.value.decode_as::<Utf8StringRef<'_>>() {
-                    return Ok(s.as_str().to_string());
-                }
-                if let Ok(s) = atv.value.decode_as::<der::asn1::PrintableStringRef<'_>>() {
-                    return Ok(s.as_str().to_string());
-                }
+    let subject = &cert.tbs_certificate.subject.0;
+    if subject.len() > MAX_SUBJECT_RDNS {
+        return Err(VerifyRejection::CertificateProfile("subject RDN count"));
+    }
+    let mut found = None;
+    for rdn in subject {
+        if rdn.0.len() > MAX_SUBJECT_ATTRIBUTES {
+            return Err(VerifyRejection::CertificateProfile(
+                "subject attribute count",
+            ));
+        }
+        for value in rdn.0.iter() {
+            if value.oid != COMMON_NAME {
+                continue;
             }
+            if found.is_some() || value.value.value().len() > MAX_CN_BYTES {
+                return Err(VerifyRejection::CertificateProfile("single bounded CN"));
+            }
+            let text = if let Ok(text) = value.value.decode_as::<Utf8StringRef<'_>>() {
+                text.as_str().to_string()
+            } else if let Ok(text) = value.value.decode_as::<PrintableStringRef<'_>>() {
+                text.as_str().to_string()
+            } else {
+                return Err(VerifyRejection::CertificateProfile("CN string type"));
+            };
+            found = Some(text);
         }
     }
-    Err(VerifyRejection::MissingSubjectCn)
+    found.ok_or(VerifyRejection::MissingSubjectCn)
 }
 
-// Helper retained for the `aws_lc_rs` re-export inside `provider_hybrid_only`.
-#[allow(dead_code)]
-fn _re_export_provider() -> Arc<CryptoProvider> {
-    super::provider_hybrid_only()
-}
-
-#[cfg(all(test, not(madsim)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::tls::cert::{build_self_signed_hybrid_cert, HybridCertParams};
@@ -738,7 +735,7 @@ mod tests {
             not_before_unix_secs: now,
             not_after_unix_secs: now + 365 * 24 * 60 * 60,
             serial_number: [0x77; 20],
-            tls_ed25519_seed: [0x33; 32],
+            tls_mldsa_seed: [0x33; 32],
         };
         let bundle = build_self_signed_hybrid_cert(&keyset, &secrets, gid, params).unwrap();
         (bundle, gid)
@@ -802,45 +799,39 @@ mod tests {
     fn tampered_delegation_sig_is_rejected() {
         let (bundle, gid) = build_default_bundle();
 
-        // BER OID encoding of `1.3.6.1.4.1.99999.1.1.5` with the
-        // ASN.1 OID tag + length prefix:
-        // `06 0b 2b 06 01 04 01 86 8d 1f 01 01 05`. We search for the
-        // 13-byte sequence in the cert DER — unambiguous, since
-        // 99999 only appears in our OID arc.
-        let needle: &[u8] = &[
-            0x06, 0x0b, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8d, 0x1f, 0x01, 0x01, 0x05,
-        ];
-        let mut tampered = bundle.cert.as_ref().to_vec();
-        let idx = tampered
-            .windows(needle.len())
-            .position(|w| w == needle)
-            .expect("delegation OID needle present in cert DER");
-
-        // After the OID + the X.509 outer OCTET STRING wrapper + our
-        // inner OCTET STRING tag (`04 82 LH LL`), the payload starts.
-        // Skip forward a generous amount and flip a byte that lies
-        // safely inside the ML-DSA-44 signature region (the largest
-        // portion of the delegation payload).
-        let tamper_at = idx + needle.len() + 64 + 1000;
-        assert!(
-            tamper_at < tampered.len(),
-            "tamper position outside cert bounds — needle search misaligned",
-        );
-        tampered[tamper_at] ^= 0xFF;
-        let tampered_cert = CertificateDer::from(tampered);
-
+        use der::{Decode as _, Encode as _};
+        let mut cert = Certificate::from_der(bundle.cert.as_ref()).unwrap();
+        let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+        let extension = extensions
+            .iter_mut()
+            .find(|value| value.extn_id == OID_PRUDENT_TLS_EXT_KEY_DELEGATION)
+            .unwrap();
+        let octets = der::asn1::OctetStringRef::from_der(extension.extn_value.as_bytes()).unwrap();
+        let mut envelope = TlsKeyDelegation::decode_envelope(octets.as_bytes()).unwrap();
+        envelope.signature.mldsa[0] ^= 1;
+        let encoded = envelope.encode().unwrap();
+        extension.extn_value = der::asn1::OctetString::new(
+            der::asn1::OctetStringRef::new(&encoded)
+                .unwrap()
+                .to_der()
+                .unwrap(),
+        )
+        .unwrap();
+        // An owner of the delegated TLS key can re-sign the outer certificate,
+        // but cannot repair a broken long-term identity signature.
+        let key = ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&[0x33; 32].into());
+        cert.signature =
+            der::asn1::BitString::from_bytes(&prudent_core::crypto::primitives::sign_mldsa44(
+                &key,
+                &cert.tbs_certificate.to_der().unwrap(),
+            ))
+            .unwrap();
+        let encoded = CertificateDer::from(cert.to_der().unwrap());
         let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
-        let result = verifier.verify_server_cert(
-            &tampered_cert,
-            &[],
-            &dummy_server_name(),
-            &[],
-            dummy_unix_time(),
-        );
-        assert!(
-            result.is_err(),
-            "tampering inside the hybrid delegation signature must break verify",
-        );
+        assert!(matches!(
+            verifier.verify_server_cert_inner(&encoded, dummy_unix_time().as_secs()),
+            Err(VerifyRejection::Delegation(_))
+        ));
     }
 
     /// L7: cert DER over the cap is rejected before any parse.
@@ -893,31 +884,275 @@ mod tests {
         );
     }
 
-    /// Cert at exactly `not_after` is still valid (`now == not_after`
-    /// is NOT expired — X.509 validity is inclusive on both bounds).
+    /// The private profile uses the same half-open interval as its delegation.
     #[test]
-    fn cert_at_exact_not_after_is_valid() {
+    fn cert_at_exact_not_after_is_rejected() {
         let (bundle, gid) = build_default_bundle();
         let not_after: u64 = 1_900_000_000 + 365 * 24 * 60 * 60;
         let at_expiry = UnixTime::since_unix_epoch(std::time::Duration::from_secs(not_after));
         let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
-        verifier
-            .verify_server_cert(&bundle.cert, &[], &dummy_server_name(), &[], at_expiry)
-            .expect("cert at exact not_after boundary must still be valid");
+        assert!(matches!(
+            verifier.verify_server_cert_inner(&bundle.cert, at_expiry.as_secs()),
+            Err(VerifyRejection::CertExpired { .. })
+        ));
     }
 
-    /// Sanity: `supported_verify_schemes` includes ED25519 on both
+    /// The standard ML-DSA-44 live proof is mandatory on both
     /// the `ServerCertVerifier` and `ClientCertVerifier` impls
     /// (3-D.3a.2.5: mTLS — both directions implemented).
     #[test]
-    fn supported_verify_schemes_includes_ed25519() {
+    fn supported_verify_schemes_are_only_mldsa44() {
         let gid = NetworkGid::new([0u8; 5]);
         let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
         let server_schemes =
             <HybridCertVerifier as ServerCertVerifier>::supported_verify_schemes(&verifier);
-        assert!(server_schemes.contains(&SignatureScheme::ED25519));
+        assert_eq!(server_schemes, vec![SignatureScheme::ML_DSA_44]);
         let client_schemes =
             <HybridCertVerifier as ClientCertVerifier>::supported_verify_schemes(&verifier);
-        assert!(client_schemes.contains(&SignatureScheme::ED25519));
+        assert_eq!(client_schemes, vec![SignatureScheme::ML_DSA_44]);
+    }
+
+    fn mutated_certificate(
+        mutate: impl FnOnce(&mut Certificate),
+    ) -> (CertificateDer<'static>, NetworkGid) {
+        let (bundle, gid) = build_default_bundle();
+        let mut cert = parse_certificate(&bundle.cert).unwrap();
+        mutate(&mut cert);
+        // Repair only the ordinary self-signature: this models a TLS-key owner,
+        // without granting the ability to repair the hybrid identity delegation.
+        let key = ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&[0x33; 32].into());
+        cert.signature =
+            der::asn1::BitString::from_bytes(&prudent_core::crypto::primitives::sign_mldsa44(
+                &key,
+                &cert.tbs_certificate.to_der().unwrap(),
+            ))
+            .unwrap();
+        (CertificateDer::from(cert.to_der().unwrap()), gid)
+    }
+
+    fn rejected(cert: &CertificateDer<'_>, gid: NetworkGid) -> VerifyRejection {
+        HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen)
+            .verify_server_cert_inner(cert, dummy_unix_time().as_secs())
+            .unwrap_err()
+    }
+
+    #[test]
+    fn validity_start_is_inclusive_and_future_start_is_rejected() {
+        let (bundle, gid) = build_default_bundle();
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
+        verifier
+            .verify_server_cert_inner(&bundle.cert, 1_900_000_000)
+            .unwrap();
+        assert!(matches!(
+            verifier.verify_server_cert_inner(&bundle.cert, 1_899_999_999),
+            Err(VerifyRejection::CertNotYetValid { .. })
+        ));
+    }
+
+    #[test]
+    fn delegated_tls_key_cannot_extend_its_authorized_validity() {
+        let (cert, gid) = mutated_certificate(|cert| {
+            cert.tbs_certificate.validity.not_after = x509_cert::time::Time::try_from(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000),
+            )
+            .unwrap();
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::Delegation(_)
+        ));
+    }
+
+    #[test]
+    fn both_identity_signature_legs_are_required_even_with_valid_outer_signature() {
+        use der::Decode as _;
+        for classical_leg in [true, false] {
+            let (cert, gid) = mutated_certificate(|cert| {
+                let ext = cert
+                    .tbs_certificate
+                    .extensions
+                    .as_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|ext| ext.extn_id == OID_PRUDENT_TLS_EXT_KEY_DELEGATION)
+                    .unwrap();
+                let octets =
+                    der::asn1::OctetStringRef::from_der(ext.extn_value.as_bytes()).unwrap();
+                let mut envelope = TlsKeyDelegation::decode_envelope(octets.as_bytes()).unwrap();
+                if classical_leg {
+                    envelope.signature.ed25519[0] ^= 1;
+                } else {
+                    envelope.signature.mldsa[0] ^= 1;
+                }
+                ext.extn_value = der::asn1::OctetString::new(
+                    der::asn1::OctetStringRef::new(&envelope.encode().unwrap())
+                        .unwrap()
+                        .to_der()
+                        .unwrap(),
+                )
+                .unwrap();
+            });
+            assert!(
+                matches!(rejected(&cert, gid), VerifyRejection::Delegation(_)),
+                "classical leg {classical_leg}"
+            );
+        }
+    }
+
+    #[test]
+    fn outer_mldsa_self_signature_is_verified_independently() {
+        let (bundle, gid) = build_default_bundle();
+        let mut cert = parse_certificate(&bundle.cert).unwrap();
+        let mut signature = cert.signature.as_bytes().unwrap().to_vec();
+        signature[0] ^= 1;
+        cert.signature = der::asn1::BitString::from_bytes(&signature).unwrap();
+        assert!(matches!(
+            rejected(&CertificateDer::from(cert.to_der().unwrap()), gid),
+            VerifyRejection::SelfSignature(_)
+        ));
+    }
+
+    #[test]
+    fn spki_and_certificate_signature_identifiers_require_absent_parameters() {
+        let (cert, gid) = mutated_certificate(|cert| {
+            cert.tbs_certificate
+                .subject_public_key_info
+                .algorithm
+                .parameters = Some(der::asn1::Any::null());
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::InvalidTlsSpki { .. }
+        ));
+        let (cert, gid) = mutated_certificate(|cert| {
+            cert.signature_algorithm.parameters = Some(der::asn1::Any::null());
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::CertificateProfile("self-signature algorithm")
+        ));
+    }
+
+    #[test]
+    fn duplicate_critical_and_excessive_extensions_are_rejected() {
+        let (cert, gid) = mutated_certificate(|cert| {
+            let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+            extensions.push(extensions[0].clone());
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::DuplicateExtension { .. }
+        ));
+        let (cert, gid) = mutated_certificate(|cert| {
+            cert.tbs_certificate.extensions.as_mut().unwrap()[0].critical = true;
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::CertificateProfile(
+                "critical extensions unsupported in private profile"
+            )
+        ));
+        let (cert, gid) = mutated_certificate(|cert| {
+            let extensions = cert.tbs_certificate.extensions.as_mut().unwrap();
+            while extensions.len() <= MAX_CERT_EXTENSIONS {
+                extensions.push(extensions[0].clone());
+            }
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::ExtensionCount { .. }
+        ));
+    }
+
+    #[test]
+    fn san_is_required_unique_bounded_and_bound_to_l15() {
+        let san_oid = der::oid::ObjectIdentifier::new_unwrap("2.5.29.17");
+        let (cert, gid) = mutated_certificate(|cert| {
+            cert.tbs_certificate
+                .extensions
+                .as_mut()
+                .unwrap()
+                .retain(|ext| ext.extn_id != san_oid);
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::CertificateProfile("missing SAN")
+        ));
+        let (cert, gid) = mutated_certificate(|cert| {
+            let ext = cert
+                .tbs_certificate
+                .extensions
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ext| ext.extn_id == san_oid)
+                .unwrap();
+            let mut value = ext.extn_value.as_bytes().to_vec();
+            *value.last_mut().unwrap() ^= 1;
+            ext.extn_value = der::asn1::OctetString::new(value).unwrap();
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::CertificateProfile("single L15 IPv6 SAN")
+        ));
+        let (cert, gid) = mutated_certificate(|cert| {
+            let ext = cert
+                .tbs_certificate
+                .extensions
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ext| ext.extn_id == san_oid)
+                .unwrap();
+            ext.extn_value = der::asn1::OctetString::new(vec![0; MAX_SAN_BYTES + 1]).unwrap();
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::CertificateProfile("SAN budget")
+        ));
+    }
+
+    #[test]
+    fn delegation_extension_budget_is_checked_before_cbor_decode() {
+        let (cert, gid) = mutated_certificate(|cert| {
+            let ext = cert
+                .tbs_certificate
+                .extensions
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|ext| ext.extn_id == OID_PRUDENT_TLS_EXT_KEY_DELEGATION)
+                .unwrap();
+            ext.extn_value = der::asn1::OctetString::new(
+                der::asn1::OctetStringRef::new(&vec![0; MAX_TLS_DELEGATION_ENVELOPE_BYTES + 1])
+                    .unwrap()
+                    .to_der()
+                    .unwrap(),
+            )
+            .unwrap();
+        });
+        assert!(matches!(
+            rejected(&cert, gid),
+            VerifyRejection::ExtensionTooLarge { .. }
+        ));
+    }
+
+    #[test]
+    fn both_public_verifiers_reject_intermediate_chains() {
+        let (bundle, gid) = build_default_bundle();
+        let verifier = HybridCertVerifier::with_owned_mode(gid, TrustMode::TofuOpen);
+        let intermediates = [bundle.cert.clone()];
+        assert!(verifier
+            .verify_server_cert(
+                &bundle.cert,
+                &intermediates,
+                &dummy_server_name(),
+                &[],
+                dummy_unix_time()
+            )
+            .is_err());
+        assert!(verifier
+            .verify_client_cert(&bundle.cert, &intermediates, dummy_unix_time())
+            .is_err());
     }
 }

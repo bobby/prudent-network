@@ -413,15 +413,16 @@ async fn federation_routing_parity_core_vs_data_plane() {
     // irrelevant — the table only asks `get_by_ipv6(..).is_some()`).
     let (keyset, secrets) = derive_keyset_from_seed([0x42; 32]);
     let now: u64 = 1_900_000_000;
-    let params = HybridCertParams {
-        not_before_unix_secs: now,
+    let params = || HybridCertParams {
+        not_before_unix_secs: 1_600_000_000,
         not_after_unix_secs: now + 365 * 24 * 60 * 60,
         serial_number: [0x77; 20],
-        tls_ed25519_seed: [0x33; 32],
+        tls_mldsa_seed: [0x33; 32],
     };
     let server_bundle =
-        build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params.clone()).unwrap();
-    let client_bundle = build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params).unwrap();
+        build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params()).unwrap();
+    let client_bundle =
+        build_self_signed_hybrid_cert(&keyset, &secrets, TEST_GID, params()).unwrap();
     let metrics = MeshMetrics::arc();
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let server = PeerEndpoint::bind(

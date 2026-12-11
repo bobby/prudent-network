@@ -170,9 +170,9 @@ The purpose registry is closed:
 | L2 group epoch | `l2-group-epoch` |
 | L2 pairwise initiation | `l2-pairwise-init` |
 | L2 pairwise response | `l2-pairwise-response` |
-| TLS key delegation (ADR-0108 contract) | `tls-key-delegation` |
+| TLS key delegation (ADR-0108/0109) | `tls-key-delegation` |
 
-**TLS delegation contract (ADR-0108).** The successor certificate profile uses
+**TLS delegation and live authentication (ADR-0108/0109).** The certificate profile uses
 the bounded map in `spec/cddl/tls/key-delegation.cddl`, signed with both identity
 signing keys in standard `COSE_Sign` under this purpose. It binds the dedicated
 ML-DSA-44 TLS public key, fixed TLS scheme `0x0904`, full four-key thumbprint,
@@ -180,13 +180,15 @@ network GID, derived IPv6 address and both validity endpoints. Receive caps are
 2048 payload bytes and 5120 encoded-envelope bytes. Every binding comes from
 the verifier's expected certificate and local network context. The nonempty
 interval is half-open and timestamps fit X.509's four-digit calendar range.
-The contract and fixtures precede its runtime adoption: the current runtime
-still uses ADR-0050's delegated Ed25519 live proof. Do not claim active PQ
-authentication from this contract's existence. The following runtime migration
-must require standard ML-DSA CertificateVerify in both directions, retain
-hybrid-only KEX, disable resumption/0-RTT for this profile and purge the old raw
-delegation and Ed25519 TLS-key path. ML-DSA live authentication is not a
-dual-signature live hedge; #65/#77 review and #79 per-consumer profiles stay open.
+The runtime requires standard mutual ML-DSA-44 CertificateVerify with no
+classical fallback, TLS 1.3 and X25519MLKEM768-only key exchange. Client resumption,
+server storage/tickets and early data in both directions are disabled. Each new
+connection proves possession of the dedicated TLS key. The old raw delegation
+and Ed25519 TLS-key path are removed; their raw tag is retired, not reused.
+ML-DSA live authentication is not a dual-signature live hedge: failure of ML-DSA
+can defeat that proof despite the Ed25519 identity-delegation leg. Independent
+#65/#77 review and #79 per-consumer profiles remain required. This transport
+profile does not establish application E2E or continuous session authorization.
 
 The normative wire shapes live in `spec/cddl/core/cose.cddl`. This is a Prudent
 credential/application profile carried in standard COSE, not a claim of general

@@ -12,6 +12,14 @@ and every crate must build green under `--no-default-features` (L22).
 
 ## 0. December 2026 security amendment
 
+ADR-0109 pins rcgen 0.14.12 (MSRV 1.88, within the project's 1.89 floor) for
+its public signing-key adapter and standard ML-DSA-44 certificate algorithm.
+The builder uses the existing deterministic pure ML-DSA signer; the existing
+rustls/aws-lc provider performs live proofs. Enable zeroize and omit unused PEM
+support. Optional parser dependencies recorded by Cargo.lock are not used by
+Prudent's certificate verifier, which still uses the strict bounded x509-cert
+path. Dependency, license and all feature-lane checks apply to the new closure.
+
 ADR-0089 removes the unused `did-web` dependency and its old HTTP/TLS + SSI
 closure. Prudent's current resolver uses `reqwest` directly. The unused workspace
 `sigstore` v1 pin is also removed; RFC 6962 composition crates remain. No resolver
@@ -251,7 +259,7 @@ libcrux-ml-dsa    = { version = "=0.0.13", default-features = false, features = 
 libcrux-ml-kem    = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
 rustls            = { version = "0.23.46", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
-rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
+rcgen             = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "zeroize"] }
 x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
 tokio             = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 reqwest           = { version = "0.13", default-features = false, features = ["rustls", "stream"] }

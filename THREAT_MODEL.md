@@ -102,7 +102,7 @@ authentication remain blocked by the linked milestone work.
 | A3 | Compromised Disaster officer (single) | Holds one officer's Ed25519 key | **Yes** — N-of-M quorum (default 4-of-7) |
 | A4 | Compromised Site root | Holds Site's hybrid signing key | **Incomplete detection/withdrawal** — fix credential commitments and chain revocation (#66, #67); attestation alone cannot protect against key substitution |
 | A5 | Sybil attacker | Generates unlimited identities cheaply | **Conditional** — defended under admission integration; *not* defended under TOFU mode |
-| A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Path-dependent** — hybrid KEX protects passive collection under its assumptions; live TLS authentication retains a classical delegated key (#65), and classical control paths need review (#79) |
+| A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Path-dependent** — hybrid KEX protects passive collection under its assumptions; mesh live TLS authentication requires ML-DSA-44 with hybrid identity delegation (ADR-0108/0109); its live proof depends on ML-DSA, independent review remains #65/#77, and other consumer/control paths need review (#79) |
 | A7 | Global Passive Adversary | Sees all traffic everywhere | **No** — out of scope per Anonymity Trilemma |
 | A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Incomplete** — per-link revocation/transparency and explicit transitivity policy are required (#67, #80) |
 | A9 | Disaster-quorum compromise | ≥N of M officers under partition | **Operational** — geographic distribution, hardware tokens, dual control |
@@ -118,7 +118,7 @@ Stated explicitly so future ADRs can revisit them.
 - **The verifier's clock is monotonic and within Roughtime bounds.** Verifiers without a Roughtime source MUST treat all `valid_until` checks as `unknown` and reject by default.
 - **HTTPS to a `did:web` URL authenticates the Site DID Document.** Compromise of the Site's TLS certificate is equivalent to compromise of the Site's HTTPS identity provider; v2's `did:plc`-style rotation log mitigates this.
 - **The pubkey thumbprint hash function (SHA-256) is preimage- and collision-resistant.** Quantum adversaries reduce this via Grover to ~2¹²⁸ work for preimage and BHT to ~2⁸⁵ for collision; both remain out of reach under the v1 horizon.
-- **ML-KEM-768 and ML-DSA-44/65 are IND-CCA2 / EUF-CMA secure** per FIPS 203 / 204 and the security reductions cited therein. Hybrid composition with X25519 / Ed25519 is secure as long as **either** half remains unbroken.
+- **ML-KEM-768 and ML-DSA-44/65 are IND-CCA2 / EUF-CMA secure** per FIPS 203 / 204 and the security reductions cited therein. The hybrid KEX and two-signature identity construction retain their respective either-component security assumptions. The dedicated ML-DSA TLS live proof has only the ML-DSA authentication assumption; an Ed25519 delegation leg does not hedge a broken live proof.
 - **The federation transparency log is publicly auditable.** Any party can fetch the log, verify Signed Tree Heads, and detect mis-issuance retroactively.
 - **The dCBOR profile is canonical and decoder-permissive parsing is rejected at the type level** (lesson L2). Any decoder that accepts non-canonical encodings invalidates the signature-binding argument.
 
@@ -194,7 +194,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 |--------|-----------|------|
 | 0-RTT replay | RFC 9001 anti-replay semantics; application-layer idempotency required for 0-RTT data | MESH_ROUTING §4 |
 | Hybrid KEX downgrade | TLS allocation `0x11EC` (X25519MLKEM768) is the *only* accepted group; classical-only groups rejected | PROTOCOLS §3.2, MESH_ROUTING §4.1 |
-| Hybrid identity/control signature downgrade | COSE verification requires both Ed25519 + ML-DSA-44 legs (L4). The current separate TLS live proof is delegated Ed25519, not active PQ authentication (#65). ADR-0108's COSE successor contract does not upgrade a connection until the following runtime migration adopts standard ML-DSA live proofs. | PROTOCOLS §3.1, MESH_ROUTING §4.1 |
+| Hybrid identity/control signature downgrade | COSE verification requires both Ed25519 + ML-DSA-44 legs (L4). The separate standard TLS live proof requires ML-DSA-44 in both directions, no classical fallback/resumption/0-RTT (ADR-0108/0109). It depends on ML-DSA, rather than a dual-signature live hedge; #65/#77 review remains required. | PROTOCOLS §3.1, MESH_ROUTING §4.1 |
 | Connection migration spoofing | QUIC path validation per RFC 9000 §8 | MESH_ROUTING §4.2 |
 | Self-signed cert / address binding bypass | Subject CN MUST equal the IPv6 address derived from the cert's hybrid public key per MESH_ROUTING §2.1 | MESH_ROUTING §4.1 |
 

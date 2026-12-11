@@ -80,6 +80,8 @@ pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 /// "io error" wrapper (L11).
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    #[error("TLS key/serial entropy failed: {0}")]
+    TlsEntropy(getrandom::Error),
     #[error("startup I/O worker failed: {0}")]
     BlockingStartup(&'static str),
     #[cfg(feature = "admission-trust")]
@@ -941,15 +943,21 @@ fn build_cert_params() -> Result<HybridCertParams, DaemonError> {
     let one_year_secs = 365 * 24 * 60 * 60;
 
     let mut serial = [0u8; 20];
-    getrandom::fill(&mut serial).expect("kernel RNG must not fail");
-    let mut tls_seed = [0u8; 32];
-    getrandom::fill(&mut tls_seed).expect("kernel RNG must not fail");
+    getrandom::fill(&mut serial).map_err(DaemonError::TlsEntropy)?;
+    serial[0] &= 0x7F;
+    if serial.iter().all(|byte| *byte == 0) {
+        serial[19] = 1;
+    }
+    let mut tls_seed = zeroize::Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *tls_seed).map_err(DaemonError::TlsEntropy)?;
 
     Ok(HybridCertParams {
         not_before_unix_secs: now_secs,
-        not_after_unix_secs: now_secs + one_year_secs,
+        not_after_unix_secs: now_secs
+            .checked_add(one_year_secs)
+            .ok_or(crate::tls::CertBuildError::InvalidTimestamp)?,
         serial_number: serial,
-        tls_ed25519_seed: tls_seed,
+        tls_mldsa_seed: *tls_seed,
     })
 }
 

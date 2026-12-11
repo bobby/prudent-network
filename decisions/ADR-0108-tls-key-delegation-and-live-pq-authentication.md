@@ -1,12 +1,12 @@
 # ADR-0108 — Standard ML-DSA live TLS authentication and COSE key delegation
 
-**Status:** Accepted (staged implementation; runtime migration still required)
+**Status:** Accepted (runtime adopted in ADR-0109)
 **Date:** 2026-12-11
 **Related:** #65, #79, #62, #77, #81; ADR-0049, ADR-0050, ADR-0087, ADR-0090
 
 ## Problem
 
-The current certificate carries a hybrid signature delegating identity to an
+At the time of this decision, the certificate carried a hybrid signature delegating identity to an
 Ed25519 TLS key. Its live CertificateVerify is Ed25519 only. Possession of that
 delegated classical secret suffices for the connection even without a long-term
 ML-DSA secret. Hybrid key exchange does not repair that authentication boundary.
@@ -84,7 +84,7 @@ validity, reject duplicate binding extensions and preserve mutual authentication
    gates remain required; implementation tests cannot substitute for review.
 
 The CDDL and core parser ship before the runtime adopts the wire contract (L1).
-The old runtime remains explicitly identified until the second slice removes it;
+ADR-0109 implements the second slice and removes the old runtime;
 it is not a compatibility feature added by this decision.
 
 ## Sources checked 2026-12-11
