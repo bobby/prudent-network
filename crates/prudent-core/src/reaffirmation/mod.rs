@@ -5,9 +5,8 @@
 //!
 //! 1. [`ReAffirmRequest`] (member → site) — NOT signed. Carries the
 //!    member's timestamp + VC reference + the expected Site DID. The
-//!    request itself is unauthenticated; integrity comes from the
-//!    nonce echo + member signature in Message 3, which proves the
-//!    member who issued Message 1 also possesses the signing key.
+//!    request itself is unauthenticated; Message 3 proves possession of
+//!    the member signing key for the cached VC, not Message 1's origin.
 //!
 //! 2. [`ReAffirmChallenge`] (site → member) — Ed25519-signed
 //!    ([`crate::codec::cose_sign1::Ed25519Envelope`]). Carries a
@@ -19,7 +18,7 @@
 //! 3. [`ReAffirmProof`] (member → site) — plain 64-byte Ed25519
 //!    signature (NOT an envelope; size matters at QR scale per
 //!    `PROTOCOLS §3.1`). Member signs
-//!    `SHA-256(nonce ‖ site_timestamp ‖ vc_id ‖ site_did)` with the
+//!    the digest returned by [`proof_signing_input`] with the
 //!    member's Ed25519 signing key. Echoes `challenge_id`,
 //!    `nonce`, and `site_timestamp` so the server can match against
 //!    its in-memory challenge cache.
@@ -31,13 +30,13 @@
 //! # Replay protection (per §7.2)
 //!
 //! - **Member timestamp ±60s** of site's wall-clock — server-enforced.
-//! - **Challenge validity 5 minutes.** Server rejects Message 3 with
-//!   `now > valid_until`.
-//! - **Nonce uniqueness** — Bloom filter at the server with ~10× peak
-//!   issuance rate × 300 s capacity, 0.1% FPR. Rotated every 5 min.
-//! - **Challenge-ID single-use** — server in-memory cache.
-//! - **VC liveness** — server rejects if VC is revoked in active
-//!   status list.
+//! - **Challenge validity 5 minutes.** Accept only
+//!   `site_timestamp <= now < valid_until`.
+//! - **Nonce/ID uniqueness** — bounded exact store, including redeemed
+//!   records until expiry (ADR-0099).
+//! - **Challenge-ID single-use** — validate then atomically redeem.
+//! - **VC liveness** — current issuer checks only when its optional
+//!   source is configured; full issuance authorization remains #63.
 //!
 //! # L7 cap
 //!

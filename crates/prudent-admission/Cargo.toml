@@ -50,14 +50,14 @@ default = []
 # isolation.
 agent-nebula     = ["dep:serde-saphyr"]
 agent-yggdrasil  = []  # serde_json is already a regular dep; no extra wiring
-agent-meshcore   = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core", "dep:zeroize"]
+agent-meshcore   = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core"]
 agent-tor        = ["dep:base32"]
 # prudent-l2 shim control plane (ADR-0084). Reuses the MeshCore crypto
 # dep set (hybrid KEM + KEM-then-DEM + AEAD). `subtle` (constant-time
 # traffic-key comparison) is already a non-optional dep; the hybrid
 # X25519+ML-KEM-768 math lives in prudent-core's `crypto` feature, so
 # no direct x25519/ml-dsa dep is needed here.
-agent-l2-shim    = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core", "dep:zeroize"]
+agent-l2-shim    = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core"]
 
 [dependencies]
 # Algorithms + wire types + identity primitives — all the L4/L7/L11/L15
@@ -116,10 +116,10 @@ hkdf            = { workspace = true, optional = true }
 chacha20poly1305 = { workspace = true, optional = true }
 ml-kem          = { workspace = true, optional = true }
 rand_core       = { workspace = true, optional = true }
-# L10 zeroization of derived AEAD key + ML-KEM shared secret in the
-# MeshCore agent's `crypto::kem_then_dem_encrypt`. chacha20poly1305
+# L10 zeroization of RAC challenge secrets and derived AEAD key + ML-KEM
+# shared secret in the MeshCore agent's `crypto::kem_then_dem_encrypt`. chacha20poly1305
 # 0.10.1 doesn't expose a `zeroize` feature so the scrub is explicit.
-zeroize         = { workspace = true, optional = true }
+zeroize         = { workspace = true }
 # `base32` is the Tor v3 agent's encoding for `descriptor:x25519:` auth
 # files (RFC 4648 base32, uppercase, no padding). Gated under
 # `agent-tor`.

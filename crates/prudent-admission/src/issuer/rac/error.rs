@@ -9,6 +9,14 @@ use crate::verifier::status::StatusError;
 /// Top-level error returned by [`super::RacServer`] methods.
 #[derive(Debug, Error)]
 pub enum RacError {
+    #[error("challenge store rejected operation: {0}")]
+    ChallengeStore(#[from] super::store::ChallengeStoreError),
+    #[error("challenge changed or was redeemed during proof validation")]
+    ChallengeChanged,
+    #[error("clock precedes challenge issuance: now={now} < issued_at={issued_at}")]
+    ClockBeforeChallenge { now: u64, issued_at: u64 },
+    #[error("RAC flow deadline overflow")]
+    DeadlineOverflow,
     #[error("COSE signing rejected: {0}")]
     Cose(#[from] prudent_core::codec::cose_sign1::CoseSign1Error),
     // --- Message 1 (request) ----------------------------------------
@@ -68,15 +76,15 @@ pub enum RacError {
     #[error("no cached challenge for challenge_id")]
     ChallengeNotFound,
 
-    /// `now > challenge.valid_until`. The 5-minute redemption
+    /// `now >= challenge.valid_until`. The 5-minute redemption
     /// window elapsed before Message 3 arrived.
-    #[error("challenge expired: now={now} > valid_until={valid_until}")]
+    #[error("challenge expired: now={now} >= valid_until={valid_until}")]
     ChallengeExpired { now: u64, valid_until: u64 },
 
     /// The proof's `nonce_echo` didn't match the cached challenge's
     /// nonce. Either the member built the proof against a different
     /// challenge OR is replaying an old Message 3 against a re-issued
-    /// challenge (defended by the single-use `challenge_id` take on
+    /// challenge (defended by conditional single-use redemption in
     /// the cache — see [`Self::ChallengeNotFound`]).
     #[error("nonce echo mismatch")]
     NonceEchoMismatch,

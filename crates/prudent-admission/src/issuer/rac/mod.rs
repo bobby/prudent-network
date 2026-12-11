@@ -19,29 +19,23 @@
 //!
 //! - **Timestamp window:** Message 1 rejected if
 //!   `|now - member_timestamp| > 60s`.
-//! - **Challenge validity:** 5 minutes from issuance; Message 3
-//!   rejected past `valid_until`.
-//! - **Nonce bloom filter:** 5-min TTL, sized for ~10× peak issuance
-//!   rate at 0.1% FPR; rotated on a per-call basis (callers invoke
-//!   [`RacServer::tick_evict`] periodically to keep both the bloom
-//!   filter and the challenge cache fresh).
-//! - **Challenge-ID single-use:** the cache evicts on first lookup
-//!   via the [`ChallengeStore::take`] semantic.
+//! - **Challenge validity:** `site_timestamp <= now < valid_until`.
+//! - **Nonce/ID uniqueness:** bounded exact retained set, including redeemed
+//!   records until expiry; [`RacServer::tick_evict`] frees expired records.
+//! - **Challenge-ID single-use:** non-consuming lookup, full proof
+//!   validation, then atomic snapshot redemption (ADR-0099).
 //! - **VC liveness:** optional `StatusBucketProvider` injected at
 //!   construction; if present, Message 1 is rejected on revoked VCs.
 //!
-//! # Cross-Site RAC (`ADMISSION.md §7.3`) — supported
+//! # Remaining authorization gates (#63)
 //!
 //! Any Site holding a non-revoked X-Site TC chain to the member's
-//! home Site MAY issue RACs. The cryptographic protocol is identical:
-//! the server validates the member's signature against the Ed25519
-//! pubkey returned by the [`MemberKeyStore`] for that `vc_id`. The
-//! caller is responsible for populating the store with the member's
-//! key only after walking the X-Site TC chain to the home Site (the
-//! [`crate::verifier::chain::walk_chain`] surface). This
-//! separates "is this VC's home Site reachable / trusted?" (caller's
-//! concern) from "did the holder of this VC actually sign Message 3?"
-//! (the server's cryptographic concern).
+//! home Site MAY issue RACs per the specification. This low-level server
+//! does not yet validate complete membership evidence, expiry, current
+//! TC/Group authorization or proof-time freshness. A signature-only chain
+//! walk before registry insertion is insufficient. The optional status
+//! provider and separate member registry also remain pilot gates; bounded
+//! challenge handling alone does not make this issuer production-ready.
 
 pub mod error;
 pub mod server;
@@ -49,4 +43,7 @@ pub mod store;
 
 pub use error::RacError;
 pub use server::{IssuedRac, MemberKeyEntry, MemberKeyStore, NonceMaterial, RacServer};
-pub use store::{CachedChallenge, ChallengeStore, InMemoryChallengeStore, InMemoryMemberKeyStore};
+pub use store::{
+    CachedChallenge, ChallengeSnapshot, ChallengeStore, ChallengeStoreError,
+    InMemoryChallengeStore, InMemoryMemberKeyStore, MAX_RETAINED_CHALLENGES,
+};

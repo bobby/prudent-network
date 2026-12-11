@@ -22,8 +22,8 @@ use crate::crypto::primitives::ED25519_SIG_LEN;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReAffirmChallenge {
     /// 16 bytes of cryptographically-random nonce. Single-use per
-    /// challenge; the server's bloom filter tracks recently-issued
-    /// nonces to detect replay (`ADMISSION.md §7.2`).
+    /// challenge; the bounded exact store retains nonce/ID uniqueness
+    /// until expiry (`ADMISSION.md §7.2`, ADR-0099).
     pub nonce: [u8; 16],
     /// Server's wall-clock at challenge issuance (epoch ms).
     pub site_timestamp: u64,
@@ -31,8 +31,8 @@ pub struct ReAffirmChallenge {
     /// from Message 1.
     pub site_did: DidUri,
     /// `site_timestamp + DEFAULT_CHALLENGE_VALIDITY_MS` (5 min by
-    /// default). Member rejects challenges with `now > valid_until`;
-    /// server rejects Message 3 with the same check.
+    /// default). Proof acceptance requires
+    /// `site_timestamp <= now < valid_until`.
     pub valid_until: u64,
     /// UUIDv7 — server's in-memory cache marks this single-use to
     /// prevent the same challenge being redeemed twice.

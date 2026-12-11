@@ -1,7 +1,7 @@
 //! Re-Affirmation Message 3: `ReAffirmProof` (member → site).
 //!
 //! Carries the member's Ed25519 signature over
-//! `SHA-256(nonce ‖ site_timestamp_be ‖ vc_id ‖ site_did)`. NOT
+//! the digest returned by [`super::proof_signing_input`]. NOT
 //! wrapped in a COSE envelope — at QR scale every byte matters and
 //! the message is structurally tied to a specific challenge by the
 //! echoed `(challenge_id, nonce, site_timestamp)` triple.
@@ -10,7 +10,7 @@
 //!
 //! 1. Looking up `challenge_id` in its in-memory cache; absent or
 //!    already-redeemed → reject (replay).
-//! 2. Checking `now ≤ challenge.valid_until` (5-min window).
+//! 2. Checking `site_timestamp <= now < valid_until` (5-min window).
 //! 3. Confirming `nonce_echo == challenge.nonce` and
 //!    `site_timestamp_echo == challenge.site_timestamp` so the
 //!    member can't have built this proof against a different
@@ -19,6 +19,8 @@
 //!    `MemberKeyStore`; missing → reject.
 //! 5. Verifying `member_sig` against the SHA-256 input via the
 //!    member's pubkey.
+//! 6. Preparing the response, then atomically redeeming the original
+//!    challenge snapshot; only successful redemption releases the response.
 
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -48,7 +50,7 @@ pub struct ReAffirmProof {
     /// UUIDv7 of the VC being re-affirmed.
     pub vc_id: [u8; 16],
     /// 64-byte Ed25519 signature over
-    /// `SHA-256(nonce ‖ site_timestamp_be ‖ vc_id ‖ site_did)`.
+    /// the digest from [`super::proof_signing_input`].
     pub member_sig: [u8; ED25519_SIG_LEN],
 }
 
