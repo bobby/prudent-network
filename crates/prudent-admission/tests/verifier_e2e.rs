@@ -169,12 +169,9 @@ fn build_vc_with_id(
 }
 
 /// Build an X-Site TC chain link signed by `issuer` recognising
-/// `subject`'s keys for `caps`. Embeds a single-leaf transparency
-/// proof, same fixed-point trick as `build_vc` for self-consistency
-/// (though chain hops don't strictly need a valid Rekor proof at
-/// the chain-walk layer — the chain walker doesn't verify
-/// transparency proofs; the proof is preserved for credential-level
-/// chain audit, Phase 1D).
+/// `subject`'s keys for `caps`. The presentation helper refreshes its
+/// detached receipt against the same model checkpoint as the member VC.
+/// Each issuer has a separate TC status URL; the production engine checks it.
 fn build_chain_link(
     issuer: &Party,
     subject: &Party,
@@ -190,7 +187,7 @@ fn build_chain_link(
         recognised_capabilities: caps,
         valid_from,
         valid_until,
-        status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
+        status_list_ref: StatusListRef::new(chain_status_url(issuer), 0).unwrap(),
     };
     let payload = tc.encode_payload();
 
@@ -209,6 +206,13 @@ fn build_chain_link(
     ChainLink {
         envelope: content_log::logged(envelope, CosePurpose::XSiteTrust, &issuer.bytes, log_id()),
     }
+}
+
+fn chain_status_url(issuer: &Party) -> String {
+    format!(
+        "https://{}/tc-status/0.cbor",
+        issuer.did.as_str().strip_prefix("did:web:").unwrap()
+    )
 }
 
 /// One bucket at `url` whose bitstring marks each index in
@@ -337,6 +341,7 @@ fn accepts_happy_path_one_hop_chain() {
     );
     let status = Arc::new(InMemoryStatusProvider::new());
     status.insert(bucket_url, make_bucket(&chain_b, 128, &[]));
+    status.insert(chain_status_url(&root), make_bucket(&root, 128, &[]));
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root.did.clone(),
@@ -407,6 +412,8 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
     );
     let status = Arc::new(InMemoryStatusProvider::new());
     status.insert(bucket_url, make_bucket(&issuer_c, 128, &[]));
+    status.insert(chain_status_url(&root_a), make_bucket(&root_a, 128, &[]));
+    status.insert(chain_status_url(&site_b), make_bucket(&site_b, 128, &[]));
 
     // Hop 1: A→B with caps_ab. Hop 2: B→C with caps_bc ⊆ caps_ab.
     let l_ab = build_chain_link(&root_a, &site_b, caps_ab, VALID_FROM, VALID_UNTIL);

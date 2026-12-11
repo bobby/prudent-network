@@ -37,6 +37,11 @@ pub enum StatusError {
     /// transport failures.
     #[error("status bucket signature rejected: {0}")]
     SignatureRejected(String),
+
+    /// A correctly signed bucket from another configured issuer is not
+    /// revocation evidence for the credential being checked.
+    #[error("status bucket issuer mismatch: expected {expected}, got {actual}")]
+    IssuerMismatch { expected: DidUri, actual: DidUri },
 }
 
 /// Trait the verifier consumes to fetch + cache W3C BSL 2025 buckets.

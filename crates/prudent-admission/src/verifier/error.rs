@@ -161,6 +161,30 @@ pub enum VerifierError {
     #[error("X-Site TC chain hop {hop} outside temporal validity")]
     ChainTemporal { hop: usize },
 
+    /// Fetch/signature or issuer-binding failure for a particular trust link.
+    #[error("X-Site TC chain hop {hop} status rejected: {source}")]
+    ChainStatusFetch {
+        hop: usize,
+        #[source]
+        source: StatusError,
+    },
+
+    /// A trust link's status bit could not be safely read.
+    #[error("X-Site TC chain hop {hop} status bucket rejected: {source}")]
+    ChainStatusBucket {
+        hop: usize,
+        #[source]
+        source: StatusListBucketError,
+    },
+
+    /// Revocation of any link prevents fresh authorization through the chain.
+    #[error("X-Site TC chain hop {hop} revoked at {bucket_url}#{bucket_index}")]
+    ChainRevoked {
+        hop: usize,
+        bucket_url: String,
+        bucket_index: u32,
+    },
+
     // --- Step 9: capability check ----------------------------------
     /// The relying party demanded a capability the credential
     /// doesn't grant (neither directly nor via the X-Site TC chain

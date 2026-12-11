@@ -35,13 +35,11 @@
 //!
 //! # What this walker does NOT do
 //!
-//! - **No transparency-proof verification on each TC.** Each TC
-//!   embeds an `ContentInclusion`; verifying them is the caller's job
-//!   via the transparency client. Reason: the chain walker is sync /
-//!   deterministic; the inclusion-proof verifier needs the Rekor
-//!   client + cache, which are owned at the verifier-engine layer.
-//! - **No status-list check on each TC.** Same rationale —
-//!   `StatusBucketProvider` is at the engine layer.
+//! - **No admission decision.** Use [`super::Verifier::verify`] for
+//!   authorization. Its deterministic engine MUST check every TC's own
+//!   revocation status and issuer binding (ADR-0095), plus its detached
+//!   content-bound receipt against a fresh checkpoint (ADR-0091).
+//!   A successful signature-only walk cannot replace those checks.
 //! - **No chain discovery.** The caller presents the chain;
 //!   discovery (walking did:web service entries) is Phase 1B.
 
@@ -115,6 +113,9 @@ pub struct ChainOutcome {
 /// signed envelope payload — the walker does not trust any
 /// caller-supplied typed representation of a TC. See the binding-
 /// discipline note in the module docstring.
+///
+/// This result is not an admission authorization: use [`super::Verifier::verify`]
+/// to enforce per-link status and transparency as well.
 pub fn walk_chain(
     chain: &[ChainLink],
     trusted_roots: &[TrustedRoot],

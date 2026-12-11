@@ -295,7 +295,28 @@ X-Site TC contents:
 
 ### 5.2 Trust path resolution and chain discovery
 
-A member from Site C is recognised by Site A iff there is a published, non-revoked X-Site TC chain from A to C whose union of capability scopes includes the requested operation.
+A member from Site C is recognised by Site A only through a published,
+non-revoked X-Site TC chain from A to C, bounded by the intersection of the
+capability scopes at every link (L8), and the transitivity rule below.
+
+**Per-link revocation is mandatory.** After authenticating a candidate chain's
+signatures, issuer/key continuity, temporal validity and capability subsets,
+the production verifier MUST check every link's signed `status_list_ref`,
+including the first and final link. The returned status bucket MUST be
+authenticated by the status provider and its signed `issuer_did` MUST equal
+that link's authenticated issuer. Use the link's own URL and bit index;
+the member VC's status is a separate check. A set bit, missing or rejected
+bucket, malformed bitstring, or out-of-range index MUST prevent authorization.
+Apply the same issuer binding to the member VC's status bucket. Cached
+credentials and a successful signature-only chain walk do not bypass these
+checks. Every link also requires its own content-bound transparency validation
+under §3.4. Network refresh can precede this deterministic verification, but
+does not replace it.
+
+Implementation tracking: ADR-0095 adds per-link revocation and issuer binding.
+Status freshness/rollback (#80), transitivity authorization and effective
+existing-session removal (#67/#72) remain separate completion gates; this
+procedure is not evidence that those gates have already been met.
 
 **Chain discovery uses both push and pull, with verifier-side caching:**
 

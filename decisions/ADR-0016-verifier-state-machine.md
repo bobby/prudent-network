@@ -2,6 +2,8 @@
 
 **Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
 
+**Per-link status enforcement: Superseded by [ADR-0095](ADR-0095-federation-link-revocation.md).** The production engine must check every link's revocation and status-issuer binding; the signature-only walker is not an admission decision.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

@@ -1,0 +1,322 @@
+//! Per-link revocation through the production verifier and signed provider.
+//! Transitivity authorization and existing-session withdrawal remain #67 gates.
+
+#[path = "support/content.rs"]
+mod content_log;
+
+use std::{collections::HashMap, io::Write, sync::Arc};
+
+use flate2::{write::GzEncoder, Compression};
+use prudent_admission::{
+    transparency::{LogId, MemorySTHCache, STHCache},
+    verifier::{
+        ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider,
+        StatusError, TrustedRoot, Verifier, VerifierError, VerifierInput,
+    },
+};
+use prudent_core::{
+    capability::{Scope, ScopeSet},
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::{DidUri, MemberVC, StatusListRef, XSiteTC},
+    identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
+    status_list::{StatusListBucket, StatusListBucketError},
+    transparency::LoggedEnvelope44,
+};
+
+const NOW: u64 = 1_700_500_000_000;
+const LOG: LogId = LogId([0xA7; 32]);
+const LINK_URLS: [&str; 3] = [
+    "https://a.example/tc-status/0.cbor",
+    "https://b.example/tc-status/0.cbor",
+    "https://c.example/tc-status/0.cbor",
+];
+const MEMBER_URL: &str = "https://d.example/member-status/0.cbor";
+const LINK_BITS: [u32; 3] = [9, 17, 25];
+
+struct Party {
+    did: DidUri,
+    keys: KeySetBytes,
+    secret: SecretKeyBundle,
+}
+
+impl Party {
+    fn new(seed: u8, name: &str) -> Self {
+        let (keys, secret) = derive_keyset_from_seed([seed; 32]);
+        Self {
+            did: DidUri::new(format!("did:web:{name}.example")).unwrap(),
+            keys: KeySetBytes::from(&keys),
+            secret,
+        }
+    }
+
+    fn logged(&self, payload: Vec<u8>, purpose: CosePurpose) -> LoggedEnvelope44 {
+        let envelope =
+            HybridEnvelope44::sign(payload, purpose, &self.secret.ed25519, &self.secret.mldsa)
+                .unwrap();
+        content_log::logged(envelope, purpose, &self.keys, LOG)
+    }
+}
+
+fn bucket(issuer: &Party, size: u32, revoked: Option<u32>) -> StatusListBucket {
+    let mut bits = vec![0u8; (size as usize).div_ceil(8)];
+    if let Some(index) = revoked {
+        bits[index as usize / 8] |= 1 << (7 - index % 8);
+    }
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&bits).unwrap();
+    StatusListBucket {
+        bucket: 0,
+        issuer_did: issuer.did.clone(),
+        size,
+        frozen: false,
+        issued_at: NOW,
+        bitstring: gzip.finish().unwrap(),
+    }
+}
+
+struct World {
+    sites: [Party; 4],
+    raw: InMemoryRawStatusProvider,
+    provider: Arc<SignedStatusProvider<InMemoryRawStatusProvider>>,
+    verifier: Verifier,
+    cache: Arc<MemorySTHCache>,
+    member: LoggedEnvelope44,
+    chain: Vec<ChainLink>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self::with_link_urls(LINK_URLS)
+    }
+
+    fn with_link_urls(link_urls: [&str; 3]) -> Self {
+        let sites = [
+            Party::new(0x31, "a"),
+            Party::new(0x32, "b"),
+            Party::new(0x33, "c"),
+            Party::new(0x34, "d"),
+        ];
+        let member = Party::new(0x35, "member");
+        let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let vc = MemberVC {
+            vc_id: [0x11; 16],
+            issuer: sites[3].did.clone(),
+            subject_pubkey_thumbprint: member.keys.thumbprint().unwrap(),
+            subject_keys: member.keys,
+            capabilities: caps.clone(),
+            valid_from: NOW - 1_000,
+            valid_until: NOW + 86_400_000,
+            status_list_ref: StatusListRef::new(MEMBER_URL, 5).unwrap(),
+        };
+        let member = sites[3].logged(vc.encode_payload(), CosePurpose::MemberVc);
+        let chain = (0..3)
+            .map(|hop| {
+                let tc = XSiteTC {
+                    tc_id: [hop as u8 + 1; 16],
+                    issuer: sites[hop].did.clone(),
+                    subject: sites[hop + 1].did.clone(),
+                    subject_root_pubkeys: sites[hop + 1].keys.clone(),
+                    recognised_capabilities: caps.clone(),
+                    valid_from: NOW - 1_000,
+                    valid_until: NOW + 86_400_000,
+                    status_list_ref: StatusListRef::new(link_urls[hop], LINK_BITS[hop]).unwrap(),
+                };
+                ChainLink::new(sites[hop].logged(tc.encode_payload(), CosePurpose::XSiteTrust))
+            })
+            .collect();
+        let raw = InMemoryRawStatusProvider::new();
+        let keys: HashMap<_, _> = sites
+            .iter()
+            .map(|site| (site.did.clone(), site.secret.ed25519.verifying_key()))
+            .collect();
+        let provider = Arc::new(SignedStatusProvider::new(raw.clone(), keys));
+        let cache = Arc::new(MemorySTHCache::new());
+        let verifier = Verifier::new(
+            vec![TrustedRoot {
+                site: sites[0].did.clone(),
+                root_pubkeys: sites[0].keys.clone(),
+            }],
+            provider.clone(),
+            cache.clone(),
+            LOG,
+        );
+        let world = Self {
+            sites,
+            raw,
+            provider,
+            verifier,
+            cache,
+            member,
+            chain,
+        };
+        for (hop, url) in LINK_URLS.iter().enumerate() {
+            world.replace_bucket(url, bucket(&world.sites[hop], 32, None), hop);
+        }
+        world.replace_bucket(MEMBER_URL, bucket(&world.sites[3], 32, None), 3);
+        world
+    }
+
+    fn replace_bucket(&self, url: &str, bucket: StatusListBucket, signer: usize) {
+        let env = Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &self.sites[signer].secret.ed25519,
+        )
+        .unwrap();
+        self.raw.insert(url, env);
+    }
+
+    fn input(&self) -> VerifierInput {
+        let mut input = VerifierInput::new(
+            self.member.clone(),
+            Scope::admission("mesh.peer").unwrap(),
+            NOW,
+        );
+        input.chain = self.chain.clone();
+        content_log::refresh(&mut input, &self.cache, NOW / 1_000);
+        input
+    }
+
+    fn assert_accepted(&self) {
+        let accepted = self.verifier.verify(self.input()).unwrap();
+        assert_eq!(accepted.claim.issuer, self.sites[3].did);
+        assert!(accepted.claim.valid_until > NOW);
+    }
+}
+
+#[test]
+fn revoked_first_intermediate_or_tail_link_denies_an_unchanged_unexpired_member() {
+    for hop in 0..3 {
+        let world = World::new();
+        world.assert_accepted();
+        let original_member = world.member.encode().unwrap();
+        world.replace_bucket(
+            LINK_URLS[hop],
+            bucket(&world.sites[hop], 32, Some(LINK_BITS[hop])),
+            hop,
+        );
+        let error = world.verifier.verify(world.input()).unwrap_err();
+        assert!(matches!(error, VerifierError::ChainRevoked {
+            hop: actual_hop, bucket_url, bucket_index,
+        } if actual_hop == hop && bucket_url == LINK_URLS[hop] && bucket_index == LINK_BITS[hop]));
+        assert_eq!(world.member.encode().unwrap(), original_member);
+    }
+}
+
+#[test]
+fn every_link_requires_its_own_available_bucket() {
+    for (hop, url) in LINK_URLS.iter().enumerate() {
+        let world = World::new();
+        world.assert_accepted();
+        world.raw.remove(url);
+        assert!(matches!(world.verifier.verify(world.input()),
+            Err(VerifierError::ChainStatusFetch { hop: actual, source: StatusError::NotFound(_) })
+                if actual == hop));
+    }
+}
+
+#[test]
+fn a_foreign_correctly_signed_bucket_cannot_replace_any_links_status() {
+    for (hop, url) in LINK_URLS.iter().enumerate() {
+        let world = World::new();
+        world.assert_accepted();
+        world.replace_bucket(url, bucket(&world.sites[3], 32, None), 3);
+        // Signature validation succeeds; issuer/reference consumption must fail.
+        assert!(world.provider.fetch(url).is_ok());
+        assert!(matches!(world.verifier.verify(world.input()),
+            Err(VerifierError::ChainStatusFetch { hop: actual, source: StatusError::IssuerMismatch { expected, actual: foreign } })
+                if actual == hop && expected == world.sites[hop].did && foreign == world.sites[3].did));
+    }
+}
+
+#[test]
+fn rejected_status_signatures_stop_each_link() {
+    for (hop, url) in LINK_URLS.iter().enumerate() {
+        let world = World::new();
+        world.assert_accepted();
+        world.replace_bucket(url, bucket(&world.sites[hop], 32, None), 3);
+        assert!(matches!(world.verifier.verify(world.input()),
+            Err(VerifierError::ChainStatusFetch { hop: actual, source: StatusError::SignatureRejected(_) })
+                if actual == hop));
+    }
+}
+
+#[test]
+fn malformed_or_out_of_range_link_status_is_not_treated_as_active() {
+    for (hop, url) in LINK_URLS.iter().enumerate() {
+        for corrupt_gzip in [true, false] {
+            let world = World::new();
+            world.assert_accepted();
+            let mut replacement = bucket(&world.sites[hop], 8, None);
+            if corrupt_gzip {
+                replacement.bitstring = vec![0xFF];
+            }
+            world.replace_bucket(url, replacement, hop);
+            let error = world.verifier.verify(world.input()).unwrap_err();
+            if corrupt_gzip {
+                assert!(matches!(error, VerifierError::ChainStatusBucket {
+                    hop: actual, source: StatusListBucketError::GzipDecode(_),
+                } if actual == hop));
+            } else {
+                assert!(matches!(error, VerifierError::ChainStatusBucket {
+                    hop: actual, source: StatusListBucketError::IndexOutOfRange { index, size: 8 },
+                } if actual == hop && index == LINK_BITS[hop]));
+            }
+        }
+    }
+}
+
+#[test]
+fn sharing_the_member_status_url_cannot_bypass_link_issuer_binding() {
+    let world = World::with_link_urls([MEMBER_URL, LINK_URLS[1], LINK_URLS[2]]);
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::ChainStatusFetch {
+            hop: 0,
+            source: StatusError::IssuerMismatch { .. }
+        })
+    ));
+}
+
+#[test]
+fn sharing_a_prior_links_status_url_cannot_bypass_issuer_binding() {
+    let world = World::with_link_urls([LINK_URLS[0], LINK_URLS[0], LINK_URLS[2]]);
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::ChainStatusFetch {
+            hop: 1,
+            source: StatusError::IssuerMismatch { .. }
+        })
+    ));
+}
+
+#[test]
+fn a_foreign_signed_member_bucket_is_rejected_for_direct_and_chained_issuers() {
+    let world = World::new();
+    world.assert_accepted();
+    world.replace_bucket(MEMBER_URL, bucket(&world.sites[0], 32, None), 0);
+    assert!(world.provider.fetch(MEMBER_URL).is_ok());
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::StatusFetch(
+            StatusError::IssuerMismatch { .. }
+        ))
+    ));
+    let direct = Verifier::new(
+        vec![TrustedRoot {
+            site: world.sites[3].did.clone(),
+            root_pubkeys: world.sites[3].keys.clone(),
+        }],
+        world.provider.clone(),
+        world.cache.clone() as Arc<dyn STHCache>,
+        LOG,
+    );
+    let mut input = world.input();
+    input.chain.clear();
+    assert!(matches!(
+        direct.verify(input),
+        Err(VerifierError::StatusFetch(
+            StatusError::IssuerMismatch { .. }
+        ))
+    ));
+}

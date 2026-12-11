@@ -10,19 +10,20 @@
 //! caller's responsibility — typically pre-walked before `verify` is
 //! invoked, as in the 1A.5 wiremock surface.
 
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
-use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC};
+use prudent_core::credentials::{CapabilityDelta, DidUri, FederationGroup, MemberVC, XSiteTC};
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
 
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
-use super::status::StatusBucketProvider;
+use super::status::{StatusBucketProvider, StatusError};
 use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 
 /// Input to a single verification call.
@@ -202,13 +203,16 @@ impl Verifier {
     ///    hybrid signature against those keys. →
     ///    [`VerifierError::HybridVerify`] /
     ///    [`VerifierError::IssuerPubkeysUnauthenticated`].
-    /// 6. **Status bucket lookup.** Fetch the issuer's status bucket
-    ///    via the provider and check that
+    /// 6. **Status bucket lookup.** Fetch the issuer's status bucket,
+    ///    require the expected issuer, and check that
     ///    `claim.status_list_ref.bucket_index` is unset. →
     ///    [`VerifierError::StatusFetch`] /
     ///    [`VerifierError::StatusBucket`] /
     ///    [`VerifierError::Revoked`].
-    /// 7. **Rekor inclusion.** Verify the credential's
+    ///    Every authenticated chain link also requires its own status
+    ///    check; failures retain the hop in `ChainStatusFetch`,
+    ///    `ChainStatusBucket`, or `ChainRevoked` (ADR-0095).
+    /// 7. **Rekor inclusion.** Verify the credential's and every link's
     ///    detached content-bound receipt against the cached checkpoint for the pinned
     ///    log. → [`VerifierError::Rekor`] /
     ///    [`VerifierError::Proof`].
@@ -331,9 +335,7 @@ impl Verifier {
             })?;
 
         // Step 6: status bucket check.
-        let bucket = self
-            .status_provider
-            .fetch(&claim.status_list_ref.bucket_url)?;
+        let bucket = self.fetch_status_bucket(&claim.issuer, &claim.status_list_ref.bucket_url)?;
         let decompressed = bucket.decompress()?;
         if decompressed.is_revoked(claim.status_list_ref.bucket_index)? {
             return Err(VerifierError::Revoked {
@@ -352,24 +354,62 @@ impl Verifier {
         // The chain walk authenticates each hop's signing keys; every hop must
         // also carry a content-bound receipt under those exact keys.
         if chain_ceiling.is_some() {
+            // At most MAX_CHAIN_HOPS + 1 entries. Authenticate/decompress a
+            // shared URL once in this call, but bind its issuer at every use.
+            let mut statuses = HashMap::from([(
+                claim.status_list_ref.bucket_url.clone(),
+                (claim.issuer.clone(), decompressed),
+            )]);
+            let first = XSiteTC::decode_from_envelope(&input.chain[0].envelope.envelope)
+                .map_err(|source| VerifierError::ChainDecode { hop: 0, source })?;
             let mut keys = self
                 .trusted_roots
                 .iter()
-                .find(|root| {
-                    prudent_core::credentials::XSiteTC::decode_from_envelope(
-                        &input.chain[0].envelope.envelope,
-                    )
-                    .is_ok_and(|tc| tc.issuer == root.site)
-                })
+                .find(|root| first.issuer == root.site)
                 .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?
                 .root_pubkeys
                 .clone();
-            for link in &input.chain {
+            for (hop, link) in input.chain.iter().enumerate() {
+                let tc = XSiteTC::decode_from_envelope(&link.envelope.envelope)
+                    .map_err(|source| VerifierError::ChainDecode { hop, source })?;
+                // Signature/continuity/L8 were already verified by walk_chain.
+                // Every link's continued recognition is a separate status gate.
+                let (status_issuer, bucket) = match statuses
+                    .entry(tc.status_list_ref.bucket_url.clone())
+                {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let bucket = self
+                            .fetch_status_bucket(&tc.issuer, &tc.status_list_ref.bucket_url)
+                            .map_err(|source| VerifierError::ChainStatusFetch { hop, source })?;
+                        let issuer = bucket.issuer_did.clone();
+                        let bits = bucket
+                            .decompress()
+                            .map_err(|source| VerifierError::ChainStatusBucket { hop, source })?;
+                        entry.insert((issuer, bits))
+                    }
+                };
+                if *status_issuer != tc.issuer {
+                    return Err(VerifierError::ChainStatusFetch {
+                        hop,
+                        source: StatusError::IssuerMismatch {
+                            expected: tc.issuer.clone(),
+                            actual: status_issuer.clone(),
+                        },
+                    });
+                }
+                let revoked = bucket
+                    .is_revoked(tc.status_list_ref.bucket_index)
+                    .map_err(|source| VerifierError::ChainStatusBucket { hop, source })?;
+                if revoked {
+                    return Err(VerifierError::ChainRevoked {
+                        hop,
+                        bucket_url: tc.status_list_ref.bucket_url,
+                        bucket_index: tc.status_list_ref.bucket_index,
+                    });
+                }
                 self.verify_receipt(&link.envelope, CosePurpose::XSiteTrust, &keys, input.now_ms)?;
-                keys = prudent_core::credentials::XSiteTC::decode_from_envelope(
-                    &link.envelope.envelope,
-                )?
-                .subject_root_pubkeys;
+                keys = tc.subject_root_pubkeys;
             }
         }
 
@@ -441,6 +481,23 @@ impl Verifier {
             effective_capabilities: effective_caps,
             issuer,
         })
+    }
+
+    /// The provider authenticates the bucket; the consumer binds its issuer to
+    /// this credential. Freshness/rollback policy is separate work (#80).
+    fn fetch_status_bucket(
+        &self,
+        expected_issuer: &DidUri,
+        bucket_url: &str,
+    ) -> Result<prudent_core::status_list::StatusListBucket, StatusError> {
+        let bucket = self.status_provider.fetch(bucket_url)?;
+        if &bucket.issuer_did != expected_issuer {
+            return Err(StatusError::IssuerMismatch {
+                expected: expected_issuer.clone(),
+                actual: bucket.issuer_did,
+            });
+        }
+        Ok(bucket)
     }
 
     /// Check the private commitment and Merkle path against independently

@@ -152,10 +152,11 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
 | X-Site TC chain forgery | Each chain link is a separate signed VC; verifier validates at least one link via pull path from issuer's DID Doc | ADMISSION §5.2 |
-| Transitive trust abuse (A → B → C interpreted as A → C) | No transitive trust by default; explicit Federation Group Credential required | ADMISSION §5.2 |
-| Stale X-Site TC accepted post-revocation | Verifier cache TTL 24h nominal, 30 days under Disaster Mode | ADMISSION §5.2 |
+| Transitive trust abuse (A → B → C interpreted as A → C) | Required: no transitive trust by default; explicit Federation Group authorization. Enforcement remains a #67 blocker | ADMISSION §5.2 |
+| Revoked X-Site TC retained with an unexpired member VC | Production verifier checks every link's own status reference and issuer binding (ADR-0095); freshness/rollback and existing-session withdrawal remain #80/#67/#72 gates | ADMISSION §5.2 |
+| Foreign signed status bucket substituted for a credential's issuer | Consuming verifier matches the signed bucket issuer to the authenticated member/link issuer; provider still authenticates the bucket signature | ADMISSION §5.2 |
 | Cross-Site Re-Affirmation by hostile Site | Issuing Site is named in the RAC; downstream verifiers can audit and revoke | ADMISSION §7.3 |
-| Federation Group Credential overreach | FGC is itself a VC with normal validity + revocation; capability set is bounded explicitly | ADMISSION §5.2 |
+| Federation Group Credential overreach | Capability intersection is implemented; revocable group authorization and its missing status reference remain #67 work | ADMISSION §5.2 |
 
 ### 4.4 Disaster Mode
 
