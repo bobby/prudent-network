@@ -10,6 +10,9 @@
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
+use super::known_status::{
+    KnownStatusCeiling, KnownStatusRef, KnownStatusReferences, MAX_KNOWN_STATUS_REFERENCES,
+};
 use super::status_history::{StatusHistory, StatusHistoryError};
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
@@ -43,6 +46,12 @@ pub enum StatusRollback {
 /// signed-provider stack.
 #[derive(Debug, Error)]
 pub enum StatusError {
+    #[error("known-status reference count {0} must be in 1..={MAX_KNOWN_STATUS_REFERENCES}")]
+    KnownReferenceCount(usize),
+    #[error("retained status observation missing for {0:?}")]
+    MissingObservation(KnownStatusRef),
+    #[error("locally known revocation for {0:?}")]
+    KnownRevoked(KnownStatusRef),
     #[error("status history rejected: {0}")]
     History(#[from] StatusHistoryError),
     #[error("status bucket rejected: {0}")]
@@ -114,6 +123,9 @@ pub enum StatusError {
 /// must preserve monotonic observations too; the typed in-memory fixture provider
 /// does not supply authentication or history. Whole-store restore anchoring remains
 /// #80. `now_ms` is the caller's assertion of current time, not a time attestation.
+/// `check_known` is separately mandatory: read one coherent local snapshot,
+/// reject known revoked bits/missing state, and return an expiry ceiling without
+/// contacting a source. It never renews the original authentication (ADR-0106).
 pub trait StatusBucketProvider: Send + Sync {
     /// Resolve the expected issuer and complete reference at current caller time.
     /// Authenticate, bind, check signed freshness and reject rollback before
@@ -124,6 +136,15 @@ pub trait StatusBucketProvider: Send + Sync {
         reference: &StatusListRef,
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError>;
+
+    /// Read only retained local state in one snapshot; never fetch remotely.
+    /// Reject known revocations and missing/untrusted state. Return the earliest
+    /// retained expiry as an additional ceiling, not renewed positive authority.
+    fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        now_ms: u64,
+    ) -> Result<KnownStatusCeiling, StatusError>;
 }
 
 /// Per-operation evidence only. The verifier bounds credential/link/Group counts;
@@ -133,6 +154,7 @@ pub(crate) struct StatusChecks<'a> {
     buckets: HashMap<String, (DidUri, u32, DecompressedBucket)>,
     time: DecisionTime,
     valid_until: u64,
+    known_refs: Vec<KnownStatusRef>,
 }
 
 pub(crate) enum StatusCheckError {
@@ -148,11 +170,16 @@ impl<'a> StatusChecks<'a> {
             buckets: HashMap::new(),
             time,
             valid_until: u64::MAX,
+            known_refs: Vec::new(),
         }
     }
 
     pub(crate) fn valid_until(&self) -> u64 {
         self.valid_until
+    }
+
+    pub(crate) fn into_known_references(self) -> Result<KnownStatusReferences, StatusError> {
+        KnownStatusReferences::new(self.known_refs)
     }
 
     /// Query the selected bit after issuer/number binding.
@@ -161,9 +188,22 @@ impl<'a> StatusChecks<'a> {
         issuer: &DidUri,
         reference: &StatusListRef,
     ) -> Result<bool, StatusCheckError> {
-        self.bucket(issuer, reference)?
+        let revoked = self
+            .bucket(issuer, reference)?
             .is_revoked(reference.bucket_index)
-            .map_err(StatusCheckError::Bucket)
+            .map_err(StatusCheckError::Bucket)?;
+        if !revoked {
+            if self.known_refs.len() >= MAX_KNOWN_STATUS_REFERENCES {
+                return Err(StatusCheckError::Fetch(StatusError::KnownReferenceCount(
+                    self.known_refs.len() + 1,
+                )));
+            }
+            self.known_refs.push(KnownStatusRef {
+                issuer: issuer.clone(),
+                reference: reference.clone(),
+            });
+        }
+        Ok(revoked)
     }
 
     /// Authenticate/inflate once per URL, bind the issuer at every use, then
@@ -270,6 +310,35 @@ impl InMemoryStatusProvider {
 }
 
 impl StatusBucketProvider for InMemoryStatusProvider {
+    fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        _now_ms: u64,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        // Explicit unauthenticated fixture policy, never a disk/source fallback.
+        let guard = self
+            .buckets
+            .lock()
+            .map_err(|_| StatusError::HistoryUnavailable)?;
+        let mut inflated = HashMap::new();
+        let mut deadline = u64::MAX;
+        for query in references.as_slice() {
+            let bucket = guard
+                .get(&query.reference.bucket_url)
+                .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
+            bind_bucket(bucket, &query.issuer, &query.reference)?;
+            let bits = match inflated.entry(&query.reference.bucket_url) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(bucket.decompress()?),
+            };
+            if bits.is_revoked(query.reference.bucket_index)? {
+                return Err(StatusError::KnownRevoked(query.clone()));
+            }
+            deadline = deadline.min(bucket.valid_until);
+        }
+        Ok(KnownStatusCeiling::new(deadline))
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,
@@ -371,6 +440,14 @@ impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
 }
 
 impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R> {
+    fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        now_ms: u64,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        self.history.check_known(references, now_ms)
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,

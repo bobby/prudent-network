@@ -65,6 +65,14 @@ pub struct Source {
     pub fail: AtomicBool,
 }
 impl StatusBucketProvider for Source {
+    fn check_known(
+        &self,
+        references: &prudent_admission::verifier::KnownStatusReferences,
+        now: u64,
+    ) -> Result<prudent_admission::verifier::KnownStatusCeiling, StatusError> {
+        self.signed.check_known(references, now)
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,

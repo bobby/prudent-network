@@ -1,5 +1,6 @@
 //! Explicit status history and authenticated observation transactions (ADR-0102).
 //! Memory is caller-selected; persistent stores are initialized separately.
+use super::known_status::{KnownStatusCeiling, KnownStatusRef, KnownStatusReferences};
 use super::status::{
     bind_bucket, StatusError, StatusRollback, MAX_STATUS_HISTORY_BYTES, MAX_TRACKED_STATUS_BUCKETS,
 };
@@ -162,6 +163,48 @@ impl StatusHistory {
         self.0.pins.len()
     }
 
+    /// Read retained facts only. The returned expiry can tighten original
+    /// authority but cannot renew it; callers must check live time afterwards.
+    pub fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        now: u64,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        match &self.0.backend {
+            Backend::Memory(lock) => {
+                let memory = lock.lock().map_err(|_| StatusError::HistoryUnavailable)?;
+                if now < memory.meta.time_floor {
+                    return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+                }
+                let mut deadline = u64::MAX;
+                for query in references.as_slice() {
+                    let key = status_identity(
+                        &query.issuer,
+                        &query.reference.bucket_url,
+                        query.reference.bucket,
+                    );
+                    let observation = memory
+                        .rows
+                        .get(&key)
+                        .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
+                    if observation.observed_at > memory.meta.time_floor {
+                        return Err(StatusHistoryError::Format(
+                            "selected observation exceeds time floor",
+                        )
+                        .into());
+                    }
+                    deadline = deadline.min(observation.check_known(query)?);
+                }
+                Ok(KnownStatusCeiling::new(deadline))
+            }
+            #[cfg(feature = "durable-status")]
+            Backend::Sqlite(lock) => lock
+                .lock()
+                .map_err(|_| StatusError::HistoryUnavailable)?
+                .check_known(references, now, &self.0.pins),
+        }
+    }
+
     pub(crate) fn check_and_observe(
         &self,
         envelope: Ed25519Envelope,
@@ -233,12 +276,18 @@ impl Observation {
         })
     }
     fn identity(&self) -> Vec<u8> {
-        let values: Vec<CBOR> = vec![
-            self.bucket.issuer_did.as_str().into(),
-            self.bucket.bucket_url.as_str().into(),
-            (self.bucket.bucket as u64).into(),
-        ];
-        CBOR::from(values).to_cbor_data()
+        status_identity(
+            &self.bucket.issuer_did,
+            &self.bucket.bucket_url,
+            self.bucket.bucket,
+        )
+    }
+    fn check_known(&self, query: &KnownStatusRef) -> Result<u64, StatusError> {
+        bind_bucket(&self.bucket, &query.issuer, &query.reference)?;
+        if self.bits.is_revoked(query.reference.bucket_index)? {
+            return Err(StatusError::KnownRevoked(query.clone()));
+        }
+        Ok(self.bucket.valid_until)
     }
     #[cfg(feature = "durable-status")]
     fn encode(&self) -> Result<Vec<u8>, StatusError> {
@@ -278,6 +327,11 @@ impl Observation {
         out.bucket.validate_at(time)?;
         Ok(out)
     }
+}
+
+fn status_identity(issuer: &DidUri, url: &str, bucket: u32) -> Vec<u8> {
+    let values: Vec<CBOR> = vec![issuer.as_str().into(), url.into(), (bucket as u64).into()];
+    CBOR::from(values).to_cbor_data()
 }
 fn decide(
     meta: Counters,

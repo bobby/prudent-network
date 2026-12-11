@@ -343,6 +343,14 @@ struct DelayingSource {
     clock: FixedClock,
 }
 impl StatusBucketProvider for DelayingSource {
+    fn check_known(
+        &self,
+        references: &prudent_admission::verifier::KnownStatusReferences,
+        now: u64,
+    ) -> Result<prudent_admission::verifier::KnownStatusCeiling, StatusError> {
+        self.source.check_known(references, now)
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,

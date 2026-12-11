@@ -2,6 +2,7 @@
 
 **Status:** Accepted; time/publication API superseded by ADR-0103 (other rules retained)
 **Extended by ADR-0101:** authority ceilings also include every consumed status bucket expiry.
+**Extended by ADR-0106:** full authentication and cached RAC verification also recheck retained local status; cached signature/time checks alone are superseded.
 
 **Date:** 2026-12-11
 **Related:** #63, #80, #67, #74; ADR-0018, ADR-0091, ADR-0096, ADR-0099

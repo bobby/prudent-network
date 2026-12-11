@@ -34,7 +34,7 @@ monotonic publication/revocation history. ADR-0102 makes `StatusHistory` explici
 provisioning requires existing configured durable history, shared by its gate and
 poller; no automatic reset/fallback. See `docs/status-history.md`. Normal restart
 and process-crash recovery retain known revocations; whole-store restore anchors,
-key migration, trusted-time uncertainty, cached-RAC local revocation policy and
+key migration, trusted-time uncertainty and
 complete outage admission remain #63/#80. Disaster mode does not silently extend signed bucket expiry.
 
 **Authorization time API (ADR-0103):** `VerifierInput.time`, membership/RAC
@@ -54,7 +54,17 @@ own `status_list_ref`. The verifier checks it through the same bound/fresh/histo
 status boundary as VC/TC/Group evidence before applying scope changes; failed
 status rejects the whole presented evidence and caps authority by its expiry.
 There is no legacy missing-reference shape. Complete discovery of restrictive
-Deltas and cached-RAC known-local-revocation overrides remain separate gates.
+Deltas remains a separate gate.
+
+**Retained local authority (ADR-0106):** `AuthenticatedMembership` privately
+retains the bounded checked VC/TC/Delta/Group references. Every provider must
+implement `check_known` over an immutable 1–97-entry `KnownStatusReferences`;
+there is no default success or source-fetch fallback. Stock memory/SQLite query
+one coherent retained snapshot and return only a restrictive `KnownStatusCeiling`.
+Final authentication and each RAC verification reject known revocations,
+missing/corrupt state and original/current expiry; local refresh cannot extend
+the original cached ceiling. Use `verify_rac_async` from async tasks. `check_time`
+remains temporal only; ongoing session authorization is still #72.
 
 ## Document Map
 

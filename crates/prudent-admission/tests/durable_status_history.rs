@@ -1,8 +1,9 @@
 //! Real transactional provider persistence, not shared-memory restart proxies.
 #![cfg(all(feature = "durable-status", unix, not(madsim)))]
 use prudent_admission::verifier::{
-    InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider, StatusError,
-    StatusHistory, StatusHistoryError, StatusHistoryId, StatusRollback,
+    InMemoryRawStatusProvider, KnownStatusRef, KnownStatusReferences, SignedStatusProvider,
+    StatusBucketProvider, StatusError, StatusHistory, StatusHistoryError, StatusHistoryId,
+    StatusRollback,
 };
 use prudent_core::{
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
@@ -19,6 +20,235 @@ struct World {
     id: StatusHistoryId,
     raw: InMemoryRawStatusProvider,
     key: SecretKeyBundle,
+}
+
+fn known(url: &str, index: u32) -> KnownStatusReferences {
+    KnownStatusReferences::new(vec![KnownStatusRef {
+        issuer: World::did(),
+        reference: StatusListRef::new(url, 0, index).unwrap(),
+    }])
+    .unwrap()
+}
+
+#[test]
+fn retained_sql_queries_require_observations_and_survive_reopen_without_a_source() {
+    let w = World::new();
+    let reader = w.provider();
+    assert!(matches!(
+        reader.check_known(&known(URL, 0), NOW),
+        Err(StatusError::MissingObservation(_))
+    ));
+    w.publish(0, 0, NOW);
+    World::fetch(&reader, NOW).unwrap();
+    let writer = w.provider();
+    w.publish(1, 0x80, NOW + 1);
+    World::fetch(&writer, NOW + 1).unwrap();
+    w.raw.remove(URL);
+    assert!(matches!(
+        reader.check_known(&known(URL, 0), NOW + 1),
+        Err(StatusError::KnownRevoked(_))
+    ));
+    drop(reader);
+    drop(writer);
+    assert!(matches!(
+        w.provider().check_known(&known(URL, 0), NOW + 1),
+        Err(StatusError::KnownRevoked(_))
+    ));
+    assert!(matches!(
+        w.provider().check_known(&known(URL, 1), NOW),
+        Err(StatusError::Rollback(StatusRollback::ObservationTime))
+    ));
+    assert!(matches!(
+        w.provider()
+            .check_known(&known(URL, 0), NOW + 2 * MAX_BUCKET_VALIDITY_MS),
+        Err(StatusError::KnownRevoked(_))
+    ));
+}
+
+#[test]
+fn retained_sql_queries_reauthenticate_rows_and_do_not_cache_missing_or_corrupt_state() {
+    let w = World::new();
+    w.publish(0, 0, NOW);
+    let reader = w.provider();
+    World::fetch(&reader, NOW).unwrap();
+    let db = rusqlite::Connection::open(&w.path).unwrap();
+    let (identity, observation): (Vec<u8>, Vec<u8>) = db
+        .query_row(
+            "SELECT identity,observation FROM prudent_status_buckets",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    db.execute("DELETE FROM prudent_status_buckets", [])
+        .unwrap();
+    assert!(matches!(
+        reader.check_known(&known(URL, 0), NOW),
+        Err(StatusError::MissingObservation(_))
+    ));
+    db.execute(
+        "INSERT INTO prudent_status_buckets(identity,observation) VALUES(?1,?2)",
+        rusqlite::params![identity, observation],
+    )
+    .unwrap();
+    assert!(
+        reader
+            .check_known(&known(URL, 0), NOW)
+            .unwrap()
+            .valid_until()
+            > NOW
+    );
+    // Deliberately corrupt the protected store from a separate test connection;
+    // normal producers cannot bypass the normative SQL size constraint.
+    db.pragma_update(None, "ignore_check_constraints", true)
+        .unwrap();
+    db.execute(
+        "UPDATE prudent_status_buckets SET observation=?1",
+        [vec![0; MAX_HISTORY_RECORD_BYTES_FOR_TEST + 1]],
+    )
+    .unwrap();
+    assert!(reader.check_known(&known(URL, 0), NOW).is_err());
+    db.execute(
+        "UPDATE prudent_status_buckets SET observation=?1",
+        [&observation],
+    )
+    .unwrap();
+    db.pragma_update(None, "ignore_check_constraints", false)
+        .unwrap();
+    use dcbor::{ByteString, CBORCase, CBOR};
+    let value = prudent_core::codec::cbor::decode_with_limit(
+        &observation,
+        MAX_HISTORY_RECORD_BYTES_FOR_TEST,
+    )
+    .unwrap();
+    let CBORCase::Map(map) = value.as_case() else {
+        panic!("local observation map")
+    };
+    let encoded = map.get::<&str, ByteString>("envelope").unwrap();
+    let mut signed = Ed25519Envelope::decode(encoded.as_ref()).unwrap();
+    signed.signature[0] ^= 1;
+    let mut forged = map.clone();
+    forged.insert("envelope", ByteString::from(signed.encode().unwrap()));
+    db.execute(
+        "UPDATE prudent_status_buckets SET observation=?1",
+        [CBOR::from(forged).to_cbor_data()],
+    )
+    .unwrap();
+    assert!(matches!(
+        reader.check_known(&known(URL, 0), NOW),
+        Err(StatusError::SignatureRejected(_))
+    ));
+    let mut future = map.clone();
+    future.insert("observed_at", NOW + 10);
+    db.execute(
+        "UPDATE prudent_status_buckets SET observation=?1",
+        [CBOR::from(future).to_cbor_data()],
+    )
+    .unwrap();
+    assert!(matches!(
+        reader.check_known(&known(URL, 0), NOW + 20),
+        Err(StatusError::History(StatusHistoryError::Format(_)))
+    ));
+    db.execute(
+        "UPDATE prudent_status_buckets SET observation=?1",
+        [observation],
+    )
+    .unwrap();
+    assert!(
+        reader
+            .check_known(&known(URL, 0), NOW)
+            .unwrap()
+            .valid_until()
+            > NOW
+    );
+    db.execute("UPDATE prudent_status_meta SET body=?1", [vec![0u8]])
+        .unwrap();
+    assert!(reader.check_known(&known(URL, 0), NOW).is_err());
+}
+
+const MAX_HISTORY_RECORD_BYTES_FOR_TEST: usize =
+    prudent_admission::verifier::status_history::MAX_HISTORY_RECORD_BYTES;
+
+fn publish_window(w: &World, url: &str, generation: u64, until: u64) {
+    w.publish_url(url, generation, 0, NOW);
+    use prudent_admission::verifier::RawStatusBucketProvider;
+    let env = w.raw.fetch_envelope(url).unwrap();
+    let mut bucket = StatusListBucket::decode_payload(&env.payload).unwrap();
+    bucket.valid_until = until;
+    w.raw.insert(
+        url,
+        Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &w.key.ed25519,
+        )
+        .unwrap(),
+    );
+}
+
+#[test]
+fn concurrent_sql_queries_observe_one_batch_snapshot_not_mixed_row_versions() {
+    let w = World::new();
+    let other = "https://site.example/status/second";
+    let writer = w.provider();
+    for (url, until) in [(URL, NOW + 10), (other, NOW + 30)] {
+        publish_window(&w, url, 0, until);
+        writer
+            .fetch(&World::did(), &StatusListRef::new(url, 0, 0).unwrap(), NOW)
+            .unwrap();
+    }
+    let reader = w.provider();
+    let mut refs = vec![KnownStatusRef {
+        issuer: World::did(),
+        reference: StatusListRef::new(URL, 0, 0).unwrap(),
+    }];
+    // Exercise the full bounded batch. Distinct authenticated records between
+    // the changing endpoints expose mixed snapshots without adding test hooks
+    // or sleeps to production code; the total read work remains bounded.
+    for index in 0..prudent_admission::verifier::MAX_KNOWN_STATUS_REFERENCES - 2 {
+        let url = format!("https://site.example/status/padding/{index}");
+        publish_window(&w, &url, 0, NOW + 30);
+        let reference = StatusListRef::new(url, 0, 0).unwrap();
+        writer.fetch(&World::did(), &reference, NOW).unwrap();
+        refs.push(KnownStatusRef {
+            issuer: World::did(),
+            reference,
+        });
+    }
+    refs.push(KnownStatusRef {
+        issuer: World::did(),
+        reference: StatusListRef::new(other, 0, 0).unwrap(),
+    });
+    let refs = KnownStatusReferences::new(refs).unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            let mut generation = 0;
+            for _ in 0..80 {
+                // Tighten one before extending the other. Every coherent
+                // committed state has minimum NOW+10, never NOW+30.
+                for (url, until) in [
+                    (other, NOW + 10),
+                    (URL, NOW + 30),
+                    (URL, NOW + 10),
+                    (other, NOW + 30),
+                ] {
+                    generation += 1;
+                    publish_window(&w, url, generation, until);
+                    writer
+                        .fetch(&World::did(), &StatusListRef::new(url, 0, 0).unwrap(), NOW)
+                        .unwrap();
+                }
+            }
+        });
+        start.wait();
+        for _ in 0..8 {
+            assert_eq!(
+                reader.check_known(&refs, NOW).unwrap().valid_until(),
+                NOW + 10
+            );
+        }
+    });
 }
 impl World {
     fn new() -> Self {

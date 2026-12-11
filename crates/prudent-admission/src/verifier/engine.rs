@@ -26,6 +26,7 @@ use prudent_core::transparency::LoggedEnvelope44;
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
+use super::known_status::KnownStatusReferences;
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 
@@ -157,6 +158,7 @@ pub struct AuthenticatedMembership {
     authenticated_at: u64,
     validity: DecisionValidity,
     context: Arc<()>,
+    known_status: KnownStatusReferences,
 }
 impl AuthenticatedMembership {
     pub fn claim(&self) -> &MemberVC {
@@ -694,6 +696,11 @@ impl Verifier {
             .chain(groups.iter().map(|g| g.valid_until))
             .fold(authority_valid_until, u64::min);
         authority_valid_until = authority_valid_until.min(statuses.valid_until());
+        let known_status = statuses
+            .into_known_references()
+            .map_err(VerifierError::KnownStatusRejected)?;
+        authority_valid_until =
+            self.check_known_authority(&known_status, &time, authority_valid_until)?;
         Ok(AuthenticatedMembership {
             credential_digest: MemberCredentialDigest::from_envelope(envelope)?,
             claim,
@@ -702,7 +709,23 @@ impl Verifier {
             authenticated_at: time.check_until(authority_valid_until)?,
             validity: DecisionValidity::new(time, authority_valid_until)?,
             context: self.policy_context.clone(),
+            known_status,
         })
+    }
+
+    fn check_known_authority(
+        &self,
+        references: &KnownStatusReferences,
+        time: &DecisionTime,
+        original_deadline: u64,
+    ) -> Result<u64, VerifierError> {
+        let local = self
+            .status_provider
+            .check_known(references, time.now_ms()?)
+            .map_err(VerifierError::KnownStatusRejected)?;
+        let deadline = original_deadline.min(local.valid_until());
+        time.check_until(deadline)?;
+        Ok(deadline)
     }
 
     /// Check the private commitment and Merkle path against independently
@@ -735,8 +758,9 @@ impl Verifier {
     /// authentication may predate an outage. Usable expiry is bounded by its
     /// authority ceiling and the signed RAC. Clock regression fails closed.
     ///
-    /// This returns no application scope grant. Admission still requires local
-    /// known-revocation, capability and bounded stale-trust policy (#63/#80).
+    /// Recheck retained local revocations and restrictive status expiry without
+    /// a remote fetch. This returns no application scope grant or continuing
+    /// session authorization; full outage policy remains #63/#80/#72.
     pub fn verify_rac(
         &self,
         rac_envelope: &prudent_core::codec::cose_sign1::Ed25519Envelope,
@@ -799,13 +823,53 @@ impl Verifier {
         (env)
             .verify(prudent_core::codec::CosePurpose::Reaffirmation, &pk)
             .map_err(VerifierError::CoseSign1)?;
-        let valid_until = rac.valid_until.min(member.authority_valid_until);
-        time.check_until(valid_until)?;
+        let valid_until = self.check_known_authority(
+            &member.known_status,
+            &time,
+            rac.valid_until.min(member.authority_valid_until),
+        )?;
         member.check_time()?;
         Ok(VerifiedRac {
             validity: DecisionValidity::new(time, valid_until)?,
             claim: rac,
         })
+    }
+
+    /// Dispatch local durable-history reads away from production async workers.
+    /// The returned result describes the worker's local snapshot; later status
+    /// updates require consumer renewal/withdrawal, not `check_time()` alone.
+    pub async fn verify_rac_async(
+        &self,
+        rac_envelope: prudent_core::codec::cose_sign1::Ed25519Envelope,
+        member: Arc<AuthenticatedMembership>,
+        expected_issuer_did: DidUri,
+        time: DecisionTime,
+    ) -> Result<VerifiedRac, VerifierError> {
+        if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
+            return Err(VerifierError::EvidenceTooLarge("RAC payload"));
+        }
+        time.now_ms()?;
+        #[cfg(not(madsim))]
+        let result = {
+            let verifier = self.clone();
+            let cached = member.clone();
+            tokio::task::spawn_blocking(move || {
+                verifier.verify_rac(&rac_envelope, &cached, &expected_issuer_did, time)
+            })
+            .await
+            .map_err(|error| {
+                if error.is_panic() {
+                    VerifierError::WorkerPanicked
+                } else {
+                    VerifierError::WorkerCancelled
+                }
+            })??
+        };
+        #[cfg(madsim)]
+        let result = self.verify_rac(&rac_envelope, &member, &expected_issuer_did, time)?;
+        result.check_time()?;
+        member.check_time()?;
+        Ok(result)
     }
 
     /// Decode + verify the presented FederationGroup envelopes.

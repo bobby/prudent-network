@@ -93,6 +93,10 @@ ADR-0105 requires a signed revocation reference on every Capability Delta and
 checks its own status before composition. Delta status freshness bounds the same
 authority ceiling as VC/TC/Group status; old Delta claims without the reference
 are rejected. COSE purpose, algorithms and signing structures remain unchanged.
+ADR-0106 rechecks the retained local status of all consumed authorities at final
+authentication and cached RAC verification. Its bounded local query supplies
+only a restrictive expiry ceiling, never renewed authority or remote freshness;
+no wire/storage format or algorithm changes are introduced.
 
 The content type describes an opaque payload (CBOR or canonical JSON, as the
 artifact contract requires). The expected application purpose is authenticated

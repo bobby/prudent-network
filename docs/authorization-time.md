@@ -35,6 +35,14 @@ source/storage work off the async executor. Explicit synchronous APIs remain for
 blocking callers. Deterministic fixtures use a shared `FixedClock` counter and
 its explicit `decision()` helper; madsim runs the same policy directly.
 
+ADR-0106 adds a final retained-status check to membership authentication and
+each cached RAC verification. Every consumed authority reference is rechecked
+in a coherent local snapshot; known revocation or missing/corrupt state rejects
+the decision. The retained expiry only tightens original authority. Use
+`verify_rac_async` for local durability I/O on async callers; it rechecks time
+after the blocking worker joins. `check_time()` itself remains temporal and
+does not reread status or turn a past result into continuing authorization.
+
 RAC backends check time inside atomic redemption, after preceding I/O and before
 consuming the exact challenge snapshot. Rejection at that boundary preserves the
 challenge. An expired response is suppressed even if a valid redemption already

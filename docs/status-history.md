@@ -74,6 +74,13 @@ that a restored backup is the latest state. Restoring an entire older database
 and its matching configuration is not detectable from that same restored disk.
 External monotonic anchors, authorized restore/reconciliation, key epochs,
 trusted time/uncertainty and complete cold-start provenance remain #80/#63/#14.
-There is no automatic expiry extension in disaster mode. Cached-RAC local
-revocation overrides, complete outage policy, authoritative live feeds and
-existing-session withdrawal remain separate milestone gates.
+ADR-0106's `check_known` reads only retained local state in one memory/SQLite
+snapshot. It rejects missing or unauthenticated observations and known revoked
+bits, including expired retained revocations. Its returned `KnownStatusCeiling`
+can only tighten the original authentication/RAC bounds. It neither fetches a
+source nor creates a fresh observation or activity journal. An update after the
+snapshot is a later event requiring consumer renewal/withdrawal.
+
+There is no automatic expiry extension in disaster mode. Complete outage policy,
+authoritative live feeds and existing-session withdrawal remain separate
+milestone gates.
