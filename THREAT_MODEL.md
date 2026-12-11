@@ -158,6 +158,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Revoked X-Site TC retained with an unexpired member VC | Production verifier checks every link's own status reference and issuer binding (ADR-0095); freshness/rollback and existing-session withdrawal remain #80/#67/#72 gates | ADMISSION §5.2 |
 | Foreign signed status bucket substituted for a credential's issuer | Consuming verifier matches the signed bucket issuer to the authenticated member/link issuer; provider still authenticates the bucket signature | ADMISSION §5.2 |
 | Cross-Site Re-Affirmation by hostile Site | Issuing Site is named in the RAC; downstream verifiers can audit and revoke | ADMISSION §7.3 |
+| Invalid RAC proofs consuming legitimate challenges, concurrent redemption or unbounded cache growth | Non-consuming lookup, full proof validation then conditional snapshot redemption; bounded retained nonce/ID set rejects overwrite/reuse until expiry (ADR-0099). Full current-membership authorization, proof binding, freshness and durable rollback policy remain #63/#80 gates | ADMISSION §7.2 |
 | Federation Group Credential overreach | Mandatory signed revocation reference and final scope intersection (ADR-0096); withholding optional presented groups is not a global policy, and existing-session withdrawal remains #67/#72 | ADMISSION §5.2.1 |
 
 ### 4.4 Disaster Mode

@@ -12,6 +12,7 @@ use prudent_core::reaffirmation::{
     proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
     DEFAULT_CHALLENGE_VALIDITY_MS, DEFAULT_RAC_VALIDITY_MS,
 };
+use subtle::ConstantTimeEq;
 
 use super::error::RacError;
 use super::store::{CachedChallenge, ChallengeStore};
@@ -36,10 +37,10 @@ pub struct MemberKeyEntry {
 
 /// Trait the RAC server consumes to look up a member by `vc_id`.
 pub trait MemberKeyStore: Send + Sync {
-    /// `None` → member not known to this server. Production
-    /// deployments may walk an X-Site TC chain via the existing
-    /// [`crate::verifier::chain::walk_chain`] surface before populating
-    /// the store with a cross-Site member.
+    /// `None` → member not known to this server. Registering a raw key
+    /// does not establish current membership authority. A signature-only
+    /// chain walk is insufficient for cross-Site issuance; full evidence
+    /// validation and its atomic binding to redemption remain #63 gates.
     fn lookup(&self, vc_id: &[u8; 16]) -> Option<MemberKeyEntry>;
 }
 
@@ -70,18 +71,12 @@ pub struct IssuedRac {
 ///
 /// # Replay defence
 ///
-/// Single-use of a challenge is provided by [`ChallengeStore::take`]
-/// (atomic remove on the in-memory impl). The challenge cache holds
-/// `challenge_id` → cached state until `valid_until_ms` + an eviction
-/// pass via [`Self::tick_evict`]; a redeemed proof removes the entry,
-/// and a subsequent replay of the same Message 3 surfaces as
-/// `ChallengeNotFound`. An earlier revision of this server also held a
-/// nonce-replay Bloom filter; it was removed because (a) it defended
-/// nothing that the single-use `challenge_id` cache doesn't already
-/// catch (any successful replay collision required the caller to reuse
-/// a `nonce` across two `handle_request` calls, i.e. a caller bug, not
-/// an attacker primitive), and (b) its `getrandom`-seeded internal
-/// state broke the L18 madsim determinism lane.
+/// Lookup preserves the challenge. Only a fully validated proof followed
+/// by successful [`ChallengeStore::redeem`] releases an issued RAC.
+/// The store retains redeemed nonce/ID records until expiry, rejecting
+/// duplicates without a probabilistic filter or internal random inputs.
+/// Failed validation preserves the challenge; concurrent redemptions can
+/// release at most one response. See ADR-0099 and the remaining #63 gates.
 #[derive(Clone)]
 pub struct RacServer {
     site_did: DidUri,
@@ -195,7 +190,9 @@ impl RacServer {
             }
         }
         // Build challenge.
-        let valid_until = now_ms.saturating_add(self.challenge_validity_ms);
+        let valid_until = now_ms
+            .checked_add(self.challenge_validity_ms)
+            .ok_or(RacError::DeadlineOverflow)?;
         let challenge = ReAffirmChallenge {
             nonce: nonce.nonce,
             site_timestamp: now_ms,
@@ -215,7 +212,7 @@ impl RacServer {
             site_timestamp_ms: now_ms,
             valid_until_ms: valid_until,
             vc_id: req.vc_id,
-        });
+        })?;
         Ok(envelope)
     }
 
@@ -230,26 +227,33 @@ impl RacServer {
         rac_id: [u8; 16],
     ) -> Result<IssuedRac, RacError> {
         let proof = ReAffirmProof::decode(proof_bytes).map_err(RacError::ProofDecode)?;
-        // Single-use challenge lookup.
-        let cached = self
+        // Non-consuming lookup: every validation failure preserves state.
+        let snapshot = self
             .challenge_store
-            .take(&proof.challenge_id)
+            .get(&proof.challenge_id)?
             .ok_or(RacError::ChallengeNotFound)?;
+        let cached = &snapshot.cached;
         // Temporal.
-        if now_ms > cached.valid_until_ms {
+        if now_ms < cached.site_timestamp_ms {
+            return Err(RacError::ClockBeforeChallenge {
+                now: now_ms,
+                issued_at: cached.site_timestamp_ms,
+            });
+        }
+        if now_ms >= cached.valid_until_ms {
             return Err(RacError::ChallengeExpired {
                 now: now_ms,
                 valid_until: cached.valid_until_ms,
             });
         }
         // Echoes.
-        if proof.nonce_echo != cached.nonce {
+        if !bool::from(proof.nonce_echo.ct_eq(&cached.nonce)) {
             return Err(RacError::NonceEchoMismatch);
         }
         if proof.site_timestamp_echo != cached.site_timestamp_ms {
             return Err(RacError::SiteTimestampEchoMismatch);
         }
-        if proof.vc_id != cached.vc_id {
+        if !bool::from(proof.vc_id.ct_eq(&cached.vc_id)) {
             return Err(RacError::VcIdMismatch);
         }
         // Verify member signature.
@@ -274,28 +278,31 @@ impl RacServer {
             rac_id,
             vc_id_ref: proof.vc_id,
             issued_at: now_ms,
-            valid_until: now_ms.saturating_add(self.rac_validity_ms),
+            valid_until: now_ms
+                .checked_add(self.rac_validity_ms)
+                .ok_or(RacError::DeadlineOverflow)?,
             issuer_did: self.site_did.clone(),
         };
-        // Authenticate the RAC payload with its expected COSE purpose.
-        let payload = rac.encode_payload();
-
-        let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
-            payload.to_vec(),
+        // Prepare the complete response before the atomic redemption.
+        let envelope = Ed25519Envelope::sign(
+            rac.encode_payload(),
             prudent_core::codec::CosePurpose::Reaffirmation,
             &self.site_signing_key,
-        )?
-        .signature;
-        let envelope = Ed25519Envelope { payload, signature };
+        )?;
+        // No fallible validation, signing or encoding follows this commit.
+        // A losing worker must not release its prepared response.
+        if !self.challenge_store.redeem(&snapshot)? {
+            return Err(RacError::ChallengeChanged);
+        }
         Ok(IssuedRac { rac, envelope })
     }
 
     /// Evict expired challenges from the cache. Callers invoke
     /// periodically (e.g., from a 1-minute interval task) to free
     /// memory; correctness doesn't depend on it because
-    /// [`Self::handle_proof`] checks `now > valid_until` regardless.
-    pub fn tick_evict(&self, now_ms: u64) {
-        self.challenge_store.evict_expired(now_ms);
+    /// [`Self::handle_proof`] checks `now >= valid_until` regardless.
+    pub fn tick_evict(&self, now_ms: u64) -> Result<usize, RacError> {
+        Ok(self.challenge_store.evict_expired(now_ms)?)
     }
 }
 
@@ -328,6 +335,6 @@ mod tests {
         let did = DidUri::new("did:web:site.example").unwrap();
         let sk = SigningKey::from_bytes(&[0xAA; 32]);
         let server = build_server(&did, sk);
-        server.tick_evict(0);
+        assert_eq!(server.tick_evict(0).unwrap(), 0);
     }
 }

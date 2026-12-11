@@ -528,9 +528,9 @@ ReAffirmationCredential = {
 ### 7.2 Replay protection
 
 - **Time window:** Member timestamp in Message 1 MUST be within ±60 seconds of Site's current time; else reject with `4.00 Bad Request`.
-- **Challenge validity:** Challenge in Message 2 is valid for 5 minutes (`valid_until` field). Site rejects Message 3 received after `valid_until`.
-- **Nonce uniqueness:** Site maintains a bloom filter of issued challenge nonces with 5-minute TTL. Rejects duplicate nonces. The bloom filter is sized for `10× peak issuance rate × 300 sec` at 0.1% FPR; rotated every 5 minutes.
-- **Challenge-ID single-use:** Site rejects Message 3 if its `challenge_id` has already been redeemed (small in-memory cache).
+- **Challenge validity:** Accept Message 3 only for `site_timestamp <= now < valid_until` (5 minutes). Reject clock regression before issuance and exact expiry. Deadline arithmetic MUST fail closed on overflow.
+- **Nonce/ID uniqueness:** A bounded exact store retains every issued nonce and challenge ID until its original expiry, including redeemed records. Duplicate IDs/nonces and capacity exhaustion reject insertion without replacing existing state. ADR-0099 replaces the earlier proposed Bloom filter; the in-memory backend permits 1–4,096 fixed-size records and explicit expiry eviction. Admission rate limits remain necessary to manage availability under unauthenticated Message 1 traffic.
+- **Challenge-ID single-use:** Lookup MUST NOT consume. Validate the proof and prepare its signed response before atomically redeeming the exact active snapshot (including its insertion revision). Only a successful redemption releases the response. Invalid proofs preserve challenges; concurrent redemptions succeed at most once; stale snapshots MUST NOT consume replacement records. Store failures are explicit errors. Production backends must enforce this contract transactionally.
 - **VC liveness:** Site rejects Re-Affirmation Request if the VC is currently revoked in the active status list bucket. (A revoked VC cannot be re-affirmed.)
 
 ### 7.3 Cross-Site Re-Affirmation

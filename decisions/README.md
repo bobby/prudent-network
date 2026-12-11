@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0099](ADR-0099-rac-challenge-redemption.md) | Bounded exact nonce/ID retention and validate-before-redeem RAC challenge snapshots | Accepted | 2026-12-11 |
 | [0098](ADR-0098-status-reference-binding.md) | Bind signed status evidence to issuer, canonical list URL and explicit bucket number across verifier/poller/configured RAC checks | Accepted | 2026-12-11 |
 | [0097](ADR-0097-federation-evidence-carriers.md) | Bounded versioned Group evidence in peer admission and signed bootstrap; remove ignored RAC field | Accepted | 2026-12-11 |
 | [0096](ADR-0096-revocable-federation-path-authorization.md) | Require revocable authorization for transitive federation paths | Accepted | 2026-12-11 |

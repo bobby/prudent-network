@@ -1,6 +1,11 @@
 # ADR-0018 — RAC challenge-response server + verifier integration (Phase 1B.1)
 
 **Status:** Accepted
+
+**Partially superseded by ADR-0099:** validate-before-redeem challenge storage,
+bounded retained nonce/ID uniqueness and expiry semantics. The Bloom-filter and
+consume-on-lookup descriptions below are historical. Full current cross-Site
+RAC authorization remains #63; a signature-only chain walk is insufficient.
 **Date:** 2026-05-19
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0010 (prudent-admission crate scaffold), ADR-0011 (`prudent_core::credentials::Rac` wire type, Phase 1A.1), ADR-0016 (verifier state machine — listed RAC verification as a Phase 1B follow-up); ADMISSION.md §7 (Re-Affirmation Credential challenge-response); lessons **L7** (size caps), **L10** (zeroize discipline — site root key held as `Arc<SigningKey>`), **L11** (discriminated error variants)
