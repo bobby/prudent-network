@@ -190,6 +190,14 @@ can defeat that proof despite the Ed25519 identity-delegation leg. Independent
 #65/#77 review and #79 per-consumer profiles remain required. This transport
 profile does not establish application E2E or continuous session authorization.
 
+**Native duplicate-link selection (ADR-0111).** Ordinary completed TLS exporter
+label `EXPERIMENTAL-Prudent-Connection-Selection-v1`, explicit empty context,
+32 output bytes, then SHA-256 over that output. This unregistered private-use
+label is ASCII without NUL. The full digest orders already-admitted connections
+only; it is neither an authentication proof nor a signing input. Zeroize the
+transient exporter bytes; do not persist or log the digest. See *Prudent Mesh*
+§4.1 for connection ownership and simultaneous-dial selection.
+
 The normative wire shapes live in `spec/cddl/core/cose.cddl`. This is a Prudent
 credential/application profile carried in standard COSE, not a claim of general
 W3C VC/CWT compatibility. Replace all pre-release test/provisioned artifacts

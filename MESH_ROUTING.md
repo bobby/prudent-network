@@ -185,6 +185,28 @@ live authentication despite the classical identity-delegation leg. Independent
 review remains #65/#77. Credential admission and active-session withdrawal are
 separate from TLS identity authentication.
 
+**Duplicate connections and local ownership (ADR-0111).** After mutual TLS and
+any required credential admission, a daemon retains one current connection per
+full member thumbprint and its L15 address. Among open eligible duplicates,
+retain the smallest complete `SHA-256(TLS-Exporter(label, context, 32))`, with
+ASCII label `EXPERIMENTAL-Prudent-Connection-Selection-v1` and explicit empty
+context. Use the completed TLS exporter, never an early exporter; zeroize its
+transient output. The digest only orders independently admitted connections and
+confers no identity or authority. Do not log or persist it. Identical digests on
+distinct local handles reject the candidate. Both endpoints use this ordering
+so simultaneous opposite-direction dialing converges on the same physical link.
+
+The native registry admits at most 1024 distinct direct peers. It rejects IPv6
+slot conflicts against the full identity. Replacement commits both indexes,
+the current admitted-member view and both verified role decisions in one local
+critical section; a stale physical task cannot remove or publish PeerDown for
+its replacement. Reconciliation notices changed credentials/status references
+under an unchanged thumbprint. Retired handles reject new sends and newly
+received frames; already-dispatched work cannot be recalled. Missing required
+admission context or a policy change while a candidate awaits publication
+rejects that candidate. This does not revalidate all existing sessions on a
+mode change or complete the session-withdrawal requirements in #72.
+
 **Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221), discriminated by a single leading byte:
 
 | Tag | Body | Family |

@@ -14,6 +14,10 @@ use crate::tls::TlsConfigError;
 /// Errors surfaced by `prudent_mesh::quic`.
 #[derive(Debug, Error)]
 pub enum QuicError {
+    #[error("completed TLS connection cannot produce its selection identifier")]
+    ConnectionSelection,
+    #[error("connection was retired after replacement")]
+    ConnectionRetired,
     /// Building the prudent-mesh hybrid TLS config (`prudent_mesh::tls`)
     /// rejected the inputs.
     #[error("tls config error: {0}")]

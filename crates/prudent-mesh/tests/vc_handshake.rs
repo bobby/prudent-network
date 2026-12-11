@@ -17,23 +17,19 @@
 
 #![cfg(all(not(madsim), feature = "admission-trust"))]
 
+#[path = "common/admission_fixtures.rs"]
+mod admission_fixtures;
 #[path = "../../prudent-admission/tests/support/content.rs"]
 mod content_log;
-use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
-use std::io::Write as _;
+use admission_fixtures::*;
+use prudent_core::transparency::LoggedEnvelope44;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
-use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+use prudent_admission::verifier::Verifier;
 use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
-use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
-use prudent_core::status_list::StatusListBucket;
+use prudent_core::identity::derive_keyset_from_seed;
 use prudent_mesh::quic::{accept, connect, PeerEndpoint};
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 use prudent_mesh::trust::{TrustMode, VcPresentation};
@@ -41,145 +37,6 @@ use prudent_mesh::trust::{TrustMode, VcPresentation};
 // ---- constants ----------------------------------------------------------------
 
 const TEST_GID: NetworkGid = NetworkGid([0x3A, 0x3A, 0x3A, 0x3A, 0x3A]);
-const NOW_MS: u64 = 1_750_000_000_000;
-const VALID_FROM: u64 = 1_700_000_000_000;
-const VALID_UNTIL: u64 = 1_900_000_000_000;
-const LOG_BYTE: u8 = 0xCC;
-const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
-
-fn log_id() -> LogId {
-    LogId([LOG_BYTE; 32])
-}
-
-// ---- helpers ------------------------------------------------------------------
-
-struct Party {
-    did: DidUri,
-    typed: KeySetTyped,
-    secret: SecretKeyBundle,
-    bytes: KeySetBytes,
-}
-
-impl Party {
-    fn from_seed(seed: u8, host: &str) -> Self {
-        let (typed, secret) = derive_keyset_from_seed([seed; 32]);
-        let bytes = KeySetBytes::from(&typed);
-        let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        Self {
-            did,
-            typed,
-            secret,
-            bytes,
-        }
-    }
-}
-
-fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
-    let bytes_needed = (size as usize).div_ceil(8);
-    let mut bits = vec![0u8; bytes_needed];
-    for idx in revoked {
-        let byte = (*idx / 8) as usize;
-        let bit = 7 - (*idx % 8) as u8;
-        bits[byte] |= 1 << bit;
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&bits).expect("encode");
-    enc.finish().expect("gzip finalise")
-}
-
-fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
-    StatusListBucket {
-        bucket: 0,
-        bucket_url: BUCKET_URL.to_string(),
-        issuer_did: issuer.did.clone(),
-        size: 1024,
-        frozen: false,
-        issued_at: NOW_MS,
-        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
-        generation: 0,
-        bitstring: gzip_bitstring(1024, revoked),
-    }
-}
-
-/// Build a signed MemberVC envelope for `subject`, issued by `issuer`.
-fn build_vc(
-    vc_id: &[u8; 16],
-    subject: &Party,
-    issuer: &Party,
-    caps: ScopeSet,
-    bucket_index: u32,
-) -> LoggedEnvelope44 {
-    let vc = MemberVC {
-        vc_id: *vc_id,
-        issuer: issuer.did.clone(),
-        subject_pubkey_thumbprint: subject.typed.thumbprint(),
-        subject_keys: subject.bytes.clone(),
-        capabilities: caps,
-        valid_from: VALID_FROM,
-        valid_until: VALID_UNTIL,
-        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), 0, bucket_index)
-            .expect("URL within cap"),
-    };
-    let payload = vc.encode_payload();
-
-    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::MemberVc,
-        &issuer.secret.ed25519,
-        &issuer.secret.mldsa,
-    )
-    .expect("COSE payload must fit the profile")
-    .signature;
-    content_log::logged(
-        HybridEnvelope44 {
-            payload,
-            signature: sig,
-        },
-        prudent_core::codec::CosePurpose::MemberVc,
-        &issuer.bytes,
-        log_id(),
-    )
-}
-
-/// Build a `Verifier` wired to `issuer` as trusted root.
-///
-/// The shared model checkpoint commits to distinct signed credentials and
-/// is used by both endpoints; a credential UUID alone proves no content.
-///
-/// `revoked_indices` marks which bucket positions are revoked.
-fn build_verifier(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    revoked_indices: &[u32],
-) -> Arc<Verifier> {
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    sth_cache
-        .advance(
-            &log_id(),
-            SignedCheckpoint {
-                origin: "test-log".into(),
-                tree_size: checkpoint.tree_size,
-                root_hash: checkpoint.root_hash,
-                note_bytes: vec![],
-                observed_at: NOW_MS / 1000,
-            },
-        )
-        .expect("STH advance ok");
-
-    let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(BUCKET_URL.to_string(), make_bucket(issuer, revoked_indices));
-
-    Arc::new(Verifier::new(
-        vec![TrustedRoot {
-            site: issuer.did.clone(),
-            root_pubkeys: issuer.bytes.clone(),
-        }],
-        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        log_id(),
-    ))
-}
-
 /// Build a `PeerEndpoint` in `AdmissionGated` mode.
 fn build_endpoint_admission(
     long_term_seed: [u8; 32],

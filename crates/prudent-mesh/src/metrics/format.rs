@@ -27,6 +27,60 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         let _ = writeln!(s, "{metric_prefix}_{name} {value}");
     };
 
+    emit(
+        &mut s,
+        "production_connection_replaced_total",
+        "Open peer connections displaced by an eligible duplicate.",
+        metrics.production_connection_replaced_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_duplicate_rejected_total",
+        "Eligible duplicate connections rejected by the shared selection order.",
+        metrics.production_connection_duplicate_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_stale_cleanup_total",
+        "Retired connection tasks that could not remove the current owner.",
+        metrics.production_connection_stale_cleanup_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_cap_rejected_total",
+        "Native connection candidates rejected at the direct-peer cap.",
+        metrics.production_connection_cap_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_conflict_rejected_total",
+        "Native connection candidates rejected for a conflicting IPv6 owner.",
+        metrics.production_connection_conflict_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_retired_frame_total",
+        "Frames discarded because their physical connection no longer owns the peer.",
+        metrics.production_connection_retired_frame_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_closed_rejected_total",
+        "Closed or retired connection candidates rejected before publication.",
+        metrics.production_connection_closed_rejected_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_missing_context_total",
+        "Connections rejected because required admission context was absent.",
+        metrics.production_connection_missing_context_total(),
+    );
+    emit(
+        &mut s,
+        "production_connection_policy_changed_total",
+        "Connection candidates rejected after their captured admission policy changed.",
+        metrics.production_connection_policy_changed_total(),
+    );
     // --- election + RootAnnouncement ---
     emit(
         &mut s,

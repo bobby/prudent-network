@@ -323,7 +323,7 @@ async fn handle_event(
     let mut s = state.lock().await;
 
     match event {
-        TransportEvent::PeerUp(peer) => {
+        TransportEvent::PeerUp(peer) | TransportEvent::PeerReady { thumb: peer, .. } => {
             s.direct_peers.insert(peer);
             s.add_member(peer);
             let out = s.engine.step(
@@ -340,12 +340,6 @@ async fn handle_event(
             s.remove_member(peer);
             // No engine input for PeerDown today.
         }
-        // The AEM stub models anti-entropy only; VC role
-        // authorization is a TreeRunner concern (ADR-0077 / M5).
-        // Explicit no-op arms (not `_`) so a future TransportEvent
-        // variant still forces a decision here.
-        TransportEvent::VcGatewayAuthorization { .. }
-        | TransportEvent::VcFederationAuthorization { .. } => {}
         TransportEvent::Frame { from, frame } => {
             match frame {
                 AemFrame::PinSketch(bytes) => {

@@ -97,6 +97,21 @@ use super::error::QuicError;
 /// it with `TooLong`, and that error tears down the whole peer inbound loop.
 const MAX_CONTROL_FRAME_BYTES: usize = prudent_core::routing::framing::MAX_FRAME_BODY_LEN + 1;
 
+/// Private-use ordinary TLS exporter label (ADR-0111/RFC 5705 §4).
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+const CONNECTION_SELECTION_LABEL: &[u8] = b"EXPERIMENTAL-Prudent-Connection-Selection-v1";
+
+/// Opaque, non-authorizing public digest used only to arbitrate duplicate links.
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct ConnectionSelectionId([u8; 32]);
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+impl std::fmt::Debug for ConnectionSelectionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<connection-selection>")
+    }
+}
+
 /// Established inter-peer QUIC connection.
 ///
 /// Cheap to clone — wraps a `quinn::Connection` which is `Arc`-shaped
@@ -105,13 +120,58 @@ const MAX_CONTROL_FRAME_BYTES: usize = prudent_core::routing::framing::MAX_FRAME
 pub struct PeerConnection {
     connection: Connection,
     endpoint: PeerEndpoint,
+    #[cfg(all(unix, feature = "daemon", not(madsim)))]
+    selection: ConnectionSelectionId,
+    retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PeerConnection {
-    fn from_quinn(connection: Connection, endpoint: PeerEndpoint) -> Self {
-        Self {
+    fn from_quinn(connection: Connection, endpoint: PeerEndpoint) -> Result<Self, QuicError> {
+        #[cfg(all(unix, feature = "daemon", not(madsim)))]
+        let selection = {
+            use sha2::{Digest as _, Sha256};
+            let mut material = zeroize::Zeroizing::new([0u8; 32]);
+            connection
+                .export_keying_material(&mut *material, CONNECTION_SELECTION_LABEL, b"")
+                .map_err(|_| QuicError::ConnectionSelection)?;
+            ConnectionSelectionId(Sha256::digest(material.as_slice()).into())
+        };
+        Ok(Self {
             connection,
             endpoint,
+            #[cfg(all(unix, feature = "daemon", not(madsim)))]
+            selection,
+            retired: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(all(unix, feature = "daemon", not(madsim)))]
+    pub(crate) fn selection_id(&self) -> ConnectionSelectionId {
+        self.selection
+    }
+
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Stop new local dispatch before closing a displaced connection.
+    #[cfg(all(unix, feature = "daemon", not(madsim)))]
+    pub(crate) fn retire(&self) {
+        self.mark_retired();
+        self.connection.close(1u32.into(), b"connection superseded");
+    }
+
+    #[cfg(all(unix, feature = "daemon", not(madsim)))]
+    pub(crate) fn mark_retired(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn ensure_usable(&self) -> Result<(), QuicError> {
+        if self.is_retired() {
+            Err(QuicError::ConnectionRetired)
+        } else {
+            Ok(())
         }
     }
 
@@ -225,6 +285,7 @@ impl PeerConnection {
     /// The per-FrameKind sent / send-failed counters are bumped in the
     /// spawned task.
     pub fn send_root_announcement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = encode_root_announcement_frame(envelope_bytes)?;
         self.spawn_control_send(framed, FrameKind::RootAnnouncement);
         Ok(())
@@ -234,6 +295,7 @@ impl PeerConnection {
     /// stream (see [`Self::send_root_announcement`] for the carrier +
     /// best-effort-spawn rationale).
     pub fn send_peer_advertisement(&self, envelope_bytes: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = encode_peer_advertisement_frame(envelope_bytes)?;
         self.spawn_control_send(framed, FrameKind::PeerAdvertisement);
         Ok(())
@@ -243,6 +305,7 @@ impl PeerConnection {
     /// with a valid IPv6 header (40-byte floor enforced by
     /// [`encode_data_frame`]).
     pub fn send_data(&self, ipv6_payload: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = encode_data_frame(ipv6_payload)?;
         self.connection
             .send_datagram(Bytes::from(framed))
@@ -259,6 +322,7 @@ impl PeerConnection {
     /// `prudent_mesh::aem::PinSketchReconciler::initiate` or
     /// `step_inbound`. The framing layer treats it as opaque.
     pub fn send_aem_pinsketch(&self, body: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = prudent_core::routing::framing::encode_aem_pinsketch_frame(body)?;
         self.spawn_control_send(framed, FrameKind::AemPinSketch);
         Ok(())
@@ -270,6 +334,7 @@ impl PeerConnection {
     /// `prudent_mesh::aem::NegentropyReconciler::initiate` or
     /// `step_inbound`. The framing layer treats it as opaque.
     pub fn send_aem_negentropy(&self, body: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = prudent_core::routing::framing::encode_aem_negentropy_frame(body)?;
         self.spawn_control_send(framed, FrameKind::AemNegentropy);
         Ok(())
@@ -288,6 +353,7 @@ impl PeerConnection {
     /// `delivery.send_frame(p, RoutingFrame::RevMut(_))` call site
     /// without a production transport. This method closes that gap.
     pub fn send_revocation_mutation(&self, body: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = prudent_core::routing::framing::encode_revocation_mutation_frame(body)?;
         self.spawn_control_send(framed, FrameKind::RevocationMutation);
         Ok(())
@@ -301,6 +367,7 @@ impl PeerConnection {
     /// datagrams) because MLS handshake messages can exceed the datagram
     /// MTU and are reliability-critical (ADR-0076 control-class carrier).
     pub fn send_group(&self, body: &[u8]) -> Result<(), QuicError> {
+        self.ensure_usable()?;
         let framed = prudent_core::routing::framing::encode_group_frame(body)?;
         self.spawn_control_send(framed, FrameKind::Group);
         Ok(())
@@ -632,8 +699,16 @@ pub async fn connect(
         Ok(connection) => {
             let rtt_ms = connection.stats().path.rtt.as_micros() as u64 / 1000;
             endpoint.metrics().record_link_rtt_ms(rtt_ms);
-            endpoint.metrics().inc_quic_handshake_succeeded();
-            Ok(PeerConnection::from_quinn(connection, endpoint.clone()))
+            match PeerConnection::from_quinn(connection, endpoint.clone()) {
+                Ok(peer) => {
+                    endpoint.metrics().inc_quic_handshake_succeeded();
+                    Ok(peer)
+                }
+                Err(error) => {
+                    endpoint.metrics().inc_quic_handshake_failed();
+                    Err(error)
+                }
+            }
         }
         Err(e) => {
             endpoint.metrics().inc_quic_handshake_failed();
@@ -667,11 +742,16 @@ pub async fn accept(endpoint: &PeerEndpoint) -> Result<Option<PeerConnection>, Q
         Ok(connection) => {
             let rtt_ms = connection.stats().path.rtt.as_micros() as u64 / 1000;
             endpoint.metrics().record_link_rtt_ms(rtt_ms);
-            endpoint.metrics().inc_quic_handshake_succeeded();
-            Ok(Some(PeerConnection::from_quinn(
-                connection,
-                endpoint.clone(),
-            )))
+            match PeerConnection::from_quinn(connection, endpoint.clone()) {
+                Ok(peer) => {
+                    endpoint.metrics().inc_quic_handshake_succeeded();
+                    Ok(Some(peer))
+                }
+                Err(error) => {
+                    endpoint.metrics().inc_quic_handshake_failed();
+                    Err(error)
+                }
+            }
         }
         Err(e) => {
             endpoint.metrics().inc_quic_handshake_failed();

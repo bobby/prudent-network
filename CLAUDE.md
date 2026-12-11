@@ -297,6 +297,13 @@ When in doubt, walk the security-review checklist before pushing: `/Users/bobby/
 - **Re-election hysteresis:** 60 s suppression after a re-election.
 - **Roughtime timestamp tolerance:** ±60 s on member-side requests.
 
+**Native connection ownership (ADR-0111).** One physical owner per full member
+thumbprint/L15 address; duplicate links use the completed TLS exporter selection
+profile in *Prudent Mesh* §4.1. Native `PeerReady` atomically carries both verified
+role decisions; old-task cleanup cannot remove a replacement's admission view.
+The registry cap is 1024 direct peers. Online refresh and complete active-session
+withdrawal remain #14/#72; policy-change rejection here covers pending candidates.
+
 ## What Prudent does not do
 
 Boundaries chosen deliberately. Future-session sessions: do not propose extending into these areas unless explicitly asked.

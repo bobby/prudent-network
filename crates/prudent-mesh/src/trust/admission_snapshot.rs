@@ -14,7 +14,7 @@
 
 #[cfg(test)]
 #[path = "../../../prudent-admission/tests/support/content.rs"]
-mod content_log;
+pub(crate) mod content_log;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;

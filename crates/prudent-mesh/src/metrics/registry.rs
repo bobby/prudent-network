@@ -71,6 +71,15 @@ pub enum FrameKind {
 /// cross-thread happens-before.
 #[derive(Debug, Default)]
 pub struct MeshMetrics {
+    production_connection_closed_rejected: AtomicU64,
+    production_connection_missing_context: AtomicU64,
+    production_connection_policy_changed: AtomicU64,
+    production_connection_replaced: AtomicU64,
+    production_connection_duplicate_rejected: AtomicU64,
+    production_connection_stale_cleanup: AtomicU64,
+    production_connection_cap_rejected: AtomicU64,
+    production_connection_conflict_rejected: AtomicU64,
+    production_connection_retired_frame: AtomicU64,
     // Election + RootAnnouncement counters.
     root_elections_initiated: AtomicU64,
     root_announcements_accepted: AtomicU64,
@@ -1736,6 +1745,77 @@ impl MeshMetrics {
             .load(Ordering::Relaxed)
     }
 
+    pub fn inc_production_connection_replaced(&self) {
+        self.production_connection_replaced
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_replaced_total(&self) -> u64 {
+        self.production_connection_replaced.load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_duplicate_rejected(&self) {
+        self.production_connection_duplicate_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_duplicate_rejected_total(&self) -> u64 {
+        self.production_connection_duplicate_rejected
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_stale_cleanup(&self) {
+        self.production_connection_stale_cleanup
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_stale_cleanup_total(&self) -> u64 {
+        self.production_connection_stale_cleanup
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_cap_rejected(&self) {
+        self.production_connection_cap_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_cap_rejected_total(&self) -> u64 {
+        self.production_connection_cap_rejected
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_conflict_rejected(&self) {
+        self.production_connection_conflict_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_conflict_rejected_total(&self) -> u64 {
+        self.production_connection_conflict_rejected
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_retired_frame(&self) {
+        self.production_connection_retired_frame
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_retired_frame_total(&self) -> u64 {
+        self.production_connection_retired_frame
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_closed_rejected(&self) {
+        self.production_connection_closed_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_closed_rejected_total(&self) -> u64 {
+        self.production_connection_closed_rejected
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_missing_context(&self) {
+        self.production_connection_missing_context
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_missing_context_total(&self) -> u64 {
+        self.production_connection_missing_context
+            .load(Ordering::Relaxed)
+    }
+    pub fn inc_production_connection_policy_changed(&self) {
+        self.production_connection_policy_changed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_connection_policy_changed_total(&self) -> u64 {
+        self.production_connection_policy_changed
+            .load(Ordering::Relaxed)
+    }
     pub fn inc_production_peer_connected(&self) {
         self.production_peer_connected
             .fetch_add(1, Ordering::Relaxed);

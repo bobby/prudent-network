@@ -185,7 +185,7 @@ async fn accept_loop_drives_peer_up_frames_and_peer_down_through_mailbox() {
     //    accept loop sees the inbound peer = the client).
     let evt = next_event(&mut mailbox_rx).await;
     match evt {
-        TransportEvent::PeerUp(p) => assert_eq!(
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(
             p, client_thumb,
             "PeerUp carries the client's L15 thumbprint"
         ),
@@ -436,4 +436,108 @@ async fn accept_loop_exits_on_shutdown_signal_with_no_connected_peer() {
     assert!(peers.is_empty());
     assert_eq!(server.metrics.production_peer_connected_total(), 0);
     assert_eq!(server.metrics.production_peer_disconnected_total(), 0);
+}
+
+/// Both duplicate outcomes preserve one current physical owner and its events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_survives_old_connection_cleanup() {
+    use sha2::{Digest as _, Sha256};
+    let selection = |connection: &prudent_mesh::quic::PeerConnection| -> [u8; 32] {
+        let mut material = zeroize::Zeroizing::new([0u8; 32]);
+        connection
+            .quinn()
+            .export_keying_material(
+                &mut *material,
+                b"EXPERIMENTAL-Prudent-Connection-Selection-v1",
+                b"",
+            )
+            .unwrap();
+        Sha256::digest(material.as_slice()).into()
+    };
+    let server = build_endpoint([0x51; 32], [0x52; 32]);
+    let client = build_endpoint([0x53; 32], [0x54; 32]);
+    let address = server.endpoint.local_addr().unwrap();
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let (tx, mut rx) = mpsc::channel(64);
+    let (shutdown, shutdown_rx) = broadcast::channel(4);
+    let task = tokio::spawn(accept_loop(
+        server.endpoint.clone(),
+        peers.clone(),
+        tx,
+        server.metrics.clone(),
+        test_data_plane(&peers),
+        #[cfg(feature = "admission-trust")]
+        None,
+        shutdown_rx,
+    ));
+    let first = connect(&client.endpoint, address, "peer.prudent-mesh.local")
+        .await
+        .unwrap();
+    assert!(
+        matches!(next_event(&mut rx).await, TransportEvent::PeerReady { thumb, roles: None } if thumb == client.thumb)
+    );
+    let first_id = peers.get(client.thumb).unwrap().quinn().stable_id();
+    let second = connect(&client.endpoint, address, "peer.prudent-mesh.local")
+        .await
+        .unwrap();
+    wait_for_metric(|| {
+        server.metrics.production_connection_replaced_total()
+            + server
+                .metrics
+                .production_connection_duplicate_rejected_total()
+    })
+    .await;
+    let second_wins = selection(&second) < selection(&first);
+    let (winner, loser) = if second_wins {
+        assert!(
+            matches!(next_event(&mut rx).await, TransportEvent::PeerReady { thumb, roles: None } if thumb == client.thumb)
+        );
+        assert_ne!(
+            peers.get(client.thumb).unwrap().quinn().stable_id(),
+            first_id
+        );
+        assert_eq!(server.metrics.production_connection_replaced_total(), 1);
+        (&second, &first)
+    } else {
+        assert_eq!(
+            peers.get(client.thumb).unwrap().quinn().stable_id(),
+            first_id
+        );
+        assert_eq!(
+            server
+                .metrics
+                .production_connection_duplicate_rejected_total(),
+            1
+        );
+        (&first, &second)
+    };
+    let winner_id = peers.get(client.thumb).unwrap().quinn().stable_id();
+    loser.quinn().close(0u32.into(), b"retire old session");
+    if second_wins {
+        wait_for_metric(|| server.metrics.production_connection_stale_cleanup_total()).await;
+        wait_for_metric(|| server.metrics.production_peer_disconnected_total()).await;
+        assert_eq!(server.metrics.production_peer_disconnected_total(), 1);
+    }
+    assert_eq!(
+        peers.get(client.thumb).map(|c| c.quinn().stable_id()),
+        Some(winner_id)
+    );
+    winner.send_revocation_mutation(b"still-live").unwrap();
+    match next_event(&mut rx).await {
+        TransportEvent::Frame {
+            from,
+            frame: RoutingFrame::RevMut(bytes),
+        } => {
+            assert_eq!(from, client.thumb);
+            assert_eq!(bytes.as_ref(), b"still-live");
+        }
+        other => panic!("stale cleanup emitted an unexpected event: {other:?}"),
+    }
+    winner.quinn().close(0u32.into(), b"winner done");
+    assert!(
+        matches!(next_event(&mut rx).await, TransportEvent::PeerDown(thumb) if thumb == client.thumb)
+    );
+    assert!(peers.is_empty());
+    let _ = shutdown.send(());
+    let _ = timeout(Duration::from_secs(3), task).await;
 }

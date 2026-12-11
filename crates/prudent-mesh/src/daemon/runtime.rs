@@ -19,7 +19,7 @@
 //!   that increments them.
 //! - **3-D.3a.1**: production [`PeerDelivery`] impl (`QuicDelivery`)
 //!   + peer connection registry.
-//! - **3-D.3a.2**: accept loop + per-peer inbound task; `PeerUp` /
+//! - **3-D.3a.2**: accept loop + per-peer inbound task; `PeerReady` /
 //!   `PeerDown` flow into the runner mailbox.
 //! - **3-D.3a.3**: bootstrap connect loop with 32-concurrent cap,
 //!   5 s timeout, 60 s ± 10 s jitter retry.
@@ -168,10 +168,24 @@ pub struct QuicPeerLinks {
     ipv6: crate::data_plane::forwarder::PeerConnections,
 }
 
+#[cfg(feature = "admission-trust")]
+enum CommitGateError {
+    Time(prudent_admission::verifier::VerifierError),
+    PolicyChanged,
+}
+
+enum InstallOutcome {
+    Installed(Option<PeerConnection>),
+    Duplicate,
+    AtCapacity,
+    Conflict,
+    Closed,
+}
+
 impl QuicPeerLinks {
     /// Empty registry tied to a specific [`NetworkGid`](prudent_core::address::NetworkGid). The GID is
-    /// captured so [`Self::register`] can derive each peer's L15
-    /// IPv6 address from its thumbprint at insert time.
+    /// used by native admission to derive each peer's L15 address from
+    /// its complete authenticated keyset before committing either index.
     pub fn new(network_gid: prudent_core::address::NetworkGid) -> Self {
         Self {
             network_gid,
@@ -188,41 +202,20 @@ impl QuicPeerLinks {
         self.network_gid
     }
 
-    /// Insert or replace the [`PeerConnection`] for `peer` under
-    /// both indexes (thumbprint + IPv6). Replacing is rare in
-    /// production (the inbound task removes on close before the
-    /// bootstrap loop reconnects) but supported so a duplicate
-    /// accept/connect race doesn't wedge.
-    ///
-    /// `ipv6` MUST be the L15-derived address for `peer` under
-    /// `self.network_gid` — the caller (always
-    /// `handle_accepted_connection` in production) gets both from
-    /// the single [`crate::quic::PeerConnection::peer_thumbprint_
-    /// and_address`] cert extraction so they cannot disagree.
-    ///
-    /// Lock order: `thumb` first, then `ipv6`. Used consistently
-    /// across `register` and `unregister` so deadlocking is
-    /// structurally impossible.
+    /// Insert or replace a connection projection under both indexes.
+    /// This helper supports lookup/forwarding fixtures and explicit projections;
+    /// native daemon admission uses the ownership-checked `install` commit.
+    /// `ipv6` must be the L15-derived address for the full `peer` identity.
+    /// Lock order is thumbprint then IPv6. This method publishes no lifecycle
+    /// event and is not an admission boundary.
     pub fn register(
         &self,
         peer: PubkeyThumbprint,
         ipv6: prudent_core::address::Ipv6Address,
         conn: PeerConnection,
     ) {
-        let _: Result<(), core::convert::Infallible> =
-            self.register_if(peer, ipv6, conn, || Ok(()));
-    }
-
-    fn register_if<E>(
-        &self,
-        peer: PubkeyThumbprint,
-        ipv6: prudent_core::address::Ipv6Address,
-        conn: PeerConnection,
-        check: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E> {
         let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
         let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
-        check()?;
         // If a prior entry for this thumb is being replaced under a
         // different IPv6 (shouldn't happen given L15 injectivity,
         // but possible if a caller passes mismatched args), drop
@@ -235,21 +228,104 @@ impl QuicPeerLinks {
         thumb.by_thumb.insert(peer, conn.clone());
         thumb.by_thumb_to_ipv6.insert(peer, ipv6);
         ipv6_map.insert(ipv6, conn);
-        Ok(())
     }
 
-    /// Remove `peer` from the registry under both indexes. Returns
-    /// the dropped connection (if any). Called by the inbound task
-    /// on connection close so the caller can run any per-connection
-    /// teardown (logging, metrics) before the `PeerConnection`'s
-    /// `Drop` releases the quinn handle.
-    ///
-    /// O(1): the `by_thumb_to_ipv6` reverse index hands us the
-    /// matching IPv6 directly, avoiding a linear scan over the
-    /// IPv6 map for a `remote_address()` match. The L15 binding
-    /// guarantees the thumbprint→IPv6 mapping is injective so the
-    /// reverse pointer is unambiguous even when two peers share a
-    /// NAT `remote_address()`.
+    /// Native publication: validation, both indexes and the lifecycle event
+    /// share one local critical section. All source I/O precedes this call.
+    fn install<E>(
+        &self,
+        peer: PubkeyThumbprint,
+        ipv6: prudent_core::address::Ipv6Address,
+        conn: PeerConnection,
+        check: impl FnOnce() -> Result<(), E>,
+        publish: impl FnOnce(),
+    ) -> Result<InstallOutcome, E> {
+        let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
+        let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
+        if conn.is_retired() || conn.quinn().close_reason().is_some() {
+            return Ok(InstallOutcome::Closed);
+        }
+        let old = thumb.by_thumb.get(&peer);
+        if let Some(at_address) = ipv6_map.get(&ipv6) {
+            if !old.is_some_and(|current| {
+                current.quinn().stable_id() == at_address.quinn().stable_id()
+            }) {
+                return Ok(InstallOutcome::Conflict);
+            }
+        }
+        if let Some(current) = old {
+            if !current.is_retired()
+                && current.quinn().close_reason().is_none()
+                && conn.selection_id() >= current.selection_id()
+            {
+                return Ok(InstallOutcome::Duplicate);
+            }
+        } else if thumb.by_thumb.len() >= crate::routing::runner::MAX_DIRECT_PEERS {
+            return Ok(InstallOutcome::AtCapacity);
+        }
+        check()?;
+        if let Some(old_address) = thumb.by_thumb_to_ipv6.insert(peer, ipv6) {
+            if old_address != ipv6 {
+                ipv6_map.remove(&old_address);
+            }
+        }
+        let displaced = thumb.by_thumb.insert(peer, conn.clone());
+        if let Some(old) = &displaced {
+            old.mark_retired();
+        }
+        ipv6_map.insert(ipv6, conn);
+        publish();
+        Ok(InstallOutcome::Installed(displaced))
+    }
+
+    /// A physical task owns cleanup only while its exact connection is current.
+    /// Keep a connection handle alive during this comparison (stable IDs are local).
+    fn remove_owner(
+        &self,
+        peer: PubkeyThumbprint,
+        conn: &PeerConnection,
+        publish: impl FnOnce(),
+    ) -> Option<PeerConnection> {
+        let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
+        let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
+        if thumb
+            .by_thumb
+            .get(&peer)
+            .is_none_or(|current| current.quinn().stable_id() != conn.quinn().stable_id())
+        {
+            return None;
+        }
+        let removed = thumb.by_thumb.remove(&peer)?;
+        removed.mark_retired();
+        if let Some(address) = thumb.by_thumb_to_ipv6.remove(&peer) {
+            ipv6_map.remove(&address);
+        }
+        publish();
+        Some(removed)
+    }
+
+    /// Serialize control-frame publication against replacement and PeerDown.
+    fn with_owner<R>(
+        &self,
+        peer: PubkeyThumbprint,
+        conn: &PeerConnection,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let thumb = self.thumb.read().expect("quic peer links thumb poisoned");
+        if conn.is_retired()
+            || thumb
+                .by_thumb
+                .get(&peer)
+                .is_none_or(|current| current.quinn().stable_id() != conn.quinn().stable_id())
+        {
+            return None;
+        }
+        Some(action())
+    }
+
+    /// Remove an explicit projection by identity under both indexes.
+    /// Native inbound-task cleanup must use `remove_owner`, so a displaced
+    /// physical task cannot delete a replacement connection or its admission.
     pub fn unregister(&self, peer: PubkeyThumbprint) -> Option<PeerConnection> {
         let mut thumb = self.thumb.write().expect("quic peer links thumb poisoned");
         let mut ipv6_map = self.ipv6.write().expect("quic peer links ipv6 poisoned");
@@ -866,7 +942,7 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 //
 // Bundles everything the per-peer accept/connect path needs to run
 // `vc_negotiate` against an inbound or outbound peer before emitting
-// `PeerUp`. Feature-gated on `admission-trust`: in builds without the
+// `PeerReady`. Feature-gated on `admission-trust`: in builds without the
 // feature the `Verifier` type doesn't link, the gate code path is
 // cfg-stripped, and the parameter doesn't exist on the loop signatures
 // — keeping the L22 lane (no-default-features) clean.
@@ -877,7 +953,7 @@ impl<T: crate::tun::TunDevice + 'static> Clone for InboundDataPlaneDeps<T> {
 
 /// Admission-trust context handed to the accept + bootstrap loops so
 /// they can run `PeerConnection::vc_negotiate` before emitting
-/// `PeerUp`. Built once at boot from the daemon's single Member VC
+/// `PeerReady`. Built once at boot from the daemon's single Member VC
 /// (per ADR-0068's "one identity per daemon" deployment shape).
 /// Multi-VC selection-by-peer-scope is a deferred follow-up;
 /// `run_daemon` fails-fast at startup if `cfg.member_vc_paths.len() > 1`
@@ -943,12 +1019,9 @@ pub struct AdmissionContext {
     /// [`crate::routing::runner::TreeRunner::disconnect_revoked`] to
     /// evict any connected peer now in the set. The **source** is a
     /// `RevocationPoller` (ADR-0024) in production — the same status-list
-    /// polling machinery the consumer agents consume. Until a real
-    /// status source is wired (production's verifier currently uses the
-    /// empty status stub — see `trust_anchors::build_trust_mode`), the
-    /// daemon holds the sender and never fires it, so the sweep is wired
-    /// but dormant; the loop is the gap #11 named, and it activates the
-    /// moment a source drives this channel. Tests drive it directly.
+    /// polling machinery the consumer agents consume. A configured file-backed
+    /// snapshot supplies live changes; without a configured source the poll
+    /// loop remains dormant. Online authoritative refresh remains #14.
     pub revoked_rx: watch::Receiver<Arc<std::collections::HashSet<PubkeyThumbprint>>>,
     /// M4.2b: the poll loop publishes revoked deltas here — this feeds
     /// `revoked_rx` → `revocation_sweep_loop` → `disconnect_revoked`.
@@ -1022,7 +1095,7 @@ fn bump_vc_negotiation_counter(metrics: &MeshMetrics, err: &crate::trust::TrustE
 ///   1. extracts the peer's L15 [`PubkeyThumbprint`] from the
 ///      verified cert,
 ///   2. registers the [`PeerConnection`] in `peers`,
-///   3. emits [`TransportEvent::PeerUp`] into `mailbox_tx`,
+///   3. emits [`TransportEvent::PeerReady`] into `mailbox_tx`,
 ///   4. spawns the per-peer inbound task that pumps received frames
 ///      into `mailbox_tx` and tears down on close,
 ///   5. bumps `production_peer_connected_total`.
@@ -1135,21 +1208,21 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
 /// Wire up an established [`PeerConnection`] coming from either
 /// direction — inbound (server-side `accept_loop`) or outbound
 /// (client-side `bootstrap_loop`). Extracts the peer thumbprint,
-/// registers in `peers`, emits `PeerUp`, spawns the per-peer
+/// registers in `peers`, emits `PeerReady`, spawns the per-peer
 /// inbound task.
 ///
 /// The 3-D.3a.2 implementation was inbound-only; widened by
-/// 3-D.3a.3 to serve both directions so register / PeerUp /
+/// 3-D.3a.3 to serve both directions so register / PeerReady /
 /// inbound-task spawn are identical regardless of who initiated.
 ///
-/// Returns an error only if the thumbprint extraction or `PeerUp`
+/// Returns an error only if the thumbprint extraction or `PeerReady`
 /// mailbox send fails. In either case the connection is dropped (no
 /// register, no inbound task spawn) so the registry stays consistent.
 ///
 /// **3-D.3c.3 — admission gate.** With the `admission-trust` feature
 /// on and the endpoint's `TrustMode` requiring VC exchange, this
 /// function runs `PeerConnection::vc_negotiate` **before** register +
-/// `PeerUp`. The `is_initiator` flag carries the connection direction
+/// `PeerReady`. The `is_initiator` flag carries the connection direction
 /// (`true` = outbound bootstrap connect; `false` = inbound accept).
 /// On failure: per-variant counter bumped (per L28 /
 /// `feedback_dedicated_failure_counters.md`), connection closed with
@@ -1172,8 +1245,17 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         .map_err(DaemonError::AcceptPeerIdentity)?;
 
     let remote_addr = conn.remote_address();
+    #[cfg(feature = "admission-trust")]
+    let decision_mode = conn.endpoint().trust_mode();
+    #[cfg(feature = "admission-trust")]
+    if decision_mode.requires_vc_exchange() && admission.is_none() {
+        metrics.inc_production_connection_missing_context();
+        tracing::error!("admission-gated endpoint has no admission context; connection rejected");
+        conn.retire();
+        return Ok(());
+    }
 
-    // 3-D.3c.3: admission gate. Runs before register + PeerUp so a
+    // 3-D.3c.3: admission gate. Runs before register + PeerReady so a
     // failed VC negotiation never reaches the runner's PeerTable —
     // the dropped connection is invisible from the routing layer's
     // perspective, exactly as if the TLS handshake itself had
@@ -1204,47 +1286,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         scopes = %fmt_scopes(&claim.effective_capabilities),
                         "vc_negotiate: admission OK"
                     );
-                    // ADR-0077 (#1): carry the peer's gateway-role
-                    // authorization into runner state, keyed on the
-                    // AUTHENTICATED thumbprint, so the advert-downgrade gate
-                    // enforces it. Emitted here — before `register` + the
-                    // `PeerUp` below — so the runner records it ahead of any
-                    // advert the peer can send. Closes the bypass where the
-                    // daemon path (unlike the runner's `admit_quic_peer_with_vc`)
-                    // left `vc_gateway_authorization` unpopulated, trusting an
-                    // unauthorized peer's self-signed `is_gateway` flag.
-                    let authorized =
-                        crate::trust::vc_authorizes_gateway(&claim.effective_capabilities);
-                    if let Err(e) = mailbox_tx
-                        .send(TransportEvent::VcGatewayAuthorization {
-                            thumb: peer_thumb,
-                            authorized,
-                        })
-                        .await
-                    {
-                        // Mailbox closed — runner exited. Nothing registered
-                        // yet, so just bail (mirrors the PeerUp-send path).
-                        return Err(DaemonError::MailboxClosed(format!(
-                            "VcGatewayAuthorization send: {e}"
-                        )));
-                    }
-                    // M5: same recording for the federation-carrier role
-                    // (`mesh.federation`), same ordering guarantee — before
-                    // `register` + `PeerUp`, so the runner's advert-ingest
-                    // gate sees the authorization ahead of any advert.
-                    let federation_authorized =
-                        crate::trust::vc_authorizes_federation(&claim.effective_capabilities);
-                    if let Err(e) = mailbox_tx
-                        .send(TransportEvent::VcFederationAuthorization {
-                            thumb: peer_thumb,
-                            authorized: federation_authorized,
-                        })
-                        .await
-                    {
-                        return Err(DaemonError::MailboxClosed(format!(
-                            "VcFederationAuthorization send: {e}"
-                        )));
-                    }
                     verified_admission = Some(claim);
                 }
                 Err(err) => {
@@ -1254,7 +1295,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                         remote = %remote_addr,
                         is_initiator,
                         error = %err,
-                        "vc_negotiate: admission rejected; dropping connection (no register, no PeerUp)"
+                        "vc_negotiate: admission rejected; dropping connection (no register, no PeerReady)"
                     );
                     // The peer-delivery sync point lives in
                     // `negotiate_vc_inner`: its `send.finish()` +
@@ -1269,53 +1310,124 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         }
     }
 
-    // Reserve mailbox capacity before any peer becomes usable. A stalled
-    // runner must not turn an expired verified result into a fresh admission.
-    let peer_up = mailbox_tx
+    // Reserve one atomic lifecycle event before taking any registry lock.
+    let peer_ready = mailbox_tx
         .clone()
         .reserve_owned()
         .await
-        .map_err(|e| DaemonError::MailboxClosed(format!("PeerUp reserve: {e}")))?;
+        .map_err(|e| DaemonError::MailboxClosed(format!("PeerReady reserve: {e}")))?;
     #[cfg(feature = "admission-trust")]
-    let registered = if let (Some(claim), Some(admission)) = (&verified_admission, &admission) {
-        let mut reg = admission
-            .admitted_members
-            .lock()
-            .map_err(|_| DaemonError::MailboxClosed("admission registry poisoned".into()))?;
-        let result = peers.register_if(peer_thumb, peer_ipv6, conn.clone(), || {
-            // This is the local admission commit point: capacity and all
-            // registry locks are acquired; no blocking I/O follows publication.
-            claim.check_time()?;
-            reg.insert(
-                peer_thumb,
-                prudent_admission::agents::MemberView {
-                    vc_id: claim.claim.vc_id,
-                    issuer: claim.issuer.clone(),
-                    subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
-                    subject_keys: claim.claim.subject_keys.clone(),
-                    capabilities: claim.effective_capabilities.clone(),
-                    valid_until: claim.valid_until(),
-                    status_list_ref: claim.claim.status_list_ref.clone(),
-                },
-            );
-            Ok::<(), prudent_admission::verifier::VerifierError>(())
-        });
-        if result.is_err() {
-            metrics.inc_production_vc_negotiation_peer_vc_invalid();
-            conn.quinn()
-                .close(1u32.into(), b"admission evidence expired");
-            return Ok(());
+    let outcome = {
+        let mut registry =
+            match &admission {
+                Some(context) => Some(context.admitted_members.lock().map_err(|_| {
+                    DaemonError::MailboxClosed("admission registry poisoned".into())
+                })?),
+                None => None,
+            };
+        let roles = verified_admission
+            .as_ref()
+            .map(|claim| crate::transport::PeerRoles {
+                gateway: crate::trust::vc_authorizes_gateway(&claim.effective_capabilities),
+                federation: crate::trust::vc_authorizes_federation(&claim.effective_capabilities),
+            });
+        let result = peers.install(
+            peer_thumb,
+            peer_ipv6,
+            conn.clone(),
+            || {
+                if !Arc::ptr_eq(&decision_mode, &conn.endpoint().trust_mode()) {
+                    return Err(CommitGateError::PolicyChanged);
+                }
+                if let Some(claim) = &verified_admission {
+                    claim.check_time().map_err(CommitGateError::Time)?;
+                }
+                Ok(())
+            },
+            || {
+                if let Some(registry) = registry.as_mut() {
+                    if let Some(claim) = &verified_admission {
+                        registry.insert(
+                            peer_thumb,
+                            prudent_admission::agents::MemberView {
+                                vc_id: claim.claim.vc_id,
+                                issuer: claim.issuer.clone(),
+                                subject_pubkey_thumbprint: claim.claim.subject_pubkey_thumbprint,
+                                subject_keys: claim.claim.subject_keys.clone(),
+                                capabilities: claim.effective_capabilities.clone(),
+                                valid_until: claim.valid_until(),
+                                status_list_ref: claim.claim.status_list_ref.clone(),
+                            },
+                        );
+                    } else {
+                        registry.remove(&peer_thumb);
+                    }
+                }
+                peer_ready.send(TransportEvent::PeerReady {
+                    thumb: peer_thumb,
+                    roles,
+                });
+            },
+        );
+        match result {
+            Ok(outcome) => outcome,
+            Err(CommitGateError::Time(error)) => {
+                metrics.inc_production_vc_negotiation_peer_vc_invalid();
+                tracing::warn!(%error, "admission deadline rejected at connection commit");
+                conn.retire();
+                return Ok(());
+            }
+            Err(CommitGateError::PolicyChanged) => {
+                metrics.inc_production_connection_policy_changed();
+                conn.retire();
+                return Ok(());
+            }
         }
-        true
-    } else {
-        false
     };
     #[cfg(not(feature = "admission-trust"))]
-    let registered = false;
-    if !registered {
-        peers.register(peer_thumb, peer_ipv6, conn.clone());
+    let outcome = match peers.install(
+        peer_thumb,
+        peer_ipv6,
+        conn.clone(),
+        || Ok::<(), core::convert::Infallible>(()),
+        || {
+            peer_ready.send(TransportEvent::PeerReady {
+                thumb: peer_thumb,
+                roles: None,
+            });
+        },
+    ) {
+        Ok(outcome) => outcome,
+        Err(never) => match never {},
+    };
+    match outcome {
+        InstallOutcome::Installed(displaced) => {
+            if let Some(old) = displaced {
+                old.retire();
+                metrics.inc_production_connection_replaced();
+            }
+        }
+        InstallOutcome::Duplicate => {
+            metrics.inc_production_connection_duplicate_rejected();
+            conn.retire();
+            return Ok(());
+        }
+        InstallOutcome::AtCapacity => {
+            metrics.inc_production_connection_cap_rejected();
+            conn.retire();
+            return Ok(());
+        }
+        InstallOutcome::Conflict => {
+            metrics.inc_production_connection_conflict_rejected();
+            conn.retire();
+            return Ok(());
+        }
+        InstallOutcome::Closed => {
+            metrics.inc_production_connection_closed_rejected();
+            conn.retire();
+            return Ok(());
+        }
     }
-    peer_up.send(TransportEvent::PeerUp(peer_thumb));
     metrics.inc_production_peer_connected();
     tracing::info!(peer = %hex::encode(peer_thumb.0), remote = %remote_addr, peer_count = peers.len(), "accept_loop: peer connected");
 
@@ -1391,6 +1503,8 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     let callback_metrics = Arc::clone(&metrics);
     let callback_mailbox = mailbox_tx.clone();
     let callback_thumb = peer_thumb;
+    let callback_peers = peers.clone();
+    let callback_connection = conn.clone();
     let on_control = move |received: crate::quic::ReceivedFrame| {
         let routing_frame = match translate_received_frame(received, &callback_metrics) {
             Some(f) => f,
@@ -1400,7 +1514,14 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
             from: callback_thumb,
             frame: routing_frame,
         };
-        match callback_mailbox.try_send(event) {
+        let sent = callback_peers.with_owner(callback_thumb, &callback_connection, || {
+            callback_mailbox.try_send(event)
+        });
+        let Some(sent) = sent else {
+            callback_metrics.inc_production_connection_retired_frame();
+            return;
+        };
+        match sent {
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 callback_metrics.inc_production_runner_mailbox_full();
@@ -1419,7 +1540,7 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     };
 
     let result = crate::data_plane::forwarder::inbound_loop_for_connection(
-        conn,
+        conn.clone(),
         Arc::clone(&data_plane.tun),
         Arc::clone(&data_plane.next_hop),
         peers.data_plane_view(),
@@ -1435,6 +1556,9 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
                 "peer_inbound_task: peer closed connection"
             );
         }
+        Err(e) if conn.is_retired() => {
+            tracing::debug!(error = %e, "peer_inbound_task: retired connection ended");
+        }
         Err(e) => {
             tracing::warn!(
                 peer = %hex::encode(peer_thumb.0),
@@ -1444,37 +1568,34 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
         }
     }
 
-    // Cleanup: unregister + PeerDown + counter bump. Order:
-    //  1. unregister so any outbound send_frame in-flight from the
-    //     runner gets UnknownPeer rather than a stale connection
-    //     reference,
-    //  2. emit PeerDown so the runner cleans up its peer-table
-    //     entry — a send Err here means the runner has exited; bump
-    //     the dedicated counter (F1) per `feedback_silent_drop_at_send_call_sites.md`
-    //     rather than `let _ = ...`,
-    //  3. bump the disconnected counter so operator dashboards
-    //     reflect the disconnect.
-    peers.unregister(peer_thumb);
-    // M4.2b: prune the admitted-member registry so it tracks only
-    // currently-connected peers. A poisoned lock is a bug elsewhere; skip the
-    // prune (the poll loop's reconciliation tolerates a stale entry) rather
-    // than panic in the disconnect path.
+    // Reserve before locking; re-check exact ownership after any queue wait.
+    let peer_down = mailbox_tx.clone().reserve_owned().await.ok();
     #[cfg(feature = "admission-trust")]
-    if let Some(reg) = &admitted_members {
-        if let Ok(mut reg) = reg.lock() {
-            reg.remove(&peer_thumb);
+    let mut registry = match &admitted_members {
+        Some(registry) => match registry.lock() {
+            Ok(registry) => Some(registry),
+            Err(_) => {
+                metrics.inc_revocation_poll_failed();
+                tracing::warn!("connection cleanup: admission registry poisoned");
+                None
+            }
+        },
+        None => None,
+    };
+    let removed = peers.remove_owner(peer_thumb, &conn, || {
+        #[cfg(feature = "admission-trust")]
+        if let Some(registry) = registry.as_mut() {
+            registry.remove(&peer_thumb);
         }
-    }
-    if mailbox_tx
-        .send(TransportEvent::PeerDown(peer_thumb))
-        .await
-        .is_err()
-    {
-        metrics.inc_production_peer_down_send_failed();
-        tracing::warn!(
-            peer = %hex::encode(peer_thumb.0),
-            "peer_inbound_task: runner mailbox closed; PeerDown lost (runner exited before per-peer cleanup)"
-        );
+        if let Some(permit) = peer_down {
+            permit.send(TransportEvent::PeerDown(peer_thumb));
+        } else {
+            metrics.inc_production_peer_down_send_failed();
+            tracing::warn!("connection cleanup: runner mailbox closed");
+        }
+    });
+    if removed.is_none() {
+        metrics.inc_production_connection_stale_cleanup();
     }
     metrics.inc_production_peer_disconnected();
     tracing::info!(
@@ -1557,7 +1678,7 @@ fn translate_received_frame(
 ///     parallel, capped at [`BOOTSTRAP_CONCURRENCY_CAP`] in-flight
 ///     attempts, each with a [`BOOTSTRAP_CONNECT_TIMEOUT`] deadline.
 ///   - Successful connections register the [`PeerConnection`] in
-///     `peer_links`, emit [`TransportEvent::PeerUp`] into
+///     `peer_links`, emit [`TransportEvent::PeerReady`] into
 ///     `mailbox_tx`, and spawn the per-peer inbound task.
 ///   - Failed attempts (timeout, `connect` error, thumbprint
 ///     mismatch) bump `production_bootstrap_connect_failures_total`
@@ -1774,7 +1895,7 @@ async fn next_candidate(
 
 /// One sweep over the unconnected bootstrap-peer set: spawn up to
 /// [`BOOTSTRAP_CONCURRENCY_CAP`] connect attempts in parallel via a
-/// [`Semaphore`], await all of them. Side effects (register / PeerUp
+/// [`Semaphore`], await all of them. Side effects (register / PeerReady
 /// / counters) are written directly from each spawned task; the
 /// outer loop only needs to wait for all attempts to settle before
 /// sleeping.
@@ -1792,7 +1913,7 @@ async fn next_candidate(
 ///      matches the bootstrap-list entry's expected thumbprint
 ///      (defends against an address-hijack where a different peer
 ///      answers on the listed `SocketAddr`), registers in
-///      `peer_links`, emits `PeerUp`, spawns the per-peer inbound
+///      `peer_links`, emits `PeerReady`, spawns the per-peer inbound
 ///      task, bumps `production_peer_connected_total`. The peer is
 ///      considered "connected" for this sweep and remaining
 ///      addresses are not attempted,
@@ -1892,7 +2013,7 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
 
                                 // Hand off to the same wire-up path
                                 // the accept loop uses so register +
-                                // PeerUp + inbound-task spawn are
+                                // PeerReady + inbound-task spawn are
                                 // identical for both directions.
                                 if let Err(e) = handle_accepted_connection(
                                     conn,
@@ -2596,8 +2717,10 @@ async fn revocation_poll_loop(
 
     // Thumbprints currently registered with the poller — so we know which to
     // unregister when a peer leaves the live admitted set.
-    let mut registered: std::collections::HashSet<PubkeyThumbprint> =
-        std::collections::HashSet::new();
+    let mut registered: std::collections::HashMap<
+        PubkeyThumbprint,
+        prudent_admission::agents::MemberView,
+    > = std::collections::HashMap::new();
     // The last inactive (revoked-or-expired) set we published, so we only
     // wake the sweep when the set actually changes (see below).
     let mut last_published: std::collections::HashSet<PubkeyThumbprint> =
@@ -2633,20 +2756,17 @@ async fn revocation_poll_loop(
                     };
                 let current: std::collections::HashSet<PubkeyThumbprint> =
                     views.iter().map(|v| v.subject_pubkey_thumbprint).collect();
-                // Register ONLY the members the poller isn't already tracking.
-                // `register_member` rescans all distinct issuers on each call,
-                // so re-registering the whole set every tick is O(N^2) for zero
-                // membership change. A rotated VC keeps the same thumbprint and
-                // is re-registered on the peer's next reconnect (which re-inserts
-                // into `admitted_members`), so a diff-based register is sound.
+                // A reconnect may replace its VC/status reference without an
+                // intervening empty registry tick. Re-register changed views;
+                // unchanged entries still avoid the poller's issuer rescan.
                 for view in views {
                     let thumb = view.subject_pubkey_thumbprint;
-                    if registered.contains(&thumb) {
+                    if registered.get(&thumb) == Some(&view) {
                         continue;
                     }
-                    match poller.register_member(view) {
+                    match poller.register_member(view.clone()) {
                         Ok(()) => {
-                            registered.insert(thumb);
+                            registered.insert(thumb, view);
                         }
                         Err(e) => {
                             // A rejected registration (poller cap) means this
@@ -2658,7 +2778,7 @@ async fn revocation_poll_loop(
                     }
                 }
                 let gone: Vec<PubkeyThumbprint> =
-                    registered.difference(&current).copied().collect();
+                    registered.keys().filter(|thumb| !current.contains(thumb)).copied().collect();
                 for thumb in gone {
                     poller.unregister_member(&thumb);
                     registered.remove(&thumb);
@@ -2687,7 +2807,7 @@ async fn revocation_poll_loop(
                             .map(|v| v.subject_pubkey_thumbprint)
                             .collect();
                         let inactive: std::collections::HashSet<PubkeyThumbprint> =
-                            registered.difference(&active).copied().collect();
+                            registered.keys().filter(|thumb| !active.contains(thumb)).copied().collect();
                         if inactive != last_published {
                             if !inactive.is_empty() {
                                 tracing::info!(
@@ -3433,3 +3553,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "ownership_tests.rs"]
+mod ownership_tests;

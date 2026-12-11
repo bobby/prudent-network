@@ -414,7 +414,7 @@ impl TreeRunnerLike for StubTreeRunner {
                             Some(event) => {
                                 let mut s = event_state.lock().await;
                                 match event {
-                                    TransportEvent::PeerUp(peer) => {
+                                    TransportEvent::PeerUp(peer) | TransportEvent::PeerReady { thumb: peer, .. } => {
                                         // L11: if a previously-known
                                         // dead identity comes back up
                                         // (kill_node + spawn_node in
@@ -463,8 +463,7 @@ impl TreeRunnerLike for StubTreeRunner {
                                     // production-daemon concerns; the actor-sim
                                     // stub runner has no gateway or federation
                                     // roles, so it ignores these events.
-                                    TransportEvent::VcGatewayAuthorization { .. } => {}
-                                    TransportEvent::VcFederationAuthorization { .. } => {}
+
                                 }
                                 let snap = s.snapshot();
                                 // We don't care whether anyone is
