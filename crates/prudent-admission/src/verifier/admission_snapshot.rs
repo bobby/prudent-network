@@ -640,19 +640,17 @@ impl STHCache for SnapshotFileSthCache {
             return STHLookup::Missing;
         };
         let observed_at = sth.observed_at_ms / 1_000;
-        // Saturating age (clock-skew lenient), mirroring `MemorySTHCache`.
-        let age = now_secs.saturating_sub(observed_at);
-        if age > self.ttl_secs() {
-            STHLookup::Stale
-        } else {
-            STHLookup::Fresh(SignedCheckpoint {
+        crate::transparency::cache::checkpoint_window(
+            SignedCheckpoint {
                 origin: "admission-snapshot".to_string(),
                 tree_size: sth.tree_size,
                 root_hash: sth.root_hash,
                 note_bytes: Vec::new(),
                 observed_at,
-            })
-        }
+            },
+            now_secs,
+            self.ttl_secs(),
+        )
     }
 
     fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {

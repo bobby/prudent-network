@@ -208,14 +208,14 @@ async fn admission_fetch_loop(
     } = deps;
 
     loop {
-        let now_ms = clock.now_ms();
+        let time = prudent_core::clock::DecisionTime::new(clock.clone());
         match fetch_signed_bootstrap_list(
             &site_did_uri,
             &resolver,
             &client,
             &verifier,
             expected_network_gid,
-            now_ms,
+            time,
         )
         .await
         {

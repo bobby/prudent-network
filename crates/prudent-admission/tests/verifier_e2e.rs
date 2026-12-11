@@ -305,7 +305,7 @@ impl World {
                 federation_groups: vec![],
             },
             required_capability: required,
-            now_ms: NOW_MS,
+            time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         })
     }
 }
@@ -380,7 +380,7 @@ fn accepts_happy_path_one_hop_chain() {
                     federation_groups: vec![],
                 },
                 required_capability: req.clone(),
-                now_ms: NOW_MS,
+                time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
             };
             content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
             input
@@ -469,7 +469,7 @@ fn accepts_two_hop_chain_with_anchor_issued_group() {
                     federation_groups: vec![group],
                 },
                 required_capability: req.clone(),
-                now_ms: NOW_MS,
+                time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
             };
             content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
             input
@@ -495,7 +495,7 @@ fn rejects_expired_credential() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: VALID_UNTIL + 1,
+        time: prudent_core::clock::FixedClock::new(VALID_UNTIL + 1).decision(),
     });
     assert!(matches!(res, Err(VerifierError::Expired { .. })));
 }
@@ -512,7 +512,7 @@ fn rejects_not_yet_valid_credential() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: VALID_FROM - 1,
+        time: prudent_core::clock::FixedClock::new(VALID_FROM - 1).decision(),
     });
     assert!(matches!(res, Err(VerifierError::NotYetValid { .. })));
 }
@@ -612,7 +612,7 @@ fn rejects_log_id_mismatch() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -645,7 +645,7 @@ fn rejects_missing_sth() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -687,7 +687,7 @@ fn rejects_stale_sth_distinct_from_missing() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -728,7 +728,7 @@ fn rejects_untrusted_issuer_with_no_chain() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -790,7 +790,7 @@ fn rejects_chain_l8_subset_violation() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -843,7 +843,7 @@ fn rejects_chain_tail_subject_mismatch() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::ChainBreak(_))));
 }
@@ -865,7 +865,7 @@ fn rejects_envelope_bytes_corrupted_via_payload_mutation() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     // Envelope decode may reject if the bytes are no longer valid
     // CBOR; if they are, hybrid verify will reject. Both are valid
@@ -973,7 +973,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::ChainSignature { hop: 0 })));
 }
@@ -1025,7 +1025,7 @@ fn rejects_chain_link_outside_temporal_validity() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::ChainTemporal { hop: 0 })));
 }
@@ -1097,7 +1097,7 @@ fn rejects_chain_link_garbage_envelope_payload() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -1139,7 +1139,7 @@ fn rejects_issuer_pubkeys_unauthenticated_when_trusted_root_pubkey_buffer_malfor
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -1195,7 +1195,7 @@ fn rejects_chain_too_long() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::ChainTooLong(_))));
 }
@@ -1315,7 +1315,7 @@ fn accepts_capability_delta_pure_add_grants_extra_scope() {
                     federation_groups: vec![],
                 },
                 required_capability: req.clone(),
-                now_ms: NOW_MS,
+                time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
             };
             content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
             input
@@ -1349,7 +1349,7 @@ fn rejects_capability_delta_removes_required_scope() {
                 federation_groups: vec![],
             },
             required_capability: req,
-            now_ms: NOW_MS,
+            time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1378,7 +1378,7 @@ fn rejects_capability_delta_wrong_vc_id() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::DeltaWrongVcId { .. })));
 }
@@ -1406,7 +1406,7 @@ fn rejects_capability_delta_issuer_mismatch() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -1435,7 +1435,7 @@ fn rejects_capability_delta_outside_temporal() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::DeltaTemporal { .. })));
 }
@@ -1465,7 +1465,7 @@ fn rejects_capability_delta_tampered_signature() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(res, Err(VerifierError::DeltaSignature { .. })));
 }
@@ -1521,7 +1521,7 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
                 federation_groups: vec![group.clone()],
             },
             required_capability: req_mesh.clone(),
-            now_ms: NOW_MS,
+            time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1539,7 +1539,7 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
                 federation_groups: vec![group],
             },
             required_capability: req_audit,
-            now_ms: NOW_MS,
+            time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1574,7 +1574,7 @@ fn rejects_presented_federation_group_with_untrusted_admin() {
             federation_groups: vec![group],
         },
         required_capability: req.clone(),
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(
         matches!(res, Err(VerifierError::FederationGroupUntrusted { group_id })
@@ -1624,7 +1624,7 @@ fn rejects_federation_group_tampered_signature() {
             federation_groups: vec![group],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -1699,7 +1699,7 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
                 federation_groups: vec![group],
             },
             required_capability: req,
-            now_ms: NOW_MS,
+            time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         };
         content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
         input
@@ -1733,7 +1733,7 @@ fn rejects_too_many_presented_deltas() {
             federation_groups: vec![],
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,
@@ -1783,7 +1783,7 @@ fn rejects_too_many_presented_groups() {
             federation_groups: many,
         },
         required_capability: req,
-        now_ms: NOW_MS,
+        time: prudent_core::clock::FixedClock::new(NOW_MS).decision(),
     });
     assert!(matches!(
         res,

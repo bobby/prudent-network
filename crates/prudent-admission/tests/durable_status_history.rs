@@ -569,7 +569,12 @@ fn persistent_status_write_failure_never_consumes_a_valid_rac_challenge() {
     let control = rusqlite::Connection::open(&path).unwrap();
     control.execute_batch("CREATE TRIGGER reject_meta BEFORE UPDATE ON prudent_status_meta BEGIN SELECT RAISE(ABORT,'injected storage failure'); END;").unwrap();
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, rac::NOW + 1, [0x77; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(rac::NOW + 1).decision(),
+            [0x77; 16]
+        ),
         Err(prudent_admission::issuer::rac::RacError::Membership(
             prudent_admission::verifier::VerifierError::StatusFetch(StatusError::History(
                 StatusHistoryError::Sqlite(_)
@@ -579,7 +584,12 @@ fn persistent_status_write_failure_never_consumes_a_valid_rac_challenge() {
     assert!(challenges.get(&rac::ID).unwrap().is_some());
     control.execute_batch("DROP TRIGGER reject_meta").unwrap();
     server
-        .handle_proof(&proof.encode(), &world.evidence, rac::NOW + 2, [0x77; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(rac::NOW + 2).decision(),
+            [0x77; 16],
+        )
         .unwrap();
     assert!(challenges.get(&rac::ID).unwrap().is_none());
 }

@@ -214,8 +214,13 @@ async fn happy_path_verifies_signed_bootstrap_list() {
         .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let verified =
-        verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS).expect("verify ok");
+    let verified = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect("verify ok");
 
     assert_eq!(verified, payload);
 }
@@ -245,8 +250,13 @@ async fn rejects_revoked_signer() {
 
     // Verifier's status bucket has bit `signer_bucket_index` flipped.
     let verifier = build_verifier(&issuer, &checkpoint, &[signer_bucket_index]);
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("revoked signer must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("revoked signer must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::SignerVerify(_)),
         "expected SignerVerify, got {err:?}"
@@ -271,8 +281,13 @@ async fn rejects_missing_capability() {
         .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("missing capability must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("missing capability must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::SignerVerify(_)),
         "expected SignerVerify, got {err:?}"
@@ -297,8 +312,13 @@ async fn rejects_expired_list() {
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     // Status is fresh; now equals this list's exclusive expiry.
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("expired list must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("expired list must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::Expired { .. }),
         "expected Expired, got {err:?}"
@@ -323,8 +343,13 @@ async fn rejects_not_yet_valid_list() {
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     // Status is fresh; this list starts one millisecond after now.
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("not-yet-valid list must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("not-yet-valid list must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::NotYetValid { .. }),
         "expected NotYetValid, got {err:?}"
@@ -349,8 +374,13 @@ async fn rejects_wrong_network_gid() {
         .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("wrong network GID must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("wrong network GID must be rejected");
     match err {
         AdmissionBootstrapError::WrongNetworkGid { expected, actual } => {
             assert_eq!(expected, NETWORK_GID);
@@ -383,8 +413,13 @@ async fn rejects_stripped_signature() {
     signed.envelope.signature.ed25519[0] ^= 0xFF;
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("corrupted signature must be rejected");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("corrupted signature must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::EnvelopeSignature(_)),
         "expected EnvelopeSignature, got {err:?}"
@@ -413,8 +448,13 @@ async fn rejects_mldsa_only_corruption() {
     signed.envelope.signature.mldsa[100] ^= 0xFF;
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
-        .expect_err("ML-DSA-only corruption must be rejected per L4");
+    let err = verify_signed_bootstrap_list(
+        signed,
+        &verifier,
+        NETWORK_GID,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    )
+    .expect_err("ML-DSA-only corruption must be rejected per L4");
     assert!(
         matches!(err, AdmissionBootstrapError::EnvelopeSignature(_)),
         "expected EnvelopeSignature, got {err:?}"

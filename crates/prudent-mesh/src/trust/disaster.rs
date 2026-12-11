@@ -173,7 +173,9 @@ impl CachedSnapshot {
 
     /// Returns `true` if the snapshot is still within the 30-day window.
     pub fn is_valid_at(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.captured_at_ms) <= Self::MAX_AGE_MS
+        self.captured_at_ms
+            .checked_add(Self::MAX_AGE_MS)
+            .is_some_and(|end| self.captured_at_ms <= now_ms && now_ms < end)
     }
 
     /// Returns the age of the snapshot at `now_ms` in milliseconds.

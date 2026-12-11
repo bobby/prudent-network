@@ -3,6 +3,8 @@ use prudent_core::reaffirmation::ReAffirmError;
 use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum RacError {
+    #[error("RAC decision time rejected: {0}")]
+    DecisionTime(#[from] prudent_core::clock::DecisionTimeError),
     #[error("RAC issuer requires its own matching root as the only trust anchor")]
     IssuerPolicy,
     #[error("membership authentication failed: {0}")]

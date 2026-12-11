@@ -121,7 +121,9 @@ fn poller_to_agent_round_trip() {
         .unwrap();
 
     let agent = CountingAgent::new();
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     agent.apply_state(&state).unwrap();
 
     assert_eq!(agent.applied.load(Ordering::SeqCst), 1);
@@ -152,7 +154,9 @@ fn revocation_delta_surfaces_to_agent() {
         .unwrap();
 
     let agent = CountingAgent::new();
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     agent.apply_state(&s1).unwrap();
 
     // Flip bit 0 to revoked.
@@ -163,7 +167,9 @@ fn revocation_delta_surfaces_to_agent() {
     );
     provider.insert("https://site.example/status/0.cbor", b2);
 
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
     agent.apply_state(&s2).unwrap();
 
     assert_eq!(agent.applied.load(Ordering::SeqCst), 2);
@@ -193,7 +199,9 @@ fn multi_issuer_fan_out() {
         .register_member(view(2, "did:web:b.example", &url_b, 0))
         .unwrap();
 
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let issuers: HashSet<_> = state.members.iter().map(|m| m.issuer.as_str()).collect();
     assert_eq!(state.members.len(), 2);
     assert!(issuers.contains("did:web:a.example"));
@@ -293,9 +301,15 @@ fn generation_monotonic() {
     poller
         .register_member(view(1, "did:web:site.example", &url, 0))
         .unwrap();
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
-    let s3 = poller.tick(1_700_000_700_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
+    let s3 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_700_000).decision())
+        .unwrap();
     assert!(s2.generation > s1.generation);
     assert!(s3.generation > s2.generation);
 }

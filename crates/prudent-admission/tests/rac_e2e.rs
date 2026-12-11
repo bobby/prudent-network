@@ -20,7 +20,12 @@ fn flow(world: &World) {
     let envelope = world.challenge(&server, NOW);
     let proof = world.proof(&envelope, NOW);
     let issued = server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0x66; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0x66; 16],
+        )
         .unwrap();
     assert_eq!(
         issued.rac.credential_digest,
@@ -28,17 +33,30 @@ fn flow(world: &World) {
     );
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW + 2)
+        .authenticate_member(
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     let live = world
         .verifier
-        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2)
+        .verify_rac(
+            &issued.envelope,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     assert_eq!(live.claim(), &issued.rac);
     assert!(live.valid_until() <= member.authority_valid_until());
     assert!(store.get(&ID).unwrap().is_none());
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16]
+        ),
         Err(RacError::ChallengeNotFound)
     ));
 }
@@ -65,7 +83,7 @@ fn liveness_for_empty_capabilities_does_not_grant_an_application_scope() {
         world.verifier.verify(VerifierInput::new(
             world.evidence.envelope.clone(),
             Scope::admission("mesh.peer").unwrap(),
-            NOW + 2
+            prudent_core::clock::FixedClock::new(NOW + 2).decision()
         )),
         Err(VerifierError::CapabilityNotGranted(_))
     ));
@@ -80,7 +98,12 @@ fn revocation_between_messages_preserves_challenge_and_denies_rac() {
         let proof = world.proof(&challenge, NOW);
         world.publish_status(&world.vc.status_list_ref, hops, Some(9), NOW + 1);
         assert!(matches!(
-            server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+            server.handle_proof(
+                &proof.encode(),
+                &world.evidence,
+                prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+                [0; 16]
+            ),
             Err(RacError::Membership(VerifierError::Revoked { .. }))
         ));
         assert!(store.get(&ID).unwrap().is_some());
@@ -95,7 +118,7 @@ fn every_federation_link_is_rechecked_at_proof_time() {
         let proof = world.proof(&world.challenge(&server, NOW), NOW);
         world.publish_status(&world.tcs[hop].status_list_ref, hop, Some(5), NOW + 1);
         assert!(
-            matches!(server.handle_proof(&proof.encode(),&world.evidence,NOW+1,[0;16]),Err(RacError::Membership(VerifierError::ChainRevoked{hop:actual,..})) if actual==hop)
+            matches!(server.handle_proof(&proof.encode(),&world.evidence,prudent_core::clock::FixedClock::new(NOW+1).decision(),[0;16]),Err(RacError::Membership(VerifierError::ChainRevoked{hop:actual,..})) if actual==hop)
         );
         assert!(store.get(&ID).unwrap().is_some());
     }
@@ -108,14 +131,24 @@ fn group_revocation_and_source_failure_are_not_optional_at_proof_time() {
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     world.source.fail.store(true, Ordering::SeqCst);
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        ),
         Err(RacError::Membership(VerifierError::StatusFetch(_)))
     ));
     assert!(store.get(&ID).unwrap().is_some());
     world.source.fail.store(false, Ordering::SeqCst);
     world.publish_status(&world.groups[0].status_list_ref, 0, Some(7), NOW + 2);
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16]
+        ),
         Err(RacError::Membership(
             VerifierError::FederationGroupRevoked { .. }
         ))
@@ -131,7 +164,12 @@ fn omitting_group_or_corrupting_receipt_cannot_reaffirm_foreign_member() {
     let mut bad = world.evidence.clone();
     bad.federation_groups.clear();
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &bad, NOW + 1, [0; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &bad,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        ),
         Err(RacError::Membership(
             VerifierError::TransitivityNotAuthorized { .. }
         ))
@@ -139,11 +177,21 @@ fn omitting_group_or_corrupting_receipt_cannot_reaffirm_foreign_member() {
     bad = world.evidence.clone();
     bad.chain[1].envelope.receipt.anchor.signature[0] ^= 1;
     assert!(server
-        .handle_proof(&proof.encode(), &bad, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &bad,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        )
         .is_err());
     assert!(store.get(&ID).unwrap().is_some());
     server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16],
+        )
         .unwrap();
 }
 #[test]
@@ -173,7 +221,12 @@ fn each_signed_authority_expiry_caps_challenge_and_issued_rac() {
         assert_eq!(c.valid_until, deadline);
         let proof = world.proof(&envelope, NOW);
         let issued = server
-            .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+            .handle_proof(
+                &proof.encode(),
+                &world.evidence,
+                prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+                [0; 16],
+            )
             .unwrap();
         assert_eq!(issued.rac.valid_until, deadline, "authority kind {kind}");
     }
@@ -189,7 +242,12 @@ fn proof_time_new_authority_cannot_extend_original_challenge_ceiling() {
     world.tcs[0].valid_until = NOW + 86_400_000;
     world.publish(NOW + 1);
     let issued = server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16],
+        )
         .unwrap();
     assert_eq!(issued.rac.valid_until, NOW + 120_000);
 }
@@ -201,11 +259,19 @@ fn same_uuid_different_signed_content_cannot_reuse_challenge_or_rac() {
     let envelope = world.challenge(&server, NOW);
     let proof = world.proof(&envelope, NOW);
     let old = world.evidence.clone();
-    let old_member = world.verifier.authenticate_member(&old, NOW).unwrap();
+    let old_member = world
+        .verifier
+        .authenticate_member(&old, prudent_core::clock::FixedClock::new(NOW).decision())
+        .unwrap();
     world.vc.capabilities = ScopeSet::new();
     world.publish(NOW + 1);
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16]),
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        ),
         Err(RacError::CredentialMismatch)
     ));
     assert!(store.get(&ID).unwrap().is_some());
@@ -216,21 +282,37 @@ fn same_uuid_different_signed_content_cannot_reuse_challenge_or_rac() {
         .proof_at_latest(refreshed.envelope.receipt.inclusion.log_index)
         .unwrap();
     let issued = server
-        .handle_proof(&proof.encode(), &refreshed, NOW + 2, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &refreshed,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16],
+        )
         .unwrap();
     let new_member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW + 2)
+        .authenticate_member(
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     assert!(matches!(
-        world
-            .verifier
-            .verify_rac(&issued.envelope, &new_member, &world.sites[0].did, NOW + 3),
+        world.verifier.verify_rac(
+            &issued.envelope,
+            &new_member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 3).decision()
+        ),
         Err(VerifierError::RacWrongCredential)
     ));
     world
         .verifier
-        .verify_rac(&issued.envelope, &old_member, &world.sites[0].did, NOW + 3)
+        .verify_rac(
+            &issued.envelope,
+            &old_member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 3).decision(),
+        )
         .unwrap();
 }
 #[test]
@@ -258,7 +340,7 @@ fn wrong_request_digest_key_thumbprint_timestamp_and_site_reject_without_inserti
                     nonce: NONCE,
                     challenge_id: ID
                 },
-                NOW
+                prudent_core::clock::FixedClock::new(NOW).decision()
             )
             .is_err());
         assert!(store.is_empty().unwrap());
@@ -296,11 +378,19 @@ fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     let issued = server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16],
+        )
         .unwrap();
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW + 2)
+        .authenticate_member(
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     let other = Verifier::new(
         vec![world.sites[0].root()],
@@ -309,34 +399,62 @@ fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
         LOG,
     );
     assert!(matches!(
-        other.verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2),
+        other.verify_rac(
+            &issued.envelope,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision()
+        ),
         Err(VerifierError::MembershipContextMismatch)
     ));
     let clone = world.verifier.clone();
     clone
-        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW + 2)
+        .verify_rac(
+            &issued.envelope,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     assert!(world
         .verifier
-        .verify_rac(&issued.envelope, &member, &world.sites[0].did, NOW - 1)
+        .verify_rac(
+            &issued.envelope,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW - 1).decision()
+        )
         .is_err());
     world.tcs[0].valid_until = NOW + 100;
     world.publish(NOW + 2);
     let shorter = world
         .verifier
-        .authenticate_member(&world.evidence, NOW + 2)
+        .authenticate_member(
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     assert_eq!(
         world
             .verifier
-            .verify_rac(&issued.envelope, &shorter, &world.sites[0].did, NOW + 3)
+            .verify_rac(
+                &issued.envelope,
+                &shorter,
+                &world.sites[0].did,
+                prudent_core::clock::FixedClock::new(NOW + 3).decision()
+            )
             .unwrap()
             .valid_until(),
         NOW + 100
     );
     assert!(world
         .verifier
-        .verify_rac(&issued.envelope, &shorter, &world.sites[0].did, NOW + 100)
+        .verify_rac(
+            &issued.envelope,
+            &shorter,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 100).decision()
+        )
         .is_err());
 }
 #[test]
@@ -423,7 +541,12 @@ fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
         proof.challenge_id = ID;
         assert!(
             matches!(
-                server.handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16]),
+                server.handle_proof(
+                    &proof.encode(),
+                    &world.evidence,
+                    prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+                    [0; 16]
+                ),
                 Err(RacError::MemberSignatureFailed)
             ),
             "field {field}"
@@ -434,7 +557,7 @@ fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
         .handle_proof(
             &world.proof(&envelope, NOW).encode(),
             &world.evidence,
-            NOW + 2,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
             [0; 16],
         )
         .unwrap();
@@ -445,13 +568,19 @@ fn membership_evidence_resource_limits_precede_decode_and_signature_work() {
     let mut evidence = world.evidence.clone();
     evidence.active_deltas = vec![world.evidence.envelope.clone(); 33];
     assert!(matches!(
-        world.verifier.authenticate_member(&evidence, NOW),
+        world.verifier.authenticate_member(
+            &evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(VerifierError::TooManyPresented { .. })
     ));
     evidence = world.evidence.clone();
     evidence.envelope.envelope.payload = vec![0; 64 * 1024 + 1];
     assert!(matches!(
-        world.verifier.authenticate_member(&evidence, NOW),
+        world.verifier.authenticate_member(
+            &evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(VerifierError::EvidenceTooLarge(_))
     ));
     evidence = world.evidence.clone();
@@ -459,7 +588,10 @@ fn membership_evidence_resource_limits_precede_decode_and_signature_work() {
     large.envelope.payload = vec![0; 48 * 1024];
     evidence.active_deltas = vec![large; 12];
     assert!(matches!(
-        world.verifier.authenticate_member(&evidence, NOW),
+        world.verifier.authenticate_member(
+            &evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(VerifierError::EvidenceTooLarge("aggregate evidence"))
     ));
 }
@@ -472,12 +604,22 @@ fn recovered_status_source_retries_the_same_valid_challenge() {
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     world.source.fail.store(true, Ordering::SeqCst);
     assert!(server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        )
         .is_err());
     assert!(store.get(&ID).unwrap().is_some());
     world.source.fail.store(false, Ordering::SeqCst);
     server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16],
+        )
         .unwrap();
 }
 #[test]
@@ -488,7 +630,12 @@ fn proof_time_shorter_authority_caps_the_new_rac() {
     world.tcs[0].valid_until = NOW + 120_000;
     world.publish(NOW + 1);
     let issued = server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16],
+        )
         .unwrap();
     assert_eq!(issued.rac.valid_until, NOW + 120_000);
 }
@@ -512,7 +659,7 @@ fn expired_or_not_yet_valid_base_cannot_create_a_challenge() {
                     nonce: NONCE,
                     challenge_id: ID
                 },
-                NOW
+                prudent_core::clock::FixedClock::new(NOW).decision()
             ),
             Err(RacError::Membership(_))
         ));
@@ -534,7 +681,7 @@ fn source_failure_or_revocation_at_request_cannot_insert_a_challenge() {
                 nonce: NONCE,
                 challenge_id: ID
             },
-            NOW
+            prudent_core::clock::FixedClock::new(NOW).decision()
         ),
         Err(RacError::Membership(VerifierError::StatusFetch(_)))
     ));
@@ -549,7 +696,7 @@ fn source_failure_or_revocation_at_request_cannot_insert_a_challenge() {
                 nonce: NONCE,
                 challenge_id: ID
             },
-            NOW
+            prudent_core::clock::FixedClock::new(NOW).decision()
         ),
         Err(RacError::Membership(VerifierError::Revoked { .. }))
     ));
@@ -561,7 +708,10 @@ fn missing_foreign_path_and_unused_direct_path_are_rejected() {
     let mut evidence = world.evidence.clone();
     evidence.chain.clear();
     assert!(matches!(
-        world.verifier.authenticate_member(&evidence, NOW),
+        world.verifier.authenticate_member(
+            &evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(VerifierError::ChainBreak(_))
     ));
     let world = World::new(0);
@@ -572,13 +722,16 @@ fn missing_foreign_path_and_unused_direct_path_are_rejected() {
             evidence.envelope.clone(),
         ));
     assert!(matches!(
-        world.verifier.authenticate_member(&evidence, NOW),
+        world.verifier.authenticate_member(
+            &evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision()
+        ),
         Err(VerifierError::UnusedDirectTrustChain)
     ));
 }
 #[test]
-fn checkpoint_expiring_between_messages_requires_recovery_before_redemption() {
-    use prudent_admission::transparency::{RekorError, STHCache, SignedCheckpoint};
+fn checkpoint_recovery_requires_a_new_challenge_after_original_authority_expiry() {
+    use prudent_admission::transparency::{STHCache, SignedCheckpoint};
     let mut world = World::new(0);
     let cp = &world.evidence.envelope.receipt.inclusion.checkpoint;
     world
@@ -598,15 +751,35 @@ fn checkpoint_expiring_between_messages_requires_recovery_before_redemption() {
     let server = world.server(store.clone());
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     assert!(matches!(
-        server.handle_proof(&proof.encode(), &world.evidence, NOW + 2001, [0; 16]),
-        Err(RacError::Membership(VerifierError::Rekor(
-            RekorError::STHStale
-        )))
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2001).decision(),
+            [0; 16]
+        ),
+        Err(RacError::ChallengeExpired { .. })
     ));
     assert!(store.get(&ID).unwrap().is_some());
     world.refresh_receipts(NOW + 2002);
+    assert!(matches!(
+        server.handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2002).decision(),
+            [0; 16]
+        ),
+        Err(RacError::ChallengeExpired { .. })
+    ));
+    assert_eq!(server.tick_evict(NOW + 2002).unwrap(), 1);
+    let challenge = world.challenge(&server, NOW + 2002);
+    let proof = world.proof(&challenge, NOW + 2002);
     server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 2002, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2002).decision(),
+            [0; 16],
+        )
         .unwrap();
 }
 #[test]
@@ -615,11 +788,19 @@ fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     let issued = server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16],
+        )
         .unwrap();
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW + 2)
+        .authenticate_member(
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        )
         .unwrap();
     for case in 0..7 {
         let mut rac = issued.rac.clone();
@@ -644,22 +825,33 @@ fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
             &world.sites[0].secret.ed25519,
         )
         .unwrap();
-        let result = world
-            .verifier
-            .verify_rac(&env, &member, &world.sites[0].did, NOW + 2);
+        let result = world.verifier.verify_rac(
+            &env,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+        );
         assert!(result.is_err(), "case {case}");
     }
     let mut env = issued.envelope;
     env.signature[0] ^= 1;
     assert!(world
         .verifier
-        .verify_rac(&env, &member, &world.sites[0].did, NOW + 2)
+        .verify_rac(
+            &env,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision()
+        )
         .is_err());
     env.payload = vec![0; 4097];
     assert!(matches!(
-        world
-            .verifier
-            .verify_rac(&env, &member, &world.sites[0].did, NOW + 2),
+        world.verifier.verify_rac(
+            &env,
+            &member,
+            &world.sites[0].did,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision()
+        ),
         Err(VerifierError::EvidenceTooLarge(_))
     ));
 }
@@ -682,14 +874,27 @@ fn in_flight_proof_cannot_transfer_to_another_site_signing_key() {
     let next_server = next.server(store.clone());
     let proof = old.proof(&old.challenge(&old_server, NOW), NOW);
     next.verifier
-        .authenticate_member(&next.evidence, NOW + 1)
+        .authenticate_member(
+            &next.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+        )
         .unwrap();
     assert!(matches!(
-        next_server.handle_proof(&proof.encode(), &next.evidence, NOW + 1, [0; 16]),
+        next_server.handle_proof(
+            &proof.encode(),
+            &next.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        ),
         Err(RacError::MemberSignatureFailed)
     ));
     assert!(store.get(&ID).unwrap().is_some());
     old_server
-        .handle_proof(&proof.encode(), &old.evidence, NOW + 2, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &old.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16],
+        )
         .unwrap();
 }

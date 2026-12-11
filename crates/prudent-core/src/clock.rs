@@ -42,6 +42,87 @@ pub trait Clock: Debug + Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
+/// Per-operation time samples shared across blocking workers and result leases.
+/// This detects observed regression, not time authenticity or uncertainty.
+#[derive(Debug, Clone)]
+pub struct DecisionTime(Arc<DecisionClock>);
+
+#[derive(Debug)]
+struct DecisionClock {
+    clock: Arc<dyn Clock>,
+    started_at: u64,
+    last: AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DecisionTimeError {
+    #[error("decision clock regressed: now={now} < last={last}")]
+    Regression { now: u64, last: u64 },
+    #[error("decision authority expired: now={now} >= valid_until={valid_until}")]
+    Expired { now: u64, valid_until: u64 },
+}
+
+impl DecisionTime {
+    /// Sample before any work or worker dispatch. Callers supply the live clock.
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let now = clock.now_ms();
+        Self(Arc::new(DecisionClock {
+            clock,
+            started_at: now,
+            last: AtomicU64::new(now),
+        }))
+    }
+
+    pub fn started_at(&self) -> u64 {
+        self.0.started_at
+    }
+
+    /// A later sample cannot lower the floor observed by any operation clone.
+    pub fn now_ms(&self) -> Result<u64, DecisionTimeError> {
+        let now = self.0.clock.now_ms();
+        self.0
+            .last
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                (now >= last).then_some(now)
+            })
+            .map_err(|last| DecisionTimeError::Regression { now, last })?;
+        Ok(now)
+    }
+
+    /// Recheck at the last blocking/publication boundary; expiry is exclusive.
+    pub fn check_until(&self, valid_until: u64) -> Result<u64, DecisionTimeError> {
+        let now = self.now_ms()?;
+        if now >= valid_until {
+            return Err(DecisionTimeError::Expired { now, valid_until });
+        }
+        Ok(now)
+    }
+}
+
+/// Private-field authority deadline bound to the original decision clock.
+/// A newly refreshed source cannot extend this already-verified result.
+#[derive(Debug, Clone)]
+pub struct DecisionValidity {
+    time: DecisionTime,
+    valid_until: u64,
+}
+impl DecisionValidity {
+    pub fn new(time: DecisionTime, valid_until: u64) -> Result<Self, DecisionTimeError> {
+        time.check_until(valid_until)?;
+        Ok(Self { time, valid_until })
+    }
+    pub fn check(&self) -> Result<u64, DecisionTimeError> {
+        self.time.check_until(self.valid_until)
+    }
+    pub fn valid_until(&self) -> u64 {
+        self.valid_until
+    }
+    /// Tighten the original deadline; no refresh or replacement clock is used.
+    pub fn restrict(&self, deadline: u64) -> Result<Self, DecisionTimeError> {
+        Self::new(self.time.clone(), self.valid_until.min(deadline))
+    }
+}
+
 /// Test / madsim clock backed by an `AtomicU64`. Cloning shares the
 /// same underlying counter, so test code can keep a handle to drive
 /// `advance` / `set` while the consumer (holding `Arc<dyn Clock>`)
@@ -53,6 +134,11 @@ impl FixedClock {
     /// Construct a clock at the given epoch-ms value.
     pub fn new(initial_ms: u64) -> Self {
         Self(Arc::new(AtomicU64::new(initial_ms)))
+    }
+
+    /// Explicit fixture decision context sharing this clock's live counter.
+    pub fn decision(&self) -> DecisionTime {
+        DecisionTime::new(Arc::new(self.clone()))
     }
 
     /// Overwrite the current time.
@@ -93,6 +179,59 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_leases_share_regression_floor_and_do_not_resurrect_after_expiry() {
+        let clock = FixedClock::new(100);
+        let time = clock.decision();
+        let lease = DecisionValidity::new(time.clone(), 200).unwrap();
+        let clone = lease.clone();
+        clock.advance(50);
+        assert_eq!(lease.check().unwrap(), 150);
+        clock.set(149);
+        assert_eq!(
+            clone.check(),
+            Err(DecisionTimeError::Regression {
+                now: 149,
+                last: 150
+            })
+        );
+        clock.set(200);
+        assert_eq!(
+            clone.check(),
+            Err(DecisionTimeError::Expired {
+                now: 200,
+                valid_until: 200
+            })
+        );
+        clock.set(150);
+        assert_eq!(
+            time.now_ms(),
+            Err(DecisionTimeError::Regression {
+                now: 150,
+                last: 200
+            })
+        );
+    }
+
+    #[test]
+    fn one_expired_authority_does_not_extend_or_destroy_other_deadlines() {
+        let clock = FixedClock::new(100);
+        let time = clock.decision();
+        let short = DecisionValidity::new(time.clone(), 200).unwrap();
+        let long = DecisionValidity::new(time, 300).unwrap();
+        clock.set(200);
+        assert!(matches!(
+            short.check(),
+            Err(DecisionTimeError::Expired { .. })
+        ));
+        assert_eq!(long.check().unwrap(), 200);
+        clock.set(u64::MAX);
+        assert!(matches!(
+            long.check(),
+            Err(DecisionTimeError::Expired { .. })
+        ));
+    }
 
     #[test]
     fn fixed_clock_round_trips() {

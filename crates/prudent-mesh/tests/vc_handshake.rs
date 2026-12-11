@@ -217,6 +217,93 @@ fn envelope_to_cbor(env: &LoggedEnvelope44) -> Vec<u8> {
 
 // ---- tests --------------------------------------------------------------------
 
+/// Peer-result delivery is a blocking boundary after local verification. The
+/// peer sends ordinary valid messages; only the injected local clock advances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_expiring_while_waiting_for_peer_result_is_not_admitted() {
+    let issuer = Party::from_seed(0x10, "issuer.example");
+    let alice = Party::from_seed(0x20, "alice.example");
+    let bob = Party::from_seed(0x30, "bob.example");
+    let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let mut a = build_vc(&[1; 16], &alice, &issuer, caps.clone(), 10);
+    let mut b = build_vc(&[2; 16], &bob, &issuer, caps, 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut a, &mut b]);
+    let alice_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&a),
+        chain_cbor: vec![],
+        federation_groups_cbor: vec![],
+    };
+    let bob_vc = VcPresentation {
+        vc_cbor: envelope_to_cbor(&b),
+        chain_cbor: vec![],
+        federation_groups_cbor: vec![],
+    };
+    let alice_ep = build_endpoint_admission(
+        [0x20; 32],
+        [0x21; 32],
+        build_verifier(&issuer, &checkpoint, &[]),
+    );
+    let bob_ep = build_endpoint_admission(
+        [0x30; 32],
+        [0x31; 32],
+        build_verifier(&issuer, &checkpoint, &[]),
+    );
+    let addr = bob_ep.local_addr().unwrap();
+    let clock = prudent_core::clock::FixedClock::new(NOW_MS);
+    let remote_clock = clock.clone();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let remote = tokio::spawn(async move {
+        let conn = accept(&bob_ep).await.unwrap().unwrap();
+        let (mut send, mut recv) = conn.quinn().accept_bi().await.unwrap();
+        let mut size = [0; 4];
+        recv.read_exact(&mut size).await.unwrap();
+        let size = u32::from_le_bytes(size) as usize;
+        assert!(size <= prudent_mesh::trust::vc_present::MAX_VC_PRESENTATION_BYTES);
+        let mut bytes = vec![0; size];
+        recv.read_exact(&mut bytes).await.unwrap();
+        VcPresentation::decode(&bytes).unwrap();
+        let bytes = bob_vc.encode().unwrap();
+        send.write_all(&(bytes.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        send.write_all(&bytes).await.unwrap();
+
+        let mut header = [0; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        let size = u32::from_le_bytes(header) as usize;
+        assert!(size <= prudent_mesh::trust::vc_present::MAX_VC_RESULT_BYTES);
+        let mut bytes = vec![0; size];
+        recv.read_exact(&mut bytes).await.unwrap();
+        assert!(
+            prudent_mesh::trust::vc_present::VcResult::decode(&bytes)
+                .unwrap()
+                .accepted,
+            "local membership verification must have succeeded before this delay"
+        );
+        remote_clock.set(NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS);
+        let bytes = prudent_mesh::trust::vc_present::VcResult {
+            accepted: true,
+            error: None,
+        }
+        .encode();
+        send.write_all(&(bytes.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        send.write_all(&bytes).await.unwrap();
+        send.finish().unwrap();
+        let _ = send.stopped().await;
+        let _ = released.await;
+    });
+    let conn = connect(&alice_ep, addr, "127.0.0.1").await.unwrap();
+    let result = conn.vc_negotiate(true, &alice_vc, clock.decision()).await;
+    let _ = release.send(());
+    assert!(matches!(
+        result,
+        Err(prudent_mesh::trust::TrustError::PeerVcInvalid)
+    ));
+    remote.await.unwrap();
+}
+
 /// Both sides hold valid mesh-scoped VCs issued by the same trusted issuer.
 /// Expect mutual admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -259,14 +346,23 @@ async fn accepts_mutual_valid_vcs() {
 
     let bob_task = tokio::spawn(async move {
         let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
-        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+        conn.vc_negotiate(
+            false,
+            &bob_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await
     });
 
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
     alice_conn
-        .vc_negotiate(true, &alice_vc, NOW_MS)
+        .vc_negotiate(
+            true,
+            &alice_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
         .await
         .expect("alice vc_negotiate accepted");
 
@@ -320,13 +416,24 @@ async fn rejects_revoked_vc() {
 
     let bob_task = tokio::spawn(async move {
         let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
-        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+        conn.vc_negotiate(
+            false,
+            &bob_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await
     });
 
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
-    let alice_result = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS).await;
+    let alice_result = alice_conn
+        .vc_negotiate(
+            true,
+            &alice_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await;
     let bob_result = bob_task.await.expect("bob task ok");
 
     assert!(
@@ -387,13 +494,24 @@ async fn rejects_wrong_scope_vc() {
 
     let bob_task = tokio::spawn(async move {
         let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
-        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+        conn.vc_negotiate(
+            false,
+            &bob_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await
     });
 
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
-    let alice_result = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS).await;
+    let alice_result = alice_conn
+        .vc_negotiate(
+            true,
+            &alice_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await;
     let bob_result = bob_task.await.expect("bob task ok");
 
     assert!(
@@ -462,7 +580,12 @@ async fn rejects_malformed_vc_envelope_without_hang() {
 
     let bob_task = tokio::spawn(async move {
         let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
-        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+        conn.vc_negotiate(
+            false,
+            &bob_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await
     });
 
     // Wrap both sides in an external timeout well under
@@ -472,7 +595,11 @@ async fn rejects_malformed_vc_envelope_without_hang() {
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
-    let alice_fut = alice_conn.vc_negotiate(true, &alice_vc, NOW_MS);
+    let alice_fut = alice_conn.vc_negotiate(
+        true,
+        &alice_vc,
+        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+    );
     let alice_result = tokio::time::timeout(std::time::Duration::from_secs(5), alice_fut)
         .await
         .expect("alice negotiation must complete within 5 s (no hang)");

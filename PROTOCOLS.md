@@ -84,6 +84,11 @@ ADR-0102 commits authenticated status observations before returning evidence and
 retains them across ordinary restart/crash recovery. Local protected-store
 formats are separate from the inter-node registry; whole-store restore anchors
 and trusted-time uncertainty remain #80/#63.
+ADR-0103 requires live injected decision clocks across blocking authorization
+work, half-open captured authority/freshness deadlines, and final time checks
+before publishing success. Future checkpoint/snapshot observations and deadline
+overflow fail closed. This local API discipline neither authenticates a clock
+nor supplies uncertainty/restore policy; it introduces no new wire format.
 
 The content type describes an opaque payload (CBOR or canonical JSON, as the
 artifact contract requires). The expected application purpose is authenticated

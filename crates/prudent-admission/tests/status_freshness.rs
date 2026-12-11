@@ -286,7 +286,10 @@ fn every_member_chain_and_group_status_expiry_is_mandatory() {
         let world = World::new(2);
         world
             .verifier
-            .authenticate_member(&world.evidence, NOW)
+            .authenticate_member(
+                &world.evidence,
+                prudent_core::clock::FixedClock::new(NOW).decision(),
+            )
             .unwrap();
         let (reference, issuer) = match selected {
             0 => (&world.vc.status_list_ref, 2),
@@ -297,7 +300,10 @@ fn every_member_chain_and_group_status_expiry_is_mandatory() {
         change_world_bucket(&world, reference, issuer, |b| b.valid_until = NOW + 1);
         let error = world
             .verifier
-            .authenticate_member(&world.evidence, NOW + 1)
+            .authenticate_member(
+                &world.evidence,
+                prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            )
             .unwrap_err();
         match (selected, error) {
             (0, VerifierError::StatusBucket(StatusListBucketError::Expired { .. })) => (),
@@ -338,7 +344,12 @@ fn rac_original_and_current_authority_include_status_expiry() {
             b.valid_until = NOW + if shorter { 5 } else { 100 }
         });
         let rac = server
-            .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0x74; 16])
+            .handle_proof(
+                &proof.encode(),
+                &world.evidence,
+                prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+                [0x74; 16],
+            )
             .unwrap();
         assert_eq!(rac.rac.valid_until, NOW + if shorter { 5 } else { 10 });
         assert!(store.get(&ID).unwrap().is_none());
@@ -355,14 +366,24 @@ fn expiry_between_rac_messages_preserves_challenge_for_a_valid_refresh() {
         b.valid_until = NOW + 1
     });
     assert!(server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 1, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0; 16]
+        )
         .is_err());
     assert!(store.get(&ID).unwrap().is_some());
     change_world_bucket(&world, &world.vc.status_list_ref, 0, |b| {
         b.valid_until = NOW + 100
     });
     server
-        .handle_proof(&proof.encode(), &world.evidence, NOW + 2, [0; 16])
+        .handle_proof(
+            &proof.encode(),
+            &world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 2).decision(),
+            [0; 16],
+        )
         .unwrap();
 }
 #[test]
@@ -386,16 +407,22 @@ fn expired_poller_tick_does_not_publish_and_fresh_generation_recovers() {
             status_list_ref: StatusListRef::new(URL, 0, 0).unwrap(),
         })
         .unwrap();
-    let first = poller.tick(NOW).unwrap();
+    let first = poller
+        .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+        .unwrap();
     rx.borrow_and_update();
-    assert!(poller.tick(NOW + 60_000).is_err());
+    assert!(poller
+        .tick(prudent_core::clock::FixedClock::new(NOW + 60_000).decision())
+        .is_err());
     assert!(!rx.has_changed().unwrap());
     assert_eq!(rx.borrow().generation, first.generation);
     let mut b = Source::bucket(1, 0x80);
     b.issued_at = NOW + 60_000;
     b.valid_until = NOW + 120_000;
     s.publish(&b);
-    let second = poller.tick(NOW + 60_000).unwrap();
+    let second = poller
+        .tick(prudent_core::clock::FixedClock::new(NOW + 60_000).decision())
+        .unwrap();
     assert!(second.members.is_empty());
     assert_eq!(second.revoked_thumbprints.len(), 1);
     assert_eq!(second.generation, first.generation + 1);
@@ -632,7 +659,10 @@ fn typed_provider_cannot_omit_consumption_time_checks() {
             w.cache.clone(),
             support::LOG,
         );
-        let result = verifier.authenticate_member(&w.evidence, NOW);
+        let result = verifier.authenticate_member(
+            &w.evidence,
+            prudent_core::clock::FixedClock::new(NOW).decision(),
+        );
         if future {
             assert!(matches!(
                 result,
@@ -664,7 +694,9 @@ fn typed_provider_cannot_omit_consumption_time_checks() {
                 status_list_ref: w.vc.status_list_ref.clone(),
             })
             .unwrap();
-        assert!(poller.tick(NOW).is_err());
+        assert!(poller
+            .tick(prudent_core::clock::FixedClock::new(NOW).decision())
+            .is_err());
         assert_eq!(rx.borrow().generation, 0);
     }
 }

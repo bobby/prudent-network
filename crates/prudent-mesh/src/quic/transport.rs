@@ -380,7 +380,7 @@ impl PeerConnection {
         &self,
         is_initiator: bool,
         local_vc: &VcPresentation,
-        now_ms: u64,
+        time: prudent_core::clock::DecisionTime,
     ) -> Result<VerifiedClaim, TrustError> {
         // Snapshot the trust mode once per call. A concurrent runner
         // swap (Phase 3E, ADR-0063) takes effect on the *next* call;
@@ -411,7 +411,7 @@ impl PeerConnection {
                     local_vc,
                     verifier,
                     required_scope,
-                    now_ms,
+                    time,
                 )
                 .await
             }
@@ -419,20 +419,29 @@ impl PeerConnection {
                 verifier,
                 cached_snapshot,
             } => {
-                if !cached_snapshot.is_valid_at(now_ms) {
+                if !cached_snapshot
+                    .is_valid_at(time.now_ms().map_err(|_| TrustError::PeerVcInvalid)?)
+                {
                     return Err(TrustError::PeerVcInvalid);
                 }
                 // ADR-0065: `mesh.peer` is the required scope under disaster
                 // mode (not a fallback). See DISASTER_REQUIRED_SCOPE doc above.
-                negotiate_vc(
+                let snapshot_deadline = cached_snapshot
+                    .captured_at_ms
+                    .checked_add(crate::trust::disaster::CachedSnapshot::MAX_AGE_MS)
+                    .ok_or(TrustError::PeerVcInvalid)?;
+                let claim = negotiate_vc(
                     &self.connection,
                     is_initiator,
                     local_vc,
                     verifier,
                     &DISASTER_REQUIRED_SCOPE,
-                    now_ms,
+                    time,
                 )
-                .await
+                .await?;
+                claim
+                    .restrict_valid_until(snapshot_deadline)
+                    .map_err(|_| TrustError::PeerVcInvalid)
             }
         }
     }

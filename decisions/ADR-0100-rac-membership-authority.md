@@ -1,6 +1,6 @@
 # ADR-0100 — Bind RAC issuance to authenticated membership authority
 
-**Status:** Accepted
+**Status:** Accepted; time/publication API superseded by ADR-0103 (other rules retained)
 **Extended by ADR-0101:** authority ceilings also include every consumed status bucket expiry.
 
 **Date:** 2026-12-11

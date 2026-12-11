@@ -7,6 +7,7 @@ use super::{
 use crate::verifier::{MembershipEvidence, Verifier};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::{
+    clock::DecisionTime,
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{DidUri, Rac},
     crypto::primitives::verify_ed25519,
@@ -72,8 +73,9 @@ impl RacServer {
         request_bytes: &[u8],
         evidence: &MembershipEvidence,
         nonce: NonceMaterial,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<Ed25519Envelope, RacError> {
+        let now_ms = time.now_ms()?;
         let request = ReAffirmRequest::decode(request_bytes).map_err(RacError::RequestDecode)?;
         if now_ms.abs_diff(request.member_timestamp) > DEFAULT_TIMESTAMP_TOLERANCE_MS {
             return Err(RacError::TimestampOutOfTolerance {
@@ -84,7 +86,7 @@ impl RacServer {
         if request.target_site_did != self.site_did {
             return Err(RacError::TargetSiteMismatch);
         }
-        let member = self.verifier.authenticate_member(evidence, now_ms)?;
+        let member = self.verifier.authenticate_member(evidence, time.clone())?;
         if request.vc_id != member.claim().vc_id
             || !bool::from(
                 request
@@ -99,6 +101,13 @@ impl RacServer {
             return Err(RacError::SubjectThumbprintMismatch);
         }
         let authority_valid_until = member.authority_valid_until();
+        let now_ms = time.check_until(authority_valid_until)?;
+        if now_ms.abs_diff(request.member_timestamp) > DEFAULT_TIMESTAMP_TOLERANCE_MS {
+            return Err(RacError::TimestampOutOfTolerance {
+                now: now_ms,
+                member_timestamp: request.member_timestamp,
+            });
+        }
         let valid_until_ms = now_ms
             .checked_add(DEFAULT_CHALLENGE_VALIDITY_MS)
             .ok_or(RacError::DeadlineOverflow)?
@@ -121,6 +130,13 @@ impl RacServer {
             &self.site_signing_key,
         )?;
         self.challenge_store.insert(cached)?;
+        let end = time.check_until(valid_until_ms)?;
+        if end.abs_diff(request.member_timestamp) > DEFAULT_TIMESTAMP_TOLERANCE_MS {
+            return Err(RacError::TimestampOutOfTolerance {
+                now: end,
+                member_timestamp: request.member_timestamp,
+            });
+        }
         Ok(envelope)
     }
 
@@ -131,15 +147,17 @@ impl RacServer {
         &self,
         proof_bytes: &[u8],
         evidence: &MembershipEvidence,
-        now_ms: u64,
+        time: DecisionTime,
         rac_id: [u8; 16],
     ) -> Result<IssuedRac, RacError> {
+        time.now_ms()?;
         let proof = ReAffirmProof::decode(proof_bytes).map_err(RacError::ProofDecode)?;
         let snapshot = self
             .challenge_store
             .get(&proof.challenge_id)?
             .ok_or(RacError::ChallengeNotFound)?;
         let cached = &snapshot.cached;
+        let now_ms = time.now_ms()?;
         if now_ms < cached.site_timestamp_ms {
             return Err(RacError::ClockBeforeChallenge {
                 now: now_ms,
@@ -152,7 +170,7 @@ impl RacServer {
                 valid_until: cached.valid_until_ms,
             });
         }
-        let member = self.verifier.authenticate_member(evidence, now_ms)?;
+        let member = self.verifier.authenticate_member(evidence, time.clone())?;
         if cached.vc_id != member.claim().vc_id
             || !bool::from(
                 cached
@@ -171,6 +189,8 @@ impl RacServer {
         ));
         verify_ed25519(&key, input.as_ref(), &proof.member_sig)
             .map_err(|_| RacError::MemberSignatureFailed)?;
+        let now_ms = time.check_until(cached.valid_until_ms)?;
+        member.check_time()?;
         let valid_until = now_ms
             .checked_add(DEFAULT_RAC_VALIDITY_MS)
             .ok_or(RacError::DeadlineOverflow)?
@@ -192,9 +212,12 @@ impl RacServer {
             CosePurpose::Reaffirmation,
             &self.site_signing_key,
         )?;
-        if !self.challenge_store.redeem(&snapshot)? {
+        let publication_deadline = valid_until.min(cached.valid_until_ms);
+        time.check_until(publication_deadline)?;
+        if !self.challenge_store.redeem(&snapshot, &time, valid_until)? {
             return Err(RacError::ChallengeChanged);
         }
+        time.check_until(publication_deadline)?;
         Ok(IssuedRac { rac, envelope })
     }
     pub fn tick_evict(&self, now_ms: u64) -> Result<usize, RacError> {

@@ -10,6 +10,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::{
     credentials::{DidUri, MemberCredentialDigest},
     reaffirmation::ReAffirmChallenge,
@@ -87,6 +88,10 @@ pub struct ChallengeSnapshot {
 /// implicit eviction/overwrite is part of the contract.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ChallengeStoreError {
+    #[error("challenge redemption time rejected: {0}")]
+    DecisionTime(#[from] DecisionTimeError),
+    #[error("redemption clock precedes challenge issuance")]
+    ClockBeforeChallenge,
     #[error("challenge store capacity must be in 1..={MAX_RETAINED_CHALLENGES}")]
     InvalidCapacity,
     #[error("challenge store is at capacity")]
@@ -117,7 +122,12 @@ pub trait ChallengeStore: Send + Sync {
         challenge_id: &[u8; 16],
     ) -> Result<Option<ChallengeSnapshot>, ChallengeStoreError>;
     /// `false` if already redeemed, absent, replaced, or snapshot differs.
-    fn redeem(&self, snapshot: &ChallengeSnapshot) -> Result<bool, ChallengeStoreError>;
+    fn redeem(
+        &self,
+        snapshot: &ChallengeSnapshot,
+        time: &DecisionTime,
+        authority_valid_until: u64,
+    ) -> Result<bool, ChallengeStoreError>;
     /// Remove records at or past expiry, returning their count. Caller
     /// supplies time; this is not a trusted-clock or rollback policy.
     fn evict_expired(&self, now_ms: u64) -> Result<usize, ChallengeStoreError>;
@@ -243,7 +253,12 @@ impl ChallengeStore for InMemoryChallengeStore {
             .map(|record| record.snapshot.clone()))
     }
 
-    fn redeem(&self, snapshot: &ChallengeSnapshot) -> Result<bool, ChallengeStoreError> {
+    fn redeem(
+        &self,
+        snapshot: &ChallengeSnapshot,
+        time: &DecisionTime,
+        authority_valid_until: u64,
+    ) -> Result<bool, ChallengeStoreError> {
         let mut state = self
             .inner
             .lock()
@@ -263,6 +278,13 @@ impl ChallengeStore for InMemoryChallengeStore {
             || !record.snapshot.cached.matches(&snapshot.cached)
         {
             return Ok(false);
+        }
+        let deadline = authority_valid_until
+            .min(record.snapshot.cached.valid_until_ms)
+            .min(record.snapshot.cached.authority_valid_until);
+        let now = time.check_until(deadline)?;
+        if now < record.snapshot.cached.site_timestamp_ms {
+            return Err(ChallengeStoreError::ClockBeforeChallenge);
         }
         record.redeemed = true;
         Ok(true)
@@ -318,7 +340,13 @@ mod tests {
         );
         assert_eq!(store.len().unwrap(), 1);
         assert!(store.get(&[2; 16]).unwrap().is_none());
-        assert!(store.redeem(&original).unwrap());
+        assert!(store
+            .redeem(
+                &original,
+                &prudent_core::clock::FixedClock::new(10).decision(),
+                u64::MAX
+            )
+            .unwrap());
     }
 
     #[test]
@@ -339,7 +367,14 @@ mod tests {
             store.get(&[1; 16]),
             Err(ChallengeStoreError::Poisoned)
         ));
-        assert_eq!(store.redeem(&snapshot), Err(ChallengeStoreError::Poisoned));
+        assert_eq!(
+            store.redeem(
+                &snapshot,
+                &prudent_core::clock::FixedClock::new(10).decision(),
+                u64::MAX
+            ),
+            Err(ChallengeStoreError::Poisoned)
+        );
         assert_eq!(store.evict_expired(20), Err(ChallengeStoreError::Poisoned));
         assert_eq!(store.len(), Err(ChallengeStoreError::Poisoned));
         assert_eq!(store.is_empty(), Err(ChallengeStoreError::Poisoned));
@@ -359,7 +394,11 @@ mod tests {
         }
         store.insert(challenge(1)).unwrap();
         assert!(store
-            .redeem(&store.get(&[1; 16]).unwrap().unwrap())
+            .redeem(
+                &store.get(&[1; 16]).unwrap().unwrap(),
+                &prudent_core::clock::FixedClock::new(10).decision(),
+                u64::MAX
+            )
             .unwrap());
     }
 }

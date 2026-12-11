@@ -11,7 +11,7 @@ use prudent_admission::agents::meshcore::{
     MeshCoreAgent, MeshCoreAgentConfig,
 };
 use prudent_admission::agents::{
-    Agent, AgentState, MemberView, PollerConfig, RevocationPoller, SystemClock,
+    Agent, AgentState, FixedClock, MemberView, PollerConfig, RevocationPoller,
 };
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_core::capability::ScopeSet;
@@ -121,7 +121,7 @@ fn poller_membership_change_triggers_agent_rotation() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
 
     let (view_a, _, _) = member_view_for_seed([0x01; 32], 0xC1);
@@ -140,13 +140,17 @@ fn poller_membership_change_triggers_agent_rotation() {
     let agent = MeshCoreAgent::new(cfg, site_sks.ed25519.clone(), rng);
 
     // Tick 1: rotation (first tick).
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let out1 = agent.apply_state(&s1).unwrap();
     assert!(out1.did_rotate);
     assert_eq!(out1.emitted_recipients.len(), 2);
 
     // Tick 2: steady state, no rotation.
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
     let out2 = agent.apply_state(&s2).unwrap();
     assert!(!out2.did_rotate);
 
@@ -155,7 +159,9 @@ fn poller_membership_change_triggers_agent_rotation() {
         "https://site.example/status/0.cbor",
         common::bucket("https://site.example/status/0.cbor", &[0xC1u32]).1,
     );
-    let s3 = poller.tick(1_700_000_700_000).unwrap();
+    let s3 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_700_000).decision())
+        .unwrap();
     let out3 = agent.apply_state(&s3).unwrap();
     assert!(out3.did_rotate);
     assert_eq!(out3.emitted_recipients.len(), 1);

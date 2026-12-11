@@ -56,6 +56,7 @@ use tokio::sync::watch;
 use super::clock::Clock;
 use super::{AgentError, AgentState, MemberView, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE};
 use crate::verifier::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+use prudent_core::clock::{DecisionTime, DecisionTimeError};
 
 /// Per-poller configuration. The Phase 1C default is a 30-second
 /// interval — fast enough to satisfy the p95 < 60s revocation
@@ -103,11 +104,15 @@ struct RevocationPollerInner {
     /// snapshot. The delta between this and the next tick's
     /// non-revoked set is what gets surfaced as
     /// `AgentState::revoked_thumbprints`.
-    previous_active: Mutex<HashSet<PubkeyThumbprint>>,
-    /// Monotonically increasing snapshot generation counter.
-    generation: Mutex<u64>,
+    publication: Mutex<Publication>,
     /// The watch sender. Agents subscribe via [`Self::subscribe`].
     state_tx: watch::Sender<AgentState>,
+}
+
+struct Publication {
+    active: HashSet<PubkeyThumbprint>,
+    generation: u64,
+    now_ms: u64,
 }
 
 impl RevocationPoller {
@@ -134,8 +139,11 @@ impl RevocationPoller {
             config,
             clock,
             members: Mutex::new(HashMap::new()),
-            previous_active: Mutex::new(HashSet::new()),
-            generation: Mutex::new(0),
+            publication: Mutex::new(Publication {
+                active: HashSet::new(),
+                generation: 0,
+                now_ms,
+            }),
             state_tx,
         };
         (
@@ -239,7 +247,8 @@ impl RevocationPoller {
     /// Run one tick synchronously and emit the resulting snapshot.
     /// Used by tests + the run loop. Returns the snapshot that was
     /// just published (or the error that prevented publication).
-    pub fn tick(&self, now_ms: u64) -> Result<AgentState, AgentError> {
+    pub fn tick(&self, time: DecisionTime) -> Result<AgentState, AgentError> {
+        let now_ms = time.now_ms()?;
         let inner = &*self.inner;
         let members_snapshot: Vec<MemberView> = {
             let guard = inner.members.lock().expect("poller members poisoned");
@@ -255,9 +264,8 @@ impl RevocationPoller {
 
         // One fetch/inflation per URL, with issuer and number rebound for every
         // member. All checks finish before committing any poller state (#57).
-        let mut statuses = StatusChecks::new(inner.provider.as_ref(), now_ms);
+        let mut statuses = StatusChecks::new(inner.provider.as_ref(), time.clone());
         let mut active: Vec<MemberView> = Vec::with_capacity(members_snapshot.len());
-        let mut active_set: HashSet<PubkeyThumbprint> = HashSet::new();
         for m in members_snapshot {
             // Preserve the prior all-or-nothing fetch posture, including status
             // evidence for expired registered members. Do not silently choose
@@ -266,6 +274,7 @@ impl RevocationPoller {
                 statuses
                     .bucket(&m.issuer, &m.status_list_ref)
                     .map_err(|error| match error {
+                        StatusCheckError::Time(error) => AgentError::DecisionTime(error),
                         StatusCheckError::Fetch(error) => AgentError::StatusFetch(error),
                         StatusCheckError::Bucket(error) => AgentError::StatusBitstring(error),
                     })?;
@@ -275,52 +284,58 @@ impl RevocationPoller {
             if bucket.is_revoked(m.status_list_ref.bucket_index)? {
                 continue;
             }
-            active_set.insert(m.subject_pubkey_thumbprint);
             active.push(m);
         }
 
-        // Compute the delta: thumbprints that were active last tick
-        // but aren't this tick.
-        let revoked_delta: HashSet<PubkeyThumbprint> = {
-            let prev = inner
-                .previous_active
-                .lock()
-                .expect("previous_active poisoned");
-            prev.difference(&active_set).copied().collect()
-        };
-        // Commit the new active set for the next tick's delta.
-        *inner
-            .previous_active
+        // The commit lock serializes generation, final time and publication.
+        // It is held only after source I/O and bounded status processing.
+        let mut publication = inner
+            .publication
             .lock()
-            .expect("previous_active poisoned") = active_set;
-
-        // Bump generation.
-        let generation = {
-            let mut g = inner.generation.lock().expect("generation poisoned");
-            *g += 1;
-            *g
-        };
-
+            .map_err(|_| AgentError::PollerStateUnavailable)?;
+        let end = time.check_until(statuses.valid_until())?;
+        if end < publication.now_ms {
+            return Err(DecisionTimeError::Regression {
+                now: end,
+                last: publication.now_ms,
+            }
+            .into());
+        }
+        active.retain(|member| member.valid_until > end);
+        let active_set: HashSet<PubkeyThumbprint> = active
+            .iter()
+            .map(|member| member.subject_pubkey_thumbprint)
+            .collect();
+        let revoked_delta: HashSet<PubkeyThumbprint> = publication
+            .active
+            .difference(&active_set)
+            .copied()
+            .collect();
+        let generation = publication
+            .generation
+            .checked_add(1)
+            .ok_or(AgentError::GenerationExhausted)?;
         let state = AgentState {
             members: Arc::new(active),
-            now_ms,
+            now_ms: end,
             revoked_thumbprints: Arc::new(revoked_delta),
             generation,
         };
-        // Best-effort emit. If the watch channel has no subscribers,
-        // the send still succeeds (watch retains the latest value
-        // for future subscribers).
-        let _ = inner.state_tx.send(state.clone());
+        publication.active = active_set;
+        publication.generation = generation;
+        publication.now_ms = end;
+        // send_replace also retains the latest state when no receiver exists.
+        inner.state_tx.send_replace(state.clone());
         Ok(state)
     }
 
     /// Dispatch blocking status/durability I/O off production async workers.
     /// The deterministic lane executes the identical memory policy inline.
-    pub async fn tick_async(&self, now_ms: u64) -> Result<AgentState, AgentError> {
+    pub async fn tick_async(&self, time: DecisionTime) -> Result<AgentState, AgentError> {
         #[cfg(not(madsim))]
         {
             let poller = self.clone();
-            tokio::task::spawn_blocking(move || poller.tick(now_ms))
+            tokio::task::spawn_blocking(move || poller.tick(time))
                 .await
                 .map_err(|error| {
                     if error.is_panic() {
@@ -332,7 +347,7 @@ impl RevocationPoller {
         }
         #[cfg(madsim)]
         {
-            self.tick(now_ms)
+            self.tick(time)
         }
     }
 
@@ -352,17 +367,19 @@ impl RevocationPoller {
         // poller emits a fresh snapshot as soon as `run()` starts.
         loop {
             interval.tick().await;
-            let now_ms = self.inner.clock.now_ms();
+            let time = DecisionTime::new(self.inner.clock.clone());
             // Fatal: caller misuse (cap overflows). Transient: log
             // + continue — the watch channel keeps the last good
             // snapshot, so agents keep operating against it.
-            if let Err(e) = self.tick_async(now_ms).await {
+            if let Err(e) = self.tick_async(time).await {
                 if matches!(
                     e,
                     AgentError::TooManyMembers { .. }
                         | AgentError::TooManyIssuers { .. }
                         | AgentError::WorkerPanicked
                         | AgentError::WorkerCancelled
+                        | AgentError::PollerStateUnavailable
+                        | AgentError::GenerationExhausted
                 ) {
                     return Err(e);
                 }
@@ -442,7 +459,9 @@ mod tests {
         );
         poller.register_member(sample_view(1, 0)).unwrap();
         poller.register_member(sample_view(2, 1)).unwrap();
-        let state = poller.tick(1_700_000_500_000).expect("tick");
+        let state = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+            .expect("tick");
         assert_eq!(state.members.len(), 2);
         assert!(state.revoked_thumbprints.is_empty());
         // Confirm the watch channel emitted the snapshot.
@@ -461,12 +480,16 @@ mod tests {
         poller.register_member(sample_view(1, 0)).unwrap();
         poller.register_member(sample_view(2, 1)).unwrap();
         // First tick: both active.
-        let first = poller.tick(1_700_000_500_000).unwrap();
+        let first = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+            .unwrap();
         assert_eq!(first.members.len(), 2);
         assert!(first.revoked_thumbprints.is_empty());
         // Revoke #1 in the bucket; tick again.
         provider.insert("https://site.example/status/0.cbor", sample_bucket(&[0]));
-        let second = poller.tick(1_700_000_600_000).unwrap();
+        let second = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+            .unwrap();
         assert_eq!(second.members.len(), 1);
         assert_eq!(
             second.members[0].subject_pubkey_thumbprint,
@@ -494,7 +517,9 @@ mod tests {
         poller.register_member(expiring).unwrap();
         poller.register_member(sample_view(2, 1)).unwrap();
         // Tick at now = past expiry of #1.
-        let state = poller.tick(1_700_000_002_000).unwrap();
+        let state = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_002_000).decision())
+            .unwrap();
         assert_eq!(state.members.len(), 1);
         assert_eq!(
             state.members[0].subject_pubkey_thumbprint,
@@ -512,9 +537,13 @@ mod tests {
             Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000)),
         );
         poller.register_member(sample_view(1, 0)).unwrap();
-        let _ = poller.tick(1_700_000_500_000).unwrap();
+        let _ = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+            .unwrap();
         poller.unregister_member(&PubkeyThumbprint([1; 32]));
-        let state = poller.tick(1_700_000_600_000).unwrap();
+        let state = poller
+            .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+            .unwrap();
         assert!(state.members.is_empty());
         assert!(state
             .revoked_thumbprints

@@ -617,14 +617,23 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
 
     let bob_task = tokio::spawn(async move {
         let conn = accept(&bob_ep).await.expect("accept ok").expect("incoming");
-        conn.vc_negotiate(false, &bob_vc, NOW_MS).await
+        conn.vc_negotiate(
+            false,
+            &bob_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
+        .await
     });
 
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
     alice_conn
-        .vc_negotiate(true, &alice_vc, NOW_MS)
+        .vc_negotiate(
+            true,
+            &alice_vc,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+        )
         .await
         .expect("alice vc_negotiate (disaster mode) accepted");
 

@@ -79,7 +79,7 @@ async fn verifier_and_poller_leave_the_async_worker_available_during_status_io()
     let input = VerifierInput::new(
         w.evidence.envelope.clone(),
         Scope::admission("mesh.peer").unwrap(),
-        support::NOW,
+        prudent_core::clock::FixedClock::new(support::NOW).decision(),
     );
     let (result, ()) = tokio::join!(verifier.verify_async(input), progress(flag.clone()));
     result.unwrap();
@@ -102,7 +102,10 @@ async fn verifier_and_poller_leave_the_async_worker_available_during_status_io()
             status_list_ref: w.vc.status_list_ref.clone(),
         })
         .unwrap();
-    let (result, ()) = tokio::join!(poller.tick_async(support::NOW), progress(flag));
+    let (result, ()) = tokio::join!(
+        poller.tick_async(prudent_core::clock::FixedClock::new(support::NOW).decision()),
+        progress(flag)
+    );
     result.unwrap();
     assert!(seen.load(Ordering::SeqCst));
 }
@@ -119,7 +122,7 @@ async fn failed_blocking_workers_are_typed_failures_without_admission_or_snapsho
     let input = VerifierInput::new(
         w.evidence.envelope.clone(),
         Scope::admission("mesh.peer").unwrap(),
-        support::NOW,
+        prudent_core::clock::FixedClock::new(support::NOW).decision(),
     );
     assert!(matches!(
         verifier.verify_async(input).await,
@@ -142,7 +145,9 @@ async fn failed_blocking_workers_are_typed_failures_without_admission_or_snapsho
         })
         .unwrap();
     assert!(matches!(
-        poller.tick_async(support::NOW).await,
+        poller
+            .tick_async(prudent_core::clock::FixedClock::new(support::NOW).decision())
+            .await,
         Err(AgentError::WorkerPanicked)
     ));
     assert_eq!(rx.borrow().generation, 0);

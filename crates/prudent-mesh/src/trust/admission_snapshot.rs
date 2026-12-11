@@ -389,7 +389,7 @@ pub(crate) mod test_support {
         let input = prudent_admission::verifier::VerifierInput::new(
             env,
             Scope::admission("mesh.peer").expect("scope"),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         );
         let claim = verifier
             .verify(input)
@@ -425,7 +425,7 @@ pub(crate) mod test_support {
         let input = prudent_admission::verifier::VerifierInput::new(
             env,
             Scope::admission("mesh.peer").expect("scope"),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         );
         verifier
             .verify(input)
@@ -537,7 +537,7 @@ pub(crate) mod test_support {
             prudent_admission::verifier::VerifierInput::new(
                 member_vc(&vc_id, &member, &issuer, caps.clone(), 10),
                 Scope::admission("mesh.peer").expect("scope"),
-                NOW_MS,
+                prudent_core::clock::FixedClock::new(NOW_MS).decision(),
             )
         };
 
@@ -595,7 +595,7 @@ pub(crate) mod test_support {
             prudent_admission::verifier::VerifierInput::new(
                 member_vc(&vc_id, &member, &issuer, caps.clone(), 10),
                 Scope::admission("mesh.peer").expect("scope"),
-                NOW_MS,
+                prudent_core::clock::FixedClock::new(NOW_MS).decision(),
             )
         };
 

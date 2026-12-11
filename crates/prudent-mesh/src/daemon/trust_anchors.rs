@@ -687,7 +687,7 @@ mod tests {
         let input = prudent_admission::verifier::VerifierInput::new(
             member_env,
             Scope::admission("mesh.peer").expect("scope"),
-            now_ms,
+            prudent_core::clock::FixedClock::new(now_ms).decision(),
         );
         verifier
             .verify(input)
@@ -765,8 +765,13 @@ mod tests {
         let TrustMode::AdmissionGated { verifier, .. } = mode else {
             panic!("admission")
         };
-        let input =
-            || VerifierInput::new(member.clone(), Scope::admission("mesh.peer").unwrap(), now);
+        let input = || {
+            VerifierInput::new(
+                member.clone(),
+                Scope::admission("mesh.peer").unwrap(),
+                prudent_core::clock::FixedClock::new(now).decision(),
+            )
+        };
         verifier.verify(input()).unwrap();
         let env = Ed25519Envelope::decode(&snapshot.buckets[0].envelope_bytes).unwrap();
         let mut bucket = StatusListBucket::decode_payload(&env.payload).unwrap();

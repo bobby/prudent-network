@@ -117,14 +117,40 @@ pub struct CacheStats {
 /// entry signals "never observed this log — first-fetch path."
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum STHLookup {
-    /// A non-expired STH for the log was found.
-    Fresh(SignedCheckpoint),
+    /// A non-expired STH and its exclusive freshness deadline in epoch ms.
+    /// Capture this deadline; later refresh cannot extend a prior decision.
+    Fresh(SignedCheckpoint, u64),
+    /// Future observation or unrepresentable millisecond freshness deadline.
+    InvalidTime,
     /// A cached STH exists but has expired against the active TTL.
     /// The cached entry is not auto-evicted; the next successful
     /// `advance()` will replace it.
     Stale,
     /// No STH has ever been observed for the log.
     Missing,
+}
+
+/// The exact consumed checkpoint carries its own half-open deadline (ADR-0103).
+pub(crate) fn checkpoint_window(
+    entry: SignedCheckpoint,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> STHLookup {
+    let Some(deadline_ms) = entry
+        .observed_at
+        .checked_add(ttl_secs)
+        .and_then(|s| s.checked_mul(1000))
+    else {
+        return STHLookup::InvalidTime;
+    };
+    if now_secs < entry.observed_at {
+        return STHLookup::InvalidTime;
+    }
+    if now_secs >= deadline_ms / 1000 {
+        STHLookup::Stale
+    } else {
+        STHLookup::Fresh(entry, deadline_ms)
+    }
 }
 
 /// Trait the verifier consumes to look up + advance an STH per log.
@@ -147,15 +173,15 @@ pub trait STHCache: Send + Sync {
     /// hard error (`Missing` → first-fetch path).
     fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup;
 
-    /// Backwards-compatible convenience over [`STHCache::lookup`].
+    /// Point-query convenience over [`STHCache::lookup`].
     ///
     /// Returns the cached STH only when it is fresh against the active
     /// TTL. Use [`STHCache::lookup`] when the "stale vs. never fetched"
     /// distinction matters.
     fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint> {
         match self.lookup(log, now_secs) {
-            STHLookup::Fresh(s) => Some(s),
-            STHLookup::Stale | STHLookup::Missing => None,
+            STHLookup::Fresh(s, _) => Some(s),
+            STHLookup::Stale | STHLookup::Missing | STHLookup::InvalidTime => None,
         }
     }
 
@@ -220,17 +246,7 @@ impl STHCache for MemorySTHCache {
         let Some(entry) = guard.get(log) else {
             return STHLookup::Missing;
         };
-        // Saturating arithmetic so a wall-clock skew that pushes
-        // `now_secs` below `observed_at` doesn't produce a spuriously-
-        // huge age. If `now_secs < observed_at`, treat as zero-age
-        // (the entry is presumed fresh — better to be lenient than
-        // to invalidate a still-valid STH due to clock drift).
-        let age = now_secs.saturating_sub(entry.observed_at);
-        if age > ttl {
-            STHLookup::Stale
-        } else {
-            STHLookup::Fresh(entry.clone())
-        }
+        checkpoint_window(entry.clone(), now_secs, ttl)
     }
 
     fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError> {
@@ -296,8 +312,8 @@ mod tests {
         // After advance, fresh until TTL elapses.
         c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
         assert!(matches!(
-            c.lookup(&LOG, NOMINAL_TTL_SECS),
-            STHLookup::Fresh(_)
+            c.lookup(&LOG, NOMINAL_TTL_SECS - 1),
+            STHLookup::Fresh(..)
         ));
 
         // Past nominal TTL → Stale (NOT Missing). Distinguishes
@@ -314,7 +330,7 @@ mod tests {
         c.set_disaster_mode(true);
         assert!(matches!(
             c.lookup(&LOG, NOMINAL_TTL_SECS + 1),
-            STHLookup::Fresh(_)
+            STHLookup::Fresh(..)
         ));
         assert_eq!(c.lookup(&LOG, DISASTER_TTL_SECS + 1), STHLookup::Stale);
     }
@@ -377,7 +393,7 @@ mod tests {
         let c = MemorySTHCache::new();
         c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
         assert!(c.latest(&LOG, NOMINAL_TTL_SECS - 1).is_some());
-        assert!(c.latest(&LOG, NOMINAL_TTL_SECS).is_some());
+        assert!(c.latest(&LOG, NOMINAL_TTL_SECS).is_none());
         assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_none());
     }
 
@@ -390,7 +406,8 @@ mod tests {
         // … but in disaster mode, still cached up to 30d.
         c.set_disaster_mode(true);
         assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_some());
-        assert!(c.latest(&LOG, DISASTER_TTL_SECS).is_some());
+        assert!(c.latest(&LOG, DISASTER_TTL_SECS - 1).is_some());
+        assert!(c.latest(&LOG, DISASTER_TTL_SECS).is_none());
         assert!(c.latest(&LOG, DISASTER_TTL_SECS + 1).is_none());
     }
 
@@ -432,12 +449,13 @@ mod tests {
     }
 
     #[test]
-    fn clock_skew_does_not_invalidate_fresh_sth() {
-        // observed_at = 1000, but now_secs = 500 (caller's clock is
-        // behind). Saturating sub should keep the entry valid.
+    fn future_observation_and_deadline_overflow_are_not_fresh() {
+        // A future local observation cannot establish freshness.
         let c = MemorySTHCache::new();
         c.advance(&LOG, sth(5, 0x11, 1000)).unwrap();
-        let got = c.latest(&LOG, 500);
-        assert!(got.is_some(), "negative-age STH should still be returned");
+        assert_eq!(c.lookup(&LOG, 500), STHLookup::InvalidTime);
+        assert!(c.latest(&LOG, 500).is_none());
+        c.advance(&LOG, sth(5, 0x11, u64::MAX)).unwrap();
+        assert_eq!(c.lookup(&LOG, u64::MAX), STHLookup::InvalidTime);
     }
 }

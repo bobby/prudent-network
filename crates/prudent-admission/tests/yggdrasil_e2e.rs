@@ -21,7 +21,7 @@ use std::sync::Arc;
 use prudent_admission::agents::yggdrasil::{
     YggdrasilAgent, YggdrasilAgentConfig, ALLOWLIST_FILENAME,
 };
-use prudent_admission::agents::{Agent, PollerConfig, RevocationPoller, SystemClock};
+use prudent_admission::agents::{Agent, FixedClock, PollerConfig, RevocationPoller};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 
 use common::{bucket, view};
@@ -34,7 +34,7 @@ fn poller_drives_allowlist_emission() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xA0, &["mesh.peer"], 0))
@@ -48,7 +48,9 @@ fn poller_drives_allowlist_emission() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = YggdrasilAgent::new(YggdrasilAgentConfig::new(dir.path()));
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let out = agent.apply_state(&state).unwrap();
     assert_eq!(out.allowed_public_keys.len(), 2);
     assert!(out.allowed_public_keys.contains(&"a0".repeat(32)));
@@ -64,7 +66,7 @@ fn revocation_removes_pubkey_from_next_allowlist_and_records_audit() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xB0, &["mesh.peer"], 0))
@@ -76,7 +78,9 @@ fn revocation_removes_pubkey_from_next_allowlist_and_records_audit() {
     let dir = tempfile::tempdir().unwrap();
     let agent = YggdrasilAgent::new(YggdrasilAgentConfig::new(dir.path()));
 
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let first = agent.apply_state(&s1).unwrap();
     assert_eq!(first.allowed_public_keys.len(), 2);
     assert!(first.revoked_this_tick.is_empty());
@@ -84,7 +88,9 @@ fn revocation_removes_pubkey_from_next_allowlist_and_records_audit() {
     // Revoke bit 0.
     let (_, b2) = bucket("https://site.example/status/0.cbor", &[0]);
     provider.insert("https://site.example/status/0.cbor", b2);
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
     let second = agent.apply_state(&s2).unwrap();
     assert_eq!(second.allowed_public_keys.len(), 1);
     assert!(second.allowed_public_keys.contains(&"b1".repeat(32)));
@@ -101,7 +107,7 @@ fn idempotent_re_apply_on_static_state() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xC0, &["mesh.peer"], 0))
@@ -109,7 +115,9 @@ fn idempotent_re_apply_on_static_state() {
     let dir = tempfile::tempdir().unwrap();
     let agent = YggdrasilAgent::new(YggdrasilAgentConfig::new(dir.path()));
 
-    let s = poller.tick(1_700_000_500_000).unwrap();
+    let s = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let first = agent.apply_state(&s).unwrap();
     let second = agent.apply_state(&s).unwrap();
     assert_eq!(first, second);
@@ -130,7 +138,7 @@ fn capability_gate_excludes_members_without_mesh_peer() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xD0, &["audit.read"], 0))
@@ -141,7 +149,9 @@ fn capability_gate_excludes_members_without_mesh_peer() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = YggdrasilAgent::new(YggdrasilAgentConfig::new(dir.path()));
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let out = agent.apply_state(&state).unwrap();
     assert!(out.allowed_public_keys.is_empty());
 }

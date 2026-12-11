@@ -16,7 +16,7 @@ use std::sync::Arc;
 use prudent_admission::agents::tor::{
     render_auth_line, TorAgent, TorAgentConfig, TOR_AUTH_EXT, TOR_AUTH_PREFIX,
 };
-use prudent_admission::agents::{Agent, MemberView, PollerConfig, RevocationPoller, SystemClock};
+use prudent_admission::agents::{Agent, FixedClock, MemberView, PollerConfig, RevocationPoller};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_core::capability::ScopeSet;
 use prudent_core::credentials::{DidUri, StatusListRef};
@@ -51,7 +51,7 @@ fn poller_drives_per_client_auth_files() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xA0, &["service.client"], 0))
@@ -65,7 +65,9 @@ fn poller_drives_per_client_auth_files() {
 
     let dir = tempfile::tempdir().unwrap();
     let agent = TorAgent::new(TorAgentConfig::new(dir.path()));
-    let state = poller.tick(1_700_000_500_000).unwrap();
+    let state = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let out = agent.apply_state(&state).unwrap();
     assert_eq!(out.emitted_clients.len(), 2);
     assert_eq!(out.skipped.no_service_client_scope, 1);
@@ -90,7 +92,7 @@ fn revocation_unlinks_auth_file_after_status_flip() {
     let (poller, _rx) = RevocationPoller::new(
         Arc::new(provider.clone()),
         PollerConfig::default(),
-        Arc::new(SystemClock),
+        Arc::new(FixedClock::new(1_700_000_500_000)),
     );
     poller
         .register_member(view(0xB0, &["service.client"], 0))
@@ -102,7 +104,9 @@ fn revocation_unlinks_auth_file_after_status_flip() {
     let dir = tempfile::tempdir().unwrap();
     let agent = TorAgent::new(TorAgentConfig::new(dir.path()));
 
-    let s1 = poller.tick(1_700_000_500_000).unwrap();
+    let s1 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_500_000).decision())
+        .unwrap();
     let _ = agent.apply_state(&s1).unwrap();
 
     // Revoke bit 0 (member B0).
@@ -110,7 +114,9 @@ fn revocation_unlinks_auth_file_after_status_flip() {
         "https://site.example/status/0.cbor",
         common::bucket("https://site.example/status/0.cbor", &[0u32]).1,
     );
-    let s2 = poller.tick(1_700_000_600_000).unwrap();
+    let s2 = poller
+        .tick(prudent_core::clock::FixedClock::new(1_700_000_600_000).decision())
+        .unwrap();
     let out = agent.apply_state(&s2).unwrap();
     assert_eq!(out.emitted_clients, vec!["b1".repeat(32)]);
     assert_eq!(out.removed_clients, vec!["b0".repeat(32)]);

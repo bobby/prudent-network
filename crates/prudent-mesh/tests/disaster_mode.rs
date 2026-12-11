@@ -202,7 +202,15 @@ fn cached_snapshot_validity_window() {
         rekor_sth: None,
     };
 
-    assert!(snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS));
+    assert!(snap.is_valid_at(NOW_MS));
+    assert!(!snap.is_valid_at(NOW_MS - 1));
+    assert!(snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS - 1));
+    assert!(!snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS));
+    assert!(!CachedSnapshot {
+        captured_at_ms: u64::MAX,
+        ..snap.clone()
+    }
+    .is_valid_at(u64::MAX));
     assert!(!snap.is_valid_at(NOW_MS + CachedSnapshot::MAX_AGE_MS + 1));
     assert_eq!(snap.age_ms(NOW_MS), 0);
     assert_eq!(snap.age_ms(NOW_MS + 1_000), 1_000);
@@ -232,12 +240,16 @@ async fn cached_snapshot_cannot_extend_signed_bucket_expiry() {
         .verify(VerifierInput::new(
             vc_envelope.clone(),
             required_scope.clone(),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         ))
         .expect("fresh signed status is accepted");
     // A fresh-enough disaster checkpoint cannot renew an expired signed bucket.
     let at_25_days = NOW_MS + 25 * 24 * 60 * 60 * 1_000;
-    let verifier_input = VerifierInput::new(vc_envelope, required_scope, at_25_days);
+    let verifier_input = VerifierInput::new(
+        vc_envelope,
+        required_scope,
+        prudent_core::clock::FixedClock::new(at_25_days).decision(),
+    );
     let result = disaster_verifier.verify(verifier_input);
     assert!(
         matches!(
