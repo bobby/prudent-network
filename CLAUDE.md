@@ -66,6 +66,16 @@ missing/corrupt state and original/current expiry; local refresh cannot extend
 the original cached ceiling. Use `verify_rac_async` from async tasks. `check_time`
 remains temporal only; ongoing session authorization is still #72.
 
+**TLS delegation migration (ADR-0108):** the bounded successor contract is
+`prudent_core::cert::TlsKeyDelegation`, signed in two-entry standard COSE under
+`tls-key-delegation`. It binds the full four-key thumbprint, local network,
+dedicated ML-DSA-44 TLS key and both certificate validity endpoints. Core parser
+and independent Rust/Go/CDDL fixtures precede runtime adoption. The current
+runtime still uses delegated Ed25519 live authentication; do not claim active
+PQ authentication from the new type's existence. The following runtime slice
+must migrate to standard ML-DSA CertificateVerify and delete the old raw helper
+and Ed25519 TLS-key path. See `docs/tls-key-delegation.md`; #65/#79/#77 stay open.
+
 ## Document Map
 
 | File | Role | Read when… |

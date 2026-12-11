@@ -162,11 +162,11 @@ The forwarding decision (§3.5) consumes the inner IPv6 packet's destination add
 
 ### 4.1 QUIC with TLS 1.3 hybrid handshake (inter-peer link)
 
-Inter-peer sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **draft-ietf-tls-ecdhe-mlkem-04** (X25519 + ML-KEM-768). Authentication is the node's long-term hybrid Ed25519 + ML-DSA-44 signature, presented as a self-signed end-entity certificate whose Subject Common Name is the node's IPv6 address (per §2.1).
+Inter-peer sessions are QUIC (RFC 9000) with TLS 1.3 hybrid key exchange per **draft-ietf-tls-ecdhe-mlkem-04** (X25519 + ML-KEM-768). The current ADR-0050 runtime presents a self-signed certificate whose Subject Common Name is the node's IPv6 address (per §2.1). Its long-term identity hybrid-signs a delegation to a dedicated Ed25519 TLS key, but the live CertificateVerify is Ed25519 only. This does **not** provide active PQ authentication (#65). ADR-0108 defines the bounded COSE successor delegation; its standard ML-DSA live-proof runtime migration is still required. A contract/fixture implementation alone does not upgrade an existing connection.
 
 **Why QUIC over Noise.** QUIC has shipping production stacks (`quinn` for Rust, msquic, ngtcp2, quiche); built-in connection migration which this protocol uses for multihoming; standard 0-RTT with documented replay properties; congestion control well-tuned for diverse link types.
 
-**Hybrid encoding follows draft-ietf-pquip-hybrid-signature-spectrums guidance.** Distinct IANA-allocated COSE/TLS algorithm identifiers — see *Prudent Protocols* for current and proposed codepoints. Verifiers MUST require both Ed25519 and ML-DSA-44 signatures to verify (stripping-attack defence). Single-signature acceptance is non-conformant.
+**Hybrid identity delegation.** Distinct COSE/TLS algorithm identifiers are specified in *Prudent Protocols*. Both identity-delegation signatures MUST verify; single-leg acceptance is non-conformant. This requirement does not turn the separate classical CertificateVerify into a hybrid live proof. The ADR-0108 successor selects standard ML-DSA-44 for the live proof and retains both identity-delegation legs, with no classical fallback; its live proof is PQ authentication rather than a dual-signature live construction.
 
 **Payload framing.** Each inter-peer QUIC session carries two distinct frame families over QUIC datagrams (RFC 9221), discriminated by a single leading byte:
 

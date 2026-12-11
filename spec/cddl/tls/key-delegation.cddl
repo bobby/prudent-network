@@ -1,0 +1,17 @@
+; ADR-0108. Payload of strict HybridEnvelope44 COSE_Sign, purpose
+; tls-key-delegation. 2048-byte payload / 5120-byte envelope receive caps.
+; Fixed algorithm: TLS SignatureScheme ML-DSA-44, 0x0904.
+; Runtime additionally enforces start < end, start <= now < end and every
+; expected certificate/identity/network binding. CDDL alone is not authorization.
+tls-key-delegation = {
+  0: 1,
+  1: "tls-key-delegation",
+  2: 2308,
+  3: bstr .size 1312, ; dedicated TLS public key, never the long-term ML-DSA key
+  4: bstr .size 32,   ; full SHA-256 four-public-key thumbprint
+  5: bstr .size 5,    ; expected network GID
+  6: bstr .size 16,   ; derived IPv6 address
+  7: tls-unix-seconds,
+  8: tls-unix-seconds
+}
+tls-unix-seconds = 0..253402300799

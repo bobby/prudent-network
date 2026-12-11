@@ -170,6 +170,23 @@ The purpose registry is closed:
 | L2 group epoch | `l2-group-epoch` |
 | L2 pairwise initiation | `l2-pairwise-init` |
 | L2 pairwise response | `l2-pairwise-response` |
+| TLS key delegation (ADR-0108 contract) | `tls-key-delegation` |
+
+**TLS delegation contract (ADR-0108).** The successor certificate profile uses
+the bounded map in `spec/cddl/tls/key-delegation.cddl`, signed with both identity
+signing keys in standard `COSE_Sign` under this purpose. It binds the dedicated
+ML-DSA-44 TLS public key, fixed TLS scheme `0x0904`, full four-key thumbprint,
+network GID, derived IPv6 address and both validity endpoints. Receive caps are
+2048 payload bytes and 5120 encoded-envelope bytes. Every binding comes from
+the verifier's expected certificate and local network context. The nonempty
+interval is half-open and timestamps fit X.509's four-digit calendar range.
+The contract and fixtures precede its runtime adoption: the current runtime
+still uses ADR-0050's delegated Ed25519 live proof. Do not claim active PQ
+authentication from this contract's existence. The following runtime migration
+must require standard ML-DSA CertificateVerify in both directions, retain
+hybrid-only KEX, disable resumption/0-RTT for this profile and purge the old raw
+delegation and Ed25519 TLS-key path. ML-DSA live authentication is not a
+dual-signature live hedge; #65/#77 review and #79 per-consumer profiles stay open.
 
 The normative wire shapes live in `spec/cddl/core/cose.cddl`. This is a Prudent
 credential/application profile carried in standard COSE, not a claim of general
