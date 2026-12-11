@@ -80,6 +80,10 @@ pub struct MeshMetrics {
     production_connection_cap_rejected: AtomicU64,
     production_connection_conflict_rejected: AtomicU64,
     production_connection_retired_frame: AtomicU64,
+    /// Existing cached gateway claims removed by a reduced current role.
+    gateway_cached_role_withdrawn: AtomicU64,
+    /// Existing cached federation claims removed by a reduced current role.
+    federation_cached_role_withdrawn: AtomicU64,
     // Election + RootAnnouncement counters.
     root_elections_initiated: AtomicU64,
     root_announcements_accepted: AtomicU64,
@@ -1742,6 +1746,22 @@ impl MeshMetrics {
     }
     pub fn production_accept_loop_iterations_total(&self) -> u64 {
         self.production_accept_loop_iterations
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn inc_gateway_cached_role_withdrawn(&self) {
+        self.gateway_cached_role_withdrawn
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn gateway_cached_role_withdrawn_total(&self) -> u64 {
+        self.gateway_cached_role_withdrawn.load(Ordering::Relaxed)
+    }
+    pub fn inc_federation_cached_role_withdrawn(&self) {
+        self.federation_cached_role_withdrawn
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn federation_cached_role_withdrawn_total(&self) -> u64 {
+        self.federation_cached_role_withdrawn
             .load(Ordering::Relaxed)
     }
 

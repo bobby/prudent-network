@@ -7,7 +7,8 @@ deterministic regression vectors at
 ## What lives here
 
 Two shapes share this directory: the Phase 0.C plumbing artefacts and
-the eventual per-seed bincode regression vectors.
+the per-seed bincode regression vectors. The first pinned fixture and its
+replay notes are in [cached-role-barrier.md](cached-role-barrier.md).
 
 ### Phase 0.C plumbing artefacts (today)
 
@@ -22,7 +23,7 @@ Both files are uploaded as a `sim-regressions-{run_id}` CI artefact. A
 follow-up PR can commit either of them here if the failing seed is
 worth pinning.
 
-### Phase 1+ per-seed bincode vectors (future)
+### Per-seed bincode vectors
 
 ```
 SEED-{64-hex-chars}.bincode

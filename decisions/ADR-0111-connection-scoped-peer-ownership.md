@@ -1,6 +1,8 @@
 # ADR-0111 — Connection-scoped peer ownership and atomic lifecycle publication
 
 **Status:** Accepted
+**Cache amendment:** ADR-0112 adds cached role withdrawal when the new verified
+role decision is applied. Ownership and lifecycle decisions here remain active.
 **Date:** 2026-12-11
 **Related:** #72, #14, #63, #80, #81; ADR-0069, ADR-0075, ADR-0077, ADR-0103
 

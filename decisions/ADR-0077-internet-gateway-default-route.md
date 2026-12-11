@@ -6,7 +6,8 @@ federated or dropped — and never reach this ADR's non-member Egress; the
 Egress semantics here apply to globally-routable destinations)
 **Lifecycle amendment:** the separate native role-event publication is superseded
 by ADR-0111's atomic `PeerReady` ownership commit; gateway authorization semantics
-remain unchanged.
+remain unchanged. ADR-0112 additionally withdraws previously cached
+gateway/federation claims when a new verified role decision denies them.
 **Date:** 2026-06-27
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** `MESH_ROUTING.md §3.3` (`PeerAdvertisement`), `§3.5` (forwarding), ADR-0041 (peer-advertisement wire format), ADR-0043/0044 (greedy + snake forwarding), ADR-0047 (Yggdrasil-class overlay; QUIC is the inter-peer link), ADR-0048 (address ↔ thumbprint index), ADR-0054 (data-plane next-hop); lessons **L1** (CDDL first), **L4** (hybrid `COSE_Sign`), **L7** (size caps), **L11** (visible failures → dedicated counters), **L15** (cross-protocol identity binding), **L25** (domain separation)

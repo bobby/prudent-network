@@ -106,6 +106,19 @@ Sent every 30 seconds + ±5s jitter per peer. Receivers update their local view 
 
 **`is_gateway` (ADR-0077).** A node sets `is_gateway = true` to advertise that it holds a live uplink and will egress non-member (internet) destinations on the mesh's behalf. The flag is inside the hybrid-signed payload, so the claim cannot be stripped or forged off a legitimately-signed advertisement. A node routing a packet whose destination is not a mesh member forwards it toward the nearest advertised gateway (greedy/snake toward the gateway's thumbprint); the gateway hands the packet to its host kernel for NAT/NAT64 egress. A gateway never forwards a non-member destination to another gateway (loop guard), and every relay decrements the IPv6 hop limit (universal loop backstop). Under the `admission-trust` data plane, a gateway claim from a peer whose Member VC lacks the `mesh.gateway` capability is downgraded to `false`; the TOFU data plane trusts the signed flag as-is. The host owns the `::/0 dev prdt0` default-route lifecycle (it is not installed by the daemon).
 
+**Cached role withdrawal (ADR-0112).** When the routing actor applies a new
+verified role decision denying `mesh.gateway` or `mesh.federation`, it MUST
+remove that peer's corresponding cached gateway flag or federated prefixes in
+the same event turn, without awaiting another advertisement. Preserve ordinary
+member/address/tree state and any independently retained role. A later grant or
+explicit TOFU transition does not synthesize a previously stripped positive
+claim; a subsequently received signed advertisement must pass the current
+ingest policy. Aggregate removal counters describe local cache transitions,
+not downstream enforcement acknowledgements. Native packet tests establish
+denial after the role event is applied, not at TLS completion or mailbox enqueue.
+Whole-session expiry/revocation and relayed advertisement provenance remain
+separate requirements (#72/#80).
+
 ### 3.4 Root election and RootAnnouncement
 
 Root election is **lowest-pubkey-thumbprint-wins** within the connected component, with re-election triggered when the current root is unreachable for >30 seconds.

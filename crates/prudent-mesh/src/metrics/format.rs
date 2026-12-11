@@ -81,6 +81,18 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         "Connection candidates rejected after their captured admission policy changed.",
         metrics.production_connection_policy_changed_total(),
     );
+    emit(
+        &mut s,
+        "gateway_cached_role_withdrawn_total",
+        "Cached gateway claims removed by a reduced verified role; local projection events.",
+        metrics.gateway_cached_role_withdrawn_total(),
+    );
+    emit(
+        &mut s,
+        "federation_cached_role_withdrawn_total",
+        "Cached federation claims removed by a reduced verified role; local projection events.",
+        metrics.federation_cached_role_withdrawn_total(),
+    );
     // --- election + RootAnnouncement ---
     emit(
         &mut s,

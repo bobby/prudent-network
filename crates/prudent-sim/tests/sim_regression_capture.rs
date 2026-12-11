@@ -31,8 +31,9 @@
 //! tokio the same path also passes, but the gating matches the lane
 //! the CI hook fires on.
 //!
-//! `#[ignore]` by default — this is a tooling smoke test, not a
-//! routine CI gate. Run with:
+//! The original capture smoke test is `#[ignore]` by default, not a
+//! routine CI gate. The pinned cached-role fixture format check below is
+//! non-ignored and runs in the madsim workspace lane. Run the smoke test with:
 //!
 //! ```bash
 //! RUSTFLAGS="--cfg madsim" cargo test -p prudent-sim \
@@ -153,4 +154,17 @@ async fn regression_vector_roundtrips_bincode() {
     assert_eq!(decoded.top_seed, top_seed);
 
     let _ = fleet.shutdown().await;
+}
+
+/// Pinned actor fixture from the seed-1 cached-role regression. Preserve the
+/// existing canonical format and require byte-equality, not a lookalike blob.
+#[test]
+fn cached_role_barrier_fixture_uses_the_canonical_regression_schema() {
+    let bytes=include_bytes!("../../../spec/vectors/sim-regressions/SEED-1111111111111111111111111111111111111111111111111111111111111111.bincode");
+    let vector: RegressionVector =
+        bincode::deserialize(bytes).expect("canonical regression fixture");
+    assert_eq!(vector.top_seed, [0x11; 32]);
+    assert_eq!(vector.elected_roots.len(), 1);
+    assert_eq!(vector.elected_roots[0].1, Some(vector.elected_roots[0].0));
+    assert_eq!(bincode::serialize(&vector).unwrap().as_slice(), bytes);
 }
