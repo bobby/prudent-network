@@ -1,7 +1,7 @@
 # Prudent — Phase 0 Dependency Survey
 
 **Status:** Initial survey: May 2026. Current dependency amendment: 2026-12-10
-(ADR-0089). Sections 1–3 preserve the initial survey; their historical green
+(ADR-0089, ADR-0092, ADR-0093, ADR-0094). Sections 1–3 preserve the initial survey; their historical green
 ratings and proposed dependencies are not current security acceptance. Section 4
 contains the current workspace pin block. Re-survey before every major-phase exit.
 
@@ -14,7 +14,7 @@ and every crate must build green under `--no-default-features` (L22).
 
 ADR-0089 removes the unused `did-web` dependency and its old HTTP/TLS + SSI
 closure. Prudent's current resolver uses `reqwest` directly. The unused workspace
-`sigstore` v1 pin is also removed; the v2 composition crates remain. No resolver
+`sigstore` v1 pin is also removed; RFC 6962 composition crates remain. No resolver
 API, credential format, key derivation, or algorithm selection changes here.
 
 Retained direct minimums are rustls 0.23.46, Tokio 1.53.3, URL 2.5.9,
@@ -26,10 +26,34 @@ rustix 1.1.6, updated trust roots, and replacements for yanked versions.
 unless their version string starts with `=`. ML-DSA and ML-KEM remain exact-pinned
 with key-erasure features enabled. Rust 1.89 remains the declared toolchain/MSRV.
 
-The full audit remains open in #84. Patched or removed packages do not resolve
-findings against retained MLS helper dependencies, conditional Dalek backends,
-archived PQClean conformance oracles, or remaining maintenance warnings. Do not
-interpret this amendment as a completed security review or pilot-readiness gate.
+ADR-0092 replaces the archived PQClean oracle with exact-pinned libcrux
+ML-DSA/ML-KEM 0.0.13 dev-dependencies, replaces the Nebula serializer with
+serde-saphyr 3.0.0 (serialization only outside tests), and replaces the simulator
+CLI duration parser with fundu 2.1.1. The MLS symmetric helper moves to
+mls-rs-crypto-rustcrypto 0.24 / hpke 0.22, selecting crypto-bigint 0.7.12.
+Production algorithm choices, seeded identity derivation, wire formats and
+Rust 1.89 do not change. The independent oracle checks both ML-DSA-44 and -65,
+ML-KEM deterministic bytes, cross-verification and rejection behavior. These
+checks supplement the separately required full Go credential gate (#74).
+
+ADR-0093 updates Ed25519/X25519 to Dalek 3, selecting curve25519-dalek 5.1.0
+throughout the graph. Cloudflare's C2SP `signed_note` / `tlog_checkpoint` 0.4
+source is pinned at `a3d84e899a9d5c32b2c2bda8697e1df0ae874ea2` until an adequate
+crates.io release is available. The narrow source allowlist admits that repository;
+there is no local crypto fork. Remove unused sigstore-rekor, tlog_tiles 0.2 and
+the digest 0.10 bridge. Production Rekor submission uses the bounded DTO/HTTP
+adapter. Keyfiles now share PKCS#8 0.11, with independent Go classical-key
+witnesses. Keep the deterministic seed expander unchanged (L15).
+
+The scan after ADR-0093 has zero vulnerability records. ADR-0094 records
+conditional maintenance allowances for chrono, paste, the cfg(hax)-only
+diagnostic helper, and the previously accepted simulation bincode notice. Exact
+versions/checksums/features/importers, owner and a 2027-01-15 review deadline are
+checked against an unfiltered report and locked Cargo graph. New vulnerabilities,
+changed scopes and expiry fail the gate. See security/README.md; normal filtered
+scans alone do not validate this policy. #84 stays open pending maintainer
+review/merge and main-branch security verification. Independent security review
+and pilot readiness remain separate gates.
 
 ## 1. Executive summary
 
@@ -195,9 +219,10 @@ at Phase 2 exit.
 ```toml
 [workspace.dependencies]
 dcbor             = { version = "0.25.2", default-features = false }
+unicode-normalization = { version = "=0.1.25", default-features = false }
 coset             = { version = "0.4.2",  default-features = false }
-ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem"] }
-x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
+ed25519-dalek     = { version = "3.0.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem", "digest"] }
+x25519-dalek      = { version = "3.0.0",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
 sha1              = { version = "0.11.0", default-features = false }
 hkdf              = { version = "0.13.0", default-features = false }
@@ -208,28 +233,26 @@ rand_chacha       = { version = "0.10", default-features = false }
 base32            = { version = "0.5" }
 ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
 ml-kem            = { version = "=0.3.2", default-features = false, features = ["zeroize", "pkcs8", "pem", "alloc"] }
-pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
-pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
-pqcrypto-traits   = { version = "0.3" }
+libcrux-ml-dsa    = { version = "=0.0.13", default-features = false, features = ["mldsa44", "mldsa65"] }
+libcrux-ml-kem    = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
 rustls            = { version = "0.23.46", default-features = false, features = ["std", "tls12", "prefer-post-quantum", "aws_lc_rs"] }
 rcgen             = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs"] }
 x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
 tokio             = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 reqwest           = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
-sigstore-rekor    = { version = "0.7.0", default-features = false, features = ["rustls"] }
 sigstore-merkle   = { version = "0.7.0" }
 sigstore-types    = { version = "0.7.0" }
-tlog_tiles        = { version = "0.2.0" }
-signed_note       = { version = "0.2.0" }
+tlog_checkpoint   = { git = "https://github.com/cloudflare/azul", rev = "a3d84e899a9d5c32b2c2bda8697e1df0ae874ea2" }
+signed_note       = { git = "https://github.com/cloudflare/azul", rev = "a3d84e899a9d5c32b2c2bda8697e1df0ae874ea2" }
 url               = { version = "2.5.9", default-features = false }
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
 lru               = { version = "0.18.2", default-features = false }
-base64            = { version = "0.22", default-features = false, features = ["std"] }
+base64            = { version = "0.22", default-features = false, features = ["alloc"] }
 hex               = { version = "0.4", default-features = false, features = ["std"] }
 futures-util      = { version = "0.3", default-features = false, features = ["std"] }
 subtle            = { version = "2.6", default-features = false }
-serde_yaml        = { version = "0.9" }
+serde-saphyr      = { version = "3.0.0", default-features = false, features = ["serialize"] }
 tempfile          = { version = "3" }
 madsim            = { version = "0.2.34" }
 madsim-tokio      = { version = "0.2.30", default-features = false }

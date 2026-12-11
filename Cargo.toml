@@ -41,18 +41,21 @@ all = { level = "warn", priority = -1 }
 # via MeshCore per CLAUDE.md "What Prudent does not do") build with
 # `--no-default-features --features crypto` to skip std.
 dcbor             = { version = "0.25.2", default-features = false }
+# ADR-0097: the same resolved normalizer used by dCBOR; bound NFC diagnostics
+# before encoding rather than letting normalization expand past the wire cap.
+unicode-normalization = { version = "=0.1.25", default-features = false }
 coset             = { version = "0.4.2",  default-features = false }
 
 # B. Classical crypto (zeroize ON at the workspace pin — L10).
-# `ed25519-dalek` `std` is re-enabled via the prudent-core `std`
-# feature; same posture as the CBOR/COSE deps above.
+# Dalek 3 uses core::error::Error and needs no `std` feature. Digest/signature
+# APIs align with RustCrypto 0.11; no compatibility digest bridge is needed.
 # `pkcs8` enables RFC 5958 PKCS#8 PEM encode/decode (the daemon
-# keyfile path, ADR-0068). x25519-dalek 2.0.1 has no native `pkcs8`
+# keyfile path, ADR-0068). x25519-dalek 3 has no native `pkcs8`
 # feature; `prudent-mesh::daemon::keyfile` hand-wraps X25519 secrets
 # using the `pkcs8` crate directly with the RFC 8410 X25519 OID
 # (1.3.101.110). The other three algorithms expose PKCS#8 natively.
-ed25519-dalek     = { version = "2.2.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem"] }
-x25519-dalek      = { version = "2.0.1",  default-features = false, features = ["static_secrets", "zeroize"] }
+ed25519-dalek     = { version = "3.0.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem", "digest"] }
+x25519-dalek      = { version = "3.0.0",  default-features = false, features = ["static_secrets", "zeroize"] }
 sha2              = { version = "0.11.0", default-features = false, features = ["oid"] }
 # `sha1` is consumed by `prudent_core::address` for ORCHIDv2 (RFC 7343)
 # + CGA Sec (RFC 3972) — both RFCs specify SHA-1 by reference. The
@@ -61,7 +64,7 @@ sha1              = { version = "0.11.0", default-features = false }
 hkdf              = { version = "0.13.0", default-features = false }
 chacha20poly1305  = { version = "0.10.1", default-features = false, features = ["alloc"] }
 zeroize           = { version = "1.8.2",  default-features = false, features = ["derive"] }
-# `os_rng` requires std; re-enabled by the prudent-core `std` feature.
+# Randomness remains caller supplied (L26); seed expansion has its own pinned RNG.
 rand_core         = { version = "0.10.1", default-features = false }
 # `rand_chacha` is the seeded ChaCha20 RNG tests pass into the
 # MeshCore agent's caller-supplied RNG slot (L26 discipline:
@@ -85,17 +88,12 @@ base32            = { version = "0.5" }
 # upgrade requires explicit ADR action (same discipline as ml-dsa per ADR-0001).
 ml-dsa            = { version = "=0.1.0", default-features = false, features = ["zeroize", "alloc", "pkcs8"] }
 ml-kem            = { version = "=0.3.2", default-features = false, features = ["zeroize", "pkcs8", "pem", "alloc"] }
-# Note: no direct `pkcs8` workspace dep. The three algorithms that
-# support PKCS#8 (ed25519-dalek, ml-dsa, ml-kem) each pin their own
-# pkcs8 version internally (ed25519 → 0.10, ml-dsa + ml-kem → 0.11) —
-# we'd hit version-skew compile errors trying to wrangle one trait
-# import across all three. `prudent-mesh::daemon::keyfile` imports
-# PKCS#8 traits per-algorithm via `<crate>::pkcs8::*` re-exports; the
-# X25519 hand-encoding path piggybacks on `ed25519_dalek::pkcs8`.
-# Oracle-only, conformance crate only:
-pqcrypto-mldsa    = { version = "0.1.2",  default-features = false }
-pqcrypto-mlkem    = { version = "0.1.1",  default-features = false }
-pqcrypto-traits   = { version = "0.3" }
+# PKCS#8 traits are re-exported per algorithm; Ed25519, ML-DSA and ML-KEM
+# now all use 0.11. X25519's RFC 8410 adapter borrows those same DER types.
+# Independent oracle only, conformance dev-dependencies. Exact pins make
+# oracle changes reviewable; these do not change production primitives.
+libcrux-ml-dsa    = { version = "=0.0.13", default-features = false, features = ["mldsa44", "mldsa65"] }
+libcrux-ml-kem    = { version = "=0.0.13", default-features = false, features = ["mlkem768"] }
 
 # D. Transport
 quinn             = { version = "0.11.9", default-features = false, features = ["rustls", "runtime-tokio"] }
@@ -128,24 +126,20 @@ rcgen             = { version = "0.13", default-features = false, features = ["p
 x509-cert         = { version = "0.2", default-features = false, features = ["std"] }
 tokio             = { version = "1.53.3", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
-# H. Phase 1A admission-layer deps (ADR-0010). HTTP client + Sigstore v2
-# composition primitives + bitstring gzip. All Apache-2.0 / MIT compatible
-# per ADR-0001 audit boundary. `reqwest 0.13` matches the version pinned
-# by `sigstore-rekor 0.7.0`'s manifest (verified during 1A.0 scoping).
+# H. Admission HTTP + RFC 6962 proof composition. The production Rekor v2
+# DTO/transport is bounded in prudent-admission; unused sigstore-rekor is removed.
 reqwest           = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
-sigstore-rekor    = { version = "0.7.0", default-features = false, features = ["rustls"] }
 sigstore-merkle   = { version = "0.7.0" }
 # `sigstore-types` is the source of the `Sha256Hash` newtype consumed
-# by `sigstore-merkle`'s verify API. Pinned at the same workspace
-# version as `sigstore-rekor` (transitively 0.7.0) so the major-version
-# contract stays aligned and a future bump moves all three together.
+# by `sigstore-merkle`'s verify API. Move the pair together.
 sigstore-types    = { version = "0.7.0" }
-tlog_tiles        = { version = "0.2.0" }
-signed_note       = { version = "0.2.0" }
+# ADR-0093: upstream C2SP APIs on Dalek 3, pinned before a crates.io release.
+tlog_checkpoint   = { git = "https://github.com/cloudflare/azul", rev = "a3d84e899a9d5c32b2c2bda8697e1df0ae874ea2" }
+signed_note       = { git = "https://github.com/cloudflare/azul", rev = "a3d84e899a9d5c32b2c2bda8697e1df0ae874ea2" }
 url               = { version = "2.5.9", default-features = false }
 flate2            = { version = "1", default-features = false, features = ["rust_backend"] }
 lru               = { version = "0.18.2", default-features = false }
-base64            = { version = "0.22", default-features = false, features = ["std"] }
+base64            = { version = "0.22", default-features = false, features = ["alloc"] }
 hex               = { version = "0.4", default-features = false, features = ["std"] }
 # `futures-util` brings `StreamExt` for the bounded-streaming body cap
 # in `transparency::client::refresh_sth` (L7 — enforce
@@ -155,10 +149,10 @@ futures-util      = { version = "0.3", default-features = false, features = ["st
 # OID4VCI issuer for the user-supplied PIN check (defends against
 # the per-byte timing oracle that `String::eq` exposes).
 subtle            = { version = "2.6", default-features = false }
-# `serde_yaml` powers the Phase 1C Nebula agent's config emitter
-# (Nebula's `nebula-cert sign` consumes YAML). Per-agent feature-gated
+# `serde-saphyr` powers the Phase 1C Nebula agent's config emitter
+# (the operator's wrapper reads YAML before invoking `nebula-cert sign`). Feature-gated
 # in `prudent-admission` so the no-default-features lane stays cheap.
-serde_yaml        = { version = "0.9" }
+serde-saphyr      = { version = "3.0.0", default-features = false, features = ["serialize"] }
 # `tempfile` provides tmp-dir helpers used by the Phase 1C agents' file-
 # emission tests. Dev-dependency only.
 tempfile          = { version = "3" }

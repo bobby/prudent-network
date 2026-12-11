@@ -52,8 +52,8 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, XSiteTC};
+use prudent_core::transparency::LoggedEnvelope44;
 
 use super::error::DiscoveryError;
 use super::fetcher::BundleFetcher;
@@ -129,14 +129,14 @@ pub async fn discover_chain<F: BundleFetcher>(
         };
 
         for tc_bytes in &bundle.tcs {
-            let envelope = match HybridEnvelope44::decode(tc_bytes) {
+            let envelope = match LoggedEnvelope44::decode(tc_bytes) {
                 Ok(e) => e,
                 Err(_) => {
                     malformed += 1;
                     continue;
                 }
             };
-            let tc = match XSiteTC::decode_from_envelope(&envelope) {
+            let tc = match XSiteTC::decode_from_envelope(&envelope.envelope) {
                 Ok(t) => t,
                 Err(_) => {
                     malformed += 1;
@@ -206,31 +206,19 @@ pub async fn discover_chain<F: BundleFetcher>(
 }
 
 #[cfg(test)]
+use crate::content_test;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::discovery::fetcher::InMemoryBundleFetcher;
     use crate::issuer::x_site_tc::{build_x_site_tc, XSiteTCIssuanceInput};
     use crate::verifier::chain::walk_chain;
     use prudent_core::capability::ScopeSet;
-    use prudent_core::credentials::{InclusionProof, StatusListRef, SthRef, XSiteTrustBundle};
+    use prudent_core::credentials::{StatusListRef, XSiteTrustBundle};
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 
     const T0: u64 = 1_700_000_000_000;
     const TWO_YEARS_MS: u64 = 2 * 365 * 24 * 60 * 60 * 1000;
-
-    fn locked_proof() -> InclusionProof {
-        InclusionProof {
-            log_id: [0x55; 32],
-            log_index: 1,
-            merkle_path: vec![[0xAA; 32]],
-            sth_ref: SthRef {
-                tree_size: 2,
-                root_hash: [0x66; 32],
-                timestamp: T0,
-                sig: vec![0x77; 64],
-            },
-        }
-    }
 
     /// Issue a TC `issuer_did` recognising `subject_did` with the
     /// supplied scope. Returns the canonical envelope bytes.
@@ -255,10 +243,16 @@ mod tests {
             valid_from,
             valid_until,
             status_list_ref: StatusListRef::new("https://x.example/tc-status/0.cbor", 0).unwrap(),
-            transparency_proof: locked_proof(),
         };
         let issued = build_x_site_tc(input, issuer_secrets).expect("issue TC");
-        issued.envelope.encode().expect("encode envelope")
+        content_test::logged(
+            issued.envelope,
+            prudent_core::codec::CosePurpose::XSiteTrust,
+            &KeySetBytes::from(&issuer_secrets.public_keys()),
+            crate::transparency::LogId([0; 32]),
+        )
+        .encode()
+        .expect("encode bundle")
     }
 
     fn site_with_seed(

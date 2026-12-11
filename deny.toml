@@ -43,17 +43,14 @@ yanked = "warn"
 # Match cargo-audit --deny warnings for transitive maintenance findings.
 unmaintained = "all"
 
-# Narrow prior exceptions; #84 reviews the remaining risks.
-# ADR-0089 removes six resolved entries and exposes two retained transitive
-# maintenance findings that the previous deny scope did not report.
+# ADR-0094 reviews the remaining maintenance risk, including the prior simulation notice.
+# ADR-0094: these maintenance-only entries require dev/check-advisory-scopes.py.
+# The gate scans an unfiltered report, checks exact scopes, and expires the policy.
 ignore = [
-    "RUSTSEC-2025-0141",  # bincode in the deterministic simulation stack
-    # Existing archival-status exceptions for conformance-only PQClean.
-    # These do not suppress the newer correctness/memory findings in #84.
-    # Replace the oracle while preserving independent evidence (#74).
-    "RUSTSEC-2026-0161",  # pqcrypto-mlkem unmaintained
-    "RUSTSEC-2026-0162",  # pqcrypto-traits unmaintained
-    "RUSTSEC-2026-0166",  # pqcrypto-mldsa unmaintained
+    "RUSTSEC-2025-0141",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0173",
 ]
 
 [bans]
@@ -67,3 +64,5 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# ADR-0093: exact-revision upstream C2SP parser update; no local crypto fork.
+allow-git = ["https://github.com/cloudflare/azul"]

@@ -347,7 +347,8 @@ fn write_yaml_atomic<T: serde::Serialize>(
     path: &std::path::Path,
     value: &T,
 ) -> Result<(), NebulaError> {
-    let yaml = serde_yaml::to_string(value).map_err(|e| NebulaError::YamlEncode(e.to_string()))?;
+    let yaml =
+        serde_saphyr::to_string(value).map_err(|e| NebulaError::YamlEncode(e.to_string()))?;
     write_atomic(path, yaml.as_bytes()).map_err(|source| NebulaError::WriteFailed {
         path: path.display().to_string(),
         source,

@@ -1,7 +1,7 @@
 name: Conformance
 
-# ADR-0090: independent RFC COSE verification and reciprocal byte equality.
-# This covers the envelope profile only. Full Go credential authorization and
+# ADR-0090/0091/0093: independent COSE, transparency and classical-format witnesses.
+# This covers envelopes, commitments, C2SP checkpoints and classical keyfiles. Full Go credential authorization and
 # every-vector parity remain the #74 / v1-freeze gate; do not claim them here.
 on:
   push:
@@ -9,20 +9,58 @@ on:
     paths:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
+      - "crates/prudent-admission/**"
+      - "crates/prudent-mesh/**"
+      - "spec/cddl/trust/**"
+      - "spec/cddl/bootstrap/**"
+      - "spec/vectors/admission-carriers/**"
+      - "spec/vectors/bootstrap/**"
+      - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/transparency/**"
+      - "spec/vectors/checkpoint/**"
+      - "spec/vectors/keyfile/**"
+      - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/vectors/credentials/**"
+      - "dev/check-federation-group-cddl.py"
+      - "dev/check-transparency-cddl.py"
+      - "dev/rekor-oracle/**"
+      - "dev/format-oracle/**"
+      - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
   pull_request:
     paths:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
+      - "crates/prudent-admission/**"
+      - "crates/prudent-mesh/**"
+      - "spec/cddl/trust/**"
+      - "spec/cddl/bootstrap/**"
+      - "spec/vectors/admission-carriers/**"
+      - "spec/vectors/bootstrap/**"
+      - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/transparency/**"
+      - "spec/vectors/checkpoint/**"
+      - "spec/vectors/keyfile/**"
+      - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/vectors/credentials/**"
+      - "dev/check-federation-group-cddl.py"
+      - "dev/check-transparency-cddl.py"
+      - "dev/rekor-oracle/**"
+      - "dev/format-oracle/**"
+      - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
@@ -52,6 +90,22 @@ jobs:
         run: cargo test -p prudent-core --all-features --test cose_standard_profile
       - name: Rust verifies locked codec corpus
         run: cargo test -p prudent-conformance --test codec_vectors
+      - name: Independent libcrux primitive byte equality and rejection checks
+        run: cargo test -p prudent-conformance --test kat_oracle
+      - name: Rust verifies content commitments and detached bundle corpus
+        run: cargo test -p prudent-core --all-features --test transparency_commitment
+      - name: Production checkpoint pinning and strict C2SP profile
+        run: cargo test -p prudent-admission --test checkpoint_standard_profile
+      - name: Production keyfiles accept independent Go PKCS8 witnesses
+        run: cargo test -p prudent-core identity::keyfile
+      - name: Independent Go standard-note and PKCS8 oracles
+        working-directory: dev/format-oracle
+        run: |
+          go run -mod=readonly . check-checkpoints ../../spec/vectors/checkpoint
+          go run -mod=readonly . check-keyfiles ../../spec/vectors/keyfile
+      - name: Upstream Rekor verifies both independent anchor formats
+        working-directory: dev/rekor-oracle
+        run: go run -mod=readonly . ../../spec/vectors/transparency
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test ./... -count=1 -race
@@ -59,10 +113,46 @@ jobs:
         run: cargo install cddl --version 0.10.5 --locked
       - name: CDDL validates the actual COSE shape corpus
         run: python3 dev/check-cose-cddl.py
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+          working-directory: dev/cddl-oracle
+      - name: Independent CDDL oracle checks empty, nonempty and bounded paths
+        run: python3 dev/check-transparency-cddl.py
+      - name: Independent CDDL validates bounded admission carriers
+        run: python3 dev/check-admission-carrier-cddl.py
+      - name: Production carriers validate Group evidence and locked shapes
+        run: cargo test -p prudent-mesh --all-features --test admission_carrier_vectors --test federation_carriers
+      - name: Admission codec and verifier under madsim cfg
+        env:
+          RUSTFLAGS: "--cfg madsim"
+        run: |
+          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --test admission_carrier_vectors --test federation_carriers
+          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --lib trust::vc_present
+      - name: Admission carrier regeneration is deterministic
+        run: |
+          cargo run -p prudent-mesh --all-features --example gen-admission-carrier-vectors
+          cargo run -p prudent-mesh --example gen-bootstrap-vectors
+      - name: Independent CDDL validates revocable federation-group payloads
+        run: python3 dev/check-federation-group-cddl.py
+      - name: Rust transparency fixture regeneration is deterministic
+        run: cargo run -p prudent-core --example gen-transparency-vectors
+      - name: Go transparency fixture regeneration is deterministic
+        working-directory: crates/reference-impl-go
+        run: go run ./cmd/transparency-fixtures
       - name: Rust fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-cose-witness
       - name: Go fixture regeneration is deterministic
         working-directory: crates/reference-impl-go
         run: go run ./cmd/cose-fixtures
-      - name: Locked reciprocal bytes are unchanged
-        run: git diff --exit-code -- spec/vectors/cose/interop
+      - name: Classical format witness regeneration is deterministic
+        run: |
+          cargo run -p prudent-admission --example gen-checkpoint-witness
+          cargo run -p prudent-core --example gen-keyfile-witness
+          go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
+          go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
+      - name: Locked vector bytes and file set are unchanged
+        run: |
+          git diff --exit-code -- spec/vectors
+          python3 -c 'import subprocess; extra = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--", "spec/vectors"]); assert not extra, "Untracked vector files: " + extra.decode()'

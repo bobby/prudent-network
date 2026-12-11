@@ -16,8 +16,63 @@ use crate::credentials::{
     extract_bytes, extract_protocol_version, extract_string_capped, extract_u64, insert_bytes,
     open_map_with_limit, CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
-use crate::crypto::hybrid::{HybridSigError, HybridSignature44};
-use crate::crypto::primitives::ED25519_SIG_LEN;
+
+/// Complete original signed disaster-log artifact. Decoding validates shape,
+/// not authority; verify its signature/chain under authenticated Site keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisasterLogRecord {
+    bytes: Vec<u8>,
+    entry: DisasterLogEntry,
+    envelope: crate::codec::cose_sign1::Ed25519Envelope,
+}
+impl DisasterLogRecord {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DisasterError> {
+        if bytes.len() > MAX_DISASTER_LOG_ENTRY_PAYLOAD + 256 {
+            return Err(CredentialError::BytesTooLong {
+                field: "signed log entry",
+                max: MAX_DISASTER_LOG_ENTRY_PAYLOAD + 256,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        let envelope = crate::codec::cose_sign1::Ed25519Envelope::decode(bytes)?;
+        let entry = DisasterLogEntry::decode_from_envelope(&envelope)?;
+        if entry.encode_payload() != envelope.payload {
+            return Err(CredentialError::WrongField {
+                field: "log entry",
+                reason: "noncanonical or unexpected entry fields",
+            }
+            .into());
+        }
+        Ok(Self {
+            bytes: bytes.to_vec(),
+            entry,
+            envelope,
+        })
+    }
+    pub fn from_envelope(
+        envelope: &crate::codec::cose_sign1::Ed25519Envelope,
+    ) -> Result<Self, DisasterError> {
+        if envelope.payload.len() > MAX_DISASTER_LOG_ENTRY_PAYLOAD {
+            return Err(CredentialError::BytesTooLong {
+                field: "log entry payload",
+                max: MAX_DISASTER_LOG_ENTRY_PAYLOAD,
+                actual: envelope.payload.len(),
+            }
+            .into());
+        }
+        Self::decode(&envelope.encode()?)
+    }
+    pub fn entry(&self) -> &DisasterLogEntry {
+        &self.entry
+    }
+    pub fn envelope(&self) -> &crate::codec::cose_sign1::Ed25519Envelope {
+        &self.envelope
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// Wrapper for retroactive Rekor submission per `ADMISSION.md §8.4`.
 /// Site-root hybrid-signed; submitted as
@@ -30,7 +85,7 @@ pub struct DisasterBatch {
     pub round_closed_at: u64,
     /// The full disaster log for this round. Length capped at
     /// [`MAX_LOG_ENTRIES_PER_BATCH`].
-    pub log_entries: Vec<DisasterLogEntry>,
+    pub log_entries: Vec<DisasterLogRecord>,
     /// SHA-256 of the canonical encoding of the last entry. Lets a
     /// verifier validate the head without re-hashing the whole chain
     /// (it still does, but the head_hash is a quick sanity check).
@@ -38,21 +93,24 @@ pub struct DisasterBatch {
 }
 
 impl DisasterBatch {
-    pub fn encode_payload(&self) -> Vec<u8> {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, DisasterError> {
+        if self.log_entries.len() > MAX_LOG_ENTRIES_PER_BATCH {
+            return Err(DisasterError::LogChainTooLong {
+                count: self.log_entries.len(),
+                max: MAX_LOG_ENTRIES_PER_BATCH,
+            });
+        }
         let cbor: CBOR = self.to_map().into();
-        cbor.to_cbor_data()
-    }
-
-    pub fn encode_to_envelope(
-        &self,
-        ed25519_sig: [u8; ED25519_SIG_LEN],
-        mldsa_sig: Vec<u8>,
-    ) -> Result<HybridEnvelope44, HybridSigError> {
-        let signature = HybridSignature44::new(ed25519_sig, mldsa_sig)?;
-        Ok(HybridEnvelope44 {
-            payload: self.encode_payload(),
-            signature,
-        })
+        let bytes = cbor.to_cbor_data();
+        if bytes.len() > MAX_DISASTER_BATCH_PAYLOAD {
+            return Err(CredentialError::BytesTooLong {
+                field: "disaster batch",
+                max: MAX_DISASTER_BATCH_PAYLOAD,
+                actual: bytes.len(),
+            }
+            .into());
+        }
+        Ok(bytes)
     }
 
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, DisasterError> {
@@ -102,7 +160,7 @@ impl DisasterBatch {
             .into());
         }
 
-        let mut log_entries: Vec<DisasterLogEntry> = Vec::with_capacity(arr.len());
+        let mut log_entries: Vec<DisasterLogRecord> = Vec::with_capacity(arr.len());
         for entry_cbor in arr {
             let entry_bytes_bs: ByteString = match entry_cbor.into_case() {
                 CBORCase::ByteString(b) => b,
@@ -115,15 +173,15 @@ impl DisasterBatch {
                 }
             };
             let entry_bytes = entry_bytes_bs.data();
-            if entry_bytes.len() > MAX_DISASTER_LOG_ENTRY_PAYLOAD {
+            if entry_bytes.len() > MAX_DISASTER_LOG_ENTRY_PAYLOAD + 256 {
                 return Err(CredentialError::BytesTooLong {
                     field: "log_entries[]",
-                    max: MAX_DISASTER_LOG_ENTRY_PAYLOAD,
+                    max: MAX_DISASTER_LOG_ENTRY_PAYLOAD + 256,
                     actual: entry_bytes.len(),
                 }
                 .into());
             }
-            let entry = DisasterLogEntry::decode_payload(entry_bytes)?;
+            let entry = DisasterLogRecord::decode(entry_bytes)?;
             log_entries.push(entry);
         }
 
@@ -157,7 +215,7 @@ impl DisasterBatch {
         let entry_byte_strings: Vec<ByteString> = self
             .log_entries
             .iter()
-            .map(|e| ByteString::from(e.encode_payload().as_slice()))
+            .map(|e| ByteString::from(e.as_bytes()))
             .collect();
         map.insert("log_entries", entry_byte_strings);
 
@@ -197,7 +255,18 @@ mod tests {
             round_id: [0xBB; 8],
             round_opened_at: 1_700_000_000_000,
             round_closed_at: 1_700_000_001_000,
-            log_entries: vec![e0, e1],
+            log_entries: [e0, e1]
+                .iter()
+                .map(|entry| {
+                    let env = crate::codec::cose_sign1::Ed25519Envelope::sign(
+                        entry.encode_payload(),
+                        crate::codec::CosePurpose::DisasterLogEntry,
+                        &ed25519_dalek::SigningKey::from_bytes(&[0x77; 32]),
+                    )
+                    .expect("sign fixture");
+                    DisasterLogRecord::from_envelope(&env).expect("record")
+                })
+                .collect(),
             log_head_hash: head_hash,
         }
     }
@@ -205,7 +274,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let batch = sample_batch();
-        let bytes = batch.encode_payload();
+        let bytes = batch.encode_payload().expect("bounded fixture");
         let decoded = DisasterBatch::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, batch);
     }

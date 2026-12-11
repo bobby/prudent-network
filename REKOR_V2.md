@@ -1,5 +1,7 @@
 # REKOR_V2.md — Rust client for Sigstore Rekor v2 (Phase 1A)
 
+**Current protocol:** [ADR-0091](decisions/ADR-0091-content-bound-private-transparency.md) and *Prudent Admission* §3.4 supersede this historical scoping draft's entry formats, embedded receipts and submission plan. The implementation uses stable Rekor v2.4.9 `hashedrekord` 0.0.2 with private content commitments, an independent Ed25519ph anchor and detached receipts. Complete consistency/tile/witness/freshness integration remains #14; this draft is not evidence that those gates are implemented.
+
 **Status:** scoping draft, 2026-05-17. Resolves the at-risk row "Rekor v2"
 in `DEPENDENCIES.md §1.E` and the Phase-1A deliverable `transparency` crate
 in `ROADMAP §5.1`. Decision summary in §9. **This is a commitment to build,

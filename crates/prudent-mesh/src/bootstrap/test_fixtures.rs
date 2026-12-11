@@ -82,14 +82,14 @@ pub fn fixture_inner_list() -> BootstrapList {
 /// admission Verifier; it only asserts the outer wrapper round-trips
 /// byte-identically. Full Verifier-path coverage lives in
 /// `tests/bootstrap_signature.rs`.
-pub fn fixture_signer_credential() -> HybridEnvelope44 {
-    HybridEnvelope44 {
+pub fn fixture_signer_credential() -> prudent_core::transparency::LoggedEnvelope44 {
+    fixture_logged_envelope(HybridEnvelope44 {
         payload: FIXTURE_SIGNER_CREDENTIAL_PAYLOAD.to_vec(),
         signature: HybridSignature44 {
             ed25519: [0u8; 64],
             mldsa: alloc_zero_mldsa44_sig(),
         },
-    }
+    })
 }
 
 /// 2420-byte all-zero buffer matching the ML-DSA-44 signature length.
@@ -97,4 +97,45 @@ pub fn fixture_signer_credential() -> HybridEnvelope44 {
 /// and the test.
 fn alloc_zero_mldsa44_sig() -> std::vec::Vec<u8> {
     vec![0u8; 2420]
+}
+
+/// Codec/vector fixture only. Builds a mathematically valid one-entry receipt
+/// for an opaque envelope. This does not authenticate its issuer or checkpoint;
+/// admission integration tests use the production log submission path.
+pub fn fixture_logged_envelope(
+    envelope: HybridEnvelope44,
+) -> prudent_core::transparency::LoggedEnvelope44 {
+    use prudent_core::{
+        codec::CosePurpose,
+        identity::{derive_keyset_from_seed, KeySetBytes},
+        transparency::{
+            AnchorEntropy, AnchorRequest, CheckpointRef, CommitmentOpening, ContentInclusion,
+            LogBinding, LoggedEnvelope44, TransparencyReceipt,
+        },
+    };
+    let (keys, _) = derive_keyset_from_seed([0x79; 32]);
+    let keys = KeySetBytes::from(&keys);
+    let opening = CommitmentOpening::new([0x7a; 32]);
+    let bytes = envelope.encode().expect("public fixture");
+    let binding = LogBinding::new(&bytes, CosePurpose::MemberVc, &keys, &[0x7b; 32], &opening)
+        .expect("fixture binding");
+    let request =
+        AnchorRequest::prepare(&binding, AnchorEntropy::new([0x7c; 32])).expect("fixture request");
+    let receipt = TransparencyReceipt {
+        anchor: request.anchor(),
+        inclusion: ContentInclusion {
+            log_id: *request.log_id(),
+            log_index: 0,
+            merkle_path: vec![],
+            checkpoint: CheckpointRef {
+                tree_size: 1,
+                root_hash: request.leaf_hash(),
+            },
+        },
+    };
+    LoggedEnvelope44 {
+        envelope,
+        opening,
+        receipt,
+    }
 }

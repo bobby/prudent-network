@@ -17,6 +17,9 @@
 
 #![cfg(all(not(madsim), feature = "admission-trust"))]
 
+#[path = "../../prudent-admission/tests/support/content.rs"]
+mod content_log;
+use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,13 +31,12 @@ use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier}
 use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::quic::{accept, connect, PeerEndpoint};
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 use prudent_mesh::trust::{TrustMode, VcPresentation};
-use sha2::{Digest, Sha256};
 
 // ---- constants ----------------------------------------------------------------
 
@@ -72,29 +74,6 @@ impl Party {
     }
 }
 
-fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0u8]);
-    h.update(data);
-    h.finalize().into()
-}
-
-fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
-    let leaf = rfc6962_leaf(vc_id);
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: leaf,
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
-    (leaf, proof)
-}
-
 fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
     let bytes_needed = (size as usize).div_ceil(8);
     let mut bits = vec![0u8; bytes_needed];
@@ -126,8 +105,7 @@ fn build_vc(
     issuer: &Party,
     caps: ScopeSet,
     bucket_index: u32,
-) -> HybridEnvelope44 {
-    let (_root, proof) = one_leaf_proof(vc_id);
+) -> LoggedEnvelope44 {
     let vc = MemberVC {
         vc_id: *vc_id,
         issuer: issuer.did.clone(),
@@ -138,7 +116,6 @@ fn build_vc(
         valid_until: VALID_UNTIL,
         status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
             .expect("URL within cap"),
-        transparency_proof: proof,
     };
     let payload = vc.encode_payload();
 
@@ -150,30 +127,36 @@ fn build_vc(
     )
     .expect("COSE payload must fit the profile")
     .signature;
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.bytes,
+        log_id(),
+    )
 }
 
 /// Build a `Verifier` wired to `issuer` as trusted root.
 ///
-/// `vc_id` is the single credential ID to warm in the STH cache
-/// (one-leaf tree, root = rfc6962_leaf(vc_id)). Each test keeps its
-/// per-vc_id warmed separately to avoid `SameSizeRootMismatch` when
-/// multiple tests run against the same `tree_size`.
+/// The shared model checkpoint commits to distinct signed credentials and
+/// is used by both endpoints; a credential UUID alone proves no content.
 ///
 /// `revoked_indices` marks which bucket positions are revoked.
-fn build_verifier(issuer: &Party, vc_id: &[u8; 16], revoked_indices: &[u32]) -> Arc<Verifier> {
+fn build_verifier(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    revoked_indices: &[u32],
+) -> Arc<Verifier> {
     let sth_cache = Arc::new(MemorySTHCache::new());
-    let (root, _) = one_leaf_proof(vc_id);
     sth_cache
         .advance(
             &log_id(),
             SignedCheckpoint {
                 origin: "test-log".into(),
-                tree_size: 1,
-                root_hash: root,
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
                 note_bytes: vec![],
                 observed_at: NOW_MS / 1000,
             },
@@ -225,7 +208,7 @@ fn build_endpoint_admission(
     .unwrap()
 }
 
-fn envelope_to_cbor(env: &HybridEnvelope44) -> Vec<u8> {
+fn envelope_to_cbor(env: &LoggedEnvelope44) -> Vec<u8> {
     env.encode().expect("envelope encode ok")
 }
 
@@ -245,23 +228,24 @@ async fn accepts_mutual_valid_vcs() {
     // single-leaf STH root (avoids SameSizeRootMismatch). Different
     // subjects and capabilities are enforced by the subject_keys field.
     let vc_id = [0x01u8; 16];
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     // Each verifier has its own STH cache warmed for vc_id.
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let alice_ep = build_endpoint_admission([0x20; 32], [0x21; 32], alice_verifier);
     let bob_ep = build_endpoint_admission([0x30; 32], [0x31; 32], bob_verifier);
@@ -306,24 +290,25 @@ async fn rejects_revoked_vc() {
     let vc_id = [0x02u8; 16];
 
     // Alice's VC is at bucket index 5 (will be revoked on bob's verifier).
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 5);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 6);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 5);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 6);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     // Alice's verifier: index 5 is NOT revoked (bob's VC at index 6 is fine).
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
     // Bob's verifier: index 5 IS revoked (alice's VC is revoked).
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[5]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[5]);
 
     let alice_ep = build_endpoint_admission([0x21; 32], [0x22; 32], alice_verifier);
     let bob_ep = build_endpoint_admission([0x31; 32], [0x32; 32], bob_verifier);
@@ -374,22 +359,23 @@ async fn rejects_wrong_scope_vc() {
     let vc_id = [0x03u8; 16];
 
     // Alice's VC grants only `audit.read`, not `mesh.peer`.
-    let alice_env = build_vc(&vc_id, &alice, &issuer, wrong_scope, 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, wrong_scope, 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let alice_ep = build_endpoint_admission([0x22; 32], [0x23; 32], alice_verifier);
     let bob_ep = build_endpoint_admission([0x32; 32], [0x33; 32], bob_verifier);
@@ -450,20 +436,21 @@ async fn rejects_malformed_vc_envelope_without_hang() {
     // itself still decodes (it's a 3-field map of bytes); the failure
     // surfaces inside `verify_peer_vc` and exercises the
     // "send-rejection-then-propagate" path on bob's side.
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut bob_env]);
     let alice_vc = VcPresentation {
         vc_cbor: vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE],
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let alice_ep = build_endpoint_admission([0x23; 32], [0x24; 32], alice_verifier);
     let bob_ep = build_endpoint_admission([0x33; 32], [0x34; 32], bob_verifier);

@@ -155,10 +155,14 @@ fn end_to_end_round_with_quorum_and_chain_verifies() {
         round_id: [0xAA; 8],
         round_opened_at: NOW_MS - 1000,
         round_closed_at: NOW_MS + 1000,
-        log_entries: entries.clone(),
+        log_entries: envelopes
+            .iter()
+            .map(prudent_core::disaster::DisasterLogRecord::from_envelope)
+            .collect::<Result<_, _>>()
+            .expect("retain records"),
         log_head_hash: head_hash,
     };
-    let bytes = batch.encode_payload();
+    let bytes = batch.encode_payload().expect("bounded fixture");
     let decoded = DisasterBatch::decode_payload(&bytes).expect("batch round-trips");
     assert_eq!(decoded, batch);
     assert_eq!(decoded.log_entries.len(), 3);
@@ -167,7 +171,20 @@ fn end_to_end_round_with_quorum_and_chain_verifies() {
     //    that batch encode/decode preserves canonical encoding of
     //    each entry (any drift would surface here, not as a
     //    DisasterBatch failure).
-    verify_log_chain(&decoded.log_entries, &envelopes, &site_pk).expect("decoded chain verifies");
+    verify_log_chain(
+        &decoded
+            .log_entries
+            .iter()
+            .map(|r| r.entry().clone())
+            .collect::<Vec<_>>(),
+        &decoded
+            .log_entries
+            .iter()
+            .map(|r| r.envelope().clone())
+            .collect::<Vec<_>>(),
+        &site_pk,
+    )
+    .expect("decoded chain verifies");
 }
 
 #[test]

@@ -4,6 +4,7 @@
 //! `spec/cddl/bootstrap/bootstrap-list.cddl`.  dCBOR deterministic
 //! encoding with explicit `ByteString` wrappers (L3).
 
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
@@ -17,9 +18,12 @@ use prudent_core::identity::PubkeyThumbprint;
 use super::types::{
     BootstrapError, BootstrapList, BootstrapPeer, SignedBootstrapList, MAX_ADDRESSES_PER_PEER,
     MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN, MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
+    MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES, MAX_SIGNED_BOOTSTRAP_GROUPS,
     MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
 use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::MAX_PRESENTED_CREDENTIAL_BYTES;
+use prudent_core::transparency::LoggedEnvelope44;
 
 // ------------------------------------------------------------------
 // Encode
@@ -45,7 +49,13 @@ impl BootstrapList {
     /// `tokio::task::spawn_blocking` for large files; bootstrap lists
     /// are bounded at 64 KiB so the blocking window is negligible.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, BootstrapError> {
-        let bytes = std::fs::read(path.as_ref())?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path.as_ref())?
+            .take((MAX_BOOTSTRAP_LIST_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BOOTSTRAP_LIST_BYTES {
+            return Err(BootstrapError::TooLarge(bytes.len()));
+        }
         let list = decode_inner(&bytes)?;
         list.validate()?;
         Ok(list)
@@ -87,100 +97,174 @@ fn list_to_map(list: &BootstrapList) -> Map {
 // ------------------------------------------------------------------
 
 impl SignedBootstrapList {
-    /// Encode to canonical dCBOR bytes.
+    /// Encode only the implemented, bounded profile. Public typed values are
+    /// checked too; they cannot bypass count limits by skipping the decoder.
     pub fn encode(&self) -> Result<Vec<u8>, BootstrapError> {
-        let envelope = self
-            .envelope
-            .encode()
-            .map_err(|e| BootstrapError::Decode(format!("envelope encode: {e}")))?;
+        self.validate_bounds()?;
+        let envelope = self.envelope.encode()?;
+        check_evidence_size(
+            "envelope",
+            envelope.len(),
+            MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES,
+        )?;
         let signer = self
             .signer_credential
             .encode()
             .map_err(|e| BootstrapError::Decode(format!("signer_credential encode: {e}")))?;
-        let chain: Result<Vec<Vec<u8>>, BootstrapError> = self
-            .chain
-            .iter()
-            .map(|env| {
-                env.encode()
-                    .map_err(|e| BootstrapError::Decode(format!("chain envelope encode: {e}")))
-            })
-            .collect();
-        let chain = chain?;
-
-        let mut m = Map::new();
-        m.insert("v", self.version as u64);
-        m.insert("envelope", ByteString::from(envelope));
-        m.insert("signer_credential", ByteString::from(signer));
-        let chain_bs: Vec<ByteString> = chain.into_iter().map(ByteString::from).collect();
-        m.insert("chain", chain_bs);
-
-        let cbor: CBOR = m.into();
-        Ok(cbor.to_cbor_data())
+        check_evidence_size(
+            "signer_credential",
+            signer.len(),
+            MAX_PRESENTED_CREDENTIAL_BYTES,
+        )?;
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert("envelope", ByteString::from(envelope));
+        map.insert("signer_credential", ByteString::from(signer));
+        map.insert("chain", encode_evidence(&self.chain, "chain")?);
+        map.insert(
+            "federation_groups",
+            encode_evidence(&self.federation_groups, "federation_groups")?,
+        );
+        let value: CBOR = map.into();
+        let bytes = value.to_cbor_data();
+        if bytes.len() > MAX_SIGNED_BOOTSTRAP_LIST_BYTES {
+            return Err(BootstrapError::SignedTooLarge(bytes.len()));
+        }
+        Ok(bytes)
     }
 
-    /// Decode from dCBOR bytes with L7 caps enforced at the decode
-    /// boundary.
+    /// Exact current schema; no legacy missing-field or unsupported-version path.
     pub fn decode(bytes: &[u8]) -> Result<Self, BootstrapError> {
         if bytes.len() > MAX_SIGNED_BOOTSTRAP_LIST_BYTES {
             return Err(BootstrapError::SignedTooLarge(bytes.len()));
         }
-        let cbor = decode_with_limit(bytes, MAX_SIGNED_BOOTSTRAP_LIST_BYTES)
+        let value = decode_with_limit(bytes, MAX_SIGNED_BOOTSTRAP_LIST_BYTES)
             .map_err(|e| BootstrapError::Decode(e.to_string()))?;
-        let map = match cbor.into_case() {
-            CBORCase::Map(m) => m,
-            _ => return Err(BootstrapError::Decode("expected top-level map".into())),
+        let CBORCase::Map(map) = value.as_case() else {
+            return Err(BootstrapError::Decode("expected top-level map".into()));
         };
-
-        let version: u64 = extract_u64(&map, "v")?;
-        let version: u8 = version
-            .try_into()
-            .map_err(|_| BootstrapError::Decode(format!("signed v {version} out of u8 range")))?;
-
-        let envelope_bs: ByteString = map
-            .extract::<&str, ByteString>("envelope")
-            .map_err(|e| BootstrapError::Decode(format!("envelope: {e}")))?;
-        let envelope = HybridEnvelope44::decode(envelope_bs.data())
-            .map_err(|e| BootstrapError::Decode(format!("envelope decode: {e}")))?;
-
-        let signer_bs: ByteString = map
-            .extract::<&str, ByteString>("signer_credential")
-            .map_err(|e| BootstrapError::Decode(format!("signer_credential: {e}")))?;
-        let signer_credential = HybridEnvelope44::decode(signer_bs.data())
-            .map_err(|e| BootstrapError::Decode(format!("signer_credential decode: {e}")))?;
-
-        let chain_cbor = map
-            .get::<&str, CBOR>("chain")
-            .ok_or_else(|| BootstrapError::Decode("missing chain".into()))?;
-        let chain = decode_chain(&chain_cbor)?;
-
-        Ok(SignedBootstrapList {
-            version,
+        if map.len() != 5 {
+            return Err(BootstrapError::Decode(
+                "signed bootstrap requires exactly five fields".into(),
+            ));
+        }
+        let version = extract_u64(map, "v")?;
+        if version != 1 {
+            return Err(BootstrapError::Decode(
+                "unsupported signed bootstrap version".into(),
+            ));
+        }
+        let envelope = HybridEnvelope44::decode(
+            evidence_bytes(map, "envelope", MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES)?.data(),
+        )
+        .map_err(|e| BootstrapError::Decode(format!("envelope decode: {e}")))?;
+        let signer_credential = LoggedEnvelope44::decode(
+            evidence_bytes(map, "signer_credential", MAX_PRESENTED_CREDENTIAL_BYTES)?.data(),
+        )
+        .map_err(|e| BootstrapError::Decode(format!("signer_credential decode: {e}")))?;
+        let chain = decode_evidence(
+            map,
+            "chain",
+            MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
+            BootstrapError::ChainTooLong,
+        )?;
+        let federation_groups = decode_evidence(
+            map,
+            "federation_groups",
+            MAX_SIGNED_BOOTSTRAP_GROUPS,
+            BootstrapError::GroupsTooLong,
+        )?;
+        let signed = Self {
+            version: 1,
             envelope,
             signer_credential,
             chain,
-        })
+            federation_groups,
+        };
+        if signed.encode()? != bytes {
+            return Err(BootstrapError::Decode(
+                "noncanonical signed bootstrap".into(),
+            ));
+        }
+        Ok(signed)
     }
 }
 
-fn decode_chain(cbor: &CBOR) -> Result<Vec<HybridEnvelope44>, BootstrapError> {
-    let arr = match cbor.as_case() {
-        CBORCase::Array(a) => a,
-        _ => return Err(BootstrapError::Decode("chain must be array".into())),
+fn check_evidence_size(
+    field: &'static str,
+    bytes: usize,
+    limit: usize,
+) -> Result<(), BootstrapError> {
+    if bytes > limit {
+        return Err(BootstrapError::EvidenceTooLarge {
+            field,
+            bytes,
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn encode_evidence(
+    entries: &[LoggedEnvelope44],
+    field: &'static str,
+) -> Result<Vec<ByteString>, BootstrapError> {
+    // Private: only called after validate_bounds caps both evidence collections.
+    entries
+        .iter()
+        .map(|entry| {
+            let bytes = entry
+                .encode()
+                .map_err(|e| BootstrapError::Decode(format!("{field} encode: {e}")))?;
+            check_evidence_size(field, bytes.len(), MAX_PRESENTED_CREDENTIAL_BYTES)?;
+            Ok(ByteString::from(bytes))
+        })
+        .collect()
+}
+
+fn evidence_bytes(
+    map: &Map,
+    key: &'static str,
+    limit: usize,
+) -> Result<ByteString, BootstrapError> {
+    let value = map
+        .get::<&str, CBOR>(key)
+        .ok_or_else(|| BootstrapError::Decode(format!("missing {key}")))?;
+    let CBORCase::ByteString(bytes) = value.as_case() else {
+        return Err(BootstrapError::Decode(format!("{key}: expected bstr")));
     };
-    if arr.len() > MAX_SIGNED_BOOTSTRAP_CHAIN_LEN {
-        return Err(BootstrapError::ChainTooLong(arr.len()));
+    check_evidence_size(key, bytes.len(), limit)?;
+    Ok(bytes.clone())
+}
+
+fn decode_evidence(
+    map: &Map,
+    key: &'static str,
+    limit: usize,
+    too_many: fn(usize) -> BootstrapError,
+) -> Result<Vec<LoggedEnvelope44>, BootstrapError> {
+    let value = map
+        .get::<&str, CBOR>(key)
+        .ok_or_else(|| BootstrapError::Decode(format!("missing {key}")))?;
+    let CBORCase::Array(entries) = value.as_case() else {
+        return Err(BootstrapError::Decode(format!("{key}: expected array")));
+    };
+    if entries.len() > limit {
+        return Err(too_many(entries.len()));
     }
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let bs: ByteString = item
-            .clone()
-            .try_into()
-            .map_err(|e| BootstrapError::Decode(format!("chain entry: {e}")))?;
-        let env = HybridEnvelope44::decode(bs.data())
-            .map_err(|e| BootstrapError::Decode(format!("chain envelope decode: {e}")))?;
-        out.push(env);
-    }
-    Ok(out)
+    entries
+        .iter()
+        .map(|entry| {
+            let CBORCase::ByteString(bytes) = entry.as_case() else {
+                return Err(BootstrapError::Decode(format!(
+                    "{key}: expected bstr entry"
+                )));
+            };
+            check_evidence_size(key, bytes.len(), MAX_PRESENTED_CREDENTIAL_BYTES)?;
+            LoggedEnvelope44::decode(bytes.data())
+                .map_err(|e| BootstrapError::Decode(format!("{key} envelope decode: {e}")))
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------
@@ -199,6 +283,12 @@ fn decode_inner(bytes: &[u8]) -> Result<BootstrapList, BootstrapError> {
     let version: u8 = version
         .try_into()
         .map_err(|_| BootstrapError::Decode(format!("version {version} out of u8 range")))?;
+    if version != 1 {
+        return Err(BootstrapError::UnsupportedVersion {
+            artifact: "BootstrapList",
+            version,
+        });
+    }
 
     let network_gid = extract_bytes_exact(&map, "network_gid", 5)?;
     let network_gid = NetworkGid::new(network_gid.try_into().expect("length checked"));
@@ -378,9 +468,10 @@ mod tests {
         let mut list = fixture_list();
         list.version = 2;
         let encoded = list.encode();
-        // Version 2 is allowed at decode time — validation is separate.
-        let decoded = BootstrapList::decode(&encoded).expect("decode accepts v2");
-        assert_eq!(decoded.version, 2);
+        assert!(matches!(
+            BootstrapList::decode(&encoded),
+            Err(BootstrapError::UnsupportedVersion { version: 2, .. })
+        ));
     }
 
     #[test]
@@ -500,8 +591,11 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
             chain: vec![],
+            federation_groups: vec![],
         };
         let encoded = signed.encode().expect("encode");
         let decoded = SignedBootstrapList::decode(&encoded).expect("decode");
@@ -513,8 +607,14 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
-            chain: vec![fixture_envelope(0xC3), fixture_envelope(0xD4)],
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
+            federation_groups: vec![],
+            chain: vec![
+                super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xC3)),
+                super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(0xD4)),
+            ],
         };
         let encoded = signed.encode().expect("encode");
         let decoded = SignedBootstrapList::decode(&encoded).expect("decode");
@@ -536,9 +636,14 @@ mod signed_tests {
         let signed = SignedBootstrapList {
             version: 1,
             envelope: fixture_envelope(0xA1),
-            signer_credential: fixture_envelope(0xB2),
+            signer_credential: super::super::test_fixtures::fixture_logged_envelope(
+                fixture_envelope(0xB2),
+            ),
+            federation_groups: vec![],
             chain: (0..=MAX_SIGNED_BOOTSTRAP_CHAIN_LEN)
-                .map(|i| fixture_envelope(i as u8))
+                .map(|i| {
+                    super::super::test_fixtures::fixture_logged_envelope(fixture_envelope(i as u8))
+                })
                 .collect(),
         };
         let err = signed.validate().unwrap_err();

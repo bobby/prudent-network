@@ -118,3 +118,5 @@ pub const CRED_NEGATIVE_CHAIN_BREAK_XSITE_001: &str =
     "credentials/negative/chain-break-xsite-001.cbor";
 pub const CRED_NEGATIVE_EXPIRED_TEMPORAL_FG_001: &str =
     "credentials/negative/expired-temporal-fg-001.cbor";
+pub const CRED_NEGATIVE_MISSING_STATUS_REF_FG_001: &str =
+    "credentials/negative/missing-status-ref-fg-001.cbor";

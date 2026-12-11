@@ -27,13 +27,13 @@
 //!    signed by the member's Ed25519 signing key, plus the member's
 //!    full four-key bundle. Server verifies the L15 thumbprint, the
 //!    proof signature, builds + signs the `MemberVC`, submits to
-//!    Rekor via the injected [`RekorSubmitter`] trait, returns the
-//!    `HybridEnvelope44` bytes wrapped in a `CredentialResponse`.
+//!    Rekor via the injected content-log submitter, returns the
+//!    `LoggedEnvelope44` bytes wrapped in a `CredentialResponse`.
 //!
 //! # Out of scope for 1B.2 (deferred to 1B.5)
 //!
 //! - **axum HTTP route wrapper.** The state machine ships as
-//!   synchronous methods returning typed JSON values; the HTTP shim
+//!   typed state-machine methods (async for content logging); the HTTP shim
 //!   lands with the walt.id interop gate where we'll see the exact
 //!   header / framing expectations a third-party wallet sends.
 //! - **`/.well-known/openid-credential-issuer` discovery doc.** The
@@ -54,13 +54,11 @@
 
 pub mod error;
 pub mod issuer;
-pub mod rekor;
 pub mod store;
 pub mod types;
 
 pub use error::OID4VCIError;
 pub use issuer::{IssuedCredential, OID4VCIIssuer, OID4VCIIssuerBuilder};
-pub use rekor::{InMemoryRekorSubmitter, RekorSubmitter};
 pub use store::{
     AccessTokenEntry, AccessTokenStore, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore,
     PreAuthCodeEntry, PreAuthCodeStore,

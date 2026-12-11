@@ -112,8 +112,8 @@ mod tests {
             host_pubkey_x25519_hex: "11".repeat(32),
             duration_secs: 7 * 86_400,
         };
-        let yaml = serde_yaml::to_string(&m).expect("encode");
-        let back: NebulaCertManifest = serde_yaml::from_str(&yaml).expect("decode");
+        let yaml = serde_saphyr::to_string(&m).expect("encode");
+        let back: NebulaCertManifest = serde_saphyr::from_str(&yaml).expect("decode");
         assert_eq!(back, m);
     }
 
@@ -123,8 +123,8 @@ mod tests {
             name: "abcd".repeat(16),
             revoked_at_ms: 1_700_500_000_000,
         };
-        let yaml = serde_yaml::to_string(&r).expect("encode");
-        let back: NebulaRemovalMarker = serde_yaml::from_str(&yaml).expect("decode");
+        let yaml = serde_saphyr::to_string(&r).expect("encode");
+        let back: NebulaRemovalMarker = serde_saphyr::from_str(&yaml).expect("decode");
         assert_eq!(back, r);
     }
 

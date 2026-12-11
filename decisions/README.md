@@ -43,6 +43,16 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0097](ADR-0097-federation-evidence-carriers.md) | Bounded versioned Group evidence in peer admission and signed bootstrap; remove ignored RAC field | Accepted | 2026-12-11 |
+| [0096](ADR-0096-revocable-federation-path-authorization.md) | Require revocable authorization for transitive federation paths | Accepted | 2026-12-11 |
+| [0095](ADR-0095-federation-link-revocation.md) | Enforce every federation link's revocation in the production verifier | Accepted | 2026-12-11 |
+| [0094](ADR-0094-scoped-maintenance-advisory-policy.md) | Guard temporary maintenance allowances with an unfiltered audit | Accepted | 2026-12-10 |
+| [0093](ADR-0093-dalek-and-checkpoint-dependency-update.md) | Update Dalek and the pinned C2SP checkpoint implementation | Accepted | 2026-12-10 |
+| [0092](ADR-0092-maintained-oracles-and-dependency-updates.md) | Replace affected conformance oracles and update dependency paths | Accepted | 2026-12-10 |
+| [0091](ADR-0091-content-bound-private-transparency.md) | Content-bound transparency with detached private receipts | Accepted | 2026-12-10 |
+| [0090](ADR-0090-strict-standard-cose-profile.md) | Strict standard COSE and typed purpose/context | Accepted | 2026-12-10 |
+| [0089](ADR-0089-dependency-audit-remediation.md) | Remove unused dependency paths and apply security updates | Accepted | 2026-12-10 |
+| [0088](ADR-0088-revocation-observation-deadlines.md) | Measure revocation observation before the deadline | Accepted | 2026-12-10 |
 | [0085](ADR-0085-trusted-community-pilot-scope.md) | Trusted-community pilot scope and conditional data-plane gates (#60, #81) | Proposed | 2026-12-10 |
 | [0086](ADR-0086-bounded-cbor-resource-validation.md) | Bounded iterative CBOR resource validation before dependency parsing (#68) | Accepted | 2026-12-10 |
 | [0087](ADR-0087-standard-cose-purpose-binding.md) | Standard COSE with authenticated purpose/context; maintainer-approved COSE-only L25 amendment (#69) | Accepted | 2026-12-10 |
@@ -105,12 +115,12 @@ Sections (omit if N/A):
 | [0067](ADR-0067-phase-3f-closeout.md) | Phase 3F close-out: AEM production integration — `ReconciliationEngine` in `TreeRunner`, third tick task, demerit/disconnect dispatch, 10-node madsim convergence | Accepted | 2026-05-26 |
 | [0066](ADR-0066-aem-production-integration.md) | AEM production integration — engine + reconcilers in the production runtime; tags `0x05`/`0x06`; disconnect cleanup-before-close ordering invariant | Accepted | 2026-05-25 |
 | [0065](ADR-0065-disaster-mode-scope.md) | Disaster Mode QUIC admission uses `mesh.peer` (no scope narrowing) | Accepted | 2026-05-25 |
-| [0064](ADR-0064-bootstrap-signature-verification.md) | Admission-served bootstrap signature verification (v1) — `SignedBootstrapList` + `mesh.bootstrap` scope + L25 signing input + 8 vectors | Accepted | 2026-05-25 |
+| [0064](ADR-0064-bootstrap-signature-verification.md) | Admission-served bootstrap signature verification (v1) — `SignedBootstrapList` + `mesh.bootstrap` scope + RFC COSE purpose/context | Accepted (carrier superseded by ADR-0097) | 2026-05-25 |
 | [0063](ADR-0063-phase-3e-closeout.md) | Phase 3E close-out: QUIC trust-mode swap wiring — `ArcSwap<TrustMode>` cell, runner-published disaster mode, late-attach safety, 3 metrics | Accepted | 2026-05-25 |
 | [0062](ADR-0062-phase-3d-closeout.md) | Phase 3D close-out: Disaster Mode integrated path — `CachedSnapshot` + `build_verifier`, `enter/exit_disaster_mode`, retroactive batch ingestion | Accepted | 2026-05-25 |
 | [0061](ADR-0061-phase-3c-closeout.md) | Phase 3C close-out: admission-attested root election — `ElectionMode::V2AdmissionAttested`, `authorized_roots` gate, `handle_tick` convergence guard | Accepted | 2026-05-24 |
 | [0060](ADR-0060-phase-3b-closeout.md) | Phase 3B close-out: `RevocationMutation` flood protocol — frame tag `0x04`, `RevocationCache` LRU-1024, dedup→forward; 200/1k/5k/10k-node propagation gates | Accepted | 2026-05-24 |
-| [0059](ADR-0059-phase-3a-closeout.md) | Phase 3A close-out: post-handshake VC presentation protocol over QUIC bidi stream 0; `TrustMode`, `negotiate_vc`, `admission-trust` feature; 6 metrics | Accepted | 2026-05-24 |
+| [0059](ADR-0059-phase-3a-closeout.md) | Phase 3A close-out: post-handshake VC presentation protocol over QUIC bidi stream 0; `TrustMode`, `negotiate_vc`, `admission-trust` feature; 6 metrics | Accepted (carrier superseded by ADR-0097) | 2026-05-24 |
 | [0058](ADR-0058-phase-2f-closeout.md) | Phase 2F close-out: operations + scale — metrics server, 1k-node soak gate, EC2 benchmark scripts, RTT/tree-depth metrics, `MESH_ROUTING.md` v1.0 | Accepted | 2026-05-24 |
 | [0057](ADR-0057-phase-2e-closeout.md) | Phase 2E close-out: bootstrap — mDNS + static list + admission-layer-served (`MeshRoutingBootstrap2025`) fetch path | Accepted | 2026-05-24 |
 | [0056](ADR-0056-phase-2d-closeout.md) | Phase 2D close-out: anti-entropy mesh (AEM) — engine + PinSketch/Negentropy reconcilers + sim runner; §6 ambiguities resolved | Accepted | 2026-05-23 |

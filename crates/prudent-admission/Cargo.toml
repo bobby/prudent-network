@@ -12,6 +12,8 @@ name = "prudent_admission"
 path = "src/lib.rs"
 
 [dev-dependencies]
+# Parsing emitted YAML is test-only; production enables serialization only.
+serde-saphyr = { workspace = true, features = ["deserialize"] }
 # `sha2` is used in transparency tests to hand-build RFC 6962 trees
 # for verifying the inclusion-proof wrapper end-to-end without
 # round-tripping through Rekor. Workspace-pinned (zeroize ON per L10
@@ -46,7 +48,7 @@ default = []
 # `prudent_admission::agents` is gated by its own feature so the
 # `--no-default-features` lane (L22) confirms each compiles in
 # isolation.
-agent-nebula     = ["dep:serde_yaml"]
+agent-nebula     = ["dep:serde-saphyr"]
 agent-yggdrasil  = []  # serde_json is already a regular dep; no extra wiring
 agent-meshcore   = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core", "dep:zeroize"]
 agent-tor        = ["dep:base32"]
@@ -82,14 +84,13 @@ flate2          = { workspace = true }
 lru             = { workspace = true }
 reqwest         = { workspace = true }
 sigstore-merkle = { workspace = true }
-sigstore-rekor  = { workspace = true }
 # `sigstore-types` is sigstore-merkle's hash newtype source. We use it
 # directly to wrap our `[u8; 32]` digests when calling the merkle
-# verifier. Workspace-pinned alongside sigstore-rekor / sigstore-merkle
+# verifier. Workspace-pinned alongside sigstore-merkle
 # so a future bump moves all three together.
 sigstore-types  = { workspace = true }
 signed_note     = { workspace = true }
-tlog_tiles      = { workspace = true }
+tlog_checkpoint = { workspace = true }
 url             = { workspace = true }
 # `base64` is consumed by `transparency::proof::parse_base64_root_hash`
 # (Rekor V2 API serialises root_hash as base64). Workspace-pinned per
@@ -104,9 +105,9 @@ sha2            = { workspace = true, features = ["default"] }
 # Constant-time PIN comparison for the OID4VCI pre-auth code flow
 # (defends against the per-byte timing oracle that `String::eq` exposes).
 subtle          = { workspace = true }
-# `serde_yaml` is the Nebula agent's config emitter (gated by
+# `serde-saphyr` is the Nebula agent's config emitter (gated by
 # `agent-nebula` feature so the no-default-features lane stays cheap).
-serde_yaml      = { workspace = true, optional = true }
+serde-saphyr    = { workspace = true, optional = true }
 # MeshCore PSK rotation (gated by `agent-meshcore`): KEM-then-DEM
 # construction needs HKDF + ChaCha20-Poly1305 + ML-KEM-768. All three
 # are workspace-pinned; the prudent-core crypto module already uses

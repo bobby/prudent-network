@@ -6,3 +6,6 @@
 *.img
 *.img.xz
 *.img.gz
+
+# Local Python validation-tool bytecode.
+__pycache__/

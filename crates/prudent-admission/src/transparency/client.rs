@@ -5,8 +5,8 @@
 //!
 //! - The Rekor V2 base URL (resolved by the verifier from the issuer
 //!   Site's `did:web` `RekorV2` service entry).
-//! - The `LogId` (SHA-256 of the log's public key) that every
-//!   credential `InclusionProof` cross-references.
+//! - The full C2SP checkpoint-key `LogId` that every
+//!   credential `ContentInclusion` cross-references.
 //! - The C2SP `vkey` string for `signed_note::StandardVerifier` —
 //!   used to authenticate every fetched checkpoint.
 //! - A shared [`STHCache`] (typically a [`super::cache::MemorySTHCache`]).
@@ -41,7 +41,8 @@
 //! - **Witness cosignature quorum.** Phase 1D.
 
 use futures_util::StreamExt;
-use prudent_core::credentials::InclusionProof;
+use prudent_core::transparency::ContentInclusion;
+
 use thiserror::Error;
 use url::Url;
 
@@ -81,7 +82,7 @@ pub enum RekorError {
     #[error("Rekor HTTP request failed: {0}")]
     Transport(String),
 
-    /// The credential's `InclusionProof::log_id` does not match the
+    /// The credential's `ContentInclusion::log_id` does not match the
     /// client's pinned `LogId`. The verifier must redirect to the
     /// right Rekor instance (typically via the issuer Site's
     /// `did:web` `RekorV2` service entry).
@@ -111,41 +112,26 @@ pub enum RekorError {
 
 /// Builder for [`RekorClient`].
 ///
-/// Kept lightweight — only the three required fields (`base_url`,
-/// `log_id`, `verifier_key`) plus the shared cache. The verifier
+/// A base URL, validated key/ID/origin pin, and shared checkpoint cache. The verifier
 /// owns the underlying [`reqwest::Client`] indirectly through here so
 /// it can configure it once (TLS, timeout, max body size) per
 /// process.
 pub struct RekorClientBuilder<'a, C: STHCache> {
     base_url: Url,
-    log_id: LogId,
-    verifier_key: String,
-    expected_origin: Option<String>,
+    pin: super::PinnedContentLog,
     cache: &'a C,
 }
 
 impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
-    /// Construct a builder. The `verifier_key` is the C2SP `vkey`
-    /// string the Rekor instance publishes (origin name + base64
-    /// public key + key-type tag, per `signed_note` conventions).
-    pub fn new(base_url: Url, log_id: LogId, verifier_key: String, cache: &'a C) -> Self {
+    /// The validated pin binds the full log ID to its C2SP verifier key and
+    /// requires an expected checkpoint origin. Arbitrary IDs/fake keys and
+    /// unpinned origins are not accepted configurations.
+    pub fn new(base_url: Url, pin: super::PinnedContentLog, cache: &'a C) -> Self {
         Self {
             base_url,
-            log_id,
-            verifier_key,
-            expected_origin: None,
+            pin,
             cache,
         }
-    }
-
-    /// Pin the expected checkpoint origin. When set, every ingested
-    /// checkpoint must carry exactly this `origin` field or it is
-    /// rejected with [`ProofError::CheckpointOriginMismatch`] (per
-    /// L11). Defends against the operator-misconfiguration case
-    /// where the same C2SP `vkey` ends up bound to multiple logs.
-    pub fn expected_origin(mut self, origin: impl Into<String>) -> Self {
-        self.expected_origin = Some(origin.into());
-        self
     }
 
     /// Build the client. Constructs a `reqwest::Client` with HTTPS-
@@ -156,14 +142,15 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
     pub fn build(self) -> Result<RekorClient<'a, C>, RekorError> {
         let http = reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(RESPONSE_TIMEOUT_SECS))
             .build()
             .map_err(|e| RekorError::ClientBuildFailed(e.to_string()))?;
         Ok(RekorClient {
             base_url: normalise_base_url(self.base_url),
-            log_id: self.log_id,
-            verifier_key: self.verifier_key,
-            expected_origin: self.expected_origin,
+            log_id: self.pin.id(),
+            verifier_key: self.pin.verifier_key().into(),
+            expected_origin: self.pin.origin().into(),
             cache: self.cache,
             http,
         })
@@ -194,7 +181,7 @@ pub struct RekorClient<'a, C: STHCache> {
     base_url: Url,
     log_id: LogId,
     verifier_key: String,
-    expected_origin: Option<String>,
+    expected_origin: String,
     cache: &'a C,
     // The `reqwest::Client` is consumed exclusively by the async
     // `refresh_sth` path. The synchronous `verify_inclusion` and
@@ -221,9 +208,9 @@ impl<C: STHCache> RekorClient<'_, C> {
     }
 
     /// The pinned expected `origin` field for ingested checkpoints,
-    /// if one was set via [`RekorClientBuilder::expected_origin`].
-    pub fn expected_origin(&self) -> Option<&str> {
-        self.expected_origin.as_deref()
+    /// selected by the validated log pin.
+    pub fn expected_origin(&self) -> &str {
+        &self.expected_origin
     }
 
     /// Verify a credential's inclusion proof against the cached STH.
@@ -254,7 +241,7 @@ impl<C: STHCache> RekorClient<'_, C> {
     pub fn verify_inclusion(
         &self,
         leaf_hash: &[u8; 32],
-        proof: &InclusionProof,
+        proof: &ContentInclusion,
         now_secs: u64,
     ) -> Result<(), RekorError> {
         if proof.log_id != self.log_id.0 {
@@ -289,7 +276,7 @@ impl<C: STHCache> RekorClient<'_, C> {
         let checkpoint = verify_signed_checkpoint(
             note_bytes,
             &self.verifier_key,
-            self.expected_origin.as_deref(),
+            Some(&self.expected_origin),
             now_secs,
         )?;
         self.cache.advance(&self.log_id, checkpoint.clone())?;
@@ -302,7 +289,7 @@ impl<C: STHCache> RekorClient<'_, C> {
     /// 1A.5 wiremock surface.
     ///
     /// `path` is appended to `base_url`. The Sigstore Rekor v2
-    /// convention is `/api/v2/log/checkpoint`; we don't hard-code it
+    /// convention is `/api/v2/checkpoint`; we don't hard-code it
     /// because admission deployments may host the log at a different
     /// well-known path.
     ///
@@ -368,7 +355,7 @@ impl<C: STHCache> RekorClient<'_, C> {
 mod tests {
     use super::*;
     use crate::transparency::cache::MemorySTHCache;
-    use prudent_core::credentials::SthRef;
+    use prudent_core::transparency::CheckpointRef;
     use sha2::{Digest, Sha256};
 
     fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
@@ -392,11 +379,15 @@ mod tests {
         arr
     }
 
+    fn test_pin(seed: u8) -> super::super::PinnedContentLog {
+        let (_, vkey) = deterministic_signed_note_key("test-log", seed);
+        super::super::PinnedContentLog::new("test-log".into(), vkey).expect("valid pin")
+    }
+
     fn make_client<'a>(log_byte: u8, cache: &'a MemorySTHCache) -> RekorClient<'a, MemorySTHCache> {
         RekorClientBuilder::new(
             Url::parse("https://rekor.example/").unwrap(),
-            LogId([log_byte; 32]),
-            "test-log+abcdef00+AAAAAA".into(),
+            test_pin(log_byte),
             cache,
         )
         .build()
@@ -417,15 +408,13 @@ mod tests {
     fn verify_inclusion_rejects_log_id_mismatch() {
         let cache = MemorySTHCache::new();
         let client = make_client(0xAA, &cache);
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0xBB; 32], // wrong log
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = client.verify_inclusion(&[0u8; 32], &proof, 0).unwrap_err();
@@ -436,15 +425,13 @@ mod tests {
     fn verify_inclusion_rejects_when_no_cached_sth() {
         let cache = MemorySTHCache::new();
         let client = make_client(0xAA, &cache);
-        let proof = InclusionProof {
-            log_id: [0xAA; 32],
+        let proof = ContentInclusion {
+            log_id: test_pin(0xAA).id().0,
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = client.verify_inclusion(&[0u8; 32], &proof, 0).unwrap_err();
@@ -461,18 +448,16 @@ mod tests {
         let root = rfc6962_node(&l0, &l1);
 
         cache
-            .advance(&LogId([0xAA; 32]), good_sth(2, root, 100))
+            .advance(&test_pin(0xAA).id(), good_sth(2, root, 100))
             .unwrap();
 
-        let proof = InclusionProof {
-            log_id: [0xAA; 32],
+        let proof = ContentInclusion {
+            log_id: test_pin(0xAA).id().0,
             log_index: 0,
             merkle_path: vec![l1],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         client.verify_inclusion(&l0, &proof, 100).expect("verifies");
@@ -488,18 +473,16 @@ mod tests {
         let root = rfc6962_node(&l0, &l1);
 
         cache
-            .advance(&LogId([0xAA; 32]), good_sth(10, root, 100))
+            .advance(&test_pin(0xAA).id(), good_sth(10, root, 100))
             .unwrap();
 
-        let proof = InclusionProof {
-            log_id: [0xAA; 32],
+        let proof = ContentInclusion {
+            log_id: test_pin(0xAA).id().0,
             log_index: 0,
             merkle_path: vec![l1],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2, // cache says 10
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = client.verify_inclusion(&l0, &proof, 100).unwrap_err();
@@ -521,18 +504,16 @@ mod tests {
         other_root[0] ^= 0xFF;
 
         cache
-            .advance(&LogId([0xAA; 32]), good_sth(2, other_root, 100))
+            .advance(&test_pin(0xAA).id(), good_sth(2, other_root, 100))
             .unwrap();
 
-        let proof = InclusionProof {
-            log_id: [0xAA; 32],
+        let proof = ContentInclusion {
+            log_id: test_pin(0xAA).id().0,
             log_index: 0,
             merkle_path: vec![l1],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = client.verify_inclusion(&l0, &proof, 100).unwrap_err();
@@ -551,15 +532,13 @@ mod tests {
         let client = make_client(0xAA, &cache);
 
         let l0 = rfc6962_leaf(b"leaf-0");
-        let proof_template = InclusionProof {
-            log_id: [0xAA; 32],
+        let proof_template = ContentInclusion {
+            log_id: test_pin(0xAA).id().0,
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1,
                 root_hash: l0,
-                timestamp: 0,
-                sig: vec![],
             },
         };
 
@@ -571,7 +550,7 @@ mod tests {
 
         // Arm 2: observed-but-expired.
         cache
-            .advance(&LogId([0xAA; 32]), good_sth(1, l0, 0))
+            .advance(&test_pin(0xAA).id(), good_sth(1, l0, 0))
             .unwrap();
         let stale_time = crate::transparency::cache::NOMINAL_TTL_SECS + 10;
         let err = client
@@ -584,10 +563,10 @@ mod tests {
     fn client_accessors_round_trip() {
         let cache = MemorySTHCache::new();
         let client = make_client(0xCC, &cache);
-        assert_eq!(client.log_id().0, [0xCC; 32]);
+        assert_eq!(*client.log_id(), test_pin(0xCC).id());
         assert_eq!(client.base_url().as_str(), "https://rekor.example/");
-        assert_eq!(client.verifier_key(), "test-log+abcdef00+AAAAAA");
-        assert_eq!(client.expected_origin(), None);
+        assert_eq!(client.verifier_key(), test_pin(0xCC).verifier_key());
+        assert_eq!(client.expected_origin(), "test-log");
         assert_eq!(client.cache().cache_stats().entries, 0);
     }
 
@@ -599,8 +578,7 @@ mod tests {
         let cache = MemorySTHCache::new();
         let client = RekorClientBuilder::new(
             Url::parse("https://logs.example/prudent").unwrap(),
-            LogId([0xAA; 32]),
-            "test-log+abcdef00+AAAAAA".into(),
+            test_pin(0xAA),
             &cache,
         )
         .build()
@@ -615,41 +593,27 @@ mod tests {
         let cache = MemorySTHCache::new();
         let client = RekorClientBuilder::new(
             Url::parse("https://rekor.example/").unwrap(),
-            LogId([0xAA; 32]),
-            "test-log+abcdef00+AAAAAA".into(),
+            super::super::PinnedContentLog::new(
+                "rekor.example.com/log-1".into(),
+                test_pin(0xAA).verifier_key().into(),
+            )
+            .expect("pin"),
             &cache,
         )
-        .expected_origin("rekor.example.com/log-1")
         .build()
         .expect("client builds");
-        assert_eq!(client.expected_origin(), Some("rekor.example.com/log-1"));
+        assert_eq!(client.expected_origin(), "rekor.example.com/log-1");
     }
 
-    /// Deterministic ed25519 vkey/skey pair for round-trip tests —
-    /// duplicated from `proof.rs` tests so each module's test surface
-    /// is self-contained. See the comment in `proof.rs::tests` for
-    /// why we hand-build the C2SP strings instead of using
-    /// `signed_note::generate_key` (rand_core 0.6 vs. 0.10).
-    fn deterministic_signed_note_key(origin: &str, seed: u8) -> (String, String) {
-        const ALG_ED25519: u8 = 1;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use base64::Engine;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let pubkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.verifying_key().to_bytes())
-            .collect();
-        let privkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.to_bytes())
-            .collect();
-        let id = signed_note::key_id(origin, &pubkey);
-        let skey = format!(
-            "PRIVATE+KEY+{}+{:08x}+{}",
-            origin,
-            id,
-            BASE64.encode(&privkey)
-        );
-        let vkey = signed_note::new_ed25519_verifier_key(origin, &signing_key.verifying_key());
-        (skey, vkey)
+    /// Dedicated deterministic log fixture key; no internal RNG or private-key string.
+    fn deterministic_signed_note_key(
+        origin: &str,
+        seed: u8,
+    ) -> (signed_note::Ed25519NoteSigner, String) {
+        let name = signed_note::KeyName::new(origin.to_owned()).expect("valid fixture name");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let vkey = signed_note::new_encoded_ed25519_verifier_key(&name, &key.verifying_key());
+        (signed_note::Ed25519NoteSigner::new(name, key), vkey)
     }
 
     /// Build a signed checkpoint note for `origin / tree_size /
@@ -661,8 +625,7 @@ mod tests {
     ) -> (Vec<u8>, String) {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine;
-        let (skey, vkey) = deterministic_signed_note_key(origin, 0x11);
-        let signer = signed_note::StandardSigner::new(&skey).expect("signer parses");
+        let (signer, vkey) = deterministic_signed_note_key(origin, 0x11);
         let body = format!("{origin}\n{tree_size}\n{}\n", BASE64.encode(root_hash));
         let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("note new");
         note.add_sigs(&[&signer]).expect("sign note");
@@ -678,11 +641,9 @@ mod tests {
         let cache = MemorySTHCache::new();
         let client = RekorClientBuilder::new(
             Url::parse("https://rekor.example/").unwrap(),
-            LogId([0xAA; 32]),
-            vkey,
+            super::super::PinnedContentLog::new(origin.into(), vkey).expect("pin"),
             &cache,
         )
-        .expected_origin(origin)
         .build()
         .expect("client builds");
 
@@ -694,7 +655,7 @@ mod tests {
         // Cache should now hold the STH.
         let cached = client
             .cache()
-            .latest(&LogId([0xAA; 32]), 1_700_000_000)
+            .latest(client.log_id(), 1_700_000_000)
             .unwrap();
         assert_eq!(cached.tree_size, 7);
     }
@@ -707,12 +668,11 @@ mod tests {
         let cache = MemorySTHCache::new();
         let client = RekorClientBuilder::new(
             Url::parse("https://rekor.example/").unwrap(),
-            LogId([0xAA; 32]),
-            vkey,
+            super::super::PinnedContentLog::new("rekor.example.com/log-2".into(), vkey)
+                .expect("pin"),
             &cache,
         )
         // Pin a DIFFERENT origin than what the note carries.
-        .expected_origin("rekor.example.com/log-2")
         .build()
         .expect("client builds");
 

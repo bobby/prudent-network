@@ -23,7 +23,7 @@
 //! deterministic variant of ML-DSA, and only supports signing with an
 //! empty context string." That is exactly what we want — the trait
 //! impl already sets `rnd = B32::default()` and `ctx = b""`, which
-//! matches the `pqcrypto-mldsa` oracle and the draft-ietf-cose-dilithium
+//! matches the independent libcrux oracle and the draft-ietf-cose-dilithium
 //! default. Same `(SK, M)` → same signature bytes across runs and
 //! across implementations.
 //!

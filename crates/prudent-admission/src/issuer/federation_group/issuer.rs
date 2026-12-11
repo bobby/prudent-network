@@ -44,7 +44,7 @@
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{
-    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, InclusionProof,
+    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, StatusListRef, MAX_BUCKET_URL_LEN,
 };
 use prudent_core::identity::SecretKeyBundle;
 
@@ -68,25 +68,45 @@ pub struct FederationGroupIssuanceInput {
     /// Validity window.
     pub valid_from: u64,
     pub valid_until: u64,
-    /// Rekor v2 inclusion proof (caller obtains via the
-    /// transparency client).
-    pub transparency_proof: InclusionProof,
+    /// Caller-allocated distinct status entry for this group (ADR-0096).
+    pub status_list_ref: StatusListRef,
 }
 
-/// Issued credential — the typed [`FederationGroup`] + its envelope.
+/// Signed draft awaiting detached transparency logging — the typed [`FederationGroup`] + its envelope.
 #[derive(Clone, Debug)]
-pub struct IssuedFederationGroup {
+pub struct SignedFederationGroup {
+    signer_keys: prudent_core::identity::KeySetBytes,
     pub group: FederationGroup,
     pub envelope: HybridEnvelope44,
 }
 
+impl SignedFederationGroup {
+    /// Prepare a retryable log request. This signed draft is not an admissible
+    /// credential until PendingLogged44::submit returns a detached bundle.
+    pub fn prepare_logging(
+        &self,
+        log: crate::transparency::LogId,
+        opening: prudent_core::transparency::CommitmentOpening,
+        entropy: prudent_core::transparency::AnchorEntropy,
+    ) -> Result<crate::transparency::PendingLogged44, crate::transparency::ContentLogError> {
+        crate::transparency::PendingLogged44::prepare(
+            self.envelope.clone(),
+            prudent_core::codec::CosePurpose::FederationGroup,
+            &self.signer_keys,
+            log,
+            opening,
+            entropy,
+        )
+    }
+}
+
 /// Sign a [`FederationGroup`] using the admin Site's root
-/// [`SecretKeyBundle`]. Enforces four pre-sign gates before
+/// [`SecretKeyBundle`]. Enforces membership, validity and status-reference gates before
 /// computing the hybrid signature.
 pub fn build_federation_group(
     input: FederationGroupIssuanceInput,
     admin_root_secret: &SecretKeyBundle,
-) -> Result<IssuedFederationGroup, FederationGroupIssueError> {
+) -> Result<SignedFederationGroup, FederationGroupIssueError> {
     // 1. Positive validity window.
     if input.valid_until <= input.valid_from {
         return Err(FederationGroupIssueError::InvalidValidityWindow {
@@ -117,6 +137,16 @@ pub fn build_federation_group(
         }
     }
 
+    // A caller can construct StatusListRef literally, bypassing its constructor.
+    if input.status_list_ref.bucket_url.len() > MAX_BUCKET_URL_LEN {
+        return Err(
+            prudent_core::credentials::CredentialError::BucketUrlTooLong(
+                input.status_list_ref.bucket_url.len(),
+            )
+            .into(),
+        );
+    }
+
     // 5. Build the typed credential.
     let group = FederationGroup {
         group_id: input.group_id,
@@ -125,7 +155,7 @@ pub fn build_federation_group(
         valid_from: input.valid_from,
         valid_until: input.valid_until,
         issuer: input.admin_did,
-        transparency_proof: input.transparency_proof,
+        status_list_ref: input.status_list_ref,
     };
 
     // 6. Sign the L25 domain-separated signing input (ADR-0033).
@@ -140,7 +170,11 @@ pub fn build_federation_group(
     .signature;
     let envelope = HybridEnvelope44 { payload, signature };
 
-    Ok(IssuedFederationGroup { group, envelope })
+    Ok(SignedFederationGroup {
+        signer_keys: prudent_core::identity::KeySetBytes::from(&admin_root_secret.public_keys()),
+        group,
+        envelope,
+    })
 }
 
 #[cfg(test)]
@@ -148,26 +182,11 @@ mod tests {
     use super::*;
     use crate::verifier::chain::TrustedRoot;
     use crate::verifier::federation::expand_groups;
-    use prudent_core::credentials::SthRef;
 
     use prudent_core::identity::derive_keyset_from_seed;
 
     const T0: u64 = 1_700_000_000_000;
     const ONE_YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
-
-    fn locked_proof() -> InclusionProof {
-        InclusionProof {
-            log_id: [0x33; 32],
-            log_index: 555,
-            merkle_path: vec![[0x44; 32]],
-            sth_ref: SthRef {
-                tree_size: 1_000,
-                root_hash: [0x55; 32],
-                timestamp: T0 + 100,
-                sig: vec![0x66; 64],
-            },
-        }
-    }
 
     fn admin_secrets() -> (prudent_core::identity::KeySetTyped, SecretKeyBundle) {
         derive_keyset_from_seed([0x22; 32])
@@ -186,7 +205,8 @@ mod tests {
                 .unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            transparency_proof: locked_proof(),
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 7)
+                .unwrap(),
         }
     }
 
@@ -323,11 +343,25 @@ mod tests {
             unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            transparency_proof: locked_proof(),
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 8)
+                .unwrap(),
         };
         let issued = build_federation_group(input, &secrets).expect("admin-as-member is legal");
         assert_eq!(issued.group.member_sites.len(), 2);
         assert_eq!(issued.group.member_sites[0], admin_did);
+    }
+
+    #[test]
+    fn literal_status_reference_cannot_bypass_the_url_cap() {
+        let (_, secrets) = admin_secrets();
+        let mut input = three_member_input();
+        input.status_list_ref.bucket_url = "x".repeat(MAX_BUCKET_URL_LEN + 1);
+        assert!(matches!(
+            build_federation_group(input, &secrets),
+            Err(FederationGroupIssueError::InvalidStatusReference(
+                prudent_core::credentials::CredentialError::BucketUrlTooLong(_)
+            ))
+        ));
     }
 
     #[test]

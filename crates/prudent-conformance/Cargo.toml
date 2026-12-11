@@ -5,7 +5,7 @@ edition     = "2021"
 rust-version = "1.89"
 license     = "Apache-2.0"
 publish     = false
-description = "Vector loader + byte-equality harness for Prudent. Hosts the L5 locked-vector enforcement (per-primitive byte-exact test vectors) and the L6 enumerated-case coverage. Pulls the pqcrypto-* PQClean FFI as a second-implementation oracle for ML-DSA / ML-KEM byte interop. Scaffolds language-agnostic vector loading so the eventual reference-impl-go workspace can hook in without crate-level changes."
+description = "Vector loader + byte-equality harness for Prudent. Hosts the L5 locked-vector enforcement (per-primitive byte-exact test vectors) and the L6 enumerated-case coverage. Uses pinned libcrux dev-dependencies as independent ML-DSA / ML-KEM interoperability oracles. Scaffolds language-agnostic vector loading so the eventual reference-impl-go workspace can hook in without crate-level changes."
 
 [lib]
 name = "prudent_conformance"
@@ -18,20 +18,12 @@ prudent-core = { path = "../prudent-core", features = ["crypto"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
-# pqcrypto PQClean FFI as the second-implementation byte-equality oracle.
-# Migrated here from prudent-core dev-deps per ADR-0006 §"Moves from
-# prudent-core". Only the kat_oracle integration test references these;
-# they belong in [dev-dependencies] so library consumers (the loader +
-# harness types) don't pay the PQClean FFI compilation cost. Earlier
-# they were in [dependencies] alongside prudent-core; that misplacement
-# was caught in the Phase-0.I review and corrected here.
-pqcrypto-mldsa  = { workspace = true }
-pqcrypto-mlkem  = { workspace = true }
-pqcrypto-traits = { workspace = true }
+# Independent, deterministic libcrux oracles. Production remains RustCrypto.
+libcrux-ml-dsa = { workspace = true }
+libcrux-ml-kem = { workspace = true }
+zeroize       = { workspace = true }
 
-# The kat_oracle test (migrated from prudent-core dev-deps per ADR-0006)
-# constructs concrete crypto-crate types directly to exercise byte-format
-# interop with the pqcrypto-* oracles. These are dev-only.
+# Concrete primitive types for cross-implementation encoding checks.
 ed25519-dalek = { workspace = true }
 ml-dsa        = { workspace = true }
 ml-kem        = { workspace = true }

@@ -1,5 +1,8 @@
 # ADR-0006 — `prudent-conformance` crate (Phase 0.G)
 
+**Oracle amendment:** ADR-0092 replaces the PQClean conformance dependencies
+with pinned libcrux dev-dependencies. The remaining decisions here stand.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

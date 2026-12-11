@@ -50,7 +50,7 @@ admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
 # Disaster Mode). Pulls `prudent-admission` for Verifier + VerifiedClaim. When this
 # feature is disabled, only TrustMode::TofuOpen is available and the post-handshake
 # VC negotiation protocol is a no-op.
-admission-trust = ["dep:prudent-admission"]
+admission-trust = ["dep:prudent-admission", "dep:unicode-normalization"]
 # Demo-3 / ADR-0068: `prudent_mesh::daemon` — config schema + PEM keyfile I/O
 # + (in later sub-batches) signals + UDS stats + the `prudent-meshd` binary.
 # Gated so consumers that only want the routing library don't pull in
@@ -147,6 +147,7 @@ quinn        = { workspace = true }
 bytes        = { version = "1.10", default-features = false, features = ["std"] }
 # dCBOR deterministic encoding for bootstrap list wire format (L3).
 dcbor        = { workspace = true }
+unicode-normalization = { workspace = true, optional = true }
 # Phase 2E: mDNS service discovery (pure Rust, no C deps).
 mdns-sd      = { workspace = true }
 # `hex` is used for debug formatting of thumbprints in bootstrap
@@ -181,8 +182,8 @@ reqwest      = { workspace = true, optional = true }
 mls-rs                   = { version = "0.55", default-features = false, features = ["private_message"], optional = true }
 mls-rs-core              = { version = "0.27", default-features = false, optional = true }
 mls-rs-crypto-traits     = { version = "0.22", default-features = false, optional = true }
-mls-rs-crypto-hpke       = { version = "0.21", default-features = false, optional = true }
-mls-rs-crypto-rustcrypto = { version = "0.22", default-features = false, optional = true }
+mls-rs-crypto-hpke       = { version = "0.22", default-features = false, optional = true }
+mls-rs-crypto-rustcrypto = { version = "0.24", default-features = false, optional = true }
 # Hybrid-KEM combiner KDF (HKDF-SHA256 over the concatenated leg secrets) and
 # the caller-injected RNG trait for the group `CipherSuiteProvider`.
 hkdf                     = { workspace = true, optional = true }
@@ -243,6 +244,7 @@ madsim = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 tempfile = { workspace = true }
 # vc_handshake integration test: gzip bitstrings + SHA-256 leaf hashes
 # (same helpers as prudent-admission/tests/verifier_e2e.rs).
@@ -255,3 +257,7 @@ prudent-sim = { path = "../prudent-sim" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "gen-admission-carrier-vectors"
+required-features = ["admission-trust", "admission-bootstrap"]

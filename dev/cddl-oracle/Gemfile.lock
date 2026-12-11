@@ -1,0 +1,74 @@
+GEM
+  remote: https://rubygems.org/
+  specs:
+    abnc (0.1.1)
+    abnftt (0.2.11)
+    base32 (0.3.4)
+    base45_lite (1.0.1)
+    base64 (0.3.0)
+    cbor-canonical (0.1.2)
+    cbor-deterministic (0.1.3)
+    cbor-diag (0.11.8)
+      cbor-canonical
+      cbor-deterministic
+      cbor-packed
+      json_pure
+      neatjson
+      treetop (~> 1)
+    cbor-packed (0.2.2)
+    cddl (0.12.14)
+      abnc (~> 0.1.1)
+      abnftt
+      base32 (~> 0.3)
+      base45_lite (~> 1.0)
+      cbor-diag
+      colorize
+      json_pure
+      regexp-examples (~> 1.5.1)
+      scanf (~> 1.0)
+    colorize (1.1.0)
+    json_pure (2.8.1)
+    neatjson (0.10.5)
+    polyglot (0.3.5)
+    pp (0.6.4)
+      prettyprint
+    prettyprint (0.2.1)
+    regexp-examples (1.5.1)
+    scanf (1.0.0)
+    treetop (1.6.18)
+      polyglot (~> 0.3)
+
+PLATFORMS
+  ruby
+  x86_64-linux
+  x86_64-linux-gnu
+
+DEPENDENCIES
+  base64
+  cddl (= 0.12.14)
+  pp
+
+CHECKSUMS
+  abnc (0.1.1) sha256=3dbdc65ba7a4420674dda9ce8df56d9dbb4f14fcbb9006bce608089ed84b407a
+  abnftt (0.2.11) sha256=382902b720c2325a41ab891495d18910021c2d6d8c232d7f6a48ce7906078257
+  base32 (0.3.4) sha256=cb9810ab7c79862ed6ead254b3a44fa2535d088396cd412eef38bdc206055aba
+  base45_lite (1.0.1) sha256=1185e4dbd83bed9e3adee19aaa1be6e4657033ea6a57568142da03b196199cd8
+  base64 (0.3.0) sha256=27337aeabad6ffae05c265c450490628ef3ebd4b67be58257393227588f5a97b
+  bundler (4.1.2) sha256=00d5414102213caaae7b4ab058d4b921a27351ac3b87acdb261817f6dccbb667
+  cbor-canonical (0.1.2) sha256=215829e40809b661ca40c32b9d61e234be25d2054b9b04f8d569a556742812ba
+  cbor-deterministic (0.1.3) sha256=6add66a20cf527fe95b2fbcf0f8196f93d549192ff761917ed14b6602b7935f0
+  cbor-diag (0.11.8) sha256=60784d8fb92a45a3316289f307e3adbab782d00176a13264895e41b515f44ece
+  cbor-packed (0.2.2) sha256=164d9b01445cf33908244fb7ab604a47b2e029cf643b022beee7d4132ef86b69
+  cddl (0.12.14) sha256=6a2f33a7e8983ea79c215ccdfb803adeed0e58bac757c57e6909b5173413029d
+  colorize (1.1.0) sha256=30b5237f0603f6662ab8d1fc2bd4a96142b806c6415d79e45ef5fdc6a0cfc837
+  json_pure (2.8.1) sha256=6a877929ba9d4fa0808ccc38656d1b15d138b2aa0aa32037ee05abea13427ace
+  neatjson (0.10.5) sha256=1ac432ab40c5b7ede55918fc78af996494c24b51ce3c3ea0f63f1bea11a6a172
+  polyglot (0.3.5) sha256=59d66ef5e3c166431c39cb8b7c1d02af419051352f27912f6a43981b3def16af
+  pp (0.6.4) sha256=dfcb0fce700c41456265922884f9fe195d7fbb0674a3578e6c0f69588e82b570
+  prettyprint (0.2.1) sha256=d555d57ea6d7cf001d4774b693546a6bd88bec1e778ddffb5c60b68ceec4b7d4
+  regexp-examples (1.5.1) sha256=3b896eb11f0da1b9ad9afda62e152bcdc007ea20b33793fec058182b3fe3d371
+  scanf (1.0.0) sha256=533db7f7e5acafea1a145d6c5329cef667a58fbcb7d64379a808ff1199ee1b00
+  treetop (1.6.18) sha256=a3043f32f1c652aa2abdf3a3848edb2d2f69897257af2675516ac61355c183da
+
+BUNDLED WITH
+  4.1.2

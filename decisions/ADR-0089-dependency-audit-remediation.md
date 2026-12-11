@@ -1,5 +1,12 @@
 # ADR-0089 — Remove unused dependency paths and apply security updates
 
+**Maintenance disposition:** ADR-0094 records temporary, exact scopes and a
+fail-closed unfiltered audit gate. Scan results below remain historical evidence.
+
+**Follow-up:** ADR-0092 removes the affected PQClean oracle closure, upgrades
+MLS helpers, and replaces the YAML emitter and simulator duration parser.
+The remaining-findings table below records this ADR's original scan.
+
 **Status:** Accepted
 **Date:** 2026-12-10
 **Related:** #84, #74, #76, #81, ADR-0001, ADR-0010; L5, L10, L18, L22

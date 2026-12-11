@@ -82,7 +82,7 @@ pub use authorization::{
     officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
     DISASTER_AUTH_DOMAIN_TAG,
 };
-pub use batch::DisasterBatch;
+pub use batch::{DisasterBatch, DisasterLogRecord};
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
 pub use officer_set::{DisasterOfficerSet, Officer};

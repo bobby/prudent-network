@@ -5,7 +5,7 @@
 //! (the Sigstore checkpoint signature framing). This module:
 //!
 //! 1. Wraps both with L7 size caps + L11 discriminated error variants.
-//! 2. Parses the `tlog_tiles::Checkpoint` text body to extract
+//! 2. Parses the `tlog_checkpoint::CheckpointText` text body to extract
 //!    `origin / size / root_hash` so callers see typed fields rather
 //!    than a string-keyed structure.
 //! 3. Defers tile-walking to a later module; the gate scope verifies
@@ -13,11 +13,13 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use prudent_core::credentials::InclusionProof;
+use prudent_core::transparency::ContentInclusion;
+
 use sigstore_merkle::proof::verify_inclusion_proof as merkle_verify;
 use sigstore_types::Sha256Hash;
+use std::collections::BTreeSet;
 use thiserror::Error;
-use tlog_tiles::checkpoint::Checkpoint;
+use tlog_checkpoint::CheckpointText;
 
 use super::cache::SignedCheckpoint;
 
@@ -28,14 +30,21 @@ use super::cache::SignedCheckpoint;
 /// witness cosignatures (Phase 1D) it fits comfortably in 16 KiB. We
 /// cap at that to bound the parser's exposure (L7).
 pub const MAX_CHECKPOINT_BYTES: usize = 16 * 1024;
+/// Same count bound as the upstream note parser; at least 16 are supported.
+pub const MAX_CHECKPOINT_SIGNATURES: usize = 100;
+pub const MAX_CHECKPOINT_VERIFIER_KEY_BYTES: usize = 4096;
+pub const MAX_CHECKPOINT_ORIGIN_BYTES: usize = 512;
+pub const MAX_CHECKPOINT_KEY_NAME_BYTES: usize = 255;
+pub const MAX_CHECKPOINT_LINE_BYTES: usize = 4096;
+pub const MAX_CHECKPOINT_EXTENSION_LINES: usize = 32;
 
 /// Maximum number of merkle-path entries we will verify against.
 ///
 /// `sigstore-merkle` enforces a tight `expected_inclusion_proof_length`
 /// internally; we additionally pre-cap here so an attacker can't make
 /// us allocate a giant `Vec<Sha256Hash>` before the math runs. The
-/// `prudent_core::credentials::InclusionProof` shape caps at
-/// `MAX_MERKLE_PATH_LEN = 32` for decoded credentials; we mirror that.
+/// `prudent_core::transparency::ContentInclusion` shape caps at
+/// `MAX_CONTENT_PROOF_HASHES = 32` for decoded credentials; we mirror that.
 pub const MAX_INCLUSION_PROOF_HASHES: usize = 32;
 
 /// Errors returned by inclusion-proof and checkpoint verification.
@@ -54,8 +63,30 @@ pub enum ProofError {
     #[error("checkpoint note exceeds {MAX_CHECKPOINT_BYTES} bytes: {0} bytes")]
     CheckpointTooLarge(usize),
 
+    #[error("checkpoint verifier key exceeds {MAX_CHECKPOINT_VERIFIER_KEY_BYTES} bytes")]
+    CheckpointVerifierTooLarge,
+
+    #[error("expected checkpoint origin exceeds {MAX_CHECKPOINT_ORIGIN_BYTES} bytes")]
+    CheckpointExpectedOriginTooLarge,
+
+    #[error("checkpoint has more than {MAX_CHECKPOINT_SIGNATURES} signatures")]
+    CheckpointTooManySignatures,
+
+    #[error("checkpoint repeats a signer name and key ID")]
+    CheckpointDuplicateSigner,
+
+    #[error("checkpoint {field} has {actual} bytes; max {max}")]
+    CheckpointFieldTooLarge {
+        field: &'static str,
+        actual: usize,
+        max: usize,
+    },
+
+    #[error("checkpoint has more than {MAX_CHECKPOINT_EXTENSION_LINES} extension lines")]
+    CheckpointTooManyExtensions,
+
     /// Checkpoint note text could not be parsed (see
-    /// `tlog_tiles::checkpoint::MalformedCheckpointError`).
+    /// `tlog_checkpoint::MalformedCheckpointTextError`).
     #[error("checkpoint note malformed: not a parseable Sigstore checkpoint body")]
     CheckpointMalformed,
 
@@ -97,28 +128,28 @@ pub enum ProofError {
 }
 
 /// Wraps `sigstore-merkle::proof::verify_inclusion_proof` with L7 caps
-/// and adapts the credentials-embedded [`InclusionProof`] shape to
+/// and adapts the detached [`ContentInclusion`] shape to
 /// the `sigstore-merkle` API.
 ///
 /// The verifier (1A.5) calls this with:
-/// - `leaf_hash` = SHA-256 of the credential's CBOR payload, prefixed
-///   per RFC 6962 §2 (`0x00 ‖ leaf-data`). The caller does the prefix
-///   step; this method receives the already-hashed leaf.
-/// - `proof` = the credentials-embedded `InclusionProof`.
+/// - `leaf_hash` = SHA-256(0x00 || canonical Rekor entry JSON), reconstructed
+///   from the exact signed artifact/private commitment per ADR-0091. Never a
+///   UUID, raw commitment, or bare credential-payload hash.
+/// - `proof` = the detached `ContentInclusion`.
 /// - `expected_root` = the cached `SignedCheckpoint`'s `root_hash`.
 ///
 /// Returns `Ok(())` if and only if the proof reconstructs to the
 /// expected root.
 pub fn verify_inclusion_proof(
     leaf_hash: &[u8; 32],
-    proof: &InclusionProof,
+    proof: &ContentInclusion,
     expected_root: &[u8; 32],
 ) -> Result<(), ProofError> {
     if proof.merkle_path.len() > MAX_INCLUSION_PROOF_HASHES {
         return Err(ProofError::ProofTooLong(proof.merkle_path.len()));
     }
 
-    let tree_size = proof.sth_ref.tree_size;
+    let tree_size = proof.checkpoint.tree_size;
     if tree_size == 0 || proof.log_index >= tree_size {
         return Err(ProofError::IndexOutOfRange {
             index: proof.log_index,
@@ -165,17 +196,30 @@ pub fn verify_signed_checkpoint(
     if note_bytes.len() > MAX_CHECKPOINT_BYTES {
         return Err(ProofError::CheckpointTooLarge(note_bytes.len()));
     }
+    if expected_origin.is_some_and(|o| o.len() > MAX_CHECKPOINT_ORIGIN_BYTES) {
+        return Err(ProofError::CheckpointExpectedOriginTooLarge);
+    }
+    let verifier = checkpoint_verifier(verifier_key)?;
+    checkpoint_field_bounds(note_bytes)?;
     let note = signed_note::Note::from_bytes(note_bytes)
         .map_err(|e| ProofError::CheckpointSignature(e.to_string()))?;
-
-    let verifier = signed_note::StandardVerifier::new(verifier_key)
-        .map_err(|e| ProofError::CheckpointSignature(e.to_string()))?;
+    if note.signatures().len() > MAX_CHECKPOINT_SIGNATURES {
+        return Err(ProofError::CheckpointTooManySignatures);
+    }
+    // Generic notes deduplicate signers; C2SP tlog-checkpoint forbids a
+    // repeated (name, ID), including repetitions of unknown witness keys.
+    let mut signers = BTreeSet::new();
+    for signature in note.signatures() {
+        if !signers.insert((signature.name().as_str(), signature.id())) {
+            return Err(ProofError::CheckpointDuplicateSigner);
+        }
+    }
     let verifiers = signed_note::VerifierList::new(vec![Box::new(verifier)]);
     note.verify(&verifiers)
         .map_err(|e| ProofError::CheckpointSignature(e.to_string()))?;
 
     let checkpoint =
-        Checkpoint::from_bytes(note.text()).map_err(|_| ProofError::CheckpointMalformed)?;
+        CheckpointText::from_bytes(note.text()).map_err(|_| ProofError::CheckpointMalformed)?;
 
     if let Some(expected) = expected_origin {
         if checkpoint.origin() != expected {
@@ -195,30 +239,112 @@ pub fn verify_signed_checkpoint(
     })
 }
 
+// Only resource preflight: the upstream standard parsers still decide syntax,
+// canonical decimal/base64, text/signature boundaries and signature validity.
+fn checkpoint_field_bounds(bytes: &[u8]) -> Result<(), ProofError> {
+    let separator = bytes
+        .windows(2)
+        .rposition(|w| w == b"\n\n")
+        .ok_or(ProofError::CheckpointMalformed)?;
+    for line in bytes.split(|b| *b == b'\n') {
+        if line.len() > MAX_CHECKPOINT_LINE_BYTES {
+            return Err(ProofError::CheckpointFieldTooLarge {
+                field: "line",
+                actual: line.len(),
+                max: MAX_CHECKPOINT_LINE_BYTES,
+            });
+        }
+        if let Some(signature) = line.strip_prefix("— ".as_bytes()) {
+            let name_len = signature
+                .iter()
+                .position(|b| *b == b' ')
+                .unwrap_or(signature.len());
+            if name_len > MAX_CHECKPOINT_KEY_NAME_BYTES {
+                return Err(ProofError::CheckpointFieldTooLarge {
+                    field: "signer name",
+                    actual: name_len,
+                    max: MAX_CHECKPOINT_KEY_NAME_BYTES,
+                });
+            }
+        }
+    }
+    let mut lines = bytes[..separator].split(|b| *b == b'\n');
+    let origin = lines.next().ok_or(ProofError::CheckpointMalformed)?;
+    if origin.len() > MAX_CHECKPOINT_ORIGIN_BYTES {
+        return Err(ProofError::CheckpointFieldTooLarge {
+            field: "origin",
+            actual: origin.len(),
+            max: MAX_CHECKPOINT_ORIGIN_BYTES,
+        });
+    }
+    // Remaining mandatory fields are size/root; all others are extensions.
+    if lines.count() > 2 + MAX_CHECKPOINT_EXTENSION_LINES {
+        return Err(ProofError::CheckpointTooManyExtensions);
+    }
+    if bytes[separator + 2..]
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .count()
+        > MAX_CHECKPOINT_SIGNATURES
+    {
+        return Err(ProofError::CheckpointTooManySignatures);
+    }
+    Ok(())
+}
+
+/// Bounded, single-suite verifier parsing shared by pinning and verification.
+pub(crate) fn checkpoint_verifier(
+    key: &str,
+) -> Result<signed_note::Ed25519NoteVerifier, ProofError> {
+    if key.len() > MAX_CHECKPOINT_VERIFIER_KEY_BYTES {
+        return Err(ProofError::CheckpointVerifierTooLarge);
+    }
+    // C2SP key IDs use exactly eight lowercase hexadecimal characters.
+    // Only the first two '+' characters delimit fields: base64 may contain '+'.
+    let (name, rest) = key
+        .split_once('+')
+        .ok_or_else(|| ProofError::CheckpointSignature("missing verifier fields".into()))?;
+    if name.len() > MAX_CHECKPOINT_KEY_NAME_BYTES {
+        return Err(ProofError::CheckpointFieldTooLarge {
+            field: "verifier name",
+            actual: name.len(),
+            max: MAX_CHECKPOINT_KEY_NAME_BYTES,
+        });
+    }
+    let (hint, _) = rest
+        .split_once('+')
+        .ok_or_else(|| ProofError::CheckpointSignature("missing verifier key".into()))?;
+    if hint.len() != 8
+        || !hint
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(ProofError::CheckpointSignature(
+            "noncanonical verifier key ID".into(),
+        ));
+    }
+    signed_note::Ed25519NoteVerifier::new_from_encoded_key(key)
+        .map_err(|e| ProofError::CheckpointSignature(e.to_string()))
+}
+
 /// Helper for callers that have the raw Rekor V2 `root_hash` /
 /// `tree_size` and want to cross-check a proof against a cached STH
 /// before invoking `verify_inclusion_proof`.
 ///
-/// Note: the embedded `proof.sth_ref.sig` and `proof.sth_ref.timestamp`
-/// fields are **deliberately not** validated here. The authenticated
-/// STH is the cached [`SignedCheckpoint`] (whose `note_bytes` carry a
-/// `signed_note`-verified Rekor signature); the embedded `sth_ref.sig`
-/// is preserved for offline-replay use cases where a verifier wants
-/// to re-prove a credential without a live cache (Phase 1D). Treating
-/// the embedded sig as authoritative here would let a credential that
-/// embeds a forged STH bypass the cache check — the cache lookup
-/// is the security boundary, the embedded ref is opaque metadata.
+/// Receipt checkpoint references contain only size/root. Authenticate a note
+/// independently against the pinned key and origin before selecting this cache
+/// state; the reference cannot authenticate itself or establish freshness.
 pub fn check_proof_matches_sth(
-    proof: &InclusionProof,
+    proof: &ContentInclusion,
     sth: &SignedCheckpoint,
 ) -> Result<(), ProofError> {
-    if proof.sth_ref.tree_size != sth.tree_size {
+    if proof.checkpoint.tree_size != sth.tree_size {
         return Err(ProofError::CheckpointSizeMismatch {
-            proof: proof.sth_ref.tree_size,
+            proof: proof.checkpoint.tree_size,
             sth: sth.tree_size,
         });
     }
-    if proof.sth_ref.root_hash != sth.root_hash {
+    if proof.checkpoint.root_hash != sth.root_hash {
         return Err(ProofError::CheckpointRootMismatch {
             tree_size: sth.tree_size,
         });
@@ -237,7 +363,7 @@ pub fn leaf_hash(data: &[u8]) -> [u8; 32] {
     *sigstore_merkle::tree::hash_leaf(data).as_bytes()
 }
 
-/// Base64-decode the `root_hash` field a Rekor V2 `InclusionProofV2`
+/// Base64-decode the `root_hash` field a Rekor V2 `ContentInclusionV2`
 /// returns (the API gives back a 32-byte SHA-256 as standard base64).
 /// Surfaces L11-discriminated errors so callers don't paper over a
 /// malformed response.
@@ -259,7 +385,7 @@ pub fn parse_base64_root_hash(s: &str) -> Result<[u8; 32], ProofError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_core::credentials::SthRef;
+    use prudent_core::transparency::CheckpointRef;
     use sha2::{Digest, Sha256};
 
     fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
@@ -297,15 +423,13 @@ mod tests {
         let l1 = rfc6962_leaf(b"leaf-1");
         let root = rfc6962_node(&l0, &l1);
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![l1],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         verify_inclusion_proof(&l0, &proof, &root).expect("left-leaf proof verifies");
@@ -317,15 +441,13 @@ mod tests {
         let l1 = rfc6962_leaf(b"leaf-1");
         let root = rfc6962_node(&l0, &l1);
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 1,
             merkle_path: vec![l0],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         verify_inclusion_proof(&l1, &proof, &root).expect("right-leaf proof verifies");
@@ -340,15 +462,13 @@ mod tests {
         let mut tampered = l1;
         tampered[0] ^= 0xFF;
 
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![tampered],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 2,
                 root_hash: root,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &root).unwrap_err();
@@ -358,15 +478,13 @@ mod tests {
     #[test]
     fn verify_inclusion_proof_rejects_index_out_of_range() {
         let l0 = rfc6962_leaf(b"leaf-0");
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 5,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1,
                 root_hash: l0,
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &l0).unwrap_err();
@@ -382,15 +500,13 @@ mod tests {
     #[test]
     fn verify_inclusion_proof_rejects_zero_tree_size() {
         let l0 = rfc6962_leaf(b"leaf-0");
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 0,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &[0u8; 32]).unwrap_err();
@@ -407,15 +523,13 @@ mod tests {
     fn verify_inclusion_proof_rejects_oversize_path() {
         let l0 = rfc6962_leaf(b"leaf-0");
         let path = vec![[0u8; 32]; MAX_INCLUSION_PROOF_HASHES + 1];
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: path,
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 1 << 33,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let err = verify_inclusion_proof(&l0, &proof, &[0u8; 32]).unwrap_err();
@@ -436,31 +550,15 @@ mod tests {
         assert!(matches!(err, ProofError::CheckpointSignature(_)));
     }
 
-    /// Build a deterministic `(skey, vkey)` pair for tests without
-    /// needing an RNG. `signed_note::generate_key` takes a
-    /// `CryptoRngCore` from `rand_core 0.6`, while the workspace pins
-    /// `rand_core 0.10`; constructing the C2SP-format strings by hand
-    /// avoids the cross-version conflict and keeps the test
-    /// deterministic.
-    fn deterministic_signed_note_key(origin: &str, seed: u8) -> (String, String) {
-        // ALG_ED25519 = 1 (signed_note constant — public C2SP framing).
-        const ALG_ED25519: u8 = 1;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
-        let pubkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.verifying_key().to_bytes())
-            .collect();
-        let privkey: Vec<u8> = std::iter::once(ALG_ED25519)
-            .chain(signing_key.to_bytes())
-            .collect();
-        let id = signed_note::key_id(origin, &pubkey);
-        let skey = format!(
-            "PRIVATE+KEY+{}+{:08x}+{}",
-            origin,
-            id,
-            BASE64.encode(&privkey)
-        );
-        let vkey = signed_note::new_ed25519_verifier_key(origin, &signing_key.verifying_key());
-        (skey, vkey)
+    /// Deterministic dedicated log fixture key, with no encoded private-key string.
+    fn deterministic_signed_note_key(
+        origin: &str,
+        seed: u8,
+    ) -> (signed_note::Ed25519NoteSigner, String) {
+        let name = signed_note::KeyName::new(origin.to_owned()).expect("valid fixture name");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let vkey = signed_note::new_encoded_ed25519_verifier_key(&name, &key.verifying_key());
+        (signed_note::Ed25519NoteSigner::new(name, key), vkey)
     }
 
     #[test]
@@ -469,10 +567,9 @@ mod tests {
         // verify_signed_checkpoint with both correct and wrong
         // expected_origin values.
         let origin = "rekor.example.com/log-1";
-        let (skey, vkey) = deterministic_signed_note_key(origin, 0x07);
-        let signer = signed_note::StandardSigner::new(&skey).expect("signer parses");
+        let (signer, vkey) = deterministic_signed_note_key(origin, 0x07);
 
-        // Build a synthetic checkpoint body. tlog_tiles encodes
+        // Build a synthetic checkpoint body. tlog_checkpoint encodes
         // `<origin>\n<size>\n<base64-root-hash>\n` (no extension here).
         let tree_size = 42u64;
         let root_hash = [0x77u8; 32];
@@ -514,15 +611,13 @@ mod tests {
 
     #[test]
     fn check_proof_matches_sth_size_mismatch() {
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 5,
                 root_hash: [0u8; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let sth = SignedCheckpoint {
@@ -541,15 +636,13 @@ mod tests {
 
     #[test]
     fn check_proof_matches_sth_root_mismatch() {
-        let proof = InclusionProof {
+        let proof = ContentInclusion {
             log_id: [0u8; 32],
             log_index: 0,
             merkle_path: vec![],
-            sth_ref: SthRef {
+            checkpoint: CheckpointRef {
                 tree_size: 5,
                 root_hash: [0xAB; 32],
-                timestamp: 0,
-                sig: vec![],
             },
         };
         let sth = SignedCheckpoint {

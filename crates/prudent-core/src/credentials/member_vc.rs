@@ -4,17 +4,15 @@
 //! (Ed25519 + ML-DSA-44 hybrid signature per `PROTOCOLS §3.1`).
 //! 1-year typical validity.
 
-use alloc::format;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-use dcbor::{ByteString, CBORCase, Map, CBOR};
+use dcbor::{CBORCase, Map, CBOR};
 
 use super::{
-    extract_bytes, extract_bytes16, extract_bytes32, extract_bytes_capped,
-    extract_protocol_version, extract_scope_set, extract_string_capped, extract_u64, insert_bytes,
-    scope_set_strings, CredentialError, DidUri, InclusionProof, StatusListRef, SthRef,
-    MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN, MAX_MERKLE_PATH_LEN, MAX_STH_SIG_LEN,
+    extract_bytes, extract_bytes16, extract_bytes32, extract_protocol_version, extract_scope_set,
+    extract_string_capped, extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri,
+    StatusListRef, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -50,8 +48,6 @@ pub struct MemberVC {
     pub valid_until: u64,
     /// Pointer to the issuing Site's status-list bucket.
     pub status_list_ref: StatusListRef,
-    /// Rekor v2 inclusion proof.
-    pub transparency_proof: InclusionProof,
 }
 
 impl MemberVC {
@@ -107,9 +103,8 @@ impl MemberVC {
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let status_list_ref = decode_status_list_ref(&map)?;
-        let transparency_proof = decode_inclusion_proof(&map)?;
 
-        Ok(Self {
+        let claim = Self {
             vc_id,
             issuer,
             subject_pubkey_thumbprint,
@@ -118,8 +113,14 @@ impl MemberVC {
             valid_from,
             valid_until,
             status_list_ref,
-            transparency_proof,
-        })
+        };
+        if claim.encode_payload() != payload {
+            return Err(CredentialError::WrongField {
+                field: "credential",
+                reason: "unexpected fields or noncanonical claim shape",
+            });
+        }
+        Ok(claim)
     }
 
     fn to_map(&self) -> Map {
@@ -149,27 +150,7 @@ impl MemberVC {
         slr_map.insert("bucket_index", self.status_list_ref.bucket_index as u64);
         map.insert("status_list_ref", slr_map);
         // Transparency proof: nested map.
-        let mut tp_map = Map::new();
-        insert_bytes(&mut tp_map, "log_id", &self.transparency_proof.log_id);
-        tp_map.insert("log_index", self.transparency_proof.log_index);
-        let path_bytes: Vec<ByteString> = self
-            .transparency_proof
-            .merkle_path
-            .iter()
-            .map(|h| ByteString::from(h.as_slice()))
-            .collect();
-        tp_map.insert("merkle_path", path_bytes);
-        let mut sth_map = Map::new();
-        sth_map.insert("tree_size", self.transparency_proof.sth_ref.tree_size);
-        insert_bytes(
-            &mut sth_map,
-            "root_hash",
-            &self.transparency_proof.sth_ref.root_hash,
-        );
-        sth_map.insert("timestamp", self.transparency_proof.sth_ref.timestamp);
-        insert_bytes(&mut sth_map, "sig", &self.transparency_proof.sth_ref.sig);
-        tp_map.insert("sth_ref", sth_map);
-        map.insert("transparency_proof", tp_map);
+
         map
     }
 }
@@ -219,64 +200,6 @@ pub(crate) fn decode_status_list_ref(map: &Map) -> Result<StatusListRef, Credent
     StatusListRef::new(bucket_url, bucket_index)
 }
 
-pub(crate) fn decode_inclusion_proof(map: &Map) -> Result<InclusionProof, CredentialError> {
-    let tp_cbor = map
-        .get::<&str, CBOR>("transparency_proof")
-        .ok_or(CredentialError::MissingField("transparency_proof"))?;
-    let tp_map = match tp_cbor.into_case() {
-        CBORCase::Map(m) => m,
-        _ => return Err(CredentialError::NotAMap("transparency_proof not a map")),
-    };
-    let log_id = extract_bytes32(&tp_map, "log_id")?;
-    let log_index = extract_u64(&tp_map, "log_index")?;
-
-    let merkle_path_raw: Vec<ByteString> =
-        tp_map
-            .extract::<&str, Vec<ByteString>>("merkle_path")
-            .map_err(|e| match tp_map.get::<&str, CBOR>("merkle_path") {
-                None => CredentialError::MissingField("merkle_path"),
-                Some(_) => CredentialError::Dcbor(format!("merkle_path: {e}")),
-            })?;
-    if merkle_path_raw.len() > MAX_MERKLE_PATH_LEN {
-        return Err(CredentialError::MerklePathTooLong(merkle_path_raw.len()));
-    }
-    let mut merkle_path = Vec::with_capacity(merkle_path_raw.len());
-    for (i, bs) in merkle_path_raw.iter().enumerate() {
-        if bs.data().len() != 32 {
-            return Err(CredentialError::WrongByteLen {
-                field: "merkle_path entry",
-                expected: 32,
-                actual: bs.data().len(),
-            });
-        }
-        let _ = i; // index reserved for future error reporting
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(bs.data());
-        merkle_path.push(arr);
-    }
-
-    let sth_cbor = tp_map
-        .get::<&str, CBOR>("sth_ref")
-        .ok_or(CredentialError::MissingField("sth_ref"))?;
-    let sth_map = match sth_cbor.into_case() {
-        CBORCase::Map(m) => m,
-        _ => return Err(CredentialError::NotAMap("sth_ref not a map")),
-    };
-    let sth_ref = SthRef {
-        tree_size: extract_u64(&sth_map, "tree_size")?,
-        root_hash: extract_bytes32(&sth_map, "root_hash")?,
-        timestamp: extract_u64(&sth_map, "timestamp")?,
-        sig: extract_bytes_capped(&sth_map, "sig", MAX_STH_SIG_LEN)?,
-    };
-
-    Ok(InclusionProof {
-        log_id,
-        log_index,
-        merkle_path,
-        sth_ref,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,17 +218,6 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 365 * 24 * 60 * 60 * 1000,
             status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", 42).unwrap(),
-            transparency_proof: InclusionProof {
-                log_id: [0x11; 32],
-                log_index: 12345,
-                merkle_path: vec![[0x22; 32], [0x33; 32], [0x44; 32]],
-                sth_ref: SthRef {
-                    tree_size: 100_000,
-                    root_hash: [0x55; 32],
-                    timestamp: 1_700_000_500_000,
-                    sig: vec![0x66; 64],
-                },
-            },
         }
     }
 
@@ -342,13 +254,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_oversize_merkle_path() {
-        let mut vc = sample_vc();
-        vc.transparency_proof.merkle_path =
-            (0..=MAX_MERKLE_PATH_LEN).map(|i| [i as u8; 32]).collect();
-        let bytes = vc.encode_payload();
-        let err = MemberVC::decode_payload(&bytes).unwrap_err();
-        assert!(matches!(err, CredentialError::MerklePathTooLong(_)));
+    fn decode_rejects_removed_embedded_proof() {
+        let mut map = sample_vc().to_map();
+        map.insert("transparency_proof", Map::new());
+        let cbor: CBOR = map.into();
+        assert!(matches!(
+            MemberVC::decode_payload(&cbor.to_cbor_data()),
+            Err(CredentialError::WrongField {
+                field: "credential",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -373,19 +289,6 @@ mod tests {
         assert!(
             matches!(err, CredentialError::L15ThumbprintMismatch),
             "expected L15ThumbprintMismatch, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn decode_rejects_oversize_sth_sig() {
-        // Pack the SthRef.sig field with > MAX_STH_SIG_LEN bytes.
-        let mut vc = sample_vc();
-        vc.transparency_proof.sth_ref.sig = vec![0u8; super::super::MAX_STH_SIG_LEN + 1];
-        let bytes = vc.encode_payload();
-        let err = MemberVC::decode_payload(&bytes).unwrap_err();
-        assert!(
-            matches!(err, CredentialError::BytesTooLong { field: "sig", .. }),
-            "expected BytesTooLong for sig, got {err:?}"
         );
     }
 

@@ -422,6 +422,62 @@ mod tests {
         assert_eq!(tag.len(), 32);
     }
 
+    /// Published vectors check the provider API across dependency upgrades,
+    /// rather than comparing the upgraded provider only with itself (L5/L12).
+    #[test]
+    fn symmetric_provider_matches_rfc_vectors() {
+        let p = cs();
+        let bytes = |s: &str| hex::decode(s).unwrap();
+        // RFC 4231 §4.2, HMAC-SHA256.
+        assert_eq!(
+            p.mac(&[0x0b; 20], b"Hi There").unwrap(),
+            bytes("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+        );
+        // RFC 5869 appendix A.1, HKDF-SHA256.
+        let prk = p
+            .kdf_extract(&(0u8..=12).collect::<Vec<_>>(), &[0x0b; 22])
+            .unwrap();
+        assert_eq!(
+            prk.as_slice(),
+            bytes("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
+        );
+        let okm = p
+            .kdf_expand(&prk, &(0xf0u8..=0xf9).collect::<Vec<_>>(), 42)
+            .unwrap();
+        assert_eq!(
+            okm.as_slice(),
+            bytes(concat!(
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf",
+                "34007208d5b887185865"
+            ))
+        );
+        // RFC 8439 §2.8.2, AEAD_CHACHA20_POLY1305 (ciphertext || tag).
+        let key = (0x80u8..=0x9f).collect::<Vec<_>>();
+        let nonce = bytes("070000004041424344454647");
+        let aad = bytes("50515253c0c1c2c3c4c5c6c7");
+        let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+        let expected = bytes(concat!(
+            "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6",
+            "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36",
+            "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3",
+            "ff4def08e4b7a9de576d26586cec64b6116",
+            "1ae10b594f09e26a7e902ecbd0600691"
+        ));
+        assert_eq!(
+            p.aead_seal(&key, plaintext, Some(&aad), &nonce).unwrap(),
+            expected
+        );
+        assert_eq!(
+            p.aead_open(&key, &expected, Some(&aad), &nonce)
+                .unwrap()
+                .as_slice(),
+            plaintext
+        );
+        let mut changed = expected;
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(p.aead_open(&key, &changed, Some(&aad), &nonce).is_err());
+    }
+
     #[test]
     fn crypto_provider_only_serves_the_hybrid_suite() {
         let cp = PrudentGroupCryptoProvider::new([0x7u8; 32]);

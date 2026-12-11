@@ -1,14 +1,11 @@
 //! [`build_batch`] — assemble a closed disaster log into a
 //! [`DisasterBatch`] ready for retroactive Rekor submission.
 //!
-//! A `BatchSubmitter` trait + in-memory implementation lets tests
-//! capture submissions while production deployments swap in a
-//! Rekor-backed submitter (Phase 1C / 2 follow-up — the current
-//! `prudent_admission::transparency::RekorClient` does not yet expose
-//! a submission API; ADR-0015 deferred entry submission to a
-//! future ADR).
-
-use std::sync::Mutex;
+//! Prepare the returned complete artifact with `PendingLogged44` and submit
+//! through the shared blinded `ContentLogSubmitter`/`HttpContentLog` path.
+//! Retain its detached bundle for confidential audit. `verify_logged_batch`
+//! checks inclusion and retained original entry signatures; issuance authority,
+//! officer quorum and trusted time remain separate authorization checks.
 
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::DidUri;
@@ -29,10 +26,23 @@ pub fn build_batch<L: DisasterLog>(
     site_did: DidUri,
     site_secrets: &SecretKeyBundle,
 ) -> Result<(DisasterBatch, HybridEnvelope44), DisasterIssuerError> {
-    let entries: Vec<_> = log.snapshot().into_iter().map(|(e, _env)| e).collect();
+    let snapshot = log.snapshot();
+    if snapshot.len() > prudent_core::disaster::MAX_LOG_ENTRIES_PER_BATCH {
+        return Err(prudent_core::credentials::CredentialError::WrongField {
+            field: "log entries",
+            reason: "too many entries in reconciliation batch",
+        }
+        .into());
+    }
+    let (entries, envelopes): (Vec<_>, Vec<_>) = snapshot.into_iter().unzip();
     if entries.is_empty() {
         return Err(DisasterIssuerError::EmptyLog);
     }
+    prudent_core::disaster::verify_log_chain(
+        &entries,
+        &envelopes,
+        &site_secrets.ed25519.verifying_key(),
+    )?;
     let last_is_close = matches!(entries.last().unwrap().entry_type, EntryType::RoundClose);
     if !last_is_close {
         return Err(DisasterIssuerError::RoundNotClosed);
@@ -48,12 +58,15 @@ pub fn build_batch<L: DisasterLog>(
         round_id,
         round_opened_at,
         round_closed_at,
-        log_entries: entries,
+        log_entries: envelopes
+            .iter()
+            .map(prudent_core::disaster::DisasterLogRecord::from_envelope)
+            .collect::<Result<_, _>>()?,
         log_head_hash,
     };
 
     // Sign the L25 domain-separated signing input (ADR-0038).
-    let payload = batch.encode_payload();
+    let payload = batch.encode_payload()?;
 
     let hybrid = prudent_core::codec::cose::HybridEnvelope44::sign(
         payload.to_vec(),
@@ -70,64 +83,55 @@ pub fn build_batch<L: DisasterLog>(
     Ok((batch, envelope))
 }
 
-/// Receipt returned by [`BatchSubmitter::submit`]. Carries the Rekor
-/// log index + the canonical batch bytes the submitter actually saw.
-/// In the in-memory test impl, `rekor_log_index` is a sequence number
-/// the submitter assigns; a production Rekor-backed impl returns the
-/// real `urn:admission:disaster_batch:v1` entry index.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BatchSubmissionReceipt {
-    pub rekor_log_index: u64,
-    pub batch_bytes: Vec<u8>,
-}
-
-/// Trait surface for retroactive Rekor batch submission. Decoupled
-/// from the `RekorClient` so tests can capture submissions without
-/// running an HTTP fixture.
-pub trait BatchSubmitter: Send + Sync {
-    fn submit(
-        &self,
-        envelope: &HybridEnvelope44,
-    ) -> Result<BatchSubmissionReceipt, DisasterIssuerError>;
-}
-
-/// In-memory submitter. Captures each submitted batch's bytes plus
-/// the assigned log index for test inspection.
-#[derive(Default)]
-pub struct InMemoryBatchSubmitter {
-    inner: Mutex<Vec<BatchSubmissionReceipt>>,
-}
-
-impl InMemoryBatchSubmitter {
-    pub fn new() -> Self {
-        Self::default()
+/// Verify retroactive audit inclusion and preserve original signed log records.
+/// This does not renew a credential, validate trusted time/officer quorum, or
+/// authorize a new disaster issuance; those policies remain separate checks.
+pub fn verify_logged_batch(
+    logged: &prudent_core::transparency::LoggedEnvelope44,
+    site: &crate::verifier::TrustedRoot,
+    log: crate::transparency::LogId,
+    cache: &dyn crate::transparency::STHCache,
+    now_secs: u64,
+) -> Result<DisasterBatch, DisasterIssuerError> {
+    crate::transparency::verify_logged_hybrid44(
+        logged,
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &site.root_pubkeys,
+        log,
+        cache,
+        now_secs,
+    )?;
+    let batch = DisasterBatch::decode_from_envelope(&logged.envelope)?;
+    if batch.site_did != site.site || batch.round_opened_at > batch.round_closed_at {
+        return Err(DisasterIssuerError::Audit(
+            "site or round metadata mismatch",
+        ));
     }
-
-    /// All receipts in submission order.
-    pub fn receipts(&self) -> Vec<BatchSubmissionReceipt> {
-        self.inner.lock().expect("poisoned").clone()
+    let entries: Vec<_> = batch
+        .log_entries
+        .iter()
+        .map(|r| r.entry().clone())
+        .collect();
+    let envelopes: Vec<_> = batch
+        .log_entries
+        .iter()
+        .map(|r| r.envelope().clone())
+        .collect();
+    let key = ed25519_dalek::VerifyingKey::from_bytes(&site.root_pubkeys.ed25519)
+        .map_err(|_| DisasterIssuerError::Audit("invalid authenticated Site key"))?;
+    prudent_core::disaster::verify_log_chain(&entries, &envelopes, &key)?;
+    let first = entries.first().ok_or(DisasterIssuerError::EmptyLog)?;
+    let last = entries.last().ok_or(DisasterIssuerError::EmptyLog)?;
+    if first.entry_type != EntryType::RoundOpen
+        || last.entry_type != EntryType::RoundClose
+        || first.timestamp != batch.round_opened_at
+        || last.timestamp != batch.round_closed_at
+        || last.canonical_hash() != batch.log_head_hash
+        || entries.iter().any(|e| e.round_id != batch.round_id)
+    {
+        return Err(DisasterIssuerError::Audit(
+            "signed batch and original log disagree",
+        ));
     }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().expect("poisoned").len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.inner.lock().expect("poisoned").is_empty()
-    }
-}
-
-impl BatchSubmitter for InMemoryBatchSubmitter {
-    fn submit(
-        &self,
-        envelope: &HybridEnvelope44,
-    ) -> Result<BatchSubmissionReceipt, DisasterIssuerError> {
-        let mut guard = self.inner.lock().expect("poisoned");
-        let receipt = BatchSubmissionReceipt {
-            rekor_log_index: guard.len() as u64,
-            batch_bytes: envelope.payload.clone(),
-        };
-        guard.push(receipt.clone());
-        Ok(receipt)
-    }
+    Ok(batch)
 }

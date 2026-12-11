@@ -1,5 +1,7 @@
 # ADR-0015 — `prudent_admission::transparency` Rekor v2 client (Phase 1A.4)
 
+**Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

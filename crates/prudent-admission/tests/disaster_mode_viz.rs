@@ -33,12 +33,13 @@
 //!     cargo test --release -p prudent-admission --test disaster_mode_viz \
 //!       -- --ignored --nocapture
 
+use futures_util::FutureExt as _;
+use prudent_admission::transparency::MemoryContentLog;
+use prudent_admission::transparency::{ContentLogSubmitter, PendingLogged44};
+use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
 use std::sync::Arc;
 
-use prudent_admission::disaster::{
-    build_batch, BatchSubmitter, DisasterIssuer, DisasterLog, InMemoryBatchSubmitter,
-    InMemoryDisasterLog,
-};
+use prudent_admission::disaster::{build_batch, DisasterIssuer, DisasterLog, InMemoryDisasterLog};
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_admission::verifier::{TrustedRoot, Verifier};
@@ -365,14 +366,27 @@ fn disaster_mode_end_to_end_viz() {
             "entries": batch.log_entries.len(),
         }),
     );
-    let submitter = InMemoryBatchSubmitter::new();
-    let receipt = submitter.submit(&batch_env).expect("submit");
+    let submitter = MemoryContentLog::new(prudent_admission::transparency::LogId([0xAB; 32]));
+    let pending = PendingLogged44::prepare(
+        batch_env.clone(),
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &KeySetBytes::from(&site_secrets.public_keys()),
+        submitter.log_id(),
+        CommitmentOpening::new([0x31; 32]),
+        AnchorEntropy::new([0x32; 32]),
+    )
+    .expect("prepare batch");
+    let receipt = pending
+        .submit(&submitter, NOW_MS / 1000)
+        .now_or_never()
+        .expect("model has no I/O")
+        .expect("submit");
     emit_custom(
         &sink,
         13000,
         "batch.submitted",
         json!({
-            "rekor_log_index": receipt.rekor_log_index,
+            "rekor_log_index": receipt.receipt.inclusion.log_index,
             "audit_trail_restored": true,
         }),
     );

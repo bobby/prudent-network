@@ -15,12 +15,9 @@
 //!    decode-time so a later root rotation on the subject Site
 //!    requires re-issuing the X-Site TC. This is the federation-side
 //!    analogue of the L15 cross-protocol pubkey binding.
-//! 3. Caller computes the Rekor v2 [`InclusionProof`] separately
-//!    (the `prudent_admission::transparency` client handles
-//!    submission + proof retrieval) and threads it through here. The
-//!    issuer does NOT touch the transparency log itself — that
-//!    keeps this function pure + no-I/O and lets the caller stage
-//!    Rekor submission inside whatever async machinery they prefer.
+//! 3. Build the signed draft first, then call `prepare_logging` and submit the
+//!    retained pending request through the content log. The returned detached
+//!    bundle carries noncircular private inclusion evidence (ADR-0091).
 //! 4. The function enforces three pre-sign gates:
 //!    - **L8 subset**: `recognised_capabilities ⊆ issuer_parent_caps`
 //!    - **No self-issued TC**: `issuer != subject`
@@ -41,7 +38,7 @@
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, InclusionProof, StatusListRef, XSiteTC};
+use prudent_core::credentials::{DidUri, StatusListRef, XSiteTC};
 use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 
 use super::error::XSiteTCIssueError;
@@ -79,24 +76,42 @@ pub struct XSiteTCIssuanceInput {
     pub valid_until: u64,
     /// Pointer to the issuer's TC-status bucket.
     pub status_list_ref: StatusListRef,
-    /// Rekor v2 inclusion proof (caller obtains via the transparency
-    /// client; this function does NOT submit to Rekor).
-    pub transparency_proof: InclusionProof,
 }
 
-/// Issued credential — the typed [`XSiteTC`] + the canonical
+/// Signed draft awaiting detached transparency logging — the typed [`XSiteTC`] + the canonical
 /// [`HybridEnvelope44`] wrapping it.
 #[derive(Clone, Debug)]
-pub struct IssuedXSiteTC {
+pub struct SignedXSiteTC {
+    signer_keys: prudent_core::identity::KeySetBytes,
     pub tc: XSiteTC,
     pub envelope: HybridEnvelope44,
+}
+
+impl SignedXSiteTC {
+    /// Prepare a retryable log request. This signed draft is not an admissible
+    /// credential until PendingLogged44::submit returns a detached bundle.
+    pub fn prepare_logging(
+        &self,
+        log: crate::transparency::LogId,
+        opening: prudent_core::transparency::CommitmentOpening,
+        entropy: prudent_core::transparency::AnchorEntropy,
+    ) -> Result<crate::transparency::PendingLogged44, crate::transparency::ContentLogError> {
+        crate::transparency::PendingLogged44::prepare(
+            self.envelope.clone(),
+            prudent_core::codec::CosePurpose::XSiteTrust,
+            &self.signer_keys,
+            log,
+            opening,
+            entropy,
+        )
+    }
 }
 
 /// Sign an [`XSiteTC`] using the issuing Site's root
 /// [`SecretKeyBundle`]. Enforces L8 subset, no-self-issue, and
 /// positive-validity-window pre-sign.
 ///
-/// On success, the returned [`IssuedXSiteTC`] carries the typed
+/// On success, the returned [`SignedXSiteTC`] carries the typed
 /// credential (so the caller can immediately feed it to a
 /// `verifier::chain` walker for self-test) and the
 /// [`HybridEnvelope44`] (so the caller can serialise to bytes for
@@ -110,7 +125,7 @@ pub struct IssuedXSiteTC {
 pub fn build_x_site_tc(
     input: XSiteTCIssuanceInput,
     issuer_root_secret: &SecretKeyBundle,
-) -> Result<IssuedXSiteTC, XSiteTCIssueError> {
+) -> Result<SignedXSiteTC, XSiteTCIssueError> {
     // 1. No self-issued TC.
     if input.issuer_did == input.subject_did {
         return Err(XSiteTCIssueError::SelfIssued {
@@ -154,7 +169,6 @@ pub fn build_x_site_tc(
         valid_from: input.valid_from,
         valid_until: input.valid_until,
         status_list_ref: input.status_list_ref,
-        transparency_proof: input.transparency_proof,
     };
 
     // 5. Sign the L25 domain-separated signing input (ADR-0033).
@@ -169,32 +183,21 @@ pub fn build_x_site_tc(
     .signature;
     let envelope = HybridEnvelope44 { payload, signature };
 
-    Ok(IssuedXSiteTC { tc, envelope })
+    Ok(SignedXSiteTC {
+        signer_keys: prudent_core::identity::KeySetBytes::from(&issuer_root_secret.public_keys()),
+        tc,
+        envelope,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_core::credentials::{InclusionProof, SthRef};
 
     use prudent_core::identity::derive_keyset_from_seed;
 
     const T0: u64 = 1_700_000_000_000;
     const TWO_YEARS_MS: u64 = 2 * 365 * 24 * 60 * 60 * 1000;
-
-    fn locked_proof() -> InclusionProof {
-        InclusionProof {
-            log_id: [0x55; 32],
-            log_index: 100,
-            merkle_path: vec![[0xAA; 32]],
-            sth_ref: SthRef {
-                tree_size: 101,
-                root_hash: [0x66; 32],
-                timestamp: T0,
-                sig: vec![0x77; 64],
-            },
-        }
-    }
 
     fn issuer_caps() -> ScopeSet {
         ScopeSet::from_strings([
@@ -226,7 +229,6 @@ mod tests {
             valid_until,
             status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0)
                 .unwrap(),
-            transparency_proof: locked_proof(),
         }
     }
 
@@ -379,7 +381,7 @@ mod tests {
         // not produce ANY bytes — we must error out before the
         // ML-DSA-44 signing cost is incurred. The Result::Err carries
         // no envelope, so observing the discriminated variant is the
-        // assertion: there's no IssuedXSiteTC to inspect.
+        // assertion: there's no SignedXSiteTC to inspect.
         let (_issuer_ks, secrets) = issuer_secrets();
         let recognised = ScopeSet::from_strings(["mesh.peer", "transparency.witness"]).unwrap();
         // Parent set lacks `transparency.witness`.

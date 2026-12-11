@@ -68,3 +68,18 @@ pub struct SecretKeyBundle {
     /// `ZeroizeOnDrop` via the workspace-pinned `zeroize` feature.
     pub mlkem: ml_kem::DecapsulationKey768,
 }
+
+impl SecretKeyBundle {
+    /// Public projection of the same L15 four-key identity. No seed or private
+    /// bytes leave the bundle. Issuers use this to bind actual signing keys to
+    /// their transparency commitment instead of accepting caller-supplied keys.
+    pub fn public_keys(&self) -> super::KeySetTyped {
+        use ml_dsa::Keypair as _;
+        super::KeySetTyped {
+            ed25519: self.ed25519.verifying_key(),
+            mldsa: self.mldsa.verifying_key(),
+            x25519: x25519_dalek::PublicKey::from(&self.x25519),
+            mlkem: self.mlkem.encapsulation_key().clone(),
+        }
+    }
+}

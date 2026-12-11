@@ -40,6 +40,9 @@
 
 #![cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
 
+#[path = "../../prudent-admission/tests/support/content.rs"]
+mod content_log;
+use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -58,7 +61,7 @@ use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::bootstrap::BootstrapPeer;
@@ -71,7 +74,6 @@ use prudent_mesh::trust::{
     SnapshotBucket, SnapshotSth, TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
 };
 use prudent_mesh::tun::NoOpTunDevice;
-use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -111,29 +113,6 @@ impl Party {
     }
 }
 
-fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0u8]);
-    h.update(data);
-    h.finalize().into()
-}
-
-fn one_leaf_proof(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
-    let leaf = rfc6962_leaf(vc_id);
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: leaf,
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
-    (leaf, proof)
-}
-
 fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
     let bytes_needed = (size as usize).div_ceil(8);
     let mut bits = vec![0u8; bytes_needed];
@@ -164,8 +143,7 @@ fn build_vc(
     issuer: &Party,
     caps: ScopeSet,
     bucket_index: u32,
-) -> HybridEnvelope44 {
-    let (_root, proof) = one_leaf_proof(vc_id);
+) -> LoggedEnvelope44 {
     let vc = MemberVC {
         vc_id: *vc_id,
         issuer: issuer.did.clone(),
@@ -176,7 +154,6 @@ fn build_vc(
         valid_until: VALID_UNTIL,
         status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
             .expect("URL within cap"),
-        transparency_proof: proof,
     };
     let payload = vc.encode_payload();
 
@@ -188,22 +165,30 @@ fn build_vc(
     )
     .expect("COSE payload must fit the profile")
     .signature;
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        prudent_core::codec::CosePurpose::MemberVc,
+        &issuer.bytes,
+        log_id(),
+    )
 }
 
-fn build_verifier(issuer: &Party, vc_id: &[u8; 16], revoked_indices: &[u32]) -> Arc<Verifier> {
+fn build_verifier(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    revoked_indices: &[u32],
+) -> Arc<Verifier> {
     let sth_cache = Arc::new(MemorySTHCache::new());
-    let (root, _) = one_leaf_proof(vc_id);
     sth_cache
         .advance(
             &log_id(),
             SignedCheckpoint {
                 origin: "test-log".into(),
-                tree_size: 1,
-                root_hash: root,
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
                 note_bytes: vec![],
                 observed_at: NOW_MS / 1000,
             },
@@ -298,7 +283,7 @@ fn dump_vc_counters(m: &MeshMetrics) -> String {
 /// sender drives `run_runtime`'s ADR-0075 sweep task; tests that exercise
 /// mid-session eviction keep it and fire revoked thumbprints.
 fn admission_ctx_revocable(
-    env: &HybridEnvelope44,
+    env: &LoggedEnvelope44,
 ) -> (
     AdmissionContext,
     watch::Sender<Arc<HashSet<PubkeyThumbprint>>>,
@@ -306,7 +291,7 @@ fn admission_ctx_revocable(
     let presentation = VcPresentation {
         vc_cbor: env.encode().expect("envelope encode"),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let (revoked_tx, revoked_rx) = watch::channel(Arc::new(HashSet::new()));
     (
@@ -326,7 +311,7 @@ fn admission_ctx_revocable(
 /// Admission context for tests that don't exercise revocation. The
 /// signal sender is dropped, so the sweep task exits immediately (a
 /// no-op) — leaving the connection paths exactly as before ADR-0075.
-fn admission_ctx(env: &HybridEnvelope44) -> AdmissionContext {
+fn admission_ctx(env: &LoggedEnvelope44) -> AdmissionContext {
     admission_ctx_revocable(env).0
 }
 
@@ -350,15 +335,16 @@ async fn two_daemons_with_valid_vcs_register_peer() {
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
     let vc_id = [0xA0u8; 16];
 
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     // Each daemon gets its own Verifier instance pre-seeded with the
     // same STH + status bucket. Sharing one Arc<Verifier> would also
     // work but builds out closer to the production shape, where each
     // daemon's verifier lives in its own process.
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xC2; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xC4; 32], bob_verifier);
@@ -590,11 +576,12 @@ async fn wrong_scope_vc_blocked_at_gate() {
     // daemon-A's verifier rejects bob's presented VC; daemon-B then
     // sees daemon-A's `VcResult { accepted: false }` and surfaces
     // PeerRejected from its own `vc_negotiate` call.
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, wrong_scope, 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, wrong_scope, 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xC6; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xC8; 32], bob_verifier);
@@ -760,11 +747,12 @@ async fn revocation_signal_evicts_connected_peer() {
 
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
     let vc_id = [0xB0u8; 16];
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xD2; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xD4; 32], bob_verifier);
@@ -880,7 +868,11 @@ fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
 
 /// An on-disk-shaped `AdmissionSnapshot` (one signed bucket + matching STH) for
 /// the file-backed status source. `revoked` sets the given bucket indices.
-fn admission_snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> AdmissionSnapshot {
+fn admission_snapshot_for(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    revoked: &[u32],
+) -> AdmissionSnapshot {
     AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: [LOG_BYTE; 32],
@@ -890,8 +882,8 @@ fn admission_snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> 
             envelope_bytes: signed_bucket_envelope_bytes(issuer, revoked),
         }],
         rekor_sth: Some(SnapshotSth {
-            tree_size: 1,
-            root_hash: rfc6962_leaf(vc_id),
+            tree_size: checkpoint.tree_size,
+            root_hash: checkpoint.root_hash,
             observed_at_ms: NOW_MS,
         }),
     }
@@ -918,8 +910,9 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
 
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
     let vc_id = [0xB0u8; 16];
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
     let site_root = site_root_for(&issuer);
 
@@ -927,7 +920,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     // with bob's bucket bit (index 11) CLEAR so A admits B initially.
     let dir = tempfile::tempdir().expect("tempdir");
     let snap_path = dir.path().join("admission-snapshot.cbor");
-    let clear_snapshot = admission_snapshot_for(&issuer, &vc_id, &[]);
+    let clear_snapshot = admission_snapshot_for(&issuer, &checkpoint, &[]);
     std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
     let alice_verifier = clear_snapshot
         .build_verifier(
@@ -938,7 +931,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         .expect("A file-backed verifier");
 
     // daemon-B: ordinary in-memory verifier (admits A; no revocation source).
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
 
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xE2; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xE4; 32], bob_verifier);
@@ -955,7 +948,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
             chain_cbor: vec![],
-            rac_cbor: None,
+            federation_groups_cbor: Vec::new(),
         }),
         clock: Arc::new(FixedClock::new(NOW_MS)),
         revoked_rx: a_revoked_rx,
@@ -1028,7 +1021,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     // detect it against the live file and drive the eviction.
     std::fs::write(
         &snap_path,
-        admission_snapshot_for(&issuer, &vc_id, &[11]).encode(),
+        admission_snapshot_for(&issuer, &checkpoint, &[11]).encode(),
     )
     .expect("rewrite snapshot");
 
@@ -1081,11 +1074,12 @@ async fn unauthorized_gateway_advert_downgraded() {
     // will advertise is_gateway = true (gateway flag below).
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
     let vc_id = [0xC0u8; 16];
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xF2; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xF4; 32], bob_verifier);
 
@@ -1184,11 +1178,12 @@ async fn unauthorized_federation_advert_cleared() {
     // yet bob will advertise a federated prefix (run_runtime arg below).
     let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
     let vc_id = [0xC4u8; 16];
-    let alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
+    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
+    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
 
-    let alice_verifier = build_verifier(&issuer, &vc_id, &[]);
-    let bob_verifier = build_verifier(&issuer, &vc_id, &[]);
+    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
+    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
     let daemon_a = build_daemon([ALICE_SEED; 32], [0xF6; 32], alice_verifier);
     let daemon_b = build_daemon([BOB_SEED; 32], [0xF8; 32], bob_verifier);
 

@@ -13,10 +13,10 @@
 //!   storage of `(entry, envelope)` pairs.
 //! - [`crate::disaster::batch::build_batch`] — bundles a closed log
 //!   into a hybrid-signed [`prudent_core::disaster::DisasterBatch`].
-//! - [`crate::disaster::batch::BatchSubmitter`] trait +
-//!   [`crate::disaster::batch::InMemoryBatchSubmitter`] — pluggable
-//!   Rekor batch submission surface (the production Rekor-backed
-//!   implementation is a Phase 1C / 2 follow-up).
+//! - [`crate::transparency::ContentLogSubmitter`] trait +
+//!   [`crate::transparency::MemoryContentLog`] — pluggable
+//!   blinded submission surface; production uses `HttpContentLog` with a
+//!   validated pin. The memory log is a conformance model.
 //! - [`crate::verifier::Verifier::verify_disaster_issued`] extension
 //!   method that validates a disaster-issued credential against the
 //!   supplied officer set + temporal window + trusted roots, and
@@ -31,7 +31,8 @@
 //! issuer.record_issuance(target_b, sigs_b, ...)
 //! issuer.close_round(...)
 //! (batch, envelope) = build_batch(&log, site_did, &site_secrets)
-//! submitter.submit(&envelope)  ; once connectivity recovers
+//! pending = PendingLogged44::prepare(envelope, DisasterBatch, actual_site_keys, log_id, opening, entropy)
+//! logged = pending.submit(&content_log, now_secs).await?  ; retain for authorized audit
 //! ```
 //!
 //! Relying party side:
@@ -48,7 +49,7 @@ pub mod issuer;
 pub mod log;
 pub mod verify;
 
-pub use batch::{build_batch, BatchSubmissionReceipt, BatchSubmitter, InMemoryBatchSubmitter};
+pub use batch::{build_batch, verify_logged_batch};
 pub use error::DisasterIssuerError;
 pub use issuer::DisasterIssuer;
 pub use log::{DisasterLog, InMemoryDisasterLog};

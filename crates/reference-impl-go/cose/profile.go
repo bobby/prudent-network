@@ -52,7 +52,7 @@ func parameters(s Scheme) ([]byte, int, mldsa.Parameters, error) {
 }
 
 // Context is selected by the receiving operation, never extracted from wire data.
-func aad(purpose string, binding []byte) ([]byte, error) {
+func ExternalAAD(purpose string, binding []byte) ([]byte, error) {
 	switch purpose {
 	case "oid4vci-proof", "reaffirmation-challenge", "member-vc", "x-site-trust",
 		"federation-group", "capability-delta", "reaffirmation", "offline-offer",
@@ -249,7 +249,7 @@ func (e *Envelope) Verify(purpose string, binding, edPublic, mlPublic []byte) er
 	if err != nil {
 		return err
 	}
-	external, err := aad(purpose, binding)
+	external, err := ExternalAAD(purpose, binding)
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func Sign(scheme Scheme, payload []byte, purpose string, binding []byte, ed ed25
 	if err != nil {
 		return nil, err
 	}
-	external, err := aad(purpose, binding)
+	external, err := ExternalAAD(purpose, binding)
 	if err != nil {
 		return nil, err
 	}

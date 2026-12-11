@@ -5,10 +5,9 @@
 //! ML-DSA-44, and ML-KEM-768 use their crates' native PKCS#8 PEM
 //! support via the `EncodePrivateKey` / `DecodePrivateKey` traits
 //! re-exported from each crate (so we pick up the correct pkcs8
-//! version per algorithm — ed25519 → pkcs8 0.10, ml-dsa + ml-kem →
-//! pkcs8 0.11). X25519 has no `pkcs8` feature on `x25519-dalek 2.0.1`,
+//! version per algorithm — all three now on pkcs8 0.11). X25519 has no `pkcs8` feature on `x25519-dalek 3`,
 //! so this module hand-wraps the 32-byte StaticSecret using the
-//! `pkcs8` types re-exported from `ed25519_dalek` (pkcs8 0.10 + RFC
+//! `pkcs8` types re-exported from `ed25519_dalek` (pkcs8 0.11 + RFC
 //! 8410 X25519 OID `1.3.101.110`).
 //!
 //! Every PEM file is wrapped with the standard `PRIVATE KEY` label;
@@ -65,6 +64,10 @@ pub enum KeyfileError {
     X25519OidMismatch { path: PathBuf, oid: String },
     #[error("x25519 key length wrong at {path}: expected 32 bytes, got {len}")]
     X25519BadLen { path: PathBuf, len: usize },
+    #[error("x25519 AlgorithmIdentifier parameters must be absent at {path}")]
+    X25519Parameters { path: PathBuf },
+    #[error("x25519 public key does not match the private key at {path}")]
+    X25519PublicKeyMismatch { path: PathBuf },
 }
 
 // ===== Public API ========================================================
@@ -168,11 +171,10 @@ fn read_pem_capped(path: &Path) -> Result<Zeroizing<String>, KeyfileError> {
 
 // ===== Per-algorithm helpers =============================================
 //
-// Each helper imports its trait surface locally so the pkcs8 minor-
-// version skew between algorithms (ed25519 → 0.10, ml-dsa + ml-kem →
-// 0.11) doesn't leak into the module-level use lines.
+// Each helper imports the relevant algorithm's PKCS#8 trait re-export.
+// All three algorithms now use PKCS#8 0.11.
 
-// ---- Ed25519 (pkcs8 0.10 via ed25519_dalek::pkcs8 re-export) ----
+// ---- Ed25519 (pkcs8 0.11 via ed25519_dalek::pkcs8 re-export) ----
 
 fn write_ed25519(path: &Path, sk: &ed25519_dalek::SigningKey) -> Result<(), KeyfileError> {
     use ed25519_dalek::pkcs8::{spki::der::pem::LineEnding, EncodePrivateKey};
@@ -244,7 +246,7 @@ fn load_mlkem(path: &Path) -> Result<ml_kem::DecapsulationKey768, KeyfileError> 
     })
 }
 
-// ---- X25519 (hand-encoded via ed25519_dalek::pkcs8 re-export — pkcs8 0.10) ----
+// ---- X25519 (hand-encoded via ed25519_dalek::pkcs8 re-export — pkcs8 0.11) ----
 
 fn write_x25519(path: &Path, sk: &x25519_dalek::StaticSecret) -> Result<(), KeyfileError> {
     use ed25519_dalek::pkcs8::{
@@ -252,7 +254,7 @@ fn write_x25519(path: &Path, sk: &x25519_dalek::StaticSecret) -> Result<(), Keyf
             der::{asn1::OctetStringRef, pem::LineEnding, AnyRef, Encode as _},
             AlgorithmIdentifier,
         },
-        PrivateKeyInfo, SecretDocument,
+        PrivateKeyInfoRef, SecretDocument,
     };
 
     let raw = Zeroizing::new(sk.to_bytes());
@@ -267,12 +269,15 @@ fn write_x25519(path: &Path, sk: &x25519_dalek::StaticSecret) -> Result<(), Keyf
         msg: format!("OctetString::to_der: {e}"),
     })?);
 
-    let pki = PrivateKeyInfo {
+    let pki = PrivateKeyInfoRef {
         algorithm: AlgorithmIdentifier::<AnyRef<'_>> {
             oid: X25519_OID,
             parameters: None,
         },
-        private_key: &inner_der,
+        private_key: OctetStringRef::new(&inner_der).map_err(|e| KeyfileError::X25519Pkcs8 {
+            path: path.to_path_buf(),
+            msg: e.to_string(),
+        })?,
         public_key: None,
     };
     let doc = SecretDocument::try_from(pki).map_err(|e| KeyfileError::X25519Pkcs8 {
@@ -291,7 +296,7 @@ fn write_x25519(path: &Path, sk: &x25519_dalek::StaticSecret) -> Result<(), Keyf
 fn load_x25519(path: &Path) -> Result<x25519_dalek::StaticSecret, KeyfileError> {
     use ed25519_dalek::pkcs8::{
         spki::der::{asn1::OctetStringRef, Decode as _},
-        PrivateKeyInfo, SecretDocument,
+        PrivateKeyInfoRef, SecretDocument,
     };
 
     let pem = read_pem_capped(path)?;
@@ -305,33 +310,49 @@ fn load_x25519(path: &Path) -> Result<x25519_dalek::StaticSecret, KeyfileError> 
             msg: format!("unexpected PEM label {label:?}"),
         });
     }
-    let pki = PrivateKeyInfo::try_from(doc.as_bytes()).map_err(|e| KeyfileError::X25519Pkcs8 {
-        path: path.to_path_buf(),
-        msg: format!("PrivateKeyInfo::try_from: {e}"),
-    })?;
+    let pki =
+        PrivateKeyInfoRef::try_from(doc.as_bytes()).map_err(|e| KeyfileError::X25519Pkcs8 {
+            path: path.to_path_buf(),
+            msg: format!("PrivateKeyInfo::try_from: {e}"),
+        })?;
     if pki.algorithm.oid != X25519_OID {
         return Err(KeyfileError::X25519OidMismatch {
             path: path.to_path_buf(),
             oid: pki.algorithm.oid.to_string(),
         });
     }
-    let inner =
-        OctetStringRef::from_der(pki.private_key).map_err(|e| KeyfileError::X25519Pkcs8 {
+    if pki.algorithm.parameters.is_some() {
+        return Err(KeyfileError::X25519Parameters {
+            path: path.to_path_buf(),
+        });
+    }
+    let inner = <&OctetStringRef>::from_der(pki.private_key.as_bytes()).map_err(|e| {
+        KeyfileError::X25519Pkcs8 {
             path: path.to_path_buf(),
             msg: format!("inner OctetString decode: {e}"),
-        })?;
+        }
+    })?;
     if inner.as_bytes().len() != 32 {
         return Err(KeyfileError::X25519BadLen {
             path: path.to_path_buf(),
             len: inner.as_bytes().len(),
         });
     }
-    let mut bytes = [0u8; 32];
+    let mut bytes = Zeroizing::new([0u8; 32]);
     bytes.copy_from_slice(inner.as_bytes());
-    Ok(x25519_dalek::StaticSecret::from(bytes))
+    let secret = x25519_dalek::StaticSecret::from(*bytes);
+    if let Some(public) = pki.public_key {
+        let expected = x25519_dalek::PublicKey::from(&secret);
+        if public.as_bytes() != Some(expected.as_bytes().as_slice()) {
+            return Err(KeyfileError::X25519PublicKeyMismatch {
+                path: path.to_path_buf(),
+            });
+        }
+    }
+    Ok(secret)
 }
 
-/// X25519 OID per RFC 8410 §3. Constructed via the pkcs8 0.10 const
+/// X25519 OID per RFC 8410 §3. Constructed via the pkcs8 0.11 const
 /// API (via ed25519-dalek's re-export).
 const X25519_OID: ed25519_dalek::pkcs8::ObjectIdentifier =
     ed25519_dalek::pkcs8::ObjectIdentifier::new_unwrap("1.3.101.110");
@@ -341,6 +362,91 @@ mod tests {
     use super::*;
     use crate::identity::derive_keyset_from_seed;
     use tempfile::tempdir;
+
+    #[test]
+    fn independent_go_pkcs8_keys_through_production_api() {
+        let dir = tempdir().unwrap();
+        let (_, keys) = derive_keyset_from_seed([0x51; 32]);
+        write_keyset(dir.path(), &keys).unwrap();
+        let ed = include_str!("../../../../spec/vectors/keyfile/go-ed25519.pem");
+        let x = include_str!("../../../../spec/vectors/keyfile/go-x25519.pem");
+        std::fs::write(dir.path().join(ED25519_FILE), ed).unwrap();
+        std::fs::write(dir.path().join(X25519_FILE), x).unwrap();
+        let loaded = load_keyset(dir.path()).unwrap();
+        assert_eq!(loaded.ed25519.to_bytes(), [0x31; 32]);
+        assert_eq!(loaded.x25519.to_bytes(), [0x31; 32]);
+        let out = tempdir().unwrap();
+        write_keyset(out.path(), &loaded).unwrap();
+        // The RFC 8410 minimal X25519 DER representation must be byte-identical.
+        use ed25519_dalek::pkcs8::SecretDocument;
+        let (_, go_der) = SecretDocument::from_pem(x).unwrap();
+        let rust_pem = read_pem_capped(&out.path().join(X25519_FILE)).unwrap();
+        let (_, rust_der) = SecretDocument::from_pem(&rust_pem).unwrap();
+        assert_eq!(go_der.as_bytes(), rust_der.as_bytes());
+    }
+
+    #[test]
+    fn rejects_x25519_parameters_forbidden_by_rfc8410() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(X25519_FILE);
+        std::fs::write(
+            &path,
+            include_str!("../../../../spec/vectors/keyfile/go-x25519-null.pem"),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_x25519(&path),
+            Err(KeyfileError::X25519Parameters { .. })
+        ));
+    }
+
+    #[test]
+    fn x25519_optional_public_key_must_match_secret() {
+        use ed25519_dalek::pkcs8::{
+            spki::{
+                der::{
+                    asn1::{BitStringRef, OctetStringRef},
+                    pem::LineEnding,
+                    AnyRef,
+                },
+                AlgorithmIdentifier,
+            },
+            PrivateKeyInfoRef, SecretDocument,
+        };
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(X25519_FILE);
+        let secret = x25519_dalek::StaticSecret::from([0x31; 32]);
+        let expected = x25519_dalek::PublicKey::from(&secret);
+        let mut inner = vec![0x04, 0x20];
+        inner.extend_from_slice(&[0x31; 32]); // public synthetic seed
+        for (public, good) in [(expected.to_bytes(), true), ([0; 32], false)] {
+            let pki = PrivateKeyInfoRef {
+                algorithm: AlgorithmIdentifier::<AnyRef<'_>> {
+                    oid: X25519_OID,
+                    parameters: None,
+                },
+                private_key: OctetStringRef::new(&inner).unwrap(),
+                public_key: Some(BitStringRef::from_bytes(&public).unwrap()),
+            };
+            let doc = SecretDocument::try_from(pki).unwrap();
+            std::fs::write(
+                &path,
+                doc.to_pem("PRIVATE KEY", LineEnding::LF)
+                    .unwrap()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let result = load_x25519(&path);
+            if good {
+                assert_eq!(result.unwrap().to_bytes(), [0x31; 32]);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(KeyfileError::X25519PublicKeyMismatch { .. })
+                ));
+            }
+        }
+    }
 
     #[test]
     fn roundtrip_all_four_algorithms() {

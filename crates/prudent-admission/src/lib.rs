@@ -43,6 +43,13 @@
 //! Do NOT re-derive any of the above. The cross-binding discipline
 //! lives in `prudent-core`; this crate orchestrates.
 
+#[cfg(test)]
+extern crate self as prudent_admission;
+
+#[cfg(test)]
+#[path = "../tests/support/content.rs"]
+pub(crate) mod content_test;
+
 #[doc(hidden)]
 pub mod _phase_1a_scaffold_marker {
     //! Placeholder marker so doc-tests on this crate aren't empty

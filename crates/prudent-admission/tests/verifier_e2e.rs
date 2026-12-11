@@ -10,6 +10,10 @@
 //! bottom of this file — each test builds a `World` per attack class
 //! so failures are isolated.
 
+#[path = "support/content.rs"]
+mod content_log;
+use prudent_core::codec::CosePurpose;
+use prudent_core::transparency::LoggedEnvelope44;
 use std::sync::Arc;
 
 use flate2::write::GzEncoder;
@@ -21,13 +25,13 @@ use prudent_admission::verifier::{
 };
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, InclusionProof, MemberVC, StatusListRef, SthRef, XSiteTC};
+use prudent_core::credentials::{DidUri, MemberVC, StatusListRef, XSiteTC};
 use prudent_core::crypto::hybrid::{sign_hybrid_44, HybridSignature44, HybridVerifyError};
 use prudent_core::identity::{
     derive_keyset_from_seed, KeySetBytes, KeySetTyped, PubkeyThumbprint, SecretKeyBundle,
 };
 use prudent_core::status_list::StatusListBucket;
-use sha2::{Digest, Sha256};
+
 use std::io::Write;
 
 // --- fixtures -----------------------------------------------------------
@@ -39,21 +43,6 @@ const VALID_UNTIL: u64 = 1_800_000_000_000;
 
 fn log_id() -> LogId {
     LogId([LOG_BYTE; 32])
-}
-
-fn rfc6962_leaf(data: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([0u8]);
-    h.update(data);
-    let out = h.finalize();
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&out);
-    a
-}
-
-fn empty_path_root(leaf: [u8; 32]) -> [u8; 32] {
-    // For a 1-leaf tree, the root equals the leaf hash directly.
-    leaf
 }
 
 /// Build a gzip-encoded bitstring representing a bucket of `size`
@@ -69,27 +58,6 @@ fn gzip_bitstring(size: u32, revoked_indices: &[u32]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&bits).expect("encode");
     enc.finish().expect("gzip finalise")
-}
-
-/// One-leaf tree: a fixed `vc_id` is the only entry; the leaf hash is
-/// the SHA-256 of the `vc_id` with RFC 6962 prefix, and the root
-/// equals the leaf. Matches the engine's leaf-hashing convention
-/// (hash the credential's `vc_id`, not the envelope).
-fn one_leaf_proof_for_vc_id(vc_id: &[u8; 16]) -> ([u8; 32], InclusionProof) {
-    let leaf = rfc6962_leaf(vc_id);
-    let root = empty_path_root(leaf);
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: root,
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
-    (root, proof)
 }
 
 /// Pre-warm the STH cache with the supplied root at tree_size = 1.
@@ -145,7 +113,7 @@ fn build_vc(
     bucket_index: u32,
     valid_from: u64,
     valid_until: u64,
-) -> (MemberVC, HybridEnvelope44) {
+) -> (MemberVC, LoggedEnvelope44) {
     build_vc_with_id(
         &[1u8; 16],
         subject,
@@ -168,12 +136,7 @@ fn build_vc_with_id(
     bucket_index: u32,
     valid_from: u64,
     valid_until: u64,
-) -> (MemberVC, HybridEnvelope44) {
-    // The engine's leaf-hashing convention is over the VC's `vc_id`,
-    // not the envelope bytes — see engine.rs Phase 1A note. So we
-    // can stamp the credential's embedded `sth_ref.root_hash` =
-    // leaf_hash(vc_id) directly, sign once, done. No fixed-point.
-    let (_root, proof) = one_leaf_proof_for_vc_id(vc_id);
+) -> (MemberVC, LoggedEnvelope44) {
     let vc = MemberVC {
         vc_id: *vc_id,
         issuer: issuer.did.clone(),
@@ -184,7 +147,6 @@ fn build_vc_with_id(
         valid_until,
         status_list_ref: StatusListRef::new(bucket_url.to_string(), bucket_index)
             .expect("URL within cap"),
-        transparency_proof: proof,
     };
     let payload = vc.encode_payload();
 
@@ -200,16 +162,16 @@ fn build_vc_with_id(
         payload,
         signature: sig,
     };
-    (vc, envelope)
+    (
+        vc,
+        content_log::logged(envelope, CosePurpose::MemberVc, &issuer.bytes, log_id()),
+    )
 }
 
 /// Build an X-Site TC chain link signed by `issuer` recognising
-/// `subject`'s keys for `caps`. Embeds a single-leaf transparency
-/// proof, same fixed-point trick as `build_vc` for self-consistency
-/// (though chain hops don't strictly need a valid Rekor proof at
-/// the chain-walk layer — the chain walker doesn't verify
-/// transparency proofs; the proof is preserved for credential-level
-/// chain audit, Phase 1D).
+/// `subject`'s keys for `caps`. The presentation helper refreshes its
+/// detached receipt against the same model checkpoint as the member VC.
+/// Each issuer has a separate TC status URL; the production engine checks it.
 fn build_chain_link(
     issuer: &Party,
     subject: &Party,
@@ -217,17 +179,6 @@ fn build_chain_link(
     valid_from: u64,
     valid_until: u64,
 ) -> ChainLink {
-    let proof = InclusionProof {
-        log_id: [LOG_BYTE; 32],
-        log_index: 0,
-        merkle_path: vec![],
-        sth_ref: SthRef {
-            tree_size: 1,
-            root_hash: [0u8; 32],
-            timestamp: NOW_MS,
-            sig: vec![],
-        },
-    };
     let tc = XSiteTC {
         tc_id: [0xAA; 16],
         issuer: issuer.did.clone(),
@@ -236,8 +187,7 @@ fn build_chain_link(
         recognised_capabilities: caps,
         valid_from,
         valid_until,
-        status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
-        transparency_proof: proof,
+        status_list_ref: StatusListRef::new(chain_status_url(issuer), 0).unwrap(),
     };
     let payload = tc.encode_payload();
 
@@ -253,7 +203,16 @@ fn build_chain_link(
         payload,
         signature: sig,
     };
-    ChainLink { envelope }
+    ChainLink {
+        envelope: content_log::logged(envelope, CosePurpose::XSiteTrust, &issuer.bytes, log_id()),
+    }
+}
+
+fn chain_status_url(issuer: &Party) -> String {
+    format!(
+        "https://{}/tc-status/0.cbor",
+        issuer.did.as_str().strip_prefix("did:web:").unwrap()
+    )
 }
 
 /// One bucket at `url` whose bitstring marks each index in
@@ -280,7 +239,7 @@ struct World {
     sth_cache: Arc<MemorySTHCache>,
     status: Arc<InMemoryStatusProvider>,
     vc: MemberVC,
-    envelope: HybridEnvelope44,
+    envelope: LoggedEnvelope44,
     bucket_url: String,
 }
 
@@ -302,7 +261,7 @@ impl World {
         let sth_cache = Arc::new(MemorySTHCache::new());
         warm_sth(
             &sth_cache,
-            vc.transparency_proof.sth_ref.root_hash,
+            envelope.receipt.inclusion.checkpoint.root_hash,
             NOW_MS / 1000,
         );
 
@@ -365,7 +324,7 @@ fn accepts_happy_path_one_hop_chain() {
     let caps_vc = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
     let bucket_url = "https://chain-b.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &chain_b,
         caps_vc.clone(),
@@ -377,11 +336,12 @@ fn accepts_happy_path_one_hop_chain() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
     status.insert(bucket_url, make_bucket(&chain_b, 128, &[]));
+    status.insert(chain_status_url(&root), make_bucket(&root, 128, &[]));
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root.did.clone(),
@@ -400,13 +360,17 @@ fn accepts_happy_path_one_hop_chain() {
     )];
     let req = Scope::admission("audit.read").unwrap();
     let verified = verifier
-        .verify(VerifierInput {
-            envelope,
-            chain,
-            required_capability: req.clone(),
-            now_ms: NOW_MS,
-            active_deltas: vec![],
-            federation_groups: vec![],
+        .verify({
+            let mut input = VerifierInput {
+                envelope,
+                chain,
+                required_capability: req.clone(),
+                now_ms: NOW_MS,
+                active_deltas: vec![],
+                federation_groups: vec![],
+            };
+            content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
+            input
         })
         .expect("one-hop verify");
     assert_eq!(verified.issuer, chain_b.did);
@@ -416,7 +380,7 @@ fn accepts_happy_path_one_hop_chain() {
 }
 
 #[test]
-fn accepts_happy_path_two_hop_chain_a_b_c() {
+fn accepts_two_hop_chain_with_anchor_issued_group() {
     // Genuine A→B→C chain: A is the trusted root, B is a delegate
     // Site, C is the credential issuer. Exercises the prior-subject-
     // keys carry-forward inside the walker (B's keys flow from
@@ -431,7 +395,7 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
     let caps_vc = ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap();
     let bucket_url = "https://c.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &issuer_c,
         caps_vc.clone(),
@@ -443,33 +407,48 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
     status.insert(bucket_url, make_bucket(&issuer_c, 128, &[]));
+    status.insert(chain_status_url(&root_a), make_bucket(&root_a, 128, &[]));
+    status.insert(chain_status_url(&site_b), make_bucket(&site_b, 128, &[]));
+    status.insert(group_status_url(&root_a), make_bucket(&root_a, 128, &[]));
 
     // Hop 1: A→B with caps_ab. Hop 2: B→C with caps_bc ⊆ caps_ab.
     let l_ab = build_chain_link(&root_a, &site_b, caps_ab, VALID_FROM, VALID_UNTIL);
     let l_bc = build_chain_link(&site_b, &issuer_c, caps_bc.clone(), VALID_FROM, VALID_UNTIL);
+    let group = build_federation_group(
+        [0x46; 16],
+        &root_a,
+        &[&root_a.did, &site_b.did, &issuer_c.did],
+        caps_bc.clone(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root_a.did.clone(),
             root_pubkeys: root_a.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("audit.read").unwrap();
     let verified = verifier
-        .verify(VerifierInput {
-            envelope,
-            chain: vec![l_ab, l_bc],
-            required_capability: req.clone(),
-            now_ms: NOW_MS,
-            active_deltas: vec![],
-            federation_groups: vec![],
+        .verify({
+            let mut input = VerifierInput {
+                envelope,
+                chain: vec![l_ab, l_bc],
+                required_capability: req.clone(),
+                now_ms: NOW_MS,
+                active_deltas: vec![],
+                federation_groups: vec![group],
+            };
+            content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
+            input
         })
         .expect("A→B→C verify");
     assert_eq!(verified.issuer, issuer_c.did);
@@ -514,10 +493,11 @@ fn rejects_not_yet_valid_credential() {
 fn rejects_tampered_signature() {
     let mut w = World::happy();
     // Flip a byte of the ed25519 sig.
-    let mut bad_ed = w.envelope.signature.ed25519;
+    let mut bad_ed = w.envelope.envelope.signature.ed25519;
     bad_ed[0] ^= 0xFF;
-    let mldsa_clone = w.envelope.signature.mldsa.clone();
-    w.envelope.signature = HybridSignature44::new(bad_ed, mldsa_clone).expect("ml-dsa len");
+    let mldsa_clone = w.envelope.envelope.signature.mldsa.clone();
+    w.envelope.envelope.signature =
+        HybridSignature44::new(bad_ed, mldsa_clone).expect("ml-dsa len");
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verify(req);
     assert!(matches!(
@@ -531,10 +511,10 @@ fn rejects_tampered_signature() {
 #[test]
 fn rejects_tampered_mldsa_signature() {
     let mut w = World::happy();
-    let ed = w.envelope.signature.ed25519;
-    let mut bad_mldsa = w.envelope.signature.mldsa.clone();
+    let ed = w.envelope.envelope.signature.ed25519;
+    let mut bad_mldsa = w.envelope.envelope.signature.mldsa.clone();
     bad_mldsa[0] ^= 0xFF;
-    w.envelope.signature = HybridSignature44::new(ed, bad_mldsa).expect("ml-dsa len");
+    w.envelope.envelope.signature = HybridSignature44::new(ed, bad_mldsa).expect("ml-dsa len");
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verify(req);
     assert!(matches!(
@@ -581,7 +561,7 @@ fn rejects_log_id_mismatch() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        w.vc.transparency_proof.sth_ref.root_hash,
+        w.envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let verifier = Verifier::new(
@@ -590,7 +570,7 @@ fn rejects_log_id_mismatch() {
             root_pubkeys: w.issuer.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         other_log,
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -604,8 +584,8 @@ fn rejects_log_id_mismatch() {
     });
     assert!(matches!(
         res,
-        Err(VerifierError::Rekor(
-            prudent_admission::transparency::RekorError::LogIdMismatch { .. }
+        Err(VerifierError::TransparencyBundle(
+            prudent_core::transparency::BundleError::LogMismatch
         ))
     ));
 }
@@ -652,7 +632,7 @@ fn rejects_stale_sth_distinct_from_missing() {
     let stale_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &stale_cache,
-        w.vc.transparency_proof.sth_ref.root_hash,
+        w.envelope.receipt.inclusion.checkpoint.root_hash,
         stale_observed_at,
     );
     let verifier = Verifier::new(
@@ -726,7 +706,7 @@ fn rejects_chain_l8_subset_violation() {
     // construct a chain hop A→B with caps ⊊ VC caps.
     let chain_caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let vc_caps = ScopeSet::from_strings(["mesh.peer", "admin.site"]).unwrap();
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &chain_b,
         vc_caps,
@@ -749,7 +729,7 @@ fn rejects_chain_l8_subset_violation() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -760,7 +740,7 @@ fn rejects_chain_l8_subset_violation() {
             root_pubkeys: chain_a.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("admin.site").unwrap();
@@ -787,7 +767,7 @@ fn rejects_chain_tail_subject_mismatch() {
     let bucket_url = "https://tailrealissuer.example/status/0.cbor";
     let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     // VC is issued by `real_issuer`, but the chain ends at `chain_b`.
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &real_issuer,
         caps.clone(),
@@ -800,7 +780,7 @@ fn rejects_chain_tail_subject_mismatch() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -811,7 +791,7 @@ fn rejects_chain_tail_subject_mismatch() {
             root_pubkeys: root.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -833,7 +813,7 @@ fn rejects_envelope_bytes_corrupted_via_payload_mutation() {
     // sig. (Also breaks the Rekor leaf hash, but the hybrid-verify
     // step fires first per the engine's step order.)
     let mut bad = w.envelope.clone();
-    bad.payload.push(0xFF);
+    bad.envelope.payload.push(0xFF);
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
         envelope: bad,
@@ -875,7 +855,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
     let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let bucket_url = "https://br.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &site_b,
         caps.clone(),
@@ -887,7 +867,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -908,17 +888,6 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
         valid_from: VALID_FROM,
         valid_until: VALID_UNTIL,
         status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
-        transparency_proof: InclusionProof {
-            log_id: [LOG_BYTE; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: SthRef {
-                tree_size: 1,
-                root_hash: [0u8; 32],
-                timestamp: NOW_MS,
-                sig: vec![],
-            },
-        },
     };
     let spoof_payload = spoof_tc.encode_payload();
 
@@ -931,10 +900,15 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
     .expect("COSE payload must fit the profile")
     .signature;
     let spoof_link = ChainLink {
-        envelope: HybridEnvelope44 {
-            payload: spoof_payload,
-            signature: spoof_sig,
-        },
+        envelope: content_log::logged(
+            HybridEnvelope44 {
+                payload: spoof_payload,
+                signature: spoof_sig,
+            },
+            CosePurpose::XSiteTrust,
+            &attacker.bytes,
+            log_id(),
+        ),
     };
 
     let verifier = Verifier::new(
@@ -943,7 +917,7 @@ fn rejects_chain_link_envelope_signed_under_unrelated_keys() {
             root_pubkeys: root_a.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -967,7 +941,7 @@ fn rejects_chain_link_outside_temporal_validity() {
     let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let bucket_url = "https://bt.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &site_b,
         caps.clone(),
@@ -979,7 +953,7 @@ fn rejects_chain_link_outside_temporal_validity() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -993,7 +967,7 @@ fn rejects_chain_link_outside_temporal_validity() {
             root_pubkeys: root_a.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -1017,7 +991,7 @@ fn rejects_chain_link_garbage_envelope_payload() {
     let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let bucket_url = "https://ad.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &root_a,
         caps,
@@ -1029,7 +1003,7 @@ fn rejects_chain_link_garbage_envelope_payload() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -1045,10 +1019,15 @@ fn rejects_chain_link_garbage_envelope_payload() {
         &garbage_payload,
     );
     let garbage_link = ChainLink {
-        envelope: HybridEnvelope44 {
-            payload: garbage_payload,
-            signature: sig,
-        },
+        envelope: content_log::logged(
+            HybridEnvelope44 {
+                payload: garbage_payload,
+                signature: sig,
+            },
+            CosePurpose::XSiteTrust,
+            &root_a.bytes,
+            log_id(),
+        ),
     };
 
     let other_root = Party::new(0xFF, "elsewhere.example");
@@ -1058,7 +1037,7 @@ fn rejects_chain_link_garbage_envelope_payload() {
             root_pubkeys: other_root.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -1126,7 +1105,7 @@ fn rejects_chain_too_long() {
     let caps = ScopeSet::from_strings(["mesh.peer"]).unwrap();
     let bucket_url = "https://bx.example/status/0.cbor";
 
-    let (vc, envelope) = build_vc(
+    let (_vc, envelope) = build_vc(
         &subject,
         &site_b,
         caps.clone(),
@@ -1138,7 +1117,7 @@ fn rejects_chain_too_long() {
     let sth_cache = Arc::new(MemorySTHCache::new());
     warm_sth(
         &sth_cache,
-        vc.transparency_proof.sth_ref.root_hash,
+        envelope.receipt.inclusion.checkpoint.root_hash,
         NOW_MS / 1000,
     );
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -1152,7 +1131,7 @@ fn rejects_chain_too_long() {
             root_pubkeys: root_a.bytes.clone(),
         }],
         status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
+        sth_cache.clone() as Arc<dyn STHCache>,
         log_id(),
     );
     let req = Scope::admission("mesh.peer").unwrap();
@@ -1180,7 +1159,7 @@ fn build_capability_delta(
     removed: ScopeSet,
     valid_from: u64,
     valid_until: u64,
-) -> HybridEnvelope44 {
+) -> LoggedEnvelope44 {
     let delta = CapabilityDelta {
         delta_id,
         vc_id_ref,
@@ -1189,17 +1168,6 @@ fn build_capability_delta(
         valid_from,
         valid_until,
         issuer: issuer.did.clone(),
-        transparency_proof: prudent_core::credentials::InclusionProof {
-            log_id: [LOG_BYTE; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: prudent_core::credentials::SthRef {
-                tree_size: 1,
-                root_hash: [0u8; 32],
-                timestamp: NOW_MS,
-                sig: vec![],
-            },
-        },
     };
     let payload = delta.encode_payload();
 
@@ -1211,10 +1179,15 @@ fn build_capability_delta(
     )
     .expect("COSE payload must fit the profile")
     .signature;
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        CosePurpose::CapabilityDelta,
+        &issuer.bytes,
+        log_id(),
+    )
 }
 
 fn build_federation_group(
@@ -1224,7 +1197,7 @@ fn build_federation_group(
     unified: ScopeSet,
     valid_from: u64,
     valid_until: u64,
-) -> HybridEnvelope44 {
+) -> LoggedEnvelope44 {
     let group = FederationGroup {
         group_id,
         member_sites: members.iter().map(|d| (*d).clone()).collect(),
@@ -1232,17 +1205,7 @@ fn build_federation_group(
         valid_from,
         valid_until,
         issuer: admin.did.clone(),
-        transparency_proof: prudent_core::credentials::InclusionProof {
-            log_id: [LOG_BYTE; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: prudent_core::credentials::SthRef {
-                tree_size: 1,
-                root_hash: [0u8; 32],
-                timestamp: NOW_MS,
-                sig: vec![],
-            },
-        },
+        status_list_ref: StatusListRef::new(group_status_url(admin), 7).unwrap(),
     };
     let payload = group.encode_payload();
 
@@ -1254,10 +1217,22 @@ fn build_federation_group(
     )
     .expect("COSE payload must fit the profile")
     .signature;
-    HybridEnvelope44 {
-        payload,
-        signature: sig,
-    }
+    content_log::logged(
+        HybridEnvelope44 {
+            payload,
+            signature: sig,
+        },
+        CosePurpose::FederationGroup,
+        &admin.bytes,
+        log_id(),
+    )
+}
+
+fn group_status_url(admin: &Party) -> String {
+    format!(
+        "https://{}/group-status/0.cbor",
+        admin.did.as_str().strip_prefix("did:web:").unwrap()
+    )
 }
 
 #[test]
@@ -1277,13 +1252,17 @@ fn accepts_capability_delta_pure_add_grants_extra_scope() {
     let req = Scope::admission("audit.read").unwrap();
     let verified = w
         .verifier
-        .verify(VerifierInput {
-            envelope: w.envelope.clone(),
-            chain: vec![],
-            required_capability: req.clone(),
-            now_ms: NOW_MS,
-            active_deltas: vec![delta],
-            federation_groups: vec![],
+        .verify({
+            let mut input = VerifierInput {
+                envelope: w.envelope.clone(),
+                chain: vec![],
+                required_capability: req.clone(),
+                now_ms: NOW_MS,
+                active_deltas: vec![delta],
+                federation_groups: vec![],
+            };
+            content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
+            input
         })
         .expect("delta-augmented verify");
     assert!(verified.effective_capabilities.contains(&req));
@@ -1305,13 +1284,17 @@ fn rejects_capability_delta_removes_required_scope() {
         VALID_UNTIL,
     );
     let req = Scope::admission("mesh.peer").unwrap();
-    let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
-        required_capability: req,
-        now_ms: NOW_MS,
-        active_deltas: vec![delta],
-        federation_groups: vec![],
+    let res = w.verifier.verify({
+        let mut input = VerifierInput {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            required_capability: req,
+            now_ms: NOW_MS,
+            active_deltas: vec![delta],
+            federation_groups: vec![],
+        };
+        content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
+        input
     });
     assert!(matches!(res, Err(VerifierError::CapabilityNotGranted(_))));
 }
@@ -1406,9 +1389,9 @@ fn rejects_capability_delta_tampered_signature() {
         VALID_UNTIL,
     );
     // Flip a byte in the ed25519 sig.
-    let mut ed = delta.signature.ed25519;
+    let mut ed = delta.envelope.signature.ed25519;
     ed[0] ^= 0xFF;
-    delta.signature = HybridSignature44::new(ed, delta.signature.mldsa).unwrap();
+    delta.envelope.signature = HybridSignature44::new(ed, delta.envelope.signature.mldsa).unwrap();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
         envelope: w.envelope.clone(),
@@ -1430,6 +1413,8 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     // add audit.read via a Delta, the group restricts it back out.
     let admin = Party::new(0xF0, "fed-admin.example");
     let mut w = World::happy();
+    w.status
+        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
     // Add `admin` to trusted roots by reconstructing the verifier.
     let trusted = vec![
         TrustedRoot {
@@ -1459,25 +1444,33 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     // Member VC's base caps include both mesh.peer and audit.read.
     // Group intersects to just mesh.peer.
     let req_mesh = Scope::admission("mesh.peer").unwrap();
-    let res_mesh = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
-        required_capability: req_mesh.clone(),
-        now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![group.clone()],
+    let res_mesh = w.verifier.verify({
+        let mut input = VerifierInput {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            required_capability: req_mesh.clone(),
+            now_ms: NOW_MS,
+            active_deltas: vec![],
+            federation_groups: vec![group.clone()],
+        };
+        content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
+        input
     });
     let verified = res_mesh.expect("group accepts mesh.peer");
     assert!(verified.effective_capabilities.contains(&req_mesh));
 
     let req_audit = Scope::admission("audit.read").unwrap();
-    let res_audit = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
-        required_capability: req_audit,
-        now_ms: NOW_MS,
-        active_deltas: vec![],
-        federation_groups: vec![group],
+    let res_audit = w.verifier.verify({
+        let mut input = VerifierInput {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            required_capability: req_audit,
+            now_ms: NOW_MS,
+            active_deltas: vec![],
+            federation_groups: vec![group],
+        };
+        content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
+        input
     });
     assert!(matches!(
         res_audit,
@@ -1486,9 +1479,8 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
 }
 
 #[test]
-fn federation_group_with_untrusted_admin_silently_skipped() {
-    // A group whose admin isn't a trusted root is silently skipped
-    // by `expand_groups` — verify the base scope still applies.
+fn rejects_presented_federation_group_with_untrusted_admin() {
+    // Invalid presented evidence cannot silently disappear from composition.
     let untrusted_admin = Party::new(0xF1, "rogue-admin.example");
     let w = World::happy();
     let group = build_federation_group(
@@ -1500,8 +1492,7 @@ fn federation_group_with_untrusted_admin_silently_skipped() {
         VALID_UNTIL,
     );
     // The verifier was constructed with only `w.issuer` as a
-    // trusted root, so untrusted_admin is unknown. The group should
-    // be skipped — the verifier accepts audit.read from the base.
+    // trusted root, so the group cannot be authenticated.
     let req = Scope::admission("audit.read").unwrap();
     let res = w.verifier.verify(VerifierInput {
         envelope: w.envelope.clone(),
@@ -1511,8 +1502,10 @@ fn federation_group_with_untrusted_admin_silently_skipped() {
         active_deltas: vec![],
         federation_groups: vec![group],
     });
-    let verified = res.expect("untrusted group skipped, base accepts");
-    assert!(verified.effective_capabilities.contains(&req));
+    assert!(
+        matches!(res, Err(VerifierError::FederationGroupUntrusted { group_id })
+        if group_id == [0x70; 16])
+    );
 }
 
 #[test]
@@ -1544,9 +1537,9 @@ fn rejects_federation_group_tampered_signature() {
         VALID_FROM,
         VALID_UNTIL,
     );
-    let mut ed = group.signature.ed25519;
+    let mut ed = group.envelope.signature.ed25519;
     ed[0] ^= 0xFF;
-    group.signature = HybridSignature44::new(ed, group.signature.mldsa).unwrap();
+    group.envelope.signature = HybridSignature44::new(ed, group.envelope.signature.mldsa).unwrap();
 
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
@@ -1577,6 +1570,8 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
     // World has the issuer trusted as a root.
     let admin = Party::new(0xCA, "fed-admin-ceiling.example");
     let mut w = World::happy();
+    w.status
+        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
     w.verifier = Verifier::new(
         vec![
             TrustedRoot {
@@ -1617,13 +1612,17 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
     // (its `added_capabilities` includes it), but the Group ceiling
     // intersects it back out. Result: CapabilityNotGranted.
     let req = Scope::admission("admin.site").unwrap();
-    let res = w.verifier.verify(VerifierInput {
-        envelope: w.envelope.clone(),
-        chain: vec![],
-        required_capability: req,
-        now_ms: NOW_MS,
-        active_deltas: vec![delta],
-        federation_groups: vec![group],
+    let res = w.verifier.verify({
+        let mut input = VerifierInput {
+            envelope: w.envelope.clone(),
+            chain: vec![],
+            required_capability: req,
+            now_ms: NOW_MS,
+            active_deltas: vec![delta],
+            federation_groups: vec![group],
+        };
+        content_log::refresh(&mut input, &w.sth_cache, NOW_MS / 1000);
+        input
     });
     assert!(matches!(res, Err(VerifierError::CapabilityNotGranted(_))));
 }
@@ -1643,7 +1642,7 @@ fn rejects_too_many_presented_deltas() {
         VALID_FROM,
         VALID_UNTIL,
     );
-    let many: Vec<HybridEnvelope44> =
+    let many: Vec<LoggedEnvelope44> =
         std::iter::repeat_n(delta, MAX_PRESENTED_DELTAS + 1).collect();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
@@ -1691,7 +1690,7 @@ fn rejects_too_many_presented_groups() {
         VALID_FROM,
         VALID_UNTIL,
     );
-    let many: Vec<HybridEnvelope44> =
+    let many: Vec<LoggedEnvelope44> =
         std::iter::repeat_n(group, MAX_PRESENTED_GROUPS + 1).collect();
     let req = Scope::admission("mesh.peer").unwrap();
     let res = w.verifier.verify(VerifierInput {
@@ -1709,4 +1708,76 @@ fn rejects_too_many_presented_groups() {
             ..
         })
     ));
+}
+
+/// #66: every replacement is signed by the actual trusted issuer. This checks
+/// audit content binding, independently of outsider signature forgery defenses.
+#[test]
+fn rejects_freshly_signed_changed_claims_with_original_log_receipt() {
+    for change in 0..6 {
+        let mut w = World::happy();
+        let required = Scope::admission("mesh.peer").expect("scope");
+        w.verify(required.clone())
+            .expect("original receipt must be valid");
+        match change {
+            0 => {
+                let replacement = Party::new(0x33, "replacement.example");
+                w.vc.subject_keys = replacement.bytes;
+                w.vc.subject_pubkey_thumbprint = replacement.typed.thumbprint();
+            }
+            1 => w.vc.capabilities = ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+            2 => w.vc.valid_until -= 1,
+            3 => w.vc.status_list_ref.bucket_index += 1,
+            4 => {
+                w.issuer.did = DidUri::new("did:web:issuer-alias.example").expect("alias");
+                w.vc.issuer = w.issuer.did.clone();
+                w.status
+                    .insert(w.bucket_url.clone(), make_bucket(&w.issuer, 128, &[]));
+            }
+            5 => {
+                let replacement = Party::new(0x34, "replacement-kem.example");
+                w.issuer.bytes.x25519 = replacement.bytes.x25519;
+                w.issuer.bytes.mlkem = replacement.bytes.mlkem;
+            }
+            _ => unreachable!(),
+        }
+        if change >= 4 {
+            w.verifier = Verifier::new(
+                vec![TrustedRoot {
+                    site: w.issuer.did.clone(),
+                    root_pubkeys: w.issuer.bytes.clone(),
+                }],
+                w.status.clone(),
+                w.sth_cache.clone(),
+                log_id(),
+            );
+        }
+        w.envelope.envelope = HybridEnvelope44::sign(
+            w.vc.encode_payload(),
+            prudent_core::codec::CosePurpose::MemberVc,
+            &w.issuer.secret.ed25519,
+            &w.issuer.secret.mldsa,
+        )
+        .expect("replacement is legitimately issuer signed");
+        w.envelope
+            .envelope
+            .verify_bytes(
+                CosePurpose::MemberVc,
+                &w.issuer.bytes.ed25519,
+                &w.issuer.bytes.mldsa,
+            )
+            .expect("replacement has both valid issuer signatures");
+        let error = w
+            .verify(required)
+            .expect_err("old receipt cannot bind changed claims/context");
+        assert!(
+            matches!(
+                error,
+                VerifierError::TransparencyBundle(
+                    prudent_core::transparency::BundleError::Commitment(_)
+                )
+            ),
+            "changed claims/context ({change}) must fail content binding: {error:?}"
+        );
+    }
 }

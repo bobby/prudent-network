@@ -1,12 +1,12 @@
 # cargo-audit configuration for Prudent.
-# Existing exceptions mirror deny.toml; rationale lives there.
-# ADR-0089 narrows prior exceptions. Current findings remain errors (#84).
+# Conditional maintenance allowances mirror deny.toml; no vulnerability allowance.
+# ADR-0094: maintenance-only scopes require the unfiltered audit/graph gate.
+# See security/advisory-scopes.toml for exact versions, checksums, owner and expiry.
 
 [advisories]
 ignore = [
-    "RUSTSEC-2025-0141",  # bincode in the simulation stack
-    # Existing archival-status exceptions only; newer findings remain errors.
-    "RUSTSEC-2026-0161",  # pqcrypto-mlkem
-    "RUSTSEC-2026-0162",  # pqcrypto-traits
-    "RUSTSEC-2026-0166",  # pqcrypto-mldsa
+    "RUSTSEC-2025-0141",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2026-0173",
 ]

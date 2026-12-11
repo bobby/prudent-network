@@ -7,21 +7,21 @@
 ;;;   1. Verify `signer_credential` (a MemberVC envelope) via the
 ;;;      admission `Verifier::verify` 8-step pipeline with
 ;;;      required_capability = "mesh.bootstrap".
-;;;   2. Verify `envelope.signature` over
-;;;      bootstrap_list_signing_input(envelope.payload) against the
-;;;      signer's pubkeys.
+;;;   2. Verify RFC COSE signatures with the expected BootstrapList
+;;;      purpose/context against the admitted signer's pubkeys.
 ;;;   3. Decode the inner BootstrapList from envelope.payload.
 ;;;   4. Check valid_from <= now_ms < valid_until.
 ;;;   5. Check network_gid matches the consumer's expected GID.
 ;;;
-;;; The L25 signing input is:
-;;;   b"prudent-bootstrap-list-v1\0" || len_be(payload) || payload
-;;; where `payload` is the canonical-dCBOR encoding of the inner
-;;; BootstrapList (per bootstrap-list.cddl).
+;;; COSE follows RFC 9052 with CosePurpose::BootstrapList external AAD.
+;;; Credential/chain/group bytes are detached logged bundles (ADR-0091/0097).
+;;; Aggregate body cap: 524288 bytes, enforced before allocation/parsing.
+;;; No legacy shape without the required federation_groups field is accepted.
 
 signed-bootstrap-list = {
-    "v"                 : uint,           ; format version (currently 1)
-    "envelope"          : bytes,          ; encoded HybridEnvelope44 over BootstrapList
-    "signer_credential" : bytes,          ; encoded HybridEnvelope44 (MemberVC)
-    "chain"             : [0*8 bytes],    ; X-Site TC envelopes (MAX 8 per L7)
+    "v"                 : 1,
+    "envelope"          : bytes .size (0..69632), ; BootstrapList payload <=64 KiB plus COSE overhead
+    "signer_credential" : bytes .size (0..65536), ; LoggedEnvelope44 (MemberVC)
+    "chain"             : [0*8 bytes .size (0..65536)],
+    "federation_groups" : [0*32 bytes .size (0..65536)]
 }

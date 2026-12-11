@@ -11,11 +11,9 @@ use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
 
-use super::member_vc::decode_inclusion_proof;
 use super::{
     extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
-    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, InclusionProof,
-    MAX_DID_URI_LEN,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -40,8 +38,6 @@ pub struct CapabilityDelta {
     pub valid_until: u64,
     /// Issuing Site's DID.
     pub issuer: DidUri,
-    /// Rekor v2 inclusion proof.
-    pub transparency_proof: InclusionProof,
 }
 
 impl CapabilityDelta {
@@ -72,9 +68,8 @@ impl CapabilityDelta {
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
-        let transparency_proof = decode_inclusion_proof(&map)?;
 
-        Ok(Self {
+        let claim = Self {
             delta_id,
             vc_id_ref,
             added_capabilities,
@@ -82,8 +77,14 @@ impl CapabilityDelta {
             valid_from,
             valid_until,
             issuer,
-            transparency_proof,
-        })
+        };
+        if claim.encode_payload() != payload {
+            return Err(CredentialError::WrongField {
+                field: "credential",
+                reason: "unexpected fields or noncanonical claim shape",
+            });
+        }
+        Ok(claim)
     }
 
     fn to_map(&self) -> Map {
@@ -102,28 +103,6 @@ impl CapabilityDelta {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
         map.insert("issuer", self.issuer.as_str().to_string());
-
-        let mut tp_map = Map::new();
-        insert_bytes(&mut tp_map, "log_id", &self.transparency_proof.log_id);
-        tp_map.insert("log_index", self.transparency_proof.log_index);
-        let path_bytes: Vec<dcbor::ByteString> = self
-            .transparency_proof
-            .merkle_path
-            .iter()
-            .map(|h| dcbor::ByteString::from(h.as_slice()))
-            .collect();
-        tp_map.insert("merkle_path", path_bytes);
-        let mut sth_map = Map::new();
-        sth_map.insert("tree_size", self.transparency_proof.sth_ref.tree_size);
-        insert_bytes(
-            &mut sth_map,
-            "root_hash",
-            &self.transparency_proof.sth_ref.root_hash,
-        );
-        sth_map.insert("timestamp", self.transparency_proof.sth_ref.timestamp);
-        insert_bytes(&mut sth_map, "sig", &self.transparency_proof.sth_ref.sig);
-        tp_map.insert("sth_ref", sth_map);
-        map.insert("transparency_proof", tp_map);
 
         map
     }
@@ -187,7 +166,6 @@ pub fn apply_deltas(base: &ScopeSet, deltas: &[CapabilityDelta]) -> ScopeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::SthRef;
 
     fn sample_delta() -> CapabilityDelta {
         CapabilityDelta {
@@ -198,17 +176,6 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 30 * 24 * 60 * 60 * 1000,
             issuer: DidUri::new("did:web:site.example").unwrap(),
-            transparency_proof: InclusionProof {
-                log_id: [0x11; 32],
-                log_index: 100,
-                merkle_path: vec![[0x22; 32]],
-                sth_ref: SthRef {
-                    tree_size: 500,
-                    root_hash: [0x33; 32],
-                    timestamp: 1_700_000_100_000,
-                    sig: vec![0x44; 64],
-                },
-            },
         }
     }
 

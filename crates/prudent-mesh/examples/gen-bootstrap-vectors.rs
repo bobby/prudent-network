@@ -59,6 +59,7 @@ fn main() {
         &signer_secrets,
         fixture_signer_credential(),
         vec![],
+        vec![],
     )
     .expect("sign ok");
 

@@ -26,8 +26,8 @@ use std::path::Path;
 use prudent_core::capability::ScopeSet;
 
 use prudent_core::credentials::{
-    CapabilityDelta, DidUri, FederationGroup, InclusionProof, MemberVC, OfflineCredentialOffer,
-    Rac, StatusListRef, SthRef, XSiteTC,
+    CapabilityDelta, DidUri, FederationGroup, MemberVC, OfflineCredentialOffer, Rac, StatusListRef,
+    XSiteTC,
 };
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
@@ -119,8 +119,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer"],
         "https://site-a.example/status/0.cbor",
         42,
-        100,
-        &[[0xAA; 32], [0xBB; 32]],
     );
     // 002 — multi-scope, mid-cycle issuance.
     write_member_vc(
@@ -134,8 +132,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer", "admission.member", "transparency.audit"],
         "https://site-a.example/status/1.cbor",
         7,
-        4096,
-        &[[0xCC; 32]],
     );
     // 003 — second issuer Site, empty scope set (verifier admits no
     // capabilities until a delta widens them).
@@ -150,8 +146,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &[],
         "https://site-b.example/status/0.cbor",
         0,
-        1,
-        &[],
     );
     // 004 — long merkle path (8 entries) — covers L7 cap exercise.
     write_member_vc(
@@ -165,11 +159,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer"],
         "https://site-b.example/status/0.cbor",
         12345,
-        65536,
-        &[
-            [0x10; 32], [0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32], [0x16; 32],
-            [0x17; 32],
-        ],
     );
     // 005 — third issuer, single scope, mid-window.
     write_member_vc(
@@ -183,8 +172,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["admission.member"],
         "https://site-c.example/status/0.cbor",
         99,
-        500,
-        &[[0xDD; 32], [0xEE; 32], [0xFF; 32]],
     );
     // 006 — typical with high bucket_index (exercises u32 encoding).
     write_member_vc(
@@ -198,8 +185,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer"],
         "https://site-a.example/status/15.cbor",
         131_071,
-        9000,
-        &[[0x77; 32]],
     );
     // 007 — six scopes (mid-range population).
     write_member_vc(
@@ -220,8 +205,6 @@ fn write_positive_member_vcs(dir: &Path) {
         ],
         "https://site-a.example/status/0.cbor",
         88,
-        2500,
-        &[[0x88; 32], [0x99; 32]],
     );
     // 008 — short validity (24h re-affirmation window).
     write_member_vc(
@@ -235,8 +218,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer"],
         "https://site-b.example/status/0.cbor",
         15,
-        2,
-        &[],
     );
     // 009 — issued late in epoch — exercises full u64 timestamp encoding.
     write_member_vc(
@@ -250,8 +231,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["mesh.peer", "mesh.bootstrap"],
         "https://site-c.example/status/2.cbor",
         4096,
-        77777,
-        &[[0xAB; 32]],
     );
     // 010 — Site C, max-len DID-shaped URL (still well under the
     // MAX_DID_URI_LEN cap, but a longer-than-default URL exercise).
@@ -266,8 +245,6 @@ fn write_positive_member_vcs(dir: &Path) {
         &["transparency.audit"],
         "https://site-c.example.org/admission/status-list/bucket-0.cbor",
         500,
-        1024,
-        &[[0xBE; 32], [0xEF; 32]],
     );
 }
 
@@ -283,8 +260,6 @@ fn write_member_vc(
     scopes: &[&str],
     bucket_url: &str,
     bucket_index: u32,
-    log_index: u64,
-    merkle_path: &[[u8; 32]],
 ) {
     let (subj_ks, _subj_sks) = derive_keyset_from_seed(subject_seed);
     let subject_keys: KeySetBytes = (&subj_ks).into();
@@ -298,7 +273,6 @@ fn write_member_vc(
         valid_from,
         valid_until,
         status_list_ref: StatusListRef::new(bucket_url, bucket_index).unwrap(),
-        transparency_proof: locked_inclusion_proof(log_index, merkle_path, valid_from),
     };
     let payload = vc.encode_payload();
 
@@ -407,11 +381,6 @@ fn write_positive_x_site_tcs(dir: &Path) {
                 i as u32,
             )
             .unwrap(),
-            transparency_proof: locked_inclusion_proof(
-                1000 + (i as u64),
-                &[[0xA0 + (i as u8); 32]],
-                valid_from,
-            ),
         };
         let payload = tc.encode_payload();
 
@@ -490,11 +459,11 @@ fn write_positive_federation_groups(dir: &Path) {
             valid_from: *valid_from,
             valid_until: *valid_from + ONE_YEAR_MS,
             issuer: admin_a.clone(),
-            transparency_proof: locked_inclusion_proof(
-                2000 + i as u64,
-                &[[0xB0 + i as u8; 32]],
-                *valid_from,
-            ),
+            status_list_ref: StatusListRef::new(
+                "https://admin-a.example/group-status/0.cbor",
+                i as u32,
+            )
+            .unwrap(),
         };
         let payload = group.encode_payload();
 
@@ -562,11 +531,6 @@ fn write_positive_capability_deltas(dir: &Path) {
             valid_from,
             valid_until: valid_from + 30 * ONE_DAY_MS,
             issuer: issuer_a.clone(),
-            transparency_proof: locked_inclusion_proof(
-                3000 + i as u64,
-                &[[0xC0 + i as u8; 32]],
-                valid_from,
-            ),
         };
         let payload = delta.encode_payload();
 
@@ -638,7 +602,6 @@ fn write_positive_offline_offers(dir: &Path) {
             valid_until: T0 + ONE_YEAR_MS,
             status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 42)
                 .unwrap(),
-            transparency_proof: locked_inclusion_proof(100, &[[0xAA; 32], [0xBB; 32]], T0),
         };
         let payload = vc.encode_payload();
 
@@ -784,7 +747,6 @@ fn write_negative_x_site_tcs(dir: &Path) {
         valid_from: T0,
         valid_until: T0 + 2 * ONE_YEAR_MS,
         status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0).unwrap(),
-        transparency_proof: locked_inclusion_proof(9999, &[[0x9F; 32]], T0),
     };
     let payload = tc.encode_payload();
 
@@ -853,7 +815,8 @@ fn write_negative_federation_groups(dir: &Path) {
         valid_from: T0 - 2 * ONE_YEAR_MS,
         valid_until: T0 - 1,
         issuer: admin,
-        transparency_proof: locked_inclusion_proof(9_998, &[[0x88; 32]], T0 - 2 * ONE_YEAR_MS),
+        status_list_ref: StatusListRef::new("https://admin-a.example/group-status/0.cbor", 7)
+            .unwrap(),
     };
     let payload = group.encode_payload();
 
@@ -868,6 +831,35 @@ fn write_negative_federation_groups(dir: &Path) {
     let env = group.encode_to_envelope(sig);
     let bytes = env.encode().expect("federation-group expired encode");
     write_bytes(dir, "expired-temporal-fg-001.cbor", &bytes);
+
+    // ADR-0096 — a correctly signed legacy claim without a status reference
+    // is structurally inadmissible. No decoder compatibility path is retained.
+    let value = prudent_core::codec::cbor::decode_with_limit(&payload, 64 * 1024).unwrap();
+    let dcbor::CBORCase::Map(map) = value.as_case() else {
+        unreachable!()
+    };
+    let mut legacy = dcbor::Map::new();
+    for (key, value) in map.iter() {
+        if !matches!(key.as_case(), dcbor::CBORCase::Text(s) if s == "status_list_ref") {
+            legacy.insert(key.clone(), value.clone());
+        }
+    }
+    legacy.insert("valid_from", T0);
+    legacy.insert("valid_until", T0 + ONE_YEAR_MS);
+    let payload: dcbor::CBOR = legacy.into();
+    let (_, legacy_signer) = derive_keyset_from_seed(SEED_ISSUER_A);
+    let env = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_cbor_data(),
+        prudent_core::codec::CosePurpose::FederationGroup,
+        &legacy_signer.ed25519,
+        &legacy_signer.mldsa,
+    )
+    .unwrap();
+    write_bytes(
+        dir,
+        "missing-status-ref-fg-001.cbor",
+        &env.encode().unwrap(),
+    );
 }
 
 // --- helpers -------------------------------------------------------------
@@ -877,29 +869,6 @@ fn vc_id_from_seed(seed: [u8; 32]) -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&seed[..16]);
     out
-}
-
-/// Build a locked InclusionProof. The merkle path and STH are
-/// deterministic functions of the supplied inputs; the verifier
-/// validates the proof structurally (L7 size caps) but cryptographic
-/// SHA-256 verification is the transparency module's job — at
-/// vector-generation time we record whatever bytes the spec accepts.
-fn locked_inclusion_proof(
-    log_index: u64,
-    merkle_path: &[[u8; 32]],
-    sth_timestamp: u64,
-) -> InclusionProof {
-    InclusionProof {
-        log_id: [0x55; 32],
-        log_index,
-        merkle_path: merkle_path.to_vec(),
-        sth_ref: SthRef {
-            tree_size: log_index + 1,
-            root_hash: [0x66; 32],
-            timestamp: sth_timestamp,
-            sig: vec![0x77; 64],
-        },
-    }
 }
 
 /// Baseline VC reused by the negative-vector mutators.
@@ -915,7 +884,6 @@ fn canonical_baseline_vc(issuer: &DidUri, subj_seed: [u8; 32]) -> MemberVC {
         valid_from: T0,
         valid_until: T0 + ONE_YEAR_MS,
         status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 1).unwrap(),
-        transparency_proof: locked_inclusion_proof(1, &[[0xA1; 32]], T0),
     }
 }
 

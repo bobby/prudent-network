@@ -10,6 +10,12 @@ use thiserror::Error;
 /// Top-level error returned by [`super::OID4VCIIssuer`] methods.
 #[derive(Debug, Error)]
 pub enum OID4VCIError {
+    #[error("token/code input exceeds the bounded request profile")]
+    TokenInputTooLarge,
+    #[error("content-bound logging failed: {0}")]
+    ContentLog(#[from] crate::transparency::ContentLogError),
+    #[error("logged credential encoding failed: {0}")]
+    Bundle(#[from] prudent_core::transparency::BundleError),
     #[error("proof input has {actual} bytes, limit {limit}")]
     ProofInputTooLarge { actual: usize, limit: usize },
     // --- Generic --------------------------------------------------
@@ -130,10 +136,8 @@ pub enum OID4VCIError {
     EnvelopeEncode(#[from] EnvelopeError),
 
     // --- Rekor submission ------------------------------------------
-    /// The injected [`super::RekorSubmitter`] failed. Stringified to
-    /// keep the trait surface pluggable.
-    #[error("Rekor submission failed: {0}")]
-    Rekor(String),
+    #[error("pending issuance state missing")]
+    PendingIssuanceMissing,
 }
 
 impl OID4VCIError {
@@ -144,6 +148,7 @@ impl OID4VCIError {
     pub fn as_oauth_code(&self) -> &'static str {
         use OID4VCIError::*;
         match self {
+            TokenInputTooLarge => "invalid_request",
             // Token-endpoint failures.
             UnsupportedGrant(_) => "unsupported_grant_type",
             PreAuthCodeNotFound | PreAuthCodeExpired => "invalid_grant",
@@ -159,9 +164,13 @@ impl OID4VCIError {
             | ProofSignatureFailed => "invalid_proof",
             SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
             // Server-side issuance failures — not the client's fault.
-            HybridSig(_) | CredentialBuild(_) | EnvelopeEncode(_) | Rekor(_) | Json(_) => {
-                "server_error"
-            }
+            ContentLog(_)
+            | Bundle(_)
+            | HybridSig(_)
+            | CredentialBuild(_)
+            | EnvelopeEncode(_)
+            | PendingIssuanceMissing
+            | Json(_) => "server_error",
         }
     }
 }

@@ -7,6 +7,8 @@ use thiserror::Error;
 pub enum FederationGroupIssueError {
     #[error("COSE signing rejected: {0}")]
     Cose(#[from] prudent_core::codec::cose::EnvelopeError),
+    #[error("invalid group status reference: {0}")]
+    InvalidStatusReference(#[from] prudent_core::credentials::CredentialError),
     /// `valid_until <= valid_from`. A zero-or-negative validity window
     /// is meaningless; refuse pre-sign so the issuer never emits a
     /// credential the verifier would reject on temporal grounds.

@@ -1,0 +1,13 @@
+; ADR-0097: post-handshake admission evidence over the existing QUIC stream.
+; Aggregate body cap: 524288 bytes, checked before allocation/parsing.
+; All entries are detached LoggedEnvelope44 bundles; nested credential
+; authentication and purpose/status/receipt checks belong to Verifier::verify.
+; No legacy map or unverified RAC field is accepted.
+
+admission-entry = bstr .size (0..65536)
+vc-presentation = {
+  0 => 1,                         ; protocol profile version
+  1 => admission-entry,           ; member VC bundle
+  2 => [0*32 admission-entry],     ; ordered X-Site TC path
+  3 => [0*32 admission-entry]      ; applicable Federation Group bundles
+}

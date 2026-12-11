@@ -35,20 +35,18 @@
 //!
 //! # What this walker does NOT do
 //!
-//! - **No transparency-proof verification on each TC.** Each TC
-//!   embeds an `InclusionProof`; verifying them is the caller's job
-//!   via the transparency client. Reason: the chain walker is sync /
-//!   deterministic; the inclusion-proof verifier needs the Rekor
-//!   client + cache, which are owned at the verifier-engine layer.
-//! - **No status-list check on each TC.** Same rationale —
-//!   `StatusBucketProvider` is at the engine layer.
+//! - **No admission decision.** Use [`super::Verifier::verify`] for
+//!   authorization. Its deterministic engine MUST check every TC's own
+//!   revocation status and issuer binding (ADR-0095), plus its detached
+//!   content-bound receipt against a fresh checkpoint (ADR-0091).
+//!   A successful signature-only walk cannot replace those checks.
 //! - **No chain discovery.** The caller presents the chain;
 //!   discovery (walking did:web service entries) is Phase 1B.
 
 use prudent_core::capability::ScopeSet;
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, XSiteTC};
 use prudent_core::identity::KeySetBytes;
+use prudent_core::transparency::LoggedEnvelope44;
 
 use super::error::VerifierError;
 
@@ -81,12 +79,12 @@ pub struct TrustedRoot {
 /// signed bytes is the only correct discipline.
 #[derive(Clone, Debug)]
 pub struct ChainLink {
-    pub envelope: HybridEnvelope44,
+    pub envelope: LoggedEnvelope44,
 }
 
 impl ChainLink {
     /// Convenience: construct a link from an envelope.
-    pub fn new(envelope: HybridEnvelope44) -> Self {
+    pub fn new(envelope: LoggedEnvelope44) -> Self {
         Self { envelope }
     }
 }
@@ -96,6 +94,11 @@ impl ChainLink {
 /// the engine then authenticates the credential's issuer against).
 #[derive(Clone, Debug)]
 pub struct ChainOutcome {
+    /// Configured trusted root anchoring this particular path.
+    pub anchor: DidUri,
+    /// Authenticated Site path, including anchor and final subject. At most
+    /// MAX_CHAIN_HOPS + 1 entries; used for explicit group authorization.
+    pub path_sites: Vec<DidUri>,
     /// Effective recognised capabilities at the chain tail. Because
     /// of the subset-at-every-hop invariant, this equals the last
     /// hop's `recognised_capabilities`.
@@ -115,6 +118,9 @@ pub struct ChainOutcome {
 /// signed envelope payload — the walker does not trust any
 /// caller-supplied typed representation of a TC. See the binding-
 /// discipline note in the module docstring.
+///
+/// This result is not an admission authorization: use [`super::Verifier::verify`]
+/// to enforce per-link status and transparency as well.
 pub fn walk_chain(
     chain: &[ChainLink],
     trusted_roots: &[TrustedRoot],
@@ -146,6 +152,8 @@ pub fn walk_chain(
     let mut prior_subject_pubkeys: KeySetBytes = root.root_pubkeys.clone();
     let mut prior_tc: Option<XSiteTC> = None;
     let mut tail_tc: Option<XSiteTC> = None;
+    let mut path_sites = Vec::with_capacity(chain.len() + 1);
+    path_sites.push(root.site.clone());
 
     for (idx, link) in chain.iter().enumerate() {
         // Re-decode each hop from the signed envelope. (At idx==0
@@ -170,7 +178,7 @@ pub fn walk_chain(
         // Use the strict RFC COSE signing/verification API with the operation-selected
         // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
-        (link.envelope)
+        (link.envelope.envelope)
             .verify_bytes(
                 prudent_core::codec::CosePurpose::XSiteTrust,
                 &prior_subject_pubkeys.ed25519,
@@ -192,12 +200,15 @@ pub fn walk_chain(
         // Carry forward this hop's subject_root_pubkeys as the
         // signing authority for the next hop.
         prior_subject_pubkeys = tc.subject_root_pubkeys.clone();
+        path_sites.push(tc.subject.clone());
         prior_tc = Some(tc.clone());
         tail_tc = Some(tc);
     }
 
     let tail = tail_tc.expect("chain non-empty guard above");
     Ok(ChainOutcome {
+        anchor: root.site.clone(),
+        path_sites,
         effective_capabilities: tail.recognised_capabilities,
         issuer_root_pubkeys: tail.subject_root_pubkeys,
         issuer: tail.subject,
@@ -208,31 +219,20 @@ pub fn walk_chain(
 /// the underlying credential decode error in a hop-tagged
 /// [`VerifierError::ChainDecode`] for L11 visibility.
 fn decode_link(link: &ChainLink, hop: usize) -> Result<XSiteTC, VerifierError> {
-    XSiteTC::decode_from_envelope(&link.envelope)
+    XSiteTC::decode_from_envelope(&link.envelope.envelope)
         .map_err(|source| VerifierError::ChainDecode { hop, source })
 }
 
 #[cfg(test)]
+use crate::content_test;
+#[cfg(test)]
 mod tests {
     use super::*;
     use prudent_core::capability::ScopeSet;
-    use prudent_core::credentials::{InclusionProof, StatusListRef, SthRef};
+    use prudent_core::codec::cose::HybridEnvelope44;
+    use prudent_core::credentials::StatusListRef;
     use prudent_core::crypto::hybrid::sign_hybrid_44;
     use prudent_core::identity::{derive_keyset_from_seed, KeySetTyped, SecretKeyBundle};
-
-    fn sample_proof() -> InclusionProof {
-        InclusionProof {
-            log_id: [0u8; 32],
-            log_index: 0,
-            merkle_path: vec![],
-            sth_ref: SthRef {
-                tree_size: 1,
-                root_hash: [0u8; 32],
-                timestamp: 1_700_000_000_000,
-                sig: vec![],
-            },
-        }
-    }
 
     fn build_link(
         issuer: &str,
@@ -251,7 +251,6 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until,
             status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
-            transparency_proof: sample_proof(),
         };
         let payload = tc.encode_payload();
 
@@ -267,7 +266,17 @@ mod tests {
             payload,
             signature: sig,
         };
-        (ChainLink { envelope }, tc)
+        (
+            ChainLink {
+                envelope: content_test::logged(
+                    envelope,
+                    prudent_core::codec::CosePurpose::XSiteTrust,
+                    &KeySetBytes::from(&signer.public_keys()),
+                    crate::transparency::LogId([0; 32]),
+                ),
+            },
+            tc,
+        )
     }
 
     fn site(seed: u8) -> (DidUri, KeySetTyped, SecretKeyBundle, KeySetBytes) {
@@ -535,7 +544,14 @@ mod tests {
             signature: sig,
         };
         let err = walk_chain(
-            &[ChainLink { envelope }],
+            &[ChainLink {
+                envelope: content_test::logged(
+                    envelope,
+                    prudent_core::codec::CosePurpose::XSiteTrust,
+                    &keys_a,
+                    crate::transparency::LogId([0; 32]),
+                ),
+            }],
             &[trusted_root(&did_a, &keys_a)],
             1_700_500_000_000,
         )

@@ -20,7 +20,7 @@
 //!    operator calls
 //!    [`crate::routing::runner::TreeRunner::exit_disaster_mode_with_batch`],
 //!    passing the signed envelope. The runner calls
-//!    `BatchSubmitter::submit(envelope)`, bumps
+//!    `ContentLogSubmitter::submit(envelope)`, bumps
 //!    `retroactive_ingestions_completed`, and resets `disaster_mode_active`.
 //!
 //! # Lessons applied
@@ -34,7 +34,7 @@
 //!   rather than iterated to exhaustion.
 //! - **L11**: `enter_disaster_mode` / `exit_disaster_mode` each bump a
 //!   discriminated metric; re-entry is rejected (not silently re-stamped);
-//!   `BatchSubmitter::submit` errors bump
+//!   `ContentLogSubmitter::submit` errors bump
 //!   `retroactive_ingestion_failures_total` (not just the absence of a
 //!   success increment).
 //! - **L26**: `now_ms` is always caller-supplied; no `SystemTime::now()`.
@@ -46,7 +46,7 @@ use prudent_core::status_list::StatusListBucket;
 use thiserror::Error;
 
 #[cfg(feature = "admission-trust")]
-use prudent_admission::disaster::BatchSubmitter;
+use prudent_admission::transparency::ContentLogSubmitter;
 #[cfg(feature = "admission-trust")]
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 #[cfg(feature = "admission-trust")]
@@ -91,7 +91,7 @@ pub enum DisasterModeError {
     /// `enter_disaster_mode*` was called while the runner is already in
     /// disaster mode. The caller must `exit_disaster_mode*` first; the
     /// runner refuses to silently overwrite `entered_at_ms` or the stored
-    /// `BatchSubmitter`.
+    /// `ContentLogSubmitter`.
     #[error(
         "already in disaster mode (entered at {entered_at_ms} ms); exit first before re-entering"
     )]
@@ -137,7 +137,7 @@ pub struct CachedStatusBucket {
 /// verifiable during the partition.
 #[derive(Clone, Debug)]
 pub struct CachedRekorSth {
-    /// 32-byte SHA-256 of the pinned Rekor log's public key.
+    /// Full 32-byte C2SP checkpoint-key ID from validated verifier configuration.
     pub log_id: [u8; 32],
     /// Number of leaves in the log at snapshot time.
     pub tree_size: u64,
@@ -268,5 +268,5 @@ pub struct DisasterModeConfig {
     /// and called on `exit_disaster_mode_with_batch`. `None` means no
     /// retroactive submission (e.g., production deployments that handle it
     /// outside the mesh runner).
-    pub batch_submitter: Option<Arc<dyn BatchSubmitter>>,
+    pub batch_submitter: Option<Arc<dyn ContentLogSubmitter>>,
 }

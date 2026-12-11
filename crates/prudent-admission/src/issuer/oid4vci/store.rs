@@ -5,9 +5,10 @@
 //! - [`AccessTokenStore`] — bearer access tokens with c_nonce
 //!   (5-min TTL, single-use). Keyed by the opaque token string.
 //!
-//! Production deployments back these with Redis / RocksDB for
-//! daemon-style availability. The in-memory impls are good enough
-//! for tests + single-Site deployments.
+//! The provided stores are in-process implementations. A durable or
+//! multi-process deployment needs atomic reservations and encrypted persistence
+//! of pending signed artifacts/openings; implementing a token map alone does not
+//! provide that contract. Production persistence remains an explicit gate.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,34 @@ use std::sync::{Arc, Mutex};
 use prudent_core::capability::ScopeSet;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::PubkeyThumbprint;
+
+/// Opaque lookup keys keep raw bearer values out of map keys. Equality of
+/// stored and presented secret-derived values is fixed-length constant time.
+#[derive(Clone)]
+struct TokenLookupKey([u8; 32]);
+impl std::hash::Hash for TokenLookupKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write(&self.0);
+    }
+}
+impl PartialEq for TokenLookupKey {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq as _;
+        bool::from(self.0.ct_eq(&other.0))
+    }
+}
+impl Eq for TokenLookupKey {}
+impl TokenLookupKey {
+    fn new(value: &str) -> Self {
+        use sha2::{Digest as _, Sha256};
+        Self(Sha256::digest(value.as_bytes()).into())
+    }
+}
+impl std::fmt::Debug for TokenLookupKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TokenLookupKey([REDACTED])")
+    }
+}
 
 /// One pre-authorized-code entry — the issuer creates this when
 /// generating a `CredentialOffer` and looks it up at the /token
@@ -49,6 +78,8 @@ pub struct PreAuthCodeEntry {
 pub trait PreAuthCodeStore: Send + Sync {
     /// Insert a fresh code.
     fn insert(&self, code: String, entry: PreAuthCodeEntry);
+    /// Non-consuming lookup used to validate before redemption.
+    fn get(&self, code: &str) -> Option<PreAuthCodeEntry>;
     /// Atomically lookup + remove. `None` on miss / replay.
     fn take(&self, code: &str) -> Option<PreAuthCodeEntry>;
     /// Evict entries past their TTL. Optional periodic call.
@@ -64,7 +95,7 @@ pub trait PreAuthCodeStore: Send + Sync {
 /// `HashMap`-backed [`PreAuthCodeStore`].
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryPreAuthCodeStore {
-    inner: Arc<Mutex<HashMap<String, PreAuthCodeEntry>>>,
+    inner: Arc<Mutex<HashMap<TokenLookupKey, PreAuthCodeEntry>>>,
 }
 
 impl InMemoryPreAuthCodeStore {
@@ -75,18 +106,25 @@ impl InMemoryPreAuthCodeStore {
 }
 
 impl PreAuthCodeStore for InMemoryPreAuthCodeStore {
+    fn get(&self, code: &str) -> Option<PreAuthCodeEntry> {
+        self.inner
+            .lock()
+            .expect("pre-auth store mutex poisoned")
+            .get(&TokenLookupKey::new(code))
+            .cloned()
+    }
     fn insert(&self, code: String, entry: PreAuthCodeEntry) {
         self.inner
             .lock()
             .expect("pre-auth code store mutex poisoned")
-            .insert(code, entry);
+            .insert(TokenLookupKey::new(&code), entry);
     }
 
     fn take(&self, code: &str) -> Option<PreAuthCodeEntry> {
         self.inner
             .lock()
             .expect("pre-auth code store mutex poisoned")
-            .remove(code)
+            .remove(&TokenLookupKey::new(code))
     }
 
     fn evict_expired(&self, now_ms: u64) {
@@ -108,6 +146,9 @@ impl PreAuthCodeStore for InMemoryPreAuthCodeStore {
 /// looks it up at /credential.
 #[derive(Clone, Debug)]
 pub struct AccessTokenEntry {
+    /// Shared retry state; get() MUST preserve this Arc, including across clones.
+    /// A multi-process store must provide equivalent atomic reservation semantics.
+    pub(crate) pending: Arc<tokio::sync::Mutex<Option<super::issuer::PreparedCredential>>>,
     /// `c_nonce` the wallet signs at /credential.
     pub c_nonce: String,
     /// `now_ms + 5 min` from token issuance.
@@ -147,7 +188,7 @@ pub trait AccessTokenStore: Send + Sync {
 /// `HashMap`-backed [`AccessTokenStore`].
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryAccessTokenStore {
-    inner: Arc<Mutex<HashMap<String, AccessTokenEntry>>>,
+    inner: Arc<Mutex<HashMap<TokenLookupKey, AccessTokenEntry>>>,
 }
 
 impl InMemoryAccessTokenStore {
@@ -162,14 +203,14 @@ impl AccessTokenStore for InMemoryAccessTokenStore {
         self.inner
             .lock()
             .expect("access token store mutex poisoned")
-            .insert(token, entry);
+            .insert(TokenLookupKey::new(&token), entry);
     }
 
     fn get(&self, token: &str) -> Option<AccessTokenEntry> {
         self.inner
             .lock()
             .expect("access token store mutex poisoned")
-            .get(token)
+            .get(&TokenLookupKey::new(token))
             .cloned()
     }
 
@@ -177,7 +218,7 @@ impl AccessTokenStore for InMemoryAccessTokenStore {
         self.inner
             .lock()
             .expect("access token store mutex poisoned")
-            .remove(token)
+            .remove(&TokenLookupKey::new(token))
     }
 
     fn evict_expired(&self, now_ms: u64) {

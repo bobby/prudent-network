@@ -14,8 +14,7 @@ path = "src/lib.rs"
 [features]
 default = ["crypto", "std"]
 # `std` re-enables std-requiring features on the wire-format codec
-# deps (dcbor, coset) and on the std-bearing classical crypto deps
-# (ed25519-dalek). Default-on so downstream consumers ergonomically get
+# deps (dcbor, coset). Dalek 3 is alloc/core compatible. Default-on so consumers get
 # the std flavour. Embedded targets (LoRa gateways via MeshCore per
 # CLAUDE.md "What Prudent does not do") use `--no-default-features
 # --features crypto` to skip std without losing the four-keygen
@@ -23,7 +22,7 @@ default = ["crypto", "std"]
 std = [
     "dcbor/std",
     "coset/std",
-    "ed25519-dalek?/std",
+    "base64?/std",
     "rand_core?/std",
     "rand_chacha?/std",
     "thiserror/std",
@@ -42,6 +41,8 @@ crypto = [
     "dep:ml-kem",
     "dep:rand_chacha",
     "dep:rand_core",
+    "dep:base64",
+    "dep:subtle",
 ]
 
 [dependencies]
@@ -79,14 +80,13 @@ coset     = { workspace = true }
 flate2    = { workspace = true, optional = true }
 
 # Keygen + signing/verify surface gated behind the `crypto` feature.
-# Note (ADR-0002 §8 amendment + DEPENDENCIES.md §4): the four crypto crates
-# split across `rand_core 0.6` (ed25519-dalek + x25519-dalek) and
-# `rand_core 0.10` (ml-dsa + ml-kem). `rand_core` is deliberately NOT in
-# `[workspace.dependencies]`; each crate pins what its transitive deps need.
-# We side-step the split by feeding raw 32-byte / 64-byte seeds into each
-# component's seed constructor, drawing the seed bytes from a single
-# rand_chacha 0.3 / rand_core 0.6 ChaCha20Rng.
+# The deterministic seed expander stays on rand_chacha 0.3 / rand_core 0.6
+# to preserve the L15 byte stream. Algorithms receive explicit seed bytes and
+# do not borrow that RNG trait surface. Other consumers use the workspace RNG.
 ed25519-dalek = { workspace = true, optional = true }
+# Private content-bound Rekor anchors (ADR-0091); alloc-only in the embedded lane.
+base64       = { workspace = true, optional = true }
+subtle       = { workspace = true, optional = true }
 ml-dsa        = { workspace = true, optional = true }
 x25519-dalek  = { workspace = true, optional = true }
 ml-kem        = { workspace = true, optional = true }
@@ -95,6 +95,8 @@ rand_core     = { version = "0.6", default-features = false, optional = true }
 # turn its `std` feature on only via the prudent-core `std` feature.
 rand_chacha   = { version = "0.3", default-features = false, optional = true }
 [dev-dependencies]
+# Independent public transparency witness manifests (ADR-0091).
+serde_json = "1.0.157"
 proptest = { workspace = true }
 hex = "0.4"
 # `tempfile` backs the `identity::keyfile` PKCS#8 round-trip tests (moved
@@ -108,3 +110,7 @@ tempfile = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "gen-keyfile-witness"
+required-features = ["std", "crypto"]

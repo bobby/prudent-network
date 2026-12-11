@@ -21,3 +21,5 @@ pub mod offline_offer;
 pub mod oid4vci;
 pub mod rac;
 pub mod x_site_tc;
+
+pub mod status_mutation;

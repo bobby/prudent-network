@@ -109,3 +109,7 @@ pub use identity::{
 
 #[cfg(feature = "crypto")]
 pub use identity::{derive_keyset_from_seed, KeySetTyped, SecretKeyBundle};
+
+/// Content-bound private transparency primitives (ADR-0091).
+#[cfg(feature = "crypto")]
+pub mod transparency;

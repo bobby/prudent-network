@@ -44,9 +44,13 @@ use prudent_core::capability::Scope;
 #[cfg(feature = "admission-trust")]
 use prudent_core::codec::cbor::decode_with_limit;
 #[cfg(feature = "admission-trust")]
-use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::{MAX_PRESENTED_CREDENTIAL_BYTES, MAX_PRESENTED_GROUPS};
+#[cfg(feature = "admission-trust")]
+use prudent_core::transparency::LoggedEnvelope44;
 #[cfg(feature = "admission-trust")]
 use quinn::{RecvStream, SendStream};
+#[cfg(feature = "admission-trust")]
+use unicode_normalization::UnicodeNormalization as _;
 
 #[cfg(feature = "admission-trust")]
 use super::TrustError;
@@ -55,11 +59,9 @@ use super::TrustError;
 
 /// Maximum size of a `VcPresentation` CBOR body in bytes.
 ///
-/// A `VcPresentation` carries a `HybridEnvelope44` (member VC, ~3 KiB) plus
-/// an optional X-Site TC chain (each link ~2 KiB) plus an optional RAC
-/// (~1 KiB). 128 KiB is generous for a chain of up to ~60 hops, well
-/// beyond any realistic federation topology.
-pub const MAX_VC_PRESENTATION_BYTES: usize = 128 * 1024;
+/// Aggregate cap independent of the per-entry and count limits. Group/path
+/// evidence is bounded before copying; large combinations can exceed this cap.
+pub const MAX_VC_PRESENTATION_BYTES: usize = 512 * 1024;
 
 /// Maximum size of a `VcResult` CBOR body in bytes.
 ///
@@ -89,21 +91,31 @@ pub const VC_NEGOTIATION_TIMEOUT_MS: u64 = 30_000;
 /// CDDL (normative, spec/cddl/trust/vc-presentation.cddl):
 /// ```cddl
 /// vc-presentation = {
-///   0 => bstr,         ; vc-cbor: HybridEnvelope44(MemberVC) bytes
-///   1 => [* bstr],     ; chain-cbor: X-Site TC chain links (empty within-site)
-///   2 => bstr / false, ; rac-cbor: optional RAC envelope, false if absent
+///   0 => 1,
+///   1 => bstr,         ; detached member VC bundle
+///   2 => [0*32 bstr],  ; ordered X-Site TC bundles
+///   3 => [0*32 bstr],  ; applicable Federation Group bundles
 /// }
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct VcPresentation {
     /// CBOR-serialised `HybridEnvelope44` containing the member VC.
     pub vc_cbor: Vec<u8>,
     /// CBOR-serialised X-Site TC chain links. Empty vec for within-site VCs
     /// where the issuer IS a trusted root.
     pub chain_cbor: Vec<Vec<u8>>,
-    /// CBOR-serialised `HybridEnvelope44` for the Re-Affirmation Credential,
-    /// if presenting under network partition. `None` for normal operation.
-    pub rac_cbor: Option<Vec<u8>>,
+    /// Detached logged Federation Group bundles for the selected recipient/path.
+    pub federation_groups_cbor: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for VcPresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VcPresentation")
+            .field("vc_bytes", &self.vc_cbor.len())
+            .field("chain_entries", &self.chain_cbor.len())
+            .field("group_entries", &self.federation_groups_cbor.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Result sent by each peer after verifying the other's `VcPresentation`.
@@ -111,8 +123,9 @@ pub struct VcPresentation {
 /// CDDL (normative, spec/cddl/trust/vc-result.cddl):
 /// ```cddl
 /// vc-result = {
-///   0 => bool,          ; accepted
-///   1 => text / false,  ; error: human-readable cause on rejection
+///   0 => 1,
+///   1 => bool,          ; accepted
+///   2 => text / false,  ; bounded diagnostic, false if absent
 /// }
 /// ```
 #[derive(Clone, Debug)]
@@ -127,27 +140,37 @@ pub struct VcResult {
 
 #[cfg(feature = "admission-trust")]
 impl VcPresentation {
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>, TrustError> {
+        self.validate_bounds()?;
         let mut map = Map::new();
-        map.insert(0u64, ByteString::from(self.vc_cbor.clone()));
+        map.insert(0u64, 1u64);
+        map.insert(1u64, ByteString::from(self.vc_cbor.clone()));
         let chain_items: Vec<CBOR> = self
             .chain_cbor
             .iter()
             .map(|b| CBOR::from(ByteString::from(b.clone())))
             .collect();
-        map.insert(1u64, chain_items);
-        match &self.rac_cbor {
-            Some(rac) => map.insert(2u64, ByteString::from(rac.clone())),
-            None => map.insert(2u64, false),
-        }
+        map.insert(2u64, chain_items);
+        let groups: Vec<ByteString> = self
+            .federation_groups_cbor
+            .iter()
+            .map(|bytes| ByteString::from(bytes.clone()))
+            .collect();
+        map.insert(3u64, groups);
         let cbor: CBOR = map.into();
-        cbor.to_cbor_data()
+        let bytes = cbor.to_cbor_data();
+        if bytes.len() > MAX_VC_PRESENTATION_BYTES {
+            return Err(TrustError::Codec(
+                "VcPresentation exceeds aggregate byte cap".into(),
+            ));
+        }
+        Ok(bytes)
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, TrustError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, TrustError> {
         let cbor = decode_with_limit(bytes, MAX_VC_PRESENTATION_BYTES)
             .map_err(|e| TrustError::Codec(e.to_string()))?;
-        let map = match cbor.into_case() {
+        let map = match cbor.as_case() {
             CBORCase::Map(m) => m,
             _ => {
                 return Err(TrustError::Codec(
@@ -156,65 +179,107 @@ impl VcPresentation {
             }
         };
 
-        let vc_cbor = bstr_from_map(&map, 0u64, "vc-cbor")?;
-        let chain_cbor = bstr_array_from_map(&map, 1u64, "chain-cbor")?;
-        let rac_cbor = optional_bstr_from_map(&map, 2u64, "rac-cbor")?;
+        exact_versioned_map(map, 4, "VcPresentation")?;
+        let vc_cbor = bstr_from_map(map, 1u64, "vc-cbor")?;
+        let chain_cbor = bstr_array_from_map(
+            map,
+            2u64,
+            "chain-cbor",
+            prudent_admission::verifier::chain::MAX_CHAIN_HOPS,
+        )?;
+        let federation_groups_cbor =
+            bstr_array_from_map(map, 3u64, "federation-groups", MAX_PRESENTED_GROUPS)?;
 
-        Ok(VcPresentation {
+        let presentation = VcPresentation {
             vc_cbor,
             chain_cbor,
-            rac_cbor,
-        })
+            federation_groups_cbor,
+        };
+        if presentation.encode()? != bytes {
+            return Err(TrustError::Codec("noncanonical VcPresentation".into()));
+        }
+        Ok(presentation)
+    }
+
+    fn validate_bounds(&self) -> Result<(), TrustError> {
+        if self.chain_cbor.len() > prudent_admission::verifier::chain::MAX_CHAIN_HOPS
+            || self.federation_groups_cbor.len() > MAX_PRESENTED_GROUPS
+        {
+            return Err(TrustError::Codec(
+                "VcPresentation evidence count exceeds cap".into(),
+            ));
+        }
+        let entries = std::iter::once(&self.vc_cbor)
+            .chain(&self.chain_cbor)
+            .chain(&self.federation_groups_cbor);
+        let mut total = 0usize;
+        for entry in entries {
+            if entry.len() > MAX_PRESENTED_CREDENTIAL_BYTES {
+                return Err(TrustError::Codec(
+                    "VcPresentation entry exceeds byte cap".into(),
+                ));
+            }
+            // At most 65 entries of 64 KiB: bounded even on 32-bit targets.
+            total += entry.len();
+        }
+        if total > MAX_VC_PRESENTATION_BYTES {
+            return Err(TrustError::Codec(
+                "VcPresentation exceeds aggregate byte cap".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
 #[cfg(feature = "admission-trust")]
 impl VcResult {
-    pub(super) fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Vec<u8> {
         let mut map = Map::new();
-        map.insert(0u64, self.accepted);
+        map.insert(0u64, 1u64);
+        map.insert(1u64, self.accepted);
         // Empty string is normalised to `false` so the wire has exactly one
         // representation for "no error". Otherwise truncate at the last char
         // boundary <= MAX_VC_RESULT_ERROR_LEN bytes so the encoded value can
         // never violate the peer's decode cap (L7, self-DoS guard).
         match self.error.as_deref() {
             Some(e) if !e.is_empty() => {
-                let truncated = truncate_at_char_boundary(e, MAX_VC_RESULT_ERROR_LEN);
-                map.insert(1u64, truncated);
+                let truncated = bounded_diagnostic(e);
+                map.insert(2u64, truncated);
             }
             _ => {
-                map.insert(1u64, false);
+                map.insert(2u64, false);
             }
         }
         let cbor: CBOR = map.into();
         cbor.to_cbor_data()
     }
 
-    pub(super) fn decode(bytes: &[u8]) -> Result<Self, TrustError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, TrustError> {
         let cbor = decode_with_limit(bytes, MAX_VC_RESULT_BYTES)
             .map_err(|e| TrustError::Codec(e.to_string()))?;
-        let map = match cbor.into_case() {
+        let map = match cbor.as_case() {
             CBORCase::Map(m) => m,
             _ => return Err(TrustError::Codec("VcResult: expected CBOR map".into())),
         };
 
-        let accepted = match map.get::<u64, CBOR>(0u64) {
-            Some(cbor) => match cbor.into_case() {
+        exact_versioned_map(map, 3, "VcResult")?;
+        let accepted = match map.get::<u64, CBOR>(1u64) {
+            Some(cbor) => match cbor.as_case() {
                 CBORCase::Simple(Simple::True) => true,
                 CBORCase::Simple(Simple::False) => false,
                 _ => return Err(TrustError::Codec("VcResult.accepted: expected bool".into())),
             },
             None => {
                 return Err(TrustError::Codec(
-                    "VcResult: missing key 0 (accepted)".into(),
+                    "VcResult: missing key 1 (accepted)".into(),
                 ))
             }
         };
 
-        let error = match map.get::<u64, CBOR>(1u64) {
-            Some(cbor) => match cbor.into_case() {
+        let error = match map.get::<u64, CBOR>(2u64) {
+            Some(cbor) => match cbor.as_case() {
                 CBORCase::Text(s) => {
-                    if s.len() > MAX_VC_RESULT_ERROR_LEN {
+                    if s.is_empty() || s.len() > MAX_VC_RESULT_ERROR_LEN {
                         return Err(TrustError::Codec(format!(
                             "VcResult.error exceeds L7 cap {MAX_VC_RESULT_ERROR_LEN}"
                         )));
@@ -228,10 +293,14 @@ impl VcResult {
                     ))
                 }
             },
-            None => None,
+            None => return Err(TrustError::Codec("VcResult: missing key 2 (error)".into())),
         };
 
-        Ok(VcResult { accepted, error })
+        let result = VcResult { accepted, error };
+        if result.encode() != bytes {
+            return Err(TrustError::Codec("noncanonical VcResult".into()));
+        }
+        Ok(result)
     }
 }
 
@@ -333,6 +402,8 @@ async fn negotiate_vc_inner(
     required_scope: &Scope,
     now_ms: u64,
 ) -> Result<VerifiedClaim, TrustError> {
+    // Validate caller-controlled evidence before opening a stream.
+    let local_bytes = local_vc.encode()?;
     // Step 1: open or accept bidi stream 0.
     let (mut send, mut recv) = if is_initiator {
         connection
@@ -350,7 +421,6 @@ async fn negotiate_vc_inner(
     // QUIC bidi streams are full-duplex; concurrent read+write is safe and
     // avoids a head-of-line block where both sides wait for the other to
     // send first.
-    let local_bytes = local_vc.encode();
     let (write_result, peer_presentation_bytes) = tokio::join!(
         write_lp(&mut send, &local_bytes),
         read_lp(&mut recv, MAX_VC_PRESENTATION_BYTES),
@@ -436,13 +506,13 @@ fn verify_peer_vc(
     now_ms: u64,
 ) -> Result<VerifiedClaim, TrustError> {
     let envelope =
-        HybridEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
+        LoggedEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
 
     let chain: Vec<ChainLink> = peer_vc
         .chain_cbor
         .iter()
         .map(|bytes| {
-            HybridEnvelope44::decode(bytes)
+            LoggedEnvelope44::decode(bytes)
                 .map(ChainLink::new)
                 .map_err(|e| TrustError::Codec(e.to_string()))
         })
@@ -454,7 +524,13 @@ fn verify_peer_vc(
         required_capability: required_scope.clone(),
         now_ms,
         active_deltas: vec![],
-        federation_groups: vec![],
+        federation_groups: peer_vc
+            .federation_groups_cbor
+            .iter()
+            .map(|bytes| {
+                LoggedEnvelope44::decode(bytes).map_err(|e| TrustError::Codec(e.to_string()))
+            })
+            .collect::<Result<_, _>>()?,
     };
 
     verifier
@@ -480,50 +556,76 @@ fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Normalize only bounded input, then cap the normalized UTF-8 output. NFC can
+/// expand a string (for example U+0344), so capping only before CBOR is unsafe.
+#[cfg(feature = "admission-trust")]
+fn bounded_diagnostic(value: &str) -> String {
+    let mut result = String::new();
+    for ch in truncate_at_char_boundary(value, MAX_VC_RESULT_ERROR_LEN).nfc() {
+        if result.len() + ch.len_utf8() > MAX_VC_RESULT_ERROR_LEN {
+            break;
+        }
+        result.push(ch);
+    }
+    result
+}
+
 // --- dCBOR decode helpers ---------------------------------------------------
 
 #[cfg(feature = "admission-trust")]
+fn exact_versioned_map(map: &Map, fields: usize, artifact: &str) -> Result<(), TrustError> {
+    if map.len() != fields
+        || !map
+            .get::<u64, CBOR>(0u64)
+            .is_some_and(|value| matches!(value.as_case(), CBORCase::Unsigned(1)))
+    {
+        return Err(TrustError::Codec(format!(
+            "{artifact}: expected version 1 and exactly {fields} fields"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "admission-trust")]
+fn capped_bstr(value: &CBOR, field: &str) -> Result<Vec<u8>, TrustError> {
+    let CBORCase::ByteString(bytes) = value.as_case() else {
+        return Err(TrustError::Codec(format!("{field}: expected bstr")));
+    };
+    if bytes.len() > MAX_PRESENTED_CREDENTIAL_BYTES {
+        return Err(TrustError::Codec(format!(
+            "{field}: entry byte cap exceeded"
+        )));
+    }
+    Ok(bytes.to_vec())
+}
+
+#[cfg(feature = "admission-trust")]
 fn bstr_from_map(map: &Map, key: u64, field: &str) -> Result<Vec<u8>, TrustError> {
-    match map.get::<u64, CBOR>(key) {
-        Some(cbor) => match cbor.into_case() {
-            CBORCase::ByteString(b) => Ok(b.to_vec()),
-            _ => Err(TrustError::Codec(format!("{field}: expected bstr"))),
-        },
-        None => Err(TrustError::Codec(format!("{field}: missing key {key}"))),
-    }
+    let value = map
+        .get::<u64, CBOR>(key)
+        .ok_or_else(|| TrustError::Codec(format!("{field}: missing key {key}")))?;
+    capped_bstr(&value, field)
 }
 
 #[cfg(feature = "admission-trust")]
-fn bstr_array_from_map(map: &Map, key: u64, field: &str) -> Result<Vec<Vec<u8>>, TrustError> {
-    match map.get::<u64, CBOR>(key) {
-        Some(cbor) => match cbor.into_case() {
-            CBORCase::Array(items) => items
-                .into_iter()
-                .map(|item| match item.into_case() {
-                    CBORCase::ByteString(b) => Ok(b.to_vec()),
-                    _ => Err(TrustError::Codec(format!(
-                        "{field}[]: expected bstr element"
-                    ))),
-                })
-                .collect(),
-            _ => Err(TrustError::Codec(format!("{field}: expected array"))),
-        },
-        None => Ok(vec![]),
+fn bstr_array_from_map(
+    map: &Map,
+    key: u64,
+    field: &str,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>, TrustError> {
+    let value = map
+        .get::<u64, CBOR>(key)
+        .ok_or_else(|| TrustError::Codec(format!("{field}: missing key {key}")))?;
+    let CBORCase::Array(items) = value.as_case() else {
+        return Err(TrustError::Codec(format!("{field}: expected array")));
+    };
+    if items.len() > limit {
+        return Err(TrustError::Codec(format!(
+            "{field}: evidence count exceeds {limit}"
+        )));
     }
-}
-
-#[cfg(feature = "admission-trust")]
-fn optional_bstr_from_map(map: &Map, key: u64, field: &str) -> Result<Option<Vec<u8>>, TrustError> {
-    match map.get::<u64, CBOR>(key) {
-        Some(cbor) => match cbor.into_case() {
-            CBORCase::ByteString(b) => Ok(Some(b.to_vec())),
-            CBORCase::Simple(Simple::False) => Ok(None),
-            _ => Err(TrustError::Codec(format!(
-                "{field}: expected bstr or false"
-            ))),
-        },
-        None => Ok(None),
-    }
+    items.iter().map(|item| capped_bstr(item, field)).collect()
 }
 
 #[cfg(all(test, feature = "admission-trust"))]
@@ -607,5 +709,21 @@ mod tests {
         // round-tripping through dCBOR text, but assert explicitly that
         // every char is the crab.
         assert!(err.chars().all(|c| c == '🦀'));
+    }
+
+    #[test]
+    fn vc_result_caps_nfc_expansion_before_emitting_the_wire() {
+        // 512 input bytes expand to 1024 bytes under NFC. The old pre-encode
+        // cap emitted a result that its own decoder rejected.
+        let result = VcResult {
+            accepted: false,
+            error: Some("\u{0344}".repeat(256)),
+        };
+        let bytes = result.encode();
+        assert!(bytes.len() <= MAX_VC_RESULT_BYTES);
+        let decoded = VcResult::decode(&bytes).unwrap();
+        let diagnostic = decoded.error.unwrap();
+        assert!(diagnostic.len() <= MAX_VC_RESULT_ERROR_LEN);
+        assert!(unicode_normalization::is_nfc(&diagnostic));
     }
 }

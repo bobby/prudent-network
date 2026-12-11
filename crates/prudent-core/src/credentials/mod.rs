@@ -21,15 +21,14 @@
 //!
 //! Every credential carries some subset of [`DidUri`] (issuer/subject),
 //! [`StatusListRef`] (`(bucket_url, bucket_index)` per §3.3), and
-//! [`InclusionProof`] (Rekor inclusion + STH ref per §3.4). These live
+//! detached transparency evidence in `crate::transparency` (§3.4). Shared types live
 //! at the module root so each credential file stays focused on its
 //! credential-specific fields.
 //!
 //! # L7 size caps
 //!
-//! [`MAX_DID_URI_LEN`] (256 B), [`MAX_BUCKET_URL_LEN`] (512 B),
-//! [`MAX_MERKLE_PATH_LEN`] (32 entries — log₂(CTL) for a multi-billion-
-//! entry log per RFC 6962), all enforced at decode time.
+//! [`MAX_DID_URI_LEN`] (256 B) and [`MAX_BUCKET_URL_LEN`] (512 B)
+//! are enforced at decode time. Detached bundle proof caps live separately.
 //!
 //! Per-artifact payload caps live on the artifact module (e.g.,
 //! [`MAX_CREDENTIAL_PAYLOAD`] here; the `status_list` module declares
@@ -70,12 +69,16 @@ pub use x_site_trust_bundle::XSiteTrustBundle;
 
 // --- size caps (L7) ----------------------------------------------------
 
+/// Maximum Federation Group bundles in one admission presentation (ADR-0097).
+pub const MAX_PRESENTED_GROUPS: usize = 32;
+/// Maximum encoded credential bundle in mesh admission/bootstrap carriers.
+/// Larger logged artifacts (for example disaster batches) have separate caps.
+pub const MAX_PRESENTED_CREDENTIAL_BYTES: usize = 64 * 1024;
+
 /// Maximum length of a DID URI string. L7.
 pub const MAX_DID_URI_LEN: usize = 256;
 /// Maximum length of a status-list bucket URL. L7.
 pub const MAX_BUCKET_URL_LEN: usize = 512;
-/// Maximum length of the Merkle inclusion path. log₂(2^32) = 32. L7.
-pub const MAX_MERKLE_PATH_LEN: usize = 32;
 /// Maximum credential-payload size (after envelope unwrap). L7.
 ///
 /// Sized for the five credential shapes (`MemberVC`, `XSiteTC`,
@@ -93,11 +96,6 @@ pub const MAX_CREDENTIAL_PAYLOAD: usize = 64 * 1024;
 /// `reaffirmation_credential`, `status_snapshot`). L7. Short by design —
 /// the discriminator is a fixed enum of literals, not user data.
 pub const MAX_TYPE_DISCRIMINATOR_LEN: usize = 64;
-
-/// Maximum length of a Signed Tree Head signature field (L7).
-/// Sized for hybrid Ed25519+ML-DSA-65 combined sigs (~3.4 KB) with
-/// headroom; today Rekor v2 emits Ed25519 only (64 B).
-pub const MAX_STH_SIG_LEN: usize = 4096;
 
 // --- DID URI -----------------------------------------------------------
 
@@ -168,37 +166,6 @@ impl StatusListRef {
     }
 }
 
-// --- InclusionProof (Rekor) --------------------------------------------
-
-/// Signed Tree Head reference embedded in an [`InclusionProof`] per
-/// `ADMISSION.md §3.4`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SthRef {
-    /// Total entries in the log at the time of the inclusion proof.
-    pub tree_size: u64,
-    /// Merkle root at that tree_size.
-    pub root_hash: [u8; 32],
-    /// Timestamp the STH was signed (epoch ms).
-    pub timestamp: u64,
-    /// Ed25519 signature over the canonical encoding of the STH.
-    pub sig: Vec<u8>,
-}
-
-/// Rekor inclusion proof embedded in every Site-issued credential per
-/// `ADMISSION.md §3.4`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InclusionProof {
-    /// SHA-256 of the Rekor log's public key.
-    pub log_id: [u8; 32],
-    /// Entry index in the log.
-    pub log_index: u64,
-    /// Inclusion-proof path. Length capped at [`MAX_MERKLE_PATH_LEN`]
-    /// per L7.
-    pub merkle_path: Vec<[u8; 32]>,
-    /// Signed Tree Head at submission.
-    pub sth_ref: SthRef,
-}
-
 // --- error type --------------------------------------------------------
 
 /// Errors returned when constructing or decoding a credential.
@@ -215,10 +182,6 @@ pub enum CredentialError {
     // --- URL ---
     #[error("status-list bucket URL exceeds {MAX_BUCKET_URL_LEN} bytes: {0} bytes")]
     BucketUrlTooLong(usize),
-
-    // --- merkle path ---
-    #[error("Merkle inclusion path exceeds {MAX_MERKLE_PATH_LEN} entries: {0} entries")]
-    MerklePathTooLong(usize),
 
     // --- shape ---
     #[error("expected CBOR map at top level, got {0}")]

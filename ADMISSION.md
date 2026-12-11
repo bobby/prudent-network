@@ -93,7 +93,6 @@ A Member VC carries:
 | `valid_from` | epoch ms | Issuance time |
 | `valid_until` | epoch ms | Expiry (typically issuance + 1 year) |
 | `status_list_ref` | StatusListRef | `(bucket_url, bucket_index)` tuple per §3.3 |
-| `transparency_proof` | InclusionProof | Sigstore Rekor entry + Merkle path + STH ref per §3.4 |
 
 The whole VC is COSE_Sign with the hybrid issuer signature per §4.1.
 
@@ -127,33 +126,106 @@ StatusListBucket = {
 
 **Partition tolerance: Re-Affirmation Credentials.** See §7 for the wire-level challenge-response protocol.
 
-### 3.4 Transparency log and inclusion proofs
+### 3.4 Content-bound transparency and private detached receipts
 
-All Site-issued and Cross-Site credentials are logged to a Sigstore Rekor v2 instance operated by the federation. Sites SHOULD additionally maintain their own append-only log per Sigstore's split-trust model.
+All Site-issued credentials, Cross-Site Trust Credentials, Federation Group
+credentials, Capability Deltas, status mutations and disaster-reconciliation
+batches MUST use the content-bound convention in ADR-0091 and
+`spec/cddl/credentials/transparency-bundle.cddl`. Sites MAY operate federation
+and Site-local Rekor v2 logs. Public logging MUST NOT disclose credentials,
+membership identifiers, relationship lists, or commitment openings.
 
-**Inclusion proof embedded in VC.** Each VC's `transparency_proof` field contains:
+**Sign, commit, log, attach.** Sign the complete canonical artifact using its
+operation-selected COSE purpose/context first. The signed claim contains no
+`transparency_proof`. Package the exact COSE bytes, a private fresh 32-byte
+opening, and a detached receipt in the appropriate `logged_hybrid44`,
+`logged_hybrid65`, or `logged_sign1` bundle. No UUID-only proof or embedded-proof
+profile is accepted. A receipt can be refreshed without changing the signed
+artifact; it cannot transfer to a newly signed replacement.
 
-| Subfield | Type | Description |
-|----------|------|-------------|
-| `log_id` | bytes(32) | SHA-256 of the Rekor log's public key |
-| `log_index` | uint64 | Entry index in the log |
-| `merkle_path` | bytes(32)[] | Inclusion proof path |
-| `sth_ref` | STHRef | `(tree_size, root_hash, timestamp, sig)` Signed Tree Head snapshot at submission |
+The private commitment preimage is `b"prudent-transparency-v1\0"` followed by
+five fields, each prefixed by its length as an unsigned 64-bit big-endian integer:
 
-**Verifier behaviour:**
+1. Expected COSE external AAD (the authenticated purpose/context from *Prudent Protocols* §3.1).
+2. Authenticated issuer's full four-key identity thumbprint (*Prudent Protocols* §4.1).
+3. Expected log ID.
+4. Fresh 32-byte secret opening.
+5. Exact encoded COSE artifact, including protected headers and every signature.
 
-1. Validate the inclusion proof against `sth_ref.root_hash` (RFC 6962-style Merkle verification)
-2. Validate `sth_ref.sig` against the Rekor log's public key
-3. Compare `sth_ref` against the verifier's cached STH for this log:
-   - If cached STH has `tree_size ≥ sth_ref.tree_size`: validate the cached STH includes `sth_ref` via consistency proof (fetched from Rekor on miss)
-   - If cached STH has `tree_size < sth_ref.tree_size`: fetch a fresh STH, validate cached → fresh consistency proof, update cache
-4. Reject if any step fails
+Use SHA-512 and an independent, per-entry, unprivileged Ed25519ph anchor key
+(RFC 8032, empty context) to submit this commitment through Rekor v2
+`hashedrekord` 0.0.2 (`SHA2_512`, `PKIX_ED25519_PH`). The root/member signing
+key MUST NOT be used as the anchor. The log sees the blinded digest, ephemeral
+anchor signature and SPKI public key. An anchor has no admission authority.
+Compute the RFC 6962 leaf as SHA-256 over `0x00 || canonicalized Rekor entry`
+(RFC 8785). Never hash the UUID or the digest alone as the leaf. The exact JSON
+entry/request contract and reciprocal Rust/Go witnesses are specified in
+ADR-0091. Caller-supplied entropy keeps library and simulation behavior deterministic.
 
-**STH caching rules:**
+**Receipt.** The detached receipt contains the anchor public key/signature and
+an inclusion proof: full log ID, leaf index, at most 32 sibling hashes, and a
+checkpoint reference containing only tree size and root hash. The log ID is the
+full C2SP checkpoint-key identifier (SHA-256 of the pinned verifier name, newline,
+and algorithm-prefixed key bytes), not the short note-signature hint. Signed
+checkpoint notes are authenticated separately against the configured log key
+and origin. Receipt-provided timestamps, signatures or roots cannot establish
+checkpoint trust or freshness.
 
-- Verifiers monotonically advance their cached STH (newer = larger tree)
-- Cached STHs older than 24 hours trigger a fresh STH fetch on next verification
-- Disaster Mode (§8) relaxes this to 30 days; during partition, any cached STH within the partition window is acceptable
+**Verifier behavior.** Strictly decode the bundle and claim; authenticate the
+issuer through local trust or the verified chain; verify both hybrid signature
+legs with the expected purpose/context; and retain the ordinary validity,
+revocation and capability checks. Recompute the commitment using those
+**authenticated** issuer keys, the expected context/log, the presented private
+opening and exact COSE bytes. Verify the anchor and reconstructed canonical
+Rekor entry. Check its inclusion against a fresh independently authenticated
+checkpoint. Every accepted federation link, group and delta needs the same
+check under its own authenticated signer. Any changed claim, signature,
+issuer/key context, opening, purpose or log invalidates the original receipt.
+
+**Checkpoint and cache rules.** Authenticate C2SP notes, preserve the pinned
+origin and key, and enforce monotonic tree size with equal-size root equality.
+A cached checkpoint expires after 24 hours; authorized Disaster Mode extends
+that window to 30 days. Use the verifier's trusted local observation clock,
+never a presenter's claimed observation time. A receipt for another checkpoint
+must be refreshed to the selected authenticated checkpoint, or verified using
+an authenticated append-only consistency path. Complete historical consistency,
+tile/mirror reconstruction and witness policy remain required by #14; monotonic
+size plus one signed checkpoint does not prove append-only history. Until that
+path is implemented, the runtime rejects a receipt whose size/root differs from
+its selected cached checkpoint.
+
+**Checkpoint input profile (ADR-0093).** The current log pin uses the C2SP
+Ed25519 signature type `0x01`. The complete note is at most 16 KiB, with at most
+100 signatures, 255-byte key names, 512-byte origins, 4096-byte text/signature
+lines, and 32 extension lines; an encoded verifier key is at most 4096 bytes.
+Enforce byte/count bounds before the upstream note/checkpoint parsers allocate
+fields. Canonical decimal sizes, padded base64, fixed eight-character lowercase
+hexadecimal verifier hints, and complete framing are mandatory. Reject repeated
+(signer name, key ID) pairs even for unknown witnesses. Unknown signer pairs do
+not authenticate a note; an expected pair still requires verification using its
+full pinned key. Only the first two `+` characters delimit a verifier key;
+base64 key material can itself contain `+`. Signed extensions remain opaque and
+cannot supply the verifier's observation time. Other log signature suites and
+witness authorization require explicit profiles (#14/#79).
+
+**Issuance and retry.** Persist the same pending signed artifact, opening and
+public request across transient log failures. Never return an ordinary logged
+credential before its validated receipt is available. Validate requests before
+consuming single-use allowances; consume the issuance allowance only after a
+complete logged response can be delivered. A later log observation does not
+extend the credential's signed validity or retrospectively justify disaster authority.
+
+**Confidential audit access.** The holder and issuer retain their private
+artifact/opening. Disclose openings only to authorized auditors under the
+community's explicit governance and applicable audit capability; possession of
+a log checkpoint or a network-admin role grants no disclosure authority.
+Use protected storage and channels, scoped access, and minimum necessary
+retention. Do not publish openings or membership lists in public log entries,
+metrics or routine diagnostics. This permits an authorized auditor to match an
+exact disclosed artifact to public evidence without making public guessing of
+low-entropy membership claims practical. Submission timing, IP addresses and
+counts remain observable metadata; this is not submission anonymity or protection
+against an authorized party redisclosing material it already holds.
 
 ### 3.5 Status list distribution
 
@@ -171,7 +243,7 @@ StatusMutation = {
 }
 ```
 
-Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. The mutation feed itself is logged to Rekor (one feed entry per mutation) so revocation events are publicly auditable.
+Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. Each signed mutation is content-committed to Rekor per §3.4, with a private `logged_sign1` bundle delivered to authorized subscribers. A public log observer sees blinded evidence rather than member/status plaintext. Status-mutation COSE external AAD MUST bind the expected issuer Site DID as its UTF-8 binding bytes, so Sites sharing keys cannot replay each other's events. Empty or different Site bindings are rejected. Single-signature authorization is bounded to 24 hours from the signed timestamp; reject future/stale events and attempts to clear a revoked bit. Consumers still enforce per-issuer sequence and gap handling; log inclusion does not establish those policies.
 
 ## 4. Cryptography
 
@@ -219,12 +291,33 @@ X-Site TC contents:
 | `recognised_capabilities` | Scope[] | Subset of capabilities the issuer recognises from the subject |
 | `valid_from` / `valid_until` | epoch ms | Validity window (typically 1–2 years) |
 | `status_list_ref` | StatusListRef | Pointer to the issuer's TC-status list bucket |
-| `transparency_proof` | InclusionProof | Rekor inclusion |
 | `issuer_sig` | COSE_Sign | Hybrid signature, issuer Site root |
 
 ### 5.2 Trust path resolution and chain discovery
 
-A member from Site C is recognised by Site A iff there is a published, non-revoked X-Site TC chain from A to C whose union of capability scopes includes the requested operation.
+A member from Site C is recognised by Site A only through a published,
+non-revoked X-Site TC chain from A to C, bounded by the intersection of the
+capability scopes at every link (L8), and the transitivity rule below.
+
+**Per-link revocation is mandatory.** After authenticating a candidate chain's
+signatures, issuer/key continuity, temporal validity and capability subsets,
+the production verifier MUST check every link's signed `status_list_ref`,
+including the first and final link. The returned status bucket MUST be
+authenticated by the status provider and its signed `issuer_did` MUST equal
+that link's authenticated issuer. Use the link's own URL and bit index;
+the member VC's status is a separate check. A set bit, missing or rejected
+bucket, malformed bitstring, or out-of-range index MUST prevent authorization.
+Apply the same issuer binding to the member VC's status bucket. Cached
+credentials and a successful signature-only chain walk do not bypass these
+checks. Every link also requires its own content-bound transparency validation
+under §3.4. Network refresh can precede this deterministic verification, but
+does not replace it.
+
+Implementation tracking: ADR-0095 adds per-link revocation and issuer binding;
+ADR-0096 adds revocable group authorization for transitive paths.
+Status freshness/rollback (#80), trusted publication refresh (#14), and effective
+existing-session removal (#67/#72) remain separate completion gates; this
+procedure is not evidence that those gates have already been met.
 
 **Chain discovery uses both push and pull, with verifier-side caching:**
 
@@ -233,6 +326,49 @@ A member from Site C is recognised by Site A iff there is a published, non-revok
 3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
+
+### 5.2.1 Revocable authorization of a transitive path
+
+A chain containing more than one X-Site TC MUST have at least one authenticated,
+current, unrevoked Federation Group Credential issued by that chain's configured
+trusted-root anchor. That **single group** MUST explicitly list every Site in
+the path, including the anchor, each intermediate Site, and the final issuer.
+Combining partial member lists from different groups does not authorize a path.
+A group is an additional authorization and scope ceiling; it never replaces a
+TC, authenticates an otherwise unknown key, or widens a link's authority.
+Directly trusted issuers and one-TC relationships do not require a group.
+
+The mandatory payload fields are:
+
+| Field | Contract |
+|-------|----------|
+| `v` | 1 |
+| `group_id` | 16-byte credential identifier |
+| `issuer` | Group administrator's Site DID |
+| `member_sites` | 1–64 unique Site DIDs, each at most 256 UTF-8 bytes |
+| `unified_capabilities` | At most 64 scopes, each at most 256 UTF-8 bytes |
+| `valid_from`, `valid_until` | Epoch milliseconds; positive validity window |
+| `status_list_ref` | Administrator-issued bucket URL (at most 512 bytes) and u32 bit index |
+
+Use the `FederationGroup` COSE purpose and a detached private logged bundle
+under §3.4. The issuer allocates a distinct status entry; the signed reference
+is mandatory, with no unrevocable legacy format. Validate a presented group's
+trusted administrator, signature, validity, own status reference/issuer, and
+content-bound receipt before using it. Invalid presented groups cause a
+discriminated rejection, rather than disappearing during scope composition.
+
+Apply credential deltas, re-intersect the chain authority ceiling, then apply
+the relevant authenticated presented groups' capability intersections last.
+The selected operation must remain in the final set. This is authorization
+through presented evidence, not a global group-based deny policy: withholding
+a group cannot be assumed to enforce an administrator's mandatory restriction
+on independently authorized direct trust or another permitted path. Such
+mandatory restrictions require verifier-controlled policy/evidence acquisition.
+
+Discovery assembles candidate paths; it does not authorize transitivity or
+replace `Verifier::verify`. Revocation prevents fresh authorization through the
+group; existing-session withdrawal and status freshness/rollback remain the
+separate #67/#72 and #80 completion gates.
 
 ### 5.3 Governance is out of scope
 
@@ -267,8 +403,8 @@ Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.
    - tx_code (PIN, if required)
    - Proof of key possession: COSE_Sign1 over the credential request, signed with member's
      hybrid signing key
-7. Site validates the proof, signs the VC per §3.2/§4.1, submits to Rekor, embeds the
-   inclusion proof, and returns the VC to the member.
+7. Site validates the proof, signs the VC per §3.2/§4.1, logs its private content
+   commitment per §3.4, and returns the detached logged bundle to the member.
 ```
 
 **Interoperability scope.** The current enrollment API uses Prudent-specific credential and COSE proof formats. Standard COSE signature verification does not establish OID4VCI conformance or compatibility with existing wallets; those require separate profile mapping and independent integration evidence.
@@ -484,13 +620,12 @@ DisasterBatch = {
   "round_id": <8 B>,
   "round_opened_at": <epoch ms>,
   "round_closed_at": <epoch ms>,
-  "log_entries": [<DisasterLogEntry>, ...],
-  "log_head_hash": <32 B>,                // hash of last entry
-  "site_root_sig": <COSE_Sign>            // hybrid signature over the whole batch
+  "log_entries": [<bstr: original COSE_Sign1 DisasterLogEntry>, ...],
+  "log_head_hash": <32 B>                 // hash of last entry payload
 }
 ```
 
-The batch is submitted to Rekor as a single entry of type `urn:admission:disaster_batch:v1`. Future verifiers fetch and validate the entire batch as a unit. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
+The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate all retained original signatures and the hash chain. This is audit inclusion, not renewal or retrospective authorization of an issuance. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
 
 ### 8.5 What we explicitly do not promise
 

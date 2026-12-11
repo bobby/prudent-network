@@ -71,7 +71,6 @@ pub fn expand_groups(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prudent_core::credentials::{InclusionProof, SthRef};
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
     fn trusted_root(seed: u8, host: &str) -> TrustedRoot {
@@ -97,17 +96,11 @@ mod tests {
             valid_from,
             valid_until,
             issuer: DidUri::new(admin_did).unwrap(),
-            transparency_proof: InclusionProof {
-                log_id: [0u8; 32],
-                log_index: 0,
-                merkle_path: vec![],
-                sth_ref: SthRef {
-                    tree_size: 1,
-                    root_hash: [0u8; 32],
-                    timestamp: 0,
-                    sig: vec![],
-                },
-            },
+            status_list_ref: prudent_core::credentials::StatusListRef::new(
+                "https://admin.example/group-status/0.cbor",
+                7,
+            )
+            .unwrap(),
         }
     }
 

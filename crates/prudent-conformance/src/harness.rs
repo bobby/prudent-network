@@ -6,8 +6,8 @@
 //!    byte-identity. Used by the codec vector tests.
 //! 2. **Oracle byte-equality**: two implementations produce a byte
 //!    blob over the same input; assert they match. Used by the KAT
-//!    oracle tests (prudent-core's `ml-dsa` vs PQClean's
-//!    `pqcrypto-mldsa`).
+//!    oracle tests (prudent-core's `ml-dsa` vs independent
+//!    `libcrux-ml-dsa`).
 
 /// Assert that two byte slices match. Panics on mismatch with a
 /// helpful diff-style message containing the first divergent index
