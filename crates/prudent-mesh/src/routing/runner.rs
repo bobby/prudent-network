@@ -806,7 +806,7 @@ impl TreeRunner {
                         let mut deferred: Option<RevMutFlood> = None;
                         let mut s = event_state.lock().await;
                         match event {
-                            TransportEvent::PeerUp(p) => {
+                            TransportEvent::PeerUp(p) | TransportEvent::PeerReady { thumb: p, .. } => {
                                 // L7: bounded direct-peer set. The actor
                                 // sim wires links externally; in 2C+
                                 // QUIC mode an adversarial peer-flood
@@ -822,6 +822,21 @@ impl TreeRunner {
                                     );
                                     event_metrics.inc_direct_peer_cap_dropped();
                                 } else {
+                                    if let TransportEvent::PeerReady { roles, .. } = &event {
+                                        #[cfg(feature = "admission-trust")]
+                                        match roles {
+                                            Some(roles) => {
+                                                s.vc_gateway_authorization.insert(p, roles.gateway);
+                                                s.vc_federation_authorization.insert(p, roles.federation);
+                                            }
+                                            None => {
+                                                s.vc_gateway_authorization.remove(&p);
+                                                s.vc_federation_authorization.remove(&p);
+                                            }
+                                        }
+                                        #[cfg(not(feature = "admission-trust"))]
+                                        let _ = roles;
+                                    }
                                     // ADR-0083: with the self-root
                                     // refresh gated at
                                     // `root_refresh_interval`, a joiner
@@ -874,33 +889,6 @@ impl TreeRunner {
                             }
                             TransportEvent::PeerDown(p) => {
                                 cleanup_after_peer_down(&mut s, p);
-                            }
-                            // ADR-0077: record the peer's VC gateway-role
-                            // authorization so the advert-ingest downgrade gate
-                            // can enforce it. Arrives before the matching
-                            // `PeerUp` (the daemon's chokepoint emits it first),
-                            // so the entry is present before any advert from
-                            // `thumb` is ingested. Removed at `PeerDown` by
-                            // `cleanup_after_peer_down`. The variant is always
-                            // present (cross-crate exhaustiveness); only the map
-                            // write is `admission-trust`-gated.
-                            TransportEvent::VcGatewayAuthorization { thumb, authorized } => {
-                                #[cfg(feature = "admission-trust")]
-                                s.vc_gateway_authorization.insert(thumb, authorized);
-                                #[cfg(not(feature = "admission-trust"))]
-                                {
-                                    let _ = (&mut s, thumb, authorized);
-                                }
-                            }
-                            // M5: same mechanism as the gateway variant
-                            // above, for the `mesh.federation` scope.
-                            TransportEvent::VcFederationAuthorization { thumb, authorized } => {
-                                #[cfg(feature = "admission-trust")]
-                                s.vc_federation_authorization.insert(thumb, authorized);
-                                #[cfg(not(feature = "admission-trust"))]
-                                {
-                                    let _ = (&mut s, thumb, authorized);
-                                }
                             }
                             TransportEvent::Frame { from, frame } => {
                                 let nonce = (event_mint)(now);

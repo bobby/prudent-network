@@ -151,14 +151,14 @@ async fn bootstrap_loop_connects_and_emits_peer_up_on_both_sides() {
 
     // Both sides should observe PeerUp(other_thumb).
     match next_event(&mut a_mailbox_rx).await {
-        TransportEvent::PeerUp(p) => assert_eq!(
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(
             p, b_thumb,
             "daemon-A sees PeerUp with daemon-B's thumbprint via accept_loop"
         ),
         other => panic!("daemon-A expected PeerUp, got {other:?}"),
     }
     match next_event(&mut b_mailbox_rx).await {
-        TransportEvent::PeerUp(p) => assert_eq!(
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(
             p, a_thumb,
             "daemon-B sees PeerUp with daemon-A's thumbprint via bootstrap_loop"
         ),
@@ -389,7 +389,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         .expect("daemon-A PeerUp arrives within 10s")
         .expect("daemon-A mailbox sender still alive");
     match a_evt {
-        TransportEvent::PeerUp(p) => assert_eq!(p, daemon_b.thumb),
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(p, daemon_b.thumb),
         other => panic!("daemon-A expected PeerUp, got {other:?}"),
     }
     let b_evt = timeout(peer_up_timeout, b_mailbox_rx.recv())
@@ -397,7 +397,7 @@ async fn bootstrap_loop_falls_back_to_second_address_when_first_unreachable() {
         .expect("daemon-B PeerUp arrives within 10s")
         .expect("daemon-B mailbox sender still alive");
     match b_evt {
-        TransportEvent::PeerUp(p) => assert_eq!(p, daemon_a.thumb),
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(p, daemon_a.thumb),
         other => panic!("daemon-B expected PeerUp, got {other:?}"),
     }
 
@@ -478,11 +478,11 @@ async fn bootstrap_loop_reattempts_after_peer_unregistered() {
 
     // Wait for first connection.
     match next_event(&mut a_mailbox_rx).await {
-        TransportEvent::PeerUp(_) => {}
+        TransportEvent::PeerReady { .. } => {}
         other => panic!("daemon-A expected PeerUp, got {other:?}"),
     }
     match next_event(&mut b_mailbox_rx).await {
-        TransportEvent::PeerUp(p) => assert_eq!(p, daemon_a.thumb),
+        TransportEvent::PeerReady { thumb: p, .. } => assert_eq!(p, daemon_a.thumb),
         other => panic!("daemon-B expected PeerUp, got {other:?}"),
     }
     assert_eq!(b_peers.len(), 1);

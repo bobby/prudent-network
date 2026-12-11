@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0111](ADR-0111-connection-scoped-peer-ownership.md) | Connection-scoped cleanup, duplicate arbitration and atomic native admission events | Accepted | 2026-12-11 |
 | [0109](ADR-0109-ml-dsa-tls-runtime.md) | Adopt standard mutual ML-DSA TLS, COSE delegation and strict certificate bounds; purge classical delegation | Accepted | 2026-12-11 |
 | [0108](ADR-0108-tls-key-delegation-and-live-pq-authentication.md) | Bounded COSE TLS-key delegation; staged standard ML-DSA live-authentication migration | Accepted; runtime ADR-0109 | 2026-12-11 |
 | [0106](ADR-0106-cached-authority-revocation.md) | Bounded retained-status snapshots before final membership/RAC verification; preserve original authority and async I/O boundaries | Accepted | 2026-12-11 |

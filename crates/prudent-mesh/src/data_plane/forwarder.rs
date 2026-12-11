@@ -147,6 +147,10 @@ where
             }
         };
 
+        if connection.is_retired() {
+            metrics.inc_production_connection_retired_frame();
+            return Ok(());
+        }
         match frame {
             ReceivedFrame::Data(body) => {
                 let bytes = body.as_ref();

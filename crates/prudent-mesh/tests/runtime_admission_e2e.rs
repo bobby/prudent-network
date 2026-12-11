@@ -8,7 +8,7 @@
 //! 1. **Positive path** (`two_daemons_with_valid_vcs_register_peer`):
 //!    both daemons present mutually-issued, properly-scoped VCs →
 //!    `vc_negotiate` returns `Ok(claim)` on both sides → the gate
-//!    proceeds to register + PeerUp →
+//!    proceeds to register + PeerReady →
 //!    `production_peer_connected_total` ≥ 1 on both. Every per-
 //!    variant `production_vc_negotiation_*_total` counter stays at
 //!    zero (negative invariant per L11 + L28: a successful admission
@@ -21,30 +21,21 @@
 //!    side rejection (`PeerRejected`). The gate closes the
 //!    connection cleanly with code `1` + reason "vc-rejected" and
 //!    bumps the dedicated counters per L28; neither side registers
-//!    the other in `QuicPeerLinks` and neither emits PeerUp from
+//!    the other in `QuicPeerLinks` and neither emits PeerReady from
 //!    `handle_accepted_connection`.
 //!
-//! The fixture-builder helpers (Party, build_vc, build_verifier with
-//! pre-seeded STH + status bucket) mirror those in `vc_handshake.rs`
-//! — duplicated here intentionally rather than factored into
-//! `tests/common/` so that this test's L11 visibility assertions
-//! remain self-contained. Extracting the shared fixture into a
-//! common module is a separate refactor.
-//!
-//! TODO(extract-to-common): two copies of the ~150-LoC Party /
-//! build_vc / build_verifier fixture now live in this tree
-//! (`vc_handshake.rs` and here). A third copy is the trigger to
-//! move them into `tests/common/admission_fixtures.rs` and drop the
-//! duplication — at three copies the savings clear the cost of the
-//! shared-module indirection.
+//! Credential, status and content-log fixtures are shared with the native
+//! VC-handshake and connection-ownership tests.
 
 #![cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
 
+#[path = "common/admission_fixtures.rs"]
+mod admission_fixtures;
 #[path = "../../prudent-admission/tests/support/content.rs"]
 mod content_log;
+use admission_fixtures::*;
 use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,18 +43,12 @@ use std::time::{Duration, Instant};
 use prudent_core::identity::PubkeyThumbprint;
 use tokio::sync::watch;
 
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
-use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+use prudent_admission::verifier::Verifier;
 use prudent_core::address::NetworkGid;
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
-use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle};
-use prudent_core::status_list::StatusListBucket;
+use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 use prudent_mesh::bootstrap::BootstrapPeer;
 use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext, RevocationSource};
 use prudent_mesh::metrics::MeshMetrics;
@@ -80,138 +65,6 @@ use tokio::time::timeout;
 // ---- constants ----------------------------------------------------------------
 
 const TEST_GID: NetworkGid = NetworkGid([0xE2, 0xE3, 0xE4, 0xE5, 0xE6]);
-const NOW_MS: u64 = 1_750_000_000_000;
-const VALID_FROM: u64 = 1_700_000_000_000;
-const VALID_UNTIL: u64 = 1_900_000_000_000;
-const LOG_BYTE: u8 = 0xCC;
-const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
-
-fn log_id() -> LogId {
-    LogId([LOG_BYTE; 32])
-}
-
-// ---- fixture helpers (mirror vc_handshake.rs) --------------------------------
-
-struct Party {
-    did: DidUri,
-    typed: KeySetTyped,
-    secret: SecretKeyBundle,
-    bytes: KeySetBytes,
-}
-
-impl Party {
-    fn from_seed(seed: u8, host: &str) -> Self {
-        let (typed, secret) = derive_keyset_from_seed([seed; 32]);
-        let bytes = KeySetBytes::from(&typed);
-        let did = DidUri::new(format!("did:web:{host}")).expect("valid DID");
-        Self {
-            did,
-            typed,
-            secret,
-            bytes,
-        }
-    }
-}
-
-fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
-    let bytes_needed = (size as usize).div_ceil(8);
-    let mut bits = vec![0u8; bytes_needed];
-    for idx in revoked {
-        let byte = (*idx / 8) as usize;
-        let bit = 7 - (*idx % 8) as u8;
-        bits[byte] |= 1 << bit;
-    }
-    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    enc.write_all(&bits).expect("encode");
-    enc.finish().expect("gzip finalise")
-}
-
-fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
-    StatusListBucket {
-        bucket: 0,
-        bucket_url: BUCKET_URL.to_string(),
-        issuer_did: issuer.did.clone(),
-        size: 1024,
-        frozen: false,
-        issued_at: NOW_MS,
-        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
-        generation: u64::from(!revoked.is_empty()),
-        bitstring: gzip_bitstring(1024, revoked),
-    }
-}
-
-fn build_vc(
-    vc_id: &[u8; 16],
-    subject: &Party,
-    issuer: &Party,
-    caps: ScopeSet,
-    bucket_index: u32,
-) -> LoggedEnvelope44 {
-    let vc = MemberVC {
-        vc_id: *vc_id,
-        issuer: issuer.did.clone(),
-        subject_pubkey_thumbprint: subject.typed.thumbprint(),
-        subject_keys: subject.bytes.clone(),
-        capabilities: caps,
-        valid_from: VALID_FROM,
-        valid_until: VALID_UNTIL,
-        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), 0, bucket_index)
-            .expect("URL within cap"),
-    };
-    let payload = vc.encode_payload();
-
-    let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::MemberVc,
-        &issuer.secret.ed25519,
-        &issuer.secret.mldsa,
-    )
-    .expect("COSE payload must fit the profile")
-    .signature;
-    content_log::logged(
-        HybridEnvelope44 {
-            payload,
-            signature: sig,
-        },
-        prudent_core::codec::CosePurpose::MemberVc,
-        &issuer.bytes,
-        log_id(),
-    )
-}
-
-fn build_verifier(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    revoked_indices: &[u32],
-) -> Arc<Verifier> {
-    let sth_cache = Arc::new(MemorySTHCache::new());
-    sth_cache
-        .advance(
-            &log_id(),
-            SignedCheckpoint {
-                origin: "test-log".into(),
-                tree_size: checkpoint.tree_size,
-                root_hash: checkpoint.root_hash,
-                note_bytes: vec![],
-                observed_at: NOW_MS / 1000,
-            },
-        )
-        .expect("STH advance ok");
-
-    let status = Arc::new(InMemoryStatusProvider::new());
-    status.insert(BUCKET_URL.to_string(), make_bucket(issuer, revoked_indices));
-
-    Arc::new(Verifier::new(
-        vec![TrustedRoot {
-            site: issuer.did.clone(),
-            root_pubkeys: issuer.bytes.clone(),
-        }],
-        status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-        sth_cache as Arc<dyn STHCache>,
-        log_id(),
-    ))
-}
-
 // ---- daemon scaffolding ------------------------------------------------------
 
 /// One in-process daemon: an AdmissionGated `PeerEndpoint` bound to
@@ -820,7 +673,7 @@ async fn revocation_signal_evicts_connected_peer() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(connected, "daemon-A never registered B before revocation");
-    // Let the PeerUp reach the runner's direct_peers.
+    // Let the PeerReady reach the runner's direct_peers.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Fire a revocation naming B on A's signal.
@@ -1028,7 +881,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(connected, "daemon-A never admitted B before revocation");
-    // Let the PeerUp reach direct_peers AND the poll loop register B (while its
+    // Let the PeerReady reach direct_peers AND the poll loop register B (while its
     // bucket bit is still clear, so B is in the poller's active set).
     tokio::time::sleep(Duration::from_millis(500)).await;
 
@@ -1067,8 +920,8 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
 /// ADR-0077 gateway-authorization gate, wired end-to-end through the DAEMON
 /// admission path (#1 fix). daemon-B advertises `is_gateway = true` but its
 /// Member-VC grants only `mesh.peer` (no `mesh.gateway`). daemon-A admits B via
-/// `handle_accepted_connection`, which now emits `TransportEvent::VcGatewayAuthorization
-/// { thumb: B, authorized: false }` into the runner — so when B's advert
+/// `handle_accepted_connection`, which now emits `TransportEvent::PeerReady`
+/// with `gateway: false` in its verified roles into the runner — so when B's advert
 /// arrives, A downgrades the unauthorized `is_gateway` claim
 /// (`gateway_claim_unauthorized`).
 ///
@@ -1177,8 +1030,8 @@ async fn unauthorized_gateway_advert_downgraded() {
 /// `unauthorized_gateway_advert_downgraded` above. daemon-B advertises a
 /// federated prefix but its Member-VC grants only `mesh.peer` (no
 /// `mesh.federation`). daemon-A admits B via `handle_accepted_connection`,
-/// which emits `TransportEvent::VcFederationAuthorization { thumb: B,
-/// authorized: false }` into the runner — so when B's advert arrives, A
+/// which emits `TransportEvent::PeerReady` with
+/// `federation: false` in its verified roles into the runner — so when B's advert arrives, A
 /// clears the unauthorized `federated_prefixes` claim
 /// (`federation_claim_unauthorized`) and the forwarder never routes
 /// federated traffic toward B.
