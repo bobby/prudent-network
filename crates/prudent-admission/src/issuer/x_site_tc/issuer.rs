@@ -227,7 +227,7 @@ mod tests {
             issuer_parent_caps: parent,
             valid_from,
             valid_until,
-            status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0)
+            status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0, 0)
                 .unwrap(),
         }
     }

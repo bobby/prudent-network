@@ -51,12 +51,11 @@ use std::time::Duration;
 
 use prudent_core::credentials::DidUri;
 use prudent_core::identity::PubkeyThumbprint;
-use prudent_core::status_list::DecompressedBucket;
 use tokio::sync::watch;
 
 use super::clock::Clock;
 use super::{AgentError, AgentState, MemberView, MAX_ISSUERS_PER_POLLER, MAX_MEMBERS_PER_STATE};
-use crate::verifier::status::StatusBucketProvider;
+use crate::verifier::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 
 /// Per-poller configuration. The Phase 1C default is a 30-second
 /// interval — fast enough to satisfy the p95 < 60s revocation
@@ -163,6 +162,12 @@ impl RevocationPoller {
     /// member count would exceed [`MAX_MEMBERS_PER_STATE`] or the
     /// distinct-issuer count would exceed [`MAX_ISSUERS_PER_POLLER`].
     pub fn register_member(&self, view: MemberView) -> Result<(), AgentError> {
+        if view.status_list_ref.bucket_url.len() > prudent_core::credentials::MAX_BUCKET_URL_LEN {
+            return Err(crate::verifier::StatusError::ReferenceTooLong(
+                view.status_list_ref.bucket_url.len(),
+            )
+            .into());
+        }
         let thumbprint = view.subject_pubkey_thumbprint;
         let mut members = self.inner.members.lock().expect("poller members poisoned");
         let is_reregister = members.contains_key(&thumbprint);
@@ -248,37 +253,26 @@ impl RevocationPoller {
             });
         }
 
-        // Group members by bucket URL so we fetch each bucket once
-        // per tick instead of per-member.
-        let mut by_bucket: HashMap<String, Vec<&MemberView>> = HashMap::new();
-        for m in &members_snapshot {
-            by_bucket
-                .entry(m.status_list_ref.bucket_url.clone())
-                .or_default()
-                .push(m);
-        }
-
-        // Fetch + decompress each bucket once. The decompressed view
-        // is held only for this tick's iterations.
-        let mut decompressed: HashMap<String, DecompressedBucket> = HashMap::new();
-        for url in by_bucket.keys() {
-            let bucket = inner.provider.fetch(url)?;
-            let decomp = bucket.decompress()?;
-            decompressed.insert(url.clone(), decomp);
-        }
-
-        // Walk every member, dropping those revoked OR expired.
+        // One fetch/inflation per URL, with issuer and number rebound for every
+        // member. All checks finish before committing any poller state (#57).
+        let mut statuses = StatusChecks::new(inner.provider.as_ref());
         let mut active: Vec<MemberView> = Vec::with_capacity(members_snapshot.len());
         let mut active_set: HashSet<PubkeyThumbprint> = HashSet::new();
         for m in members_snapshot {
+            // Preserve the prior all-or-nothing fetch posture, including status
+            // evidence for expired registered members. Do not silently choose
+            // per-bucket failure isolation by skipping those references.
+            let bucket =
+                statuses
+                    .bucket(&m.issuer, &m.status_list_ref)
+                    .map_err(|error| match error {
+                        StatusCheckError::Fetch(error) => AgentError::StatusFetch(error),
+                        StatusCheckError::Bucket(error) => AgentError::StatusBitstring(error),
+                    })?;
             if m.valid_until <= now_ms {
-                continue; // expired
+                continue;
             }
-            let bucket = decompressed
-                .get(&m.status_list_ref.bucket_url)
-                .expect("decompressed populated above");
-            let revoked = bucket.is_revoked(m.status_list_ref.bucket_index)?;
-            if revoked {
+            if bucket.is_revoked(m.status_list_ref.bucket_index)? {
                 continue;
             }
             active_set.insert(m.subject_pubkey_thumbprint);
@@ -378,6 +372,7 @@ mod tests {
     fn sample_bucket(revoked: &[u32]) -> StatusListBucket {
         StatusListBucket {
             bucket: 0,
+            bucket_url: "https://site.example/status/0.cbor".to_string(),
             issuer_did: DidUri::new("did:web:site.example").unwrap(),
             size: 1024,
             frozen: false,
@@ -401,6 +396,7 @@ mod tests {
             valid_until: 1_900_000_000_000,
             status_list_ref: prudent_core::credentials::StatusListRef::new(
                 "https://site.example/status/0.cbor",
+                0,
                 bucket_index,
             )
             .unwrap(),

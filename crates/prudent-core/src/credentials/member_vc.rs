@@ -145,10 +145,7 @@ impl MemberVC {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
         // Status list ref: nested map.
-        let mut slr_map = Map::new();
-        slr_map.insert("bucket_url", self.status_list_ref.bucket_url.clone());
-        slr_map.insert("bucket_index", self.status_list_ref.bucket_index as u64);
-        map.insert("status_list_ref", slr_map);
+        map.insert("status_list_ref", self.status_list_ref.to_map());
         // Transparency proof: nested map.
 
         map
@@ -188,6 +185,19 @@ pub(crate) fn decode_status_list_ref(map: &Map) -> Result<StatusListRef, Credent
         CBORCase::Map(m) => m,
         _ => return Err(CredentialError::NotAMap("status_list_ref not a map")),
     };
+    if slr_map.len() != 3 {
+        return Err(CredentialError::WrongField {
+            field: "status_list_ref",
+            reason: "expected exactly three fields",
+        });
+    }
+    let bucket: u32 =
+        extract_u64(&slr_map, "bucket")?
+            .try_into()
+            .map_err(|_| CredentialError::WrongField {
+                field: "bucket",
+                reason: "value exceeds u32 range",
+            })?;
     let bucket_url = extract_string_capped(&slr_map, "bucket_url", MAX_BUCKET_URL_LEN)?;
     let bucket_index_u64 = extract_u64(&slr_map, "bucket_index")?;
     let bucket_index: u32 =
@@ -197,7 +207,7 @@ pub(crate) fn decode_status_list_ref(map: &Map) -> Result<StatusListRef, Credent
                 field: "bucket_index",
                 reason: "value exceeds u32 range",
             })?;
-    StatusListRef::new(bucket_url, bucket_index)
+    StatusListRef::new(bucket_url, bucket, bucket_index)
 }
 
 #[cfg(test)]
@@ -217,7 +227,8 @@ mod tests {
             capabilities: ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap(),
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 365 * 24 * 60 * 60 * 1000,
-            status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", 42).unwrap(),
+            status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", 0, 42)
+                .unwrap(),
         }
     }
 

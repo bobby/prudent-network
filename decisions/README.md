@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0098](ADR-0098-status-reference-binding.md) | Bind signed status evidence to issuer, canonical list URL and explicit bucket number across verifier/poller/configured RAC checks | Accepted | 2026-12-11 |
 | [0097](ADR-0097-federation-evidence-carriers.md) | Bounded versioned Group evidence in peer admission and signed bootstrap; remove ignored RAC field | Accepted | 2026-12-11 |
 | [0096](ADR-0096-revocable-federation-path-authorization.md) | Require revocable authorization for transitive federation paths | Accepted | 2026-12-11 |
 | [0095](ADR-0095-federation-link-revocation.md) | Enforce every federation link's revocation in the production verifier | Accepted | 2026-12-11 |

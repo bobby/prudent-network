@@ -334,3 +334,35 @@ fn ml_dsa_pk_from_bytes(bytes: &[u8]) -> ml_dsa::VerifyingKey<ml_dsa::MlDsa44> {
         bytes.try_into().expect("ML-DSA-44 verifying-key length");
     ml_dsa::VerifyingKey::<ml_dsa::MlDsa44>::decode(encoded)
 }
+
+#[test]
+fn signed_legacy_status_references_without_a_bucket_number_are_rejected() {
+    use prudent_core::codec::CosePurpose;
+    let (issuer, _) = derive_keyset_from_seed(SEED_ISSUER_A);
+    for (path, purpose) in [
+        (
+            "credentials/negative/missing-bucket-member-001.cbor",
+            CosePurpose::MemberVc,
+        ),
+        (
+            "credentials/negative/missing-bucket-xsite-001.cbor",
+            CosePurpose::XSiteTrust,
+        ),
+        (
+            "credentials/negative/missing-bucket-fg-001.cbor",
+            CosePurpose::FederationGroup,
+        ),
+    ] {
+        let env = assert_envelope_roundtrip_hybrid44(path);
+        let keys: prudent_core::identity::KeySetBytes = (&issuer).into();
+        env.verify_bytes(purpose, &keys.ed25519, &keys.mldsa)
+            .expect("legacy fixture signature remains valid");
+        let rejected = match purpose {
+            CosePurpose::MemberVc => MemberVC::decode_payload(&env.payload).is_err(),
+            CosePurpose::XSiteTrust => XSiteTC::decode_payload(&env.payload).is_err(),
+            CosePurpose::FederationGroup => FederationGroup::decode_payload(&env.payload).is_err(),
+            _ => unreachable!(),
+        };
+        assert!(rejected, "legacy reference accepted: {path}");
+    }
+}

@@ -250,7 +250,7 @@ mod tests {
             recognised_capabilities: caps,
             valid_from: 1_700_000_000_000,
             valid_until,
-            status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0).unwrap(),
+            status_list_ref: StatusListRef::new("https://x.example/0.cbor", 0, 0).unwrap(),
         };
         let payload = tc.encode_payload();
 

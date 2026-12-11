@@ -661,7 +661,7 @@ mod tests {
             subject_keys: kb,
             capabilities: caps,
             valid_until: 1_900_000_000_000,
-            status_list_ref: StatusListRef::new("https://s.example/0.cbor", u32::from(thumb))
+            status_list_ref: StatusListRef::new("https://s.example/0.cbor", 0, u32::from(thumb))
                 .unwrap(),
         }
     }

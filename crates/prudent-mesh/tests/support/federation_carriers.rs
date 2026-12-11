@@ -78,6 +78,7 @@ impl World {
                             "https://{}.example/status/0.cbor",
                             if id == 1 { "d" } else { "a" }
                         ),
+                        0,
                         1,
                     )
                     .unwrap(),
@@ -101,6 +102,7 @@ impl World {
                         valid_until: NOW + 86_400_000,
                         status_list_ref: StatusListRef::new(
                             format!("https://{}.example/status/0.cbor", ["a", "b", "c"][hop]),
+                            0,
                             2,
                         )
                         .unwrap(),
@@ -118,7 +120,7 @@ impl World {
                 unified_capabilities: caps,
                 valid_from: NOW - 1000,
                 valid_until: NOW + 86_400_000,
-                status_list_ref: StatusListRef::new(GROUP_URL, 7).unwrap(),
+                status_list_ref: StatusListRef::new(GROUP_URL, 0, 7).unwrap(),
             },
             &sites[0].secrets,
         )
@@ -187,6 +189,7 @@ impl World {
         gz.write_all(&bits).unwrap();
         let bucket = StatusListBucket {
             bucket: 0,
+            bucket_url: url.to_string(),
             issuer_did: self.sites[site].did.clone(),
             size: 32,
             frozen: false,

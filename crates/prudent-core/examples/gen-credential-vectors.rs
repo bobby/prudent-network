@@ -92,6 +92,7 @@ fn main() {
     write_negative_member_vcs(negative_dir);
     write_negative_x_site_tcs(negative_dir);
     write_negative_federation_groups(negative_dir);
+    write_missing_bucket_references(positive_dir, negative_dir);
 
     println!("\nGenerated credential conformance vectors under spec/vectors/credentials/");
 }
@@ -118,6 +119,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + ONE_YEAR_MS,
         &["mesh.peer"],
         "https://site-a.example/status/0.cbor",
+        0,
         42,
     );
     // 002 — multi-scope, mid-cycle issuance.
@@ -131,6 +133,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + 90 * ONE_DAY_MS + ONE_YEAR_MS,
         &["mesh.peer", "admission.member", "transparency.audit"],
         "https://site-a.example/status/1.cbor",
+        1,
         7,
     );
     // 003 — second issuer Site, empty scope set (verifier admits no
@@ -146,6 +149,7 @@ fn write_positive_member_vcs(dir: &Path) {
         &[],
         "https://site-b.example/status/0.cbor",
         0,
+        0,
     );
     // 004 — long merkle path (8 entries) — covers L7 cap exercise.
     write_member_vc(
@@ -158,6 +162,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + ONE_YEAR_MS,
         &["mesh.peer"],
         "https://site-b.example/status/0.cbor",
+        0,
         12345,
     );
     // 005 — third issuer, single scope, mid-window.
@@ -171,6 +176,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + 30 * ONE_DAY_MS + ONE_YEAR_MS,
         &["admission.member"],
         "https://site-c.example/status/0.cbor",
+        0,
         99,
     );
     // 006 — typical with high bucket_index (exercises u32 encoding).
@@ -184,6 +190,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + ONE_YEAR_MS,
         &["mesh.peer"],
         "https://site-a.example/status/15.cbor",
+        15,
         131_071,
     );
     // 007 — six scopes (mid-range population).
@@ -204,6 +211,7 @@ fn write_positive_member_vcs(dir: &Path) {
             "mesh.bootstrap",
         ],
         "https://site-a.example/status/0.cbor",
+        0,
         88,
     );
     // 008 — short validity (24h re-affirmation window).
@@ -217,6 +225,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + ONE_DAY_MS,
         &["mesh.peer"],
         "https://site-b.example/status/0.cbor",
+        0,
         15,
     );
     // 009 — issued late in epoch — exercises full u64 timestamp encoding.
@@ -230,6 +239,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + 350 * ONE_DAY_MS + ONE_YEAR_MS,
         &["mesh.peer", "mesh.bootstrap"],
         "https://site-c.example/status/2.cbor",
+        2,
         4096,
     );
     // 010 — Site C, max-len DID-shaped URL (still well under the
@@ -244,6 +254,7 @@ fn write_positive_member_vcs(dir: &Path) {
         T0 + ONE_YEAR_MS,
         &["transparency.audit"],
         "https://site-c.example.org/admission/status-list/bucket-0.cbor",
+        0,
         500,
     );
 }
@@ -259,6 +270,7 @@ fn write_member_vc(
     valid_until: u64,
     scopes: &[&str],
     bucket_url: &str,
+    bucket: u32,
     bucket_index: u32,
 ) {
     let (subj_ks, _subj_sks) = derive_keyset_from_seed(subject_seed);
@@ -272,7 +284,7 @@ fn write_member_vc(
         capabilities: ScopeSet::from_strings(scopes.iter().copied()).unwrap(),
         valid_from,
         valid_until,
-        status_list_ref: StatusListRef::new(bucket_url, bucket_index).unwrap(),
+        status_list_ref: StatusListRef::new(bucket_url, bucket, bucket_index).unwrap(),
     };
     let payload = vc.encode_payload();
 
@@ -378,6 +390,7 @@ fn write_positive_x_site_tcs(dir: &Path) {
                     "https://{}/tc-status/0.cbor",
                     issuer.as_str().strip_prefix("did:web:").unwrap()
                 ),
+                0,
                 i as u32,
             )
             .unwrap(),
@@ -461,6 +474,7 @@ fn write_positive_federation_groups(dir: &Path) {
             issuer: admin_a.clone(),
             status_list_ref: StatusListRef::new(
                 "https://admin-a.example/group-status/0.cbor",
+                0,
                 i as u32,
             )
             .unwrap(),
@@ -600,7 +614,7 @@ fn write_positive_offline_offers(dir: &Path) {
             capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
-            status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 42)
+            status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 0, 42)
                 .unwrap(),
         };
         let payload = vc.encode_payload();
@@ -746,7 +760,8 @@ fn write_negative_x_site_tcs(dir: &Path) {
         recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: T0,
         valid_until: T0 + 2 * ONE_YEAR_MS,
-        status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0).unwrap(),
+        status_list_ref: StatusListRef::new("https://site-a.example/tc-status/0.cbor", 0, 0)
+            .unwrap(),
     };
     let payload = tc.encode_payload();
 
@@ -815,7 +830,7 @@ fn write_negative_federation_groups(dir: &Path) {
         valid_from: T0 - 2 * ONE_YEAR_MS,
         valid_until: T0 - 1,
         issuer: admin,
-        status_list_ref: StatusListRef::new("https://admin-a.example/group-status/0.cbor", 7)
+        status_list_ref: StatusListRef::new("https://admin-a.example/group-status/0.cbor", 0, 7)
             .unwrap(),
     };
     let payload = group.encode_payload();
@@ -883,7 +898,7 @@ fn canonical_baseline_vc(issuer: &DidUri, subj_seed: [u8; 32]) -> MemberVC {
         capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: T0,
         valid_until: T0 + ONE_YEAR_MS,
-        status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 1).unwrap(),
+        status_list_ref: StatusListRef::new("https://site-a.example/status/0.cbor", 0, 1).unwrap(),
     }
 }
 
@@ -891,4 +906,60 @@ fn write_bytes(dir: &Path, name: &str, bytes: &[u8]) {
     let path = dir.join(name);
     fs::write(&path, bytes).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     println!("wrote {} ({} bytes)", path.display(), bytes.len());
+}
+
+// Signed legacy two-field references, with otherwise valid current claims.
+fn write_missing_bucket_references(positive: &Path, negative: &Path) {
+    use dcbor::{CBORCase, Map, CBOR};
+    use prudent_core::codec::{cbor::decode_with_limit, cose::HybridEnvelope44, CosePurpose};
+    let (_, signer) = derive_keyset_from_seed(SEED_ISSUER_A);
+    for (input, output, purpose) in [
+        (
+            "member-vc-001.cbor",
+            "missing-bucket-member-001.cbor",
+            CosePurpose::MemberVc,
+        ),
+        (
+            "x-site-tc-001.cbor",
+            "missing-bucket-xsite-001.cbor",
+            CosePurpose::XSiteTrust,
+        ),
+        (
+            "federation-group-001.cbor",
+            "missing-bucket-fg-001.cbor",
+            CosePurpose::FederationGroup,
+        ),
+    ] {
+        let envelope = HybridEnvelope44::decode(&fs::read(positive.join(input)).unwrap()).unwrap();
+        let payload = decode_with_limit(&envelope.payload, 64 * 1024).unwrap();
+        let CBORCase::Map(map) = payload.as_case() else {
+            unreachable!()
+        };
+        let mut legacy = Map::new();
+        for (key, value) in map.iter() {
+            if matches!(key.as_case(), CBORCase::Text(s) if s=="status_list_ref") {
+                let CBORCase::Map(reference) = value.as_case() else {
+                    unreachable!()
+                };
+                let mut old_reference = Map::new();
+                for (k, v) in reference.iter() {
+                    if !matches!(k.as_case(), CBORCase::Text(s) if s=="bucket") {
+                        old_reference.insert(k.clone(), v.clone());
+                    }
+                }
+                legacy.insert(key.clone(), old_reference);
+            } else {
+                legacy.insert(key.clone(), value.clone());
+            }
+        }
+        let payload: CBOR = legacy.into();
+        let signed = HybridEnvelope44::sign(
+            payload.to_cbor_data(),
+            purpose,
+            &signer.ed25519,
+            &signer.mldsa,
+        )
+        .unwrap();
+        write_bytes(negative, output, &signed.encode().unwrap());
+    }
 }

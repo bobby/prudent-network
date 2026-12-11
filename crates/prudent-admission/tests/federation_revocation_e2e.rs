@@ -68,6 +68,7 @@ fn bucket(issuer: &Party, size: u32, revoked: Option<u32>) -> StatusListBucket {
     gzip.write_all(&bits).unwrap();
     StatusListBucket {
         bucket: 0,
+        bucket_url: "https://fixture.invalid/unpublished".to_string(),
         issuer_did: issuer.did.clone(),
         size,
         frozen: false,
@@ -109,7 +110,7 @@ impl World {
             capabilities: caps.clone(),
             valid_from: NOW - 1_000,
             valid_until: NOW + 86_400_000,
-            status_list_ref: StatusListRef::new(MEMBER_URL, 5).unwrap(),
+            status_list_ref: StatusListRef::new(MEMBER_URL, 0, 5).unwrap(),
         };
         let member = sites[3].logged(vc.encode_payload(), CosePurpose::MemberVc);
         let chain = (0..3)
@@ -122,7 +123,7 @@ impl World {
                     recognised_capabilities: caps.clone(),
                     valid_from: NOW - 1_000,
                     valid_until: NOW + 86_400_000,
-                    status_list_ref: StatusListRef::new(link_urls[hop], LINK_BITS[hop]).unwrap(),
+                    status_list_ref: StatusListRef::new(link_urls[hop], 0, LINK_BITS[hop]).unwrap(),
                 };
                 ChainLink::new(sites[hop].logged(tc.encode_payload(), CosePurpose::XSiteTrust))
             })
@@ -171,7 +172,7 @@ impl World {
             unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: NOW - 1_000,
             valid_until: NOW + 86_400_000,
-            status_list_ref: StatusListRef::new(GROUP_URL, 7).unwrap(),
+            status_list_ref: StatusListRef::new(GROUP_URL, 0, 7).unwrap(),
         }
     }
 
@@ -186,6 +187,19 @@ impl World {
     }
 
     fn replace_bucket(&self, url: &str, bucket: StatusListBucket, signer: usize) {
+        self.replace_bucket_as(url, url, bucket, signer);
+    }
+
+    fn replace_bucket_as(
+        &self,
+        url: &str,
+        canonical_url: &str,
+        mut bucket: StatusListBucket,
+        signer: usize,
+    ) {
+        // This fixture publisher chooses the canonical resource before signing;
+        // transport/provider code never rewrites authenticated metadata.
+        bucket.bucket_url = canonical_url.to_string();
         let env = Ed25519Envelope::sign(
             bucket.encode_payload(),
             CosePurpose::StatusBucket,
@@ -514,7 +528,7 @@ fn group_status_is_required_and_issuer_bound_even_when_signed() {
 fn group_status_cannot_reuse_a_foreign_member_bucket_from_the_same_call() {
     let mut world = World::new();
     let mut group = world.group_input(0x55, &[0, 1, 2, 3]);
-    group.status_list_ref = StatusListRef::new(MEMBER_URL, 7).unwrap();
+    group.status_list_ref = StatusListRef::new(MEMBER_URL, 0, 7).unwrap();
     world.groups = vec![world.log_group(group)];
     assert!(matches!(
         world.verifier.verify(world.input()),
@@ -561,4 +575,107 @@ fn a_group_cannot_reuse_a_receipt_for_different_signed_content() {
         world.verifier.verify(world.input()),
         Err(VerifierError::TransparencyBundle(_)) | Err(VerifierError::ContentLog(_))
     ));
+}
+
+#[test]
+fn a_signed_bucket_from_the_same_issuer_must_match_the_members_reference_number() {
+    let world = World::new();
+    world.assert_accepted();
+    let mut replacement = bucket(&world.sites[3], 32, None);
+    replacement.bucket = 1;
+    world.replace_bucket(MEMBER_URL, replacement, 3);
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::StatusFetch(StatusError::BucketMismatch {
+            expected: 0,
+            actual: 1
+        }))
+    ));
+}
+#[test]
+fn every_chain_hop_binds_its_signed_bucket_number() {
+    for (hop, url) in LINK_URLS.iter().enumerate() {
+        let world = World::new();
+        world.assert_accepted();
+        let mut replacement = bucket(&world.sites[hop], 32, None);
+        replacement.bucket = 1;
+        world.replace_bucket(url, replacement, hop);
+        assert!(
+            matches!(world.verifier.verify(world.input()),Err(VerifierError::ChainStatusFetch {hop:actual,source:StatusError::BucketMismatch {expected:0,actual:1}}) if actual==hop)
+        );
+    }
+}
+#[test]
+fn a_group_binds_its_signed_bucket_number() {
+    let world = World::new();
+    world.assert_accepted();
+    let mut replacement = bucket(&world.sites[0], 32, None);
+    replacement.bucket = 1;
+    world.replace_bucket(GROUP_URL, replacement, 0);
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::FederationGroupStatusFetch {
+            source: StatusError::BucketMismatch {
+                expected: 0,
+                actual: 1
+            },
+            ..
+        })
+    ));
+}
+#[test]
+fn cached_chain_status_is_rebound_to_the_groups_expected_number() {
+    let mut world = World::new();
+    let mut input = world.group_input(0x61, &[0, 1, 2, 3]);
+    // Link 0 authenticates A's bucket 0 at this URL before the Group uses it.
+    input.status_list_ref = StatusListRef::new(LINK_URLS[0], 7, 7).unwrap();
+    world.groups = vec![world.log_group(input)];
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::FederationGroupStatusFetch {
+            source: StatusError::BucketMismatch {
+                expected: 7,
+                actual: 0
+            },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn same_issuer_and_number_cannot_substitute_another_status_list_namespace() {
+    let foreign_url = "https://a.example/another-list/0.cbor";
+    for target in ["member", "first", "intermediate", "tail", "group"] {
+        let world = World::new();
+        world.assert_accepted();
+        let (url, site) = match target {
+            "member" => (MEMBER_URL, 3),
+            "first" => (LINK_URLS[0], 0),
+            "intermediate" => (LINK_URLS[1], 1),
+            "tail" => (LINK_URLS[2], 2),
+            "group" => (GROUP_URL, 0),
+            _ => unreachable!(),
+        };
+        world.replace_bucket_as(url, foreign_url, bucket(&world.sites[site], 32, None), site);
+        let error = world.verifier.verify(world.input()).unwrap_err();
+        let source = match error {
+            VerifierError::StatusFetch(source) => {
+                assert_eq!(target, "member");
+                source
+            }
+            VerifierError::ChainStatusFetch { hop, source } => {
+                assert_eq!(hop, site);
+                assert_ne!(target, "member");
+                source
+            }
+            VerifierError::FederationGroupStatusFetch { source, .. } => {
+                assert_eq!(target, "group");
+                source
+            }
+            other => panic!("wrong failure for {target}: {other}"),
+        };
+        assert!(
+            matches!(source,StatusError::BucketUrlMismatch {expected,actual} if expected==url && actual==foreign_url)
+        );
+    }
 }

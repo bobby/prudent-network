@@ -242,7 +242,8 @@ mod tests {
             issuer_parent_caps: parent_scope,
             valid_from,
             valid_until,
-            status_list_ref: StatusListRef::new("https://x.example/tc-status/0.cbor", 0).unwrap(),
+            status_list_ref: StatusListRef::new("https://x.example/tc-status/0.cbor", 0, 0)
+                .unwrap(),
         };
         let issued = build_x_site_tc(input, issuer_secrets).expect("issue TC");
         content_test::logged(

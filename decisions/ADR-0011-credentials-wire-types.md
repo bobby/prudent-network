@@ -1,5 +1,7 @@
 # ADR-0011 — `prudent_core::credentials` + `capability` (Phase 1A.1)
 
+**Status reference/bucket identity layout: Superseded by [ADR-0098](ADR-0098-status-reference-binding.md).** References require an explicit bucket number; signed buckets bind the canonical list URL. Historical two-field references below are not accepted.
+
 **Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
 
 **COSE profile/signing status: Superseded by [ADR-0090](ADR-0090-strict-standard-cose-profile.md).** Unrelated raw-signature rules remain in force.

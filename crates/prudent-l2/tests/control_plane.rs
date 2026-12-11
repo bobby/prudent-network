@@ -87,7 +87,7 @@ fn member_view(kb: &KeySetBytes, thumb: PubkeyThumbprint, id: u8) -> MemberView 
         subject_keys: kb.clone(),
         capabilities: ScopeSet::from_strings(vec!["mesh.l2e2e".to_string()]).unwrap(),
         valid_until: 1_900_000_000_000,
-        status_list_ref: StatusListRef::new("https://s.example/0.cbor", u32::from(id)).unwrap(),
+        status_list_ref: StatusListRef::new("https://s.example/0.cbor", 0, u32::from(id)).unwrap(),
     }
 }
 

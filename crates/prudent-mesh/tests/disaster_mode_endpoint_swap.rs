@@ -123,6 +123,7 @@ fn gzip_bits(size: u32) -> Vec<u8> {
 fn make_bucket(issuer_did: &DidUri) -> StatusListBucket {
     StatusListBucket {
         bucket: 0,
+        bucket_url: BUCKET_URL.to_string(),
         issuer_did: issuer_did.clone(),
         size: 1024,
         frozen: false,
@@ -150,7 +151,7 @@ fn build_vc_envelope(
         capabilities: caps,
         valid_from: VALID_FROM,
         valid_until: VALID_UNTIL,
-        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), bucket_index)
+        status_list_ref: StatusListRef::new(BUCKET_URL.to_string(), 0, bucket_index)
             .expect("URL within cap"),
     };
     let payload = vc.encode_payload();

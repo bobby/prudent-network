@@ -89,7 +89,7 @@ fn build_server_with_member(
         member_vc_id,
         MemberKeyEntry {
             member_ed25519_pub: member.typed.ed25519,
-            status_list_ref: StatusListRef::new(bucket_url.to_string(), bucket_index)
+            status_list_ref: StatusListRef::new(bucket_url.to_string(), 0, bucket_index)
                 .expect("URL within cap"),
             subject_pubkey_thumbprint: member.thumbprint(),
         },
@@ -241,6 +241,7 @@ fn vc_liveness_check_with_status_provider_accepts_unrevoked() {
         bucket_url,
         StatusListBucket {
             bucket: 0,
+            bucket_url: bucket_url.to_string(),
             issuer_did: site.did.clone(),
             size: 128,
             frozen: false,
@@ -389,6 +390,7 @@ fn rejects_revoked_vc_at_request_time() {
         bucket_url,
         StatusListBucket {
             bucket: 0,
+            bucket_url: bucket_url.to_string(),
             issuer_did: site.did.clone(),
             size: 128,
             frozen: false,
@@ -769,4 +771,71 @@ fn _signed_status_helper(
     let mut keys = std::collections::HashMap::new();
     keys.insert(site.did.clone(), site.typed.ed25519);
     SignedStatusProvider::new(raw, keys)
+}
+
+#[test]
+fn configured_rac_liveness_rejects_foreign_issuer_list_or_number() {
+    use prudent_admission::verifier::StatusError;
+    use prudent_core::codec::CosePurpose;
+    use std::collections::HashMap;
+    let site = Party::new(0x98, "site-reference.example");
+    let member = Party::new(0x99, "member-reference.example");
+    let url = "https://site-reference.example/status/0.cbor";
+    let id = [0x98; 16];
+    for failure in ["issuer", "url", "number"] {
+        let (server, _) = build_server_with_member(&site, id, &member, url, 0);
+        let foreign = DidUri::new("did:web:foreign-reference.example").unwrap();
+        let bucket = StatusListBucket {
+            bucket: if failure == "number" { 1 } else { 0 },
+            bucket_url: if failure == "url" {
+                "https://site-reference.example/other/0.cbor"
+            } else {
+                url
+            }
+            .into(),
+            issuer_did: if failure == "issuer" {
+                foreign.clone()
+            } else {
+                site.did.clone()
+            },
+            size: 8,
+            frozen: false,
+            issued_at: NOW_MS,
+            bitstring: gzip_bitstring(8, &[]),
+        };
+        let raw = InMemoryRawStatusProvider::new();
+        raw.insert(
+            url,
+            Ed25519Envelope::sign(
+                bucket.encode_payload(),
+                CosePurpose::StatusBucket,
+                &site.site_signing,
+            )
+            .unwrap(),
+        );
+        let roots = HashMap::from([
+            (site.did.clone(), site.typed.ed25519),
+            (foreign, site.typed.ed25519),
+        ]);
+        let server = server.with_status_provider(Arc::new(SignedStatusProvider::new(raw, roots)));
+        let request = ReAffirmRequest {
+            vc_id: id,
+            subject_pubkey_thumbprint: member.thumbprint(),
+            member_timestamp: NOW_MS,
+            target_site_did: site.did.clone(),
+        };
+        let nonce = NonceMaterial {
+            nonce: [0x98; 16],
+            challenge_id: [0x99; 16],
+        };
+        let error = server
+            .handle_request(&request.encode(), nonce, NOW_MS)
+            .unwrap_err();
+        assert!(match error {
+            RacError::StatusFetch(StatusError::IssuerMismatch { .. }) => failure == "issuer",
+            RacError::StatusFetch(StatusError::BucketUrlMismatch { .. }) => failure == "url",
+            RacError::StatusFetch(StatusError::BucketMismatch { .. }) => failure == "number",
+            _ => false,
+        });
+    }
 }

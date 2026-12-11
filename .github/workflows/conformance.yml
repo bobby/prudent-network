@@ -22,10 +22,12 @@ on:
       - "spec/vectors/transparency/**"
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
-      - "spec/cddl/credentials/transparency-bundle.cddl"
-      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/cddl/credentials/**"
       - "spec/vectors/credentials/**"
+      - "spec/vectors/status-list/**"
+      - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
+      - "dev/check-status-reference-cddl.py"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -51,10 +53,12 @@ on:
       - "spec/vectors/transparency/**"
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
-      - "spec/cddl/credentials/transparency-bundle.cddl"
-      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/cddl/credentials/**"
       - "spec/vectors/credentials/**"
+      - "spec/vectors/status-list/**"
+      - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
+      - "dev/check-status-reference-cddl.py"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -134,8 +138,15 @@ jobs:
         run: |
           cargo run -p prudent-mesh --all-features --example gen-admission-carrier-vectors
           cargo run -p prudent-mesh --example gen-bootstrap-vectors
+      - name: Independent CDDL validates explicit status-reference identity
+        run: python3 dev/check-status-reference-cddl.py
       - name: Independent CDDL validates revocable federation-group payloads
         run: python3 dev/check-federation-group-cddl.py
+      - name: Signed status-bucket witnesses and regeneration
+        run: |
+          cargo test -p prudent-conformance --test status_bucket_vectors --test credential_vectors
+          cargo run -p prudent-core --example gen-status-vectors
+          cargo run -p prudent-core --example gen-credential-vectors
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

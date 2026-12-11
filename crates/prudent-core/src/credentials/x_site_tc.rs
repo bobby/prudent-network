@@ -127,10 +127,7 @@ impl XSiteTC {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
 
-        let mut slr_map = Map::new();
-        slr_map.insert("bucket_url", self.status_list_ref.bucket_url.clone());
-        slr_map.insert("bucket_index", self.status_list_ref.bucket_index as u64);
-        map.insert("status_list_ref", slr_map);
+        map.insert("status_list_ref", self.status_list_ref.to_map());
 
         map
     }
@@ -153,7 +150,8 @@ mod tests {
             recognised_capabilities: ScopeSet::from_strings(["mesh.peer", "service.host"]).unwrap(),
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 2 * 365 * 24 * 60 * 60 * 1000,
-            status_list_ref: StatusListRef::new("https://a.example/tc-status/0.cbor", 7).unwrap(),
+            status_list_ref: StatusListRef::new("https://a.example/tc-status/0.cbor", 0, 7)
+                .unwrap(),
         }
     }
 

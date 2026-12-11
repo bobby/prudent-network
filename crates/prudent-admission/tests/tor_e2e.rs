@@ -37,7 +37,7 @@ fn view(thumb: u8, caps: &[&str], idx: u32) -> MemberView {
         },
         capabilities: ScopeSet::from_strings(caps.iter().map(|s| (*s).to_string())).unwrap(),
         valid_until: 1_900_000_000_000,
-        status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", idx).unwrap(),
+        status_list_ref: StatusListRef::new("https://site.example/status/0.cbor", 0, idx).unwrap(),
     }
 }
 
