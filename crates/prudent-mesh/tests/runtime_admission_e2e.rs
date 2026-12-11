@@ -35,16 +35,13 @@ mod admission_fixtures;
 mod content_log;
 use admission_fixtures::*;
 use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use prudent_core::identity::PubkeyThumbprint;
-use tokio::sync::watch;
-
 use prudent_admission::verifier::Verifier;
-use prudent_core::address::NetworkGid;
+use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
@@ -58,7 +55,7 @@ use prudent_mesh::trust::{
     build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, SiteRootPubkey,
     SnapshotBucket, SnapshotSth, TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
 };
-use prudent_mesh::tun::NoOpTunDevice;
+use prudent_mesh::tun::{MemoryTunDevice, NoOpTunDevice};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
 
@@ -135,40 +132,17 @@ fn dump_vc_counters(m: &MeshMetrics) -> String {
     )
 }
 
-/// Build an admission context plus the revocation-signal sender. The
-/// sender drives `run_runtime`'s ADR-0075 sweep task; tests that exercise
-/// mid-session eviction keep it and fire revoked thumbprints.
-fn admission_ctx_revocable(
-    env: &LoggedEnvelope44,
-) -> (
-    AdmissionContext,
-    watch::Sender<Arc<HashSet<PubkeyThumbprint>>>,
-) {
-    let presentation = VcPresentation {
-        vc_cbor: env.encode().expect("envelope encode"),
-        chain_cbor: vec![],
-        federation_groups_cbor: Vec::new(),
-    };
-    let (revoked_tx, revoked_rx) = watch::channel(Arc::new(HashSet::new()));
-    (
-        AdmissionContext {
-            local_vc: Arc::new(presentation),
-            clock: Arc::new(FixedClock::new(NOW_MS)),
-            revoked_rx,
-            revoked_tx: revoked_tx.clone(),
-            // These tests fire `revoked_tx` directly; no live poll source.
-            revocation_source: None,
-            admitted_members: Arc::new(Mutex::new(HashMap::new())),
-        },
-        revoked_tx,
-    )
-}
-
-/// Admission context for tests that don't exercise revocation. The
-/// signal sender is dropped, so the sweep task exits immediately (a
-/// no-op) — leaving the connection paths exactly as before ADR-0075.
 fn admission_ctx(env: &LoggedEnvelope44) -> AdmissionContext {
-    admission_ctx_revocable(env).0
+    AdmissionContext {
+        local_vc: Arc::new(VcPresentation {
+            vc_cbor: env.encode().expect("envelope encode"),
+            chain_cbor: vec![],
+            federation_groups_cbor: Vec::new(),
+        }),
+        clock: Arc::new(FixedClock::new(NOW_MS)),
+        revocation_source: None,
+        admitted_members: Arc::new(Mutex::new(HashMap::new())),
+    }
 }
 
 // ---- tests ------------------------------------------------------------------
@@ -585,126 +559,6 @@ async fn wrong_scope_vc_blocked_at_gate() {
         .expect("daemon-B run_runtime returned Err on shutdown");
 }
 
-/// ADR-0075 / issue #11: mid-session revocation eviction, end-to-end at
-/// the daemon level. Two daemons connect under admission gating; once
-/// daemon-A has B registered as a direct peer, firing a revocation naming
-/// B on A's revocation signal makes A's `run_runtime` sweep task call
-/// `TreeRunner::disconnect_revoked`, evicting B and bumping the dedicated
-/// `peer_revocation_evicted` counter. In production a `RevocationPoller`
-/// drives this signal; here the test does. This closes the loop the
-/// runner-level `revocation_eviction.rs` test exercises in isolation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revocation_signal_evicts_connected_peer() {
-    const ALICE_SEED: u8 = 0x51;
-    const BOB_SEED: u8 = 0x52;
-    let issuer = Party::from_seed(0x50, "issuer.evict-e2e.example");
-    let alice = Party::from_seed(ALICE_SEED, "alice.evict-e2e.example");
-    let bob = Party::from_seed(BOB_SEED, "bob.evict-e2e.example");
-
-    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
-    let vc_id = [0xB0u8; 16];
-    let mut alice_env = build_vc(&vc_id, &alice, &issuer, mesh_peer.clone(), 10);
-    let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer.clone(), 11);
-    let checkpoint = content_log::checkpoint(&mut [&mut alice_env, &mut bob_env]);
-
-    let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
-    let bob_verifier = build_verifier(&issuer, &checkpoint, &[]);
-
-    let daemon_a = build_daemon([ALICE_SEED; 32], [0xD2; 32], alice_verifier);
-    let daemon_b = build_daemon([BOB_SEED; 32], [0xD4; 32], bob_verifier);
-
-    let a_addr = daemon_a.endpoint.local_addr().unwrap();
-    let a_thumb = daemon_a.thumb;
-    let b_thumb = daemon_b.thumb;
-    let a_metrics = Arc::clone(&daemon_a.metrics);
-
-    // daemon-A keeps its revocation sender so the test can fire it.
-    let (a_ctx, a_revoked_tx) = admission_ctx_revocable(&alice_env);
-
-    let (a_shutdown_tx, a_shutdown_rx) = broadcast::channel::<()>(4);
-    let a_handle = tokio::spawn(run_runtime(
-        a_thumb,
-        daemon_a.self_keyset.clone(),
-        daemon_a.secrets,
-        Vec::new(),
-        None,
-        daemon_a.endpoint.clone(),
-        Arc::new(NoOpTunDevice::new()),
-        Arc::clone(&daemon_a.metrics),
-        false,                                     // ADR-0077: not a gateway in this test
-        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
-        Vec::new(),                           // no federated prefixes (M5)
-        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(a_ctx),
-        a_shutdown_rx,
-    ));
-
-    let bootstrap_for_b = vec![BootstrapPeer {
-        thumbprint: a_thumb,
-        addresses: vec![a_addr],
-        comment: Some("evict-e2e daemon-A".into()),
-    }];
-    let (b_shutdown_tx, b_shutdown_rx) = broadcast::channel::<()>(4);
-    let b_handle = tokio::spawn(run_runtime(
-        b_thumb,
-        daemon_b.self_keyset.clone(),
-        daemon_b.secrets,
-        bootstrap_for_b,
-        None,
-        daemon_b.endpoint.clone(),
-        Arc::new(NoOpTunDevice::new()),
-        Arc::clone(&daemon_b.metrics),
-        false,                                     // ADR-0077: not a gateway in this test
-        tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
-        Vec::new(),                           // no federated prefixes (M5)
-        tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
-        b_shutdown_rx,
-    ));
-
-    // Wait until A has registered B through the gate.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut connected = false;
-    while Instant::now() < deadline {
-        if a_metrics.production_peer_connected_total() >= 1 {
-            connected = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(connected, "daemon-A never registered B before revocation");
-    // Let the PeerReady reach the runner's direct_peers.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-
-    // Fire a revocation naming B on A's signal.
-    a_revoked_tx
-        .send(Arc::new(HashSet::from([b_thumb])))
-        .expect("A revocation receiver alive");
-
-    // A's sweep must evict B — the dedicated counter bumps.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut evicted = false;
-    while Instant::now() < deadline {
-        if a_metrics.peer_revocation_evicted_total() >= 1 {
-            evicted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        evicted,
-        "daemon-A did not evict revoked peer B (peer_revocation_evicted = {})",
-        a_metrics.peer_revocation_evicted_total(),
-    );
-
-    let _ = a_shutdown_tx.send(());
-    let _ = b_shutdown_tx.send(());
-    let _ = timeout(Duration::from_secs(8), a_handle).await;
-    let _ = timeout(Duration::from_secs(8), b_handle).await;
-}
-
-// ---- M4.2b: the RevocationPoller as the production revocation SOURCE ---------
-
 /// Use the strict RFC COSE signing/verification API with the operation-selected
 /// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
@@ -749,13 +603,8 @@ fn site_root_for(issuer: &Party) -> SiteRootPubkey {
     SiteRootPubkey::new(issuer.did.clone(), issuer.bytes.clone())
 }
 
-/// M4.2b (ADR-0080 / ADR-0024): the RevocationPoller drives eviction from the
-/// LIVE snapshot file — no test-fired `revoked_tx`. Two daemons admit each
-/// other; daemon-A runs a poll loop over a file-backed status source. When the
-/// operator rewrites the snapshot file to revoke B (out-of-band), A's poll loop
-/// detects it against the live file, publishes the delta to the sweep, and
-/// evicts B (`peer_revocation_evicted`). This is the production replacement for
-/// the dormant `revoked_tx.closed()` holder — the whole point of M4.2.
+/// A signed status update from the configured file-backed source closes
+/// the live native QUIC connection and halts traffic at both TUN boundaries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocation_poll_evicts_via_live_snapshot_file() {
     const ALICE_SEED: u8 = 0x71;
@@ -802,11 +651,31 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     let a_addr = daemon_a.endpoint.local_addr().unwrap();
     let a_thumb = daemon_a.thumb;
     let b_thumb = daemon_b.thumb;
+    let b_metrics = Arc::clone(&daemon_b.metrics);
+    let a_address = derive_address_rfc4193(TEST_GID, &daemon_a.self_keyset).unwrap();
+    let b_address = derive_address_rfc4193(TEST_GID, &daemon_b.self_keyset).unwrap();
+    let (a_tun, mut a_control) = MemoryTunDevice::new();
+    let (b_tun, mut b_control) = MemoryTunDevice::new();
+    let packet = |reverse, marker| {
+        let (src, dst) = if reverse {
+            (b_address, a_address)
+        } else {
+            (a_address, b_address)
+        };
+        let mut packet = vec![0; 41];
+        packet[0] = 0x60;
+        packet[5] = 1;
+        packet[6] = 59;
+        packet[7] = 64;
+        packet[8..24].copy_from_slice(&src.0);
+        packet[24..40].copy_from_slice(&dst.0);
+        packet[40] = marker;
+        packet
+    };
     let a_metrics = Arc::clone(&daemon_a.metrics);
 
     // daemon-A AdmissionContext WITH a live poll source pointed at the file, at
     // a short interval so the test doesn't wait a full 30 s.
-    let (a_revoked_tx, a_revoked_rx) = watch::channel(Arc::new(HashSet::new()));
     let a_ctx = AdmissionContext {
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
@@ -814,8 +683,6 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
             federation_groups_cbor: Vec::new(),
         }),
         clock: Arc::new(FixedClock::new(NOW_MS)),
-        revoked_rx: a_revoked_rx,
-        revoked_tx: a_revoked_tx,
         revocation_source: Some(RevocationSource {
             provider: build_file_status_provider(
                 &snap_path,
@@ -837,7 +704,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         Vec::new(),
         None,
         daemon_a.endpoint.clone(),
-        Arc::new(NoOpTunDevice::new()),
+        a_tun,
         Arc::clone(&daemon_a.metrics),
         false,
         tokio::sync::watch::channel(false).1,
@@ -860,7 +727,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         bootstrap_for_b,
         None,
         daemon_b.endpoint.clone(),
-        Arc::new(NoOpTunDevice::new()),
+        b_tun,
         Arc::clone(&daemon_b.metrics),
         false,
         tokio::sync::watch::channel(false).1,
@@ -870,51 +737,87 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         b_shutdown_rx,
     ));
 
-    // Wait until A has admitted B.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut connected = false;
-    while Instant::now() < deadline {
-        if a_metrics.production_peer_connected_total() >= 1 {
-            connected = true;
-            break;
+    timeout(Duration::from_secs(8), async {
+        while a_metrics.production_peer_connected_total() == 0
+            || b_metrics.production_peer_connected_total() == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(connected, "daemon-A never admitted B before revocation");
-    // Let the PeerReady reach direct_peers AND the poll loop register B (while its
-    // bucket bit is still clear, so B is in the poller's active set).
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    })
+    .await
+    .expect("both peers must start with a live admitted connection");
 
-    // Operator revokes B out-of-band: rewrite the snapshot file with bob's
-    // bucket index (11) SET. NO manual `revoked_tx` fire — the POLL LOOP must
-    // detect it against the live file and drive the eviction.
-    std::fs::write(
-        &snap_path,
-        admission_snapshot_for(&issuer, &checkpoint, &[11]).encode(),
-    )
-    .expect("rewrite snapshot");
-
-    // The poll loop must evict B — the dedicated counter bumps.
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut evicted = false;
-    while Instant::now() < deadline {
-        if a_metrics.peer_revocation_evicted_total() >= 1 {
-            evicted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(
-        evicted,
-        "daemon-A poll loop did not evict revoked peer B via the live file \
-         (peer_revocation_evicted = {})",
-        a_metrics.peer_revocation_evicted_total(),
+    let outbound = packet(false, 1);
+    a_control.inject_outbound(outbound.clone()).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), b_control.recv_inbound())
+            .await
+            .unwrap(),
+        Some(outbound)
+    );
+    let inbound = packet(true, 2);
+    b_control.inject_outbound(inbound.clone()).await.unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(3), a_control.recv_inbound())
+            .await
+            .unwrap(),
+        Some(inbound)
     );
 
-    let _ = a_shutdown_tx.send(());
-    let _ = b_shutdown_tx.send(());
-    let _ = timeout(Duration::from_secs(8), a_handle).await;
-    let _ = timeout(Duration::from_secs(8), b_handle).await;
+    let updated = dir.path().join("updated.cbor");
+    std::fs::write(
+        &updated,
+        admission_snapshot_for(&issuer, &checkpoint, &[11]).encode(),
+    )
+    .expect("write updated snapshot");
+    std::fs::rename(updated, snap_path).expect("publish the complete snapshot");
+
+    timeout(Duration::from_secs(5), async {
+        while a_metrics.production_peer_disconnected_total() == 0
+            || b_metrics.production_peer_disconnected_total() == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the status poll must close the native connection at both ends");
+    assert_eq!(a_metrics.peer_revocation_evicted_total(), 1);
+    assert_eq!(a_metrics.revocation_poll_failed_total(), 0);
+
+    let a_drops = a_metrics.forwarding_drop_total();
+    let b_drops = b_metrics.forwarding_drop_total();
+    a_control.inject_outbound(packet(false, 3)).await.unwrap();
+    b_control.inject_outbound(packet(true, 4)).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while a_metrics.forwarding_drop_total() == a_drops
+            || b_metrics.forwarding_drop_total() == b_drops
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both outbound loops must process and deny the new packets");
+    let (at_a, at_b) = tokio::join!(
+        timeout(Duration::from_millis(300), a_control.recv_inbound()),
+        timeout(Duration::from_millis(300), b_control.recv_inbound()),
+    );
+    assert!(
+        at_a.is_err() && at_b.is_err(),
+        "traffic crossed the retired link"
+    );
+
+    a_shutdown_tx.send(()).unwrap();
+    b_shutdown_tx.send(()).unwrap();
+    timeout(Duration::from_secs(8), a_handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(8), b_handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 /// ADR-0077 gateway-authorization gate, wired end-to-end through the DAEMON

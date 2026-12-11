@@ -2069,11 +2069,9 @@ impl TreeRunner {
     /// eviction (L11 — distinct from the AEM/operator disconnect
     /// counter).
     ///
-    /// Eviction is keyed by [`PubkeyThumbprint`] — the same key the
-    /// peer table uses — so it needs no retained VC and no parsing of
-    /// the opaque `RevocationMutation` body. The caller supplies the
-    /// revoked set; in production that is a `RevocationPoller` watch
-    /// (ADR-0075 §2).
+    /// This standalone runner API accepts a caller-supplied withdrawal set.
+    /// The native daemon instead applies status decisions directly to its
+    /// connection registry (ADR-0114).
     ///
     /// Snapshots `direct_peers ∩ revoked` under a short state-lock, then
     /// releases the lock and calls [`Self::disconnect_peer`] per target

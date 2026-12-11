@@ -403,12 +403,9 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         federation_groups_cbor: vec![],
     };
     let clock = Arc::new(FixedClock::new(NOW_MS));
-    let (revoked_tx, mut revoked_rx) = watch::channel(Arc::new(std::collections::HashSet::new()));
     let context = AdmissionContext {
         local_vc: Arc::new(presentation(&avc)),
         clock: clock.clone(),
-        revoked_rx: revoked_rx.clone(),
-        revoked_tx: revoked_tx.clone(),
         revocation_source: None,
         admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
@@ -455,11 +452,12 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         [2; 16]
     );
 
-    // Run the actual production reconciliation loop with the old view present.
-    // Counting completed fetches establishes that at least one old-view tick ran.
+    // Pause the first production poll after it has read the old credential's
+    // inactive status, then replace the connection before the decision returns.
     struct CountedStatus {
         inner: InMemoryStatusProvider,
         calls: std::sync::atomic::AtomicUsize,
+        release_first: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
     impl prudent_admission::verifier::StatusBucketProvider for CountedStatus {
         fn fetch(
@@ -472,7 +470,13 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
             prudent_admission::verifier::StatusError,
         > {
             let result = self.inner.fetch(issuer, reference, now_ms);
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.release_first
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
             result
         }
         fn check_known(
@@ -486,16 +490,18 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
             self.inner.check_known(refs, now_ms)
         }
     }
+    let (release_first, wait_first) = std::sync::mpsc::channel();
     let status = Arc::new(CountedStatus {
         inner: InMemoryStatusProvider::new(),
         calls: std::sync::atomic::AtomicUsize::new(0),
+        release_first: std::sync::Mutex::new(wait_first),
     });
-    status.inner.insert(BUCKET_URL, make_bucket(&issuer, &[]));
+    status.inner.insert(BUCKET_URL, make_bucket(&issuer, &[2]));
     let (shutdown, shutdown_rx) = broadcast::channel(1);
     let poller = tokio::spawn(revocation_poll_loop(
         context.admitted_members.clone(),
+        peers.clone(),
         status.clone(),
-        revoked_tx,
         clock.clone(),
         Duration::from_millis(10),
         metrics.clone(),
@@ -531,31 +537,37 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         low.1.quinn().stable_id()
     );
     assert!(rx.try_recv().is_err());
-    // Only the replacement's bit is revoked. A thumbprint-only reconciliation
-    // keeps the old clear bit and cannot publish this withdrawal.
-    status.inner.insert(BUCKET_URL, make_bucket(&issuer, &[3]));
-    let withdrawn = timeout(Duration::from_secs(3), async {
-        loop {
-            if revoked_rx.borrow().contains(&thumb) {
-                break;
-            }
-            revoked_rx.changed().await.unwrap();
+    release_first.send(()).unwrap();
+    tokio::select! {
+        biased;
+        close = low.0.quinn().closed() => {
+            panic!("the previous connection's poll closed its replacement: {close}");
         }
-    })
-    .await;
-    assert!(
-        withdrawn.is_ok(),
-        "the current VC's changed reference must reach withdrawal"
-    );
-    assert_eq!(metrics.revocation_poll_failed_total(), 0);
-    shutdown.send(()).unwrap();
-    poller.await.unwrap();
+        () = wait(|| status.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2) => {}
+    }
+    assert_eq!(metrics.peer_revocation_evicted_total(), 0);
     low.0
         .send_revocation_mutation(b"current admitted connection")
         .unwrap();
     assert!(matches!(next(&mut rx).await, TransportEvent::Frame { from, .. } if from == thumb));
-    low.0.quinn().close(0u32.into(), b"done");
+
+    // The next status change revokes the replacement's own credential.
+    status
+        .inner
+        .insert(BUCKET_URL, make_bucket(&issuer, &[2, 3]));
+    let closed = timeout(Duration::from_secs(3), low.0.quinn().closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(closed, quinn::ConnectionError::ApplicationClosed(close)
+        if close.reason.as_ref() == b"member inactive")
+    );
     assert!(matches!(next(&mut rx).await, TransportEvent::PeerDown(p) if p==thumb));
+    assert_eq!(metrics.peer_revocation_evicted_total(), 1);
+    assert_eq!(metrics.revocation_poll_failed_total(), 0);
+    assert!(peers.get(thumb).is_none());
+    shutdown.send(()).unwrap();
+    poller.await.unwrap();
     assert!(context.admitted_members.lock().unwrap().is_empty());
 }
 

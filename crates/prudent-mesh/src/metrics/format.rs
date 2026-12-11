@@ -421,7 +421,7 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "peer_revocation_evicted_total",
-        "Connected peers evicted by `TreeRunner::disconnect_revoked` because their thumbprint appeared in the revoked set (ADR-0075, mid-session revocation eviction). Distinct from `aem_peer_disconnected_total`: this is the revocation-driven cause specifically. Moves only on genuine credential revocations.",
+        "Member-status evictions. In the native daemon this counts current QUIC connections retired and closed after a successful poll finds the checked credential revoked or expired (ADR-0114).",
         metrics.peer_revocation_evicted_total(),
     );
 

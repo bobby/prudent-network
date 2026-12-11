@@ -41,12 +41,9 @@ fn presentation(vc: &LoggedEnvelope44) -> VcPresentation {
 impl Harness {
     async fn new(a: &Party, vc: &LoggedEnvelope44) -> Self {
         let clock = Arc::new(FixedClock::new(NOW_MS));
-        let (revoked_tx, revoked_rx) = watch::channel(Arc::new(std::collections::HashSet::new()));
         let context = AdmissionContext {
             local_vc: Arc::new(presentation(vc)),
             clock: clock.clone(),
-            revoked_tx,
-            revoked_rx,
             revocation_source: None,
             admitted_members: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };

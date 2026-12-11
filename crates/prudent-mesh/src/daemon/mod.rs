@@ -409,33 +409,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // Multi-peer Group/path selection remains a separate config task.
             federation_groups_cbor: Vec::new(),
         };
-        // ADR-0075 (issue #11): mid-session revocation signal. The daemon
-        // holds the sender; `run_runtime` spawns a sweep task on the
-        // receiver that evicts connected peers via
-        // `TreeRunner::disconnect_revoked`. No real revocation source is
-        // wired yet — production's verifier uses the empty status stub
-        // (`trust_anchors::build_trust_mode`), so the channel stays
-        // open-but-idle and the sweep waits. A `RevocationPoller`
-        // (ADR-0024) over a real status provider replaces this holder
-        // when status polling lands; the eviction loop is already closed.
-        let (revoked_tx, revoked_rx) =
-            tokio::sync::watch::channel(Arc::new(std::collections::HashSet::new()));
-        // Keep a sender clone alive independently so the sweep stays alive even
-        // when no poll source is configured (fail-closed stub). `closed()`
-        // resolves when every receiver drops (i.e. when `run_runtime` returns
-        // at shutdown), so the holder task exits cleanly with no leak. When a
-        // poll source IS configured, the poll loop holds its own clone and
-        // drives this channel (M4.2b).
-        {
-            let holder = revoked_tx.clone();
-            tokio::spawn(async move { holder.closed().await });
-        }
-        // M4.2b: build the live revocation SOURCE when a snapshot is
-        // configured — a file-backed status provider sharing the same snapshot
-        // file the verifier reads (M4.2a), so an operator's out-of-band
-        // revocation propagates to mid-session eviction without a restart.
-        // `None` under the fail-closed stub (no snapshot) leaves the sweep
-        // dormant, exactly as before M4.2.
+        // The file-backed status source checks the same snapshot as admission.
         let revocation_source = match &cfg.admission_snapshot_path {
             Some(path) => {
                 let provider = crate::trust::build_file_status_provider(
@@ -467,8 +441,6 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // (`daemon::runtime` is `#[cfg(not(madsim))]`) so
             // construction here is sound.
             clock: Arc::new(prudent_core::clock::SystemClock),
-            revoked_rx,
-            revoked_tx,
             revocation_source,
             admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
