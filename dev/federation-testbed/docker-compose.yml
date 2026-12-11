@@ -18,7 +18,7 @@
 #   docker compose -f dev/federation-testbed/docker-compose.yml up -d
 #   ./scripts/run-smoke.sh                          # ~1-hour smoke (CI-callable)
 # OR
-#   ./scripts/run-7-day.sh                          # full gate (manual)
+#   ./scripts/run-7-day.sh                          # observation soak (manual)
 #
 # compose v2 does NOT require a top-level `version:` key (silently
 # ignored in v2 and warned-on in v1.27+); omitted here intentionally.

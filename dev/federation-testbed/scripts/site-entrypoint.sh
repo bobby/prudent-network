@@ -6,7 +6,7 @@
 #
 # Naming: SITE_DID is sanitized (`:` and `/` → `_`). For the default
 # `did:web:siteN.testbed` that produces `did_web_siteN.testbed.log` —
-# `measure.sh` globs `did_web_site*.log` to match.
+# `measure.sh` requires the explicit expected Site roster (ADR-0104).
 
 set -euo pipefail
 

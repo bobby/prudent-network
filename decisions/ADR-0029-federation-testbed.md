@@ -1,6 +1,12 @@
 # ADR-0029 — 5-Site federation testbed + Phase 1C close-out
 
 **Status:** Accepted
+
+**Partially superseded by ADR-0104:** the observation report, completeness and
+consumer-readiness claims below are historical. Logging-only application and
+synthetic poller observations cannot establish effective revocation or satisfy
+the real-consumer release gate. Preserve historical smoke artifacts without
+re-attestation; use `docs/consumer-enforcement.md` for current contracts.
 **Date:** 2026-05-19
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0024 (Agent trait + RevocationPoller), ADR-0025/0026/0027/0028 (the four per-agent ADRs the testbed exercises); ROADMAP §5.1 Phase 1C gate; ADR-0022 (walt.id interop scaffold pattern this ADR mirrors); lessons **L11**, **L18**, **L24** (review followup cadence)

@@ -6,7 +6,8 @@
 //! for the member) and zero or more removal markers
 //! (`NebulaRemovalMarker`) on revocation. The operator's deploy
 //! script reads these YAML files and calls `nebula-cert sign`
-//! (mint) / removes the corresponding artifact (revocation).
+//! (mint). Removal markers express deployment intent; they do not invalidate
+//! a client-held certificate (ADR-0104; docs/consumer-enforcement.md).
 //!
 //! # Why a manifest, not a direct `nebula-cert sign` invocation
 //!
@@ -57,10 +58,10 @@ pub struct NebulaCertManifest {
 
 /// Emitted alongside the manifest when a member transitions from
 /// active → revoked between consecutive `apply_state` calls. The
-/// operator's script reads this and removes the corresponding
-/// `*.crt` from Nebula's CA directory (Nebula does not have a CRL
-/// surface; the operational discipline is "short-lived certs +
-/// remove the source files on revocation").
+/// operator must map the member to every still-valid issued certificate
+/// fingerprint and deploy receiver-side Nebula blocklists. Deleting a CA-side
+/// `*.crt` does not invalidate a retained certificate. This marker does not
+/// acknowledge distribution, reload or effective traffic denial (ADR-0104).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NebulaRemovalMarker {
     /// Hex of the revoked member's `subject_pubkey_thumbprint`.

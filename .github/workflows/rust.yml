@@ -14,6 +14,7 @@ on:
       - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
       - "dev/run-madsim-tests.sh"
+      - "dev/federation-testbed/**"
   pull_request:
     paths:
       - "crates/**"
@@ -26,6 +27,7 @@ on:
       - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
       - "dev/run-madsim-tests.sh"
+      - "dev/federation-testbed/**"
   workflow_dispatch:
 
 # Cancel in-flight runs for the same PR on new push.
@@ -88,6 +90,10 @@ jobs:
       # nextest does NOT run doctests — keep them covered explicitly.
       - name: cargo test --doc
         run: cargo test --doc --workspace --release --all-features
+      - name: Real Rust example to observation report (not enforcement)
+        run: |
+          cargo build -p prudent-admission --release --all-features --example prudent-site-daemon
+          python3 dev/federation-testbed/check-example-observation.py --daemon target/release/examples/prudent-site-daemon
 
   # Lane 2: deterministic-runtime simulation via madsim. Lesson L18.
   #

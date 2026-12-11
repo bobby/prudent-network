@@ -9,7 +9,9 @@
 //! Simplest of the four Phase 1C agents:
 //! - One emitted artifact per `apply_state` call (`allowed-peers.json`).
 //! - No per-member sub-files; no cert-mint workflow; no PSK rotation.
-//! - Revocation = absence from the next emitted list.
+//! - Removal from the emitted list is intended peering configuration, not
+//!   effective service-access revocation. An empty upstream AllowedPublicKeys
+//!   list does not mean deny all (ADR-0104; docs/consumer-enforcement.md).
 //!
 //! # Capability gate: `mesh.peer` only
 //!

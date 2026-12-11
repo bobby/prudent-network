@@ -1,148 +1,134 @@
-# Phase 1C.5 — 5-Site Federation Testbed
+# Synthetic federation observation testbed
 
-The Phase 1C exit gate per `ROADMAP §5.1` / `ADR-0029`.
+ADR-0104 supersedes the earlier gate/readiness claims in ADR-0029. This
+instrument drives five mock Site rosters, observes poller revocation deltas and
+projects artifacts through the four adapter agents. The apply scripts **only log
+filenames**. Installing upstream binaries in an image does not run them or prove
+that they deny a revoked member's traffic.
 
-## What this exercises
+The full consumer obligations are in
+[`docs/consumer-enforcement.md`](../../docs/consumer-enforcement.md). Actual
+upstream application, receiver acknowledgements, retained-credential denial,
+existing-session behavior, outage recovery and the physical pilot remain open.
 
-Five Site containers each running the `prudent-site-daemon` example
-binary, wired to all four Phase 1C consumer agents (Nebula CA,
-Yggdrasil allowlist, MeshCore PSK, Tor v3) against the four upstream
-binaries (real `nebula-cert` + `yggdrasil` + `tor`; MeshCore via a
-shell-script ingestion stub per ADR-0029 §"Upstream coverage"). The
-testbed shares a `chaos.json` file across all five containers; the
-chaos script flips revocation bits, each daemon re-reads the file on
-its tick, ticks its poller, and projects the new state through every
-agent. The measure script pairs each revocation with its first
-per-Site observation and computes p95 propagation latency.
+## Run an observation smoke
 
-The Phase 1C exit gate: **p95 revocation propagation < 60s across all
-5 Sites under a 1-revocation-per-minute chaos rate for 7 continuous
-days.**
+Prerequisites: Docker Compose, Python 3.10+, Bash and jq. From the repository root:
 
-## Status
-
-**Pre-attestation scaffold.** This directory holds the runnable plan +
-all the orchestration scripts. The actual 7-day run is per-release
-manual; an operator drives `run-7-day.sh` on real infrastructure and
-records the pass via the attestation discipline below (mirrors the
-Phase 1B.5 walt.id interop pattern at `dev/walt-id-interop/`).
-
-A 1-hour smoke variant (`run-smoke.sh`) is callable on any maintainer
-machine with Docker + the workspace built.
-
-## Architecture
-
-```
-                 ┌────────────────────────────┐
-                 │ admin host (any machine)    │
-                 │  bootstrap.sh               │
-                 │  chaos.sh (rate driver)     │
-                 │  measure.sh (--watch)       │
-                 └─────────┬──────────────────┘
-                           │ writes
-                ┌──────────▼───────────┐
-                │  shared volume        │
-                │  chaos.json           │
-                │  chaos.log            │
-                │  site-logs/*.log      │
-                │  measurements.jsonl   │
-                │  p95.json             │
-                └──┬──┬──┬──┬──┬───────┘
-                   │  │  │  │  │
-              ┌────▼──▼──▼──▼──▼────┐
-              │ 5 × Site containers │
-              │ prudent-site-daemon │
-              │   ↓                 │
-              │ NebulaAgent         │
-              │ YggdrasilAgent      │
-              │ MeshCoreAgent       │
-              │ TorAgent            │
-              │   ↓                 │
-              │ apply-*.sh tails    │
-              │ (logs ingestion)    │
-              └─────────────────────┘
-```
-
-## Files
-
-- `Dockerfile.site` — builds one Site image carrying `prudent-site-daemon`
-  + the four upstream binaries (Nebula + Yggdrasil + Tor; MeshCore as a
-  shell stub).
-- `docker-compose.yml` — 5 Site services on one bridge network; shared
-  `chaos` + `logs` named volumes.
-- `scripts/`:
-  - `bootstrap.sh` — generates per-Site `configs/siteN/config.json`
-    files + seeds an empty `chaos.json`. Idempotent.
-  - `chaos.sh` — appends revocation events to `chaos.json` + logs each
-    event with epoch-ms to `chaos.log`. Supports one-shot or
-    rate-driven mode.
-  - `measure.sh` — pairs `chaos.log` events with first per-Site
-    observation from each Site daemon's stdout log; emits
-    `measurements.jsonl` (per-event) + `p95.json` (rolling p95). Pass /
-    fail gate at `gate_pass: true` when p95 < 60_000 ms.
-  - `run-smoke.sh` — 1-hour smoke (CI-callable; cross-platform Docker).
-  - `run-7-day.sh` — full gate (per-release manual; 7 days calendar time).
-  - `site-entrypoint.sh` — Docker `ENTRYPOINT`; spawns the daemon +
-    the four per-agent apply trampolines.
-  - `apply-{nebula,yggdrasil,meshcore,tor}.sh` — agent emission
-    trampolines. 1C.5 ships them as logging stubs (record per-file
-    ingestion events to `/var/log/prudent/<agent>.log`). Real
-    upstream-binary invocation is a Phase 1D follow-up tracked in
-    ADR-0029.
-
-## Running the smoke
-
-```bash
-cd $(git rev-parse --show-toplevel)
+```sh
 dev/federation-testbed/scripts/run-smoke.sh
 ```
 
-Default settings: 1 hour duration, 1 revocation/min, p95 target 60_000 ms.
-Override via env: `SMOKE_DURATION_SECS=300 CHAOS_RATE=2 ./run-smoke.sh`.
+The default run produces synthetic revokes at one per minute for one hour, stops
+the chaos producer, allows the final 60-second observation window to drain and
+collects a final report. The script exits successfully only for a complete
+passing **observation** report. Success says `OBSERVATION SMOKE PASSED` and
+`enforcement not measured`. Change duration/rate/threshold explicitly:
 
-A passing smoke prints `=== SMOKE PASSED — p95 NNNms < target 60000ms ===`.
-
-## Running the 7-day gate
-
-```bash
-dev/federation-testbed/scripts/run-7-day.sh
+```sh
+SMOKE_DURATION_SECS=300 CHAOS_RATE=2 dev/federation-testbed/scripts/run-smoke.sh
 ```
 
-After a clean run, record the attestation:
+`run-7-day.sh` extends the same instrument to seven days. It is an observation
+soak, not the real-consumer release gate. Neither command has been run as part
+of ADR-0104; the CLI's regression fixtures use synthetic local logs.
 
-```bash
-git rev-parse HEAD                              > dev/federation-testbed/last-pass.txt
-docker image inspect prudent/site:1c --format='{{.Id}}' >> dev/federation-testbed/last-pass.txt
-cp .shared/p95.json                              dev/federation-testbed/last-pass-p95.json
-cp .shared/measurements.jsonl                    dev/federation-testbed/last-pass-measurements.jsonl
-git add dev/federation-testbed/last-pass*
-git commit -m "attest: Phase 1C.5 7-day gate pass (p95 ${P95}ms)"
+## Inputs and correlation
+
+`bootstrap.sh` creates `configs/site0` through `configs/site4`, a mock
+100-member roster and `.shared/chaos.json`. Each Compose Site appends JSON tick
+records to `.shared/site-logs/did_web_siteN.testbed.log`. The host-side
+`chaos.sh` updates the shared revoked set and appends decisions to
+`.shared/chaos.log`. No real federation chains, authoritative status feed or
+application traffic are exercised.
+
+`measure.sh` invokes the stdlib-only `scripts/measure.py`. One-shot exits:
+
+- **0:** complete passing poller observations;
+- **1:** incomplete coverage, rejected input, no events or failed latency target;
+- **2:** configuration/output failure.
+
+Always require both a successful exit and `observation_gate_pass: true` from
+that invocation. An unwritable report destination cannot invalidate an old file;
+its failed invocation is never a success. The summary is atomically replaced;
+a collection-incomplete marker invalidates an earlier success before reading.
+There is one report writer in the smoke. Do not run an additional writer against
+the same report paths.
+
+`measure.sh --watch` retries every 60 seconds, including after a failed sample.
+For a different topology set `EXPECTED_SITES` to comma-separated Site DIDs:
+
+```sh
+EXPECTED_SITES=did:web:site0.testbed,did:web:site1.testbed \
+  dev/federation-testbed/scripts/measure.sh
 ```
 
-If the 7-day run fails (p95 > 60s OR a daemon crash OR a chaos event
-not propagating to any Site within the window), capture the failure
-into a `failures/SEED-<hex>/` tarball with `chaos.log` +
-`site-logs/` + `measurements.jsonl` and file an issue.
+The default expected roster is **all five Compose Sites**. It is never inferred
+from logs present. `CHAOS_LOG`, `SITE_LOGS_DIR`, `OUT_RECORDS`, `OUT_P95` and
+`P95_TARGET_MS` can override paths/threshold. The old `SITE_LOG_GLOB` inference
+and generic `gate_pass` field are removed.
 
-## Known scope omissions (Phase 1D follow-ups)
+Only the JSON `revoked_this_tick` field counts as observation. Match its first
+timestamp at or after an effective revoke and strictly before the next restore.
+Repeated revoke requests while already revoked count as no-ops. A later
+restore/revoke needs a new observation; a prior match cannot satisfy it. A
+restore that a Site never sees can therefore produce a missing observation,
+which must not be hidden. Missing logs/outcomes, malformed/truncated JSON,
+wrong-Site lines, clock regression and ambiguous same-time restore boundaries
+fail the report. Inputs have explicit line/byte/count and retained-memory caps;
+seven days at the default rate/cadence fit those caps.
 
-The 1C.5 testbed is a measurement instrument, not a production
-deployment template. Specifically deferred:
+The synthetic clocks are comparable host/container epoch clocks. The instrument
+detects observed regressions but does not authenticate clocks, prove remote
+ordering for equal-millisecond events or establish real federation latency.
 
-- **Real upstream-binary invocation.** The `apply-*.sh` trampolines
-  currently log per-file ingestion; they don't call `nebula-cert sign`
-  / `yggdrasil-cli` / `tor` `RELOAD`. Validating end-to-end through
-  the real tools is Phase 1D operational work.
-- **Real cross-Site federation chains.** Each Site daemon registers
-  the full 100-member roster directly. A real federation would
-  propagate VC issuance via X-Site TC chains; 1C.5 shortcuts that to
-  isolate the revocation-propagation measurement.
-- **`tc qdisc` WAN-latency emulation.** The `docker-compose.yml`
-  declares a bridge network without per-container latency injection.
-  Adding `tc qdisc add dev eth0 root netem delay 50ms 10ms` at
-  container start would tighten the realism; deferred to Phase 1D.
-- **Real upstream `--ignored` integration tests.** The per-agent
-  `*_e2e.rs` `#[ignore]`-gated upstream tests (Nebula / Yggdrasil /
-  Tor) live in the workspace test suite; running them as part of
-  `run-smoke.sh` would extend the smoke duration meaningfully.
-  Available via `cargo test --features <feature> --test <name> -- --ignored`.
+## Outputs and evidence limits
+
+`.shared/measurements.jsonl` includes every effective revoke/expected-Site pair,
+with `outcome: observed` or `missing`; missing timestamps/latencies are null.
+`.shared/p95.json` follows
+[`observation.schema.json`](observation.schema.json). Its versioned summary has:
+
+- `measurement: poller_observation`, `enforcement: not_measured`;
+- expected Sites/events/pairs, observed/missing counts and missing Site names;
+- input errors and a separate count of reported agent failures;
+- nearest-rank p95 only when coverage is complete and inputs are valid;
+- `observation_gate_pass`, requiring nonzero events, complete coverage, no input
+  errors and p95 strictly below `target_ms` (default 60,000).
+
+Agent failures remain visible even when poller observation succeeds. They do not
+turn this report into projection or enforcement evidence. No output claims that
+a consumer applied a configuration. The JSON Schema also describes the explicit
+failed/incomplete report used when collection cannot produce a full summary.
+
+Run the actual shell/CLI regression fixtures without Docker:
+
+```sh
+python3 -m unittest discover -s dev/federation-testbed/tests -v
+```
+
+CI runs these fixtures, including missing Sites/observations, stale prior
+success, correlation, malformed data and p95 boundaries. It does not start
+upstream consumers or replace their required traffic fixtures.
+
+The Rust Tokio CI lane additionally builds the real example and runs
+`check-example-observation.py --daemon target/release/examples/prudent-site-daemon`.
+This launches the actual verifier-free mock-view daemon, waits for successful
+projection, revokes a synthetic member, and feeds its original JSON output into
+the measurement CLI. It covers the real emitter/reader contract and the emitted
+Nebula removal intent; it still does not exercise an upstream consumer.
+
+## Historical reports
+
+`last-pass.txt`, `last-pass-p95.json` and `last-pass-measurements.jsonl` retain
+their original contents. They were produced by the old parser and the
+logging-only apply path. The old parser omitted missing Sites/observations and
+used an unrestricted text match. Those artifacts establish neither complete
+observation, actual consumer enforcement nor a seven-day release gate. They
+have not been regenerated, relabeled as new runs or re-attested.
+
+For a new observation run, archive the exact source commit, image ID, configured
+expected roster, raw chaos/Site logs and both current outputs under a distinct
+run directory. Label it **synthetic poller observation**. Failures must retain
+missing outcomes and errors. For actual pilot/security readiness use the
+consumer enforcement fixture and evidence requirements linked above.
