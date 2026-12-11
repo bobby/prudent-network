@@ -22,9 +22,10 @@
 //! HTTPS fetch cert-bound to the `did:web` host and (b) each
 //! contained TC envelope's hybrid signature. The discovery engine
 //! verifies neither — it only assembles a candidate chain. The
-//! `walk_chain` caller is responsible for the cryptographic
-//! validation, which includes the L25 domain-separated signing
-//! input check (ADR-0033).
+//! authorizing caller MUST use `Verifier::verify`: signatures alone are not
+//! admission. That engine also enforces link status/receipts and requires one
+//! current, unrevoked anchor-issued group covering the entire multi-hop path
+//! (ADR-0095/0096). Discovery does not confer transitive trust.
 //!
 //! # Bounds (L7)
 //!

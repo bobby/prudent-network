@@ -459,6 +459,11 @@ fn write_positive_federation_groups(dir: &Path) {
             valid_from: *valid_from,
             valid_until: *valid_from + ONE_YEAR_MS,
             issuer: admin_a.clone(),
+            status_list_ref: StatusListRef::new(
+                "https://admin-a.example/group-status/0.cbor",
+                i as u32,
+            )
+            .unwrap(),
         };
         let payload = group.encode_payload();
 
@@ -810,6 +815,8 @@ fn write_negative_federation_groups(dir: &Path) {
         valid_from: T0 - 2 * ONE_YEAR_MS,
         valid_until: T0 - 1,
         issuer: admin,
+        status_list_ref: StatusListRef::new("https://admin-a.example/group-status/0.cbor", 7)
+            .unwrap(),
     };
     let payload = group.encode_payload();
 
@@ -824,6 +831,35 @@ fn write_negative_federation_groups(dir: &Path) {
     let env = group.encode_to_envelope(sig);
     let bytes = env.encode().expect("federation-group expired encode");
     write_bytes(dir, "expired-temporal-fg-001.cbor", &bytes);
+
+    // ADR-0096 — a correctly signed legacy claim without a status reference
+    // is structurally inadmissible. No decoder compatibility path is retained.
+    let value = prudent_core::codec::cbor::decode_with_limit(&payload, 64 * 1024).unwrap();
+    let dcbor::CBORCase::Map(map) = value.as_case() else {
+        unreachable!()
+    };
+    let mut legacy = dcbor::Map::new();
+    for (key, value) in map.iter() {
+        if !matches!(key.as_case(), dcbor::CBORCase::Text(s) if s == "status_list_ref") {
+            legacy.insert(key.clone(), value.clone());
+        }
+    }
+    legacy.insert("valid_from", T0);
+    legacy.insert("valid_until", T0 + ONE_YEAR_MS);
+    let payload: dcbor::CBOR = legacy.into();
+    let (_, legacy_signer) = derive_keyset_from_seed(SEED_ISSUER_A);
+    let env = prudent_core::codec::cose::HybridEnvelope44::sign(
+        payload.to_cbor_data(),
+        prudent_core::codec::CosePurpose::FederationGroup,
+        &legacy_signer.ed25519,
+        &legacy_signer.mldsa,
+    )
+    .unwrap();
+    write_bytes(
+        dir,
+        "missing-status-ref-fg-001.cbor",
+        &env.encode().unwrap(),
+    );
 }
 
 // --- helpers -------------------------------------------------------------

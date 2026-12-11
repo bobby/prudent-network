@@ -43,7 +43,9 @@
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup};
+use prudent_core::credentials::{
+    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, StatusListRef, MAX_BUCKET_URL_LEN,
+};
 use prudent_core::identity::SecretKeyBundle;
 
 use super::error::FederationGroupIssueError;
@@ -66,6 +68,8 @@ pub struct FederationGroupIssuanceInput {
     /// Validity window.
     pub valid_from: u64,
     pub valid_until: u64,
+    /// Caller-allocated distinct status entry for this group (ADR-0096).
+    pub status_list_ref: StatusListRef,
 }
 
 /// Signed draft awaiting detached transparency logging — the typed [`FederationGroup`] + its envelope.
@@ -97,7 +101,7 @@ impl SignedFederationGroup {
 }
 
 /// Sign a [`FederationGroup`] using the admin Site's root
-/// [`SecretKeyBundle`]. Enforces four pre-sign gates before
+/// [`SecretKeyBundle`]. Enforces membership, validity and status-reference gates before
 /// computing the hybrid signature.
 pub fn build_federation_group(
     input: FederationGroupIssuanceInput,
@@ -133,6 +137,16 @@ pub fn build_federation_group(
         }
     }
 
+    // A caller can construct StatusListRef literally, bypassing its constructor.
+    if input.status_list_ref.bucket_url.len() > MAX_BUCKET_URL_LEN {
+        return Err(
+            prudent_core::credentials::CredentialError::BucketUrlTooLong(
+                input.status_list_ref.bucket_url.len(),
+            )
+            .into(),
+        );
+    }
+
     // 5. Build the typed credential.
     let group = FederationGroup {
         group_id: input.group_id,
@@ -141,6 +155,7 @@ pub fn build_federation_group(
         valid_from: input.valid_from,
         valid_until: input.valid_until,
         issuer: input.admin_did,
+        status_list_ref: input.status_list_ref,
     };
 
     // 6. Sign the L25 domain-separated signing input (ADR-0033).
@@ -190,6 +205,8 @@ mod tests {
                 .unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 7)
+                .unwrap(),
         }
     }
 
@@ -326,10 +343,25 @@ mod tests {
             unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             valid_from: T0,
             valid_until: T0 + ONE_YEAR_MS,
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 8)
+                .unwrap(),
         };
         let issued = build_federation_group(input, &secrets).expect("admin-as-member is legal");
         assert_eq!(issued.group.member_sites.len(), 2);
         assert_eq!(issued.group.member_sites[0], admin_did);
+    }
+
+    #[test]
+    fn literal_status_reference_cannot_bypass_the_url_cap() {
+        let (_, secrets) = admin_secrets();
+        let mut input = three_member_input();
+        input.status_list_ref.bucket_url = "x".repeat(MAX_BUCKET_URL_LEN + 1);
+        assert!(matches!(
+            build_federation_group(input, &secrets),
+            Err(FederationGroupIssueError::InvalidStatusReference(
+                prudent_core::credentials::CredentialError::BucketUrlTooLong(_)
+            ))
+        ));
     }
 
     #[test]

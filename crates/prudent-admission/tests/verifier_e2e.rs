@@ -380,7 +380,7 @@ fn accepts_happy_path_one_hop_chain() {
 }
 
 #[test]
-fn accepts_happy_path_two_hop_chain_a_b_c() {
+fn accepts_two_hop_chain_with_anchor_issued_group() {
     // Genuine A→B→C chain: A is the trusted root, B is a delegate
     // Site, C is the credential issuer. Exercises the prior-subject-
     // keys carry-forward inside the walker (B's keys flow from
@@ -414,10 +414,19 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
     status.insert(bucket_url, make_bucket(&issuer_c, 128, &[]));
     status.insert(chain_status_url(&root_a), make_bucket(&root_a, 128, &[]));
     status.insert(chain_status_url(&site_b), make_bucket(&site_b, 128, &[]));
+    status.insert(group_status_url(&root_a), make_bucket(&root_a, 128, &[]));
 
     // Hop 1: A→B with caps_ab. Hop 2: B→C with caps_bc ⊆ caps_ab.
     let l_ab = build_chain_link(&root_a, &site_b, caps_ab, VALID_FROM, VALID_UNTIL);
     let l_bc = build_chain_link(&site_b, &issuer_c, caps_bc.clone(), VALID_FROM, VALID_UNTIL);
+    let group = build_federation_group(
+        [0x46; 16],
+        &root_a,
+        &[&root_a.did, &site_b.did, &issuer_c.did],
+        caps_bc.clone(),
+        VALID_FROM,
+        VALID_UNTIL,
+    );
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: root_a.did.clone(),
@@ -436,7 +445,7 @@ fn accepts_happy_path_two_hop_chain_a_b_c() {
                 required_capability: req.clone(),
                 now_ms: NOW_MS,
                 active_deltas: vec![],
-                federation_groups: vec![],
+                federation_groups: vec![group],
             };
             content_log::refresh(&mut input, &sth_cache, NOW_MS / 1000);
             input
@@ -1196,6 +1205,7 @@ fn build_federation_group(
         valid_from,
         valid_until,
         issuer: admin.did.clone(),
+        status_list_ref: StatusListRef::new(group_status_url(admin), 7).unwrap(),
     };
     let payload = group.encode_payload();
 
@@ -1215,6 +1225,13 @@ fn build_federation_group(
         CosePurpose::FederationGroup,
         &admin.bytes,
         log_id(),
+    )
+}
+
+fn group_status_url(admin: &Party) -> String {
+    format!(
+        "https://{}/group-status/0.cbor",
+        admin.did.as_str().strip_prefix("did:web:").unwrap()
     )
 }
 
@@ -1396,6 +1413,8 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
     // add audit.read via a Delta, the group restricts it back out.
     let admin = Party::new(0xF0, "fed-admin.example");
     let mut w = World::happy();
+    w.status
+        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
     // Add `admin` to trusted roots by reconstructing the verifier.
     let trusted = vec![
         TrustedRoot {
@@ -1460,9 +1479,8 @@ fn federation_group_with_trusted_admin_restricts_effective_scope() {
 }
 
 #[test]
-fn federation_group_with_untrusted_admin_silently_skipped() {
-    // A group whose admin isn't a trusted root is silently skipped
-    // by `expand_groups` — verify the base scope still applies.
+fn rejects_presented_federation_group_with_untrusted_admin() {
+    // Invalid presented evidence cannot silently disappear from composition.
     let untrusted_admin = Party::new(0xF1, "rogue-admin.example");
     let w = World::happy();
     let group = build_federation_group(
@@ -1474,8 +1492,7 @@ fn federation_group_with_untrusted_admin_silently_skipped() {
         VALID_UNTIL,
     );
     // The verifier was constructed with only `w.issuer` as a
-    // trusted root, so untrusted_admin is unknown. The group should
-    // be skipped — the verifier accepts audit.read from the base.
+    // trusted root, so the group cannot be authenticated.
     let req = Scope::admission("audit.read").unwrap();
     let res = w.verifier.verify(VerifierInput {
         envelope: w.envelope.clone(),
@@ -1485,8 +1502,10 @@ fn federation_group_with_untrusted_admin_silently_skipped() {
         active_deltas: vec![],
         federation_groups: vec![group],
     });
-    let verified = res.expect("untrusted group skipped, base accepts");
-    assert!(verified.effective_capabilities.contains(&req));
+    assert!(
+        matches!(res, Err(VerifierError::FederationGroupUntrusted { group_id })
+        if group_id == [0x70; 16])
+    );
 }
 
 #[test]
@@ -1551,6 +1570,8 @@ fn federation_group_ceiling_overrides_delta_added_scope() {
     // World has the issuer trusted as a root.
     let admin = Party::new(0xCA, "fed-admin-ceiling.example");
     let mut w = World::happy();
+    w.status
+        .insert(group_status_url(&admin), make_bucket(&admin, 128, &[]));
     w.verifier = Verifier::new(
         vec![
             TrustedRoot {

@@ -1,5 +1,7 @@
 # ADR-0032 — Federation Group issuer (Phase 1D.2)
 
+**Group wire/authorization contract: Superseded by [ADR-0096](ADR-0096-revocable-federation-path-authorization.md).** A signed status reference is mandatory, with no unrevocable legacy format; complete-path authorization and group status are enforced in the production verifier.
+
 **Transparency receipt/leaf convention: Superseded by [ADR-0091](ADR-0091-content-bound-private-transparency.md).** Historical embedded-proof/UUID claims below are not the current protocol.
 
 **Status:** Accepted

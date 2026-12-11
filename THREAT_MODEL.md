@@ -140,7 +140,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Stripping attack (single-sig acceptance) | `COSE_Sign` two-entry envelope, rejected at type level (L4) | PROTOCOLS §3.1, ADMISSION §4.1 |
 | Hybrid envelope confusion (e.g., `COSE_Sign1` accepted where `COSE_Sign` required) | Distinct outer `alg` codepoints (`-65010`, `-65011`); verifier rejects mismatch | PROTOCOLS §3.1 |
 | Replayed Re-Affirmation Credential | 5-minute challenge window + nonce uniqueness bloom + challenge-ID single-use | ADMISSION §7.2 |
-| Status-list staleness causing accepted-revoked VC | 24-hour cache TTL nominal; mutation feed for low-latency push | ADMISSION §3.5 |
+| Status-list staleness causing accepted-revoked VC | Required: bounded nominal/disaster freshness and rollback protection; full provider/verifier enforcement remains #80/#63 work | ADMISSION §3.5 |
 | Capability-scope overreach by issuing Site | Authority chain ⊆ parent capability at each link (L8); capability scopes are literal, not hierarchically expanded by default | ADMISSION §11 |
 | Forged inclusion proof | Verifier validates proof against cached STH; consistency proof required when advancing STH (L11 — make miss visible) | ADMISSION §3.4 |
 | Status-bucket index confusion | `(bucket, index)` tuple is bound to the VC at issuance; verifier checks bit in named bucket only | ADMISSION §3.3 |
@@ -151,12 +151,12 @@ Each subsection names threats, the named mitigation, and the spec section that d
 
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
-| X-Site TC chain forgery | Each chain link is a separate signed VC; verifier validates at least one link via pull path from issuer's DID Doc | ADMISSION §5.2 |
-| Transitive trust abuse (A → B → C interpreted as A → C) | Required: no transitive trust by default; explicit Federation Group authorization. Enforcement remains a #67 blocker | ADMISSION §5.2 |
+| X-Site TC chain forgery | Every link's signature, continuity, authority, validity, status and receipt are checked; trusted publication/pull freshness remains #14/#67 work | ADMISSION §5.2 |
+| Transitive trust abuse (A → B → C interpreted as A → C) | One current, unrevoked anchor-issued Group must cover the entire multi-hop path; partial declarations cannot be unioned (ADR-0096) | ADMISSION §5.2.1 |
 | Revoked X-Site TC retained with an unexpired member VC | Production verifier checks every link's own status reference and issuer binding (ADR-0095); freshness/rollback and existing-session withdrawal remain #80/#67/#72 gates | ADMISSION §5.2 |
 | Foreign signed status bucket substituted for a credential's issuer | Consuming verifier matches the signed bucket issuer to the authenticated member/link issuer; provider still authenticates the bucket signature | ADMISSION §5.2 |
 | Cross-Site Re-Affirmation by hostile Site | Issuing Site is named in the RAC; downstream verifiers can audit and revoke | ADMISSION §7.3 |
-| Federation Group Credential overreach | Capability intersection is implemented; revocable group authorization and its missing status reference remain #67 work | ADMISSION §5.2 |
+| Federation Group Credential overreach | Mandatory signed revocation reference and final scope intersection (ADR-0096); withholding optional presented groups is not a global policy, and existing-session withdrawal remains #67/#72 | ADMISSION §5.2.1 |
 
 ### 4.4 Disaster Mode
 

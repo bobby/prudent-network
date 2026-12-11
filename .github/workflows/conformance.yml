@@ -17,6 +17,9 @@ on:
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
       - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/vectors/credentials/**"
+      - "dev/check-federation-group-cddl.py"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -37,6 +40,9 @@ on:
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
       - "spec/cddl/credentials/transparency-bundle.cddl"
+      - "spec/cddl/credentials/federation-group.cddl"
+      - "spec/vectors/credentials/**"
+      - "dev/check-federation-group-cddl.py"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -102,6 +108,8 @@ jobs:
           working-directory: dev/cddl-oracle
       - name: Independent CDDL oracle checks empty, nonempty and bounded paths
         run: python3 dev/check-transparency-cddl.py
+      - name: Independent CDDL validates revocable federation-group payloads
+        run: python3 dev/check-federation-group-cddl.py
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

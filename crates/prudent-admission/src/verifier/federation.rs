@@ -96,6 +96,11 @@ mod tests {
             valid_from,
             valid_until,
             issuer: DidUri::new(admin_did).unwrap(),
+            status_list_ref: prudent_core::credentials::StatusListRef::new(
+                "https://admin.example/group-status/0.cbor",
+                7,
+            )
+            .unwrap(),
         }
     }
 

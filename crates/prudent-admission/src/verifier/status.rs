@@ -7,12 +7,12 @@
 //! [`StatusBucketProvider`] trait so tests can inject pre-decoded
 //! buckets keyed by URL.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::DidUri;
-use prudent_core::status_list::StatusListBucket;
+use prudent_core::credentials::{DidUri, StatusListRef};
+use prudent_core::status_list::{DecompressedBucket, StatusListBucket, StatusListBucketError};
 use thiserror::Error;
 
 /// Errors returned by [`StatusBucketProvider::fetch`] and the
@@ -69,6 +69,61 @@ pub trait StatusBucketProvider: Send + Sync {
     /// MUST have verified the bucket's signature before returning;
     /// see the trait-level "Implementor contract" note.
     fn fetch(&self, bucket_url: &str) -> Result<StatusListBucket, StatusError>;
+}
+
+/// Per-verification evidence only: at most one member, MAX_CHAIN_HOPS links and
+/// MAX_PRESENTED_GROUPS groups. Never reuse this cache across authorization calls.
+pub(super) struct StatusChecks<'a> {
+    provider: &'a dyn StatusBucketProvider,
+    buckets: HashMap<String, (DidUri, DecompressedBucket)>,
+}
+
+pub(super) enum StatusCheckError {
+    Fetch(StatusError),
+    Bucket(StatusListBucketError),
+}
+
+impl<'a> StatusChecks<'a> {
+    pub(super) fn new(provider: &'a dyn StatusBucketProvider) -> Self {
+        Self {
+            provider,
+            buckets: HashMap::new(),
+        }
+    }
+
+    /// Authenticate/inflate once per URL, bind the issuer at every use, then
+    /// query the credential's own bit. Freshness/rollback remains #80.
+    pub(super) fn is_revoked(
+        &mut self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+    ) -> Result<bool, StatusCheckError> {
+        let (bucket_issuer, bits) = match self.buckets.entry(reference.bucket_url.clone()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bucket = self
+                    .provider
+                    .fetch(&reference.bucket_url)
+                    .map_err(StatusCheckError::Fetch)?;
+                if &bucket.issuer_did != issuer {
+                    return Err(StatusCheckError::Fetch(StatusError::IssuerMismatch {
+                        expected: issuer.clone(),
+                        actual: bucket.issuer_did,
+                    }));
+                }
+                let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
+                entry.insert((bucket.issuer_did, bits))
+            }
+        };
+        if bucket_issuer != issuer {
+            return Err(StatusCheckError::Fetch(StatusError::IssuerMismatch {
+                expected: issuer.clone(),
+                actual: bucket_issuer.clone(),
+            }));
+        }
+        bits.is_revoked(reference.bucket_index)
+            .map_err(StatusCheckError::Bucket)
+    }
 }
 
 /// In-memory status provider keyed by URL. Used by tests that

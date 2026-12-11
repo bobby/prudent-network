@@ -1,5 +1,7 @@
 # ADR-0017 — Phase 1A deferred items: Capability Delta + Federation Group + signed status provider (Phase 1B.0)
 
+**Group admission semantics: Superseded by [ADR-0096](ADR-0096-revocable-federation-path-authorization.md).** Presented groups require explicit validity, status and transparency validation; multi-hop paths require an anchor-issued group covering every path Site. Historical silent-skip behavior is removed. Presented scope ceilings are not a global mandatory group policy.
+
 **Status:** Accepted
 **Date:** 2026-05-18
 **Deciders:** Bobby Calderwood (Evident Systems)

@@ -27,11 +27,11 @@ use prudent_conformance::{
     load_vector,
     vectors::{
         CRED_NEGATIVE_CHAIN_BREAK_XSITE_001, CRED_NEGATIVE_EXPIRED_TEMPORAL_FG_001,
-        CRED_NEGATIVE_EXPIRED_TEMPORAL_MEMBER_001, CRED_NEGATIVE_STRIPPING_MEMBER_001,
-        CRED_NEGATIVE_STRIPPING_XSITE_001, CRED_NEGATIVE_THUMBPRINT_MISMATCH_MEMBER_001,
-        CRED_POSITIVE_CAPABILITY_DELTA_ALL, CRED_POSITIVE_FEDERATION_GROUP_ALL,
-        CRED_POSITIVE_MEMBER_VC_ALL, CRED_POSITIVE_OFFLINE_OFFER_ALL, CRED_POSITIVE_RAC_ALL,
-        CRED_POSITIVE_XSITE_TC_ALL,
+        CRED_NEGATIVE_EXPIRED_TEMPORAL_MEMBER_001, CRED_NEGATIVE_MISSING_STATUS_REF_FG_001,
+        CRED_NEGATIVE_STRIPPING_MEMBER_001, CRED_NEGATIVE_STRIPPING_XSITE_001,
+        CRED_NEGATIVE_THUMBPRINT_MISMATCH_MEMBER_001, CRED_POSITIVE_CAPABILITY_DELTA_ALL,
+        CRED_POSITIVE_FEDERATION_GROUP_ALL, CRED_POSITIVE_MEMBER_VC_ALL,
+        CRED_POSITIVE_OFFLINE_OFFER_ALL, CRED_POSITIVE_RAC_ALL, CRED_POSITIVE_XSITE_TC_ALL,
     },
 };
 use prudent_core::codec::cbor::roundtrip_check;
@@ -307,6 +307,23 @@ fn negative_expired_temporal_fg_001_decodes_well_formed() {
         "expired federation-group must carry valid_until BEFORE T0; got {}",
         group.valid_until,
     );
+}
+
+#[test]
+fn negative_legacy_group_cannot_omit_its_revocation_reference() {
+    let bytes = load_vector(CRED_NEGATIVE_MISSING_STATUS_REF_FG_001).expect("vector load");
+    let env = HybridEnvelope44::decode(&bytes).expect("valid hybrid envelope");
+    let (ed, ml) = issuer_pubkeys_for(&DidUri::new("did:web:admin-a.example").unwrap());
+    env.verify(
+        prudent_core::codec::CosePurpose::FederationGroup,
+        &ed,
+        &ml_dsa_pk_from_bytes(&ml),
+    )
+    .expect("legacy fixture has a valid hybrid signature under the pinned issuer");
+    assert!(matches!(
+        FederationGroup::decode_from_envelope(&env),
+        Err(CredentialError::MissingField("status_list_ref"))
+    ));
 }
 
 // --- shared ML-DSA pubkey decoder ----------------------------------------

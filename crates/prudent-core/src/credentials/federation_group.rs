@@ -1,19 +1,19 @@
 //! Federation Group Credential (`ADMISSION.md §5.2`).
 //!
 //! Explicitly enumerates a transitive federation group's member Sites
-//! and the unified capability scope. The spec leaves the wire-format
-//! under-specified at §5.2; the shape here follows the credential
-//! pattern with `member_sites` (a `Vec` of `DidUri`) and
-//! `unified_capabilities` (a `ScopeSet`).
+//! and the unified capability scope, with a mandatory signed revocation
+//! reference per ADMISSION §5.2.1 / ADR-0096. There is no legacy format.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use dcbor::{Map, CBOR};
+use dcbor::{CBORCase, Map, CBOR};
 
+use super::member_vc::decode_status_list_ref;
 use super::{
     extract_bytes16, extract_protocol_version, extract_scope_set, extract_string_capped,
-    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, MAX_DID_URI_LEN,
+    extract_u64, insert_bytes, scope_set_strings, CredentialError, DidUri, StatusListRef,
+    MAX_DID_URI_LEN,
 };
 use crate::capability::ScopeSet;
 use crate::codec::cose::HybridEnvelope44;
@@ -39,6 +39,8 @@ pub struct FederationGroup {
     pub valid_until: u64,
     /// Group admin Site that issued this credential.
     pub issuer: DidUri,
+    /// Mandatory administrator-issued revocation entry (ADR-0096).
+    pub status_list_ref: StatusListRef,
 }
 
 impl FederationGroup {
@@ -63,18 +65,36 @@ impl FederationGroup {
         extract_protocol_version(&map, 1)?;
 
         let group_id = extract_bytes16(&map, "group_id")?;
-        let member_dids_raw: Vec<String> = map
-            .extract::<&str, Vec<String>>("member_sites")
-            .map_err(|e| match map.get::<&str, CBOR>("member_sites") {
-                None => CredentialError::MissingField("member_sites"),
-                Some(_) => CredentialError::Dcbor(alloc::format!("member_sites: {e}")),
-            })?;
+        let member_value = map
+            .get::<&str, CBOR>("member_sites")
+            .ok_or(CredentialError::MissingField("member_sites"))?;
+        let CBORCase::Array(member_dids_raw) = member_value.as_case() else {
+            return Err(CredentialError::WrongField {
+                field: "member_sites",
+                reason: "expected array",
+            });
+        };
+        if member_dids_raw.is_empty() {
+            return Err(CredentialError::WrongField {
+                field: "member_sites",
+                reason: "group must have members",
+            });
+        }
         if member_dids_raw.len() > MAX_GROUP_MEMBERS {
             return Err(CredentialError::TooManyGroupMembers(member_dids_raw.len()));
         }
         let mut member_sites: Vec<DidUri> = Vec::with_capacity(member_dids_raw.len());
-        for s in member_dids_raw {
-            let did = DidUri::new(s)?;
+        for value in member_dids_raw {
+            let CBORCase::Text(s) = value.as_case() else {
+                return Err(CredentialError::WrongField {
+                    field: "member_sites",
+                    reason: "expected text DID",
+                });
+            };
+            if s.len() > MAX_DID_URI_LEN {
+                return Err(CredentialError::DidUriTooLong(s.len()));
+            }
+            let did = DidUri::new(s.clone())?;
             if member_sites.iter().any(|m| m == &did) {
                 return Err(CredentialError::DuplicateGroupMember(
                     did.as_str().to_string(),
@@ -86,6 +106,13 @@ impl FederationGroup {
         let valid_from = extract_u64(&map, "valid_from")?;
         let valid_until = extract_u64(&map, "valid_until")?;
         let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
+        let status_list_ref = decode_status_list_ref(&map)?;
+        if valid_until <= valid_from {
+            return Err(CredentialError::WrongField {
+                field: "valid_until",
+                reason: "must follow valid_from",
+            });
+        }
 
         let claim = Self {
             group_id,
@@ -94,6 +121,7 @@ impl FederationGroup {
             valid_from,
             valid_until,
             issuer,
+            status_list_ref,
         };
         if claim.encode_payload() != payload {
             return Err(CredentialError::WrongField {
@@ -121,6 +149,10 @@ impl FederationGroup {
         map.insert("valid_from", self.valid_from);
         map.insert("valid_until", self.valid_until);
         map.insert("issuer", self.issuer.as_str().to_string());
+        let mut status = Map::new();
+        status.insert("bucket_url", self.status_list_ref.bucket_url.clone());
+        status.insert("bucket_index", self.status_list_ref.bucket_index as u64);
+        map.insert("status_list_ref", status);
 
         map
     }
@@ -142,6 +174,8 @@ mod tests {
             valid_from: 1_700_000_000_000,
             valid_until: 1_700_000_000_000 + 365 * 24 * 60 * 60 * 1000,
             issuer: DidUri::new("did:web:admin.example").unwrap(),
+            status_list_ref: StatusListRef::new("https://admin.example/group-status/0.cbor", 7)
+                .unwrap(),
         }
     }
 
@@ -181,5 +215,56 @@ mod tests {
             matches!(err, CredentialError::TooManyGroupMembers(_)),
             "expected TooManyGroupMembers, got {err:?}"
         );
+    }
+
+    #[test]
+    fn no_legacy_group_without_a_status_reference_is_accepted() {
+        let mut legacy = Map::new();
+        for (key, value) in sample_group().to_map().iter() {
+            if !matches!(key.as_case(), CBORCase::Text(s) if s == "status_list_ref") {
+                legacy.insert(key.clone(), value.clone());
+            }
+        }
+        let payload: CBOR = legacy.into();
+        assert!(matches!(
+            FederationGroup::decode_payload(&payload.to_cbor_data()),
+            Err(CredentialError::MissingField("status_list_ref"))
+        ));
+    }
+
+    #[test]
+    fn member_shape_and_string_caps_apply_before_typed_conversion() {
+        for members in [
+            CBOR::from(Vec::<String>::new()),
+            CBOR::from(vec![42u64]),
+            CBOR::from(vec!["x".repeat(MAX_DID_URI_LEN + 1)]),
+        ] {
+            let mut map = sample_group().to_map();
+            map.insert("member_sites", members);
+            let payload: CBOR = map.into();
+            assert!(FederationGroup::decode_payload(&payload.to_cbor_data()).is_err());
+        }
+    }
+
+    #[test]
+    fn status_reference_limits_and_positive_validity_are_enforced() {
+        let mut group = sample_group();
+        group.status_list_ref.bucket_url = "x".repeat(super::super::MAX_BUCKET_URL_LEN + 1);
+        assert!(matches!(
+            FederationGroup::decode_payload(&group.encode_payload()),
+            Err(CredentialError::StringTooLong {
+                field: "bucket_url",
+                ..
+            })
+        ));
+        let mut group = sample_group();
+        group.valid_until = group.valid_from;
+        assert!(matches!(
+            FederationGroup::decode_payload(&group.encode_payload()),
+            Err(CredentialError::WrongField {
+                field: "valid_until",
+                ..
+            })
+        ));
     }
 }

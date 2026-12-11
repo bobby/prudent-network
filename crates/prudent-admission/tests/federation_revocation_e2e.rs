@@ -8,6 +8,7 @@ use std::{collections::HashMap, io::Write, sync::Arc};
 
 use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
+    issuer::federation_group::{build_federation_group, FederationGroupIssuanceInput},
     transparency::{LogId, MemorySTHCache, STHCache},
     verifier::{
         ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider,
@@ -31,6 +32,7 @@ const LINK_URLS: [&str; 3] = [
     "https://c.example/tc-status/0.cbor",
 ];
 const MEMBER_URL: &str = "https://d.example/member-status/0.cbor";
+const GROUP_URL: &str = "https://a.example/group-status/0.cbor";
 const LINK_BITS: [u32; 3] = [9, 17, 25];
 
 struct Party {
@@ -82,6 +84,7 @@ struct World {
     cache: Arc<MemorySTHCache>,
     member: LoggedEnvelope44,
     chain: Vec<ChainLink>,
+    groups: Vec<LoggedEnvelope44>,
 }
 
 impl World {
@@ -140,7 +143,7 @@ impl World {
             cache.clone(),
             LOG,
         );
-        let world = Self {
+        let mut world = Self {
             sites,
             raw,
             provider,
@@ -148,12 +151,38 @@ impl World {
             cache,
             member,
             chain,
+            groups: Vec::new(),
         };
         for (hop, url) in LINK_URLS.iter().enumerate() {
             world.replace_bucket(url, bucket(&world.sites[hop], 32, None), hop);
         }
         world.replace_bucket(MEMBER_URL, bucket(&world.sites[3], 32, None), 3);
+        world.replace_bucket(GROUP_URL, bucket(&world.sites[0], 32, None), 0);
+        let group = world.log_group(world.group_input(0x45, &[0, 1, 2, 3]));
+        world.groups.push(group);
         world
+    }
+
+    fn group_input(&self, id: u8, members: &[usize]) -> FederationGroupIssuanceInput {
+        FederationGroupIssuanceInput {
+            group_id: [id; 16],
+            admin_did: self.sites[0].did.clone(),
+            member_sites: members.iter().map(|i| self.sites[*i].did.clone()).collect(),
+            unified_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            valid_from: NOW - 1_000,
+            valid_until: NOW + 86_400_000,
+            status_list_ref: StatusListRef::new(GROUP_URL, 7).unwrap(),
+        }
+    }
+
+    fn log_group(&self, input: FederationGroupIssuanceInput) -> LoggedEnvelope44 {
+        let draft = build_federation_group(input, &self.sites[0].secret).unwrap();
+        content_log::logged(
+            draft.envelope,
+            CosePurpose::FederationGroup,
+            &self.sites[0].keys,
+            LOG,
+        )
     }
 
     fn replace_bucket(&self, url: &str, bucket: StatusListBucket, signer: usize) {
@@ -173,6 +202,7 @@ impl World {
             NOW,
         );
         input.chain = self.chain.clone();
+        input.federation_groups = self.groups.clone();
         content_log::refresh(&mut input, &self.cache, NOW / 1_000);
         input
     }
@@ -181,6 +211,21 @@ impl World {
         let accepted = self.verifier.verify(self.input()).unwrap();
         assert_eq!(accepted.claim.issuer, self.sites[3].did);
         assert!(accepted.claim.valid_until > NOW);
+    }
+
+    fn verifier_with_roots(&self, roots: &[usize]) -> Verifier {
+        Verifier::new(
+            roots
+                .iter()
+                .map(|i| TrustedRoot {
+                    site: self.sites[*i].did.clone(),
+                    root_pubkeys: self.sites[*i].keys.clone(),
+                })
+                .collect(),
+            self.provider.clone(),
+            self.cache.clone(),
+            LOG,
+        )
     }
 }
 
@@ -318,5 +363,202 @@ fn a_foreign_signed_member_bucket_is_rejected_for_direct_and_chained_issuers() {
         Err(VerifierError::StatusFetch(
             StatusError::IssuerMismatch { .. }
         ))
+    ));
+}
+
+#[test]
+fn a_signature_valid_multi_hop_chain_requires_explicit_group_authorization() {
+    let world = World::new();
+    world.assert_accepted();
+    let mut input = world.input();
+    input.federation_groups.clear();
+    assert!(matches!(world.verifier.verify(input),
+        Err(VerifierError::TransitivityNotAuthorized { anchor, issuer })
+            if anchor == world.sites[0].did && issuer == world.sites[3].did));
+}
+
+#[test]
+fn direct_trust_and_one_hop_recognition_do_not_require_a_group() {
+    let world = World::new();
+    for (root, links_to_remove) in [(3, 3), (2, 2)] {
+        let mut input = world.input();
+        drop(input.chain.drain(..links_to_remove));
+        input.federation_groups.clear();
+        world.verifier_with_roots(&[root]).verify(input).unwrap();
+    }
+}
+
+#[test]
+fn one_group_must_name_every_site_including_the_anchor_and_tail() {
+    for omitted in 0..4 {
+        let mut world = World::new();
+        let members: Vec<_> = (0..4).filter(|i| *i != omitted).collect();
+        world.groups = vec![world.log_group(world.group_input(0x50, &members))];
+        assert!(
+            matches!(
+                world.verifier.verify(world.input()),
+                Err(VerifierError::TransitivityNotAuthorized { .. })
+            ),
+            "omitted site {omitted}"
+        );
+    }
+}
+
+#[test]
+fn partial_groups_cannot_be_unioned_to_authorize_the_path() {
+    let mut world = World::new();
+    world.groups = vec![
+        world.log_group(world.group_input(0x51, &[0, 1, 3])),
+        world.log_group(world.group_input(0x52, &[0, 2, 3])),
+    ];
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::TransitivityNotAuthorized { .. })
+    ));
+}
+
+#[test]
+fn another_trusted_administrator_cannot_authorize_this_anchor() {
+    let world = World::new();
+    // A's group is valid and A remains trusted, but this presented path is
+    // B→C→D. It requires B's explicit group authorization, not A's declaration.
+    let mut input = world.input();
+    input.chain.remove(0);
+    assert!(matches!(world.verifier_with_roots(&[0, 1]).verify(input),
+        Err(VerifierError::TransitivityNotAuthorized { anchor, .. }) if anchor == world.sites[1].did));
+}
+
+#[test]
+fn an_untrusted_presented_group_is_rejected_explicitly() {
+    let world = World::new();
+    let mut input = world.input();
+    input.chain.remove(0);
+    assert!(matches!(
+        world.verifier_with_roots(&[1]).verify(input),
+        Err(VerifierError::FederationGroupUntrusted { .. })
+    ));
+}
+
+#[test]
+fn group_scope_is_an_additional_ceiling_not_an_authority_grant() {
+    let mut world = World::new();
+    let mut group = world.group_input(0x53, &[0, 1, 2, 3]);
+    group.unified_capabilities = ScopeSet::from_strings(["audit.read"]).unwrap();
+    world.groups = vec![world.log_group(group)];
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::CapabilityNotGranted(_))
+    ));
+}
+
+#[test]
+fn expired_or_future_groups_cannot_disappear_from_authorization() {
+    for future in [false, true] {
+        let mut world = World::new();
+        let mut group = world.group_input(0x54, &[0, 1, 2, 3]);
+        if future {
+            group.valid_from = NOW + 1;
+        } else {
+            group.valid_from = NOW - 2_000;
+            group.valid_until = NOW - 1;
+        }
+        world.groups = vec![world.log_group(group)];
+        assert!(matches!(
+            world.verifier.verify(world.input()),
+            Err(VerifierError::FederationGroupTemporal { .. })
+        ));
+    }
+}
+
+#[test]
+fn revoking_a_group_denies_the_unchanged_unexpired_member() {
+    let world = World::new();
+    world.assert_accepted();
+    let member = world.member.encode().unwrap();
+    let group = world.groups[0].encode().unwrap();
+    world.replace_bucket(GROUP_URL, bucket(&world.sites[0], 32, Some(7)), 0);
+    assert!(matches!(world.verifier.verify(world.input()),
+        Err(VerifierError::FederationGroupRevoked { group_id }) if group_id == [0x45; 16]));
+    assert_eq!(world.member.encode().unwrap(), member);
+    assert_eq!(world.groups[0].encode().unwrap(), group);
+}
+
+#[test]
+fn group_status_is_required_and_issuer_bound_even_when_signed() {
+    for failure in ["missing", "foreign", "signature"] {
+        let world = World::new();
+        world.assert_accepted();
+        match failure {
+            "missing" => {
+                world.raw.remove(GROUP_URL);
+            }
+            "foreign" => world.replace_bucket(GROUP_URL, bucket(&world.sites[3], 32, None), 3),
+            "signature" => world.replace_bucket(GROUP_URL, bucket(&world.sites[0], 32, None), 3),
+            _ => unreachable!(),
+        }
+        let Err(VerifierError::FederationGroupStatusFetch { source, .. }) =
+            world.verifier.verify(world.input())
+        else {
+            panic!("expected explicit group status failure: {failure}");
+        };
+        assert!(match failure {
+            "missing" => matches!(source, StatusError::NotFound(_)),
+            "foreign" => matches!(source, StatusError::IssuerMismatch { .. }),
+            "signature" => matches!(source, StatusError::SignatureRejected(_)),
+            _ => false,
+        });
+    }
+}
+
+#[test]
+fn group_status_cannot_reuse_a_foreign_member_bucket_from_the_same_call() {
+    let mut world = World::new();
+    let mut group = world.group_input(0x55, &[0, 1, 2, 3]);
+    group.status_list_ref = StatusListRef::new(MEMBER_URL, 7).unwrap();
+    world.groups = vec![world.log_group(group)];
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::FederationGroupStatusFetch {
+            source: StatusError::IssuerMismatch { .. },
+            ..
+        })
+    ));
+}
+
+#[test]
+fn malformed_and_out_of_range_group_status_have_explicit_failures() {
+    for corrupt_gzip in [false, true] {
+        let world = World::new();
+        world.assert_accepted();
+        let mut replacement = bucket(&world.sites[0], 4, None);
+        if corrupt_gzip {
+            replacement.bitstring = vec![0xFF];
+        }
+        world.replace_bucket(GROUP_URL, replacement, 0);
+        let Err(VerifierError::FederationGroupStatusBucket { source, .. }) =
+            world.verifier.verify(world.input())
+        else {
+            panic!("expected rejected group bit lookup");
+        };
+        if corrupt_gzip {
+            assert!(matches!(source, StatusListBucketError::GzipDecode(_)));
+        } else {
+            assert!(matches!(
+                source,
+                StatusListBucketError::IndexOutOfRange { index: 7, size: 4 }
+            ));
+        }
+    }
+}
+
+#[test]
+fn a_group_cannot_reuse_a_receipt_for_different_signed_content() {
+    let mut world = World::new();
+    let replacement = world.log_group(world.group_input(0x56, &[0, 1, 2, 3]));
+    // Keep the original receipt/opening, but substitute another valid signature.
+    world.groups[0].envelope = replacement.envelope;
+    assert!(matches!(
+        world.verifier.verify(world.input()),
+        Err(VerifierError::TransparencyBundle(_)) | Err(VerifierError::ContentLog(_))
     ));
 }

@@ -50,6 +50,8 @@
 //! - Federation Group transitive expansion in
 //!   `VerifierInput::federation_groups`, applied via
 //!   [`federation::expand_groups`] (one-way declaration).
+//!   ADR-0096 requires one current, unrevoked anchor-issued group covering
+//!   every Site in a multi-hop path, and validates all presented group evidence.
 //! - [`status::SignedStatusProvider`] wrapper enforcing bucket
 //!   site-signature verify at the provider boundary.
 

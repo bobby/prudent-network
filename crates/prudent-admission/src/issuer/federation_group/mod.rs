@@ -13,12 +13,14 @@
 //!
 //! - [`issuer::FederationGroupIssuanceInput`] — grouped inputs
 //!   (admin DID, member list, unified scope, validity window,
-//!   transparency proof)
+//!   mandatory caller-allocated status reference)
 //! - [`issuer::build_federation_group`] — pre-sign validates
 //!   (positive validity window, non-empty member list,
-//!   `member_sites.len() <= MAX_GROUP_MEMBERS`, no duplicate members)
+//!   `member_sites.len() <= MAX_GROUP_MEMBERS`, no duplicate members,
+//!   bounded status reference)
 //!   and hybrid-signs the canonical payload
 //! - [`issuer::SignedFederationGroup`] — typed credential + envelope
+//!   awaiting the detached logging step, not an admissible credential yet
 //! - [`error::FederationGroupIssueError`] — discriminated rejections
 //!
 //! # Semantics — one-way declaration, scope intersection at verify

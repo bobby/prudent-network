@@ -94,6 +94,11 @@ impl ChainLink {
 /// the engine then authenticates the credential's issuer against).
 #[derive(Clone, Debug)]
 pub struct ChainOutcome {
+    /// Configured trusted root anchoring this particular path.
+    pub anchor: DidUri,
+    /// Authenticated Site path, including anchor and final subject. At most
+    /// MAX_CHAIN_HOPS + 1 entries; used for explicit group authorization.
+    pub path_sites: Vec<DidUri>,
     /// Effective recognised capabilities at the chain tail. Because
     /// of the subset-at-every-hop invariant, this equals the last
     /// hop's `recognised_capabilities`.
@@ -147,6 +152,8 @@ pub fn walk_chain(
     let mut prior_subject_pubkeys: KeySetBytes = root.root_pubkeys.clone();
     let mut prior_tc: Option<XSiteTC> = None;
     let mut tail_tc: Option<XSiteTC> = None;
+    let mut path_sites = Vec::with_capacity(chain.len() + 1);
+    path_sites.push(root.site.clone());
 
     for (idx, link) in chain.iter().enumerate() {
         // Re-decode each hop from the signed envelope. (At idx==0
@@ -193,12 +200,15 @@ pub fn walk_chain(
         // Carry forward this hop's subject_root_pubkeys as the
         // signing authority for the next hop.
         prior_subject_pubkeys = tc.subject_root_pubkeys.clone();
+        path_sites.push(tc.subject.clone());
         prior_tc = Some(tc.clone());
         tail_tc = Some(tc);
     }
 
     let tail = tail_tc.expect("chain non-empty guard above");
     Ok(ChainOutcome {
+        anchor: root.site.clone(),
+        path_sites,
         effective_capabilities: tail.recognised_capabilities,
         issuer_root_pubkeys: tail.subject_root_pubkeys,
         issuer: tail.subject,

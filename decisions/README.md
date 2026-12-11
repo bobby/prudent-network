@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0096](ADR-0096-revocable-federation-path-authorization.md) | Require revocable authorization for transitive federation paths | Accepted | 2026-12-11 |
 | [0095](ADR-0095-federation-link-revocation.md) | Enforce every federation link's revocation in the production verifier | Accepted | 2026-12-11 |
 | [0094](ADR-0094-scoped-maintenance-advisory-policy.md) | Guard temporary maintenance allowances with an unfiltered audit | Accepted | 2026-12-10 |
 | [0093](ADR-0093-dalek-and-checkpoint-dependency-update.md) | Update Dalek and the pinned C2SP checkpoint implementation | Accepted | 2026-12-10 |

@@ -10,7 +10,6 @@
 //! caller's responsibility — typically pre-walked before `verify` is
 //! invoked, as in the 1A.5 wiremock surface.
 
-use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use prudent_core::capability::{Scope, ScopeSet};
@@ -23,7 +22,7 @@ use prudent_core::transparency::LoggedEnvelope44;
 use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
-use super::status::{StatusBucketProvider, StatusError};
+use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 
 /// Input to a single verification call.
@@ -50,9 +49,10 @@ use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
 /// caller believes apply to the credential's issuer. The verifier
 /// decodes + verifies each against the group admin's pubkeys
 /// (which must be a trusted root) and intersects the credential's
-/// effective scope with the group's `unified_capabilities`. Groups
-/// whose admin is not a trusted root are silently skipped (the
-/// verifier cannot authenticate them).
+/// effective scope with the group's `unified_capabilities`. Every presented
+/// group must be authenticated, current, unrevoked and logged. A multi-hop
+/// chain requires one anchor-issued group covering its entire Site path.
+/// Presented evidence is not a global mandatory group policy (ADR-0096).
 pub struct VerifierInput {
     pub envelope: LoggedEnvelope44,
     pub chain: Vec<ChainLink>,
@@ -271,10 +271,10 @@ impl Verifier {
         //
         // The ceiling is later applied AFTER Delta application so
         // a Delta cannot widen scope past the chain bound.
-        let (issuer_pubkeys, effective_caps, chain_ceiling): (
+        let (issuer_pubkeys, effective_caps, chain_outcome): (
             KeySetBytes,
             ScopeSet,
-            Option<ScopeSet>,
+            Option<ChainOutcome>,
         ) = if let Some(root) = self.trusted_roots.iter().find(|r| r.site == claim.issuer) {
             // Direct trust. Capabilities are whatever the credential
             // itself declares; no chain ceiling.
@@ -305,9 +305,9 @@ impl Verifier {
             // Retain the chain-tail caps as the issuer's authority
             // ceiling so post-Delta widening is bounded by L8.
             (
-                outcome.issuer_root_pubkeys,
+                outcome.issuer_root_pubkeys.clone(),
                 intersected,
-                Some(outcome.effective_capabilities),
+                Some(outcome),
             )
         };
 
@@ -335,9 +335,14 @@ impl Verifier {
             })?;
 
         // Step 6: status bucket check.
-        let bucket = self.fetch_status_bucket(&claim.issuer, &claim.status_list_ref.bucket_url)?;
-        let decompressed = bucket.decompress()?;
-        if decompressed.is_revoked(claim.status_list_ref.bucket_index)? {
+        let mut statuses = StatusChecks::new(self.status_provider.as_ref());
+        let revoked = statuses
+            .is_revoked(&claim.issuer, &claim.status_list_ref)
+            .map_err(|error| match error {
+                StatusCheckError::Fetch(source) => VerifierError::StatusFetch(source),
+                StatusCheckError::Bucket(source) => VerifierError::StatusBucket(source),
+            })?;
+        if revoked {
             return Err(VerifierError::Revoked {
                 bucket_url: claim.status_list_ref.bucket_url.clone(),
                 bucket_index: claim.status_list_ref.bucket_index,
@@ -353,19 +358,11 @@ impl Verifier {
         )?;
         // The chain walk authenticates each hop's signing keys; every hop must
         // also carry a content-bound receipt under those exact keys.
-        if chain_ceiling.is_some() {
-            // At most MAX_CHAIN_HOPS + 1 entries. Authenticate/decompress a
-            // shared URL once in this call, but bind its issuer at every use.
-            let mut statuses = HashMap::from([(
-                claim.status_list_ref.bucket_url.clone(),
-                (claim.issuer.clone(), decompressed),
-            )]);
-            let first = XSiteTC::decode_from_envelope(&input.chain[0].envelope.envelope)
-                .map_err(|source| VerifierError::ChainDecode { hop: 0, source })?;
+        if let Some(outcome) = &chain_outcome {
             let mut keys = self
                 .trusted_roots
                 .iter()
-                .find(|root| first.issuer == root.site)
+                .find(|root| outcome.anchor == root.site)
                 .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?
                 .root_pubkeys
                 .clone();
@@ -374,33 +371,16 @@ impl Verifier {
                     .map_err(|source| VerifierError::ChainDecode { hop, source })?;
                 // Signature/continuity/L8 were already verified by walk_chain.
                 // Every link's continued recognition is a separate status gate.
-                let (status_issuer, bucket) = match statuses
-                    .entry(tc.status_list_ref.bucket_url.clone())
-                {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let bucket = self
-                            .fetch_status_bucket(&tc.issuer, &tc.status_list_ref.bucket_url)
-                            .map_err(|source| VerifierError::ChainStatusFetch { hop, source })?;
-                        let issuer = bucket.issuer_did.clone();
-                        let bits = bucket
-                            .decompress()
-                            .map_err(|source| VerifierError::ChainStatusBucket { hop, source })?;
-                        entry.insert((issuer, bits))
-                    }
-                };
-                if *status_issuer != tc.issuer {
-                    return Err(VerifierError::ChainStatusFetch {
-                        hop,
-                        source: StatusError::IssuerMismatch {
-                            expected: tc.issuer.clone(),
-                            actual: status_issuer.clone(),
-                        },
-                    });
-                }
-                let revoked = bucket
-                    .is_revoked(tc.status_list_ref.bucket_index)
-                    .map_err(|source| VerifierError::ChainStatusBucket { hop, source })?;
+                let revoked = statuses
+                    .is_revoked(&tc.issuer, &tc.status_list_ref)
+                    .map_err(|error| match error {
+                        StatusCheckError::Fetch(source) => {
+                            VerifierError::ChainStatusFetch { hop, source }
+                        }
+                        StatusCheckError::Bucket(source) => {
+                            VerifierError::ChainStatusBucket { hop, source }
+                        }
+                    })?;
                 if revoked {
                     return Err(VerifierError::ChainRevoked {
                         hop,
@@ -441,25 +421,42 @@ impl Verifier {
         // issuer) but NOT relative to the chain. The intersection
         // here re-asserts L8 over the post-Delta set. Direct-trust
         // issuers have no chain ceiling (unbounded authority).
-        let effective_caps = match &chain_ceiling {
-            Some(ceiling) => effective_caps.intersect(ceiling),
+        let effective_caps = match &chain_outcome {
+            Some(outcome) => effective_caps.intersect(&outcome.effective_capabilities),
             None => effective_caps,
         };
 
         // Step 8c: Federation Group intersection (Phase 1B.0).
-        // Groups apply LAST as a hard ceiling — a group admin's
-        // `unified_capabilities` bounds what any member of the group
-        // can be authorised for, regardless of what the issuing Site
-        // or its Deltas claim. Apply AFTER Steps 8a/8b so neither a
+        // Applicable presented groups apply LAST as a ceiling for this
+        // authorization path. This is not a global restriction on omitted
+        // evidence or other independently authorized paths (ADR-0096).
+        // Apply AFTER Steps 8a/8b so neither a
         // Delta nor a chain-derived re-bound can re-add scope that a
         // group has restricted.
         //
         // Decode + verify each group envelope against the group
-        // admin's pubkeys (which must be a trusted root). Groups
-        // whose admin isn't a trusted root are silently skipped —
-        // the verifier can't authenticate them. Per ADR-0017 /
-        // locked planning decision.
-        let groups = self.decode_and_verify_groups(&input.federation_groups, input.now_ms)?;
+        // admin's pubkeys (which must be a trusted root), then enforce its
+        // current status and content receipt. Invalid evidence is an error.
+        let groups =
+            self.decode_and_verify_groups(&input.federation_groups, input.now_ms, &mut statuses)?;
+        if let Some(outcome) = &chain_outcome {
+            // A single authenticated group must cover this entire path; a union
+            // of partial declarations cannot confer transitive authority.
+            if outcome.path_sites.len() > 2
+                && !groups.iter().any(|group| {
+                    group.issuer == outcome.anchor
+                        && outcome
+                            .path_sites
+                            .iter()
+                            .all(|site| group.member_sites.contains(site))
+                })
+            {
+                return Err(VerifierError::TransitivityNotAuthorized {
+                    anchor: outcome.anchor.clone(),
+                    issuer: outcome.issuer.clone(),
+                });
+            }
+        }
         let effective_caps = expand_groups(
             &claim.issuer,
             &effective_caps,
@@ -481,23 +478,6 @@ impl Verifier {
             effective_capabilities: effective_caps,
             issuer,
         })
-    }
-
-    /// The provider authenticates the bucket; the consumer binds its issuer to
-    /// this credential. Freshness/rollback policy is separate work (#80).
-    fn fetch_status_bucket(
-        &self,
-        expected_issuer: &DidUri,
-        bucket_url: &str,
-    ) -> Result<prudent_core::status_list::StatusListBucket, StatusError> {
-        let bucket = self.status_provider.fetch(bucket_url)?;
-        if &bucket.issuer_did != expected_issuer {
-            return Err(StatusError::IssuerMismatch {
-                expected: expected_issuer.clone(),
-                actual: bucket.issuer_did,
-            });
-        }
-        Ok(bucket)
     }
 
     /// Check the private commitment and Merkle path against independently
@@ -590,13 +570,13 @@ impl Verifier {
     }
 
     /// Decode + verify the presented FederationGroup envelopes.
-    /// Returns the typed values; groups whose admin isn't a trusted
-    /// root are silently dropped because they're authenticated only
-    /// by `expand_groups`'s own admin-must-be-trusted check.
+    /// Authenticate all presented groups, including validity, status/issuer
+    /// binding and private content receipts. Never silently discard failures.
     fn decode_and_verify_groups(
         &self,
         envelopes: &[LoggedEnvelope44],
         now_ms: u64,
+        statuses: &mut StatusChecks<'_>,
     ) -> Result<Vec<FederationGroup>, VerifierError> {
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
@@ -606,17 +586,17 @@ impl Verifier {
             let env = &logged.envelope;
             let group = FederationGroup::decode_from_envelope(env)
                 .map_err(VerifierError::FederationGroupDecode)?;
-            // Skip groups whose admin isn't a trusted root — we
-            // can't authenticate them.
+            // Only configured trusted administrators can authorize a group.
             let Some(admin) = self.trusted_roots.iter().find(|r| r.site == group.issuer) else {
-                continue;
+                return Err(VerifierError::FederationGroupUntrusted {
+                    group_id: group.group_id,
+                });
             };
-            // Temporal: groups outside their validity window are
-            // skipped (matches expand_groups's own check, but
-            // surfacing here lets the verifier reject explicitly if
-            // a future strict mode wants that).
+            // Reject invalid evidence before it can disappear from composition.
             if now_ms < group.valid_from || now_ms > group.valid_until {
-                continue;
+                return Err(VerifierError::FederationGroupTemporal {
+                    group_id: group.group_id,
+                });
             }
             // Signature must verify against the group admin's pubkeys,
             // over the L25 domain-separated signing input (ADR-0033).
@@ -630,6 +610,20 @@ impl Verifier {
                 .map_err(|_| VerifierError::FederationGroupSignature {
                     group_id: group.group_id,
                 })?;
+            let group_id = group.group_id;
+            let revoked = statuses
+                .is_revoked(&group.issuer, &group.status_list_ref)
+                .map_err(|error| match error {
+                    StatusCheckError::Fetch(source) => {
+                        VerifierError::FederationGroupStatusFetch { group_id, source }
+                    }
+                    StatusCheckError::Bucket(source) => {
+                        VerifierError::FederationGroupStatusBucket { group_id, source }
+                    }
+                })?;
+            if revoked {
+                return Err(VerifierError::FederationGroupRevoked { group_id });
+            }
             self.verify_receipt(
                 &logged,
                 CosePurpose::FederationGroup,

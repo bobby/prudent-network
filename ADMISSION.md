@@ -313,8 +313,9 @@ checks. Every link also requires its own content-bound transparency validation
 under §3.4. Network refresh can precede this deterministic verification, but
 does not replace it.
 
-Implementation tracking: ADR-0095 adds per-link revocation and issuer binding.
-Status freshness/rollback (#80), transitivity authorization and effective
+Implementation tracking: ADR-0095 adds per-link revocation and issuer binding;
+ADR-0096 adds revocable group authorization for transitive paths.
+Status freshness/rollback (#80), trusted publication refresh (#14), and effective
 existing-session removal (#67/#72) remain separate completion gates; this
 procedure is not evidence that those gates have already been met.
 
@@ -325,6 +326,49 @@ procedure is not evidence that those gates have already been met.
 3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
+
+### 5.2.1 Revocable authorization of a transitive path
+
+A chain containing more than one X-Site TC MUST have at least one authenticated,
+current, unrevoked Federation Group Credential issued by that chain's configured
+trusted-root anchor. That **single group** MUST explicitly list every Site in
+the path, including the anchor, each intermediate Site, and the final issuer.
+Combining partial member lists from different groups does not authorize a path.
+A group is an additional authorization and scope ceiling; it never replaces a
+TC, authenticates an otherwise unknown key, or widens a link's authority.
+Directly trusted issuers and one-TC relationships do not require a group.
+
+The mandatory payload fields are:
+
+| Field | Contract |
+|-------|----------|
+| `v` | 1 |
+| `group_id` | 16-byte credential identifier |
+| `issuer` | Group administrator's Site DID |
+| `member_sites` | 1–64 unique Site DIDs, each at most 256 UTF-8 bytes |
+| `unified_capabilities` | At most 64 scopes, each at most 256 UTF-8 bytes |
+| `valid_from`, `valid_until` | Epoch milliseconds; positive validity window |
+| `status_list_ref` | Administrator-issued bucket URL (at most 512 bytes) and u32 bit index |
+
+Use the `FederationGroup` COSE purpose and a detached private logged bundle
+under §3.4. The issuer allocates a distinct status entry; the signed reference
+is mandatory, with no unrevocable legacy format. Validate a presented group's
+trusted administrator, signature, validity, own status reference/issuer, and
+content-bound receipt before using it. Invalid presented groups cause a
+discriminated rejection, rather than disappearing during scope composition.
+
+Apply credential deltas, re-intersect the chain authority ceiling, then apply
+the relevant authenticated presented groups' capability intersections last.
+The selected operation must remain in the final set. This is authorization
+through presented evidence, not a global group-based deny policy: withholding
+a group cannot be assumed to enforce an administrator's mandatory restriction
+on independently authorized direct trust or another permitted path. Such
+mandatory restrictions require verifier-controlled policy/evidence acquisition.
+
+Discovery assembles candidate paths; it does not authorize transitivity or
+replace `Verifier::verify`. Revocation prevents fresh authorization through the
+group; existing-session withdrawal and status freshness/rollback remain the
+separate #67/#72 and #80 completion gates.
 
 ### 5.3 Governance is out of scope
 
