@@ -10,7 +10,7 @@
 //! 5. Verify the signer's `MemberVC` (carries `mesh.bootstrap`) via the
 //!    admission `Verifier::verify` 8-step pipeline.
 //! 6. Verify the bootstrap envelope's hybrid signature against the
-//!    verified signer's pubkeys using the L25 signing input.
+//!    verified signer's pubkeys using the expected RFC COSE purpose/context.
 //! 7. Decode the inner `BootstrapList`, check validity window against
 //!    `now_ms`, and check `network_gid` matches the consumer's expected.
 //! 8. Validate L7 caps.
@@ -82,10 +82,23 @@ pub async fn fetch_signed_bootstrap_list(
         .find(|s| s.service_type == MESH_ROUTING_BOOTSTRAP_SERVICE_TYPE)
         .ok_or(AdmissionBootstrapError::MissingService)?;
 
-    // 3. HTTP GET.
-    let url = &entry.service_endpoint;
-    let resp = client
+    // 3. HTTP GET with bounded streaming reception.
+    let body = fetch_bounded_body(client, &entry.service_endpoint).await?;
+
+    // 4. Decode SignedBootstrapList.
+    let signed = SignedBootstrapList::decode(&body)?;
+
+    verify_signed_bootstrap_list(signed, verifier, expected_network_gid, now_ms)
+}
+
+/// Private transport boundary, also exercised with chunked HTTP responses.
+async fn fetch_bounded_body(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Vec<u8>, AdmissionBootstrapError> {
+    let mut resp = client
         .get(url)
+        .timeout(FETCH_TIMEOUT)
         .send()
         .await
         .map_err(|e| AdmissionBootstrapError::Http(e.to_string()))?;
@@ -97,19 +110,28 @@ pub async fn fetch_signed_bootstrap_list(
         )));
     }
 
-    let body = resp
-        .bytes()
+    if let Some(size) = resp.content_length() {
+        if size > MAX_ADMISSION_BOOTSTRAP_BYTES as u64 {
+            return Err(AdmissionBootstrapError::BodyTooLarge(
+                usize::try_from(size).map_or(usize::MAX, |n| n),
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| AdmissionBootstrapError::Http(e.to_string()))?;
-    if body.len() > MAX_ADMISSION_BOOTSTRAP_BYTES {
-        return Err(AdmissionBootstrapError::BodyTooLarge(body.len()));
+        .map_err(|e| AdmissionBootstrapError::Http(e.to_string()))?
+    {
+        if chunk.len() > MAX_ADMISSION_BOOTSTRAP_BYTES - body.len() {
+            return Err(AdmissionBootstrapError::BodyTooLarge(
+                body.len().saturating_add(chunk.len()),
+            ));
+        }
+        body.extend_from_slice(&chunk);
     }
 
-    // 4. Decode SignedBootstrapList.
-    let signed = SignedBootstrapList::decode(&body)?;
-    signed.validate()?;
-
-    verify_signed_bootstrap_list(signed, verifier, expected_network_gid, now_ms)
+    Ok(body)
 }
 
 /// Decode-free verification of an already-loaded [`SignedBootstrapList`].
@@ -121,6 +143,8 @@ pub fn verify_signed_bootstrap_list(
     expected_network_gid: NetworkGid,
     now_ms: u64,
 ) -> Result<BootstrapList, AdmissionBootstrapError> {
+    // Typed callers cannot bypass the wire version/count/byte limits.
+    signed.validate()?;
     // 5. Verify the signer's MemberVC via the admission 8-step pipeline.
     //    `required_capability = mesh.bootstrap` — failure here covers
     //    revocation, expired, missing capability, etc.
@@ -133,12 +157,13 @@ pub fn verify_signed_bootstrap_list(
         .into_iter()
         .map(prudent_admission::verifier::ChainLink::new)
         .collect();
+    signer_input.federation_groups = signed.federation_groups;
     let signer_claim = verifier
         .verify(signer_input)
         .map_err(AdmissionBootstrapError::SignerVerify)?;
 
     // 6. Verify the bootstrap envelope's hybrid signature against the
-    //    signer's pubkeys, with the L25 signing input.
+    //    signer's pubkeys, with the expected RFC COSE purpose/context.
 
     (signed.envelope)
         .verify_bytes(
@@ -238,4 +263,87 @@ pub enum AdmissionBootstrapError {
         expected: NetworkGid,
         actual: NetworkGid,
     },
+}
+
+#[cfg(all(test, not(madsim)))]
+mod receive_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    /// Bind before spawning, so the fixture has no port-release or startup race.
+    fn serve(header: &'static str, chunks: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0u8; 4096];
+            let mut received = 0;
+            loop {
+                assert!(received < request.len(), "fixture request header cap");
+                let count = socket.read(&mut request[received..]).unwrap();
+                assert_ne!(count, 0, "incomplete fixture request");
+                received += count;
+                if request[..received].windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            if socket.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            for chunk in chunks {
+                if socket.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        (format!("http://{address}/bootstrap"), thread)
+    }
+    #[tokio::test]
+    async fn declared_oversize_body_is_rejected_before_waiting_for_it() {
+        let (url, thread) = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 524289\r\nConnection: close\r\n\r\n",
+            vec![],
+        );
+        assert!(matches!(
+            fetch_bounded_body(&reqwest::Client::new(), &url).await,
+            Err(AdmissionBootstrapError::BodyTooLarge(524289))
+        ));
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn chunked_body_enforces_the_limit_without_a_content_length() {
+        // Each chunk is valid HTTP; stop on the first byte beyond the budget.
+        let data = vec![b'x'; 8192];
+        let mut chunk = b"2000\r\n".to_vec();
+        chunk.extend_from_slice(&data);
+        chunk.extend_from_slice(b"\r\n");
+        let mut chunks = vec![chunk; 64];
+        chunks.push(b"1\r\nx\r\n0\r\n\r\n".to_vec());
+        let (url, thread) = serve(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            chunks,
+        );
+        assert!(matches!(
+            fetch_bounded_body(&reqwest::Client::new(), &url).await,
+            Err(AdmissionBootstrapError::BodyTooLarge(524289))
+        ));
+        thread.join().unwrap();
+    }
+    #[tokio::test]
+    async fn exact_receive_budget_is_allowed() {
+        let (url, thread) = serve(
+            "HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n",
+            vec![vec![b'x'; MAX_ADMISSION_BOOTSTRAP_BYTES]],
+        );
+        assert_eq!(
+            fetch_bounded_body(&reqwest::Client::new(), &url)
+                .await
+                .unwrap()
+                .len(),
+            MAX_ADMISSION_BOOTSTRAP_BYTES
+        );
+        thread.join().unwrap();
+    }
 }

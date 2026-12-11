@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 
 use prudent_core::address::NetworkGid;
 use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::{MAX_PRESENTED_CREDENTIAL_BYTES, MAX_PRESENTED_GROUPS};
 use prudent_core::identity::PubkeyThumbprint;
 use prudent_core::transparency::LoggedEnvelope44;
 use thiserror::Error;
@@ -32,23 +33,17 @@ pub const MAX_COMMENT_LEN: usize = 256;
 /// Maximum size of an encoded `BootstrapList` in bytes.
 pub const MAX_BOOTSTRAP_LIST_BYTES: usize = 64 * 1024;
 
-/// Maximum size of an encoded [`SignedBootstrapList`] in bytes (ADR-0064).
-///
-/// The envelope adds roughly:
-/// - signed payload: `BootstrapList` body (≤ 64 KiB cap) + L25 framing
-/// - hybrid signature: ~2.7 KiB (Ed25519 64 B + ML-DSA-44 2420 B + COSE wrapping)
-/// - signer_credential `MemberVC` envelope: ~6 KiB
-/// - chain entries: up to [`MAX_SIGNED_BOOTSTRAP_CHAIN_LEN`] envelopes
-///
-/// 192 KiB gives headroom for the worst case (saturated payload + max-depth
-/// X-Site TC chain). Production lists are typically a few KiB total.
-pub const MAX_SIGNED_BOOTSTRAP_LIST_BYTES: usize = 192 * 1024;
+/// Maximum encoded signed-bootstrap body (ADR-0097), independent of per-entry
+/// and count limits: a valid combination must fit all three budgets.
+pub const MAX_SIGNED_BOOTSTRAP_LIST_BYTES: usize = 512 * 1024;
+/// Maximum encoded inner-list envelope, including its fixed COSE overhead.
+pub const MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES: usize = MAX_BOOTSTRAP_LIST_BYTES + 4096;
+/// Shared admission Group-count limit; no independent policy value can drift.
+pub const MAX_SIGNED_BOOTSTRAP_GROUPS: usize = MAX_PRESENTED_GROUPS;
 
 /// Maximum X-Site TC chain depth for a [`SignedBootstrapList`] (ADR-0064, L7).
 ///
-/// Matches the per-credential chain cap used by `prudent_admission`'s
-/// `Verifier`; cross-Site `BootstrapList` signing is expected to be rare,
-/// so a small cap here is operationally safe.
+/// Deliberately narrower than admission's 32-link path cap.
 pub const MAX_SIGNED_BOOTSTRAP_CHAIN_LEN: usize = 8;
 
 /// Configuration for the bootstrap manager.
@@ -131,6 +126,19 @@ pub enum BootstrapError {
     /// [`MAX_SIGNED_BOOTSTRAP_CHAIN_LEN`] (ADR-0064, L7).
     #[error("signed bootstrap chain too long: {0} > {MAX_SIGNED_BOOTSTRAP_CHAIN_LEN}")]
     ChainTooLong(usize),
+
+    #[error("signed bootstrap group count {0} exceeds {MAX_SIGNED_BOOTSTRAP_GROUPS}")]
+    GroupsTooLong(usize),
+
+    #[error("unsupported {artifact} version: {version}")]
+    UnsupportedVersion { artifact: &'static str, version: u8 },
+
+    #[error("signed bootstrap {field} exceeds byte budget: {bytes} > {limit}")]
+    EvidenceTooLarge {
+        field: &'static str,
+        bytes: usize,
+        limit: usize,
+    },
 }
 
 // ------------------------------------------------------------------
@@ -200,6 +208,12 @@ impl BootstrapList {
     /// Validate the entire list against L7 caps + validity window
     /// well-formedness (`valid_until > valid_from`).
     pub fn validate(&self) -> Result<(), BootstrapError> {
+        if self.version != 1 {
+            return Err(BootstrapError::UnsupportedVersion {
+                artifact: "BootstrapList",
+                version: self.version,
+            });
+        }
         if self.valid_until <= self.valid_from {
             return Err(BootstrapError::InvalidValidityWindow {
                 valid_from: self.valid_from,
@@ -232,10 +246,11 @@ impl BootstrapList {
 ///
 /// ```text
 /// SignedBootstrapList = {
-///     "v"                 => uint,                ; format version (= 1)
+///     "v"                 => 1,                   ; format version (= 1)
 ///     "envelope"          => HybridEnvelope44,    ; signed BootstrapList
-///     "signer_credential" => HybridEnvelope44,    ; signer's MemberVC
-///     "chain"             => [* HybridEnvelope44] ; X-Site TC chain
+///     "signer_credential" => LoggedEnvelope44,    ; signer's MemberVC
+///     "chain"             => [0*8 LoggedEnvelope44],
+///     "federation_groups" => [0*32 LoggedEnvelope44]
 /// }
 /// ```
 ///
@@ -244,7 +259,7 @@ impl BootstrapList {
 /// existing 8-step admission `Verifier` pipeline on `signer_credential`
 /// then verifies `envelope` against the verified signer's pubkeys —
 /// see [`crate::bootstrap::admission::fetch_signed_bootstrap_list`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct SignedBootstrapList {
     /// Format version (currently 1).
     pub version: u8,
@@ -259,15 +274,62 @@ pub struct SignedBootstrapList {
     /// typical within-Site case. Capped at
     /// [`MAX_SIGNED_BOOTSTRAP_CHAIN_LEN`] (L7).
     pub chain: Vec<LoggedEnvelope44>,
+    /// Applicable private logged Group credentials for the selected verifier.
+    pub federation_groups: Vec<LoggedEnvelope44>,
+}
+
+impl fmt::Debug for SignedBootstrapList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignedBootstrapList")
+            .field("version", &self.version)
+            .field("payload_bytes", &self.envelope.payload.len())
+            .field("chain_entries", &self.chain.len())
+            .field("group_entries", &self.federation_groups.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SignedBootstrapList {
-    /// Validate well-formedness — chain length cap. Per-envelope L7
-    /// caps live on the envelope-level decoder; this helper covers the
-    /// fields that are not delegated to lower layers.
+    /// Validate version, evidence counts, per-entry and exact aggregate bytes.
     pub fn validate(&self) -> Result<(), BootstrapError> {
+        // encode() checks these bounds first, then the exact serialized budget.
+        self.encode().map(|_| ())
+    }
+
+    pub(super) fn validate_bounds(&self) -> Result<(), BootstrapError> {
+        if self.version != 1 {
+            return Err(BootstrapError::UnsupportedVersion {
+                artifact: "SignedBootstrapList",
+                version: self.version,
+            });
+        }
         if self.chain.len() > MAX_SIGNED_BOOTSTRAP_CHAIN_LEN {
             return Err(BootstrapError::ChainTooLong(self.chain.len()));
+        }
+        if self.federation_groups.len() > MAX_SIGNED_BOOTSTRAP_GROUPS {
+            return Err(BootstrapError::GroupsTooLong(self.federation_groups.len()));
+        }
+        if self.envelope.payload.len() > MAX_BOOTSTRAP_LIST_BYTES {
+            return Err(BootstrapError::TooLarge(self.envelope.payload.len()));
+        }
+        let mut bytes = self.envelope.payload.len();
+        for evidence in std::iter::once(&self.signer_credential)
+            .chain(&self.chain)
+            .chain(&self.federation_groups)
+        {
+            let size = evidence.envelope.payload.len();
+            if size > MAX_PRESENTED_CREDENTIAL_BYTES {
+                return Err(BootstrapError::EvidenceTooLarge {
+                    field: "admission payload",
+                    bytes: size,
+                    limit: MAX_PRESENTED_CREDENTIAL_BYTES,
+                });
+            }
+            // At most 41 bounded credentials plus the inner list.
+            bytes += size;
+        }
+        if bytes > MAX_SIGNED_BOOTSTRAP_LIST_BYTES {
+            return Err(BootstrapError::SignedTooLarge(bytes));
         }
         Ok(())
     }

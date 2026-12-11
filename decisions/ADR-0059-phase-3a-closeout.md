@@ -1,6 +1,6 @@
 # ADR-0059 — Post-Handshake VC Presentation Protocol + Phase 3A close-out
 
-**Status:** Accepted
+**Status:** Accepted — wire carriers superseded by [ADR-0097](ADR-0097-federation-evidence-carriers.md); signing profile by ADR-0090
 **Date:** 2026-05-24
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** `ROADMAP.md §7`; `ADMISSION.md §3`; `PROTOCOLS.md §4.1`; lessons **L4**, **L7**, **L9**, **L11**, **L15**, **L18**, **L26**

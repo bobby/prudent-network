@@ -219,6 +219,7 @@ at Phase 2 exit.
 ```toml
 [workspace.dependencies]
 dcbor             = { version = "0.25.2", default-features = false }
+unicode-normalization = { version = "=0.1.25", default-features = false }
 coset             = { version = "0.4.2",  default-features = false }
 ed25519-dalek     = { version = "3.0.0",  default-features = false, features = ["zeroize", "rand_core", "pkcs8", "pem", "digest"] }
 x25519-dalek      = { version = "3.0.0",  default-features = false, features = ["static_secrets", "zeroize"] }

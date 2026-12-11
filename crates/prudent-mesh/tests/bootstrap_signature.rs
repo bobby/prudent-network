@@ -207,8 +207,8 @@ async fn happy_path_verifies_signed_bootstrap_list() {
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     let verified =
@@ -237,8 +237,8 @@ async fn rejects_revoked_signer() {
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     // Verifier's status bucket has bit `signer_bucket_index` flipped.
     let verifier = build_verifier(&issuer, &checkpoint, &[signer_bucket_index]);
@@ -264,8 +264,8 @@ async fn rejects_missing_capability() {
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
@@ -288,8 +288,8 @@ async fn rejects_expired_list() {
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     // now_ms = list.valid_until exactly → expired (exclusive upper).
@@ -313,8 +313,8 @@ async fn rejects_not_yet_valid_list() {
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     // now_ms one ms before valid_from → not yet valid.
@@ -340,8 +340,8 @@ async fn rejects_wrong_network_gid() {
 
     let foreign_gid = NetworkGid([0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
     let payload = fixture_bootstrap_list(foreign_gid);
-    let signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+    let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+        .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
     let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
@@ -371,7 +371,8 @@ async fn rejects_stripped_signature() {
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
     let mut signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+            .expect("sign ok");
 
     // Corrupt the Ed25519 half of the hybrid signature.
     signed.envelope.signature.ed25519[0] ^= 0xFF;
@@ -400,7 +401,8 @@ async fn rejects_mldsa_only_corruption() {
 
     let payload = fixture_bootstrap_list(NETWORK_GID);
     let mut signed =
-        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![]).expect("sign ok");
+        sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
+            .expect("sign ok");
 
     // Corrupt the ML-DSA half only.
     signed.envelope.signature.mldsa[100] ^= 0xFF;

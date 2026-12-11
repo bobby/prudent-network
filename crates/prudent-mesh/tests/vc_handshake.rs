@@ -235,12 +235,12 @@ async fn accepts_mutual_valid_vcs() {
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     // Each verifier has its own STH cache warmed for vc_id.
@@ -297,12 +297,12 @@ async fn rejects_revoked_vc() {
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     // Alice's verifier: index 5 is NOT revoked (bob's VC at index 6 is fine).
@@ -366,12 +366,12 @@ async fn rejects_wrong_scope_vc() {
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);
@@ -441,12 +441,12 @@ async fn rejects_malformed_vc_envelope_without_hang() {
     let alice_vc = VcPresentation {
         vc_cbor: vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE],
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     let alice_verifier = build_verifier(&issuer, &checkpoint, &[]);

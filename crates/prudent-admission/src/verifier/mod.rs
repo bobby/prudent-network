@@ -88,4 +88,4 @@ pub const MAX_PRESENTED_DELTAS: usize = 32;
 /// Maximum number of Federation Group envelopes a single
 /// `VerifierInput` may carry. Same rationale as
 /// [`MAX_PRESENTED_DELTAS`].
-pub const MAX_PRESENTED_GROUPS: usize = 32;
+pub const MAX_PRESENTED_GROUPS: usize = prudent_core::credentials::MAX_PRESENTED_GROUPS;

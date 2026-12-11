@@ -1,6 +1,6 @@
 # ADR-0064 — Admission-served bootstrap signature verification (v1)
 
-**Status:** Accepted
+**Status:** Accepted — wire carriers superseded by [ADR-0097](ADR-0097-federation-evidence-carriers.md); signing profile by ADR-0090
 **Date:** 2026-05-25
 **Author:** Bobby Calderwood
 

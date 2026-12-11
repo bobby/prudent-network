@@ -50,7 +50,7 @@ admission-bootstrap = ["dep:prudent-admission", "dep:reqwest"]
 # Disaster Mode). Pulls `prudent-admission` for Verifier + VerifiedClaim. When this
 # feature is disabled, only TrustMode::TofuOpen is available and the post-handshake
 # VC negotiation protocol is a no-op.
-admission-trust = ["dep:prudent-admission"]
+admission-trust = ["dep:prudent-admission", "dep:unicode-normalization"]
 # Demo-3 / ADR-0068: `prudent_mesh::daemon` — config schema + PEM keyfile I/O
 # + (in later sub-batches) signals + UDS stats + the `prudent-meshd` binary.
 # Gated so consumers that only want the routing library don't pull in
@@ -147,6 +147,7 @@ quinn        = { workspace = true }
 bytes        = { version = "1.10", default-features = false, features = ["std"] }
 # dCBOR deterministic encoding for bootstrap list wire format (L3).
 dcbor        = { workspace = true }
+unicode-normalization = { workspace = true, optional = true }
 # Phase 2E: mDNS service discovery (pure Rust, no C deps).
 mdns-sd      = { workspace = true }
 # `hex` is used for debug formatting of thumbprints in bootstrap
@@ -256,3 +257,7 @@ prudent-sim = { path = "../prudent-sim" }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "gen-admission-carrier-vectors"
+required-features = ["admission-trust", "admission-bootstrap"]

@@ -8,7 +8,7 @@
 ;;; to u64::MAX.
 
 bootstrap-list = {
-    "v"           : uint,             ; format version (currently 1)
+    "v"           : 1,                ; only the implemented profile
     "network_gid" : bytes .size 5,    ; 40-bit RFC 4193 Global ID
     "valid_from"  : uint,             ; epoch ms, inclusive
     "valid_until" : uint,             ; epoch ms, exclusive (> valid_from)

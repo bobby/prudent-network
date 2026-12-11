@@ -291,7 +291,7 @@ fn admission_ctx_revocable(
     let presentation = VcPresentation {
         vc_cbor: env.encode().expect("envelope encode"),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let (revoked_tx, revoked_rx) = watch::channel(Arc::new(HashSet::new()));
     (
@@ -948,7 +948,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
             chain_cbor: vec![],
-            rac_cbor: None,
+            federation_groups_cbor: Vec::new(),
         }),
         clock: Arc::new(FixedClock::new(NOW_MS)),
         revoked_rx: a_revoked_rx,

@@ -148,6 +148,7 @@ fn locked_signed_bootstrap_list_001_matches_generator_output() {
         &signer_secrets,
         fixture_signer_credential(),
         vec![],
+        vec![],
     )
     .expect("regenerate sign");
     let regenerated_bytes = regenerated.encode().expect("re-encode");

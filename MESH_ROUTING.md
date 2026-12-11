@@ -266,14 +266,15 @@ When the admission layer is deployed, the member's home Site's DID Document MAY 
 }
 ```
 
-The endpoint returns a `SignedBootstrapList` (CDDL at `spec/cddl/bootstrap/signed-bootstrap-list.cddl`, decision: ADR-0064) wrapping an inner `BootstrapList`:
+The endpoint returns a `SignedBootstrapList` (CDDL at `spec/cddl/bootstrap/signed-bootstrap-list.cddl`, decisions: ADR-0064, ADR-0097) wrapping an inner `BootstrapList`:
 
 ```
 SignedBootstrapList {
     v: 1,
     envelope: HybridEnvelope44 over canonical(BootstrapList),
-    signer_credential: HybridEnvelope44 (signer's MemberVC),
-    chain: [* HybridEnvelope44]    ; X-Site TC chain, empty for within-Site signing
+    signer_credential: LoggedEnvelope44 (signer's MemberVC),
+    chain: [0*8 LoggedEnvelope44], ; ordered X-Site TC path
+    federation_groups: [0*32 LoggedEnvelope44] ; applicable Group evidence
 }
 ```
 
@@ -281,13 +282,29 @@ SignedBootstrapList {
 
 **Validity window.** The inner `BootstrapList` carries `valid_from` / `valid_until` (epoch ms, exclusive upper). Recommended window is 24h–7d; the consumer rejects out-of-window lists against a caller-supplied `now_ms` (the consumer never reads the wall clock internally — L26).
 
-**L25 signing input.** The hybrid signature in `envelope` is computed over `b"prudent-bootstrap-list-v1\0" ‖ len_be(payload) ‖ payload` where `payload` is the canonical-dCBOR encoding of the inner `BootstrapList`. The signer and verifier share the helper; the `"v"` discriminator inside the canonical encoding is defence-in-depth, never primary defence.
+**Signing profile.** The inner list uses RFC 9052 `COSE_Sign` with both
+required signatures and authenticated `BootstrapList` purpose/context per
+*Prudent Protocols* §3.1 / ADR-0090. Signer and verifier select this purpose;
+a literal prefix outside the RFC Sig_structure is not used for COSE.
+
+**Carrier bounds.** The version-1 outer map requires exactly the five fields
+above, including empty evidence arrays for within-Site trust. Its body is at
+most 512 KiB, each admission bundle at most 64 KiB, and the inner list envelope
+at most 64 KiB plus 4 KiB COSE overhead. Decode, encode, sign and typed verification
+bound counts and bytes. A fetch caps received chunks before accumulation and
+has a 10-second request timeout. No missing-field legacy shape is accepted.
+
+**Disclosure.** Embedded credentials disclose Site/path/Group identifiers to
+all readers of the artifact. Signatures provide authentication, not secrecy.
+Use an appropriate distribution audience; public publication is not a private
+membership directory. Distribution privacy and production refresh remain
+#61/#14 gates.
 
 **Verifier procedure.** On fetch:
 
 1. Decode the `SignedBootstrapList`.
-2. Verify `signer_credential` via the admission `Verifier::verify` 8-step pipeline with `required_capability = mesh.bootstrap`. Catches signer revocation, expired credential, missing capability, X-Site TC chain mismatch.
-3. Verify `envelope.signature` against the verified signer's pubkeys using the L25 signing input.
+2. Verify `signer_credential`, `chain` and `federation_groups` through `Verifier::verify` with `required_capability = mesh.bootstrap`. Check each link and Group signature, validity, issuer-bound status and content receipt; multi-hop paths require anchor-issued authorization covering every Site (ADR-0096).
+3. Verify `envelope.signature` against the verified signer's pubkeys using the selected RFC COSE purpose/context.
 4. Decode the inner `BootstrapList`.
 5. Check `valid_from <= now_ms < valid_until`.
 6. Check `BootstrapList.network_gid` matches the consumer's expected GID (cross-network confusion defence).
@@ -383,13 +400,38 @@ First contact with a peer pins the peer's public key (the key derived from the p
 
 ### 7.2 Admission-layer integration mode
 
-Members carry Verifiable Credentials issued by the companion admission-layer protocol. This protocol presents the VC during the QUIC TLS handshake via TLS Encrypted Extensions (RFC 8446 §4.2) or an application-layer probe over an early stream. Peers verify the VC against their local admission-layer state (cached status lists, transparency-log mirror, Re-Affirmation Credentials during partition).
+After TLS completes, peers exchange credentials on the existing first QUIC
+bidirectional stream, followed by their acceptance results (ADR-0059, ADR-0097).
+The initiator opens the stream. Both directions concurrently send and receive
+one presentation, then one result. Each body has a four-byte little-endian
+length prefix, checked against its cap before body allocation.
 
-Connection succeeds iff:
-- The VC's `subject_keys` match the peer's pinned-or-derived keys
-- The IPv6 address derived from `subject_keys` per §2.1 matches the address the peer connected from
-- The VC is current per the receiving node's cached status list (or a current Re-Affirmation Credential is present)
-- The issuing Site is recognised by the receiving node's home Site via non-revoked X-Site Trust Credential chain
+The exact version-1 presentation map is `{0: 1, 1: member_bundle, 2: tc_path,
+3: federation_groups}`. All fields are mandatory. Bundles are CBOR byte strings;
+the path and Groups are arrays of at most 32 bundles each. The presentation is
+at most 512 KiB and each bundle at most 64 KiB. The exact result map is
+`{0: 1, 1: accepted, 2: diagnostic_or_false}`, at most 1 KiB; diagnostic text is
+nonempty NFC UTF-8 of at most 512 bytes. Schemas are in `spec/cddl/trust/`.
+No old unversioned map or ignored RAC field is accepted.
+
+Admission succeeds only when both sides accept and the member credential passes
+the admission verifier, including required scope, validity, issuer-bound status,
+content receipt and selected federation path/Group authorization. The admitted
+subject's full thumbprint must match the identity authenticated by the TLS
+certificate. A raw transport source address is not the member's derived overlay
+address. Applications use the derived address per §2.1.
+
+The peer learns the presented credential's Site/path/Group identifiers before
+mutual admission completes, including if it is subsequently rejected. TLS
+self-identity alone is not community membership. Confidential pre-admission
+disclosure policy remains #61 work. Send only evidence appropriate for the
+recipient and do not treat this exchange as enforcement of that policy. The library accepts a presentation per
+connection; the stock daemon currently provisions one within-Site presentation.
+Federated per-peer proof selection/provisioning remains unfinished. Live-channel
+hybrid proof of possession (#65), status freshness/rollback (#80), outage trust
+policy (#63) and existing-session withdrawal (#67/#72) remain gates. This exchange
+does not implement RAC-based partition admission; separate admission RAC APIs
+remain available, but an unverified RAC is not an authorization fallback.
 
 **There is no built-in CA in this protocol.** Admission control is the admission layer's concern. Sites that want admission deploy the admission layer; sites that don't, use TOFU.
 

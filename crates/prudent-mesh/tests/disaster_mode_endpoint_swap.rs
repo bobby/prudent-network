@@ -547,12 +547,12 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
     let alice_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&alice_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
     let bob_vc = VcPresentation {
         vc_cbor: envelope_to_cbor(&bob_env),
         chain_cbor: vec![],
-        rac_cbor: None,
+        federation_groups_cbor: Vec::new(),
     };
 
     let alice_live = build_live_verifier(&issuer, &checkpoint);

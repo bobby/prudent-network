@@ -69,6 +69,12 @@ pub use x_site_trust_bundle::XSiteTrustBundle;
 
 // --- size caps (L7) ----------------------------------------------------
 
+/// Maximum Federation Group bundles in one admission presentation (ADR-0097).
+pub const MAX_PRESENTED_GROUPS: usize = 32;
+/// Maximum encoded credential bundle in mesh admission/bootstrap carriers.
+/// Larger logged artifacts (for example disaster batches) have separate caps.
+pub const MAX_PRESENTED_CREDENTIAL_BYTES: usize = 64 * 1024;
+
 /// Maximum length of a DID URI string. L7.
 pub const MAX_DID_URI_LEN: usize = 256;
 /// Maximum length of a status-list bucket URL. L7.

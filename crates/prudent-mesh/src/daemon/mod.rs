@@ -391,10 +391,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             // root) is the v1 deployment shape; multi-site federation
             // chains are a deferred follow-up.
             chain_cbor: Vec::new(),
-            // Re-Affirmation Credential: only presented under
-            // partition; the disaster-mode RAC mint flow is a
-            // deferred follow-up.
-            rac_cbor: None,
+            // The stock daemon still provisions only within-Site evidence.
+            // Multi-peer Group/path selection remains a separate config task.
+            federation_groups_cbor: Vec::new(),
         };
         // ADR-0075 (issue #11): mid-session revocation signal. The daemon
         // holds the sender; `run_runtime` spawns a sweep task on the

@@ -152,6 +152,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
 | X-Site TC chain forgery | Every link's signature, continuity, authority, validity, status and receipt are checked; trusted publication/pull freshness remains #14/#67 work | ADMISSION §5.2 |
+| Credential disclosure to a rejected link peer | The symmetric VC exchange sends evidence before mutual admission; a rejected peer may have received Site/path/Group metadata. ADR-0097 records this exposure; confidential pre-admission disclosure remains #61's gate | MESH_ROUTING §7.2 |
 | Transitive trust abuse (A → B → C interpreted as A → C) | One current, unrevoked anchor-issued Group must cover the entire multi-hop path; partial declarations cannot be unioned (ADR-0096) | ADMISSION §5.2.1 |
 | Revoked X-Site TC retained with an unexpired member VC | Production verifier checks every link's own status reference and issuer binding (ADR-0095); freshness/rollback and existing-session withdrawal remain #80/#67/#72 gates | ADMISSION §5.2 |
 | Foreign signed status bucket substituted for a credential's issuer | Consuming verifier matches the signed bucket issuer to the authenticated member/link issuer; provider still authenticates the bucket signature | ADMISSION §5.2 |
@@ -207,7 +208,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
 | mDNS poisoning | mDNS is unauthenticated; the QUIC handshake (hybrid sig) is the authentication boundary | MESH_ROUTING §5.1 |
-| Hostile bootstrap list | Operator-trusted source; admission-served bootstrap is signed by the Site | MESH_ROUTING §5.2, §5.3 |
+| Hostile bootstrap list | Operator-trusted static source; admission-served lists require an admitted `mesh.bootstrap` signer, checked path/Group evidence, purpose-bound signatures and bounded reception (ADR-0097). Publication discloses embedded Site/path/Group identifiers to all readers; distribution privacy remains #61 | MESH_ROUTING §5.2, §5.3 |
 | Discovery exhaustion | 10 new QUIC handshakes / minute per source IP; exponential backoff on failure | MESH_ROUTING §6.4 |
 
 ## 5. Combined-system surfaces (Phase 3)

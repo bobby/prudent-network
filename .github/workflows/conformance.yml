@@ -10,6 +10,12 @@ on:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
       - "crates/prudent-admission/**"
+      - "crates/prudent-mesh/**"
+      - "spec/cddl/trust/**"
+      - "spec/cddl/bootstrap/**"
+      - "spec/vectors/admission-carriers/**"
+      - "spec/vectors/bootstrap/**"
+      - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
@@ -33,6 +39,12 @@ on:
       - "crates/prudent-core/**"
       - "crates/prudent-conformance/**"
       - "crates/prudent-admission/**"
+      - "crates/prudent-mesh/**"
+      - "spec/cddl/trust/**"
+      - "spec/cddl/bootstrap/**"
+      - "spec/vectors/admission-carriers/**"
+      - "spec/vectors/bootstrap/**"
+      - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
@@ -108,6 +120,20 @@ jobs:
           working-directory: dev/cddl-oracle
       - name: Independent CDDL oracle checks empty, nonempty and bounded paths
         run: python3 dev/check-transparency-cddl.py
+      - name: Independent CDDL validates bounded admission carriers
+        run: python3 dev/check-admission-carrier-cddl.py
+      - name: Production carriers validate Group evidence and locked shapes
+        run: cargo test -p prudent-mesh --all-features --test admission_carrier_vectors --test federation_carriers
+      - name: Admission codec and verifier under madsim cfg
+        env:
+          RUSTFLAGS: "--cfg madsim"
+        run: |
+          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --test admission_carrier_vectors --test federation_carriers
+          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --lib trust::vc_present
+      - name: Admission carrier regeneration is deterministic
+        run: |
+          cargo run -p prudent-mesh --all-features --example gen-admission-carrier-vectors
+          cargo run -p prudent-mesh --example gen-bootstrap-vectors
       - name: Independent CDDL validates revocable federation-group payloads
         run: python3 dev/check-federation-group-cddl.py
       - name: Rust transparency fixture regeneration is deterministic
@@ -126,5 +152,7 @@ jobs:
           cargo run -p prudent-core --example gen-keyfile-witness
           go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
-      - name: Locked reciprocal bytes are unchanged
-        run: git diff --exit-code -- spec/vectors/cose/interop spec/vectors/transparency spec/vectors/checkpoint spec/vectors/keyfile
+      - name: Locked vector bytes and file set are unchanged
+        run: |
+          git diff --exit-code -- spec/vectors
+          python3 -c 'import subprocess; extra = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--", "spec/vectors"]); assert not extra, "Untracked vector files: " + extra.decode()'
