@@ -469,8 +469,11 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     // fail-closed stub (admits nobody, with a boot warn). A snapshot that
     // fails to load or whose bucket signatures don't verify is fatal at
     // boot (ADR-0068 §4). Without the feature → `TrustMode::TofuOpen`.
-    let trust_mode =
-        trust_anchors::build_trust_mode(&site_root, cfg.admission_snapshot_path.as_deref())?;
+    let trust_mode = trust_anchors::build_trust_mode(
+        &site_root,
+        cfg.admission_snapshot_path.as_deref(),
+        prudent_core::clock::Clock::now_ms(&prudent_core::clock::SystemClock),
+    )?;
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(

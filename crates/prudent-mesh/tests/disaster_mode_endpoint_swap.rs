@@ -127,7 +127,9 @@ fn make_bucket(issuer_did: &DidUri) -> StatusListBucket {
         issuer_did: issuer_did.clone(),
         size: 1024,
         frozen: false,
-        issued_at: VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bits(1024),
     }
 }

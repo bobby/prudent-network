@@ -34,9 +34,20 @@ pub const MAX_BUCKET_SIZE: u32 = 8 * 1024 * 1024 / 8;
 /// headroom for `issuer_did`, `frozen`, `issued_at`, and CBOR overhead.
 pub const MAX_BUCKET_PAYLOAD: usize = 64 * 1024;
 
+/// Maximum signed lifetime for the Ed25519-only status profile (24 hours).
+pub const MAX_BUCKET_VALIDITY_MS: u64 = 86_400_000;
+
 /// Errors specific to status list bucket decoding.
 #[derive(Debug, Error)]
 pub enum StatusListBucketError {
+    #[error("status bucket must have a positive signed lifetime of at most 24 hours")]
+    InvalidValidity,
+
+    #[error("status bucket is not valid yet: issued at {issued_at}, now {now}")]
+    NotYetValid { issued_at: u64, now: u64 },
+
+    #[error("status bucket expired at {valid_until}, now {now}")]
+    Expired { valid_until: u64, now: u64 },
     #[error("compressed bitstring exceeds {MAX_BITSTRING_COMPRESSED} bytes: {0} bytes")]
     BitstringTooLarge(usize),
 
@@ -93,8 +104,14 @@ pub struct StatusListBucket {
     /// The bitstring remains mutable — bits can flip 0 → 1 (revocation)
     /// but never 1 → 0.
     pub frozen: bool,
-    /// Bucket issuance time (epoch ms).
+    /// Publication time of this signed generation (epoch ms), not the original
+    /// allocation time. Refreshing signed validity requires a new publication.
     pub issued_at: u64,
+    /// Exclusive signed expiry; never refreshed by transport/cache timestamps.
+    pub valid_until: u64,
+    /// Monotonic publication generation, including lifetime-only refreshes.
+    /// Never wrap or reset within this issuer/list/bucket identity.
+    pub generation: u64,
     /// gzip-compressed bitstring bytes per W3C Bitstring Status
     /// List 2025. Decompression cap: `size / 8` bytes.
     pub bitstring: Vec<u8>,
@@ -111,10 +128,10 @@ impl StatusListBucket {
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusListBucketError> {
         let map = crate::credentials::open_map_with_limit(payload, MAX_BUCKET_PAYLOAD)?;
         crate::credentials::extract_protocol_version(&map, 1)?;
-        if map.len() != 8 {
+        if map.len() != 10 {
             return Err(CredentialError::WrongField {
                 field: "status_list_bucket",
-                reason: "expected exactly eight fields",
+                reason: "expected exactly ten fields",
             }
             .into());
         }
@@ -149,6 +166,8 @@ impl StatusListBucket {
         )?;
         let frozen = extract_bool(&map, "frozen")?;
         let issued_at = crate::credentials::extract_u64(&map, "issued_at")?;
+        let valid_until = crate::credentials::extract_u64(&map, "valid_until")?;
+        let generation = crate::credentials::extract_u64(&map, "generation")?;
         let bitstring =
             crate::credentials::extract_bytes_capped(&map, "bitstring", MAX_BITSTRING_COMPRESSED)
                 .map_err(|e| match e {
@@ -158,15 +177,46 @@ impl StatusListBucket {
                 other => StatusListBucketError::Credential(other),
             })?;
 
-        Ok(Self {
+        let bucket = Self {
             bucket,
             bucket_url,
             issuer_did,
             size,
             frozen,
             issued_at,
+            valid_until,
+            generation,
             bitstring,
-        })
+        };
+        bucket.validate_interval()?;
+        Ok(bucket)
+    }
+
+    /// Validate the signed interval even for literal-constructed typed inputs.
+    pub fn validate_interval(&self) -> Result<(), StatusListBucketError> {
+        match self.valid_until.checked_sub(self.issued_at) {
+            Some(1..=MAX_BUCKET_VALIDITY_MS) => Ok(()),
+            _ => Err(StatusListBucketError::InvalidValidity),
+        }
+    }
+
+    /// Enforce nominal freshness at a caller-supplied current time (L18/L26).
+    /// Allocation freeze and disaster flags do not extend this signed interval.
+    pub fn validate_at(&self, now_ms: u64) -> Result<(), StatusListBucketError> {
+        self.validate_interval()?;
+        if now_ms < self.issued_at {
+            return Err(StatusListBucketError::NotYetValid {
+                issued_at: self.issued_at,
+                now: now_ms,
+            });
+        }
+        if now_ms >= self.valid_until {
+            return Err(StatusListBucketError::Expired {
+                valid_until: self.valid_until,
+                now: now_ms,
+            });
+        }
+        Ok(())
     }
 
     /// Query the revocation bit at `index`. Returns true if the
@@ -258,6 +308,8 @@ impl StatusListBucket {
         map.insert("size", self.size as u64);
         map.insert("frozen", self.frozen);
         map.insert("issued_at", self.issued_at);
+        map.insert("valid_until", self.valid_until);
+        map.insert("generation", self.generation);
         crate::credentials::insert_bytes(&mut map, "bitstring", &self.bitstring);
         map
     }
@@ -347,6 +399,8 @@ mod tests {
             size: 131_072,
             frozen: false,
             issued_at: 1_700_000_000_000,
+            valid_until: (1_700_000_000_000) + crate::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: 0,
             bitstring: gzip_zeros(131_072),
         }
     }

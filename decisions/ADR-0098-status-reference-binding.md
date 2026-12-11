@@ -1,6 +1,8 @@
 # ADR-0098 — Bind status references to issuer and bucket identity
 
 **Status:** Accepted
+**Partially superseded by ADR-0101:** mandatory timed fetches, signed validity/generation and in-process rollback checks extend this reference binding. Durable restart/time policy remains open.
+
 **Date:** 2026-12-11
 **Related:** #80, #67, #57, #14, #72; ADR-0095, ADR-0096; L1, L2, L3, L5, L7, L9, L11, L12, L18, L22, L23
 

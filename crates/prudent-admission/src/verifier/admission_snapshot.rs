@@ -449,12 +449,30 @@ impl AdmissionSnapshot {
         trusted_roots: Vec<TrustedRoot>,
         status_provider: Arc<dyn StatusBucketProvider>,
         sth_cache: Arc<dyn STHCache>,
+        now_ms: u64,
     ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
         // Eager fatal-on-boot verification via the provider. A file-backed
         // provider re-reads the live file here, so a bad seed is caught now.
         for b in &self.buckets {
+            let envelope = Ed25519Envelope::decode(&b.envelope_bytes).map_err(|source| {
+                AdmissionSnapshotError::BucketEnvelopeDecode {
+                    url: b.url.clone(),
+                    source,
+                }
+            })?;
+            let bucket =
+                prudent_core::status_list::StatusListBucket::decode_payload(&envelope.payload)
+                    .map_err(|error| AdmissionSnapshotError::BucketVerify {
+                        url: b.url.clone(),
+                        reason: error.to_string(),
+                    })?;
+            let reference = prudent_core::credentials::StatusListRef::new(&b.url, bucket.bucket, 0)
+                .map_err(|error| AdmissionSnapshotError::BucketVerify {
+                    url: b.url.clone(),
+                    reason: error.to_string(),
+                })?;
             status_provider
-                .fetch(&b.url)
+                .fetch(&bucket.issuer_did, &reference, now_ms)
                 .map_err(|e| AdmissionSnapshotError::BucketVerify {
                     url: b.url.clone(),
                     reason: e.to_string(),

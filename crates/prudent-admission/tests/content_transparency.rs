@@ -422,6 +422,8 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
             size: 128,
             frozen: false,
             issued_at: now,
+            valid_until: (now) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: 0,
             bitstring: gzip.finish().expect("gzip"),
         },
     );

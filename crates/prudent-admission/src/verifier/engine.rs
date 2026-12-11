@@ -263,7 +263,9 @@ impl Verifier {
     ///   Implementations MUST verify the bucket signature against
     ///   the issuer's published status-list verifier key before
     ///   returning (the verifier engine consumes the bucket without
-    ///   re-checking the signature here).
+    ///   re-checking the signature here). Fetch requires expected issuer/reference
+    ///   and current injected time; the stock signed wrapper also retains bounded
+    ///   in-process rollback history (ADR-0101). Restart protection remains #80.
     /// - `sth_cache`: pre-warmed Rekor STH cache for inclusion-proof
     ///   verification.
     /// - `rekor_log_id`: full C2SP ID derived from the pinned log verifier. All credentials presented to this verifier must
@@ -486,7 +488,7 @@ impl Verifier {
             })?;
 
         // Step 6: status bucket check.
-        let mut statuses = StatusChecks::new(self.status_provider.as_ref());
+        let mut statuses = StatusChecks::new(self.status_provider.as_ref(), now_ms);
         let revoked = statuses
             .is_revoked(&claim.issuer, &claim.status_list_ref)
             .map_err(|error| match error {
@@ -617,6 +619,7 @@ impl Verifier {
             .map(|d| d.valid_until)
             .chain(groups.iter().map(|g| g.valid_until))
             .fold(authority_valid_until, u64::min);
+        authority_valid_until = authority_valid_until.min(statuses.valid_until());
         Ok(AuthenticatedMembership {
             credential_digest: MemberCredentialDigest::from_envelope(envelope)?,
             claim,

@@ -11,8 +11,8 @@ use prudent_admission::{
     issuer::federation_group::{build_federation_group, FederationGroupIssuanceInput},
     transparency::{LogId, MemorySTHCache, STHCache},
     verifier::{
-        ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider,
-        StatusError, TrustedRoot, Verifier, VerifierError, VerifierInput,
+        ChainLink, InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider,
+        StatusBucketProvider, StatusError, TrustedRoot, Verifier, VerifierError, VerifierInput,
     },
 };
 use prudent_core::{
@@ -73,6 +73,8 @@ fn bucket(issuer: &Party, size: u32, revoked: Option<u32>) -> StatusListBucket {
         size,
         frozen: false,
         issued_at: NOW,
+        valid_until: (NOW) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip.finish().unwrap(),
     }
 }
@@ -200,6 +202,12 @@ impl World {
         // This fixture publisher chooses the canonical resource before signing;
         // transport/provider code never rewrites authenticated metadata.
         bucket.bucket_url = canonical_url.to_string();
+        bucket.generation = self
+            .raw
+            .fetch_envelope(url)
+            .ok()
+            .and_then(|env| StatusListBucket::decode_payload(&env.payload).ok())
+            .map_or(0, |previous| previous.generation + 1);
         let env = Ed25519Envelope::sign(
             bucket.encode_payload(),
             CosePurpose::StatusBucket,
@@ -281,7 +289,14 @@ fn a_foreign_correctly_signed_bucket_cannot_replace_any_links_status() {
         world.assert_accepted();
         world.replace_bucket(url, bucket(&world.sites[3], 32, None), 3);
         // Signature validation succeeds; issuer/reference consumption must fail.
-        assert!(world.provider.fetch(url).is_ok());
+        assert!(world
+            .provider
+            .fetch(
+                &world.sites[3].did,
+                &StatusListRef::new(*url, 0, 0).unwrap(),
+                NOW
+            )
+            .is_ok());
         assert!(matches!(world.verifier.verify(world.input()),
             Err(VerifierError::ChainStatusFetch { hop: actual, source: StatusError::IssuerMismatch { expected, actual: foreign } })
                 if actual == hop && expected == world.sites[hop].did && foreign == world.sites[3].did));
@@ -305,7 +320,11 @@ fn malformed_or_out_of_range_link_status_is_not_treated_as_active() {
     for (hop, url) in LINK_URLS.iter().enumerate() {
         for corrupt_gzip in [true, false] {
             let world = World::new();
-            world.assert_accepted();
+            // Range failure is a first observation. A changed-size update to
+            // an already observed list is rejected earlier by ADR-0101.
+            if corrupt_gzip {
+                world.assert_accepted();
+            }
             let mut replacement = bucket(&world.sites[hop], 8, None);
             if corrupt_gzip {
                 replacement.bitstring = vec![0xFF];
@@ -354,7 +373,14 @@ fn a_foreign_signed_member_bucket_is_rejected_for_direct_and_chained_issuers() {
     let world = World::new();
     world.assert_accepted();
     world.replace_bucket(MEMBER_URL, bucket(&world.sites[0], 32, None), 0);
-    assert!(world.provider.fetch(MEMBER_URL).is_ok());
+    assert!(world
+        .provider
+        .fetch(
+            &world.sites[0].did,
+            &StatusListRef::new(MEMBER_URL, 0, 0).unwrap(),
+            NOW
+        )
+        .is_ok());
     assert!(matches!(
         world.verifier.verify(world.input()),
         Err(VerifierError::StatusFetch(
@@ -543,7 +569,10 @@ fn group_status_cannot_reuse_a_foreign_member_bucket_from_the_same_call() {
 fn malformed_and_out_of_range_group_status_have_explicit_failures() {
     for corrupt_gzip in [false, true] {
         let world = World::new();
-        world.assert_accepted();
+        // First observation isolates index bounds from size-rollback checks.
+        if corrupt_gzip {
+            world.assert_accepted();
+        }
         let mut replacement = bucket(&world.sites[0], 4, None);
         if corrupt_gzip {
             replacement.bitstring = vec![0xFF];

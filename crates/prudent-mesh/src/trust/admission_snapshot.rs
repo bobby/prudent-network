@@ -135,7 +135,9 @@ pub(crate) mod test_support {
             issuer_did: issuer.did.clone(),
             size: 1024,
             frozen: false,
-            issued_at: VALID_FROM,
+            issued_at: NOW_MS,
+            valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: u64::from(!revoked.is_empty()),
             bitstring: gzip_bitstring(1024, revoked),
         };
         let payload = bucket.encode_payload();
@@ -327,6 +329,42 @@ pub(crate) mod test_support {
         );
     }
 
+    #[test]
+    fn build_verifier_rejects_expired_and_future_signed_seed_buckets() {
+        for future in [false, true] {
+            let issuer = Party::from_seed(0x40, "issuer.snap.example");
+            let root = site_root_of(&issuer);
+            let mut snapshot = snapshot_for(&issuer, &[0xA0; 16], &[]);
+            let envelope = prudent_core::codec::cose_sign1::Ed25519Envelope::decode(
+                &snapshot.buckets[0].envelope_bytes,
+            )
+            .unwrap();
+            let mut bucket =
+                prudent_core::status_list::StatusListBucket::decode_payload(&envelope.payload)
+                    .unwrap();
+            bucket.issued_at = if future { NOW_MS + 1 } else { NOW_MS - 60_000 };
+            bucket.valid_until = if future { NOW_MS + 60_001 } else { NOW_MS };
+            snapshot.buckets[0].envelope_bytes =
+                prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
+                    bucket.encode_payload(),
+                    prudent_core::codec::CosePurpose::StatusBucket,
+                    &issuer.secret.ed25519,
+                )
+                .unwrap()
+                .encode()
+                .unwrap();
+            let status = snapshot
+                .in_memory_status_provider(pinned_site_key(&root).unwrap())
+                .unwrap();
+            let sth = snapshot.in_memory_sth_cache().unwrap();
+            let result = snapshot.build_verifier(vec![root.to_trusted_root()], status, sth, NOW_MS);
+            assert!(matches!(
+                result,
+                Err(AdmissionSnapshotError::BucketVerify { .. })
+            ));
+        }
+    }
+
     // ---- the headline: the daemon's OWN provisioning admits ----
 
     /// A verifier built from a seeded snapshot admits a legitimately-issued,
@@ -344,7 +382,7 @@ pub(crate) mod test_support {
             .expect("provider builds");
         let sth = snap.in_memory_sth_cache().expect("sth cache builds");
         let verifier = snap
-            .build_verifier(vec![site_root.to_trusted_root()], provider, sth)
+            .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("functional verifier builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -380,7 +418,7 @@ pub(crate) mod test_support {
             .expect("provider builds");
         let sth = snap.in_memory_sth_cache().expect("sth cache builds");
         let verifier = snap
-            .build_verifier(vec![site_root.to_trusted_root()], provider, sth)
+            .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("builds");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -418,7 +456,7 @@ pub(crate) mod test_support {
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .and_then(|p| {
                 let sth = snap.in_memory_sth_cache()?;
-                snap.build_verifier(vec![site_root.to_trusted_root()], p, sth)
+                snap.build_verifier(vec![site_root.to_trusted_root()], p, sth, NOW_MS)
             }) {
             Ok(_) => panic!("tampered bucket must be fatal at boot"),
             Err(e) => e,
@@ -452,7 +490,7 @@ pub(crate) mod test_support {
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .and_then(|p| {
                 let sth = snap.in_memory_sth_cache()?;
-                snap.build_verifier(vec![site_root.to_trusted_root()], p, sth)
+                snap.build_verifier(vec![site_root.to_trusted_root()], p, sth, NOW_MS)
             }) {
             Ok(_) => panic!("foreign-signed bucket must be rejected"),
             Err(e) => e,
@@ -486,7 +524,7 @@ pub(crate) mod test_support {
         let boot = snapshot_for(&issuer, &vc_id, &[]);
         let sth = boot.in_memory_sth_cache().expect("sth cache builds");
         let verifier = boot
-            .build_verifier(vec![site_root.to_trusted_root()], provider, sth)
+            .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("verifier builds over the live file");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
@@ -538,7 +576,7 @@ pub(crate) mod test_support {
         let status = build_file_status_provider(&path, &site_root).expect("status provider");
         let sth = build_file_sth_cache(&path);
         let verifier = stale
-            .build_verifier(vec![site_root.to_trusted_root()], status, sth)
+            .build_verifier(vec![site_root.to_trusted_root()], status, sth, NOW_MS)
             .expect("verifier builds over the live file STH");
 
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");

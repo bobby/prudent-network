@@ -82,7 +82,7 @@ pub use error::VerifierError;
 pub use federation::expand_groups;
 pub use status::{
     InMemoryRawStatusProvider, InMemoryStatusProvider, RawStatusBucketProvider,
-    SignedStatusProvider, StatusBucketProvider, StatusError,
+    SignedStatusProvider, StatusBucketProvider, StatusError, StatusRollback,
 };
 
 /// Maximum number of Capability Delta envelopes a single

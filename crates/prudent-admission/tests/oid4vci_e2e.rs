@@ -181,7 +181,9 @@ async fn full_flow_round_trip_with_no_pin() {
             issuer_did: fx.issuer_did.clone(),
             size: 128,
             frozen: false,
-            issued_at: VC_VALID_FROM,
+            issued_at: NOW_MS,
+            valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: 0,
             bitstring: gzip_bitstring(128, &[]),
         },
     );

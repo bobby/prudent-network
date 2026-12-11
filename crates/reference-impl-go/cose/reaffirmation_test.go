@@ -72,7 +72,7 @@ func (r *flatReader) value() (flatValue, error) {
 	if err != nil {
 		return flatValue{}, err
 	}
-	if kind == 0 {
+	if kind == 0 || (kind == 7 && (n == 20 || n == 21)) {
 		return flatValue{kind: kind, number: n}, nil
 	}
 	if (kind != 2 && kind != 3) || n > 256 || n > uint64(len(r.wire)-r.pos) {

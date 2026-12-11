@@ -133,7 +133,9 @@ fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
         issuer_did: issuer.did.clone(),
         size: 1024,
         frozen: false,
-        issued_at: VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: u64::from(!revoked.is_empty()),
         bitstring: gzip_bitstring(1024, revoked),
     }
 }
@@ -928,6 +930,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
             vec![site_root.to_trusted_root()],
             build_file_status_provider(&snap_path, &site_root).expect("A file provider"),
             build_file_sth_cache(&snap_path),
+            NOW_MS,
         )
         .expect("A file-backed verifier");
 

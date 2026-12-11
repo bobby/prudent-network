@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0101](ADR-0101-status-freshness.md) | Signed status validity/generation, mandatory expected-reference/time fetches and bounded in-process rollback rejection | Accepted | 2026-12-11 |
 | [0100](ADR-0100-rac-membership-authority.md) | Full membership RAC issuance, exact credential binding, compact member proofs and authority ceilings | Accepted | 2026-12-11 |
 | [0099](ADR-0099-rac-challenge-redemption.md) | Bounded exact nonce/ID retention and validate-before-redeem RAC challenge snapshots | Accepted | 2026-12-11 |
 | [0098](ADR-0098-status-reference-binding.md) | Bind signed status evidence to issuer, canonical list URL and explicit bucket number across verifier/poller/configured RAC checks | Accepted | 2026-12-11 |

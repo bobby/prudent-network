@@ -89,7 +89,9 @@ fn make_bucket(issuer_did: &DidUri, revoked: &[u32]) -> StatusListBucket {
         issuer_did: issuer_did.clone(),
         size: 1024,
         frozen: false,
-        issued_at: VC_VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bits(1024, revoked),
     }
 }
@@ -288,13 +290,14 @@ async fn rejects_expired_list() {
     let mut signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
-    let payload = fixture_bootstrap_list(NETWORK_GID);
+    let mut payload = fixture_bootstrap_list(NETWORK_GID);
+    payload.valid_until = NOW_MS;
     let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
         .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    // now_ms = list.valid_until exactly → expired (exclusive upper).
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, LIST_VALID_UNTIL)
+    // Status is fresh; now equals this list's exclusive expiry.
+    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
         .expect_err("expired list must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::Expired { .. }),
@@ -313,13 +316,14 @@ async fn rejects_not_yet_valid_list() {
     let mut signer_credential = mint_member_vc(&vc_id, &signer, &issuer, mesh_bootstrap, 10);
     let checkpoint = content_log::checkpoint(&mut [&mut signer_credential]);
 
-    let payload = fixture_bootstrap_list(NETWORK_GID);
+    let mut payload = fixture_bootstrap_list(NETWORK_GID);
+    payload.valid_from = NOW_MS + 1;
     let signed = sign_bootstrap_list(&payload, &signer.secrets, signer_credential, vec![], vec![])
         .expect("sign ok");
 
     let verifier = build_verifier(&issuer, &checkpoint, &[]);
-    // now_ms one ms before valid_from → not yet valid.
-    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, LIST_VALID_FROM - 1)
+    // Status is fresh; this list starts one millisecond after now.
+    let err = verify_signed_bootstrap_list(signed, &verifier, NETWORK_GID, NOW_MS)
         .expect_err("not-yet-valid list must be rejected");
     assert!(
         matches!(err, AdmissionBootstrapError::NotYetValid { .. }),

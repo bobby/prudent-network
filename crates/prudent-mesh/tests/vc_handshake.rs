@@ -94,7 +94,9 @@ fn make_bucket(issuer: &Party, revoked: &[u32]) -> StatusListBucket {
         issuer_did: issuer.did.clone(),
         size: 1024,
         frozen: false,
-        issued_at: VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bitstring(1024, revoked),
     }
 }

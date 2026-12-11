@@ -10,8 +10,8 @@ use prudent_admission::{
         ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache, STHCache, SignedCheckpoint,
     },
     verifier::{
-        InMemoryRawStatusProvider, MembershipEvidence, SignedStatusProvider, StatusBucketProvider,
-        StatusError, TrustedRoot, Verifier,
+        InMemoryRawStatusProvider, MembershipEvidence, RawStatusBucketProvider,
+        SignedStatusProvider, StatusBucketProvider, StatusError, TrustedRoot, Verifier,
     },
 };
 use prudent_core::{
@@ -65,11 +65,16 @@ pub struct Source {
     pub fail: AtomicBool,
 }
 impl StatusBucketProvider for Source {
-    fn fetch(&self, url: &str) -> Result<StatusListBucket, StatusError> {
+    fn fetch(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now_ms: u64,
+    ) -> Result<StatusListBucket, StatusError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(StatusError::Transport("injected source failure".into()));
         }
-        self.signed.fetch(url)
+        self.signed.fetch(issuer, reference, now_ms)
     }
 }
 pub struct World {
@@ -307,6 +312,13 @@ impl World {
             size: 32,
             frozen: false,
             issued_at: now,
+            valid_until: now.saturating_add(prudent_core::status_list::MAX_BUCKET_VALIDITY_MS),
+            generation: self
+                .raw
+                .fetch_envelope(&reference.bucket_url)
+                .ok()
+                .and_then(|env| StatusListBucket::decode_payload(&env.payload).ok())
+                .map_or(0, |previous| previous.generation + 1),
             bitstring: gzip.finish().unwrap(),
         };
         let envelope = Ed25519Envelope::sign(

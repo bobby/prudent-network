@@ -1,15 +1,21 @@
-# Signed status identity witnesses (ADR-0098)
+# Signed status identity and freshness witnesses (ADR-0098/0101)
 
 Regenerate with `cargo run -p prudent-core --example gen-status-vectors`.
-The one positive and three negative COSE_Sign1 fixtures all have valid signatures
-from the public synthetic issuer seed `[0x50; 32]`. The positive payload binds
-bucket 7 to an opaque canonical list URI. Negatives omit the signed URI, add an
-unknown field, or exceed its 512-byte limit. Never use fixture seeds in deployment.
+All thirteen COSE_Sign1 fixtures have valid signatures from the public synthetic
+issuer seed `[0x50; 32]`; the independent public key is in
+`synthetic-issuer-ed25519.hex`. Never deploy fixture keys.
 
-The conformance test independently checks signature validity and typed claim
-acceptance/rejection. `dev/check-status-reference-cddl.py` checks their actual
-signed payload shapes with the locked Ruby CDDL validator, alongside all 25
-MemberVC/TC/Group positives and three correctly signed missing-number references.
-Production verifier/poller/RAC tests check issuer/URI/number mismatches separately.
-These witnesses do not establish status freshness, restart-safe rollback
-protection, the complete per-consumer PQ profile or full Go credential semantics.
+Three positives publish generation 0 clear, generation 1 revoked, then generation
+2 refreshed with the revocation retained. Negatives cover missing/oversize URL,
+unknown fields, the removed eight-field format, missing expiry/generation,
+empty/reversed/overlong signed intervals, and a higher-generation cleared bit.
+The last case is structurally valid and requires comparison with accepted state.
+Time is injected: accept at issuance and the final millisecond, reject before
+issuance and at exclusive expiry. CDDL checks structure, not time/transition
+semantics. Rust production tests and the independent Go test oracle check those
+semantics and verify every fixture signature.
+
+`dev/check-status-reference-cddl.py` also validates member/TC/Group references:
+32 shape-valid signed claims/buckets accepted, nine invalid shapes rejected.
+These witnesses do not establish restart-safe persistence, authenticated time,
+the complete outage/PQ profile or the full Go credential authorization gate.

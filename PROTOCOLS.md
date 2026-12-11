@@ -76,7 +76,10 @@ exactly `{1: -19}` and `{1: -48}` (44) or `{1: -49}` (65), in that order.
 The typed receiving operation selects the required pair; neither entry is
 optional. There is no outer hybrid `alg`. `COSE_Sign1` has protected headers
 exactly `{1: -19, 3: "application/octet-stream"}` and one 64-byte signature;
-its uses remain restricted by the artifact's validity/security policy.
+its uses remain restricted by the artifact's validity/security policy. Status
+buckets enforce a positive signed interval of at most 24 hours and nominal
+consumption within that interval (ADR-0101 / *Prudent Admission* §3.3). Disaster
+activation does not override it; complete outage algorithm coverage remains #79.
 
 The content type describes an opaque payload (CBOR or canonical JSON, as the
 artifact contract requires). The expected application purpose is authenticated
