@@ -127,22 +127,31 @@ async fn run(args: &Args, config: &SiteConfig) -> Result<(), String> {
     // is plenty and keeps the gzipped bitstring under 200 bytes.
     let bucket_size = config.bucket_size.unwrap_or(1024);
 
+    let mut generation = 0u64;
     loop {
         interval.tick().await;
 
         // Re-read chaos file, build a fresh bucket bitstring with
         // the revoked indices set.
         let revoked_indices = read_chaos(&args.chaos_path).unwrap_or_default();
+        let published_at = now_ms();
         let bucket = StatusListBucket {
             bucket: 0,
             bucket_url: config.bucket_url.clone(),
             issuer_did: site_did.clone(),
             size: bucket_size,
             frozen: false,
-            issued_at: now_ms(),
+            issued_at: published_at,
+            valid_until: published_at
+                .checked_add(prudent_core::status_list::MAX_BUCKET_VALIDITY_MS)
+                .ok_or("status expiry overflow")?,
+            generation,
             bitstring: gzip_bitstring(bucket_size, &revoked_indices),
         };
         provider.insert(&config.bucket_url, bucket);
+        generation = generation
+            .checked_add(1)
+            .ok_or("status generation exhausted")?;
 
         // Tick the poller against the refreshed provider.
         let now = now_ms();

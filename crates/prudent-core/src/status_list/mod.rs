@@ -54,7 +54,7 @@ pub mod snapshot;
 
 pub use bucket::{
     DecompressedBucket, StatusListBucket, StatusListBucketError, MAX_BITSTRING_COMPRESSED,
-    MAX_BUCKET_PAYLOAD, MAX_BUCKET_SIZE,
+    MAX_BUCKET_PAYLOAD, MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS,
 };
 pub use mutation::{StatusMutation, StatusMutationError, MAX_MUTATION_PAYLOAD};
 pub use snapshot::{

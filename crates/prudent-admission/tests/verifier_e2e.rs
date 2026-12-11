@@ -224,7 +224,9 @@ fn make_bucket(url: &str, issuer: &Party, size: u32, revoked_indices: &[u32]) ->
         issuer_did: issuer.did.clone(),
         size,
         frozen: false,
-        issued_at: VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bitstring(size, revoked_indices),
     }
 }

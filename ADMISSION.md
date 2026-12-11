@@ -125,7 +125,7 @@ This binding does not establish freshness or prevent same-bucket rollback;
 #80's signed time, durable generation/known-revocation and production-source
 gates remain required.
 
-**Bucket-rollover claim payload** (exactly eight fields, wrapped in RFC COSE
+**Bucket-rollover claim payload** (exactly ten fields, wrapped in RFC COSE
 with the expected `StatusBucket` purpose/context; the signature is outside
 this payload per *Prudent Protocols* §3.1):
 
@@ -138,9 +138,29 @@ StatusListBucket = {
   "size": <uint, number of entry slots>,
   "frozen": <bool>,                 // true once the bucket can no longer accept new VCs
   "issued_at": <epoch ms>,
+  "valid_until": <epoch ms, positive interval at most 24 hours>,
+  "generation": <u64, increment for every publication including refresh>,
   "bitstring": <bstr, GZIP-compressed bitstring per Bitstring Status List 2025>
 }
 ```
+
+**Signed freshness (ADR-0101).** Every status consumption supplies the expected
+issuer, complete reference and current caller time. Accept only
+`issued_at <= now_ms < valid_until`, with a positive signed lifetime of at most
+24 hours. Re-reading a file or freezing allocation does not extend validity.
+The stock signed provider atomically rejects generation rollback, changed
+same-generation payloads, publication-time regression, size changes, unfreezing
+and cleared known revocations. Its bounded history is shared within one provider
+instance; it is not persisted across restart. Rejected updates preserve history.
+Membership/RAC authority is also capped by every consumed bucket's signed expiry.
+The poller preserves its existing all-or-nothing publication behavior on failure.
+
+Durable provenance/generation/known-revocation state, trusted-time uncertainty,
+post-I/O time validation and cold-start/restart policy remain #80/#14/#63 gates.
+Disaster activation does not extend this Ed25519 bucket's signed lifetime.
+The 30-day outage goal requires separately authenticated, explicitly authorized
+snapshot/policy evidence and algorithm coverage (#63/#79); this nominal check is
+not a completed outage admission policy or existing-session withdrawal (#72).
 
 **Partition tolerance: Re-Affirmation Credentials.** See §7 for the wire-level challenge-response protocol.
 
@@ -515,7 +535,8 @@ reaffirm_challenge = {
 ```
 
 `authority_valid_until` is the minimum signed expiry of the member VC, every
-TC in the authenticated path, and presented Groups/Deltas. `valid_until` is the
+TC in the authenticated path, presented Groups/Deltas, and every consumed status
+bucket (ADR-0101). `valid_until` is the
 minimum of that ceiling and five minutes after issuance. The client verifies
 the expected Site DID and pinned COSE key/purpose, exact credential/subject key,
 and bounded time interval before signing. It must not sign an arbitrary
@@ -604,8 +625,9 @@ can be authenticated/re-affirmed without granting a service. Relying parties mus
 still enforce known local revocations, current capability policy and explicit
 stale-trust ceilings. The current helper returns `VerifiedRac`, never
 `VerifiedClaim`; it does not disable the normal verifier's status checks. Full
-outage admission, signed freshness, trusted-time uncertainty, persisted rollback
-protection and established-session withdrawal remain implementation/pilot gates.
+outage admission, trusted-time uncertainty, persisted rollback protection and
+established-session withdrawal remain implementation/pilot gates. ADR-0101 adds
+nominal signed freshness and includes each consumed status expiry in authority.
 
 ## 8. Disaster mode
 
@@ -631,7 +653,13 @@ StatusSnapshot = {
 }
 ```
 
-Edge devices cache snapshots. During partition, an edge accepts a member iff the cached snapshot indicates the VC's bit is clear AND the snapshot is less than 30 days old (configurable).
+The target outage policy lets edge devices cache authenticated snapshots for a
+bounded, explicitly authorized partition window of at most 30 days. This remains
+gated by #63/#79/#80: the stock Ed25519 bucket's signed lifetime is at most 24
+hours, and disaster activation does not override it. Snapshot age alone is not
+sufficient authorization. Trusted-time uncertainty, durable known revocations,
+algorithm coverage and operation-specific ceilings must be enforced before
+claiming the target 30-day admission behavior.
 
 ### 8.2 Time source
 

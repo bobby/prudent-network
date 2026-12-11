@@ -9,7 +9,7 @@
 //! # Scenarios
 //!
 //! 1. `cached_snapshot_validity_window` — 30-day boundary conditions.
-//! 2. `cached_snapshot_builds_working_verifier` — disaster-mode verifier
+//! 2. `cached_snapshot_cannot_extend_signed_bucket_expiry` — disaster-mode verifier
 //!    accepts VCs within the 30-day staleness window.
 //! 3. `enter_exit_disaster_mode_metrics` — gauge + counter transitions.
 //! 4. `exit_with_batch_submits_retroactively` — full enter→issue→exit lifecycle.
@@ -110,7 +110,9 @@ fn make_bucket(issuer_did: &DidUri) -> StatusListBucket {
         issuer_did: issuer_did.clone(),
         size: 1024,
         frozen: false,
-        issued_at: VALID_FROM,
+        issued_at: NOW_MS,
+        valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bits(1024),
     }
 }
@@ -206,10 +208,10 @@ fn cached_snapshot_validity_window() {
     assert_eq!(snap.age_ms(NOW_MS + 1_000), 1_000);
 }
 
-/// A disaster-mode verifier built from a snapshot must accept valid VCs
-/// at 25 days into the partition (beyond the live verifier's 24-hour window).
+/// Disaster checkpoint caching does not widen the signed status lifetime.
+/// Complete 30-day outage admission remains gated by #63/#79/#80.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cached_snapshot_builds_working_verifier() {
+async fn cached_snapshot_cannot_extend_signed_bucket_expiry() {
     let issuer = Party::from_seed(0xD0, "disaster-issuer.example");
     let subject = Party::from_seed(0xD1, "member.example");
     let vc_id = [0xD1u8; 16];
@@ -226,13 +228,25 @@ async fn cached_snapshot_builds_working_verifier() {
     let disaster_verifier = build_verifier_from_snapshot(&issuer, &snap);
 
     let required_scope = Scope::admission("mesh.peer").expect("valid scope");
-    // 25 days into the partition: would fail live (STH too old), passes in disaster mode.
+    disaster_verifier
+        .verify(VerifierInput::new(
+            vc_envelope.clone(),
+            required_scope.clone(),
+            NOW_MS,
+        ))
+        .expect("fresh signed status is accepted");
+    // A fresh-enough disaster checkpoint cannot renew an expired signed bucket.
     let at_25_days = NOW_MS + 25 * 24 * 60 * 60 * 1_000;
     let verifier_input = VerifierInput::new(vc_envelope, required_scope, at_25_days);
     let result = disaster_verifier.verify(verifier_input);
     assert!(
-        result.is_ok(),
-        "disaster-mode verifier must accept valid VC 25 days into partition: {result:?}",
+        matches!(
+            result,
+            Err(prudent_admission::verifier::VerifierError::StatusBucket(
+                prudent_core::status_list::StatusListBucketError::Expired { .. }
+            ))
+        ),
+        "disaster mode must not override signed status expiry: {result:?}",
     );
 }
 

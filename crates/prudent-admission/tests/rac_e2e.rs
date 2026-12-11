@@ -28,7 +28,7 @@ fn flow(world: &World) {
     );
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW)
+        .authenticate_member(&world.evidence, NOW + 2)
         .unwrap();
     let live = world
         .verifier
@@ -65,7 +65,7 @@ fn liveness_for_empty_capabilities_does_not_grant_an_application_scope() {
         world.verifier.verify(VerifierInput::new(
             world.evidence.envelope.clone(),
             Scope::admission("mesh.peer").unwrap(),
-            NOW
+            NOW + 2
         )),
         Err(VerifierError::CapabilityNotGranted(_))
     ));
@@ -300,7 +300,7 @@ fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
         .unwrap();
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW)
+        .authenticate_member(&world.evidence, NOW + 2)
         .unwrap();
     let other = Verifier::new(
         vec![world.sites[0].root()],
@@ -619,7 +619,7 @@ fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
         .unwrap();
     let member = world
         .verifier
-        .authenticate_member(&world.evidence, NOW)
+        .authenticate_member(&world.evidence, NOW + 2)
         .unwrap();
     for case in 0..7 {
         let mut rac = issued.rac.clone();

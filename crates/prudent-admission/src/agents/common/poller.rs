@@ -255,7 +255,7 @@ impl RevocationPoller {
 
         // One fetch/inflation per URL, with issuer and number rebound for every
         // member. All checks finish before committing any poller state (#57).
-        let mut statuses = StatusChecks::new(inner.provider.as_ref());
+        let mut statuses = StatusChecks::new(inner.provider.as_ref(), now_ms);
         let mut active: Vec<MemberView> = Vec::with_capacity(members_snapshot.len());
         let mut active_set: HashSet<PubkeyThumbprint> = HashSet::new();
         for m in members_snapshot {
@@ -377,6 +377,8 @@ mod tests {
             size: 1024,
             frozen: false,
             issued_at: 1_700_000_000_000,
+            valid_until: (1_700_000_000_000) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: 0,
             bitstring: gzip_bitstring(1024, revoked),
         }
     }

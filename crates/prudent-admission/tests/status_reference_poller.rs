@@ -2,7 +2,8 @@
 use prudent_admission::{
     agents::{AgentError, FixedClock, MemberView, PollerConfig, RevocationPoller},
     verifier::{
-        InMemoryRawStatusProvider, SignedStatusProvider, StatusBucketProvider, StatusError,
+        InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider,
+        StatusBucketProvider, StatusError,
     },
 };
 use prudent_core::{
@@ -30,9 +31,14 @@ struct CountingProvider {
     calls: Arc<AtomicUsize>,
 }
 impl StatusBucketProvider for CountingProvider {
-    fn fetch(&self, url: &str) -> Result<StatusListBucket, StatusError> {
+    fn fetch(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now_ms: u64,
+    ) -> Result<StatusListBucket, StatusError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.inner.fetch(url)
+        self.inner.fetch(issuer, reference, now_ms)
     }
 }
 struct World {
@@ -82,6 +88,13 @@ impl World {
             size: 8,
             frozen: false,
             issued_at: NOW,
+            valid_until: (NOW) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: self
+                .raw
+                .fetch_envelope(URL)
+                .ok()
+                .and_then(|env| StatusListBucket::decode_payload(&env.payload).ok())
+                .map_or(0, |previous| previous.generation + 1),
             bitstring: gz.finish().unwrap(),
         };
         let envelope = Ed25519Envelope::sign(

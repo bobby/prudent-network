@@ -53,15 +53,18 @@ def main():
         definitions = (root / "spec/cddl/status-list/bucket.cddl").read_text()
         schema.write_text("root = [bstr, {}, bstr .cbor status_list_bucket_claim, bstr]\n" + definitions)
         status = root / "spec/vectors/status-list"
-        cases = [(status / "positive/bucket-valid.cbor", True)]
+        cases = [(status / f"positive/{name}.cbor", True) for name in
+                 ("bucket-valid", "bucket-revoked", "bucket-refreshed")]
+        cases += [(status / f"negative/{name}.cbor", True) for name in
+                  ("bucket-empty-interval", "bucket-reversed-interval", "bucket-overlong-interval", "bucket-cleared-revocation")]
         cases += [(status / f"negative/{name}.cbor", False) for name in
-                  ("bucket-missing-url", "bucket-unknown-field", "bucket-url-too-long")]
+                  ("bucket-missing-url", "bucket-unknown-field", "bucket-url-too-long", "bucket-legacy", "bucket-missing-expiry", "bucket-missing-generation")]
         counts = check_cases(command, root, schema, cases)
         accepted += counts[0]
         rejected += counts[1]
-    if (accepted, rejected) != (26, 6):
+    if (accepted, rejected) != (32, 9):
         raise SystemExit(f"unexpected corpus counts: {accepted}, {rejected}")
-    print("Status reference CDDL: 26 signed claims/buckets accepted; 6 invalid reference/bucket shapes rejected")
+    print("Status reference CDDL: 32 shape-valid signed claims/buckets accepted; 9 invalid reference/bucket shapes rejected (lifetime/transition semantics checked separately)")
 
 
 if __name__ == "__main__":

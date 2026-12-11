@@ -42,6 +42,8 @@ fn bucket(url: &str, issuer: &str, revoked: &[u32]) -> (String, StatusListBucket
         size: 1024,
         frozen: false,
         issued_at: 1_700_000_000_000,
+        valid_until: (1_700_000_000_000) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+        generation: 0,
         bitstring: gzip_bitstring(1024, revoked),
     };
     (url.to_string(), b)

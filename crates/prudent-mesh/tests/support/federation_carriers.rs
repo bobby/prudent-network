@@ -194,6 +194,8 @@ impl World {
             size: 32,
             frozen: false,
             issued_at: NOW,
+            valid_until: (NOW) + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+            generation: u64::from(revoked.is_some()),
             bitstring: gz.finish().unwrap(),
         };
         let envelope = Ed25519Envelope::sign(

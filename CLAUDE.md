@@ -25,9 +25,12 @@ basis, while `verify` additionally requires an application capability. `RacServe
 requires its own single-root verifier and full evidence at request/proof; there
 is no raw member-key registry or optional liveness source. Request/challenge/RAC
 bind the full member-envelope digest; compact proofs bind all challenge fields.
-Original/current signed authority ceilings bound issuance. `verify_rac` returns
-`VerifiedRac`, never an application grant. Signed freshness, local known-revocation
-policy, trusted time, durable rollback and complete outage admission remain #63/#80.
+Original/current signed authority ceilings, including status expiry, bound issuance. `verify_rac` returns
+`VerifiedRac`, never an application grant. ADR-0101 requires issuer/reference/current
+time on status fetches, signed <=24-hour bucket intervals and bounded in-process
+monotonic publication/revocation history. Durable restart protection, trusted-time
+uncertainty, cached-RAC local revocation policy and complete outage admission remain
+#63/#80. Disaster mode does not silently extend signed bucket expiry.
 
 ## Document Map
 

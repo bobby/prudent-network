@@ -27,3 +27,8 @@ verifies the hybrid member and signed challenge, recomputes tagged digests and
 regenerates byte-identical compact proofs with Go's standard Ed25519. Its public
 synthetic member seed is explicitly marked in the corpus. This is not the full
 Go membership/status/federation authorization implementation required by #74.
+
+The test-only ADR-0101 status oracle independently verifies all synthetic status
+COSE signatures, strict fields, signed lifetime/freshness boundaries and the
+revocation-preserving publication sequence. It is not durable storage or the
+complete Go membership/federation authorization implementation required by #74.

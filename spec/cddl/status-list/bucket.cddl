@@ -14,5 +14,7 @@ status_list_bucket_claim = {
   "size":       uint .size 4,
   "frozen":     bool,
   "issued_at":  epoch_ms,
+  "valid_until": epoch_ms, ; issued_at < valid_until <= issued_at + 86400000
+  "generation": uint .size 8, ; increment for EVERY payload change, including refresh
   "bitstring":  bstr             ; gzip-compressed per W3C BSL 2025
 }

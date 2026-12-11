@@ -1,6 +1,8 @@
 # ADR-0100 — Bind RAC issuance to authenticated membership authority
 
 **Status:** Accepted
+**Extended by ADR-0101:** authority ceilings also include every consumed status bucket expiry.
+
 **Date:** 2026-12-11
 **Related:** #63, #80, #67, #74; ADR-0018, ADR-0091, ADR-0096, ADR-0099
 

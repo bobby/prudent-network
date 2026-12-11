@@ -184,6 +184,7 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
 pub fn build_admission_verifier(
     site_root: &SiteRootPubkey,
     snapshot_path: Option<&Path>,
+    now_ms: u64,
 ) -> Result<std::sync::Arc<prudent_admission::verifier::Verifier>, DaemonError> {
     match snapshot_path {
         Some(path) => {
@@ -236,7 +237,12 @@ pub fn build_admission_verifier(
             // structurally-broken envelope) is fatal at boot, path-attributed
             // so the operator's journald entry points at the seed file.
             snapshot
-                .build_verifier(vec![site_root.to_trusted_root()], provider, sth_cache)
+                .build_verifier(
+                    vec![site_root.to_trusted_root()],
+                    provider,
+                    sth_cache,
+                    now_ms,
+                )
                 .map_err(|source| DaemonError::AdmissionSnapshotLoad {
                     path: path.to_path_buf(),
                     source,
@@ -338,12 +344,13 @@ fn build_stub_verifier(
 pub fn build_trust_mode(
     site_root: &SiteRootPubkey,
     admission_snapshot_path: Option<&Path>,
+    now_ms: u64,
 ) -> Result<TrustMode, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
         use prudent_core::capability::Scope;
 
-        let verifier = build_admission_verifier(site_root, admission_snapshot_path)?;
+        let verifier = build_admission_verifier(site_root, admission_snapshot_path, now_ms)?;
         let required_scope = Scope::admission("mesh.peer")
             .expect("mesh.peer is a valid admission scope (compile-time string)");
         Ok(TrustMode::AdmissionGated {
@@ -353,7 +360,7 @@ pub fn build_trust_mode(
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (site_root, admission_snapshot_path);
+        let _ = (site_root, admission_snapshot_path, now_ms);
         Ok(TrustMode::TofuOpen)
     }
 }
@@ -580,7 +587,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot path → fail-closed stub, but the loaded Site root
         // is still the sole trusted root.
-        let verifier = build_admission_verifier(&site_root, None).expect("stub builds");
+        let verifier = build_admission_verifier(&site_root, None, 0).expect("stub builds");
         let roots = verifier.trusted_roots();
         assert_eq!(roots.len(), 1, "single Site root deployment");
         assert_eq!(roots[0].site, site_root.site_did);
@@ -601,7 +608,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot → fail-closed stub, but still AdmissionGated with
         // the loaded Site root + mesh.peer required scope.
-        let mode = build_trust_mode(&site_root, None).expect("build_trust_mode");
+        let mode = build_trust_mode(&site_root, None, 0).expect("build_trust_mode");
         match &mode {
             TrustMode::AdmissionGated {
                 verifier,
@@ -640,7 +647,8 @@ mod tests {
         let path = dir.path().join("admission-snapshot.cbor");
         std::fs::write(&path, snapshot.encode()).expect("write snapshot");
 
-        let mode = build_trust_mode(&site_root, Some(&path)).expect("functional trust mode builds");
+        let mode = build_trust_mode(&site_root, Some(&path), now_ms)
+            .expect("functional trust mode builds");
         let verifier = match mode {
             TrustMode::AdmissionGated { verifier, .. } => verifier,
             _ => panic!("expected AdmissionGated with a seeded snapshot"),
@@ -669,7 +677,7 @@ mod tests {
         std::fs::write(&snap_path, b"\x00 not a valid snapshot").expect("write garbage");
 
         // `expect_err` would require `TrustMode: Debug` (it isn't), so match.
-        let err = match build_trust_mode(&site_root, Some(&snap_path)) {
+        let err = match build_trust_mode(&site_root, Some(&snap_path), 0) {
             Ok(_) => panic!("corrupt snapshot must be fatal at boot"),
             Err(e) => e,
         };
@@ -693,7 +701,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root, None).expect("build_trust_mode");
+        let mode = build_trust_mode(&site_root, None, 0).expect("build_trust_mode");
         assert!(matches!(mode, TrustMode::TofuOpen));
         assert_eq!(trust_mode_label(&mode), "TofuOpen");
     }
