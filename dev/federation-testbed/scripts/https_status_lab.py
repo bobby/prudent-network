@@ -10,6 +10,9 @@ from lab_network import eventually, namespace, network_node, run, start
 SOURCE_HOST = "192.0.2.4"
 SOURCE_PORT = 5444
 BUCKET_PATH = "/status/0.cbor"
+CHECKPOINT_PREFIX = f"https://{SOURCE_HOST}:{SOURCE_PORT}/log/"
+CHECKPOINT_PATH = "/log/checkpoint"
+TILE_PATH = "/log/tile/0/000.p/4"
 
 
 class StatusSource:
@@ -46,8 +49,22 @@ class StatusSource:
     def available(self):
         self.offline.unlink()
 
-    def count_responses(self, status):
-        return self.request_log.read_text().splitlines().count(str(status))
+    def count_responses(self, status, path=BUCKET_PATH):
+        return self.request_log.read_text().splitlines().count(f"{path} {status}")
+
+    def serve_grown_checkpoint(self, grown):
+        marker = self.directory / "serve-grown-checkpoint"
+        if grown:
+            marker.touch()
+        else:
+            marker.unlink()
+
+    def set_tile_available(self, available):
+        marker = self.directory / "checkpoint-tile-offline"
+        if available:
+            marker.unlink()
+        else:
+            marker.touch()
 
 
 def serve(directory, cert, key):
@@ -57,18 +74,27 @@ def serve(directory, cert, key):
 
         def do_GET(self):
             data = b""
-            if self.path != BUCKET_PATH:
-                status = 404
-            elif (directory / "status-offline").exists():
-                status = 503
+            status = 200
+            if self.path == BUCKET_PATH:
+                if (directory / "status-offline").exists():
+                    status = 503
+                else:
+                    data = (directory / "status.cose").read_bytes()
+            elif self.path == CHECKPOINT_PATH:
+                name = "checkpoint-grown.note" if (directory / "serve-grown-checkpoint").exists() else "checkpoint.note"
+                data = (directory / name).read_bytes()
+            elif self.path == TILE_PATH:
+                if (directory / "checkpoint-tile-offline").exists():
+                    status = 503
+                else:
+                    data = (directory / "checkpoint-tile.bin").read_bytes()
             else:
-                data = (directory / "status.cose").read_bytes()
-                status = 200
+                status = 404
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-            print(status, flush=True)
+            print(self.path, status, flush=True)
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3

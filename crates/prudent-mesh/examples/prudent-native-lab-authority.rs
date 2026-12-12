@@ -19,6 +19,7 @@ use prudent_core::{
     credentials::{DidUri, MemberVC, StatusListRef},
     identity::{derive_keyset_from_seed, write_keyset, KeySetBytes, SecretKeyBundle},
     status_list::StatusListBucket,
+    transparency::CheckpointRef,
 };
 use prudent_mesh::trust::SiteRootPubkey;
 
@@ -82,6 +83,17 @@ fn publish(
     fs::rename(staging, directory.join("snapshot.cbor")).expect("publish signed status snapshot");
 }
 
+fn write_checkpoint(path: &Path, signer: &signed_note::Ed25519NoteSigner, head: &CheckpointRef) {
+    let body = format!(
+        "{ORIGIN}\n{}\n{}\n",
+        head.tree_size,
+        STANDARD.encode(head.root_hash)
+    );
+    let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("model checkpoint");
+    note.add_sigs(&[signer]).expect("sign model checkpoint");
+    fs::write(path, note.to_bytes()).expect("write model checkpoint");
+}
+
 fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool, https: bool) {
     let bucket_url = if https { HTTPS_BUCKET_URL } else { BUCKET_URL };
     let issuer = DidUri::new("did:web:native-fixture.example").expect("fixture issuer");
@@ -115,11 +127,13 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         ScopeSet::from_strings(["mesh.peer"])
     }
     .expect("fixture scopes");
-    for index in 0..3u8 {
+    for index in 0..if https { 4u8 } else { 3u8 } {
         let (member, secrets) = derive_keyset_from_seed([0x53 + index; 32]);
         let slot = directory.join(format!("node-{}", index + 1));
-        fs::create_dir(&slot).expect("new fixture node directory");
-        write_keyset(&slot.join("keys"), &secrets).expect("write fixture node PEM keys");
+        if index < 3 {
+            fs::create_dir(&slot).expect("new fixture node directory");
+            write_keyset(&slot.join("keys"), &secrets).expect("write fixture node PEM keys");
+        }
         let claim = MemberVC {
             vc_id: [index + 1; 16],
             issuer: issuer.clone(),
@@ -142,12 +156,12 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         members.push((slot, logged));
     }
     let checkpoint = content_log::checkpoint(
-        &mut members
+        &mut members[..3]
             .iter_mut()
             .map(|(_, logged)| logged)
             .collect::<Vec<_>>(),
     );
-    for (slot, logged) in members {
+    for (slot, logged) in &members[..3] {
         fs::write(
             slot.join("member.cbor"),
             logged.encode().expect("encode logged member"),
@@ -155,14 +169,26 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         .expect("write logged member");
     }
     let signer = signed_note::Ed25519NoteSigner::new(name, log_keys.ed25519.clone());
-    let body = format!(
-        "{ORIGIN}\n{}\n{}\n",
-        checkpoint.tree_size,
-        STANDARD.encode(checkpoint.root_hash)
-    );
-    let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("model checkpoint");
-    note.add_sigs(&[&signer]).expect("sign model checkpoint");
-    fs::write(directory.join("checkpoint.note"), note.to_bytes()).expect("write model checkpoint");
+    write_checkpoint(&directory.join("checkpoint.note"), &signer, &checkpoint);
+    if https {
+        let grown = content_log::checkpoint(
+            &mut members
+                .iter_mut()
+                .map(|(_, logged)| logged)
+                .collect::<Vec<_>>(),
+        );
+        write_checkpoint(&directory.join("checkpoint-grown.note"), &signer, &grown);
+        // C2SP tile 0/000.p/4 contains four consecutive level-zero hashes.
+        let mut tile = Vec::with_capacity(4 * 32);
+        for (_, logged) in &members {
+            tile.extend(
+                logged
+                    .expected_leaf(CosePurpose::MemberVc, &issuer_bytes, &pin.id().0)
+                    .expect("derive canonical model leaf"),
+            );
+        }
+        fs::write(directory.join("checkpoint-tile.bin"), tile).expect("write partial model tile");
+    }
     publish(directory, &issuer, &issuer_keys, &pin, start, None, https);
     println!(
         "{}",
