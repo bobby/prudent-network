@@ -278,6 +278,43 @@ impl World {
             .collect();
         self.refresh_receipts(now);
     }
+    /// Seed a separate verifier/cache with a fixture observation time.
+    pub fn seed_checkpoint_observation(&mut self, observed_at: u64) {
+        let cp = &self.evidence.envelope.receipt.inclusion.checkpoint;
+        let cache = Arc::new(MemorySTHCache::new());
+        cache
+            .advance(
+                &LOG,
+                SignedCheckpoint {
+                    origin: "test-model".into(),
+                    tree_size: cp.tree_size,
+                    root_hash: cp.root_hash,
+                    note_bytes: vec![],
+                    observed_at,
+                },
+            )
+            .unwrap();
+        self.verifier = Verifier::new(
+            vec![self.sites[0].root()],
+            self.source.clone(),
+            cache.clone(),
+            LOG,
+        );
+        self.cache = cache;
+    }
+
+    pub fn grow_log_and_refresh_receipts(&mut self, now: u64) {
+        let mut unrelated = self.vc.clone();
+        unrelated.vc_id[0] ^= 1;
+        Self::anchor(
+            &self.log,
+            &self.sites[self.sites.len() - 1],
+            unrelated.encode_payload(),
+            CosePurpose::MemberVc,
+        );
+        self.refresh_receipts(now);
+    }
+
     pub fn refresh_receipts(&mut self, now: u64) {
         for e in core::iter::once(&mut self.evidence.envelope)
             .chain(self.evidence.chain.iter_mut().map(|l| &mut l.envelope))

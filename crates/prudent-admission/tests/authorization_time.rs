@@ -179,8 +179,7 @@ struct AdvancingSource {
     inner: Arc<dyn StatusBucketProvider>,
     clock: FixedClock,
     target: u64,
-    advance_url: Option<String>,
-    refresh_cache: Option<Arc<prudent_admission::transparency::MemorySTHCache>>,
+    advance_during_known_check: bool,
     armed: AtomicBool,
 }
 impl StatusBucketProvider for AdvancingSource {
@@ -189,7 +188,11 @@ impl StatusBucketProvider for AdvancingSource {
         references: &prudent_admission::verifier::KnownStatusReferences,
         now: u64,
     ) -> Result<prudent_admission::verifier::KnownStatusCeiling, StatusError> {
-        self.inner.check_known(references, now)
+        let known = self.inner.check_known(references, now)?;
+        if self.advance_during_known_check && self.armed.swap(false, Ordering::SeqCst) {
+            self.clock.set(self.target);
+        }
+        Ok(known)
     }
 
     fn fetch(
@@ -199,18 +202,8 @@ impl StatusBucketProvider for AdvancingSource {
         now: u64,
     ) -> Result<StatusListBucket, StatusError> {
         let bucket = self.inner.fetch(issuer, reference, now)?;
-        if self
-            .advance_url
-            .as_ref()
-            .is_none_or(|url| url == &reference.bucket_url)
-            && self.armed.swap(false, Ordering::SeqCst)
-        {
+        if !self.advance_during_known_check && self.armed.swap(false, Ordering::SeqCst) {
             self.clock.set(self.target);
-            if let Some(cache) = &self.refresh_cache {
-                let mut checkpoint = cache.latest(&LOG, NOW / 1000).unwrap();
-                checkpoint.observed_at = self.target / 1000;
-                cache.advance(&LOG, checkpoint).unwrap();
-            }
         }
         Ok(bucket)
     }
@@ -220,8 +213,7 @@ fn source(w: &World, clock: &FixedClock, target: u64) -> Arc<AdvancingSource> {
         inner: w.source.clone(),
         clock: clock.clone(),
         target,
-        advance_url: None,
-        refresh_cache: None,
+        advance_during_known_check: false,
         armed: AtomicBool::new(true),
     })
 }
@@ -336,27 +328,24 @@ fn successful_result_has_the_original_deadline_and_live_clock_lease() {
     ));
 }
 
-fn age_checkpoint_to_one_second_remaining(w: &World) {
-    let mut checkpoint = w.cache.latest(&LOG, NOW / 1000).unwrap();
-    checkpoint.observed_at =
-        NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1;
-    w.cache.advance(&LOG, checkpoint).unwrap();
+fn age_checkpoint_to_one_second_remaining(w: &mut World) {
+    w.seed_checkpoint_observation(
+        NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+    );
 }
 
 #[test]
 fn consumed_checkpoint_expiry_is_checked_after_source_work() {
-    let w = World::new(1);
-    age_checkpoint_to_one_second_remaining(&w);
+    let mut w = World::new(1);
+    age_checkpoint_to_one_second_remaining(&mut w);
     let clock = FixedClock::new(NOW);
-    // The member receipt consumes the old one-second checkpoint first. The
-    // later TC status fetch advances time and refreshes that same checkpoint.
-    // Subsequent receipts are fresh; the earlier consumed deadline still binds.
+    // Consume the checkpoint through the production verifier, then cross its
+    // deadline during the final retained-status lookup.
     let provider = Arc::new(AdvancingSource {
         inner: w.source.clone(),
         clock: clock.clone(),
         target: NOW + 1000,
-        advance_url: Some(w.tcs[0].status_list_ref.bucket_url.clone()),
-        refresh_cache: Some(w.cache.clone()),
+        advance_during_known_check: true,
         armed: AtomicBool::new(true),
     });
     let verifier = verifier(&w, provider);
@@ -366,14 +355,17 @@ fn consumed_checkpoint_expiry_is_checked_after_source_work() {
 }
 
 #[test]
-fn refreshing_a_checkpoint_does_not_extend_an_already_verified_result() {
-    let w = World::new(0);
-    age_checkpoint_to_one_second_remaining(&w);
+fn a_new_checkpoint_does_not_extend_an_already_verified_result() {
+    let mut w = World::new(0);
+    age_checkpoint_to_one_second_remaining(&mut w);
     let clock = FixedClock::new(NOW);
     let verifier = verifier(&w, w.source.clone());
     let claim = verifier.verify(input(&w, &clock)).unwrap();
+    // A separate observation has a different tree size and root.
     let mut checkpoint = w.cache.latest(&LOG, NOW / 1000).unwrap();
     checkpoint.observed_at = NOW / 1000 + 1;
+    checkpoint.tree_size += 1;
+    checkpoint.root_hash = [0x71; 32];
     w.cache.advance(&LOG, checkpoint).unwrap();
     clock.set(NOW + 1000);
     assert!(matches!(
