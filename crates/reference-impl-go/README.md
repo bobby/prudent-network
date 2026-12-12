@@ -17,9 +17,8 @@ The Conformance workflow runs these checks and checks regeneration for drift.
 The decoder borrows slices from its input; keep that input immutable until
 verification and use are complete. The signer is for public conformance
 fixtures; it does not provide a deployment key store or key-erasure contract.
-This is not a deployed admission verifier. Credential payloads, identity
-binding, chain authorization, revocation, and full every-vector cross-language
-parity remain #74 and the v1-freeze gate.
+Full admission authorization, remaining credential payloads and parity on
+every vector remain part of #74 and the v1-freeze gate.
 
 ADR-0100 adds a test-only RAC wire/crypto witness in `cose/reaffirmation_test.go`.
 It parses the bounded flat message shapes, checks mandatory credential digests,
@@ -32,3 +31,10 @@ The test-only ADR-0101 status oracle independently verifies all synthetic status
 COSE signatures, strict fields, signed lifetime/freshness boundaries and the
 revocation-preserving publication sequence. It is not durable storage or the
 complete Go membership/federation authorization implementation required by #74.
+
+ADR-0128 implements the bounded deterministic Member VC claim codec,
+the four-key thumbprint and claim verification with caller-pinned issuer
+keys. The Go tests independently derive synthetic issuer and subject
+keys, reproduce all ten Rust member envelopes byte for byte and reject all
+four locked member negatives. Admission also requires status, proof of
+possession, transparency and any applicable federation policy.
