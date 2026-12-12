@@ -463,6 +463,11 @@ async fn handle_engine_output(
             let frame = s.negentropy.initiate(&peer_state);
             send_frame(peer, AemFrame::Negentropy(frame), delivery);
         }
+        AemOutput::CyclesTimedOut { peers } => {
+            for peer in peers {
+                s.negentropy.discard_cycle(peer);
+            }
+        }
         AemOutput::CycleCompleted { .. } => {
             let _ = snapshot_tx.send(s.snapshot());
         }

@@ -114,6 +114,11 @@ impl NegentropyReconciler {
         }
     }
 
+    /// Discard unfinished algorithm state for the peer's expired attempt.
+    pub fn discard_cycle(&self, peer: PubkeyThumbprint) {
+        self.active_cycles.lock().unwrap().remove(&peer);
+    }
+
     /// Current local element count.
     pub fn len(&self) -> usize {
         self.local_elements.len()

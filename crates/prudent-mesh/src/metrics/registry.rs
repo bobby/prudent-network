@@ -529,6 +529,8 @@ pub struct MeshMetrics {
     /// Reconciliation cycles that completed successfully (PinSketch
     /// decoded or Negentropy converged).
     aem_cycles_completed: AtomicU64,
+    /// Reconciliation attempts retired at their deadline.
+    aem_cycles_timed_out: AtomicU64,
     /// Inputs the engine rejected as out-of-phase (L11 visibility).
     aem_out_of_phase_inputs_rejected: AtomicU64,
     /// Peer-demerit observations the engine processed. Placeholder
@@ -1266,6 +1268,10 @@ impl MeshMetrics {
         self.aem_cycles_completed.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_aem_cycle_timed_out(&self) {
+        self.aem_cycles_timed_out.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_aem_out_of_phase_input_rejected(&self) {
         self.aem_out_of_phase_inputs_rejected
             .fetch_add(1, Ordering::Relaxed);
@@ -1601,6 +1607,9 @@ impl MeshMetrics {
     }
     pub fn aem_cycles_completed_total(&self) -> u64 {
         self.aem_cycles_completed.load(Ordering::Relaxed)
+    }
+    pub fn aem_cycles_timed_out_total(&self) -> u64 {
+        self.aem_cycles_timed_out.load(Ordering::Relaxed)
     }
     pub fn aem_out_of_phase_inputs_rejected_total(&self) -> u64 {
         self.aem_out_of_phase_inputs_rejected
