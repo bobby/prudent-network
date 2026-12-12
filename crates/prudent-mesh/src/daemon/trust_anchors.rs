@@ -135,7 +135,7 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
 
 // ---- Admission Verifier construction (3-D.3c.1) --------------------------
 
-/// Open existing configured history with the Site's explicit status key pin.
+/// Open existing history with local and explicitly configured publisher pins.
 /// Missing or invalid state fails closed; this function never initializes it.
 #[cfg(feature = "admission-trust")]
 pub fn open_status_history(
@@ -144,12 +144,29 @@ pub fn open_status_history(
 ) -> Result<prudent_admission::verifier::StatusHistory, DaemonError> {
     let config = config.ok_or(super::config::ConfigError::MissingStatusHistory)?;
     config.validate()?;
-    let pins = crate::trust::admission_snapshot::pinned_site_key(site_root).map_err(|source| {
-        DaemonError::AdmissionSnapshotLoad {
-            path: config.path.clone(),
-            source,
+    let mut pins =
+        crate::trust::admission_snapshot::pinned_site_key(site_root).map_err(|source| {
+            DaemonError::AdmissionSnapshotLoad {
+                path: config.path.clone(),
+                source,
+            }
+        })?;
+    for path in &config.issuer_key_paths {
+        let issuer = load_site_root_pubkey(path)?;
+        let key =
+            crate::trust::admission_snapshot::status_verifying_key(&issuer).map_err(|source| {
+                DaemonError::AdmissionSnapshotLoad {
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+        if pins.insert(issuer.site_did.clone(), key).is_some() {
+            return Err(DaemonError::DuplicateStatusIssuer {
+                path: path.clone(),
+                issuer: issuer.site_did,
+            });
         }
-    })?;
+    }
     let id = config
         .id
         .parse()
@@ -622,16 +639,37 @@ mod tests {
     fn provision_checkpoint(
         dir: &Path,
         snapshot: &mut crate::trust::AdmissionSnapshot,
-        mut member: prudent_core::transparency::LoggedEnvelope44,
+        member: prudent_core::transparency::LoggedEnvelope44,
         root: &SiteRootPubkey,
         observed_at: u64,
     ) -> (
         CheckpointHistoryConfig,
         prudent_core::transparency::LoggedEnvelope44,
     ) {
+        use prudent_core::codec::CosePurpose;
+
+        provision_checkpoint_with(dir, snapshot, observed_at, |log_id| {
+            let member = crate::trust::admission_snapshot::content_log::logged(
+                member.envelope,
+                CosePurpose::MemberVc,
+                &root.root_keyset,
+                log_id,
+            );
+            (member.receipt.inclusion.checkpoint.clone(), member)
+        })
+    }
+
+    #[cfg(feature = "admission-trust")]
+    fn provision_checkpoint_with<T>(
+        dir: &Path,
+        snapshot: &mut crate::trust::AdmissionSnapshot,
+        observed_at: u64,
+        entries: impl FnOnce(
+            prudent_admission::transparency::LogId,
+        ) -> (prudent_core::transparency::CheckpointRef, T),
+    ) -> (CheckpointHistoryConfig, T) {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use prudent_admission::transparency::{CheckpointHistory, PinnedContentLog};
-        use prudent_core::codec::CosePurpose;
 
         let origin = "log.example/mesh";
         let name = signed_note::KeyName::new(origin.to_owned()).unwrap();
@@ -640,15 +678,9 @@ mod tests {
             signed_note::new_encoded_ed25519_verifier_key(&name, &signing.ed25519.verifying_key());
         let signer = signed_note::Ed25519NoteSigner::new(name, signing.ed25519.clone());
         let pin = PinnedContentLog::new(origin.into(), verifier_key.clone()).unwrap();
-        member = crate::trust::admission_snapshot::content_log::logged(
-            member.envelope,
-            CosePurpose::MemberVc,
-            &root.root_keyset,
-            pin.id(),
-        );
+        let (cp, evidence) = entries(pin.id());
         snapshot.log_id = pin.id().0;
         let path = dir.join("checkpoint.sqlite");
-        let cp = &member.receipt.inclusion.checkpoint;
         let body = format!(
             "{origin}\n{}\n{}\n",
             cp.tree_size,
@@ -658,7 +690,7 @@ mod tests {
         note.add_sigs(&[&signer]).unwrap();
         CheckpointHistory::initialize(&path, &pin, &note.to_bytes(), observed_at).unwrap();
         let config = CheckpointHistoryConfig::for_test(path, origin.into(), verifier_key);
-        (config, member)
+        (config, evidence)
     }
 
     #[cfg(feature = "admission-trust")]
@@ -687,6 +719,7 @@ mod tests {
         let history = super::super::config::StatusHistoryConfig {
             path: history_path,
             id: history_id.to_string(),
+            issuer_key_paths: Vec::new(),
         };
         let startup = build_trust_mode(
             &site_root,
@@ -715,6 +748,150 @@ mod tests {
     }
 
     #[cfg(feature = "admission-trust")]
+    #[test]
+    fn daemon_status_pin_preserves_federation_chain_requirement() {
+        use crate::trust::admission_snapshot::{content_log, SnapshotBucket};
+        use prudent_admission::verifier::{
+            chain::ChainLink, StatusHistory, StatusHistoryId, VerifierError, VerifierInput,
+        };
+        use prudent_core::{
+            capability::{Scope, ScopeSet},
+            clock::FixedClock,
+            codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+            credentials::{StatusListRef, XSiteTC},
+            status_list::StatusListBucket,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let local_path = write_valid_site_root(dir.path());
+        let local = load_site_root_pubkey(&local_path).unwrap();
+        let (_, local_signer) = derive_keyset_from_seed([0xab; 32]);
+        let (mut snapshot, member, remote, now) =
+            crate::trust::admission_snapshot::test_support::legit_member_setup();
+        let remote_path = dir.path().join("remote.cbor");
+        std::fs::write(&remote_path, remote.encode()).unwrap();
+
+        let remote_bucket = Ed25519Envelope::decode(&snapshot.buckets[0].envelope_bytes).unwrap();
+        let mut local_bucket = StatusListBucket::decode_payload(&remote_bucket.payload).unwrap();
+        local_bucket.issuer_did = local.site_did.clone();
+        local_bucket.bucket_url = "https://test.example.com/status/0.cbor".into();
+        let envelope = Ed25519Envelope::sign(
+            local_bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &local_signer.ed25519,
+        )
+        .unwrap();
+        snapshot.buckets.push(SnapshotBucket {
+            url: local_bucket.bucket_url.clone(),
+            envelope_bytes: envelope.encode().unwrap(),
+        });
+        let scope = Scope::admission("mesh.peer").unwrap();
+        let tc = XSiteTC {
+            tc_id: [0x19; 16],
+            issuer: local.site_did.clone(),
+            subject: remote.site_did.clone(),
+            subject_root_pubkeys: remote.root_keyset.clone(),
+            recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            valid_from: now - 1,
+            valid_until: now + 3_600_000,
+            status_list_ref: StatusListRef::new(local_bucket.bucket_url, 0, 0).unwrap(),
+        };
+        let link = HybridEnvelope44::sign(
+            tc.encode_payload(),
+            CosePurpose::XSiteTrust,
+            &local_signer.ed25519,
+            &local_signer.mldsa,
+        )
+        .unwrap();
+
+        let (checkpoint, (member, link)) =
+            provision_checkpoint_with(dir.path(), &mut snapshot, now / 1_000, |log_id| {
+                let mut member = content_log::logged(
+                    member.envelope,
+                    CosePurpose::MemberVc,
+                    &remote.root_keyset,
+                    log_id,
+                );
+                let mut link =
+                    content_log::logged(link, CosePurpose::XSiteTrust, &local.root_keyset, log_id);
+                let cp = content_log::checkpoint(&mut [&mut member, &mut link]);
+                (cp, (member, link))
+            });
+        let snapshot_path = dir.path().join("snapshot.cbor");
+        std::fs::write(&snapshot_path, snapshot.encode()).unwrap();
+        let id = StatusHistoryId::new([0xc9; 32]).unwrap();
+        let mut history = StatusHistoryConfig {
+            path: dir.path().join("status.sqlite"),
+            id: id.to_string(),
+            issuer_key_paths: vec![remote_path.clone()],
+        };
+        StatusHistory::initialize(&history.path, id).unwrap();
+
+        let start = |history: &StatusHistoryConfig| {
+            build_trust_mode(
+                &local,
+                Some(&snapshot_path),
+                Some(history),
+                Some(&checkpoint),
+                now,
+                None,
+            )
+        };
+        let startup = start(&history).unwrap();
+        let TrustMode::AdmissionGated { verifier, .. } = startup.mode else {
+            panic!("expected admission gate");
+        };
+        let input = || {
+            VerifierInput::new(
+                member.clone(),
+                scope.clone(),
+                FixedClock::new(now).decision(),
+            )
+        };
+        assert!(matches!(
+            verifier.verify(input()),
+            Err(VerifierError::ChainBreak(_))
+        ));
+        let with_chain = || {
+            let mut input = input();
+            input.evidence.chain.push(ChainLink {
+                envelope: link.clone(),
+            });
+            input
+        };
+        verifier
+            .verify(with_chain())
+            .expect("logged cross-Site delegation through the snapshot provider");
+
+        let https_startup = build_trust_mode(
+            &local,
+            Some(&snapshot_path),
+            Some(&history),
+            Some(&checkpoint),
+            now,
+            Some(Arc::new(FixedClock::new(now))),
+        )
+        .unwrap();
+        let TrustMode::AdmissionGated { verifier, .. } = https_startup.mode else {
+            panic!("expected admission gate");
+        };
+        verifier
+            .verify(with_chain())
+            .expect("HTTPS provider uses retained publisher evidence before the first sweep");
+
+        history.issuer_key_paths.push(local_path);
+        assert!(matches!(
+            start(&history),
+            Err(DaemonError::DuplicateStatusIssuer { issuer, .. }) if issuer == local.site_did
+        ));
+        history.issuer_key_paths.clear();
+        assert!(matches!(
+            start(&history),
+            Err(DaemonError::StatusHistory { .. })
+        ));
+    }
+
+    #[cfg(feature = "admission-trust")]
     #[tokio::test]
     async fn https_startup_rejects_unapproved_scheme_without_file_fallback() {
         let dir = tempfile::tempdir().unwrap();
@@ -739,6 +916,7 @@ mod tests {
             Some(StatusHistoryConfig {
                 path: history_path,
                 id: id.to_string(),
+                issuer_key_paths: Vec::new(),
             }),
             Some(checkpoint),
             StatusSourceKind::Https,
@@ -765,6 +943,7 @@ mod tests {
         let history = StatusHistoryConfig {
             path: dir.path().join("history.sqlite"),
             id: id.to_string(),
+            issuer_key_paths: Vec::new(),
         };
         StatusHistory::initialize(&history.path, id).unwrap();
         let clock = Arc::new(FixedClock::new(now));
@@ -892,6 +1071,7 @@ mod tests {
         let config = super::super::config::StatusHistoryConfig {
             path: history_path,
             id: id.to_string(),
+            issuer_key_paths: Vec::new(),
         };
         std::fs::write(&path, &original).unwrap();
         let mode = build_trust_mode(

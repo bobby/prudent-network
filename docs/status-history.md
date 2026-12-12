@@ -33,6 +33,32 @@ The optional `prudent-admission/durable-status` feature supplies SDK persistence
 `prudent-mesh/daemon` enables it when admission trust is enabled. TOFU-only builds
 do not acquire admission or SQLite merely by enabling the daemon.
 
+## Additional status publishers
+
+The local Site key authenticates local status by default. A verifier that
+accepts cross-Site credential paths can also pin the status keys for each
+remote issuer whose publications it consumes. Add the operator-verified
+Site public-key files to the existing status history table:
+
+```toml
+[status_history]
+path = "/var/lib/prudent/status-history.sqlite"
+id = "<the printed 64 lowercase hexadecimal characters>"
+issuer_key_paths = ["/etc/prudent/site-keys/remote-site.cbor"]
+```
+
+Provide at most 64 absolute paths. Each file supplies one Site DID and
+its Ed25519 status verification key. A DID can appear only once, including
+the implicit local pin. Use the same status catalogue or snapshot format
+for local and remote buckets. The credential reference still selects the
+issuer, full URL and bucket. The admission anchor remains the configured
+local Site, and remote credentials need their signed federation evidence.
+
+The daemon loads publisher keys at startup. Restart to apply changes.
+Existing history is checked against the new configured pins on open.
+Removing or changing a pin with retained observations can require an
+authorized history migration.
+
 ## Authoritative HTTPS status
 
 Set `status_source = "https"` alongside `admission_snapshot_path` to have

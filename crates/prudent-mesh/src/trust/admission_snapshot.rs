@@ -37,11 +37,17 @@ pub use prudent_admission::verifier::admission_snapshot::{
 pub fn pinned_site_key(
     site_root: &SiteRootPubkey,
 ) -> Result<HashMap<DidUri, VerifyingKey>, AdmissionSnapshotError> {
-    let key = VerifyingKey::from_bytes(&site_root.root_keyset.ed25519)
-        .map_err(|_| AdmissionSnapshotError::SiteRootKeyInvalid)?;
-    let mut pinned = HashMap::new();
-    pinned.insert(site_root.site_did.clone(), key);
-    Ok(pinned)
+    Ok(HashMap::from([(
+        site_root.site_did.clone(),
+        status_verifying_key(site_root)?,
+    )]))
+}
+
+pub(crate) fn status_verifying_key(
+    site_root: &SiteRootPubkey,
+) -> Result<VerifyingKey, AdmissionSnapshotError> {
+    VerifyingKey::from_bytes(&site_root.root_keyset.ed25519)
+        .map_err(|_| AdmissionSnapshotError::SiteRootKeyInvalid)
 }
 
 /// Build a live, file-backed status provider from the seeded snapshot at
