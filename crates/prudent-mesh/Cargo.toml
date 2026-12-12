@@ -262,3 +262,7 @@ workspace = true
 [[example]]
 name = "gen-admission-carrier-vectors"
 required-features = ["admission-trust", "admission-bootstrap"]
+
+[[example]]
+name = "prudent-native-lab-authority"
+required-features = ["daemon", "admission-trust"]

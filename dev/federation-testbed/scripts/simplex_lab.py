@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -155,7 +156,15 @@ def relay(stack, node, binary, directory, protocol, host, port):
         options = ("--path", files, "--quota", "25mb")
         settings_file = "file-server.ini"
         default_ports = "443"
-    subprocess.run(namespace(node, binary, "init", "--ip", host, *options, *RTS),
+    # Mesh addresses use a lab-local hostname so application invitations
+    # carry a resolvable name and preserve its non-default port.
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        host_flag = "--fqdn"
+    else:
+        host_flag = "--ip"
+    subprocess.run(namespace(node, binary, "init", host_flag, host, *options, *RTS),
                    env=env, capture_output=True, timeout=25, check=True)
     fingerprint = (config_dir / "fingerprint").read_text().strip()
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}=", fingerprint), f"invalid {protocol} fingerprint")

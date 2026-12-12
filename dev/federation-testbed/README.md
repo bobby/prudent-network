@@ -398,3 +398,33 @@ The independent TCP checks verify rejection of fresh connections from both
 overlapping certificates at both receivers. SimpleX contact state remains
 on the devices, so restore or re-enrolment policy must account for messages
 that a client has already queued.
+
+### SimpleX over native Prudent Mesh
+
+The native comparison starts three stock `prudent-meshd` processes with real
+Linux kernel TUNs, operator-provisioned bootstrap lists, per-peer credential
+recipient lists, and separate local histories. A synthetic issuer signs the
+member credentials and status bucket. A separate lab log key signs the
+checkpoint for the model log's detached receipts. The fixture uses the
+daemon's real enrollment and status-verification paths with local inputs.
+
+Use the staged SimpleX assets and virtual environment above. The test also
+requires `/dev/net/tun`, iproute2, nftables, and unprivileged user, network and
+mount namespaces. It supplies a relay hostname through a private mount of
+`/etc/hosts` and confines SMP/XFTP to the native TUN and loopback.
+
+```sh
+cargo build -p prudent-mesh --features daemon,admission-trust \
+  --bin prudent-meshd --example prudent-native-lab-authority
+/path/to/simplex-pilot-venv/bin/python -B dev/federation-testbed/scripts/probe-simplex-native.py \
+  --bin-dir /path/to/simplex-pilot-assets \
+  --daemon target/debug/prudent-meshd \
+  --authority target/debug/examples/prudent-native-lab-authority
+```
+
+The script tests contact-code verification, text in both directions and a
+128 KiB file. It then publishes a signed status change and tests fresh TCP
+denial and the same two eight-second SimpleX delivery checks used with Nebula.
+The retained member must still exchange text after withdrawal and restart.
+The comparison uses directly attached mesh nodes. Keep the client-behind-gateway,
+physical two-site, mobile and live log tests as separate pilot gates.
