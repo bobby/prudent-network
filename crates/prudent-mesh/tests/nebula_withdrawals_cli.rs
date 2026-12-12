@@ -80,7 +80,7 @@ fn signed_inventory_is_released_only_for_the_configured_deployment() {
 }
 
 #[test]
-#[ignore = "requires Nebula v1.12.0 binaries, Python/PyYAML, and Linux user/network namespaces"]
+#[ignore = "requires Nebula v1.12.0 binaries, OpenSSL, Python/PyYAML, and Linux user/network namespaces"]
 fn signed_snapshot_drives_the_live_nebula_receiver() {
     let directory = tempfile::tempdir().unwrap();
     let (keys, pin) = publisher(directory.path());
@@ -105,6 +105,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["signed_delivery"], true);
+    assert_eq!(report["mutual_tls_delivery"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
     let receivers = report["receiver_outcomes"].as_object().unwrap();

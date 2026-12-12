@@ -21,18 +21,44 @@ REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
 PUBLISHER_PORT = 24568
-MAX_SIGNED_SNAPSHOT_BYTES = 65_536 * 32 + 128 + 4096
-FETCH_SIGNED = """
-from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
+PUBLISHER = """
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import ssl
 import sys
 
-limit = int(sys.argv[3])
-with build_opener(ProxyHandler({})).open(sys.argv[1], timeout=4) as response:
-    artifact = response.read(limit + 1)
-if not 0 < len(artifact) <= limit:
-    raise ValueError('unexpected signed snapshot length')
-Path(sys.argv[2]).write_bytes(artifact)
+class Publisher(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_GET(self):
+        if self.path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', '/inventory-0.cose')
+            self.end_headers()
+            return
+        if self.path == '/oversized':
+            self.send_response(200)
+            self.send_header('Content-Length', '99999999')
+            self.end_headers()
+            return
+        if self.path == '/truncated':
+            self.send_response(200)
+            self.send_header('Content-Length', '2')
+            self.end_headers()
+            self.wfile.write(b'x')
+            return
+        super().do_GET()
+
+address, port, directory, certificate, key, ca = sys.argv[1:]
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.minimum_version = ssl.TLSVersion.TLSv1_3
+context.verify_mode = ssl.CERT_REQUIRED
+context.load_verify_locations(cafile=ca)
+context.load_cert_chain(certificate, key)
+with ThreadingHTTPServer((address, int(port)), partial(Publisher, directory=directory)) as server:
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
 """
 OPERATOR_BLOCK = "fd" * 32
 SERVICE = """
@@ -197,6 +223,41 @@ def require(condition, label):
         raise RuntimeError(label)
 
 
+def publisher_credentials(directory):
+    credentials = directory / "transport"
+    credentials.mkdir(mode=0o700)
+
+    def authority(name):
+        ca = credentials / f"{name}.crt"
+        key = credentials / f"{name}.key"
+        run("openssl", "req", "-x509", "-newkey", "ed25519", "-noenc", "-days", "1",
+            "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign", "-keyout", key, "-out", ca)
+        return ca, key
+
+    def certificate(name, issuer, purpose, san=None):
+        cert = credentials / f"{name}.crt"
+        key = credentials / f"{name}.key"
+        request = credentials / f"{name}.csr"
+        extensions = credentials / f"{name}.ext"
+        contents = f"basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={purpose}\n"
+        if san is not None:
+            contents += f"subjectAltName={san}\n"
+        extensions.write_text(contents)
+        run("openssl", "req", "-new", "-newkey", "ed25519", "-noenc", "-subj", f"/CN={name}",
+            "-keyout", key, "-out", request)
+        run("openssl", "x509", "-req", "-days", "1", "-in", request, "-extfile", extensions,
+            "-CA", issuer[0], "-CAkey", issuer[1], "-CAcreateserial", "-out", cert)
+        return cert, key
+
+    trusted = authority("fixture-withdrawal-ca")
+    untrusted = authority("fixture-untrusted-ca")
+    publisher = certificate("fixture-publisher", trusted, "serverAuth", "IP:192.0.2.6")
+    receivers = {index: certificate(f"fixture-receiver-{index}", trusted, "clientAuth") for index in (1, 5)}
+    other_client = certificate("fixture-denied-client", untrusted, "clientAuth")
+    return trusted[0], publisher, receivers, untrusted[0], other_client
+
+
 def probe(nebula, certificate, directory, signing_fixture):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
@@ -316,14 +377,15 @@ def probe(nebula, certificate, directory, signing_fixture):
         unsigned_apply = (*applier, "apply", "--nebula", nebula)
         fixture_number = count()
         publications = {}
-        downloads = {}
+        requested_downloads = set()
         if signing_fixture is not None:
             publisher_node = network_node(stack, 6)
             publication_dir = directory / "publications"
             publication_dir.mkdir()
-            start(stack, *namespace(publisher_node, sys.executable, "-m", "http.server",
-                                    str(PUBLISHER_PORT), "--bind", "192.0.2.6",
-                                    "--directory", str(publication_dir)),
+            ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
+            start(stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
+                                    "192.0.2.6", str(PUBLISHER_PORT), publication_dir,
+                                    server[0], server[1], ca),
                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             def publisher_listening():
@@ -335,7 +397,7 @@ def probe(nebula, certificate, directory, signing_fixture):
 
             eventually(publisher_listening, "isolated publisher did not begin listening")
 
-        def apply(path, receiver=1):
+        def apply(path, receiver=1, *, route=None, authority=None, credentials=None):
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
@@ -347,16 +409,14 @@ def probe(nebula, certificate, directory, signing_fixture):
                     "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
                 publications[content] = signed
             artifact = publications[content]
-            key = (artifact, receiver)
-            if key not in downloads:
-                destination = directory / f"received-{receiver}-{artifact.name}"
-                url = f"http://192.0.2.6:{PUBLISHER_PORT}/{artifact.name}"
-                run(*namespace(nodes[receiver], sys.executable, "-c", FETCH_SIGNED, url, destination,
-                               str(MAX_SIGNED_SNAPSHOT_BYTES)))
-                require(destination.read_bytes() == artifact.read_bytes(), "receiver did not get the published wire bytes")
-                downloads[key] = destination
-            return (*applier_for(receiver), "apply-signed", "--nebula", nebula, "--prudent-meshd", prudent_meshd,
-                    "--snapshot", downloads[key], "--deployment", deployment, "--publisher", publisher)
+            route = route or artifact.name
+            requested_downloads.add((artifact, receiver))
+            url = f"https://192.0.2.6:{PUBLISHER_PORT}/{route}"
+            cert, key = credentials or client_credentials[receiver]
+            return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
+                             "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
+                             "--publisher", publisher, "--transport-ca", authority or ca,
+                             "--client-cert", cert, "--client-key", key)
         previous = directory / "previous-inventory.json"
         previous.write_text(json.dumps({**published, "generation": 2, "pki": {"blocklist": []}}))
         for receiver in receiver_indices:
@@ -364,6 +424,15 @@ def probe(nebula, certificate, directory, signing_fixture):
             require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
         target = directory / "target-inventory.json"
         target.write_text(json.dumps(published))
+        if signing_fixture is not None:
+            initial = json.loads(run(*applier, "status"))
+            require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, authority=rejected_ca))
+            require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, credentials=rejected_client))
+            require_rejected("invalid withdrawal publisher response", *apply(target, route="redirect"))
+            require_rejected("withdrawal publisher response exceeds size limit or is empty", *apply(target, route="oversized"))
+            require_rejected("withdrawal publisher response was truncated", *apply(target, route="truncated"))
+            require(json.loads(run(*applier, "status")) == initial and ping(session) == "echo",
+                    "failed publisher fetch changed receiver state or application traffic")
         moved_socket = socket_path.with_suffix(".offline")
         socket_path.rename(moved_socket)
         try:
@@ -406,7 +475,7 @@ def probe(nebula, certificate, directory, signing_fixture):
             delayed = json.loads(run(*applier_for(5), "status"))
             require(delayed["last_acknowledged_generation"] == 2 and ping(sessions[5]) == "echo",
                     "delayed receiver failed to demonstrate retained access before delivery")
-            require((publications[target.read_bytes()], 5) not in downloads,
+            require((publications[target.read_bytes()], 5) not in requested_downloads,
                     "the delayed receiver downloaded its snapshot prematurely")
             delayed = json.loads(run(*apply(target, 5)))
             require(delayed["last_acknowledged_generation"] == 3 and not delayed["reload_pending"],
@@ -468,6 +537,7 @@ def probe(nebula, certificate, directory, signing_fixture):
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
                           "last_acknowledged_generation": applied["last_acknowledged_generation"],
                           "signed_delivery": signing_fixture is not None,
+                          "mutual_tls_delivery": signing_fixture is not None,
                           "receiver_outcomes": receiver_outcomes,
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,
