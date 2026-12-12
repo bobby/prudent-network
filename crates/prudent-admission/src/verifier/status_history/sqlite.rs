@@ -264,6 +264,13 @@ fn selected_observation(
 }
 
 impl Store {
+    pub(super) fn observation_time_floor(&self) -> Result<u64, StatusError> {
+        if self.poisoned {
+            return Err(StatusError::HistoryUnavailable);
+        }
+        Ok(meta_read(&self.connection, self.id)?.time_floor)
+    }
+
     pub(super) fn check_known(
         &mut self,
         references: &KnownStatusReferences,

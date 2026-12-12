@@ -167,6 +167,22 @@ impl StatusHistory {
         self.0.pins.len()
     }
 
+    /// Latest committed observation time in milliseconds. This floor
+    /// constrains a caller's clock. It cannot establish current time.
+    pub fn observation_time_floor(&self) -> Result<u64, StatusError> {
+        match &self.0.backend {
+            Backend::Memory(lock) => {
+                let memory = lock.lock().map_err(|_| StatusError::HistoryUnavailable)?;
+                Ok(memory.meta.time_floor)
+            }
+            #[cfg(feature = "durable-status")]
+            Backend::Sqlite(lock) => lock
+                .lock()
+                .map_err(|_| StatusError::HistoryUnavailable)?
+                .observation_time_floor(),
+        }
+    }
+
     /// Read retained facts only. The returned expiry can tighten original
     /// authority but cannot renew it; callers must check live time afterwards.
     pub fn check_known(

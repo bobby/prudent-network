@@ -44,7 +44,9 @@ use crate::trust::{SiteRootPubkey, TrustMode};
 
 use std::sync::Arc;
 
-use prudent_core::clock::Clock;
+#[cfg(feature = "admission-trust")]
+use prudent_core::clock::DecisionTimeError;
+use prudent_core::clock::{Clock, DecisionTime};
 
 use super::config::{CheckpointHistoryConfig, StatusHistoryConfig, StatusSourceKind};
 use super::DaemonError;
@@ -370,7 +372,7 @@ fn build_admission(
     snapshot_path: Option<&Path>,
     status_history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
-    now_ms: u64,
+    time: DecisionTime,
     https: Option<Arc<dyn Clock>>,
 ) -> Result<StartupTrust, DaemonError> {
     use prudent_admission::verifier::{HttpsStatusProvider, StatusBucketProvider};
@@ -387,11 +389,37 @@ fn build_admission(
         });
     };
     let snapshot = load_admission_snapshot(path)?;
-    let history = open_status_history(site_root, status_history)?;
+    let status_config = status_history.ok_or(super::config::ConfigError::MissingStatusHistory)?;
+    let history = open_status_history(site_root, Some(status_config))?;
+    let status_floor =
+        history
+            .observation_time_floor()
+            .map_err(|source| DaemonError::StatusHistory {
+                path: status_config.path.clone(),
+                source: Box::new(source),
+            })?;
     let checkpoint_config =
         checkpoint_history.ok_or(super::config::ConfigError::MissingCheckpointHistory)?;
     super::checkpoint::check_log(checkpoint_config, snapshot.log_id)?;
     let checkpoints = Arc::new(super::checkpoint::open(checkpoint_config)?);
+    let checkpoint_floor = checkpoints
+        .current()
+        .map_err(|source| DaemonError::CheckpointHistory {
+            path: checkpoint_config.path.clone(),
+            source: Box::new(source),
+        })?
+        .observed_at;
+    let now_ms = time.now_ms()?;
+    if now_ms / 1_000 < checkpoint_floor {
+        return Err(DaemonError::CheckpointObservationInFuture);
+    }
+    if now_ms < status_floor {
+        return Err(DecisionTimeError::Regression {
+            now: now_ms,
+            last: status_floor,
+        }
+        .into());
+    }
     let checkpoint_refresh = checkpoint_config
         .refresh_url
         .as_deref()
@@ -435,6 +463,7 @@ fn build_admission(
             (verifier, provider, None)
         }
     };
+    time.now_ms()?;
     Ok(StartupTrust {
         mode: admission_mode(verifier),
         status_provider: Some(provider),
@@ -512,7 +541,7 @@ pub(crate) async fn build_trust_mode_async(
     source: StatusSourceKind,
     clock: Arc<dyn Clock>,
 ) -> Result<StartupTrust, DaemonError> {
-    let now_ms = clock.checked_now_ms()?;
+    let time = DecisionTime::new(clock.clone());
     let https = (source == StatusSourceKind::Https).then_some(clock);
     tokio::task::spawn_blocking(move || {
         build_trust_mode(
@@ -520,7 +549,7 @@ pub(crate) async fn build_trust_mode_async(
             snapshot.as_deref(),
             history.as_ref(),
             checkpoint_history.as_ref(),
-            now_ms,
+            time,
             https,
         )
     })
@@ -534,7 +563,7 @@ fn build_trust_mode(
     snapshot: Option<&Path>,
     history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
-    now_ms: u64,
+    time: DecisionTime,
     https: Option<Arc<dyn Clock>>,
 ) -> Result<StartupTrust, DaemonError> {
     #[cfg(feature = "admission-trust")]
@@ -544,13 +573,13 @@ fn build_trust_mode(
             snapshot,
             history,
             checkpoint_history,
-            now_ms,
+            time,
             https,
         )
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (site_root, snapshot, history, checkpoint_history, now_ms);
+        let _ = (site_root, snapshot, history, checkpoint_history, time);
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
@@ -593,6 +622,27 @@ mod tests {
     use crate::trust::SiteRootError;
     use prudent_core::credentials::DidUri;
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
+
+    fn build_trust_mode_at(
+        site_root: &SiteRootPubkey,
+        snapshot: Option<&Path>,
+        history: Option<&StatusHistoryConfig>,
+        checkpoint_history: Option<&CheckpointHistoryConfig>,
+        now_ms: u64,
+        https: Option<Arc<dyn Clock>>,
+    ) -> Result<StartupTrust, DaemonError> {
+        let clock = https
+            .clone()
+            .unwrap_or_else(|| Arc::new(prudent_core::clock::FixedClock::new(now_ms)));
+        build_trust_mode(
+            site_root,
+            snapshot,
+            history,
+            checkpoint_history,
+            DecisionTime::new(clock),
+            https,
+        )
+    }
 
     fn write_valid_site_root(dir: &Path) -> PathBuf {
         let path = dir.join("site-root.cbor");
@@ -819,7 +869,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot → fail-closed stub, but still AdmissionGated with
         // the loaded Site root + mesh.peer required scope.
-        let mode = build_trust_mode(&site_root, None, None, None, 0, None)
+        let mode = build_trust_mode_at(&site_root, None, None, None, 0, None)
             .expect("build_trust_mode")
             .mode;
         match &mode {
@@ -843,7 +893,7 @@ mod tests {
 
     /// M4.1 (ADR-0080) headline: the daemon's OWN provisioning path admits.
     /// Writing a seeded snapshot to disk and building the trust mode through
-    /// `build_trust_mode(Some(path))` yields a FUNCTIONAL verifier — one that
+    /// `build_trust_mode_at(Some(path))` yields a FUNCTIONAL verifier — one that
     /// admits a legitimately-issued member — not the fail-closed stub. This
     /// closes the gap `runtime_admission_e2e.rs` leaves open (it INJECTS a
     /// pre-seeded verifier); here the verifier is built by the daemon from
@@ -934,7 +984,7 @@ mod tests {
             id: history_id.to_string(),
             issuer_key_paths: Vec::new(),
         };
-        let startup = build_trust_mode(
+        let startup = build_trust_mode_at(
             &site_root,
             Some(&path),
             Some(&history),
@@ -1041,7 +1091,7 @@ mod tests {
         StatusHistory::initialize(&history.path, id).unwrap();
 
         let start = |history: &StatusHistoryConfig| {
-            build_trust_mode(
+            build_trust_mode_at(
                 &local,
                 Some(&snapshot_path),
                 Some(history),
@@ -1076,7 +1126,7 @@ mod tests {
             .verify(with_chain())
             .expect("logged cross-Site delegation through the snapshot provider");
 
-        let https_startup = build_trust_mode(
+        let https_startup = build_trust_mode_at(
             &local,
             Some(&snapshot_path),
             Some(&history),
@@ -1178,6 +1228,14 @@ mod tests {
                 clock.decision(),
             )
         };
+        // An empty status history does not override a retained checkpoint
+        // observed after this boot's local time.
+        clock.set((now / 1_000) * 1_000 - 1);
+        assert!(matches!(
+            start().await,
+            Err(DaemonError::CheckpointObservationInFuture)
+        ));
+        clock.set(now);
         let cold = start().await.unwrap();
         assert!(cold.status_refresh.is_some());
         let TrustMode::AdmissionGated { verifier, .. } = cold.mode else {
@@ -1198,9 +1256,15 @@ mod tests {
         let vc =
             prudent_core::credentials::MemberVC::decode_from_envelope(&member.envelope).unwrap();
         let retained = file_provider
-            .fetch(&vc.issuer, &vc.status_list_ref, now)
+            .fetch(&vc.issuer, &vc.status_list_ref, now + 1)
             .unwrap();
         drop(file_provider);
+        assert!(matches!(
+            start().await,
+            Err(DaemonError::AuthorityTime(DecisionTimeError::Regression { now: actual, last }))
+            if actual == now && last == now + 1
+        ));
+        clock.set(now + 1);
         let resumed = start().await.unwrap();
         let TrustMode::AdmissionGated { verifier, .. } = resumed.mode else {
             panic!("expected admission gate");
@@ -1229,7 +1293,7 @@ mod tests {
         std::fs::write(&snap_path, b"\x00 not a valid snapshot").expect("write garbage");
 
         // `expect_err` would require `TrustMode: Debug` (it isn't), so match.
-        let err = match build_trust_mode(&site_root, Some(&snap_path), None, None, 0, None) {
+        let err = match build_trust_mode_at(&site_root, Some(&snap_path), None, None, 0, None) {
             Ok(_) => panic!("corrupt snapshot must be fatal at boot"),
             Err(e) => e,
         };
@@ -1253,7 +1317,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root, None, None, None, 0, None)
+        let mode = build_trust_mode_at(&site_root, None, None, None, 0, None)
             .expect("build_trust_mode")
             .mode;
         assert!(matches!(mode, TrustMode::TofuOpen));
@@ -1287,7 +1351,7 @@ mod tests {
             issuer_key_paths: Vec::new(),
         };
         std::fs::write(&path, &original).unwrap();
-        let mode = build_trust_mode(
+        let mode = build_trust_mode_at(
             &root,
             Some(&path),
             Some(&config),
@@ -1337,7 +1401,7 @@ mod tests {
         drop(verifier);
         std::fs::write(&path, original).unwrap();
         assert!(
-            matches!(build_trust_mode(&root,Some(&path),Some(&config),Some(&checkpoint),now+1,None),Err(DaemonError::AdmissionSnapshotLoad {source:crate::trust::AdmissionSnapshotError::BucketVerify {reason,..},..}) if reason.contains("generation regressed"))
+            matches!(build_trust_mode_at(&root,Some(&path),Some(&config),Some(&checkpoint),now+1,None),Err(DaemonError::AdmissionSnapshotLoad {source:crate::trust::AdmissionSnapshotError::BucketVerify {reason,..},..}) if reason.contains("generation regressed"))
         );
     }
 }
