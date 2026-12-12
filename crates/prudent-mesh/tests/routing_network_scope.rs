@@ -113,10 +113,10 @@ async fn runner_accepts_routing_claims_only_for_its_configured_network() {
     }
     let metrics = runner.metrics();
     timeout(Duration::from_secs(3), async {
-        while !runner
+        while runner
             .peer_table()
             .get(thumb)
-            .is_some_and(|entry| entry.neighbor_count == 2)
+            .is_none_or(|entry| entry.neighbor_count != 2)
         {
             sleep(Duration::from_millis(1)).await;
         }
