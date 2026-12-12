@@ -80,10 +80,10 @@ pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
 pub use status_https::HttpsStatusProvider;
 
 pub use admission_snapshot::{
-    build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, AdmissionSnapshotError,
-    SnapshotBucket, SnapshotFileStatusSource, SnapshotFileSthCache, SnapshotSth,
-    ADMISSION_SNAPSHOT_TYPE, ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES,
-    MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
+    build_file_status_provider, AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket,
+    SnapshotFileStatusSource, ADMISSION_SNAPSHOT_TYPE, ADMISSION_SNAPSHOT_VERSION,
+    MAX_ADMISSION_SNAPSHOT_BYTES, MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS,
+    MAX_SNAPSHOT_BUCKET_URL_LEN,
 };
 pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 pub use engine::{

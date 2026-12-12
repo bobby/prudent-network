@@ -655,8 +655,6 @@ mod tests {
             &site_root,
             now_ms / 1_000,
         );
-        // Snapshot checkpoint fields never supply daemon authority, even at boot.
-        snapshot.rekor_sth.as_mut().unwrap().root_hash = [0; 32];
         std::fs::write(&path, snapshot.encode()).expect("write snapshot");
 
         let history_id = prudent_admission::verifier::StatusHistoryId::new([0xA2; 32]).unwrap();

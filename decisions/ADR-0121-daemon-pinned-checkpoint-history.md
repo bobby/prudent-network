@@ -27,6 +27,9 @@ credential and detached receipt through presentation. It rejects a bare
 COSE envelope at file load. This also supplies the correct object for
 provisioning a receipt against an advanced checkpoint.
 
+The snapshot schema and public file cache were subsequently tightened in
+[ADR-0122](ADR-0122-status-only-admission-snapshot.md).
+
 ## Operator workflow
 
 The configuration example and commands live in

@@ -34,7 +34,7 @@ mod admission_fixtures;
 #[path = "../../prudent-admission/tests/support/content.rs"]
 mod content_log;
 use admission_fixtures::*;
-use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
+use prudent_core::transparency::LoggedEnvelope44;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -52,8 +52,8 @@ use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 use prudent_mesh::trust::{
-    build_file_status_provider, build_file_sth_cache, AdmissionSnapshot, SiteRootPubkey,
-    SnapshotBucket, SnapshotSth, TrustMode, VcPresentation, ADMISSION_SNAPSHOT_VERSION,
+    build_file_status_provider, AdmissionSnapshot, SiteRootPubkey, SnapshotBucket, TrustMode,
+    VcPresentation, ADMISSION_SNAPSHOT_VERSION,
 };
 use prudent_mesh::tun::{MemoryTunDevice, NoOpTunDevice};
 use tokio::sync::broadcast;
@@ -576,13 +576,8 @@ fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
         .expect("envelope encode")
 }
 
-/// An on-disk-shaped `AdmissionSnapshot` (one signed bucket + matching STH) for
-/// the file-backed status source. `revoked` sets the given bucket indices.
-fn admission_snapshot_for(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    revoked: &[u32],
-) -> AdmissionSnapshot {
+/// A seeded status file for the test log. The verifier has a separate checkpoint cache.
+fn admission_snapshot_for(issuer: &Party, revoked: &[u32]) -> AdmissionSnapshot {
     AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: [LOG_BYTE; 32],
@@ -591,11 +586,6 @@ fn admission_snapshot_for(
             url: BUCKET_URL.to_string(),
             envelope_bytes: signed_bucket_envelope_bytes(issuer, revoked),
         }],
-        rekor_sth: Some(SnapshotSth {
-            tree_size: checkpoint.tree_size,
-            root_hash: checkpoint.root_hash,
-            observed_at_ms: NOW_MS,
-        }),
     }
 }
 
@@ -625,7 +615,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     // with bob's bucket bit (index 11) CLEAR so A admits B initially.
     let dir = tempfile::tempdir().expect("tempdir");
     let snap_path = dir.path().join("admission-snapshot.cbor");
-    let clear_snapshot = admission_snapshot_for(&issuer, &checkpoint, &[]);
+    let clear_snapshot = admission_snapshot_for(&issuer, &[]);
     std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
     let alice_verifier = clear_snapshot
         .build_verifier(
@@ -637,7 +627,7 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
                 ),
             )
             .expect("A file provider"),
-            build_file_sth_cache(&snap_path),
+            checkpoint_cache(&checkpoint),
             NOW_MS,
         )
         .expect("A file-backed verifier");
@@ -765,11 +755,8 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     );
 
     let updated = dir.path().join("updated.cbor");
-    std::fs::write(
-        &updated,
-        admission_snapshot_for(&issuer, &checkpoint, &[11]).encode(),
-    )
-    .expect("write updated snapshot");
+    std::fs::write(&updated, admission_snapshot_for(&issuer, &[11]).encode())
+        .expect("write updated snapshot");
     std::fs::rename(updated, snap_path).expect("publish the complete snapshot");
 
     timeout(Duration::from_secs(5), async {

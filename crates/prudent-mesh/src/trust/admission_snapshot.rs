@@ -26,10 +26,9 @@ use prudent_core::credentials::DidUri;
 use super::site_root::SiteRootPubkey;
 
 pub use prudent_admission::verifier::admission_snapshot::{
-    build_file_sth_cache, AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket,
-    SnapshotFileStatusSource, SnapshotFileSthCache, SnapshotSth, ADMISSION_SNAPSHOT_TYPE,
-    ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES, MAX_BUCKET_ENVELOPE_BYTES,
-    MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
+    AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket, SnapshotFileStatusSource,
+    ADMISSION_SNAPSHOT_TYPE, ADMISSION_SNAPSHOT_VERSION, MAX_ADMISSION_SNAPSHOT_BYTES,
+    MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
 };
 
 /// Build the pinned `{issuer_did → Ed25519 verifying key}` map for a Site
@@ -71,7 +70,7 @@ pub(crate) mod test_support {
     // Previously reached through the module's own parent imports; now the
     // shared code lives in prudent-admission, so the fixtures name them here.
     use dcbor::{ByteString, Map, CBOR};
-    use prudent_admission::transparency::cache::NOMINAL_TTL_SECS;
+    use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
     use prudent_core::codec::cose_sign1::Ed25519Envelope;
 
     use prudent_core::capability::{Scope, ScopeSet};
@@ -189,15 +188,33 @@ pub(crate) mod test_support {
         )
     }
 
-    fn snapshot_for(issuer: &Party, vc_id: &[u8; 16], revoked: &[u32]) -> AdmissionSnapshot {
-        let member = Party::from_seed(0x41, "member.snap.example");
-        let logged = member_vc(
+    fn test_checkpoint(issuer: &Party, member: &Party, vc_id: &[u8; 16]) -> Arc<MemorySTHCache> {
+        let log = LogId([LOG_BYTE; 32]);
+        let envelope = member_vc(
             vc_id,
-            &member,
+            member,
             issuer,
-            ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
+            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
             10,
         );
+        let cp = envelope.receipt.inclusion.checkpoint;
+        let cache = MemorySTHCache::new();
+        cache
+            .advance(
+                &log,
+                SignedCheckpoint {
+                    origin: "test-checkpoint".into(),
+                    tree_size: cp.tree_size,
+                    root_hash: cp.root_hash,
+                    note_bytes: Vec::new(),
+                    observed_at: NOW_MS / 1_000,
+                },
+            )
+            .unwrap();
+        Arc::new(cache)
+    }
+
+    fn snapshot_for(issuer: &Party, revoked: &[u32]) -> AdmissionSnapshot {
         AdmissionSnapshot {
             version: ADMISSION_SNAPSHOT_VERSION,
             log_id: [LOG_BYTE; 32],
@@ -206,11 +223,6 @@ pub(crate) mod test_support {
                 url: BUCKET_URL.to_string(),
                 envelope_bytes: signed_bucket_envelope(issuer, revoked),
             }],
-            rekor_sth: Some(SnapshotSth {
-                tree_size: 1,
-                root_hash: logged.receipt.inclusion.checkpoint.root_hash,
-                observed_at_ms: NOW_MS,
-            }),
         }
     }
 
@@ -229,7 +241,7 @@ pub(crate) mod test_support {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
         let member = Party::from_seed(0x41, "member.snap.example");
         let vc_id = [0xA0u8; 16];
-        let snap = snapshot_for(&issuer, &vc_id, &[]);
+        let snap = snapshot_for(&issuer, &[]);
         let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
         let env = member_vc(&vc_id, &member, &issuer, caps, 10);
         (snap, env, site_root_of(&issuer), NOW_MS)
@@ -240,7 +252,7 @@ pub(crate) mod test_support {
     #[test]
     fn round_trip_encode_decode_is_byte_identical() {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
-        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        let snap = snapshot_for(&issuer, &[]);
         let bytes = snap.encode();
         let decoded = AdmissionSnapshot::decode(&bytes).expect("decode");
         assert_eq!(decoded, snap);
@@ -254,7 +266,7 @@ pub(crate) mod test_support {
     #[test]
     fn decode_rejects_wrong_type() {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
-        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        let snap = snapshot_for(&issuer, &[]);
         // Rebuild the map with a mislabelled `type`.
         let mut m = Map::new();
         m.insert("v", snap.version as u64);
@@ -273,7 +285,7 @@ pub(crate) mod test_support {
     #[test]
     fn decode_rejects_wrong_version() {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
-        let snap = snapshot_for(&issuer, &[0xA0; 16], &[]);
+        let snap = snapshot_for(&issuer, &[]);
         // Encode a map identical to the snapshot but with v=2 — decode must
         // reject the unknown version hard (no serde-style tolerance).
         let mut m = Map::new();
@@ -333,7 +345,7 @@ pub(crate) mod test_support {
         for future in [false, true] {
             let issuer = Party::from_seed(0x40, "issuer.snap.example");
             let root = site_root_of(&issuer);
-            let mut snapshot = snapshot_for(&issuer, &[0xA0; 16], &[]);
+            let mut snapshot = snapshot_for(&issuer, &[]);
             let envelope = prudent_core::codec::cose_sign1::Ed25519Envelope::decode(
                 &snapshot.buckets[0].envelope_bytes,
             )
@@ -355,7 +367,7 @@ pub(crate) mod test_support {
             let status = snapshot
                 .in_memory_status_provider(pinned_site_key(&root).unwrap())
                 .unwrap();
-            let sth = snapshot.in_memory_sth_cache().unwrap();
+            let sth = Arc::new(MemorySTHCache::new());
             let result = snapshot.build_verifier(vec![root.to_trusted_root()], status, sth, NOW_MS);
             assert!(matches!(
                 result,
@@ -374,12 +386,12 @@ pub(crate) mod test_support {
         let member = Party::from_seed(0x41, "member.snap.example");
         let vc_id = [0xA0u8; 16];
 
-        let snap = snapshot_for(&issuer, &vc_id, &[]);
+        let snap = snapshot_for(&issuer, &[]);
         let site_root = site_root_of(&issuer);
         let provider = snap
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .expect("provider builds");
-        let sth = snap.in_memory_sth_cache().expect("sth cache builds");
+        let sth = test_checkpoint(&issuer, &member, &vc_id);
         let verifier = snap
             .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("functional verifier builds");
@@ -410,12 +422,12 @@ pub(crate) mod test_support {
         let vc_id = [0xA0u8; 16];
 
         // Bucket index 10 is the member's slot; mark it revoked.
-        let snap = snapshot_for(&issuer, &vc_id, &[10]);
+        let snap = snapshot_for(&issuer, &[10]);
         let site_root = site_root_of(&issuer);
         let provider = snap
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .expect("provider builds");
-        let sth = snap.in_memory_sth_cache().expect("sth cache builds");
+        let sth = test_checkpoint(&issuer, &member, &vc_id);
         let verifier = snap
             .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("builds");
@@ -437,8 +449,7 @@ pub(crate) mod test_support {
     #[test]
     fn build_verifier_rejects_tampered_bucket_at_load() {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
-        let vc_id = [0xA0u8; 16];
-        let mut snap = snapshot_for(&issuer, &vc_id, &[]);
+        let mut snap = snapshot_for(&issuer, &[]);
 
         // Flip a byte inside the (already COSE-framed) envelope payload
         // region so the site-signature no longer matches. Target a middle
@@ -454,7 +465,7 @@ pub(crate) mod test_support {
         let err = match snap
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .and_then(|p| {
-                let sth = snap.in_memory_sth_cache()?;
+                let sth = Arc::new(MemorySTHCache::new());
                 snap.build_verifier(vec![site_root.to_trusted_root()], p, sth, NOW_MS)
             }) {
             Ok(_) => panic!("tampered bucket must be fatal at boot"),
@@ -476,19 +487,18 @@ pub(crate) mod test_support {
     fn build_verifier_rejects_foreign_signed_bucket() {
         let issuer = Party::from_seed(0x40, "issuer.snap.example");
         let attacker = Party::from_seed(0x99, "issuer.snap.example"); // same DID, different keys
-        let vc_id = [0xA0u8; 16];
 
         // Snapshot's bucket is signed by the attacker; site root is the real
         // issuer. Same issuer_did in the bucket, but the signature won't
         // verify under the pinned Site root key.
-        let mut snap = snapshot_for(&issuer, &vc_id, &[]);
+        let mut snap = snapshot_for(&issuer, &[]);
         snap.buckets[0].envelope_bytes = signed_bucket_envelope(&attacker, &[]);
 
         let site_root = site_root_of(&issuer);
         let err = match snap
             .in_memory_status_provider(pinned_site_key(&site_root).expect("pinned key"))
             .and_then(|p| {
-                let sth = snap.in_memory_sth_cache()?;
+                let sth = Arc::new(MemorySTHCache::new());
                 snap.build_verifier(vec![site_root.to_trusted_root()], p, sth, NOW_MS)
             }) {
             Ok(_) => panic!("foreign-signed bucket must be rejected"),
@@ -517,7 +527,7 @@ pub(crate) mod test_support {
         let path = dir.path().join("admission-snapshot.cbor");
 
         // Seed the file with the member's bucket bit CLEAR.
-        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[]).encode()).expect("write");
+        std::fs::write(&path, snapshot_for(&issuer, &[]).encode()).expect("write");
 
         let provider = build_file_status_provider(
             &path,
@@ -526,8 +536,8 @@ pub(crate) mod test_support {
             ),
         )
         .expect("file provider");
-        let boot = snapshot_for(&issuer, &vc_id, &[]);
-        let sth = boot.in_memory_sth_cache().expect("sth cache builds");
+        let boot = snapshot_for(&issuer, &[]);
+        let sth = test_checkpoint(&issuer, &member, &vc_id);
         let verifier = boot
             .build_verifier(vec![site_root.to_trusted_root()], provider, sth, NOW_MS)
             .expect("verifier builds over the live file");
@@ -548,7 +558,7 @@ pub(crate) mod test_support {
 
         // Operator revokes out-of-band: rewrite the file with the member's
         // bucket index (10) set. NO new verifier, NO restart.
-        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[10]).encode()).expect("rewrite");
+        std::fs::write(&path, snapshot_for(&issuer, &[10]).encode()).expect("rewrite");
 
         // The SAME verifier now rejects — the file-backed provider re-read the
         // updated bucket on this fetch.
@@ -557,63 +567,21 @@ pub(crate) mod test_support {
             .expect_err("live file revocation must reject without restart");
     }
 
-    /// #6: the file-backed STH cache reflects a LIVE STH refresh. A stale
-    /// seeded STH (observed_at past the nominal 24h window) makes the verifier
-    /// admit nobody — the admission cliff. Rewriting the snapshot file with a
-    /// fresh `observed_at` (operator refresh, no restart) resets the staleness
-    /// window and the SAME verifier admits again.
     #[test]
-    fn file_sth_cache_reflects_refreshed_sth() {
-        let issuer = Party::from_seed(0x40, "issuer.snap.example");
-        let member = Party::from_seed(0x41, "member.snap.example");
-        let vc_id = [0xA0u8; 16];
-        let site_root = site_root_of(&issuer);
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("admission-snapshot.cbor");
-
-        // Seed a STALE STH: observed_at more than the nominal TTL before NOW_MS.
-        let stale_observed_ms = NOW_MS - (NOMINAL_TTL_SECS * 1_000) - 60_000;
-        let mut stale = snapshot_for(&issuer, &vc_id, &[]);
-        stale.rekor_sth.as_mut().unwrap().observed_at_ms = stale_observed_ms;
-        std::fs::write(&path, stale.encode()).expect("write stale");
-
-        let status = build_file_status_provider(
-            &path,
-            prudent_admission::verifier::StatusHistory::in_memory(
-                pinned_site_key(&site_root).unwrap(),
-            ),
-        )
-        .expect("status provider");
-        let sth = build_file_sth_cache(&path);
-        let verifier = stale
-            .build_verifier(vec![site_root.to_trusted_root()], status, sth, NOW_MS)
-            .expect("verifier builds over the live file STH");
-
-        let caps = ScopeSet::from_strings(["mesh.peer"]).expect("scope set");
-        let mk_input = || {
-            prudent_admission::verifier::VerifierInput::new(
-                member_vc(&vc_id, &member, &issuer, caps.clone(), 10),
-                Scope::admission("mesh.peer").expect("scope"),
-                prudent_core::clock::FixedClock::new(NOW_MS).decision(),
-            )
-        };
-
-        // Stale STH → the verifier's Rekor-inclusion step fails → admits nobody
-        // (the cliff).
-        verifier
-            .verify(mk_input())
-            .expect_err("stale STH must reject (the admission cliff)");
-
-        // Operator refreshes the STH out-of-band: rewrite the file with a fresh
-        // observed_at (snapshot_for stamps observed_at_ms = NOW_MS). SAME
-        // verifier, NO restart.
-        std::fs::write(&path, snapshot_for(&issuer, &vc_id, &[]).encode()).expect("refresh");
-
-        // The live file STH is now fresh → admitted.
-        verifier
-            .verify(mk_input())
-            .expect("refreshed STH admits without a restart");
+    fn decode_rejects_obsolete_unsigned_checkpoint_field() {
+        let mut map = Map::new();
+        map.insert("v", 1u64);
+        map.insert("type", ADMISSION_SNAPSHOT_TYPE.to_string());
+        map.insert("captured_at", NOW_MS);
+        map.insert("log_id", ByteString::from([LOG_BYTE; 32].as_slice()));
+        map.insert("buckets", Vec::<CBOR>::new());
+        map.insert("sth", CBOR::from(Map::new()));
+        let bytes = CBOR::from(map).to_cbor_data();
+        assert!(matches!(
+            AdmissionSnapshot::decode(&bytes),
+            Err(AdmissionSnapshotError::Structural(reason))
+                if reason == "unexpected snapshot field"
+        ));
     }
 
     #[test]
