@@ -30,6 +30,8 @@ on:
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
       - "spec/cddl/local/**"
+      - "spec/cddl/l2/**"
+      - "spec/vectors/l2/**"
       - "spec/cddl/routing/**"
       - "spec/vectors/routing/**"
       - "spec/cddl/tls/**"
@@ -73,6 +75,8 @@ on:
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
       - "spec/cddl/local/**"
+      - "spec/cddl/l2/**"
+      - "spec/vectors/l2/**"
       - "spec/cddl/routing/**"
       - "spec/vectors/routing/**"
       - "spec/cddl/tls/**"
@@ -118,8 +122,8 @@ jobs:
         run: cargo test -p prudent-core --all-features --test cose_standard_profile
       - name: Rust verifies locked codec corpus
         run: cargo test -p prudent-conformance --test codec_vectors
-      - name: Rust network-bound routing fixtures
-        run: cargo test -p prudent-conformance --test routing_vectors
+      - name: Rust network-bound control fixtures
+        run: cargo test -p prudent-conformance --test routing_vectors --test l2_vectors
       - name: Independent libcrux primitive byte equality and rejection checks
         run: cargo test -p prudent-conformance --test kat_oracle
       - name: Rust verifies content commitments and detached bundle corpus

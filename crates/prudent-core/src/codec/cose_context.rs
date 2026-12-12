@@ -96,6 +96,14 @@ impl<'a> CoseContext<'a> {
         }
     }
 
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_l2_group(purpose: CosePurpose, group_id: &'a [u8; 16]) -> Self {
+        Self {
+            purpose,
+            binding: group_id,
+        }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

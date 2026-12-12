@@ -1,7 +1,7 @@
 ; prudent-l2 pairwise exchange message 2 per PROTOCOLS.md §9.5 — ADR-0084 §3.
-; Control tag 0x02. Wrapped in HybridEnvelope44 (dual-verify, L4);
-; signing input is
-; SHA-256(b"prudent-l2-pairwise-resp-v1\0" ‖ u32_be(len) ‖ payload).
+; Control tag 0x02. The HybridEnvelope44 uses COSE purpose l2-pairwise-response.
+; Its external binding is the configured 16-byte L2 group ID
+; (PROTOCOLS §9.7 / ADR-0138).
 ;
 ; Both ciphertexts are hybrid X25519+ML-KEM-768 encapsulations:
 ; x25519_eph_pk(32) ‖ mlkem_ct(1088) = 1120 bytes (PROTOCOLS.md §9.3).

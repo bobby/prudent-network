@@ -21,8 +21,8 @@
 //!
 //! # Domain separation (L25)
 //!
-//! Use the strict RFC COSE signing/verification API with the operation-selected
-//! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
+//! Use each control type's signing context with the locally configured
+//! group ID (PROTOCOLS §9.7 / ADR-0138).
 //!
 //! # L7 size caps
 //!

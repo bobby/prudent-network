@@ -192,6 +192,11 @@ impl L2ShimAgent {
         })
     }
 
+    /// The locally configured group used to authenticate L2 controls.
+    pub fn group_id(&self) -> &[u8; 16] {
+        &self.config.group_id
+    }
+
     fn fill(&self, buf: &mut [u8]) {
         self.rng.lock().expect("agent rng poisoned").fill_bytes(buf);
     }
@@ -268,7 +273,7 @@ impl L2ShimAgent {
         (out, malformed)
     }
 
-    /// Sign a boot-nonce announcement over its L25 digest.
+    /// Sign a boot-nonce announcement in this agent's group context.
     fn sign_boot_nonce(&self, now_ms: u64, boot_nonce: [u8; 8]) -> Result<Vec<u8>, L2ShimError> {
         let msg = BootNonceAnnouncement {
             sender_thumbprint: self.own_thumbprint.0,
@@ -278,7 +283,7 @@ impl L2ShimAgent {
         };
         self.sign_l2(
             msg.encode_payload(),
-            prudent_core::codec::CosePurpose::L2BootNonce,
+            BootNonceAnnouncement::signing_context(self.group_id()),
         )
     }
 
@@ -314,7 +319,7 @@ impl L2ShimAgent {
         };
         self.sign_l2(
             msg.encode_payload(),
-            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            GroupEpochEnvelope::signing_context(self.group_id()),
         )
     }
 
@@ -430,15 +435,15 @@ impl L2ShimAgent {
         Ok(out)
     }
 
-    /// Sign and encode a typed L2 control operation with its expected purpose.
+    /// Sign and encode a typed L2 control operation in its group context.
     fn sign_l2(
         &self,
         payload: Vec<u8>,
-        purpose: prudent_core::codec::CosePurpose,
+        context: prudent_core::codec::CoseContext<'_>,
     ) -> Result<Vec<u8>, L2ShimError> {
         let envelope = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload,
-            purpose,
+            context,
             &self.signing.ed25519,
             &self.signing.mldsa,
         )
@@ -478,7 +483,7 @@ impl L2ShimAgent {
         };
         self.sign_l2(
             init.encode_payload(),
-            prudent_core::codec::CosePurpose::L2PairwiseInit,
+            PairwiseInit::signing_context(self.group_id()),
         )
     }
 
@@ -527,7 +532,7 @@ impl L2ShimAgent {
         };
         let bytes = self.sign_l2(
             resp.encode_payload(),
-            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            PairwiseResp::signing_context(self.group_id()),
         )?;
         Ok(Some(bytes))
     }

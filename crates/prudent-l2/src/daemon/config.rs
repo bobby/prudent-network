@@ -43,7 +43,8 @@ pub struct DaemonConfig {
     /// x25519, mlkem) — the L15 identity, as emitted by
     /// `prudent-meshd generate-keys`.
     pub keys_dir: PathBuf,
-    /// 16-byte group id, lowercase hex (32 chars).
+    /// 16-byte L2 group ID, lowercase hex (32 chars). All peers in one
+    /// group use the same value for control-frame authentication.
     pub group_id_hex: String,
     /// Whether this node is the group's single epoch distributor
     /// (`PROTOCOLS.md §9.6`).

@@ -1,8 +1,7 @@
 ; prudent-l2 group-DEK epoch envelope per PROTOCOLS.md §9.6 — ADR-0084 §3.
-; Control tag 0x04. Wrapped in HybridEnvelope44 (dual-verify, L4 — an
-; epoch persists until the next membership change, past the 24 h
-; COSE_Sign1 ceiling); signing input is
-; SHA-256(b"prudent-l2-group-epoch-v1\0" ‖ u32_be(len) ‖ payload).
+; Control tag 0x04. The HybridEnvelope44 uses COSE purpose l2-group-epoch.
+; Its external binding is the configured 16-byte L2 group ID
+; (PROTOCOLS §9.7 / ADR-0138).
 ;
 ; One envelope per recipient per epoch bump (KEM-then-DEM, the ADR-0027
 ; construction with the hybrid KEM). v1 is single-distributor

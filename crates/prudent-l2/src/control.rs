@@ -17,9 +17,8 @@
 //!    [`KeySetBytes`] in the [`MemberDirectory`] — an out-of-band,
 //!    admission-provided trust root. An unknown sender is dropped; the
 //!    frame's own bytes are never a source of trust (no TOFU).
-//! 3. The **dual** hybrid signature (Ed25519 + ML-DSA-44, L4) is verified
-//!    over the frame type's **L25 domain-separated** signing input — never
-//!    the raw payload, never a single algorithm.
+//! 3. Both signatures (Ed25519 + ML-DSA-44, L4) are verified using the
+//!    frame's COSE purpose and the agent's configured group ID.
 //! 4. The claimed MAC must equal the MAC deterministically derived from the
 //!    sender's thumbprint ([`local_mac_from_thumbprint`], ADR-0084 §3
 //!    identity↔MAC binding) — an admitted member cannot spoof another
@@ -149,12 +148,12 @@ pub enum ControlOutcome {
 }
 
 /// Verify a control frame's hybrid signature against the sender's directory
-/// keys over `digest` (the frame type's L25 signing input). Bumps the
+/// keys using the configured group and operation context. Bumps the
 /// unknown-sender / auth-failed counter on rejection and returns `false`.
 fn verify_signed(
     dir: &MemberDirectory,
     sender: &PubkeyThumbprint,
-    purpose: prudent_core::codec::CosePurpose,
+    context: prudent_core::codec::CoseContext<'_>,
     env: &HybridEnvelope44,
     counters: &L2Counters,
 ) -> bool {
@@ -162,7 +161,7 @@ fn verify_signed(
         counters.ctrl_unknown_sender.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    match env.verify_bytes(purpose, &keys.ed25519, &keys.mldsa) {
+    match env.verify_bytes(context, &keys.ed25519, &keys.mldsa) {
         Ok(()) => true,
         Err(_) => {
             counters.ctrl_auth_failed.fetch_add(1, Ordering::Relaxed);
@@ -190,7 +189,7 @@ pub fn apply_control_frame(
     generation: u64,
 ) -> ControlOutcome {
     match tag {
-        CTRL_TAG_BOOT_NONCE => apply_boot_nonce(dir, learn, counters, envelope),
+        CTRL_TAG_BOOT_NONCE => apply_boot_nonce(agent, dir, learn, counters, envelope),
         CTRL_TAG_GROUP_EPOCH => apply_epoch(
             agent,
             dir,
@@ -215,6 +214,7 @@ pub fn apply_control_frame(
 /// Decode + verify a boot-nonce announcement, then learn the sender's boot
 /// nonce and MAC↔thumbprint binding.
 fn apply_boot_nonce(
+    agent: &L2ShimAgent,
     dir: &MemberDirectory,
     learn: ControlLearn<'_>,
     counters: &L2Counters,
@@ -229,8 +229,8 @@ fn apply_boot_nonce(
         return ControlOutcome::Dropped;
     };
     let sender = PubkeyThumbprint(msg.sender_thumbprint);
-    let purpose = prudent_core::codec::CosePurpose::L2BootNonce;
-    if !verify_signed(dir, &sender, purpose, &env, counters) {
+    let context = BootNonceAnnouncement::signing_context(agent.group_id());
+    if !verify_signed(dir, &sender, context, &env, counters) {
         return ControlOutcome::Dropped;
     }
     // ADR-0084 §3: the claimed MAC must match the thumbprint-derived MAC.
@@ -288,8 +288,8 @@ fn apply_epoch(
             .fetch_add(1, Ordering::Relaxed);
         return ControlOutcome::Dropped;
     }
-    let purpose = prudent_core::codec::CosePurpose::L2GroupEpoch;
-    if !verify_signed(dir, &distributor, purpose, &env, counters) {
+    let context = GroupEpochEnvelope::signing_context(agent.group_id());
+    if !verify_signed(dir, &distributor, context, &env, counters) {
         return ControlOutcome::Dropped;
     }
     match agent.apply_epoch_envelope(&msg, now_ms) {
@@ -344,8 +344,8 @@ fn handle_init(
         return ControlOutcome::Dropped;
     };
     let initiator = PubkeyThumbprint(msg.initiator_thumbprint);
-    let purpose = prudent_core::codec::CosePurpose::L2PairwiseInit;
-    if !verify_signed(dir, &initiator, purpose, &env, counters) {
+    let context = PairwiseInit::signing_context(agent.group_id());
+    if !verify_signed(dir, &initiator, context, &env, counters) {
         return ControlOutcome::Dropped;
     }
     if msg.initiator_mac != local_mac_from_thumbprint(&initiator) {
@@ -430,8 +430,8 @@ fn handle_resp(
         counters.ctrl_unknown_sender.fetch_add(1, Ordering::Relaxed);
         return ControlOutcome::Dropped;
     };
-    let purpose = prudent_core::codec::CosePurpose::L2PairwiseResponse;
-    if !verify_signed(dir, &responder, purpose, &env, counters) {
+    let context = PairwiseResp::signing_context(agent.group_id());
+    if !verify_signed(dir, &responder, context, &env, counters) {
         return ControlOutcome::Dropped;
     }
     match agent.handle_pairwise_resp(responder, &msg, now_ms) {
@@ -576,6 +576,115 @@ mod tests {
         assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
         assert!(boots.contains_key(&a.mac), "A's MAC → boot learned");
         assert_eq!(m2t.get(&a.mac), Some(&a.thumb));
+    }
+
+    #[test]
+    fn control_artifacts_are_accepted_only_in_the_configured_group() {
+        use crate::frame::control::decode_control_frame;
+        use prudent_admission::agents::{AgentState, MemberView};
+        use prudent_core::capability::ScopeSet;
+        use prudent_core::credentials::{DidUri, StatusListRef};
+
+        let group = [0x11; 16];
+        let other_group = [0x22; 16];
+        let distributor = node(0x11, group, true);
+        let member = node(0x22, group, false);
+        let other_distributor = node(0x11, other_group, true);
+        let other_member = node(0x22, other_group, false);
+        let directory = dir_of(&[&distributor, &member]);
+        let now = 1_000;
+        let generation = 1;
+        let admission = AgentState::new_synthetic(
+            vec![MemberView {
+                vc_id: [0x33; 16],
+                issuer: DidUri::new("did:web:site.example").unwrap(),
+                subject_pubkey_thumbprint: member.thumb,
+                subject_keys: member.kb.clone(),
+                capabilities: ScopeSet::from_strings(["mesh.l2e2e".to_string()]).unwrap(),
+                valid_until: 2_000,
+                status_list_ref: StatusListRef::new("https://site.example/status/0", 0, 0).unwrap(),
+            }],
+            now,
+            Default::default(),
+            generation,
+        )
+        .unwrap();
+
+        let mut sender_output = distributor.agent.apply(&admission).unwrap();
+        let boot = sender_output.boot_nonce_announcement.take().unwrap();
+        let (_, epoch) = sender_output.envelopes.pop().unwrap();
+        let init = distributor
+            .agent
+            .initiate_pairwise(member.thumb, now, generation)
+            .unwrap();
+
+        let counters = L2Counters::new();
+        let (mut boots, mut mac_to_thumb, mut last_boot_issued) = learn_maps();
+        let mut deliver = |target: &Node, tag, envelope: &[u8]| {
+            apply_control_frame(
+                &target.agent,
+                &directory,
+                ControlLearn {
+                    boots: &mut boots,
+                    mac_to_thumb: &mut mac_to_thumb,
+                    last_boot_issued: &mut last_boot_issued,
+                },
+                &distributor.thumb,
+                &counters,
+                target.mac,
+                tag,
+                envelope,
+                now,
+                generation,
+            )
+        };
+        for (tag, envelope) in [
+            (CTRL_TAG_BOOT_NONCE, &boot),
+            (CTRL_TAG_GROUP_EPOCH, &epoch),
+            (CTRL_TAG_PAIRWISE_INIT, &init),
+        ] {
+            assert_eq!(
+                deliver(&other_member, tag, envelope),
+                ControlOutcome::Dropped
+            );
+        }
+        assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.epoch_installed.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.pairwise_established.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            deliver(&member, CTRL_TAG_BOOT_NONCE, &boot),
+            ControlOutcome::Consumed
+        );
+        assert_eq!(
+            deliver(&member, CTRL_TAG_GROUP_EPOCH, &epoch),
+            ControlOutcome::Consumed
+        );
+        let ControlOutcome::Reply(response) = deliver(&member, CTRL_TAG_PAIRWISE_INIT, &init)
+        else {
+            panic!("a member replies to a matching-group init");
+        };
+        let response = decode_control_frame(&response).unwrap();
+        assert_eq!(response.tag, CTRL_TAG_PAIRWISE_RESP);
+
+        // Reuse the same synthetic identity and entropy on the other
+        // distributor so the same pairwise exchange is pending there.
+        other_distributor.agent.apply(&admission).unwrap();
+        other_distributor
+            .agent
+            .initiate_pairwise(member.thumb, now, generation)
+            .unwrap();
+        assert_eq!(
+            deliver(&other_distributor, response.tag, response.envelope),
+            ControlOutcome::Dropped
+        );
+        assert_eq!(
+            deliver(&distributor, response.tag, response.envelope),
+            ControlOutcome::Consumed
+        );
+        assert_eq!(counters.ctrl_auth_failed.load(Ordering::Relaxed), 4);
+        assert_eq!(counters.boot_nonce_learned.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.epoch_installed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.pairwise_established.load(Ordering::Relaxed), 2);
     }
 
     /// A tampered signature is rejected with `ctrl_auth_failed`, no learn.
@@ -748,7 +857,7 @@ mod tests {
         let payload = older.encode_payload();
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2BootNonce,
+            BootNonceAnnouncement::signing_context(&group),
             &a_sks.ed25519,
             &a_sks.mldsa,
         )
