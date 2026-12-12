@@ -1,24 +1,8 @@
 //! Receiver-side validation of a signed offline offer envelope.
 //!
-//! The receiver (member's device, or a relying party that wants to
-//! audit-trail offers) walks four checks in order:
-//!
-//! 1. Decode the COSE_Sign1 envelope (structural — alg, sig length,
-//!    no detached payload).
-//! 2. Decode the inner [`OfflineCredentialOffer`] payload (type
-//!    discriminator + L7 caps + field shapes).
-//! 3. Cryptographically verify the envelope signature against the
-//!    pinned issuer Ed25519 root key.
-//! 4. Enforce non-cryptographic invariants: `issuer_did` matches the
-//!    caller's expectation, `now <= expires_at`, optional
-//!    [`ReplayCache`] reports the `offer_id` as not-yet-redeemed.
-//!
-//! Replay protection is OUTSIDE the cryptographic guarantee: the
-//! delivery proof binds the offer bytes to the Site root, but nothing
-//! about the cryptography prevents the QR from being captured and
-//! redeemed multiple times. The caller supplies a [`ReplayCache`] to
-//! enforce single-use per `offer_id`; an in-memory implementation is
-//! provided for tests / single-process deployments.
+//! The receiver verifies the offer against the pinned issuer, the
+//! signed expiry, and the expected COSE purpose. Then it atomically
+//! redeems the authenticated issuer and offer ID (ADR-0139).
 
 use std::collections::HashSet;
 use std::sync::Mutex;
@@ -26,31 +10,36 @@ use std::sync::Mutex;
 use ed25519_dalek::VerifyingKey;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, OfflineCredentialOffer};
+use thiserror::Error;
 
 use super::error::OfferError;
 
-/// Trait the validator consumes to check + mark an `offer_id` as
-/// redeemed. The non-consuming `contains` lets the validator do
-/// `contains → cryptographic verify → record` so that a malformed
-/// offer doesn't burn a legitimate `offer_id` (mirrors the
-/// validate-before-consume discipline applied to OID4VCI access
-/// tokens; see `feedback_validate_before_consume`).
-pub trait ReplayCache: Send + Sync {
-    /// `true` iff this `offer_id` has been recorded as redeemed.
-    fn contains(&self, offer_id: &[u8; 16]) -> bool;
+/// Maximum authenticated claims retained by the reference in-memory store.
+pub const MAX_REDEEMED_OFFERS: usize = 4096;
 
-    /// Mark `offer_id` as redeemed. Idempotent: a second call is a
-    /// no-op. Called by the validator only after all cryptographic
-    /// and temporal checks pass.
-    fn record(&self, offer_id: [u8; 16]);
+/// A failure to store a redemption.
+#[derive(Debug, Error, Eq, PartialEq)]
+pub enum ReplayCacheError {
+    #[error("offline offer replay store is unavailable")]
+    Unavailable,
+    #[error("offline offer replay store is at capacity")]
+    AtCapacity,
 }
 
-/// In-memory `ReplayCache` backed by a `HashSet`. Suitable for tests
-/// + single-process deployments. Production multi-process callers
-///   supply a Redis-backed (or similar) implementation.
+/// Store for verified offline offer redemptions.
+pub trait ReplayCache: Send + Sync {
+    /// Atomically insert the issuer and offer ID. Return `Ok(true)` only
+    /// for the first claim, and `Ok(false)` if the pair is already
+    /// claimed. Preserve claims through any restart or worker changes
+    /// covered by this storage backend.
+    fn redeem_once(&self, issuer: &DidUri, offer_id: [u8; 16]) -> Result<bool, ReplayCacheError>;
+}
+
+/// Process-local redemption history. Claims stay for the life of this
+/// store. Use a shared durable implementation for single use across processes.
 #[derive(Default)]
 pub struct InMemoryReplayCache {
-    seen: Mutex<HashSet<[u8; 16]>>,
+    seen: Mutex<HashSet<(DidUri, [u8; 16])>>,
 }
 
 impl InMemoryReplayCache {
@@ -58,22 +47,33 @@ impl InMemoryReplayCache {
         Self::default()
     }
 
-    pub fn len(&self) -> usize {
-        self.seen.lock().expect("poisoned").len()
+    pub fn len(&self) -> Result<usize, ReplayCacheError> {
+        Ok(self
+            .seen
+            .lock()
+            .map_err(|_| ReplayCacheError::Unavailable)?
+            .len())
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.seen.lock().expect("poisoned").is_empty()
+    pub fn is_empty(&self) -> Result<bool, ReplayCacheError> {
+        self.len().map(|len| len == 0)
     }
 }
 
 impl ReplayCache for InMemoryReplayCache {
-    fn contains(&self, offer_id: &[u8; 16]) -> bool {
-        self.seen.lock().expect("poisoned").contains(offer_id)
-    }
-
-    fn record(&self, offer_id: [u8; 16]) {
-        self.seen.lock().expect("poisoned").insert(offer_id);
+    fn redeem_once(&self, issuer: &DidUri, offer_id: [u8; 16]) -> Result<bool, ReplayCacheError> {
+        let mut seen = self
+            .seen
+            .lock()
+            .map_err(|_| ReplayCacheError::Unavailable)?;
+        let key = (issuer.clone(), offer_id);
+        if seen.contains(&key) {
+            return Ok(false);
+        }
+        if seen.len() >= MAX_REDEEMED_OFFERS {
+            return Err(ReplayCacheError::AtCapacity);
+        }
+        Ok(seen.insert(key))
     }
 }
 
@@ -94,14 +94,8 @@ impl ValidatedOffer {
     }
 }
 
-/// Validate an offer envelope end-to-end.
-///
-/// Order of operations matters: cryptographic verification runs
-/// before the replay-cache consume so a malformed-but-valid-looking
-/// envelope can't burn a legitimate `offer_id`. The
-/// caller-controlled `replay_cache` is checked twice: a non-
-/// consuming `contains` early to fail fast on replays of fully-valid
-/// offers, and a `record` only after everything else passes.
+/// Verify an offer envelope and atomically claim its redemption.
+/// The returned credential still requires normal admission verification.
 pub fn validate_offer(
     envelope_bytes: &[u8],
     expected_issuer_did: &DidUri,
@@ -126,13 +120,6 @@ pub fn validate_offer(
         });
     }
 
-    // Non-consuming replay check before the heavy signature verify.
-    // The `record` happens after the sig verify passes so a
-    // malformed offer can't burn the offer_id.
-    if replay_cache.contains(&offer.offer_id) {
-        return Err(OfferError::Replayed);
-    }
-
     // The expected operation supplies the authenticated COSE purpose.
     (env)
         .verify(
@@ -141,6 +128,8 @@ pub fn validate_offer(
         )
         .map_err(OfferError::EnvelopeDecode)?;
 
-    replay_cache.record(offer.offer_id);
+    if !replay_cache.redeem_once(expected_issuer_did, offer.offer_id)? {
+        return Err(OfferError::Replayed);
+    }
     Ok(ValidatedOffer { offer })
 }

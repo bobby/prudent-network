@@ -11,6 +11,7 @@
 use ed25519_dalek::SigningKey;
 use prudent_admission::issuer::offline_offer::{
     build_offer, decode_qr, encode_qr, validate_offer, InMemoryReplayCache, OfferError,
+    ReplayCache, ReplayCacheError, MAX_REDEEMED_OFFERS,
 };
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::offline_offer::MAX_OFFER_CREDENTIAL_BYTES;
@@ -55,7 +56,7 @@ fn happy_path_round_trip_through_qr() {
         .expect("offer must validate");
     assert_eq!(validated.offer, offer);
     assert_eq!(validated.credential_bytes(), &offer.credential[..]);
-    assert_eq!(replay.len(), 1);
+    assert_eq!(replay.len().unwrap(), 1);
 }
 
 #[test]
@@ -82,7 +83,7 @@ fn validate_rejects_tampered_credential_bytes() {
         OfferError::EnvelopeDecode(_) | OfferError::PayloadDecode(_)
     ));
     assert!(
-        replay.is_empty(),
+        replay.is_empty().unwrap(),
         "tampered offer must not burn replay slot"
     );
 }
@@ -100,7 +101,10 @@ fn validate_rejects_expired_offer() {
     let replay = InMemoryReplayCache::new();
     let err = validate_offer(&envelope_bytes, &did, &root_pk, NOW_MS, &replay).unwrap_err();
     assert!(matches!(err, OfferError::Expired { .. }));
-    assert!(replay.is_empty(), "expired offer must not burn replay slot");
+    assert!(
+        replay.is_empty().unwrap(),
+        "expired offer must not burn replay slot"
+    );
 }
 
 #[test]
@@ -135,7 +139,7 @@ fn validate_rejects_wrong_signing_key() {
     let err = validate_offer(&envelope_bytes, &did, &wrong_pk, NOW_MS, &replay).unwrap_err();
     assert!(matches!(err, OfferError::EnvelopeDecode(_)));
     assert!(
-        replay.is_empty(),
+        replay.is_empty().unwrap(),
         "wrong-key offer must not burn replay slot"
     );
 }
@@ -221,6 +225,14 @@ fn validate_rejects_offer_with_swapped_credential_bytes() {
     let replay = InMemoryReplayCache::new();
     let err = validate_offer(&bytes, &did, &root_pk, NOW_MS, &replay).unwrap_err();
     assert!(matches!(err, OfferError::EnvelopeDecode(_)));
+    assert!(replay.is_empty().unwrap());
+    validate_offer(&envelope.encode().unwrap(), &did, &root_pk, NOW_MS, &replay)
+        .expect("the authenticated offer can still be redeemed");
+    assert!(matches!(
+        validate_offer(&bytes, &did, &root_pk, NOW_MS, &replay),
+        Err(OfferError::EnvelopeDecode(_))
+    ));
+    assert_eq!(replay.len().unwrap(), 1);
 }
 
 #[test]
@@ -259,7 +271,7 @@ fn validate_rejects_cross_protocol_signed_payload() {
         "bare-payload signature must be rejected by the domain-separated verifier; got {err:?}"
     );
     assert!(
-        replay.is_empty(),
+        replay.is_empty().unwrap(),
         "cross-protocol-replayed offer must not burn replay slot"
     );
 }
@@ -278,4 +290,104 @@ fn validate_accepts_at_exact_expiry() {
     // when now > expires_at).
     validate_offer(&envelope_bytes, &did, &root_pk, offer.expires_at, &replay)
         .expect("offer valid exactly at expiry");
+}
+
+#[test]
+fn concurrent_validation_returns_the_offer_to_exactly_one_caller() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    struct ContendedReplayCache {
+        contenders: Barrier,
+        store: InMemoryReplayCache,
+    }
+
+    impl ReplayCache for ContendedReplayCache {
+        fn redeem_once(
+            &self,
+            issuer: &DidUri,
+            offer_id: [u8; 16],
+        ) -> Result<bool, ReplayCacheError> {
+            self.contenders.wait();
+            self.store.redeem_once(issuer, offer_id)
+        }
+    }
+
+    const WORKERS: usize = 8;
+    let (did, root_pk, sk) = site_keys();
+    let offer = sample_offer();
+    let wire = build_offer(&offer, &sk).unwrap().encode().unwrap();
+    let replay = ContendedReplayCache {
+        contenders: Barrier::new(WORKERS),
+        store: InMemoryReplayCache::new(),
+    };
+
+    let mut winners = 0;
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| scope.spawn(|| validate_offer(&wire, &did, &root_pk, NOW_MS, &replay)))
+            .collect();
+        for worker in workers {
+            match worker.join().unwrap() {
+                Ok(validated) => {
+                    assert_eq!(validated.offer, offer);
+                    winners += 1;
+                }
+                Err(OfferError::Replayed) => {}
+                Err(error) => panic!("unexpected validation result: {error}"),
+            }
+        }
+    });
+    assert_eq!(winners, 1);
+    assert_eq!(replay.store.len().unwrap(), 1);
+}
+
+#[test]
+fn offer_id_is_scoped_to_the_authenticated_issuer() {
+    let (_, root_pk, sk) = site_keys();
+    let offer = sample_offer();
+    let other = OfflineCredentialOffer {
+        issuer_did: DidUri::new("did:web:other.example").unwrap(),
+        ..offer.clone()
+    };
+    let replay = InMemoryReplayCache::new();
+    for offer in [offer, other] {
+        let wire = build_offer(&offer, &sk).unwrap().encode().unwrap();
+        let accepted = validate_offer(&wire, &offer.issuer_did, &root_pk, NOW_MS, &replay)
+            .expect("first offer for this issuer");
+        assert_eq!(accepted.offer, offer);
+        assert!(matches!(
+            validate_offer(&wire, &offer.issuer_did, &root_pk, NOW_MS, &replay),
+            Err(OfferError::Replayed)
+        ));
+    }
+    assert_eq!(replay.len().unwrap(), 2);
+}
+
+#[test]
+fn full_replay_cache_rejects_new_claims_and_preserves_existing_claims() {
+    let (did, root_pk, sk) = site_keys();
+    let replay = InMemoryReplayCache::new();
+    let offer = sample_offer();
+    let wire = build_offer(&offer, &sk).unwrap().encode().unwrap();
+    validate_offer(&wire, &did, &root_pk, NOW_MS, &replay).unwrap();
+    for entry in 0..MAX_REDEEMED_OFFERS - 1 {
+        assert!(replay
+            .redeem_once(&did, (entry as u128).to_be_bytes())
+            .unwrap());
+    }
+    let new_offer = OfflineCredentialOffer {
+        offer_id: [0x55; 16],
+        ..offer
+    };
+    let new_wire = build_offer(&new_offer, &sk).unwrap().encode().unwrap();
+    assert!(matches!(
+        validate_offer(&new_wire, &did, &root_pk, NOW_MS, &replay),
+        Err(OfferError::ReplayCache(ReplayCacheError::AtCapacity))
+    ));
+    assert!(matches!(
+        validate_offer(&wire, &did, &root_pk, NOW_MS, &replay),
+        Err(OfferError::Replayed)
+    ));
+    assert_eq!(replay.len().unwrap(), MAX_REDEEMED_OFFERS);
 }

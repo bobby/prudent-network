@@ -1,5 +1,7 @@
 # ADR-0020 — Offline (QR-bound) Credential Offer (Phase 1B.3)
 
+> ADR-0139 supersedes the replay-cache and redemption procedure in this record.
+
 **Status:** Accepted
 **Date:** 2026-05-19
 **Deciders:** Bobby Calderwood (Evident Systems)

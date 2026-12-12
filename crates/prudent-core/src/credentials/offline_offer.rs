@@ -74,8 +74,8 @@ pub struct OfflineCredentialOffer {
     /// as opaque; the receiver decodes them through the standard
     /// admission verifier surface.
     pub credential: Vec<u8>,
-    /// UUIDv7 identifying this offer. Receivers SHOULD cache redeemed
-    /// `offer_id`s to detect capture-and-replay of the QR.
+    /// UUIDv7 identifying this offer within the issuing Site. Receivers
+    /// atomically claim the authenticated issuer and offer ID at redemption.
     pub offer_id: [u8; 16],
     /// Expiry (epoch ms). The validator rejects offers past this.
     pub expires_at: u64,

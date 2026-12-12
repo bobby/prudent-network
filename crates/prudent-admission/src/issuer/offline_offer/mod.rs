@@ -16,9 +16,8 @@
 //!   rendering.
 //! - [`qr::encode_qr`] / [`qr::decode_qr`] — base64url-no-pad codec
 //!   for the envelope bytes.
-//! - [`validator::validate_offer`] — receiver-side end-to-end check
-//!   (envelope decode → payload decode → issuer-DID match → expiry
-//!   → optional replay-cache → Ed25519 sig verify → record).
+//! - [`validator::validate_offer`] — receiver-side offer verification
+//!   followed by atomic redemption.
 //! - [`validator::ReplayCache`] + [`validator::InMemoryReplayCache`]
 //!   — single-use tracking of `offer_id` to defend against QR
 //!   capture-and-replay.
@@ -37,19 +36,10 @@
 //!
 //! # Replay protection
 //!
-//! The cryptographic signature binds the bytes to the Site, but
-//! says nothing about freshness. The validator enforces freshness
-//! through two complementary mechanisms:
-//!
-//! - **Per-offer expiry** (`expires_at` in the offer payload). The
-//!   Site bakes a deadline into the offer at issuance; receivers
-//!   reject past it.
-//! - **`offer_id` single-use** via the
-//!   [`validator::ReplayCache`] trait. The receiver records
-//!   redeemed `offer_id`s and rejects any seen-before. The
-//!   `contains → verify → record` ordering follows the
-//!   validate-before-consume discipline so a malformed offer cannot
-//!   burn a legitimate `offer_id`.
+//! A receiver checks the signed expiry and atomically records the
+//! authenticated issuer DID and offer ID. A shared store allows one
+//! successful redemption for that pair. Use a durable store when the
+//! guarantee must survive restarts or cover multiple workers.
 
 pub mod error;
 pub mod issuer;
@@ -59,4 +49,7 @@ pub mod validator;
 pub use error::OfferError;
 pub use issuer::build_offer;
 pub use qr::{decode_qr, encode_qr};
-pub use validator::{validate_offer, InMemoryReplayCache, ReplayCache, ValidatedOffer};
+pub use validator::{
+    validate_offer, InMemoryReplayCache, ReplayCache, ReplayCacheError, ValidatedOffer,
+    MAX_REDEEMED_OFFERS,
+};
