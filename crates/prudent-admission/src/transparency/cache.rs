@@ -2,10 +2,9 @@
 //!
 //! Caches the most-recently-fetched signed checkpoint per log,
 //! enforcing monotonic-advance (`tree_size` strictly non-decreasing)
-//! at insert time. Freshness is governed by a 24h nominal TTL and a
-//! 30d disaster TTL — the latter is selected by a per-instance
-//! `disaster_mode` flag the verifier flips when Disaster Mode is
-//! declared (`ADMISSION.md §10`).
+//! at insert time. Freshness is fixed when the cache is constructed.
+//! Ordinary verifiers use 24 hours. An explicitly configured isolated
+//! mesh snapshot verifier can use a separate 30-day cache (ADR-0147).
 //!
 //! # What this cache does NOT do (Phase-1A scope)
 //!
@@ -26,7 +25,6 @@
 //! or stat counter rather than vanishing.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use prudent_core::transparency::CheckpointRef;
@@ -239,10 +237,6 @@ pub trait STHCache: Send + Sync {
 
     /// Snapshot of operator-visible cache state.
     fn cache_stats(&self) -> CacheStats;
-
-    /// Toggle the disaster-TTL behaviour. Once `true`, `latest()`
-    /// returns STHs up to 30d old; once `false`, it falls back to 24h.
-    fn set_disaster_mode(&self, on: bool);
 }
 
 /// Process-local STH cache backed by a `HashMap`.
@@ -253,23 +247,25 @@ pub trait STHCache: Send + Sync {
 #[derive(Debug)]
 pub struct MemorySTHCache {
     inner: Mutex<HashMap<LogId, SignedCheckpoint>>,
-    disaster_mode: AtomicBool,
+    ttl_secs: u64,
 }
 
 impl MemorySTHCache {
-    /// Construct an empty cache, disaster mode off.
+    /// Construct a cache with the nominal freshness window.
     pub fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-            disaster_mode: AtomicBool::new(false),
-        }
+        Self::with_ttl(NOMINAL_TTL_SECS)
     }
 
-    fn ttl_secs(&self) -> u64 {
-        if self.disaster_mode.load(Ordering::Acquire) {
-            DISASTER_TTL_SECS
-        } else {
-            NOMINAL_TTL_SECS
+    /// Construct a separate cache for an explicitly selected mesh snapshot.
+    /// The caller must independently authorize and enforce its snapshot policy.
+    pub fn for_disaster_snapshot() -> Self {
+        Self::with_ttl(DISASTER_TTL_SECS)
+    }
+
+    fn with_ttl(ttl_secs: u64) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            ttl_secs,
         }
     }
 }
@@ -309,12 +305,11 @@ pub(crate) fn observation_advances(
 
 impl STHCache for MemorySTHCache {
     fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
-        let ttl = self.ttl_secs();
         let guard = self.inner.lock().expect("STH cache mutex poisoned");
         let Some(entry) = guard.get(log) else {
             return STHLookup::Missing;
         };
-        checkpoint_window(entry.clone(), now_secs, ttl)
+        checkpoint_window(entry.clone(), now_secs, self.ttl_secs)
     }
 
     fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError> {
@@ -332,12 +327,8 @@ impl STHCache for MemorySTHCache {
         let guard = self.inner.lock().expect("STH cache mutex poisoned");
         CacheStats {
             entries: guard.len(),
-            disaster_mode: self.disaster_mode.load(Ordering::Acquire),
+            disaster_mode: self.ttl_secs == DISASTER_TTL_SECS,
         }
-    }
-
-    fn set_disaster_mode(&self, on: bool) {
-        self.disaster_mode.store(on, Ordering::Release);
     }
 }
 
@@ -380,19 +371,6 @@ mod tests {
         // "log connectivity recently lost — refresh and retry" from
         // "never observed this log — first-fetch path" per L11.
         assert_eq!(c.lookup(&LOG, NOMINAL_TTL_SECS + 1), STHLookup::Stale);
-    }
-
-    #[test]
-    fn lookup_disaster_mode_extends_freshness() {
-        let c = MemorySTHCache::new();
-        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
-        assert_eq!(c.lookup(&LOG, NOMINAL_TTL_SECS + 1), STHLookup::Stale);
-        c.set_disaster_mode(true);
-        assert!(matches!(
-            c.lookup(&LOG, NOMINAL_TTL_SECS + 1),
-            STHLookup::Fresh(..)
-        ));
-        assert_eq!(c.lookup(&LOG, DISASTER_TTL_SECS + 1), STHLookup::Stale);
     }
 
     #[test]
@@ -472,17 +450,17 @@ mod tests {
     }
 
     #[test]
-    fn disaster_ttl_extends_window() {
-        let c = MemorySTHCache::new();
-        c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
-        // After nominal expiry, normally None …
-        assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_none());
-        // … but in disaster mode, still cached up to 30d.
-        c.set_disaster_mode(true);
-        assert!(c.latest(&LOG, NOMINAL_TTL_SECS + 1).is_some());
-        assert!(c.latest(&LOG, DISASTER_TTL_SECS - 1).is_some());
-        assert!(c.latest(&LOG, DISASTER_TTL_SECS).is_none());
-        assert!(c.latest(&LOG, DISASTER_TTL_SECS + 1).is_none());
+    fn separate_snapshot_cache_has_its_own_fixed_window() {
+        let normal = MemorySTHCache::new();
+        let snapshot = MemorySTHCache::for_disaster_snapshot();
+        let checkpoint = sth(5, 0x11, 0);
+        normal.advance(&LOG, checkpoint.clone()).unwrap();
+        snapshot.advance(&LOG, checkpoint).unwrap();
+        assert!(normal.latest(&LOG, NOMINAL_TTL_SECS).is_none());
+        assert!(snapshot.latest(&LOG, NOMINAL_TTL_SECS).is_some());
+        assert!(snapshot.latest(&LOG, DISASTER_TTL_SECS - 1).is_some());
+        assert!(snapshot.latest(&LOG, DISASTER_TTL_SECS).is_none());
+        assert!(snapshot.cache_stats().disaster_mode);
     }
 
     #[test]
@@ -503,8 +481,6 @@ mod tests {
                 disaster_mode: false
             }
         );
-        c.set_disaster_mode(true);
-        assert!(c.cache_stats().disaster_mode);
     }
 
     #[test]

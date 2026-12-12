@@ -1,6 +1,8 @@
 //! End-to-end coverage for Phase 1B.5: disaster issuance flow,
-//! retroactive batch submission, verifier acceptance, and the STH
-//! cache disaster-mode toggle (ADR-0022).
+//! retroactive batch submission, and isolated verification (ADR-0147).
+
+#[path = "support/rac_world.rs"]
+mod support;
 
 use futures_util::FutureExt as _;
 use prudent_admission::transparency::MemoryContentLog;
@@ -273,8 +275,7 @@ fn happy_path_round_issuance_batch_and_verify() {
     );
     assert_eq!(claim.issuer, site_did);
 
-    // After acceptance, the STH cache is flipped into disaster mode.
-    assert!(cache.cache_stats().disaster_mode);
+    assert!(!cache.cache_stats().disaster_mode);
 
     // Chain verifies end-to-end too — defensive cross-check that the
     // issuer signed every entry correctly.
@@ -282,6 +283,84 @@ fn happy_path_round_issuance_batch_and_verify() {
     let envelopes: Vec<_> = log.snapshot().into_iter().map(|(_, env)| env).collect();
     verify_log_chain(&entries, &envelopes, &site_ks.ed25519).expect("chain");
     let _ = &site_sks_for_chain;
+}
+
+#[test]
+fn disaster_verification_cannot_extend_ordinary_checkpoint_authority() {
+    use prudent_admission::transparency::{cache::NOMINAL_TTL_SECS, RekorError};
+    use prudent_admission::verifier::VerifierInput;
+    use prudent_core::{capability::Scope, clock::FixedClock};
+
+    let mut world = support::World::with_root_seed(0, NOW_MS, 0x77);
+    world.seed_checkpoint_observation(NOW_MS / 1_000 - NOMINAL_TTL_SECS + 1);
+    let ordinary = world.verifier.clone();
+    let input = |now| VerifierInput {
+        evidence: world.evidence.clone(),
+        required_capability: Scope::admission("mesh.peer").unwrap(),
+        time: FixedClock::new(now).decision(),
+    };
+    let expires = NOW_MS + 1_000;
+    assert_eq!(
+        ordinary.verify(input(NOW_MS)).unwrap().valid_until(),
+        expires
+    );
+    assert!(matches!(
+        ordinary.verify(input(expires)),
+        Err(VerifierError::Rekor(RekorError::STHStale))
+    ));
+
+    let site = &world.sites[0];
+    let SiteSetup {
+        site_secrets,
+        mut officer_set,
+        officer_signing,
+        ..
+    } = site_setup();
+    officer_set.site_did = site.did.clone();
+    let log = Arc::new(InMemoryDisasterLog::new());
+    let issuer = DisasterIssuer::new(
+        site.did.clone(),
+        site_secrets.clone(),
+        officer_set.clone(),
+        log.clone(),
+    );
+    let round_id = [0xAA; 8];
+    issuer.open_round(round_id, NOW_MS, vec![]).unwrap();
+    let unsigned = DisasterAuthorization {
+        issuance_id: [0x55; 16],
+        target: build_target(NOW_MS),
+        site_did: site.did.clone(),
+        round_id,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    let signatures = officer_sigs_two_of_three(&unsigned, &officer_signing);
+    let (auth, _) = issuer
+        .record_issuance(
+            unsigned.issuance_id,
+            unsigned.target,
+            signatures,
+            NOW_MS,
+            vec![],
+            NOW_MS,
+        )
+        .unwrap();
+    let roster = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open = round_open_envelope(log.as_ref());
+    world
+        .verifier
+        .verify_disaster_issued(&auth, &roster, &round_open, expires)
+        .unwrap();
+    assert!(matches!(
+        ordinary.verify(input(expires)),
+        Err(VerifierError::Rekor(RekorError::STHStale))
+    ));
+    assert!(matches!(
+        world
+            .verifier
+            .verify_disaster_issued(&auth, &roster, &round_open, auth.target.valid_until),
+        Err(VerifierError::DisasterAuthOutOfWindow { .. })
+    ));
 }
 
 #[test]
@@ -702,7 +781,6 @@ fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
         matches!(err, VerifierError::DisasterOfficerSetSigFailed(_)),
         "expected officer-set sig failure; got {err:?}"
     );
-    // Disaster mode MUST NOT be flipped on the failure path.
     assert!(!cache.cache_stats().disaster_mode);
 }
 

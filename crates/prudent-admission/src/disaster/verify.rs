@@ -11,45 +11,12 @@
 //! 2. Authority comes from a Site root hybrid countersignature AND
 //!    an N-of-M officer-co-signature quorum, neither alone is
 //!    sufficient (per ADMISSION.md §8.4 line 429).
-//! 3. The verifier flips its [`crate::transparency::STHCache`] into
-//!    `disaster_mode` so the 24-hour staleness ceiling extends to
-//!    30 days — only after disaster-declaration evidence (a signed
-//!    `RoundOpen` log entry) has been verified.
+//! 3. Requiring a signed round-open record binds the claim to the issuing
+//!    Site's declared round. Verifying it does not activate disaster mode or
+//!    change any checkpoint freshness profile (ADR-0147).
 //!
-//! # Inputs (all caller-supplied, all authenticated by the verifier)
-//!
-//! - `auth`: the typed [`DisasterAuthorization`] the relying party
-//!   wants to verify. MUST carry an inline `site_root_sig` populated
-//!   by the issuing Site (the pre-1B.5-follow-up posture relied on a
-//!   typed value without any inline Site root countersignature; the
-//!   verifier now refuses to flip disaster mode on the strength of an
-//!   officer quorum alone).
-//! - `signed_officer_set`: the issuing Site's
-//!   [`prudent_core::disaster::DisasterOfficerSet`] presented as a
-//!   Site-root-signed [`Ed25519Envelope`]. The verifier decodes +
-//!   verifies the envelope signature against the configured
-//!   trusted-root pubkey before consuming the typed roster. The
-//!   envelope is the one the Site publishes in its DID Document
-//!   `#disaster-officers` service entry (ADMISSION.md §9 line 545).
-//! - `signed_round_open`: the issuing Site's `RoundOpen`
-//!   [`prudent_core::disaster::DisasterLogEntry`] for the
-//!   authorization's `round_id`, presented as a Site-root-signed
-//!   [`Ed25519Envelope`]. The verifier checks the signature, the
-//!   `entry_type`, and the `round_id` match before accepting the
-//!   authorization as evidence of a declared disaster round. Without
-//!   this evidence the verifier refuses to flip disaster mode.
-//! - `now_ms`: current epoch milliseconds.
-//!
-//! # Why every input is signature-verified inside this function
-//!
-//! The pre-1B.5-follow-up version accepted `&DisasterOfficerSet` and
-//! `&DisasterAuthorization` as typed values with no signature checks
-//! at all, then one-way-flipped a process-global disaster-mode flag.
-//! An attacker who could spoof both parameters to one relying-party
-//! call won: officer keys, site_did, target — all caller-supplied.
-//! The follow-up tightens this so every cryptographic input is
-//! re-verified against the verifier's pinned trusted roots inside
-//! the function, before any mutation of verifier state.
+//! The caller supplies the inline-countersigned authorization, the signed
+//! officer roster and round-open record, and the current epoch time.
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
@@ -77,8 +44,7 @@ impl Verifier {
     /// commit message in this PR).
     ///
     /// Steps (each surfaces a discriminated [`VerifierError`]
-    /// variant). Cheap structural / pinning checks run first; the
-    /// disaster-mode flip is the LAST side effect.
+    /// variant). Cheap structural and pinning checks run first.
     ///
     /// 1. `auth.site_did` MUST match one of the verifier's configured
     ///    trusted roots. → [`VerifierError::IssuerPubkeysUnauthenticated`].
@@ -94,17 +60,14 @@ impl Verifier {
     /// 4. `auth.site_root_sig` MUST be present AND its hybrid signature
     ///    MUST verify against the trusted-root hybrid pubkeys for
     ///    `auth.site_did`. → [`VerifierError::DisasterSiteRootSigFailed`].
-    /// 5. `now_ms` MUST lie within `auth.target.valid_from..=valid_until`. →
+    /// 5. `now_ms` MUST lie within `auth.target.valid_from..valid_until`. →
     ///    [`VerifierError::DisasterAuthOutOfWindow`].
     /// 6. The officer quorum on `auth` MUST validate against the
     ///    NOW-AUTHENTICATED `officer_set` at `now_ms` (via
     ///    [`verify_officer_quorum`]). → [`VerifierError::DisasterQuorumFailed`].
     ///
-    /// On success: the verifier's STH cache is flipped to
-    /// `disaster_mode = true` via the internal helper (one-way;
-    /// recovery is a Phase 1C operator concern per ADR-0022). The
-    /// returned [`VerifiedDisasterClaim`] carries the subject
-    /// thumbprint and the auth's granted capabilities.
+    /// Success returns the subject, capabilities and issuing Site of this
+    /// authorization. Other claims retain their configured checkpoint policy.
     pub fn verify_disaster_issued(
         &self,
         auth: &DisasterAuthorization,
@@ -143,8 +106,7 @@ impl Verifier {
         // round (the auth alone is insufficient — an attacker
         // attempting to drive a verifier into disaster mode could
         // mint a single auth without ever declaring a round).
-        let round_open = decode_round_open_evidence(signed_round_open, &ed_pk, auth.round_id)?;
-        let _ = round_open; // keep the typed value for future round-id chaining
+        verify_round_open_evidence(signed_round_open, &ed_pk, auth.round_id)?;
 
         // Step 4: authenticate the Site root countersignature on the
         // authorization. Per ADMISSION.md §8.4 line 429 this is the
@@ -155,7 +117,7 @@ impl Verifier {
             .map_err(VerifierError::DisasterSiteRootSigFailed)?;
 
         // Step 5: temporal window.
-        if now_ms < auth.target.valid_from || now_ms > auth.target.valid_until {
+        if now_ms < auth.target.valid_from || now_ms >= auth.target.valid_until {
             return Err(VerifierError::DisasterAuthOutOfWindow {
                 now: now_ms,
                 valid_from: auth.target.valid_from,
@@ -166,14 +128,6 @@ impl Verifier {
         // Step 6: officer quorum, against the now-authenticated set.
         verify_officer_quorum(auth, &officer_set, now_ms)
             .map_err(VerifierError::DisasterQuorumFailed)?;
-
-        // All checks passed. Flip the STH cache into Disaster Mode so
-        // the 30-day staleness window applies to non-disaster
-        // credentials. One-way: recovery is a Phase 1C operator
-        // concern (ADR-0022 §4). This is the ONLY caller of the
-        // crate-internal helper; library consumers cannot drive the
-        // flip without producing a fully verified disaster credential.
-        self.flip_disaster_mode_after_verified_issuance();
 
         Ok(VerifiedDisasterClaim {
             subject_pubkey_thumbprint: auth.target.subject_pubkey_thumbprint,
@@ -188,11 +142,11 @@ impl Verifier {
 /// Surfaces a single discriminator,
 /// [`VerifierError::DisasterRoundOpenInvalid`], so operators see one
 /// signal regardless of which sub-check failed.
-fn decode_round_open_evidence(
+fn verify_round_open_evidence(
     envelope: &Ed25519Envelope,
     site_root_ed25519_pk: &ed25519_dalek::VerifyingKey,
     expected_round_id: [u8; 8],
-) -> Result<DisasterLogEntry, VerifierError> {
+) -> Result<(), VerifierError> {
     // Use the strict RFC COSE signing/verification API with the operation-selected
     // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     let entry = DisasterLogEntry::decode_from_envelope(envelope).map_err(|_| {
@@ -219,5 +173,5 @@ fn decode_round_open_evidence(
             reason: "round_open round_id does not match the authorization",
         });
     }
-    Ok(entry)
+    Ok(())
 }

@@ -43,7 +43,7 @@ function freshState() {
     quorumGot: 0,
     quorumReq: 2,
     credsIssued: 0,
-    disasterMode: false,
+    credentialVerified: false,
     auditLive: true,
     site: '—',
   };
@@ -118,7 +118,7 @@ function applyEvent(ev) {
       state.credsIssued += 1;
       break;
     case 'verifier.accepted':
-      state.disasterMode = true;
+      state.credentialVerified = true;
       break;
     case 'round.close':
       state.roundOpen = false;
@@ -131,8 +131,6 @@ function applyEvent(ev) {
       state.auditLive = true;
       break;
     case 'operations.restored':
-      // STH cache flag stays set; this event is the "audit-trail
-      // restored" marker.
       break;
   }
   logEvent(ev);
@@ -147,17 +145,16 @@ function refreshUi() {
   CARD_QUORUM.querySelector('.value').textContent =
     `${state.quorumGot} / ${state.quorumReq}`;
   CARD_CREDS.querySelector('.value').textContent = String(state.credsIssued);
-  CARD_DM.querySelector('.value').textContent = state.disasterMode ? 'TRUE' : 'false';
-  CARD_DM.classList.toggle('flag-on',  state.disasterMode);
-  CARD_DM.classList.toggle('flag-off', !state.disasterMode);
+  CARD_DM.querySelector('.value').textContent = state.credentialVerified ? 'TRUE' : 'false';
+  CARD_DM.classList.toggle('flag-on',  state.credentialVerified);
+  CARD_DM.classList.toggle('flag-off', !state.credentialVerified);
   CARD_AUDIT.querySelector('.value').textContent = state.auditLive ? 'live' : 'STALE (partition)';
   CARD_AUDIT.classList.toggle('flag-on',  !state.auditLive);
   CARD_AUDIT.classList.toggle('flag-off', state.auditLive);
   SITE_DID.textContent = state.site;
 
   const banner =
-    state.disasterMode ? ['DISASTER MODE ACTIVE',          'disaster']
-    : state.roundOpen  ? ['DISASTER ROUND OPEN',           'round-open']
+    state.roundOpen  ? ['DISASTER ROUND OPEN',           'round-open']
     : state.partitioned ? ['REKOR MIRROR PARTITIONED',     'partition']
     : (state.credsIssued > 0 && state.auditLive) ? ['AUDIT TRAIL RESTORED', 'recovering']
     : ['NORMAL OPERATIONS', ''];
