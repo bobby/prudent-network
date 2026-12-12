@@ -22,6 +22,7 @@ Admission and session polling read the same committed local records.
 Each selected record is authenticated and bound to the exact configured
 issuer, URL and bucket before use. Its original signed interval must
 cover the current decision. The polling path can enforce confirmed withdrawals from current local buckets.
+ADR-0127 extends that withdrawal path to retained revocation evidence.
 Missing, invalid, or expired records deny new admission for the affected
 bucket. An empty history can boot so the worker can populate it.
 A restart during an outage can use current retained state.

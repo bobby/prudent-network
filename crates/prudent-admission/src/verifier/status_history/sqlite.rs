@@ -306,13 +306,13 @@ impl Store {
         Ok(KnownStatusCeiling::new(deadline))
     }
 
-    #[cfg(not(madsim))]
-    pub(super) fn read_current(
+    pub(super) fn with_selected<T>(
         &mut self,
         query: &KnownStatusRef,
         now: u64,
         pins: &HashMap<DidUri, VerifyingKey>,
-    ) -> Result<StatusListBucket, StatusError> {
+        use_observation: impl FnOnce(&Observation) -> Result<T, StatusError>,
+    ) -> Result<T, StatusError> {
         if self.poisoned {
             return Err(StatusError::HistoryUnavailable);
         }
@@ -331,10 +331,10 @@ impl Store {
         if now < meta.time_floor {
             return Err(StatusError::Rollback(StatusRollback::ObservationTime));
         }
-        let bucket =
-            selected_observation(&tx, &key, query, meta, pins)?.current_bucket(query, now)?;
+        let observation = selected_observation(&tx, &key, query, meta, pins)?;
+        let result = use_observation(&observation)?;
         tx.commit()?;
-        Ok(bucket)
+        Ok(result)
     }
 
     pub(super) fn initialize(path: &Path, id: StatusHistoryId) -> Result<(), StatusError> {
