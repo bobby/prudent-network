@@ -550,7 +550,9 @@ expected issuer and verifying the delivery signature, it atomically records
 the pair `(issuer_did, offer_id)` and returns the embedded credential for
 normal admission verification. The store permits only one successful
 redemption for that pair. Receivers that require this guarantee across
-processes or restart share a durable store with atomic claims. See ADR-0139.
+processes or restart share a durable store with atomic claims. On a single
+host, the SDK's SQLite replay cache can supply that store under the
+`durable-status` feature. See ADR-0139 and ADR-0140.
 
 The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
 

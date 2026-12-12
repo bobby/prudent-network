@@ -39,16 +39,22 @@
 //! A receiver checks the signed expiry and atomically records the
 //! authenticated issuer DID and offer ID. A shared store allows one
 //! successful redemption for that pair. Use a durable store when the
-//! guarantee must survive restarts or cover multiple workers.
+//! guarantee must survive restarts or cover multiple workers. The
+//! `durable-status` feature provides `SqliteReplayCache` for receivers
+//! sharing a protected database on one host (ADR-0140).
 
 pub mod error;
 pub mod issuer;
 pub mod qr;
+#[cfg(feature = "durable-status")]
+mod sqlite;
 pub mod validator;
 
 pub use error::OfferError;
 pub use issuer::build_offer;
 pub use qr::{decode_qr, encode_qr};
+#[cfg(feature = "durable-status")]
+pub use sqlite::{SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS};
 pub use validator::{
     validate_offer, InMemoryReplayCache, ReplayCache, ReplayCacheError, ValidatedOffer,
     MAX_REDEEMED_OFFERS,
