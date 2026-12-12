@@ -102,9 +102,22 @@ full thumbprint and an absolute path to `[credential_presentations]`.
 
 The file contains a canonical `VcPresentation` body with the configured
 signed member credential, its detached receipt, the ordered trust path
-and any applicable Federation Group bundles. Prepare the file using
-`prudent_mesh::trust::VcPresentation::encode` with logged bundles issued
-for the intended recipient. A listed recipient without an override
+and any applicable Federation Group bundles. Assemble it from previously
+issued logged bundles:
+
+```bash
+prudent-meshd build-credential-presentation \
+  --member /etc/prudent/member.cbor \
+  --chain /etc/prudent/federation/link-1.cbor \
+  --chain /etc/prudent/federation/link-2.cbor \
+  --group /etc/prudent/federation/group.cbor \
+  --out /etc/prudent/federation/peer.cbor
+```
+
+Supply `--chain` in anchor-to-issuer order and omit optional evidence
+that the recipient does not require. The command validates structure and
+writes a new mode-0600 file. It refuses to overwrite an existing output.
+A listed recipient without an override
 receives the local member bundle alone. The daemon checks the files at
 startup. Each file is limited to 512 KiB and the full table to 16 MiB
 of retained presentation data.

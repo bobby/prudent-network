@@ -304,6 +304,12 @@ pub enum DaemonError {
     #[error("member VC envelope encode for vc_negotiate presentation: {0}")]
     MemberVcEncode(prudent_core::transparency::BundleError),
     #[cfg(feature = "admission-trust")]
+    #[error("could not create credential presentation {path}: {source}")]
+    CredentialPresentationOutput {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[cfg(feature = "admission-trust")]
     #[error("credential presentation {path}: {source}")]
     CredentialPresentationLoad {
         path: PathBuf,
