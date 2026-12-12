@@ -112,11 +112,7 @@ pub(crate) fn build_vc(
     )
 }
 
-pub(crate) fn build_verifier(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    revoked_indices: &[u32],
-) -> Arc<Verifier> {
+pub(crate) fn checkpoint_cache(checkpoint: &CheckpointRef) -> Arc<MemorySTHCache> {
     let sth_cache = Arc::new(MemorySTHCache::new());
     sth_cache
         .advance(
@@ -130,7 +126,15 @@ pub(crate) fn build_verifier(
             },
         )
         .expect("STH advance ok");
+    sth_cache
+}
 
+pub(crate) fn build_verifier(
+    issuer: &Party,
+    checkpoint: &CheckpointRef,
+    revoked_indices: &[u32],
+) -> Arc<Verifier> {
+    let sth_cache = checkpoint_cache(checkpoint);
     let status = Arc::new(InMemoryStatusProvider::new());
     status.insert(BUCKET_URL.to_string(), make_bucket(issuer, revoked_indices));
 

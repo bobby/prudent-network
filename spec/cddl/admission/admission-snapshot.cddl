@@ -1,78 +1,22 @@
-;;; AdmissionSnapshot — on-disk seeded provisioning for a functional
-;;; admission verifier (M4.1; ADR-0080).
+;;; Operator-provisioned local status source for native admission (ADR-0121).
+;;; The full log ID binds the snapshot to a separately pinned durable
+;;; checkpoint history. Checkpoint notes and observations are stored there.
+;;; The daemon verifies each signed status bucket against the configured Site
+;;; key and its durable status history before using it.
 ;;;
-;;; A node-LOCAL operator artifact — NOT an inter-node wire type. It is
-;;; never exchanged between peers; it is the seeded "cold-start / partition
-;;; floor" that lets `prudent-meshd`'s own `build_trust_mode` construct a
-;;; verifier that actually ADMITS legitimately-issued members, replacing
-;;; the fail-closed stub (empty status provider + empty STH cache + all-zero
-;;; LogId). Because it never crosses the network, it is out of scope for the
-;;; two-implementation byte-equality gate (same class as
-;;; `admission/site-root-pubkey.cddl` and the bootstrap list): the Go second
-;;; implementation never needs to read another node's snapshot.
-;;;
-;;; Operators install this file out-of-band (scp, ansible, pre-flash) at
-;;; `cfg.admission_snapshot_path`. `prudent-meshd` reads it at startup and:
-;;;   1. decodes + L7-caps it here,
-;;;   2. verifies every embedded status-bucket `Ed25519Envelope` against the
-;;;      trusted Site root key (the same L25 domain-separated
-;;;      `status_list_bucket_signing_input` path the verifier uses at admit
-;;;      time — fatal-on-boot if a bucket is tampered / foreign-signed),
-;;;   3. seeds the STH cache from `sth` (NOMINAL 24h staleness window — no
-;;;      disaster flip), keyed by `log_id`,
-;;;   4. builds `Verifier::new(trusted_roots, SignedStatusProvider,
-;;;      MemorySTHCache, LogId(log_id))`.
-;;;
-;;; The seeded snapshot is the disaster-tolerant FLOOR; the online freshness
-;;; layer (periodic refresh of `sth` + the revoked-set) is the
-;;; `RevocationPoller` (M4.2). A seeded STH older than the nominal window
-;;; fails-closed by design until the poller refreshes it.
-;;;
-;;; dCBOR deterministic encoding (PROTOCOLS §2). Explicit `ByteString` at
-;;; every byte-string field (L3). Map keys emitted lexicographically by
-;;; `dcbor::Map::to_cbor_data()`, so insertion order in `encode()` does not
-;;; affect the wire bytes.
-;;;
-;;; Trust model. The `log_id` and `sth` are trusted as local seed artifacts
-;;; (same trust class as `site-root.cbor`: filesystem permissions + the
-;;; out-of-band install channel). Real Rekor checkpoint-SIGNATURE
-;;; verification against a `did:web`-discovered `RekorV2` log arrives with
-;;; M4.4; the status BUCKETS, by contrast, ARE cryptographically verified
-;;; here against the Site root (defense-in-depth over local-disk trust).
-;;;
-;;; L7 caps (enforced at decode):
-;;;   whole file:        <= 8 MiB  (MAX_ADMISSION_SNAPSHOT_BYTES)
-;;;   buckets list:      <= 64     (MAX_SNAPSHOT_BUCKETS)
-;;;   bucket url:        <= 512    (MAX_SNAPSHOT_BUCKET_URL_LEN)
-;;;   bucket envelope:   <= 96 KiB (MAX_BUCKET_ENVELOPE_BYTES)
-;;;
-;;; Forward compat: `v` is a hard version pin — `decode` rejects any value
-;;; other than 1. The `type` discriminator is decode-confusion
-;;; defense-in-depth (rejected via WrongType), NEVER a security boundary.
+;;; dCBOR deterministic profile. The encoded file is capped at 8 MiB.
+;;; This local format is not exchanged between peers.
 
 AdmissionSnapshot = {
-    "v"           => uint,                     ; format version (= 1)
-    "type"        => "admission_snapshot",     ; decode-confusion discriminator
-    "captured_at" => uint,                     ; epoch ms the snapshot was captured
-    "log_id"      => bytes .size 32,           ; SHA-256 of the pinned Rekor log pubkey
-    "buckets"     => [* BucketEntry],          ; <= MAX_SNAPSHOT_BUCKETS
-    ? "sth"       => SthEntry,                 ; seeded Rekor STH (optional)
+    "v"           => 1,
+    "type"        => "admission_snapshot",
+    "captured_at" => uint,                      ; epoch milliseconds
+    "log_id"      => bytes .size 32,            ; full C2SP checkpoint key ID
+    "buckets"     => [0*64 BucketEntry],
 }
 
-; One seeded status-list bucket. `url` MUST match the `status_list_ref.url`
-; carried in the member VCs this node admits. `envelope` is the COSE_Sign1
-; `Ed25519Envelope` wrapping the bucket payload, signed by the Site root
-; over `status_list_bucket_signing_input(payload)`.
+; The URL identifies the same status-list bucket as the credential reference.
 BucketEntry = {
-    "url"      => tstr,                        ; .size (1..512)
-    "envelope" => bytes,                       ; COSE_Sign1 Ed25519Envelope; <= 96 KiB
-}
-
-; Seeded Rekor Signed Tree Head. `root_hash` + `tree_size` must match the
-; `sth_ref` inside each admitted VC's `transparency_proof`. `observed_at`
-; drives the NOMINAL 24h staleness window (converted to seconds internally).
-SthEntry = {
-    "tree_size"   => uint,
-    "root_hash"   => bytes .size 32,
-    "observed_at" => uint,                     ; epoch ms the STH was fetched
+    "url"      => tstr .size (1..512),
+    "envelope" => bytes .size (1..98304),       ; signed status-list bucket
 }
