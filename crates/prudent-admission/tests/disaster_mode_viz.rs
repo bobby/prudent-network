@@ -15,7 +15,7 @@
 //!   5500 ms: site root opens disaster round
 //!   6000-6500 ms: officer signatures arrive (2-of-3 quorum)
 //!   7000 ms: site issues degraded credential
-//!   8000 ms: verifier accepts; STH cache flips disaster_mode = true
+//!   8000 ms: verifier accepts the local credential
 //!   10000 ms: round closed
 //!   12000 ms: rekor mirror reachable; batch built + submitted
 //!   13000 ms: audit trail restored
@@ -268,7 +268,7 @@ fn disaster_mode_end_to_end_viz() {
         }),
     );
 
-    // ----- Phase 6 — verifier accepts; disaster_mode flips -------------
+    // ----- Phase 6 — verifier accepts the local credential -------------
     let trusted_root = TrustedRoot {
         site: site_did.clone(),
         root_pubkeys: (&site_ks).into(),
@@ -312,8 +312,8 @@ fn disaster_mode_end_to_end_viz() {
         auth.target.subject_pubkey_thumbprint
     );
     assert!(
-        cache.cache_stats().disaster_mode,
-        "verifier acceptance must flip cache into disaster mode"
+        !cache.cache_stats().disaster_mode,
+        "checkpoint policy remains nominal"
     );
     emit_custom(
         &sink,
@@ -322,7 +322,7 @@ fn disaster_mode_end_to_end_viz() {
         json!({
             "subject_thumb": hex32(&claim.subject_pubkey_thumbprint),
             "issuer": claim.issuer.as_str(),
-            "disaster_mode": true,
+            "checkpoint_policy": "nominal",
         }),
     );
 
@@ -392,20 +392,14 @@ fn disaster_mode_end_to_end_viz() {
     );
 
     // ----- Phase 9 — operations restored -------------------------------
-    // The STH cache disaster_mode flag stays true until the disaster
-    // credentials issued during this round age out (≤30d per
-    // ADMISSION §8.5). What's restored is the *audit trail*, not the
-    // cache flag. Make this explicit in the timeline so the viewer
-    // doesn't suggest a non-existent "flip back" mechanism.
     emit_custom(
         &sink,
         14000,
         "operations.restored",
         json!({
             "audit_trail_restored": true,
-            "disaster_mode_active": cache.cache_stats().disaster_mode,
+            "checkpoint_policy": "nominal",
             "disaster_creds_expire_within_days": 30,
-            "note": "disaster_mode flag clears when issued creds age out (≤30 days)",
         }),
     );
 
@@ -413,12 +407,7 @@ fn disaster_mode_end_to_end_viz() {
     let bytes = std::fs::metadata(&out_path)
         .expect("artifact must exist after flush")
         .len();
-    eprintln!(
-        "[viz] wrote {} ({} bytes); disaster_mode flag = {}",
-        out_path.display(),
-        bytes,
-        cache.cache_stats().disaster_mode,
-    );
+    eprintln!("[viz] wrote {} ({} bytes)", out_path.display(), bytes);
     assert!(
         bytes > 1024,
         "expected JSONL artifact > 1KB (got {bytes}); something is wrong with emit"

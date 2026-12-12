@@ -5,6 +5,9 @@
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0021 (`prudent_core::disaster` wire types + `verify_officer_quorum` + `verify_log_chain` primitives — Phase 1B.4), ADR-0019 (OID4VCI issuer — Phase 1B.2; walt.id is the interop gate for that flow), ADR-0015 (Rekor v2 client — `STHCache::set_disaster_mode` toggle this batch flips automatically), ADR-0016 (verifier state machine the disaster path extends); ADMISSION.md §8.4, §8.5; lessons **L11** (discriminated errors), **L18** (madsim determinism on randomness)
 
+The verifier-wide checkpoint side effect was superseded by
+[ADR-0147](ADR-0147-isolate-disaster-verification.md).
+
 ## Context
 
 Phase 1B.4 (ADR-0021) shipped the pure-core disaster wire types and the two verification primitives (`verify_officer_quorum`, `verify_log_chain`). Phase 1B.5 — the Phase 1B close-out — adds the admission-layer runtime around them:

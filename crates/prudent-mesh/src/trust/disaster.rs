@@ -151,8 +151,8 @@ pub struct CachedRekorSth {
 ///
 /// Carries pre-fetched status-list buckets and a Rekor STH captured
 /// before the transparency log went unreachable. The verifier accepts
-/// VCs whose revocation check falls within the snapshot window (≤ 30 days
-/// per `ADMISSION.md §14`).
+/// VCs within the snapshot window and each consumed authority deadline
+/// (ADMISSION §8 and ADR-0147).
 #[derive(Clone, Debug)]
 pub struct CachedSnapshot {
     /// Unix milliseconds when this snapshot was captured. The verifier
@@ -161,9 +161,8 @@ pub struct CachedSnapshot {
     /// Status-list buckets cached from the issuer's status provider.
     /// Capped at [`MAX_CACHED_STATUS_BUCKETS`] (L7).
     pub status_buckets: Vec<CachedStatusBucket>,
-    /// Rekor STH cached at snapshot time. `None` if no STH was available
-    /// (acceptance falls back to operator-bypassed Rekor check, which the
-    /// `MemorySTHCache` in disaster mode permits for VCs without proofs).
+    /// Rekor STH cached at snapshot time. Without one, verification that
+    /// requires an inclusion receipt reports missing checkpoint evidence.
     pub rekor_sth: Option<CachedRekorSth>,
 }
 
@@ -187,9 +186,8 @@ impl CachedSnapshot {
     ///
     /// The returned verifier is pre-configured with:
     /// - An [`InMemoryStatusProvider`] seeded from `status_buckets`.
-    /// - A [`MemorySTHCache`] seeded from `rekor_sth` and flipped to
-    ///   `disaster_mode = true` (extends 24-hour staleness ceiling to 30
-    ///   days per `ADMISSION.md §14`).
+    /// - A separate [`MemorySTHCache`] seeded from `rekor_sth` with a fixed
+    ///   snapshot freshness ceiling (ADR-0147).
     /// - The supplied `trusted_roots` and `log_id`.
     ///
     /// Returns [`DisasterModeError::TooManyCachedBuckets`] when the
@@ -217,7 +215,7 @@ impl CachedSnapshot {
             status.insert(b.url.clone(), b.bucket.clone());
         }
 
-        let sth_cache = Arc::new(MemorySTHCache::new());
+        let sth_cache = Arc::new(MemorySTHCache::for_disaster_snapshot());
         if let Some(sth) = &self.rekor_sth {
             // `advance` can only fail on a non-monotonic / same-size-root
             // conflict against a pre-existing entry. The cache was just
@@ -236,9 +234,6 @@ impl CachedSnapshot {
                 )
                 .expect("freshly-constructed MemorySTHCache cannot reject first advance");
         }
-        // Flip into disaster mode so the 30-day staleness window applies.
-        sth_cache.set_disaster_mode(true);
-
         Ok(Arc::new(Verifier::new(
             trusted_roots,
             status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,

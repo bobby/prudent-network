@@ -289,8 +289,12 @@ In the process-local cache, a checkpoint with unchanged size and root retains
 its original observation time and deadline (ADR-0119). A forward advance
 requires a nonregressing observation time. Online fetch records the
 observation after receiving the bounded response from the configured HTTPS
-origin. A cached checkpoint expires after 24 hours; authorized Disaster Mode extends
-that window to 30 days. The cache exports the actual consumed checkpoint's
+origin. The normal and durable checkpoint histories use a 24-hour freshness
+window. The programmatically selected mesh snapshot verifier constructs a
+separate cache with its own 30-day ceiling. Verification of an individual
+disaster authorization leaves both profiles unchanged. See
+[ADR-0147](decisions/ADR-0147-isolate-disaster-verification.md). The cache
+exports the actual consumed checkpoint's
 half-open freshness deadline. Future observations and overflowing deadlines
 fail closed (ADR-0103); an unsigned observation field is not a time attestation.
 Use the verifier's configured local observation source, never a presenter's

@@ -1,12 +1,6 @@
 //! Durable floor for one independently pinned transparency log.
 
-use std::{
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
-};
+use std::{path::Path, sync::Mutex};
 
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::transparency::CheckpointRef;
@@ -15,7 +9,7 @@ use sigstore_merkle::verify_consistency_proof;
 use sigstore_types::Sha256Hash;
 
 use super::{
-    cache::{checkpoint_window, observation_advances, DISASTER_TTL_SECS, NOMINAL_TTL_SECS},
+    cache::{checkpoint_window, observation_advances, NOMINAL_TTL_SECS},
     proof::{check_checkpoint_matches, MAX_CHECKPOINT_BYTES},
     verify_signed_checkpoint, CacheStats, LogId, PinnedContentLog, ProofError, RekorError,
     STHCache, STHError, STHLookup, SignedCheckpoint,
@@ -67,7 +61,6 @@ struct Store {
 pub struct CheckpointHistory {
     pin: PinnedContentLog,
     store: Mutex<Store>,
-    disaster_mode: AtomicBool,
 }
 
 impl CheckpointHistory {
@@ -126,7 +119,6 @@ impl CheckpointHistory {
                 connection,
                 poisoned: false,
             }),
-            disaster_mode: AtomicBool::new(false),
         })
     }
 
@@ -144,15 +136,11 @@ impl CheckpointHistory {
     }
 
     pub fn lookup(&self, now_secs: u64) -> Result<STHLookup, CheckpointHistoryError> {
-        Ok(checkpoint_window(self.current()?, now_secs, self.ttl()))
-    }
-
-    fn ttl(&self) -> u64 {
-        if self.disaster_mode.load(Ordering::Relaxed) {
-            DISASTER_TTL_SECS
-        } else {
-            NOMINAL_TTL_SECS
-        }
+        Ok(checkpoint_window(
+            self.current()?,
+            now_secs,
+            NOMINAL_TTL_SECS,
+        ))
     }
 
     fn read_receipt(
@@ -170,7 +158,8 @@ impl CheckpointHistory {
         // The signed head and links must come from the same SQLite snapshot.
         let tx = store.connection.unchecked_transaction()?;
         let head = read(&tx, &self.pin)?;
-        let (head, deadline) = checkpoint_window(head, now_secs, self.ttl()).require_fresh()?;
+        let (head, deadline) =
+            checkpoint_window(head, now_secs, NOMINAL_TTL_SECS).require_fresh()?;
         let mut proven = reference(&head);
         if requested.tree_size < proven.tree_size {
             proven = verify_ancestry(&tx, proven, requested.tree_size)?;
@@ -278,12 +267,8 @@ impl STHCache for CheckpointHistory {
     fn cache_stats(&self) -> CacheStats {
         CacheStats {
             entries: usize::from(self.current().is_ok()),
-            disaster_mode: self.disaster_mode.load(Ordering::Relaxed),
+            disaster_mode: false,
         }
-    }
-
-    fn set_disaster_mode(&self, on: bool) {
-        self.disaster_mode.store(on, Ordering::Relaxed);
     }
 }
 

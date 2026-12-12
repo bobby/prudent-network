@@ -59,6 +59,7 @@ Sections (omit if N/A):
 | [0144](ADR-0144-rac-member-signing-input.md) | Sign the literal RAC member proof input | Accepted | 2026-12-11 |
 | [0145](ADR-0145-retire-unused-aem-failure-message.md) | Retire the unused PinSketch failure wire message | Accepted | 2026-12-11 |
 | [0146](ADR-0146-consumer-crypto-profiles.md) | Define cryptographic claims and pilot profile selection | Proposed | 2026-12-11 |
+| [0147](ADR-0147-isolate-disaster-verification.md) | Keep checkpoint freshness independent of disaster verification | Accepted | 2026-12-11 |
 | [0139](ADR-0139-offline-offer-redemption.md) | Redeem offline offers atomically within issuer scope | Accepted | 2026-12-11 |
 | [0138](ADR-0138-group-bound-l2-controls.md) | Bind L2 control signatures to the configured group | Accepted | 2026-12-11 |
 | [0137](ADR-0137-network-bound-routing.md) | Bind routing control signatures to the configured network | Accepted | 2026-12-11 |
