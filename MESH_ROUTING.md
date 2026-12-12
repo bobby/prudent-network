@@ -504,11 +504,12 @@ TLS-authenticated device thumbprints (ADR-0133). It checks the set before
 opening or responding on the credential stream. Recipients are eligible
 to see the presentation before the subsequent mutual admission decision.
 
-An eligible recipient sees the presented credential's Site, path and Group
-identifiers even if it later fails admission. The stock daemon provisions
-one within-Site presentation. SDK consumers select the per-connection
-presentation and enforce their own recipient policy. Recipient-specific
-federation provisioning and public bootstrap disclosure remain #61 work.
+An eligible recipient sees the selected credential evidence even if
+it later fails admission. The stock daemon can provision an exact
+presentation per listed device (ADR-0134). A device without an override
+receives the member bundle with empty path and Group arrays. SDK callers
+select the per-connection presentation and enforce their recipient policy.
+Public bootstrap disclosure and distribution remain #61 work.
 
 **There is no built-in CA in this protocol.** Admission control is the admission layer's concern. Sites that want admission deploy the admission layer; sites that don't, use TOFU.
 

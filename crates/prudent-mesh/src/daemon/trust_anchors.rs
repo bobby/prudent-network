@@ -29,6 +29,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "admission-trust")]
+use std::collections::HashMap;
+
+#[cfg(feature = "admission-trust")]
+use crate::trust::VcPresentation;
+#[cfg(feature = "admission-trust")]
+use prudent_core::identity::PubkeyThumbprint;
+
 use prudent_core::credentials::MAX_PRESENTED_CREDENTIAL_BYTES;
 use prudent_core::transparency::{BundleError, LoggedEnvelope44};
 
@@ -131,6 +139,107 @@ pub fn load_member_vcs(paths: &[PathBuf]) -> Result<Vec<LoggedEnvelope44>, Daemo
 /// loaded copies.
 pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
     load_member_vc(path).map(|_| ())
+}
+
+/// Load-time errors for locally provisioned recipient evidence.
+#[cfg(feature = "admission-trust")]
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialPresentationError {
+    #[error("read presentation: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("presentation exceeds the per-file or aggregate byte limit")]
+    TooLarge,
+    #[error(transparent)]
+    Codec(#[from] crate::trust::TrustError),
+    #[error(transparent)]
+    Envelope(#[from] BundleError),
+    #[error(transparent)]
+    Claim(#[from] prudent_core::credentials::CredentialError),
+    #[error("presentation uses a different signed member credential")]
+    MemberMismatch,
+    #[error("presentation trust path is discontinuous or does not end at the member issuer")]
+    PathMismatch,
+    #[error("the presentation mixes receipts from different logs")]
+    LogMismatch,
+}
+
+#[cfg(feature = "admission-trust")]
+pub(super) fn load_recipient_presentations(
+    paths: &HashMap<PubkeyThumbprint, PathBuf>,
+    member: &LoggedEnvelope44,
+) -> Result<HashMap<PubkeyThumbprint, VcPresentation>, DaemonError> {
+    use crate::trust::vc_present::MAX_VC_PRESENTATION_BYTES;
+
+    // The TOML decoder bounds the entry count. This separate cap limits
+    // the retained bytes across provisioned presentations.
+    const MAX_RECIPIENT_PRESENTATION_BYTES: usize = 16 * 1024 * 1024;
+    let mut remaining = MAX_RECIPIENT_PRESENTATION_BYTES;
+    let mut presentations = HashMap::with_capacity(paths.len());
+    if paths.is_empty() {
+        return Ok(presentations);
+    }
+    let signed_member = member
+        .envelope
+        .encode()
+        .map_err(|error| DaemonError::MemberVcEncode(error.into()))?;
+    for (&recipient, path) in paths {
+        let limit = remaining.min(MAX_VC_PRESENTATION_BYTES);
+        let (presentation, size) = load_recipient_presentation(path, limit, &signed_member)
+            .map_err(|source| DaemonError::CredentialPresentationLoad {
+                path: path.clone(),
+                source,
+            })?;
+        remaining -= size;
+        presentations.insert(recipient, presentation);
+    }
+    Ok(presentations)
+}
+
+#[cfg(feature = "admission-trust")]
+fn load_recipient_presentation(
+    path: &Path,
+    limit: usize,
+    signed_member: &[u8],
+) -> Result<(VcPresentation, usize), CredentialPresentationError> {
+    use prudent_core::credentials::{FederationGroup, MemberVC, XSiteTC};
+
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(CredentialPresentationError::TooLarge);
+    }
+    let presentation = VcPresentation::decode(&bytes)?;
+    let member = LoggedEnvelope44::decode(&presentation.vc_cbor)?;
+    if member.envelope.encode().map_err(BundleError::from)? != signed_member {
+        return Err(CredentialPresentationError::MemberMismatch);
+    }
+    let claim = MemberVC::decode_from_envelope(&member.envelope)?;
+    let log_id = member.receipt.inclusion.log_id;
+    let mut previous_subject = None;
+    for entry in &presentation.chain_cbor {
+        let link = LoggedEnvelope44::decode(entry)?;
+        if link.receipt.inclusion.log_id != log_id {
+            return Err(CredentialPresentationError::LogMismatch);
+        }
+        let tc = XSiteTC::decode_from_envelope(&link.envelope)?;
+        if previous_subject.is_some_and(|subject| subject != tc.issuer) {
+            return Err(CredentialPresentationError::PathMismatch);
+        }
+        previous_subject = Some(tc.subject);
+    }
+    if previous_subject.is_some_and(|subject| subject != claim.issuer) {
+        return Err(CredentialPresentationError::PathMismatch);
+    }
+    for entry in &presentation.federation_groups_cbor {
+        let group = LoggedEnvelope44::decode(entry)?;
+        if group.receipt.inclusion.log_id != log_id {
+            return Err(CredentialPresentationError::LogMismatch);
+        }
+        FederationGroup::decode_from_envelope(&group.envelope)?;
+    }
+    Ok((presentation, bytes.len()))
 }
 
 // ---- Admission Verifier construction (3-D.3c.1) --------------------------
@@ -424,6 +533,40 @@ mod tests {
         );
         std::fs::write(&path, sr.encode()).expect("write site-root");
         path
+    }
+
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn recipient_file_loads_only_the_configured_member_and_ordered_evidence() {
+        let fixture = include_bytes!(
+            "../../../../spec/vectors/admission-carriers/positive/vc-presentation-multihop.cbor"
+        );
+        let mut presentation = VcPresentation::decode(fixture).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("recipient.cbor");
+        std::fs::write(&path, fixture).unwrap();
+        let member = LoggedEnvelope44::decode(&presentation.vc_cbor).unwrap();
+        let signed_member = member.envelope.encode().unwrap();
+
+        let (loaded, _) =
+            load_recipient_presentation(&path, fixture.len(), &signed_member).unwrap();
+        assert_eq!(loaded.encode().unwrap(), fixture);
+        assert!(matches!(
+            load_recipient_presentation(&path, fixture.len() - 1, &signed_member),
+            Err(CredentialPresentationError::TooLarge)
+        ));
+        assert!(matches!(
+            load_recipient_presentation(&path, fixture.len(), &[0]),
+            Err(CredentialPresentationError::MemberMismatch)
+        ));
+
+        presentation.chain_cbor.swap(0, 1);
+        let wrong_order = presentation.encode().unwrap();
+        std::fs::write(&path, &wrong_order).unwrap();
+        assert!(matches!(
+            load_recipient_presentation(&path, wrong_order.len(), &signed_member),
+            Err(CredentialPresentationError::PathMismatch)
+        ));
     }
 
     #[test]
