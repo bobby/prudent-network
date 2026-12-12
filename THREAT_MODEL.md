@@ -62,6 +62,11 @@ communication service. Integration must preserve those properties end to end.
 
 ### 0.3 Data minimization and retention policy
 
+The native connection lifecycle and admission gate use aggregate counts.
+The admission result contains one decision bit. Routine connection logging
+omits device identifiers, transport addresses, claimed scopes and
+peer-supplied error text (ADR-0132).
+
 The default pilot telemetry policy is aggregate counts and bounded error reasons,
 without central per-conversation, per-packet, or per-member communication history.
 Do not log message/attachment content, access codes, tokens, access/challenge nonces, private key

@@ -489,9 +489,8 @@ The exact version-1 presentation map is `{0: 1, 1: member_bundle, 2: tc_path,
 3: federation_groups}`. All fields are mandatory. Bundles are CBOR byte strings;
 the path and Groups are arrays of at most 32 bundles each. The presentation is
 at most 512 KiB and each bundle at most 64 KiB. The exact result map is
-`{0: 1, 1: accepted, 2: diagnostic_or_false}`, at most 1 KiB; diagnostic text is
-nonempty NFC UTF-8 of at most 512 bytes. Schemas are in `spec/cddl/trust/`.
-No old unversioned map or ignored RAC field is accepted.
+`{0: 1, 1: accepted}` and occupies five bytes (ADR-0132). Failure details stay
+local. Schemas are in `spec/cddl/trust/`.
 
 Admission succeeds only when both sides accept and the member credential passes
 the admission verifier, including required scope, validity, issuer-bound status,

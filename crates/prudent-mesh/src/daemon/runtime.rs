@@ -170,7 +170,7 @@ pub struct QuicPeerLinks {
 
 #[cfg(feature = "admission-trust")]
 enum CommitGateError {
-    Time(prudent_admission::verifier::VerifierError),
+    Time,
     PolicyChanged,
 }
 
@@ -1008,19 +1008,6 @@ pub struct AdmissionContext {
     pub admitted_members: AdmittedMemberRegistry,
 }
 
-/// Render a [`prudent_core::capability::ScopeSet`] as a
-/// comma-separated list for the boot / admission log lines. Bounded
-/// by `MAX_SCOPES_PER_SET` upstream so the formatted string is
-/// itself bounded.
-#[cfg(feature = "admission-trust")]
-fn fmt_scopes(set: &prudent_core::capability::ScopeSet) -> String {
-    set.as_slice()
-        .iter()
-        .map(|s| s.as_string())
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 /// Map a [`crate::trust::TrustError`] returned by `vc_negotiate` to
 /// the per-variant counter bump per L28 /
 /// `feedback_dedicated_failure_counters.md`. Every runtime-
@@ -1033,7 +1020,7 @@ fn fmt_scopes(set: &prudent_core::capability::ScopeSet) -> String {
 fn bump_vc_negotiation_counter(metrics: &MeshMetrics, err: &crate::trust::TrustError) {
     use crate::trust::TrustError;
     match err {
-        TrustError::PeerRejected { .. } => metrics.inc_production_vc_negotiation_peer_rejected(),
+        TrustError::PeerRejected => metrics.inc_production_vc_negotiation_peer_rejected(),
         TrustError::PeerVcInvalid => metrics.inc_production_vc_negotiation_peer_vc_invalid(),
         TrustError::Stream(_) => metrics.inc_production_vc_negotiation_stream_failed(),
         TrustError::Codec(_) => metrics.inc_production_vc_negotiation_codec_failed(),
@@ -1149,8 +1136,8 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
                             // cert in the rare case where mTLS
                             // wiring drifts). Affects only this
                             // connection — keep accepting.
-                            Err(e) => {
-                                tracing::warn!(error = %e, "accept_loop: per-peer setup failed");
+                            Err(_) => {
+                                tracing::warn!("accept_loop: per-peer setup failed");
                             }
                         }
                     }
@@ -1163,11 +1150,11 @@ pub async fn accept_loop<T: crate::tun::TunDevice + 'static>(
                         );
                         return Ok(());
                     }
-                    Err(e) => {
+                    Err(_) => {
                         // Transient handshake failure. Counters
                         // already bumped inside `accept`; the loop
                         // continues.
-                        tracing::warn!(error = %e, "accept_loop: transient accept error; continuing");
+                        tracing::debug!("accept_loop: transient accept error; continuing");
                     }
                 }
             }
@@ -1214,7 +1201,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         .peer_thumbprint_and_address(peers.network_gid())
         .map_err(DaemonError::AcceptPeerIdentity)?;
 
-    let remote_addr = conn.remote_address();
     #[cfg(feature = "admission-trust")]
     let decision_mode = conn.endpoint().trust_mode();
     #[cfg(feature = "admission-trust")]
@@ -1248,25 +1234,10 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                 .await
             {
                 Ok(claim) => {
-                    tracing::info!(
-                        peer = %hex::encode(peer_thumb.0),
-                        is_initiator,
-                        issuer = %claim.issuer.as_str(),
-                        granted_scopes = claim.effective_capabilities.len(),
-                        scopes = %fmt_scopes(&claim.effective_capabilities),
-                        "vc_negotiate: admission OK"
-                    );
                     verified_admission = Some(Arc::new(claim));
                 }
                 Err(err) => {
                     bump_vc_negotiation_counter(&metrics, &err);
-                    tracing::warn!(
-                        peer = %hex::encode(peer_thumb.0),
-                        remote = %remote_addr,
-                        is_initiator,
-                        error = %err,
-                        "vc_negotiate: admission rejected; dropping connection (no register, no PeerReady)"
-                    );
                     // The peer-delivery sync point lives in
                     // `negotiate_vc_inner`: its `send.finish()` +
                     // `send.stopped().await` pair ensures the
@@ -1316,7 +1287,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                     return Err(CommitGateError::PolicyChanged);
                 }
                 if let Some(claim) = &verified_admission {
-                    claim.check_time().map_err(CommitGateError::Time)?;
+                    claim.check_time().map_err(|_| CommitGateError::Time)?;
                 }
                 Ok(())
             },
@@ -1336,9 +1307,8 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         );
         match result {
             Ok(outcome) => outcome,
-            Err(CommitGateError::Time(error)) => {
+            Err(CommitGateError::Time) => {
                 metrics.inc_production_vc_negotiation_peer_vc_invalid();
-                tracing::warn!(%error, "admission deadline rejected at connection commit");
                 conn.retire();
                 return Ok(());
             }
@@ -1394,7 +1364,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         }
     }
     metrics.inc_production_peer_connected();
-    tracing::info!(peer = %hex::encode(peer_thumb.0), remote = %remote_addr, peer_count = peers.len(), "accept_loop: peer connected");
 
     // M4.2b: hand the per-peer task a handle to the admitted-member registry
     // so it can prune this peer's MemberView on disconnect. Without this the
@@ -1490,14 +1459,10 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
             Ok(()) => {}
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 callback_metrics.inc_production_runner_mailbox_full();
-                tracing::warn!(
-                    peer = %hex::encode(callback_thumb.0),
-                    "peer_inbound_task: runner mailbox full; dropping control frame"
-                );
+                tracing::warn!("peer_inbound_task: runner mailbox full; dropping control frame");
             }
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                 tracing::warn!(
-                    peer = %hex::encode(callback_thumb.0),
                     "peer_inbound_task: runner mailbox closed; subsequent control frames will be dropped until task exits"
                 );
             }
@@ -1520,23 +1485,8 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
     #[cfg(not(feature = "admission-trust"))]
     let result = forwarding.await;
 
-    match result {
-        Ok(()) => {
-            tracing::info!(
-                peer = %hex::encode(peer_thumb.0),
-                "peer_inbound_task: peer closed connection"
-            );
-        }
-        Err(e) if conn.is_retired() => {
-            tracing::debug!(error = %e, "peer_inbound_task: retired connection ended");
-        }
-        Err(e) => {
-            tracing::warn!(
-                peer = %hex::encode(peer_thumb.0),
-                error = %e,
-                "peer_inbound_task: inbound loop exited with error"
-            );
-        }
+    if result.is_err() && !conn.is_retired() {
+        tracing::warn!("peer_inbound_task: inbound loop exited with error");
     }
 
     // Reserve before locking; re-check exact ownership after any queue wait.
@@ -1569,11 +1519,6 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
         metrics.inc_production_connection_stale_cleanup();
     }
     metrics.inc_production_peer_disconnected();
-    tracing::info!(
-        peer = %hex::encode(peer_thumb.0),
-        peer_count = peers.len(),
-        "peer_inbound_task: peer disconnected"
-    );
 }
 
 /// Translate a [`ReceivedFrame`] into a [`RoutingFrame`] suitable for
@@ -1920,7 +1865,6 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
             // warn log, so the silent-drop is operator-visible.
             metrics.inc_production_bootstrap_connect_failures();
             tracing::warn!(
-                peer = %hex::encode(expected_thumb.0),
                 "bootstrap_loop: peer has no addresses; skipping (caught by BootstrapPeer::validate at file-load time)"
             );
             continue;
@@ -1946,7 +1890,6 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                 Err(_) => {
                     metrics.inc_production_bootstrap_connect_failures();
                     tracing::warn!(
-                        peer = %hex::encode(expected_thumb.0),
                         "bootstrap_loop: semaphore closed; skipping (unreachable in normal operation)"
                     );
                     return;
@@ -1973,11 +1916,8 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                             Ok(actual_thumb) => {
                                 if actual_thumb != expected_thumb {
                                     metrics.inc_production_bootstrap_connect_failures();
-                                    tracing::warn!(
-                                        expected = %hex::encode(expected_thumb.0),
-                                        actual = %hex::encode(actual_thumb.0),
-                                        addr = %addr,
-                                        "bootstrap_loop: thumbprint mismatch — bootstrap entry's address may have been re-assigned"
+                                    tracing::debug!(
+                                        "bootstrap_loop: presented peer identity does not match configured identity"
                                     );
                                     continue;
                                 }
@@ -1986,7 +1926,7 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                                 // the accept loop uses so register +
                                 // PeerReady + inbound-task spawn are
                                 // identical for both directions.
-                                if let Err(e) = handle_accepted_connection(
+                                if handle_accepted_connection(
                                     conn,
                                     peer_links,
                                     mailbox_tx,
@@ -1999,13 +1939,10 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                                     true,
                                 )
                                 .await
+                                .is_err()
                                 {
                                     metrics.inc_production_bootstrap_connect_failures();
-                                    tracing::warn!(
-                                        peer = %hex::encode(expected_thumb.0),
-                                        error = %e,
-                                        "bootstrap_loop: post-connect setup failed"
-                                    );
+                                    tracing::warn!("bootstrap_loop: post-connect setup failed");
                                     // post-connect failure: the
                                     // permit + connection are gone;
                                     // we cannot keep trying more
@@ -2017,33 +1954,23 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
                                 // sweep is done.
                                 return;
                             }
-                            Err(e) => {
+                            Err(_) => {
                                 metrics.inc_production_bootstrap_connect_failures();
-                                tracing::warn!(
-                                    peer = %hex::encode(expected_thumb.0),
-                                    addr = %addr,
-                                    error = %e,
+                                tracing::debug!(
                                     "bootstrap_loop: peer_thumbprint extraction failed"
                                 );
                                 continue;
                             }
                         }
                     }
-                    Ok(Err(e)) => {
+                    Ok(Err(_)) => {
                         metrics.inc_production_bootstrap_connect_failures();
-                        tracing::warn!(
-                            peer = %hex::encode(expected_thumb.0),
-                            addr = %addr,
-                            error = %e,
-                            "bootstrap_loop: connect failed"
-                        );
+                        tracing::debug!("bootstrap_loop: connect failed");
                         continue;
                     }
                     Err(_elapsed) => {
                         metrics.inc_production_bootstrap_connect_failures();
-                        tracing::warn!(
-                            peer = %hex::encode(expected_thumb.0),
-                            addr = %addr,
+                        tracing::debug!(
                             timeout_secs = BOOTSTRAP_CONNECT_TIMEOUT.as_secs(),
                             "bootstrap_loop: connect timeout"
                         );
@@ -3352,7 +3279,7 @@ mod tests {
             );
         }
 
-        assert_bump_increments_only(TrustError::PeerRejected { reason: "x".into() }, |m| {
+        assert_bump_increments_only(TrustError::PeerRejected, |m| {
             assert_eq!(m.production_vc_negotiation_peer_rejected_total(), 1)
         });
         assert_bump_increments_only(TrustError::PeerVcInvalid, |m| {

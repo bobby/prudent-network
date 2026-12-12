@@ -1,11 +1,6 @@
-; ADR-0097: exact result map on the existing VC-negotiation stream.
-; Aggregate body cap: 1024 bytes. Empty diagnostic text normalizes to false.
-; Diagnostic strings do not authorize a peer; both local verification and the
-; peer's acceptance must succeed. No old unversioned map is accepted.
-
-error-text = tstr .size (1..512)
+; The final result on the VC-negotiation stream carries one decision bit.
+; Both local verification and the peer's acceptance must succeed.
 vc-result = {
   0 => 1,
-  1 => bool,
-  2 => false / error-text
+  1 => bool
 }

@@ -3152,7 +3152,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
- "unicode-normalization",
  "x25519-dalek",
  "x509-cert",
  "zeroize",

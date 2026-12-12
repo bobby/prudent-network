@@ -38,16 +38,8 @@ fn main() {
     }
     .encode()
     .unwrap();
-    let result = VcResult {
-        accepted: true,
-        error: None,
-    }
-    .encode();
-    let rejected = VcResult {
-        accepted: false,
-        error: Some("Not authorized".into()),
-    }
-    .encode();
+    let result = VcResult { accepted: true }.encode();
+    let rejected = VcResult { accepted: false }.encode();
     let bootstrap = sign_bootstrap_list(
         &fixture_inner_list(),
         &w.remote.secrets,
@@ -128,31 +120,19 @@ fn main() {
         "vc-presentation-legacy-rac",
         CBOR::from(legacy).to_cbor_data(),
     );
-    for key in [1u64, 2] {
-        write(
-            "negative",
-            &format!("vc-result-missing-{key}"),
-            replace(&result, key.into(), None),
-        );
-    }
     write(
         "negative",
-        "vc-result-empty-text",
-        replace(&result, 2u64.into(), Some((2u64.into(), CBOR::from("")))),
+        "vc-result-missing-1",
+        replace(&result, 1u64.into(), None),
     );
     write(
         "negative",
-        "vc-result-large-text",
+        "vc-result-legacy-diagnostic",
         replace(
             &result,
             2u64.into(),
-            Some((2u64.into(), CBOR::from("x".repeat(513)))),
+            Some((2u64.into(), CBOR::from("legacy diagnostic"))),
         ),
-    );
-    write(
-        "negative",
-        "vc-result-error-bool",
-        replace(&result, 2u64.into(), Some((2u64.into(), CBOR::from(true)))),
     );
     write(
         "negative",

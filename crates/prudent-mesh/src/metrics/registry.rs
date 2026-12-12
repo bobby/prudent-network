@@ -698,7 +698,7 @@ pub struct MeshMetrics {
     production_bootstrap_discovered: AtomicU64,
     /// 3-D.3c.3: post-handshake VC negotiation failed because the
     /// **remote peer** rejected our VC presentation
-    /// (`TrustError::PeerRejected { reason }`). The remote ran its
+    /// (`TrustError::PeerRejected`). The remote ran its
     /// own admission verification against our `VcPresentation` and
     /// returned `VcResult { accepted: false }`. Operator-side
     /// reasons: our credential expired, was revoked, has wrong
