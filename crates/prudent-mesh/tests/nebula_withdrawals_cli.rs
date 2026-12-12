@@ -91,7 +91,11 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     );
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/probe-nebula-receiver.py");
-    let result = Command::new("python3")
+    let simplex_dir = std::env::var_os("PRUDENT_SIMPLEX_LAB_BIN_DIR");
+    let python = std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut command = Command::new(python);
+    command
+        .args(["-B"])
         .arg(script)
         .arg("--bin-dir")
         .arg(bin_dir)
@@ -100,9 +104,11 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         .arg("--signing-fixture")
         .arg(DAEMON)
         .arg(keys)
-        .arg(pin)
-        .output()
-        .unwrap();
+        .arg(pin);
+    if let Some(dir) = &simplex_dir {
+        command.arg("--simplex-bin-dir").arg(dir);
+    }
+    let result = command.output().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -135,5 +141,25 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
                 .as_u64()
                 .unwrap()
     );
+    if simplex_dir.is_some() {
+        let simplex = &report["simplex"];
+        assert_eq!(simplex["previously_verified_contact"], true);
+        assert_eq!(simplex["pre_withdrawal_direct_text"], "delivered");
+        assert_eq!(simplex["pre_withdrawal_xftp_bytes_verified"], 131_072);
+        assert_eq!(
+            simplex["withdrawn_sends"],
+            "accepted_locally_delivery_not_observed"
+        );
+        assert_eq!(
+            simplex["retained_messages_after_withdrawal"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            simplex["retained_messages_after_restart"],
+            "delivered_both_directions"
+        );
+        assert_eq!(simplex["observation_seconds_per_phase"], 8);
+        assert_eq!(simplex["underlay_app_ports"], "denied");
+    }
     println!("{report}");
 }

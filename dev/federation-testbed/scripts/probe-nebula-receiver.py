@@ -17,6 +17,7 @@ import tempfile
 import time
 
 from lab_network import eventually, namespace, network_node, run, start, stop
+import simplex_lab
 
 VERSION = "1.12.0"
 SERVICE_PORT = 24567
@@ -25,6 +26,8 @@ INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
 PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
 PUBLISHER_PORT = 24568
+SMP_PORT = 5223
+XFTP_PORT = 5443
 PUBLISHER = """
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -110,7 +113,7 @@ def config_path(directory, node):
     return directory / f"nebula-{node}.json"
 
 
-def write_config(directory, node, node_indices):
+def write_config(directory, node, node_indices, simplex_enabled):
     config = {
         "pki": {
             "ca": str(directory / "trust.crt"),
@@ -130,6 +133,11 @@ def write_config(directory, node, node_indices):
             "inbound": [{"group": "peers", "port": SERVICE_PORT, "proto": "tcp"}],
         },
     }
+    if simplex_enabled and node == 1:
+        config["firewall"]["inbound"].extend(
+            {"group": "peers", "port": port, "proto": "tcp"}
+            for port in (SMP_PORT, XFTP_PORT)
+        )
     path = config_path(directory, node)
     if node in (1, 5):
         path.mkdir(mode=0o700)
@@ -234,7 +242,64 @@ def authority_keys(program, directory):
     return subjects, keys, (program, "withdraw", authority_directory, start_ms)
 
 
-def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
+def start_simplex(stack, directory, nodes, assets):
+    chat, smp_binary, xftp_binary = assets
+    application = directory / "simplex"
+    application.mkdir(mode=0o700)
+    simplex_lab.check_disconnected(nodes.values())
+    # The upstream relays may listen on all local addresses. Constrain
+    # incoming app traffic to the receiver's Nebula interface and loopback.
+    subprocess.run(namespace(nodes[1], "nft", "-f", "-"), input=f"""
+table inet prudent_lab {{
+    chain app_ingress {{
+        type filter hook input priority 0; policy accept;
+        iifname != {{ "lo", "nebula0" }} tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} reject
+    }}
+}}
+""", text=True, check=True, timeout=8)
+    overlay = "10.252.0.1"
+    smp = simplex_lab.relay(stack, nodes[1], smp_binary, application, "smp", overlay, SMP_PORT)
+    xftp = simplex_lab.relay(stack, nodes[1], xftp_binary, application, "xftp", overlay, XFTP_PORT)
+    for index in (2, 4):
+        route = json.loads(run(*namespace(nodes[index], "ip", "-j", "route", "get", overlay)))
+        require(route[0]["dev"] == "nebula0", "SimpleX relay is not routed through Nebula")
+        for port in (SMP_PORT, XFTP_PORT):
+            direct = subprocess.run(
+                namespace(nodes[index], sys.executable, "-c",
+                          "import socket, sys; socket.create_connection(('192.0.2.1', int(sys.argv[1])), 1).close()",
+                          str(port)), capture_output=True, timeout=3, check=False,
+            )
+            require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
+                    "SimpleX relay TCP port reachable through the underlay")
+    alice = simplex_lab.open_chat(stack, nodes[1], application, chat, "Alice", smp, xftp)
+    bob = simplex_lab.open_chat(stack, nodes[2], application, chat, "Bob", smp, xftp)
+    carol = simplex_lab.open_chat(stack, nodes[4], application, chat, "Carol", smp, xftp)
+    for client in (alice, bob, carol):
+        client.ready()
+    simplex_lab.connect_contacts(alice, bob, "Alice", "Bob")
+    simplex_lab.connect_contacts(alice, carol, "Alice", "Carol")
+    simplex_lab.exchange(alice, bob, "Bob", "synthetic-before-withdrawal-alpha")
+    simplex_lab.exchange(bob, alice, "Alice", "synthetic-before-withdrawal-beta")
+    simplex_lab.exchange(carol, alice, "Alice", "synthetic-retained-before-withdrawal")
+    transferred = simplex_lab.verify_transfer(application, alice, bob, "Bob")
+    return alice, bob, carol, transferred
+
+
+def check_simplex_withdrawal(simplex, phase):
+    alice, bob, carol, _ = simplex
+    message = f"synthetic-withdrawn-device-{phase}"
+    result = bob.command(f"@Alice {message}")
+    require(result["type"] == "newChatItems" and simplex_lab.has_message(result, message),
+            "withdrawn client's application did not accept the test message locally")
+    simplex_lab.exchange(carol, alice, "Alice", f"synthetic-admitted-device-{phase}")
+    simplex_lab.exchange(alice, carol, "Carol", f"synthetic-admitted-reply-{phase}")
+    delivered = alice.observe(
+        "newChatItems", lambda event: simplex_lab.has_message(event, message), seconds=8,
+    )
+    require(delivered is None, f"withdrawn member's SimpleX message arrived {phase}")
+
+
+def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
             "-out-key", directory / f"{ca}.key", "-duration", "1h")
@@ -310,7 +375,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
             record_manif += ("--ca", directory / "trust.crt")
             run(*inventory, *record_manif)
             recorded_commands.append(record_manif)
-        write_config(directory, index, node_indices)
+        write_config(directory, index, node_indices, simplex_assets is not None)
     require(len(set(fingerprints)) == 2, "expected distinct original and renewal fingerprints")
     run(*inventory, *recorded_commands[0])
     require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
@@ -343,6 +408,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
                     f"initial session failed at receiver {receiver}")
             sessions[receiver] = session
         session = sessions[1]
+        simplex = None
+        if simplex_assets is not None:
+            simplex = start_simplex(stack, directory, nodes, simplex_assets)
 
         marker = marker_dir / f"{removed_subject}.revoked.yaml"
         publication_dir = directory / "publications"
@@ -515,6 +583,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
         for index in (2, 3):
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
+        if simplex is not None:
+            check_simplex_withdrawal(simplex, "after-withdrawal")
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited during the probe")
 
         events = [json.loads(line) for line in receiver_log.read_text().splitlines()]
@@ -552,6 +622,20 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
                     f"receiver {receiver} lost its generation acknowledgement across restart")
             receiver_outcomes[receiver].update(new_access_after_restart="denied", retained_control="allowed")
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
+        simplex_outcome = None
+        if simplex is not None:
+            check_simplex_withdrawal(simplex, "after-restart")
+            simplex_lab.check_disconnected(nodes.values())
+            simplex_outcome = {
+                "previously_verified_contact": True,
+                "pre_withdrawal_direct_text": "delivered",
+                "pre_withdrawal_xftp_bytes_verified": simplex[3],
+                "withdrawn_sends": "accepted_locally_delivery_not_observed",
+                "retained_messages_after_withdrawal": "delivered_both_directions",
+                "retained_messages_after_restart": "delivered_both_directions",
+                "observation_seconds_per_phase": 8,
+                "underlay_app_ports": "denied",
+            }
         incomplete = directory / "incomplete-inventory.json"
         incomplete.write_text(json.dumps({**published, "generation": 4, "withdrawn_subjects_without_records": 1}))
         result = subprocess.run(apply(incomplete),
@@ -561,19 +645,28 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
                  "reload_pending": False, "withdrawn_subjects_without_records": 1},
                 "receiver did not distinguish applied denies from incomplete issuance coverage")
 
-        print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
-                          "established_session": "denied", "continued_after_reload": continued_after_reload,
-                          "last_acknowledged_generation": applied["last_acknowledged_generation"],
-                          "signed_authority": authority_fixture is not None,
-                          "signed_delivery": signing_fixture is not None,
-                          "mutual_tls_delivery": signing_fixture is not None,
-                          "atomic_publication": signing_fixture is not None,
-                          "receiver_outcomes": receiver_outcomes,
-                          "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
-                          "reload_request_to_observed_denial_ms": observed_denial_ms,
-                          "reload_to_last_tunnel_teardown_ms": round(
-                              max((timestamp - reload_at).total_seconds() for timestamp in blocked.values()) * 1000
-                          )}))
+        report = {
+            "consumer": f"Nebula {VERSION}",
+            "withdrawal": "inventory_receiver_blocklist",
+            "established_session": "denied",
+            "continued_after_reload": continued_after_reload,
+            "last_acknowledged_generation": applied["last_acknowledged_generation"],
+            "signed_authority": authority_fixture is not None,
+            "signed_delivery": signing_fixture is not None,
+            "mutual_tls_delivery": signing_fixture is not None,
+            "atomic_publication": signing_fixture is not None,
+            "receiver_outcomes": receiver_outcomes,
+            "retained_certificates": 2,
+            "new_access_after_restart": "denied",
+            "retained_control": "allowed",
+            "reload_request_to_observed_denial_ms": observed_denial_ms,
+            "reload_to_last_tunnel_teardown_ms": round(
+                max((timestamp - reload_at).total_seconds() for timestamp in blocked.values()) * 1000
+            ),
+        }
+        if simplex_outcome is not None:
+            report["simplex"] = simplex_outcome
+        print(json.dumps(report))
 
 
 def main():
@@ -582,34 +675,43 @@ def main():
     parser.add_argument("--signing-fixture", nargs=3, type=Path,
                         metavar=("PRUDENT_MESHD", "KEYS_DIR", "PUBLISHER"))
     parser.add_argument("--authority-fixture", type=Path)
+    parser.add_argument("--simplex-bin-dir", type=Path)
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.simplex_bin_dir is not None and (args.signing_fixture is None or args.authority_fixture is None):
+        parser.error("--simplex-bin-dir requires both signed lab fixtures")
     nebula, certificate = (args.bin_dir.resolve() / binary for binary in ("nebula", "nebula-cert"))
     if args.parent_netns_fd is None:
         expected = f"Version: {VERSION}"
         for binary in (nebula, certificate):
             require(run(binary, "-version") == expected, f"{binary} must be Nebula {VERSION}")
-        for name in ("ip", "unshare", "nsenter"):
+        required_tools = ("ip", "unshare", "nsenter")
+        if args.simplex_bin_dir is not None:
+            required_tools += ("nft",)
+        for name in required_tools:
             require(shutil.which(name), f"missing prerequisite: {name}")
         parent = os.open("/proc/self/ns/net", os.O_RDONLY)
         os.set_inheritable(parent, True)
-        command = ("unshare", "--user", "--map-root-user", "--net", "--", sys.executable,
+        command = ("unshare", "--user", "--map-root-user", "--net", "--", sys.executable, "-B",
                    str(Path(__file__).resolve()), "--bin-dir", str(args.bin_dir.resolve()),
                    "--parent-netns-fd", str(parent))
         if args.signing_fixture is not None:
             command += ("--signing-fixture", *(str(path.resolve(strict=True)) for path in args.signing_fixture))
         if args.authority_fixture is not None:
             command += ("--authority-fixture", str(args.authority_fixture.resolve(strict=True)))
+        if args.simplex_bin_dir is not None:
+            command += ("--simplex-bin-dir", str(args.simplex_bin_dir.resolve(strict=True)))
         os.execvp("unshare", command)
     parent_path = f"/proc/self/fd/{args.parent_netns_fd}"
     require(os.readlink(parent_path).startswith("net:[")
             and os.readlink(parent_path) != os.readlink("/proc/self/ns/net"),
             "refusing to run outside a new network namespace")
     os.close(args.parent_netns_fd)
+    simplex_assets = None if args.simplex_bin_dir is None else simplex_lab.checked_assets(args.simplex_bin_dir)
     with tempfile.TemporaryDirectory(prefix="prudent-nebula-receiver-") as temporary:
         directory = Path(temporary)
         try:
-            probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture)
+            probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture, simplex_assets)
         except Exception:
             for log in sorted(directory.glob("node-*.log")):
                 print(f"{log.name}:\n{log.read_text()[-5000:]}", file=sys.stderr)
