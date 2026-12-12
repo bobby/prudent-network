@@ -1,0 +1,165 @@
+//! A synthetic authority for the native kernel-TUN application drill.
+//! Public deterministic keys must never be used by a deployed network.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+#[path = "../../prudent-admission/tests/support/content.rs"]
+mod content_log;
+
+use std::{fs, io::Write as _, path::Path};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{write::GzEncoder, Compression};
+use prudent_admission::{
+    transparency::PinnedContentLog,
+    verifier::{AdmissionSnapshot, SnapshotBucket, ADMISSION_SNAPSHOT_VERSION},
+};
+use prudent_core::{
+    capability::ScopeSet,
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::{DidUri, MemberVC, StatusListRef},
+    identity::{derive_keyset_from_seed, write_keyset, KeySetBytes, SecretKeyBundle},
+    status_list::StatusListBucket,
+};
+use prudent_mesh::trust::SiteRootPubkey;
+
+const BUCKET_URL: &str = "https://native-fixture.example/status/0.cbor";
+const ORIGIN: &str = "native-fixture.example/log";
+const LIFETIME_MS: u64 = 3_600_000;
+
+fn publish(
+    directory: &Path,
+    issuer: &DidUri,
+    keys: &SecretKeyBundle,
+    pin: &PinnedContentLog,
+    start: u64,
+    withdrawal: Option<u64>,
+) {
+    let now = withdrawal.unwrap_or(start);
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+    gzip.write_all(&[if withdrawal.is_some() { 0x40 } else { 0 }])
+        .expect("write status bits");
+    let status = StatusListBucket {
+        bucket: 0,
+        bucket_url: BUCKET_URL.to_owned(),
+        issuer_did: issuer.clone(),
+        size: 8,
+        frozen: false,
+        issued_at: now,
+        valid_until: start + LIFETIME_MS,
+        generation: if withdrawal.is_some() { 2 } else { 1 },
+        bitstring: gzip.finish().expect("compress status bits"),
+    };
+    let envelope = Ed25519Envelope::sign(
+        status.encode_payload(),
+        CosePurpose::StatusBucket,
+        &keys.ed25519,
+    )
+    .expect("sign status")
+    .encode()
+    .expect("encode status");
+    let snapshot = AdmissionSnapshot {
+        version: ADMISSION_SNAPSHOT_VERSION,
+        log_id: pin.id().0,
+        captured_at_ms: now,
+        buckets: vec![SnapshotBucket {
+            url: BUCKET_URL.to_owned(),
+            envelope_bytes: envelope,
+        }],
+    };
+    let staging = directory.join("snapshot.next");
+    fs::write(&staging, snapshot.encode()).expect("stage signed status snapshot");
+    fs::rename(staging, directory.join("snapshot.cbor")).expect("publish signed status snapshot");
+}
+
+fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>) {
+    let issuer = DidUri::new("did:web:native-fixture.example").expect("fixture issuer");
+    let (issuer_public, issuer_keys) = derive_keyset_from_seed([0x51; 32]);
+    let (_, log_keys) = derive_keyset_from_seed([0x52; 32]);
+    let name = signed_note::KeyName::new(ORIGIN.into()).expect("fixture checkpoint origin");
+    let verifier_key =
+        signed_note::new_encoded_ed25519_verifier_key(&name, &log_keys.ed25519.verifying_key());
+    let pin = PinnedContentLog::new(ORIGIN.into(), verifier_key.clone()).expect("fixture log pin");
+    if let Some(now) = withdrawal {
+        assert!(now > start && now < start + LIFETIME_MS);
+        publish(directory, &issuer, &issuer_keys, &pin, start, Some(now));
+        return;
+    }
+
+    let issuer_bytes = KeySetBytes::from(&issuer_public);
+    let site_root = SiteRootPubkey::new(issuer.clone(), issuer_bytes.clone());
+    fs::write(directory.join("site.cbor"), site_root.encode()).expect("write fixture site pin");
+    let mut members = Vec::new();
+    for index in 0..3u8 {
+        let (member, secrets) = derive_keyset_from_seed([0x53 + index; 32]);
+        let slot = directory.join(format!("node-{}", index + 1));
+        fs::create_dir(&slot).expect("new fixture node directory");
+        write_keyset(&slot.join("keys"), &secrets).expect("write fixture node PEM keys");
+        let claim = MemberVC {
+            vc_id: [index + 1; 16],
+            issuer: issuer.clone(),
+            subject_pubkey_thumbprint: member.thumbprint(),
+            subject_keys: KeySetBytes::from(&member),
+            capabilities: ScopeSet::from_strings(["mesh.peer"]).expect("fixture scope"),
+            valid_from: start,
+            valid_until: start + LIFETIME_MS,
+            status_list_ref: StatusListRef::new(BUCKET_URL.to_owned(), 0, u32::from(index))
+                .expect("fixture status reference"),
+        };
+        let envelope = HybridEnvelope44::sign(
+            claim.encode_payload(),
+            CosePurpose::MemberVc,
+            &issuer_keys.ed25519,
+            &issuer_keys.mldsa,
+        )
+        .expect("sign fixture member");
+        let logged = content_log::logged(envelope, CosePurpose::MemberVc, &issuer_bytes, pin.id());
+        members.push((slot, logged));
+    }
+    let checkpoint = content_log::checkpoint(
+        &mut members
+            .iter_mut()
+            .map(|(_, logged)| logged)
+            .collect::<Vec<_>>(),
+    );
+    for (slot, logged) in members {
+        fs::write(
+            slot.join("member.cbor"),
+            logged.encode().expect("encode logged member"),
+        )
+        .expect("write logged member");
+    }
+    let signer = signed_note::Ed25519NoteSigner::new(name, log_keys.ed25519.clone());
+    let body = format!(
+        "{ORIGIN}\n{}\n{}\n",
+        checkpoint.tree_size,
+        STANDARD.encode(checkpoint.root_hash)
+    );
+    let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("model checkpoint");
+    note.add_sigs(&[&signer]).expect("sign model checkpoint");
+    fs::write(directory.join("checkpoint.note"), note.to_bytes()).expect("write model checkpoint");
+    publish(directory, &issuer, &issuer_keys, &pin, start, None);
+    println!(
+        "{}",
+        serde_json::json!({"origin": ORIGIN, "verifier_key": verifier_key})
+    );
+}
+
+fn main() {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let parse_ms = |value: &std::ffi::OsStr| {
+        value
+            .to_str()
+            .expect("numeric timestamp")
+            .parse()
+            .expect("numeric timestamp")
+    };
+    match arguments.as_slice() {
+        [action, path, start] if action == "initial" => {
+            prepare(Path::new(path), parse_ms(start), None);
+        }
+        [action, path, start, now] if action == "withdraw" => {
+            prepare(Path::new(path), parse_ms(start), Some(parse_ms(now)));
+        }
+        _ => panic!("expected initial OUTPUT START_MS or withdraw OUTPUT START_MS DECISION_MS"),
+    }
+}
