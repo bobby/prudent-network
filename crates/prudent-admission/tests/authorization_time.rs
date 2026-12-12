@@ -329,11 +329,9 @@ fn successful_result_has_the_original_deadline_and_live_clock_lease() {
 }
 
 fn age_checkpoint_to_one_second_remaining(w: &mut World) {
-    let mut checkpoint = w.cache.latest(&LOG, NOW / 1000).unwrap();
-    checkpoint.observed_at =
-        NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1;
-    w.cache = Arc::new(prudent_admission::transparency::MemorySTHCache::new());
-    w.cache.advance(&LOG, checkpoint).unwrap();
+    w.seed_checkpoint_observation(
+        NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+    );
 }
 
 #[test]

@@ -42,7 +42,9 @@ impl Fixture {
         Self::at(store, NOW)
     }
     fn at(store: Arc<dyn ChallengeStore>, now: u64) -> Self {
-        let world = World::at(0, now);
+        Self::with_world(store, World::at(0, now), now)
+    }
+    fn with_world(store: Arc<dyn ChallengeStore>, world: World, now: u64) -> Self {
         let server = world.server(store);
         let request = world.request(now);
         Self {
@@ -294,22 +296,12 @@ fn capacity_rejection_preserves_active_and_redeemed_records_then_recovers() {
 fn challenge_and_rac_deadline_overflow_preserve_state() {
     let now = u64::MAX - DEFAULT_CHALLENGE_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
-    let f = Fixture::at(store.clone(), now);
-    // The receipt itself needs a representable freshness deadline near u64::MAX.
-    // Keep that independent guard valid while exercising the RAC arithmetic.
-    let cp = &f.world.evidence.envelope.receipt.inclusion.checkpoint;
-    prudent_admission::transparency::STHCache::advance(
-        f.world.cache.as_ref(),
-        &support::LOG,
-        prudent_admission::transparency::SignedCheckpoint {
-            origin: "test-model".into(),
-            tree_size: cp.tree_size,
-            root_hash: cp.root_hash,
-            note_bytes: vec![],
-            observed_at: now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
-        },
-    )
-    .unwrap();
+    let mut world = World::at(0, now);
+    // Seed a representable checkpoint deadline independently of the RAC arithmetic.
+    world.seed_checkpoint_observation(
+        now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+    );
+    let f = Fixture::with_world(store.clone(), world, now);
     assert!(matches!(
         f.server.handle_request(
             &f.request.encode(),
@@ -325,22 +317,12 @@ fn challenge_and_rac_deadline_overflow_preserve_state() {
     assert!(store.is_empty().unwrap());
     let now = u64::MAX - DEFAULT_RAC_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
-    let f = Fixture::at(store.clone(), now);
-    // The receipt itself needs a representable freshness deadline near u64::MAX.
-    // Keep that independent guard valid while exercising the RAC arithmetic.
-    let cp = &f.world.evidence.envelope.receipt.inclusion.checkpoint;
-    prudent_admission::transparency::STHCache::advance(
-        f.world.cache.as_ref(),
-        &support::LOG,
-        prudent_admission::transparency::SignedCheckpoint {
-            origin: "test-model".into(),
-            tree_size: cp.tree_size,
-            root_hash: cp.root_hash,
-            note_bytes: vec![],
-            observed_at: now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
-        },
-    )
-    .unwrap();
+    let mut world = World::at(0, now);
+    // Seed a representable checkpoint deadline independently of the RAC arithmetic.
+    world.seed_checkpoint_observation(
+        now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+    );
+    let f = Fixture::with_world(store.clone(), world, now);
     let proof = f.proof(&f.challenge(now));
     assert!(matches!(
         f.server.handle_proof(
