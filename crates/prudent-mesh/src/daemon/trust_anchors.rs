@@ -41,14 +41,14 @@ use prudent_core::clock::Clock;
 use super::config::{CheckpointHistoryConfig, StatusHistoryConfig, StatusSourceKind};
 use super::DaemonError;
 
-type HttpsRuntime = (Arc<dyn Clock>, tokio::runtime::Handle);
-
 pub(crate) struct StartupTrust {
     pub(crate) mode: TrustMode,
     #[cfg(feature = "admission-trust")]
     pub(crate) status_provider: Option<Arc<dyn prudent_admission::verifier::StatusBucketProvider>>,
     #[cfg(feature = "admission-trust")]
     pub(crate) checkpoint_refresh: Option<prudent_admission::transparency::CheckpointTileSource>,
+    #[cfg(feature = "admission-trust")]
+    pub(crate) status_refresh: Option<Arc<prudent_admission::verifier::HttpsStatusProvider>>,
 }
 
 /// L7 cap on an on-disk receipted member credential.
@@ -175,7 +175,7 @@ fn build_admission(
     status_history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     now_ms: u64,
-    https: Option<HttpsRuntime>,
+    https: Option<Arc<dyn Clock>>,
 ) -> Result<StartupTrust, DaemonError> {
     use prudent_admission::verifier::{HttpsStatusProvider, StatusBucketProvider};
 
@@ -187,6 +187,7 @@ fn build_admission(
             mode: admission_mode(build_stub_verifier(site_root)),
             status_provider: None,
             checkpoint_refresh: None,
+            status_refresh: None,
         });
     };
     let snapshot = load_admission_snapshot(path)?;
@@ -202,35 +203,47 @@ fn build_admission(
             super::checkpoint::tile_source_with_history(checkpoint_config, url, checkpoints.clone())
         })
         .transpose()?;
-    let provider: Arc<dyn StatusBucketProvider> = match https {
-        Some((clock, runtime)) => Arc::new(
-            HttpsStatusProvider::new(&snapshot.buckets, history, clock, runtime).map_err(
-                |source| DaemonError::HttpsStatus {
-                    source: Box::new(source),
-                },
-            )?,
-        ),
-        None => crate::trust::admission_snapshot::build_file_status_provider(path, history)
-            .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-                path: path.to_path_buf(),
-                source,
-            })?,
+    let trusted_roots = vec![site_root.to_trusted_root()];
+    let (verifier, provider, status_refresh): (_, Arc<dyn StatusBucketProvider>, _) = match https {
+        Some(clock) => {
+            let source = Arc::new(
+                HttpsStatusProvider::new(&snapshot.buckets, history, clock).map_err(|source| {
+                    DaemonError::HttpsStatus {
+                        source: Box::new(source),
+                    }
+                })?,
+            );
+            // HTTPS catalogue entries configure identity only. Cold boot does
+            // not require connectivity. Missing observations deny admission.
+            let verifier = Arc::new(prudent_admission::verifier::Verifier::new(
+                trusted_roots,
+                source.clone(),
+                checkpoints,
+                prudent_admission::transparency::LogId(snapshot.log_id),
+            ));
+            (verifier, source.clone(), Some(source))
+        }
+        None => {
+            let provider =
+                crate::trust::admission_snapshot::build_file_status_provider(path, history)
+                    .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+            let verifier = snapshot
+                .build_verifier(trusted_roots, provider.clone(), checkpoints, now_ms)
+                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+            (verifier, provider, None)
+        }
     };
-    let verifier = snapshot
-        .build_verifier(
-            vec![site_root.to_trusted_root()],
-            Arc::clone(&provider),
-            checkpoints,
-            now_ms,
-        )
-        .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-            path: path.to_path_buf(),
-            source,
-        })?;
     Ok(StartupTrust {
         mode: admission_mode(verifier),
         status_provider: Some(provider),
         checkpoint_refresh,
+        status_refresh,
     })
 }
 
@@ -304,8 +317,7 @@ pub(crate) async fn build_trust_mode_async(
     clock: Arc<dyn Clock>,
 ) -> Result<StartupTrust, DaemonError> {
     let now_ms = clock.now_ms();
-    let https =
-        (source == StatusSourceKind::Https).then(|| (clock, tokio::runtime::Handle::current()));
+    let https = (source == StatusSourceKind::Https).then_some(clock);
     tokio::task::spawn_blocking(move || {
         build_trust_mode(
             &site_root,
@@ -327,7 +339,7 @@ fn build_trust_mode(
     history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     now_ms: u64,
-    https: Option<HttpsRuntime>,
+    https: Option<Arc<dyn Clock>>,
 ) -> Result<StartupTrust, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
@@ -734,6 +746,81 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(DaemonError::HttpsStatus { .. })));
+    }
+
+    #[cfg(feature = "admission-trust")]
+    #[tokio::test]
+    async fn https_cold_start_uses_retained_status_without_publisher_connectivity() {
+        use prudent_admission::verifier::{StatusHistory, StatusHistoryId, VerifierInput};
+        use prudent_core::{capability::Scope, clock::FixedClock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut snapshot, member, root, now) =
+            crate::trust::admission_snapshot::test_support::legit_member_setup();
+        let (checkpoint, member) =
+            provision_checkpoint(dir.path(), &mut snapshot, member, &root, now / 1_000);
+        let snapshot_path = dir.path().join("snapshot.cbor");
+        std::fs::write(&snapshot_path, snapshot.encode()).unwrap();
+        let id = StatusHistoryId::new([0xb4; 32]).unwrap();
+        let history = StatusHistoryConfig {
+            path: dir.path().join("history.sqlite"),
+            id: id.to_string(),
+        };
+        StatusHistory::initialize(&history.path, id).unwrap();
+        let clock = Arc::new(FixedClock::new(now));
+
+        let start = || {
+            build_trust_mode_async(
+                root.clone(),
+                Some(snapshot_path.clone()),
+                Some(history.clone()),
+                Some(checkpoint.clone()),
+                StatusSourceKind::Https,
+                clock.clone(),
+            )
+        };
+        let input = || {
+            VerifierInput::new(
+                member.clone(),
+                Scope::admission("mesh.peer").unwrap(),
+                clock.decision(),
+            )
+        };
+        let cold = start().await.unwrap();
+        assert!(cold.status_refresh.is_some());
+        let TrustMode::AdmissionGated { verifier, .. } = cold.mode else {
+            panic!("expected admission gate");
+        };
+        assert!(verifier.verify(input()).is_err());
+        drop(verifier);
+        drop(cold.status_provider);
+        drop(cold.status_refresh);
+
+        // Simulate a previously committed publication via the normal signed
+        // provider. The HTTPS worker is not started in this test.
+        let file_provider = crate::trust::admission_snapshot::build_file_status_provider(
+            &snapshot_path,
+            open_status_history(&root, Some(&history)).unwrap(),
+        )
+        .unwrap();
+        let vc =
+            prudent_core::credentials::MemberVC::decode_from_envelope(&member.envelope).unwrap();
+        let retained = file_provider
+            .fetch(&vc.issuer, &vc.status_list_ref, now)
+            .unwrap();
+        drop(file_provider);
+        let resumed = start().await.unwrap();
+        let TrustMode::AdmissionGated { verifier, .. } = resumed.mode else {
+            panic!("expected admission gate");
+        };
+        verifier.verify(input()).unwrap();
+        clock.set(retained.valid_until);
+        assert!(resumed
+            .status_provider
+            .unwrap()
+            .fetch(&vc.issuer, &vc.status_list_ref, retained.valid_until)
+            .is_err());
+        assert!(verifier.verify(input()).is_err());
     }
 
     /// A corrupt snapshot file is fatal at boot (ADR-0068 §4): the daemon

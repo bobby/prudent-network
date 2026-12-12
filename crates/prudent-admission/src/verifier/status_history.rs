@@ -208,6 +208,62 @@ impl StatusHistory {
         }
     }
 
+    #[cfg(not(madsim))]
+    pub(crate) fn catalogue_entry(
+        &self,
+        envelope: Ed25519Envelope,
+        url: &str,
+    ) -> Result<KnownStatusRef, StatusError> {
+        let bucket = StatusListBucket::decode_payload(&envelope.payload)?;
+        let reference = StatusListRef::new(url, bucket.bucket, 0)
+            .map_err(|_| StatusError::Transport("invalid status catalogue reference".into()))?;
+        // Catalogue metadata establishes the configured identity only. No
+        // envelope from the catalogue is installed as a current observation.
+        Observation::authenticate(
+            envelope,
+            &self.0.pins,
+            bucket.issued_at,
+            None,
+            Some((&bucket.issuer_did, &reference)),
+        )?;
+        Ok(KnownStatusRef {
+            issuer: bucket.issuer_did,
+            reference,
+        })
+    }
+
+    #[cfg(not(madsim))]
+    pub(crate) fn read_current(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: u64,
+    ) -> Result<StatusListBucket, StatusError> {
+        let query = KnownStatusRef {
+            issuer: issuer.clone(),
+            reference: reference.clone(),
+        };
+        match &self.0.backend {
+            Backend::Memory(lock) => {
+                let memory = lock.lock().map_err(|_| StatusError::HistoryUnavailable)?;
+                if now < memory.meta.time_floor {
+                    return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+                }
+                let key = status_identity(issuer, &reference.bucket_url, reference.bucket);
+                let observation = memory
+                    .rows
+                    .get(&key)
+                    .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
+                observation.current_bucket(&query, now)
+            }
+            #[cfg(feature = "durable-status")]
+            Backend::Sqlite(lock) => lock
+                .lock()
+                .map_err(|_| StatusError::HistoryUnavailable)?
+                .read_current(&query, now, &self.0.pins),
+        }
+    }
+
     pub(crate) fn check_and_observe(
         &self,
         envelope: Ed25519Envelope,
@@ -285,6 +341,17 @@ impl Observation {
             self.bucket.bucket,
         )
     }
+    #[cfg(not(madsim))]
+    fn current_bucket(
+        &self,
+        query: &KnownStatusRef,
+        now: u64,
+    ) -> Result<StatusListBucket, StatusError> {
+        bind_bucket(&self.bucket, &query.issuer, &query.reference)?;
+        self.bucket.validate_at(now)?;
+        Ok(self.bucket.clone())
+    }
+
     fn check_known(&self, query: &KnownStatusRef) -> Result<u64, StatusError> {
         bind_bucket(&self.bucket, &query.issuer, &query.reference)?;
         if self.bits.is_revoked(query.reference.bucket_index)? {
