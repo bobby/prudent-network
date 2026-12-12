@@ -28,7 +28,7 @@ use super::error::VerifierError;
 use super::federation::expand_groups;
 use super::known_status::KnownStatusReferences;
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
-use crate::transparency::{verify_content_inclusion, LogId, STHCache, STHLookup};
+use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 
 /// Input to a single verification call.
 ///
@@ -748,22 +748,17 @@ impl Verifier {
         time: &DecisionTime,
     ) -> Result<u64, VerifierError> {
         let leaf = logged.expected_leaf(purpose, issuer, &self.rekor_log_id.0)?;
-        let (checkpoint, deadline) = match self
-            .sth_cache
-            .lookup(&self.rekor_log_id, time.now_ms()? / 1000)
-        {
-            STHLookup::Fresh(cp, deadline) => (cp, deadline),
-            STHLookup::InvalidTime => {
-                return Err(crate::transparency::RekorError::STHTimeInvalid.into())
-            }
-            STHLookup::Stale => return Err(crate::transparency::RekorError::STHStale.into()),
-            STHLookup::Missing => return Err(crate::transparency::RekorError::NoCachedSTH.into()),
-            STHLookup::Unavailable => {
-                return Err(crate::transparency::RekorError::STHUnavailable.into())
-            }
-        };
-        verify_content_inclusion(&leaf, &logged.receipt.inclusion, &checkpoint)?;
-        Ok(deadline)
+        verify_receipt_at(
+            self.sth_cache.as_ref(),
+            self.rekor_log_id,
+            &leaf,
+            &logged.receipt.inclusion,
+            time.now_ms()? / 1000,
+        )
+        .map_err(|error| match error {
+            ContentLogError::Rekor(error) => VerifierError::Rekor(error),
+            error => VerifierError::ContentLog(error),
+        })
     }
 
     /// Verify credential-bound liveness for a member previously authenticated

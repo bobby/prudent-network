@@ -29,7 +29,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
+use prudent_core::transparency::CheckpointRef;
 use thiserror::Error;
+
+use super::{proof::check_checkpoint_matches, RekorError};
 
 /// Nominal STH cache TTL: 24 hours.
 ///
@@ -139,6 +142,18 @@ pub enum STHLookup {
     Unavailable,
 }
 
+impl STHLookup {
+    pub(super) fn require_fresh(self) -> Result<(SignedCheckpoint, u64), RekorError> {
+        match self {
+            Self::Fresh(checkpoint, deadline) => Ok((checkpoint, deadline)),
+            Self::InvalidTime => Err(RekorError::STHTimeInvalid),
+            Self::Stale => Err(RekorError::STHStale),
+            Self::Missing => Err(RekorError::NoCachedSTH),
+            Self::Unavailable => Err(RekorError::STHUnavailable),
+        }
+    }
+}
+
 /// The exact consumed checkpoint carries its own half-open deadline (ADR-0103).
 pub(crate) fn checkpoint_window(
     entry: SignedCheckpoint,
@@ -181,6 +196,20 @@ pub trait STHCache: Send + Sync {
     /// to attempt a refresh (`Stale` → fetch + retry) or to surface a
     /// hard error (`Missing` → first-fetch path).
     fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup;
+
+    /// Authenticate a receipt's exact size and root and return its authority
+    /// deadline. An implementation may accept an older root only with a
+    /// verified chain of consistency proofs to its fresh authenticated head.
+    fn receipt_deadline(
+        &self,
+        log: &LogId,
+        reference: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        let (head, deadline) = self.lookup(log, now_secs).require_fresh()?;
+        check_checkpoint_matches(reference, head.tree_size, &head.root_hash)?;
+        Ok(deadline)
+    }
 
     /// Point-query convenience over [`STHCache::lookup`].
     ///

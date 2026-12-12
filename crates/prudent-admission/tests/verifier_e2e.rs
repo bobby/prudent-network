@@ -310,6 +310,98 @@ impl World {
     }
 }
 
+#[cfg(all(feature = "durable-status", not(madsim)))]
+#[test]
+fn existing_membership_receipt_uses_a_fresh_proven_head_without_renewing_prior_decision() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use prudent_admission::transparency::{
+        cache::NOMINAL_TTL_SECS, CheckpointHistory, ContentLogError, PinnedContentLog, ProofError,
+    };
+    use prudent_core::clock::FixedClock;
+    use sigstore_merkle::tree::{hash_children, hash_leaf};
+    use sigstore_types::Sha256Hash;
+
+    let w = World::happy();
+    let origin = "checkpoint.example/receipt";
+    let name = signed_note::KeyName::new(origin.to_owned()).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[37; 32]);
+    let vkey = signed_note::new_encoded_ed25519_verifier_key(&name, &key.verifying_key());
+    let signer = signed_note::Ed25519NoteSigner::new(name, key);
+    let pin = PinnedContentLog::new(origin.into(), vkey).unwrap();
+    let envelope = content_log::logged(
+        w.envelope.envelope,
+        CosePurpose::MemberVc,
+        &w.issuer.bytes,
+        pin.id(),
+    );
+    let root = Sha256Hash::from_bytes(envelope.receipt.inclusion.checkpoint.root_hash);
+    let note = |size, root: &Sha256Hash| {
+        let body = format!("{origin}\n{size}\n{}\n", STANDARD.encode(root.as_bytes()));
+        let mut note = signed_note::Note::new(body.as_bytes(), &[]).unwrap();
+        note.add_sigs(&[&signer]).unwrap();
+        note.to_bytes()
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("checkpoint.sqlite");
+    let initial_expiry = NOW_MS + 10_000;
+    CheckpointHistory::initialize(
+        &path,
+        &pin,
+        &note(1, &root),
+        initial_expiry / 1_000 - NOMINAL_TTL_SECS,
+    )
+    .unwrap();
+    let history = Arc::new(CheckpointHistory::open_existing(&path, pin.clone()).unwrap());
+    let writer = CheckpointHistory::open_existing(&path, pin.clone()).unwrap();
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: w.issuer.did.clone(),
+            root_pubkeys: w.issuer.bytes.clone(),
+        }],
+        w.status,
+        history,
+        pin.id(),
+    );
+    let clock = FixedClock::new(NOW_MS);
+    let input = |envelope| {
+        VerifierInput::new(
+            envelope,
+            Scope::admission("mesh.peer").unwrap(),
+            clock.decision(),
+        )
+    };
+    let previous = verifier.verify(input(envelope.clone())).unwrap();
+    assert_eq!(previous.valid_until(), initial_expiry);
+
+    let sibling = hash_leaf(b"another log entry");
+    let next_root = hash_children(&root, &sibling);
+    clock.advance(1_000);
+    writer
+        .observe(
+            &note(2, &next_root),
+            &[*sibling.as_bytes()],
+            clock.decision(),
+        )
+        .unwrap();
+    clock.set(initial_expiry);
+    assert!(previous.check_time().is_err());
+    let fresh_decision = verifier.verify(input(envelope.clone())).unwrap();
+    assert_eq!(
+        fresh_decision.valid_until(),
+        NOW_MS + NOMINAL_TTL_SECS * 1_000
+    );
+
+    let mut wrong_root = envelope;
+    wrong_root.receipt.inclusion.checkpoint.root_hash = [0; 32];
+    assert!(matches!(
+        verifier.verify(input(wrong_root)),
+        Err(VerifierError::ContentLog(ContentLogError::Proof(
+            ProofError::CheckpointRootMismatch { tree_size: 1 }
+        )))
+    ));
+}
+
 // --- happy paths --------------------------------------------------------
 
 #[test]

@@ -91,13 +91,19 @@ The refresh requests depend on tree sizes. They carry no member
 credential or entry index. The log may observe who refreshes the floor
 and when.
 
-The daemon observes committed database advances without a restart. New
-admissions require receipts against the current checkpoint. Coordinate
-advancement with provisioning matching local logged credential bundles
-and restarting the presenting daemons. The original checkpoint deadline
-still applies to established authority. The same signed root keeps its
-original deadline after re-ingestion. Scheduled refresh with synchronized
-receipt recovery, trusted time, and cross-Site rollout remain open.
+The daemon observes committed database advances without a restart. A new
+admission can use a receipt against the signed head or one of up to 32
+prior roots linked to it by local consistency proofs. Unobserved or pruned
+roots require updated receipts. On a new installation, start with a trusted
+checkpoint that covers the receipts in use. Restart a presenting daemon
+after updating its local logged credential bundle.
+
+An established admission keeps the deadline it already received, even
+after the floor advances. Re-ingesting the same root preserves its original
+observation time. The earlier pre-release checkpoint store layout is rejected.
+Reprovision using the independently trusted signed head and its original
+observation time. Scheduled refresh, trusted time, cross-Site rollout and
+receipt distribution beyond the retention window remain open.
 
 ## Operation and failure handling
 
