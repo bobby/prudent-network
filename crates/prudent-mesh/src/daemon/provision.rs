@@ -17,9 +17,8 @@
 //! **Why a stub site root?** The daemon's `run` path always loads + decodes
 //! `cfg.site_root_pubkey_path` as a startup canary (ADR-0068 §4 "no silent
 //! degradation"), regardless of the `admission-trust` feature. In a
-//! TOFU-only build (no `admission-trust`) the decoded value is dropped —
-//! [`crate::daemon::trust_anchors::build_trust_mode`] returns
-//! [`crate::trust::TrustMode::TofuOpen`] — but the file must still *parse*.
+//! A TOFU-only build still requires a decodable file. Startup selects
+//! [`crate::trust::TrustMode::TofuOpen`] and discards the decoded value.
 //! Rather than relax that required-file invariant (which would be
 //! relitigating a security discipline), the bench tooling generates a
 //! syntactically-valid stub. The stub is never used as a trust anchor.

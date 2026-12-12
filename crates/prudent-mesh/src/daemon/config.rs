@@ -77,6 +77,15 @@ impl Default for DataPlaneKind {
     }
 }
 
+/// Origin of status buckets for native admission and session polling.
+#[derive(Debug, Default, Clone, Copy, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusSourceKind {
+    #[default]
+    Snapshot,
+    Https,
+}
+
 /// Explicit protected history configuration (ADR-0102). No file is created by
 /// parsing or normal daemon startup; use the initialization subcommand first.
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
@@ -126,6 +135,10 @@ fn de_status_history_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Strin
 pub enum ConfigError {
     #[error("seeded admission requires explicit status_history.path and status_history.id")]
     MissingStatusHistory,
+    #[error(
+        "HTTPS status requires an admission-trust build and a configured admission_snapshot_path"
+    )]
+    HttpsStatusNeedsAdmissionSnapshot,
     #[error("status history requires an absolute bounded path and a nonzero 64-character lowercase hex ID")]
     StatusHistory,
     #[error("config file read failed: {0}")]
@@ -214,6 +227,8 @@ struct DaemonConfigRaw {
     admission_snapshot_path: Option<PathBuf>,
     #[serde(default)]
     status_history: Option<StatusHistoryConfig>,
+    #[serde(default)]
+    status_source: StatusSourceKind,
 
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
@@ -281,6 +296,7 @@ pub struct DaemonConfig {
     /// `admission_snapshot_path` TOML key.
     pub admission_snapshot_path: Option<PathBuf>,
     pub status_history: Option<StatusHistoryConfig>,
+    pub status_source: StatusSourceKind,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
     /// ADR-0077: internet-gateway role — `true` when this node holds a
@@ -316,6 +332,11 @@ impl DaemonConfigRaw {
         {
             return Err(ConfigError::MissingStatusHistory);
         }
+        if self.status_source == StatusSourceKind::Https
+            && (!cfg!(feature = "admission-trust") || self.admission_snapshot_path.is_none())
+        {
+            return Err(ConfigError::HttpsStatusNeedsAdmissionSnapshot);
+        }
         let listen_str = self
             .listen
             .unwrap_or_else(|| format!("[::]:{DEFAULT_LISTEN_PORT}"));
@@ -343,6 +364,7 @@ impl DaemonConfigRaw {
             member_vc_paths: self.member_vc_paths,
             admission_snapshot_path: self.admission_snapshot_path,
             status_history: self.status_history,
+            status_source: self.status_source,
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,
@@ -533,6 +555,29 @@ mod tests {
         // 3-D.3b.4: omitted `data_plane` defaults to `Kernel` so
         // production deployments don't have to opt in.
         assert_eq!(cfg.data_plane, DataPlaneKind::Kernel);
+    }
+
+    #[test]
+    fn https_status_requires_provisioned_admission() {
+        let config = format!("{MINIMAL}\nstatus_source = \"https\"");
+        assert!(matches!(
+            parse_config_str(&config),
+            Err(ConfigError::HttpsStatusNeedsAdmissionSnapshot)
+        ));
+        let config = format!(
+            "{config}\nadmission_snapshot_path = \"/etc/prudent/admission.cbor\"\n[status_history]\npath = \"/var/lib/prudent/status.sqlite\"\nid = \"{}\"",
+            "01".repeat(32),
+        );
+        #[cfg(feature = "admission-trust")]
+        assert_eq!(
+            parse_config_str(&config).unwrap().status_source,
+            StatusSourceKind::Https
+        );
+        #[cfg(not(feature = "admission-trust"))]
+        assert!(matches!(
+            parse_config_str(&config),
+            Err(ConfigError::HttpsStatusNeedsAdmissionSnapshot)
+        ));
     }
 
     #[test]

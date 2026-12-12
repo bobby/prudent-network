@@ -1,8 +1,8 @@
 # Durable status history (ADR-0102)
 
 Seeded `prudent-meshd` admission requires a protected existing history store.
-The admission gate and revocation poller independently connect to the same
-configured store; transactions compare the latest committed signed publication.
+The admission gate and session poller share one status provider and history
+handle. Transactions compare the latest committed signed publication.
 Known revocations and accepted-time floors survive normal restart and process
 crash. This is an implementation gate, not approval for a community pilot.
 
@@ -33,6 +33,19 @@ The optional `prudent-admission/durable-status` feature supplies SDK persistence
 `prudent-mesh/daemon` enables it when admission trust is enabled. TOFU-only builds
 do not acquire admission or SQLite merely by enabling the daemon.
 
+## Authoritative HTTPS status
+
+Set `status_source = "https"` alongside `admission_snapshot_path` to have
+the daemon fetch status from the exact canonical HTTPS URLs in that snapshot.
+Requests carry the bucket URL and no member credential. The daemon verifies the signed response against the Site pin and durable
+history. This mode needs reachable publishers during startup and does not
+fall back to file status when a publisher fails. The default mode
+`status_source = "snapshot"` reads status from the local file. Changing the
+mode or the HTTPS allowlist requires a restart.
+
+The configured file still supplies the checkpoint for either status mode.
+Authoritative checkpoint refresh and cross-Site rollout remain open.
+
 ## Operation and failure handling
 
 Normal startup only opens the existing store. Missing/empty/corrupt state,
@@ -51,9 +64,10 @@ automatic admission retry hides that failure. An indeterminate commit poisons
 that handle; restart/reopen through SQLite recovery after investigating storage.
 The stricter observation may already have committed. Never compensate by reset.
 
-Retained expired buckets prevent rollback; they do not authorize expired
-credentials. Rejected updates preserve history, and poller failures retain the
-existing all-or-nothing publication policy (#57). The store retains at most
+Retained expired buckets prevent rollback without authorizing expired
+credentials. Rejected updates preserve history. The active-member snapshot
+stays atomic, while the native poller applies confirmed withdrawals across
+failures in other buckets (ADR-0117). The store retains at most
 1024 identities / 16 MiB inflated bits, with a 64 MiB main-database bound and
 bounded local CBOR values. Reaching a cap fails closed without eviction. The
 store records no member IDs or authentication event journal. Updating an

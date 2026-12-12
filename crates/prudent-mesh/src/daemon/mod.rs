@@ -94,6 +94,12 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
+    #[cfg(feature = "admission-trust")]
+    #[error("HTTPS status source configuration: {source}")]
+    HttpsStatus {
+        #[source]
+        source: Box<prudent_admission::verifier::StatusError>,
+    },
     #[error("config: {0}")]
     Config(#[from] ConfigError),
     #[error("keyfile: {0}")]
@@ -370,26 +376,10 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let member_vcs = trust_anchors::load_member_vcs(&cfg.member_vc_paths)?;
     tracing::info!(count = member_vcs.len(), "member VC envelope(s) loaded");
 
-    // 3-D.3c.3: build the admission context that the runtime hands to
-    // its accept + bootstrap loops so each successful TLS handshake
-    // gates on `vc_negotiate` before emitting `PeerUp`. Feature-gated
-    // — the no-admission-trust build doesn't link `prudent-admission`
-    // and the path is cfg-stripped end-to-end.
-    //
-    // **Two fatal config errors here, both ADR-0068 §4 "no silent
-    // degradation":**
-    //
-    // 1. Empty `member_vcs` → the daemon would pass `None` for the
-    //    admission context, the gate would short-circuit, and every
-    //    peer connection would silently fall through to register /
-    //    PeerUp without admission verification.
-    // 2. `member_vcs.len() > 1` → multi-VC selection-by-peer-scope
-    //    is a deferred follow-up; until it lands the daemon would
-    //    silently advertise only `member_vcs[0]` and ignore the rest,
-    //    a quiet operator footgun (operator provisioned three VCs;
-    //    only one is offered). Refuse to start.
+    // Validate the local presentation before the startup source can make
+    // outbound requests. The built-in daemon presents one within-Site VC.
     #[cfg(feature = "admission-trust")]
-    let admission_context = {
+    let presentation = {
         if member_vcs.len() > 1 {
             return Err(DaemonError::MultipleMemberVcsNotYetSupported {
                 count: member_vcs.len(),
@@ -399,48 +389,37 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             .first()
             .ok_or(DaemonError::AdmissionTrustWithoutMemberVc)?;
         let vc_cbor = first_vc.encode().map_err(DaemonError::MemberVcEncode)?;
-        let presentation = crate::trust::VcPresentation {
+        crate::trust::VcPresentation {
             vc_cbor,
-            // X-Site TC chain: within-site (issuer = trusted Site
-            // root) is the v1 deployment shape; multi-site federation
-            // chains are a deferred follow-up.
             chain_cbor: Vec::new(),
-            // The stock daemon still provisions only within-Site evidence.
-            // Multi-peer Group/path selection remains a separate config task.
             federation_groups_cbor: Vec::new(),
-        };
-        // The file-backed status source checks the same snapshot as admission.
-        let revocation_source = match &cfg.admission_snapshot_path {
-            Some(path) => {
-                let provider = crate::trust::build_file_status_provider(
-                    path,
-                    trust_anchors::open_status_history_async(
-                        site_root.clone(),
-                        cfg.status_history.clone(),
-                    )
-                    .await?,
-                )
-                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-                    path: path.clone(),
-                    source,
-                })?;
-                Some(runtime::RevocationSource {
+        }
+    };
+
+    let clock: Arc<dyn prudent_core::clock::Clock> = Arc::new(prudent_core::clock::SystemClock);
+    let startup_trust = trust_anchors::build_trust_mode_async(
+        site_root.clone(),
+        cfg.admission_snapshot_path.clone(),
+        cfg.status_history.clone(),
+        cfg.status_source,
+        clock.clone(),
+    )
+    .await?;
+
+    #[cfg(feature = "admission-trust")]
+    let admission_context = {
+        let revocation_source =
+            startup_trust
+                .status_provider
+                .map(|provider| runtime::RevocationSource {
                     provider,
                     poll_interval: std::time::Duration::from_millis(
                         runtime::REVOCATION_POLL_INTERVAL_MS,
                     ),
-                })
-            }
-            None => None,
-        };
+                });
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
-            // L26: production daemon clock — `SystemClock` is the
-            // permitted wall-clock source at the system boundary;
-            // the determinism lane is cfg-excluded from this module
-            // (`daemon::runtime` is `#[cfg(not(madsim))]`) so
-            // construction here is sound.
-            clock: Arc::new(prudent_core::clock::SystemClock),
+            clock,
             revocation_source,
             admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
@@ -452,22 +431,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     let metrics = Arc::new(MeshMetrics::new());
 
-    // 3-D.3c.2 / M4.1 (ADR-0080): trust-mode selection is a Cargo-feature
-    // switch, not a runtime knob. With `admission-trust` ON the daemon
-    // publishes `TrustMode::AdmissionGated` carrying a `Verifier`. When
-    // `cfg.admission_snapshot_path` is set the verifier is FUNCTIONAL
-    // (seeded status buckets verified against the Site root + STH + real
-    // LogId → admits legitimately-issued members); absent, it is the
-    // fail-closed stub (admits nobody, with a boot warn). A snapshot that
-    // fails to load or whose bucket signatures don't verify is fatal at
-    // boot (ADR-0068 §4). Without the feature → `TrustMode::TofuOpen`.
-    let trust_mode = trust_anchors::build_trust_mode_async(
-        site_root.clone(),
-        cfg.admission_snapshot_path.clone(),
-        cfg.status_history.clone(),
-        prudent_core::clock::Clock::now_ms(&prudent_core::clock::SystemClock),
-    )
-    .await?;
+    let trust_mode = startup_trust.mode;
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(
@@ -833,6 +797,12 @@ fn handle_sighup_reload(
     let probe_cfg: &DaemonConfig = reloaded_cfg.as_ref().unwrap_or(in_memory_cfg);
     if probe_cfg.status_history != in_memory_cfg.status_history {
         tracing::warn!("reload: status history path/ID changed; active history retained, restart and authorized migration required");
+    }
+
+    if probe_cfg.status_source != in_memory_cfg.status_source
+        || probe_cfg.admission_snapshot_path != in_memory_cfg.admission_snapshot_path
+    {
+        tracing::warn!("reload: admission source configuration changed. Restart to apply");
     }
 
     // 2. Re-load the key set. Catches: operator rotated keys to a

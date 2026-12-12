@@ -40,6 +40,10 @@ serde_json  = "1.0.157"
 # dep + dev-dep tokio entries, so the production target picks up
 # the same tokio crate either way.
 [target.'cfg(not(madsim))'.dev-dependencies]
+# Local TLS listener for the authoritative status integration test.
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false }
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
