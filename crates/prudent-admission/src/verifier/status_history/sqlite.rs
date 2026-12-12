@@ -93,7 +93,7 @@ fn connection(path: &Path) -> Result<Connection, StatusError> {
     }
     Ok(conn)
 }
-fn durability(conn: &Connection) -> Result<(), StatusError> {
+pub(crate) fn durability(conn: &Connection) -> Result<(), StatusError> {
     // Require the initialized file's WAL mode; normal open never changes it.
     let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
     if mode != "wal" {
@@ -121,7 +121,11 @@ fn durability(conn: &Connection) -> Result<(), StatusError> {
     }
     Ok(())
 }
-fn blob(row: &rusqlite::Row<'_>, column: usize, cap: usize) -> rusqlite::Result<Vec<u8>> {
+pub(crate) fn blob(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    cap: usize,
+) -> rusqlite::Result<Vec<u8>> {
     let value = row.get_ref(column)?.as_blob()?;
     if value.len() > cap {
         return Err(rusqlite::Error::InvalidQuery);
@@ -194,6 +198,46 @@ fn schema(conn: &Connection) -> Result<(), StatusError> {
     }
     Ok(())
 }
+pub(crate) fn initialize_database(path: &Path) -> Result<(Connection, File), StatusError> {
+    protected_path(path, false)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    let conn = connection(path)?;
+    conn.pragma_update(None, "page_size", 4096)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    durability(&conn)?;
+    Ok((conn, file))
+}
+
+pub(crate) fn sync_new_database(
+    path: &Path,
+    conn: Connection,
+    file: File,
+) -> Result<(), StatusError> {
+    conn.close().map_err(|(_, error)| sql_error(error))?;
+    file.sync_all()?;
+    File::open(path.parent().ok_or(StatusHistoryError::Path)?)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn open_database(path: &Path) -> Result<Connection, StatusError> {
+    protected_path(path, true)?;
+    let mut wal: std::ffi::OsString = path.as_os_str().to_owned();
+    wal.push("-wal");
+    if let Ok(meta) = std::fs::metadata(PathBuf::from(wal)) {
+        if meta.len() > MAX_WAL_BYTES {
+            return Err(StatusHistoryError::DatabaseTooLarge.into());
+        }
+    }
+    connection(path)
+}
+
 impl Store {
     pub(super) fn check_known(
         &mut self,
@@ -253,19 +297,7 @@ impl Store {
     }
 
     pub(super) fn initialize(path: &Path, id: StatusHistoryId) -> Result<(), StatusError> {
-        protected_path(path, false)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(path)?;
-        let mut conn = connection(path)?;
-        conn.pragma_update(None, "page_size", 4096)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        durability(&conn)?;
+        let (mut conn, file) = initialize_database(path)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "application_id", APP_ID)?;
@@ -275,25 +307,14 @@ impl Store {
             [meta_encode(id, Counters::default())],
         )?;
         tx.commit()?;
-        conn.close().map_err(|(_, e)| sql_error(e))?;
-        file.sync_all()?;
-        File::open(path.parent().ok_or(StatusHistoryError::Path)?)?.sync_all()?;
-        Ok(())
+        sync_new_database(path, conn, file)
     }
     pub(super) fn open(
         path: &Path,
         id: StatusHistoryId,
         pins: &HashMap<DidUri, VerifyingKey>,
     ) -> Result<Self, StatusError> {
-        protected_path(path, true)?;
-        let mut wal: std::ffi::OsString = path.as_os_str().to_owned();
-        wal.push("-wal");
-        if let Ok(meta) = std::fs::metadata(PathBuf::from(wal)) {
-            if meta.len() > MAX_WAL_BYTES {
-                return Err(StatusHistoryError::DatabaseTooLarge.into());
-            }
-        }
-        let mut conn = connection(path)?;
+        let mut conn = open_database(path)?;
         schema(&conn)?;
         durability(&conn)?;
         let check: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;

@@ -26,6 +26,9 @@ use thiserror::Error;
 
 #[cfg(feature = "durable-status")]
 mod sqlite;
+#[cfg(feature = "durable-status")]
+pub(crate) use sqlite::{blob, durability, initialize_database, open_database, sync_new_database};
+
 /// Maximum local encoded identity/observation/metadata sizes, before copying.
 pub const MAX_HISTORY_KEY_BYTES: usize = 1024;
 pub const MAX_HISTORY_RECORD_BYTES: usize = 100 * 1024;

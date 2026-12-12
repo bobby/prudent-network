@@ -243,6 +243,33 @@ impl Default for MemorySTHCache {
     }
 }
 
+pub(crate) fn observation_advances(
+    existing: &SignedCheckpoint,
+    new: &SignedCheckpoint,
+) -> Result<bool, STHError> {
+    if new.tree_size < existing.tree_size {
+        return Err(STHError::NonMonotonicAdvance {
+            new: new.tree_size,
+            cached: existing.tree_size,
+        });
+    }
+    if new.tree_size == existing.tree_size {
+        if new.root_hash != existing.root_hash {
+            return Err(STHError::SameSizeRootMismatch {
+                tree_size: new.tree_size,
+            });
+        }
+        return Ok(false);
+    }
+    if new.observed_at < existing.observed_at {
+        return Err(STHError::ObservationTimeRegression {
+            new: new.observed_at,
+            cached: existing.observed_at,
+        });
+    }
+    Ok(true)
+}
+
 impl STHCache for MemorySTHCache {
     fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
         let ttl = self.ttl_secs();
@@ -256,25 +283,8 @@ impl STHCache for MemorySTHCache {
     fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError> {
         let mut guard = self.inner.lock().expect("STH cache mutex poisoned");
         if let Some(existing) = guard.get(log) {
-            if new.tree_size < existing.tree_size {
-                return Err(STHError::NonMonotonicAdvance {
-                    new: new.tree_size,
-                    cached: existing.tree_size,
-                });
-            }
-            if new.tree_size == existing.tree_size {
-                if new.root_hash != existing.root_hash {
-                    return Err(STHError::SameSizeRootMismatch {
-                        tree_size: new.tree_size,
-                    });
-                }
+            if !observation_advances(existing, &new)? {
                 return Ok(());
-            }
-            if new.observed_at < existing.observed_at {
-                return Err(STHError::ObservationTimeRegression {
-                    new: new.observed_at,
-                    cached: existing.observed_at,
-                });
             }
         }
         guard.insert(*log, new);
