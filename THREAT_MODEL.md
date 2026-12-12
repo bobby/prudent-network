@@ -219,7 +219,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
 | mDNS poisoning | mDNS is unauthenticated; the QUIC handshake (hybrid sig) is the authentication boundary | MESH_ROUTING §5.1 |
-| Hostile bootstrap list | Operator-trusted static source; admission-served lists require an admitted `mesh.bootstrap` signer, checked path/Group evidence, purpose-bound signatures and bounded reception (ADR-0097). Publication discloses embedded Site/path/Group identifiers to all readers; distribution privacy remains #61 | MESH_ROUTING §5.2, §5.3 |
+| Hostile bootstrap list | Use a Site-signed discovery directory for public distribution. The daemon checks the configured Site and network pins and the validity window at load (ADR-0136). The member-signed SDK format carries path and Group evidence and requires restricted distribution (ADR-0097) | MESH_ROUTING §5.2, §5.3 |
 | Discovery exhaustion | 10 new QUIC handshakes / minute per source IP; exponential backoff on failure | MESH_ROUTING §6.4 |
 
 ## 5. Combined-system surfaces (Phase 3)

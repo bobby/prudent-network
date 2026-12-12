@@ -26,6 +26,7 @@
 
 pub mod manager;
 pub mod mdns;
+pub mod public_directory;
 pub mod sign;
 // `sim_runner` (the BootstrapStubRunner test fixture) relocated to
 // `prudent-mesh/tests/common/bootstrap_stub_runner.rs` per ADR-0070

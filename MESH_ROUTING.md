@@ -333,9 +333,32 @@ BootstrapList = {
 
 A node connects to each bootstrap peer at startup until at least one handshake succeeds. Bootstrap peers are normal mesh nodes; there is no "special" role.
 
+#### Publishing a signed discovery directory
+
+Publish a directory containing only discovery peers whose full thumbprints
+and addresses are intended to be public. Start with a canonical
+`BootstrapList` with a validity window and omit all comments. Sign it
+using the configured Site root's signing keys:
+
+```sh
+prudent-meshd sign-bootstrap-directory \
+  --list bootstrap.cbor \
+  --site-root site-root.cbor \
+  --keys-dir /path/to/site-signing-keys \
+  --out bootstrap-public.cbor
+```
+
+Distribute the Site root pin and expected network ID independently.
+After obtaining the public directory, set `bootstrap_list_path` to its
+local path, `site_root_pubkey_path` to the pinned Site file and
+`bootstrap_network_gid` to the expected network ID as ten hex digits.
+The daemon verifies signatures and freshness at load. Restart to load
+a replacement. The directory schema and binding are defined in
+`spec/cddl/bootstrap/public-bootstrap-directory.cddl` and ADR-0136.
+
 ### 5.3 Admission-layer-discoverable bootstrap
 
-When the admission layer is deployed, the member's home Site's DID Document MAY include a `MeshRoutingBootstrap2025` service entry:
+For restricted distribution, the member's home Site's DID Document MAY include a `MeshRoutingBootstrap2025` service entry:
 
 ```
 {
@@ -389,11 +412,11 @@ membership directory. Distribution privacy and production refresh remain
 6. Check `BootstrapList.network_gid` matches the consumer's expected GID (cross-network confusion defence).
 7. Validate L7 caps on `peers`.
 
-Members fetch this on first start (and on periodic refresh, recommended hourly) before attempting any data-plane connection. The operator-configured static list (§5.1) and mDNS (§5.2) paths remain available and unchanged; the signed envelope applies only to the admission-served path.
+Members fetch this on first start (and on periodic refresh, recommended hourly) before attempting any data-plane connection. The static directory (§5.2) has its own signed format, and mDNS (§5.1) is independent of both formats.
 
 ### 5.4 What we do not specify in v1
 
-**DHT-based bootstrap is deferred to v2.** Mainline DHT, RELOAD (RFC 6940), and other peer-rendezvous mechanisms are well-understood but introduce complexity (NAT traversal, churn-driven DHT instability, Sybil resistance) we do not want to take on in v1. v1 deployments use static bootstrap lists; the admission-layer-served bootstrap list is the recommended operational path.
+**DHT-based bootstrap is deferred to v2.** Mainline DHT, RELOAD (RFC 6940), and other peer-rendezvous mechanisms are well-understood but introduce complexity (NAT traversal, churn-driven DHT instability, Sybil resistance) we do not want to take on in v1. v1 deployments can provision static lists, publicly distributed signed discovery directories or privately distributed admission-layer lists.
 
 ## 6. Anti-entropy schedule and DoS resistance
 
@@ -509,7 +532,7 @@ it later fails admission. The stock daemon can provision an exact
 presentation per listed device (ADR-0134). A device without an override
 receives the member bundle with empty path and Group arrays. SDK callers
 select the per-connection presentation and enforce their recipient policy.
-Public bootstrap disclosure and distribution remain #61 work.
+Sites can publish discovery endpoints using the directory in §5.2. Keep member-signed bootstrap artifacts from §5.3 on restricted distribution paths.
 
 **There is no built-in CA in this protocol.** Admission control is the admission layer's concern. Sites that want admission deploy the admission layer; sites that don't, use TOFU.
 

@@ -336,14 +336,14 @@ struct DaemonConfigRaw {
     #[serde(deserialize_with = "de_capped_path_req")]
     site_root_pubkey_path: PathBuf,
 
-    /// CBOR file: bootstrap list. Currently a static unsigned
-    /// `BootstrapList` (operator already has fs-level trust over the
-    /// bytes); 3-D.3c will swap this to a `SignedBootstrapList`
-    /// (ADR-0064) verified against trust anchors. Either way the
-    /// daemon extracts the inner `network_gid` from here (Wave C —
-    /// ADR-0068 decision 1) so operators do not configure it twice.
+    /// Operator-provisioned bootstrap file. With a configured network pin
+    /// it is a signed public directory.
     #[serde(deserialize_with = "de_capped_path_req")]
     bootstrap_list_path: PathBuf,
+
+    /// Expected network ID for a public bootstrap directory signed by the Site pin.
+    #[serde(default, deserialize_with = "de_bootstrap_network_gid")]
+    bootstrap_network_gid: Option<prudent_core::address::NetworkGid>,
 
     /// One or more CBOR-encoded Member VC files. The daemon presents
     /// these to peers during the post-handshake VC negotiation
@@ -423,16 +423,15 @@ struct DaemonConfigRaw {
 /// Validated daemon config — every field has a concrete value (defaults
 /// applied) and every string is within its cap.
 ///
-/// `network_gid` is intentionally absent: the daemon derives it from the
-/// `network_gid` field inside the operator's bootstrap list file
-/// (per `MESH_ROUTING.md §5.2`), so the operator does not type it
-/// twice (ADR-0068 decision 1).
+/// The local bootstrap file supplies the network ID. Public directories
+/// also require the operator to pin the expected network ID.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub listen: SocketAddr,
     pub keys_dir: PathBuf,
     pub site_root_pubkey_path: PathBuf,
     pub bootstrap_list_path: PathBuf,
+    pub bootstrap_network_gid: Option<prudent_core::address::NetworkGid>,
     pub member_vc_paths: Vec<PathBuf>,
     pub credential_recipients: HashSet<PubkeyThumbprint>,
     pub credential_presentations: HashMap<PubkeyThumbprint, PathBuf>,
@@ -534,6 +533,7 @@ impl DaemonConfigRaw {
             keys_dir,
             site_root_pubkey_path: self.site_root_pubkey_path,
             bootstrap_list_path: self.bootstrap_list_path,
+            bootstrap_network_gid: self.bootstrap_network_gid,
             member_vc_paths: self.member_vc_paths,
             credential_recipients: self.credential_recipients,
             credential_presentations: self.credential_presentations,
@@ -634,6 +634,19 @@ where
         )));
     }
     Ok(PathBuf::from(s))
+}
+
+fn de_bootstrap_network_gid<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<prudent_core::address::NetworkGid>, D::Error> {
+    let encoded = String::deserialize(de)?;
+    let mut gid = [0; 5];
+    if encoded.len() != 10 || hex::decode_to_slice(encoded, &mut gid).is_err() {
+        return Err(serde::de::Error::custom(
+            "bootstrap network ID must contain ten hex characters",
+        ));
+    }
+    Ok(Some(prudent_core::address::NetworkGid::new(gid)))
 }
 
 fn decode_recipient(value: &str) -> Result<PubkeyThumbprint, &'static str> {

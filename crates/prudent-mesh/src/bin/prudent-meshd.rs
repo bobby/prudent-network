@@ -103,6 +103,18 @@ enum Cmd {
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
+    /// Sign a credential-free public directory from a bootstrap list.
+    #[cfg(all(unix, not(madsim)))]
+    SignBootstrapDirectory {
+        #[arg(long, value_name = "FILE")]
+        list: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        site_root: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        keys_dir: PathBuf,
+        #[arg(long, value_name = "NEW_FILE")]
+        out: PathBuf,
+    },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
     /// stats UDS, and blocks until SIGTERM / SIGINT.
@@ -298,6 +310,22 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             group,
             out,
         } => cmd_build_credential_presentation(&member, &chain, &group, &out),
+        #[cfg(all(unix, not(madsim)))]
+        Cmd::SignBootstrapDirectory {
+            list,
+            site_root,
+            keys_dir,
+            out,
+        } => {
+            let list = prudent_mesh::bootstrap::BootstrapList::load_from_file(list)?;
+            let site = prudent_mesh::daemon::trust_anchors::load_site_root_pubkey(&site_root)?;
+            let secrets = prudent_mesh::daemon::load_keyset(&keys_dir)?;
+            let bytes = prudent_mesh::bootstrap::public_directory::sign_public_directory(
+                &list, &site, &secrets,
+            )?;
+            publish_new_file(&out, &bytes)
+                .map_err(|source| DaemonError::PublicBootstrapOutput { path: out, source })
+        }
         Cmd::Run { config } => cmd_run(&config),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),
@@ -326,28 +354,30 @@ fn cmd_build_credential_presentation(
     group: &[PathBuf],
     out: &std::path::Path,
 ) -> Result<(), DaemonError> {
+    let bytes =
+        prudent_mesh::daemon::trust_anchors::build_credential_presentation(member, chain, group)?;
+    publish_new_file(out, &bytes).map_err(|source| DaemonError::CredentialPresentationOutput {
+        path: out.to_path_buf(),
+        source,
+    })
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn publish_new_file(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    let bytes =
-        prudent_mesh::daemon::trust_anchors::build_credential_presentation(member, chain, group)?;
-    let output_error = |source| DaemonError::CredentialPresentationOutput {
-        path: out.to_path_buf(),
-        source,
-    };
     let directory = out
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(output_error)?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
     temp.as_file()
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
-        .map_err(output_error)?;
-    temp.write_all(&bytes).map_err(output_error)?;
-    temp.as_file().sync_all().map_err(output_error)?;
-    temp.persist_noclobber(out)
-        .map_err(|error| output_error(error.error))?;
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist_noclobber(out).map_err(|error| error.error)?;
     Ok(())
 }
 
