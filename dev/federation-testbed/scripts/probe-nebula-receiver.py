@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import selectors
 import shutil
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ SERVICE_PORT = 24567
 REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
+PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
 PUBLISHER_PORT = 24568
 PUBLISHER = """
 from functools import partial
@@ -356,13 +358,50 @@ def probe(nebula, certificate, directory, signing_fixture):
             sessions[receiver] = session
         session = sessions[1]
 
+        marker_dir = directory / "markers"
+        marker_dir.mkdir(mode=0o700)
+        marker = marker_dir / f"{REMOVED_SUBJECT}.revoked.yaml"
+        publication_dir = directory / "publications"
+        publication_dir.mkdir(mode=0o700)
+        publications = {}
+        if signing_fixture is not None:
+            prudent_meshd, keys_dir, publisher = signing_fixture
+            current = publication_dir / "current.cose"
+            archived = directory / "old-issuance.sqlite"
+            shutil.copy2(directory / "issuance.sqlite", archived)
+            previous = json.loads(run(*inventory, "snapshot"))
+            publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
+                       "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
+                       "--deployment", "21" * 32)
+            normal_publish = (*publish, "--inventory", directory / "issuance.sqlite",
+                              "--withdrawal-dir", marker_dir)
+            require(json.loads(run(*normal_publish))["published_generation"] == 2,
+                    "could not publish the initial withdrawal generation")
+            initial_artifact = publication_dir / "published-2.cose"
+            shutil.copyfile(current, initial_artifact)
+            publications[json.dumps(previous, sort_keys=True)] = initial_artifact
         decision_at = time.monotonic()
-        marker = directory / "prudent-withdrawal.yaml"
         marker.write_text(json.dumps({"name": REMOVED_SUBJECT, "revoked_at_ms": round(time.time() * 1000)}))
-        run(*inventory, "withdraw", "--marker", marker)
-        run(*inventory, "withdraw", "--marker", marker)
+        if signing_fixture is not None:
+            update = json.loads(run(*normal_publish))
+            require(update["published_generation"] == 3 and update["changed"],
+                    "publisher did not ingest the Prudent withdrawal marker")
+            prior_bytes = current.read_bytes()
+            prior_inode = current.stat().st_ino
+            require(not json.loads(run(*normal_publish))["changed"] and current.stat().st_ino == prior_inode,
+                    "replaying the same withdrawal replaced the publication")
+            empty_spool = directory / "empty-spool"
+            empty_spool.mkdir()
+            require_rejected("inventory generation regressed", *publish, "--inventory", archived,
+                             "--withdrawal-dir", empty_spool)
+            require(current.read_bytes() == prior_bytes, "restored inventory replaced the published artifact")
+        else:
+            run(*inventory, "withdraw", "--marker", marker)
+            run(*inventory, "withdraw", "--marker", marker)
         require_rejected("subject already withdrawn", *inventory, *recorded_commands[0])
         published = json.loads(run(*inventory, "snapshot"))
+        if signing_fixture is not None:
+            publications[json.dumps(published, sort_keys=True)] = current
         require(published["pki"]["blocklist"] == sorted(fingerprints),
                 "inventory omitted or changed a recorded fingerprint")
         require(published["generation"] == 3 and published["withdrawn_subjects_without_records"] == 0,
@@ -376,12 +415,9 @@ def probe(nebula, certificate, directory, signing_fixture):
         applier = applier_for(1)
         unsigned_apply = (*applier, "apply", "--nebula", nebula)
         fixture_number = count()
-        publications = {}
         requested_downloads = set()
         if signing_fixture is not None:
             publisher_node = network_node(stack, 6)
-            publication_dir = directory / "publications"
-            publication_dir.mkdir()
             ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
             start(stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
                                     "192.0.2.6", str(PUBLISHER_PORT), publication_dir,
@@ -402,7 +438,7 @@ def probe(nebula, certificate, directory, signing_fixture):
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
             deployment = "21" * 32
-            content = path.read_bytes()
+            content = json.dumps(json.loads(path.read_bytes()), sort_keys=True)
             if content not in publications:
                 signed = publication_dir / f"inventory-{next(fixture_number)}.cose"
                 run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
@@ -475,7 +511,7 @@ def probe(nebula, certificate, directory, signing_fixture):
             delayed = json.loads(run(*applier_for(5), "status"))
             require(delayed["last_acknowledged_generation"] == 2 and ping(sessions[5]) == "echo",
                     "delayed receiver failed to demonstrate retained access before delivery")
-            require((publications[target.read_bytes()], 5) not in requested_downloads,
+            require((publications[json.dumps(published, sort_keys=True)], 5) not in requested_downloads,
                     "the delayed receiver downloaded its snapshot prematurely")
             delayed = json.loads(run(*apply(target, 5)))
             require(delayed["last_acknowledged_generation"] == 3 and not delayed["reload_pending"],
@@ -538,6 +574,7 @@ def probe(nebula, certificate, directory, signing_fixture):
                           "last_acknowledged_generation": applied["last_acknowledged_generation"],
                           "signed_delivery": signing_fixture is not None,
                           "mutual_tls_delivery": signing_fixture is not None,
+                          "atomic_publication": signing_fixture is not None,
                           "receiver_outcomes": receiver_outcomes,
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,

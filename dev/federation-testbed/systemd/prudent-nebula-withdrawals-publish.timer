@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule publication of signed Prudent Nebula withdrawals
+
+[Timer]
+OnBootSec=10s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

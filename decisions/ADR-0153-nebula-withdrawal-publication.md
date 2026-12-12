@@ -1,0 +1,27 @@
+# ADR-0153 — Publish and schedule Nebula withdrawal updates
+
+**Status:** Accepted for implementation
+**Related:** #61, #71, #72, #78, ADR-0149–0152. L7, L11, L12 and L23.
+
+A publisher consumes the local Prudent agent's withdrawal marker directory,
+then snapshots the authenticated issuance inventory. Read marker files with
+canonical subject names, check that the filename and content name the same
+subject, and retain new withdrawals in one transaction. Leave the source
+markers in place so publisher restarts and repeated scans are idempotent.
+
+A publisher restart reuses the last signed publication as its local floor.
+Verify the current publication before replacing it. Refuse a lower generation,
+conflicting same-generation contents, and removal of a retained fingerprint.
+Sign a changed snapshot and atomically replace the published artifact. An
+unchanged snapshot preserves the file and its generation. Report a nonzero
+missing-issuance count as an incomplete outcome after publishing known denies.
+Protect the inventory and publisher keys separately from the public-key pin
+and the HTTPS artifact directory.
+
+The Linux scheduler example invokes the existing one-shot authenticated
+receiver pull. Operations retain the receiver generation and use unit results
+and local status for reporting failures. A receiver's acknowledged reload is
+separate from observed application denial. Do not restore an older signed
+publication as an operational rollback. Leave the last applied deny list in
+place while repairing publication or scheduling. Whole-store rollback anchors,
+field authority provisioning, and mobile receiver operation remain gates.

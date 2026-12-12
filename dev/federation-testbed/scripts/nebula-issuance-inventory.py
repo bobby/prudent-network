@@ -28,6 +28,7 @@ MAX_DURATION_SECONDS = 7 * 86400
 SCHEMA_VERSION = 1
 APPLICATION_ID = 0x504E4231
 HEX32 = re.compile(r"[0-9a-f]{64}\Z")
+MARKER_NAME = re.compile(r"([0-9a-f]{64})\.revoked\.yaml\Z")
 HEX16 = re.compile(r"[0-9a-f]{32}\Z")
 
 
@@ -205,25 +206,54 @@ def assert_space(database, table):
         raise InvalidInput("inventory capacity reached")
 
 
-def update(database, record=None, subject=None):
-    if record is not None:
-        fingerprint, member, ca, vc_id, expiry = record
-        if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
-            raise InvalidInput("subject already withdrawn")
-        previous = database.execute("SELECT subject, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
-                                    (fingerprint,)).fetchone()
-        if previous is not None:
-            if previous != (member, ca, vc_id, expiry):
-                raise InvalidInput("fingerprint already bound to a different issuance")
-            return
-        assert_space(database, "issued")
-        database.execute("INSERT INTO issued VALUES (?, ?, ?, ?, ?)", record)
-    else:
-        if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (subject,)).fetchone():
-            return
-        assert_space(database, "withdrawn")
-        database.execute("INSERT INTO withdrawn VALUES (?)", (subject,))
+def record_issuance(database, record):
+    fingerprint, member, ca, vc_id, expiry = record
+    if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
+        raise InvalidInput("subject already withdrawn")
+    previous = database.execute("SELECT subject, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
+                                (fingerprint,)).fetchone()
+    if previous is not None:
+        if previous != (member, ca, vc_id, expiry):
+            raise InvalidInput("fingerprint already bound to a different issuance")
+        return
+    assert_space(database, "issued")
+    database.execute("INSERT INTO issued VALUES (?, ?, ?, ?, ?)", record)
     database.execute("UPDATE inventory SET generation = generation + 1 WHERE id = 1")
+
+
+def read_marker(path):
+    marker = artifact(path, {"name", "revoked_at_ms"})
+    subject = identifier(marker["name"], HEX32, "withdrawn subject")
+    named = MARKER_NAME.fullmatch(path.name)
+    if named is not None and named[1] != subject:
+        raise InvalidInput("withdrawal marker filename differs from its subject")
+    if type(marker["revoked_at_ms"]) is not int or marker["revoked_at_ms"] < 0:
+        raise InvalidInput("invalid withdrawal observation time")
+    return subject
+
+
+def read_spool(path):
+    subjects = set()
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if not MARKER_NAME.fullmatch(entry.name):
+                continue
+            if not entry.is_file(follow_symlinks=False) or len(subjects) >= MAX_RECORDS:
+                raise InvalidInput("unsafe or oversized withdrawal marker spool")
+            subjects.add(read_marker(Path(entry.path)))
+    return subjects
+
+
+def record_withdrawals(database, subjects):
+    remaining = MAX_RECORDS - database.execute("SELECT count(*) FROM withdrawn").fetchone()[0]
+    applied = 0
+    for subject in subjects:
+        cursor = database.execute("INSERT OR IGNORE INTO withdrawn VALUES (?)", (subject,))
+        applied += cursor.rowcount
+        if applied > remaining:
+            raise InvalidInput("inventory capacity reached")
+    if applied:
+        database.execute("UPDATE inventory SET generation = generation + ? WHERE id = 1", (applied,))
 
 
 def snapshot(database):
@@ -254,6 +284,8 @@ def main():
     register.add_argument("--network", action="append", required=True)
     withdraw = operations.add_parser("withdraw")
     withdraw.add_argument("--marker", type=Path, required=True)
+    spool = operations.add_parser("withdraw-spool")
+    spool.add_argument("--directory", type=Path, required=True)
     operations.add_parser("snapshot")
     args = parser.parse_args()
     if args.operation == "init":
@@ -269,17 +301,18 @@ def main():
             database.commit()
             print(json.dumps(result))
             return
-        record, subject = None, None
         if args.operation == "record":
             record = verify_issuance(args)
+        elif args.operation == "withdraw":
+            subjects = [read_marker(args.marker)]
         else:
-            marker = artifact(args.marker, {"name", "revoked_at_ms"})
-            subject = identifier(marker["name"], HEX32, "withdrawn subject")
-            if type(marker["revoked_at_ms"]) is not int or marker["revoked_at_ms"] < 0:
-                raise InvalidInput("invalid withdrawal observation time")
+            subjects = read_spool(args.directory)
         database.execute("PRAGMA synchronous = FULL")
         database.execute("BEGIN IMMEDIATE")
-        update(database, record, subject)
+        if args.operation == "record":
+            record_issuance(database, record)
+        else:
+            record_withdrawals(database, subjects)
         database.commit()
 
 

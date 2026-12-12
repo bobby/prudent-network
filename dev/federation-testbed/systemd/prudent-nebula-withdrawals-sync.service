@@ -1,0 +1,16 @@
+[Unit]
+Description=Pull and apply the signed Prudent Nebula inventory
+After=network-online.target nebula.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/prudent-nebula/receiver.env
+ExecStart=/usr/bin/python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py --config-dir /etc/nebula sync-signed --nebula /usr/local/bin/nebula --prudent-meshd /usr/local/bin/prudent-meshd --url ${NEBULA_WITHDRAWAL_URL} --deployment ${NEBULA_WITHDRAWAL_DEPLOYMENT} --publisher /etc/prudent-nebula/publisher.cbor --transport-ca /etc/prudent-nebula/transport-ca.pem --client-cert /etc/prudent-nebula/receiver.pem --client-key /etc/prudent-nebula/receiver.key
+TimeoutStartSec=60s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/nebula
+UMask=0077
