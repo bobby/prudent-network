@@ -369,3 +369,32 @@ Contact-code verification here confirms that both test clients agree on the
 conversation keys. The physical pilot still needs witnessed human/device
 enrolment, group and mobile workflows, selected Prudent transport paths, and
 two-site outage and recovery drills.
+
+### SimpleX over Nebula with signed withdrawal
+
+Use the same staged SimpleX assets and virtual environment for the live
+Nebula drill. This adds nftables in the isolated Linux relay namespace.
+The SMP and XFTP ports accept ingress only through Nebula and loopback.
+The drill checks that the raw underlay cannot be used to reach those ports.
+
+```sh
+/path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'
+cargo build -p prudent-admission --features agent-nebula --example prudent-nebula-lab-authority
+PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
+PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/debug/examples/prudent-nebula-lab-authority" \
+PRUDENT_NEBULA_LAB_PYTHON=/path/to/simplex-pilot-venv/bin/python \
+PRUDENT_SIMPLEX_LAB_BIN_DIR=/path/to/simplex-pilot-assets \
+  cargo test -p prudent-mesh --features daemon --test nebula_withdrawals_cli \
+    -- --include-ignored --nocapture
+```
+
+The withdrawn device and one retained device establish contacts before
+withdrawal. The withdrawn device exchanges text and receives a verified file.
+After the first receiver applies the signed withdrawal and again after the
+Nebula daemons restart, its SimpleX client still accepts a new message locally.
+The intended recipient observes no delivery during each eight-second check,
+while the retained device can exchange new messages in both directions.
+The independent TCP checks verify rejection of fresh connections from both
+overlapping certificates at both receivers. SimpleX contact state remains
+on the devices, so restore or re-enrolment policy must account for messages
+that a client has already queued.
