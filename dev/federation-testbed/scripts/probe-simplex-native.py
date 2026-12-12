@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from lab_network import eventually, namespace, network_node, run, start, stop
+from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab as simplex
 
 NETWORK_GID = "a52b57f20a"
@@ -19,6 +19,7 @@ RELAY_NAME = "simplex.prudent.invalid"
 PORT = 16384
 SMP_PORT, XFTP_PORT = 5223, 5443
 OBSERVATION_SECONDS = 8
+LAN_PREFIXES = {index: f"fd29:a508:aa0{index}::" for index in (1, 2, 3)}
 CONNECT = """
 import socket, sys
 try:
@@ -30,8 +31,9 @@ else:
 """
 
 
-def provision(directory, daemon, authority, start_ms):
-    pin = json.loads(run(authority, "initial", directory, str(start_ms)))
+def provision(directory, daemon, authority, start_ms, gateways):
+    mode = "gateways" if gateways else "initial"
+    pin = json.loads(run(authority, mode, directory, str(start_ms)))
     slots = {index: directory / f"node-{index}" for index in (1, 2, 3)}
     identities = {
         index: dict(line.split("=", 1) for line in run(
@@ -48,8 +50,10 @@ def provision(directory, daemon, authority, start_ms):
         status = slot / "status.sqlite"
         history_id = run(daemon, "init-status-history", "--out", status).rsplit("\nstore_id=", 1)[1]
         config = slot / "mesh.toml"
+        prefixes = [LAN_PREFIXES[index] + "/64"] if gateways else []
         config.write_text(f"""
 listen = "192.0.2.{index}:{PORT}"
+federated_prefixes = {json.dumps(prefixes)}
 keys_dir = {json.dumps(str(slot / "keys"))}
 site_root_pubkey_path = {json.dumps(str(directory / "site.cbor"))}
 bootstrap_list_path = {json.dumps(str(bootstrap))}
@@ -100,11 +104,35 @@ def check_withdrawal(nodes, clients, phase):
                         f"withdrawn device regained native TCP access {phase}")
 
 
-def conduct(directory, daemon, authority, assets):
+def attach_lan(stack, gateway, index):
+    client = isolated_node(stack)
+    prefix = LAN_PREFIXES[index]
+    run(*namespace(gateway, "ip", "link", "add", "client-lan", "type", "veth",
+                   "peer", "name", "gateway-lan", "netns", str(client.pid)))
+    run(*namespace(gateway, "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1"))
+    for node, device, address in ((gateway, "client-lan", prefix + "1"),
+                                  (client, "gateway-lan", prefix + "2")):
+        run(*namespace(node, "ip", "link", "set", device, "up"))
+        run(*namespace(node, "ip", "-6", "addr", "add", f"{address}/64", "dev", device, "nodad"))
+    for other, remote_prefix in LAN_PREFIXES.items():
+        if other != index:
+            run(*namespace(client, "ip", "-6", "route", "add", f"{remote_prefix}/64",
+                           "via", prefix + "1", "dev", "gateway-lan"))
+    return client
+
+
+def add_gateway_routes(gateways):
+    for index, gateway in gateways.items():
+        for other, prefix in LAN_PREFIXES.items():
+            if other != index:
+                run(*namespace(gateway, "ip", "-6", "route", "replace", f"{prefix}/64", "dev", "prdt0"))
+
+
+def conduct(directory, daemon, authority, assets, gateways):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
-    slots, identities = provision(directory, daemon, authority, start_ms)
-    relay_ip = identities[1]["address"]
+    slots, identities = provision(directory, daemon, authority, start_ms, gateways)
+    relay_ip = LAN_PREFIXES[1] + "2" if gateways else identities[1]["address"]
     hosts = directory / "hosts"
     hosts.write_text(f"127.0.0.1 localhost\n::1 localhost\n{relay_ip} {RELAY_NAME}\n")
     run("mount", "--bind", hosts, "/etc/hosts")
@@ -112,29 +140,34 @@ def conduct(directory, daemon, authority, assets):
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
         nodes = {i: network_node(stack, i) for i in slots}
-        simplex.check_disconnected(nodes.values())
+        endpoints = {i: attach_lan(stack, nodes[i], i) for i in slots} if gateways else nodes
+        tested_nodes = [*nodes.values(), *endpoints.values()] if gateways else nodes.values()
+        simplex.check_disconnected(tested_nodes)
         daemons = {i: start_daemon(stack, nodes[i], daemon, slots[i], "initial") for i in slots}
+        if gateways:
+            add_gateway_routes(nodes)
         for index in (2, 3):
             routing = json.loads(run(*namespace(nodes[index], "ip", "-6", "-j", "route", "get", relay_ip)))
             simplex.require(routing[0]["dev"] == "prdt0", "relay is not routed through the native TUN")
-        subprocess.run(namespace(nodes[1], "nft", "-f", "-"), input=f"""
+        allowed_interface = "gateway-lan" if gateways else "prdt0"
+        subprocess.run(namespace(endpoints[1], "nft", "-f", "-"), input=f"""
 table inet prudent_lab {{
     chain app_ingress {{
         type filter hook input priority 0; policy accept;
-        iifname != {{ "lo", "prdt0" }} tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} reject
+        iifname != {{ "lo", "{allowed_interface}" }} tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} reject
     }}
 }}
 """, text=True, check=True, timeout=8)
-        smp = simplex.relay(stack, nodes[1], smp_binary, directory, "smp", RELAY_NAME, SMP_PORT)
-        xftp = simplex.relay(stack, nodes[1], xftp_binary, directory, "xftp", RELAY_NAME, XFTP_PORT)
+        smp = simplex.relay(stack, endpoints[1], smp_binary, directory, "smp", RELAY_NAME, SMP_PORT)
+        xftp = simplex.relay(stack, endpoints[1], xftp_binary, directory, "xftp", RELAY_NAME, XFTP_PORT)
         for index in (2, 3):
             for port in (SMP_PORT, XFTP_PORT):
-                eventually(lambda: tcp_probe(nodes[index], RELAY_NAME, port) == "connected",
+                eventually(lambda: tcp_probe(endpoints[index], RELAY_NAME, port) == "connected",
                            "admitted device did not reach the relay over the native TUN", seconds=20)
-                simplex.require(tcp_probe(nodes[index], "192.0.2.1", port) == "denied",
+                simplex.require(tcp_probe(endpoints[index], "192.0.2.1", port) == "denied",
                                 "lab underlay exposed the application")
         alice, bob, carol = clients = tuple(
-            simplex.open_chat(stack, nodes[index], directory, chat, name, smp, xftp)
+            simplex.open_chat(stack, endpoints[index], directory, chat, name, smp, xftp)
             for index, name in enumerate(("Alice", "Bob", "Carol"), start=1)
         )
         for client in clients:
@@ -147,21 +180,24 @@ table inet prudent_lab {{
         size = simplex.verify_transfer(directory, alice, bob, "Bob")
 
         run(authority, "withdraw", directory, str(start_ms), str(round(time.time() * 1000)))
-        eventually(lambda: tcp_probe(nodes[2], RELAY_NAME, SMP_PORT) == "denied",
+        eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
                    "native runtime did not withdraw access after the signed publication", seconds=20)
-        check_withdrawal(nodes, clients, "after-withdrawal")
+        check_withdrawal(endpoints, clients, "after-withdrawal")
         for index, process in daemons.items():
             stop(process)
             daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart")
-        eventually(lambda: tcp_probe(nodes[3], RELAY_NAME, SMP_PORT) == "connected",
+        if gateways:
+            add_gateway_routes(nodes)
+        eventually(lambda: tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
                    "retained device could not reach the relay after the restart", seconds=20)
-        check_withdrawal(nodes, clients, "after-restart")
+        check_withdrawal(endpoints, clients, "after-restart")
         simplex.require(all(process.poll() is None for process in daemons.values()),
                         "a stock native daemon exited")
-        simplex.check_disconnected(nodes.values())
+        simplex.check_disconnected(tested_nodes)
     return {
         "application_path": "SMP_and_XFTP_over_Prudent_kernel_TUN",
         "bootstrap": "operator_provisioned",
+        "application_endpoints": "behind_gateways" if gateways else "direct_mesh_members",
         "member_checks": "signed_credentials_and_status_with_signed_model_checkpoint",
         "internet_route": "absent_ipv4_and_ipv6",
         "direct_chat_code": "matched_and_verified",
@@ -179,17 +215,21 @@ def main():
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--daemon", type=Path, required=True)
     parser.add_argument("--authority", type=Path, required=True)
+    parser.add_argument("--behind-gateways", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_namespaces is None:
         parents = [os.open(f"/proc/self/ns/{name}", os.O_RDONLY) for name in ("net", "mnt")]
         for parent in parents:
             os.set_inheritable(parent, True)
-        os.execvp("unshare", ("unshare", "--user", "--map-root-user", "--net", "--mount",
+        command = ("unshare", "--user", "--map-root-user", "--net", "--mount",
                              "--propagation", "private", "--", sys.executable, "-B",
                              str(Path(__file__).resolve()), "--bin-dir", str(args.bin_dir.resolve()),
                              "--daemon", str(args.daemon.resolve()), "--authority", str(args.authority.resolve()),
-                             "--parent-namespaces", *(str(parent) for parent in parents)))
+                             "--parent-namespaces", *(str(parent) for parent in parents))
+        if args.behind_gateways:
+            command += ("--behind-gateways",)
+        os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
         simplex.require(parent.startswith(f"{name}:[") and parent != os.readlink(f"/proc/self/ns/{name}"),
@@ -199,7 +239,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="prudent-simplex-native-") as temporary:
         directory = Path(temporary)
         try:
-            result = conduct(directory, args.daemon, args.authority, simplex.checked_assets(args.bin_dir))
+            result = conduct(directory, args.daemon, args.authority,
+                             simplex.checked_assets(args.bin_dir), args.behind_gateways)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)
