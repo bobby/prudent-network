@@ -1,0 +1,140 @@
+# Scoped identity wire and test plan
+
+[ADR-0142](../decisions/ADR-0142-scoped-identity-lifecycle.md) proposes
+separate membership and device lifecycles. This plan records the wire
+changes required for that design. The current schemas remain authoritative
+until the corresponding changes, Rust and Go decoders, and vectors land.
+
+## Proposed claim changes
+
+Use exact deterministic CBOR and the current COSE profile. These proposed
+CDDL fragments describe common claims, with references to the existing
+bounded DID, status and timestamp types. Complete and validate the schema
+for each affected artifact before its implementation.
+
+```cddl
+identity-scope = bstr .size 32
+scoped-member-id = bstr .size 32
+scoped-device-id = bstr .size 32
+identity-epoch = 1..18446744073709551615
+identity-event-ref = bstr .size 32
+identity-suite = 1..65535
+
+identity-lineage = {
+  "scope": identity-scope,
+  "issuer": did_uri,
+  "issuer_epoch": identity-epoch,
+  "member_id": scoped-member-id,
+  "member_epoch": identity-epoch,
+  "device_id": scoped-device-id,
+  "device_sequence": identity-epoch,
+  "suite": identity-suite
+}
+```
+
+Scopes and member/device identifiers are random opaque values. The receiver
+selects the expected scope from independently authenticated network or service
+configuration. Interpret the suite only through the configured registry.
+A scope does not authorize a capability by itself. Document each key type's
+canonical encoding and exact length in its suite. Represent the current
+network keys using the existing four fixed-width fields and verify the exact
+full thumbprint. No unbounded opaque key blobs or unregistered suites.
+
+| Artifact | Required changes |
+| --- | --- |
+| Network Member VC | Include the identity lineage in the hybrid-signed credential, the intended routing network, the exact tuple and thumbprint, current validity, scope-limited capabilities and the current status reference. Continue content-bound detached receipts. |
+| Application device authorization | A distinct COSE purpose binds the application-domain lineage, the exact application signing key and suite, validity and status. Reference the current authorized lifecycle event when there is a predecessor. Give cross-application links independent scope and identifiers. Carry the assertion inside the selected authenticated application protocol. |
+| Device transition | Bind exact predecessor event, action, successor sequence, successor key representation, scope, applicability times and all changed authority references. Encode initial device enrollment without a predecessor as a distinct claim case. Use separately labeled approval evidence for member approval, issuer authorization, and successor proof of possession. |
+| Member lifecycle transition | Bind prior membership event and epoch, successor epoch, scoped member and authorized recovery context. Authenticate withdrawal and recovery through the claims and pinned roles required by the selected policy. Keep each device transition pointed at exactly one authorized member epoch. |
+| Site authority transition | Bind prior issuer epoch and event, successor epoch and full replacement keys, scope and recovery policy/configuration reference. Include proofs appropriate to ordinary rotation or recovery, a cutover time and the private log receipt. |
+| Persisted current state | Key by authority, domain, member and device as applicable. Store floors and exact accepted event digests, including withdrawals and conflict marks needed for restart and reconciliation. Persist grants and source updates transactionally. Use separately selected continuity anchors for restored-state detection under ADR-0141. |
+
+Give new signed purposes explicit registry entries before encoding them.
+Select an unambiguous, domain-separated content commitment for predecessor
+references over the canonical claims representation. Include issuer, scope,
+artifact purpose and suite in the reference contract. Exclude detachable
+proofs whose refresh does not change those claims. Require the predecessor
+digest and event sequence for each successor. Verify the exact prior accepted
+authority, distinguish genesis from rotation, reject overflow, and cap
+transition and proof chain length before decoding or iterating. Do not
+truncate the identifiers when authorizing an operation.
+
+## Signed scope inventory
+
+The expected binding for an operation comes from the verified request,
+configured authority, selected current peer or authenticated group context.
+A verifier never learns its expected binding solely from the incoming object.
+Signed fields and external AAD may each carry context. Required values must
+agree wherever both are present. Preserve a portable issuer object only when
+its consumer checks the separate audience-bound access evidence.
+
+The inventory covers the current closed `CosePurpose` registry. A proposed
+binding is an implementation requirement for the corresponding retained path.
+Existing native routing and L2 bindings stay in their own layer. Configure
+different GIDs and L2 group IDs for separately isolated routing domains that
+share authority, and keep the full configured audience ID for admission.
+Consumers that do not implement a required scope check cannot claim that
+isolation.
+
+| Purpose | Scope disposition |
+| --- | --- |
+| `oid4vci-proof` | Check the issuer endpoint, issuance session, intended audience, requested action and exact new device keys. Bind the challenge to the same request and consume it only after verification. |
+| `reaffirmation-challenge` | Bind the selected Site, relying domain, challenge session and previously verified member/device. Expire and consume against that exact session. |
+| `member-vc` | Require the selected issuer, audience and device binding. A deliberately shared federation audience is portable across its authorized Sites. An independently configured network or service uses its own credential. |
+| `x-site-trust` | Require the configured issuer/subject pair, authorized federation audience and effective delegation scope. An explicit common federation policy can authorize multiple Sites. |
+| `federation-group` | Bind the authorized federation audience and exact group under the configured authority. Check membership and capability ceilings on the receiving path. |
+| `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
+| `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
+| `offline-offer` | Verify the intended issuer, audience and issuance action against the local officer/issuer policy before redemption. Keep single-use storage bound to that authorized issuer and offer identity. |
+| `meshcore-psk` | Verify the expected Site, full recipient and exact LoRa group. Apply the local group and generation checks before installing key material. |
+| `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
+| `status-snapshot` | Bind the pinned publisher and catalogue, and use a configured audience where the snapshot carries authorization policy. An issuer's shared snapshot may serve several authorized domains without authorizing admission to any of them. |
+| `status-mutation` | Retain the expected issuer binding. Route the mutation only through the correct authenticated publisher, reference and stream policy. Denial evidence can affect every authorized reference to that issuer object. |
+| `did-document` | Bind the configured Site DID/origin and applicable authority epoch. A document establishes issuer keys. Audience-specific admission remains a separate verifier decision. |
+| `disaster-officer-set` | Bind Site and officer generation. Keep sets issuer-scoped only where every actual round additionally binds its authorized deployment and network. |
+| `disaster-log-entry` | Bind Site, deployment/network, round, authority epoch and predecessor. Verify before interpreting issuance or round changes. |
+| `disaster-batch` | Bind the same Site, deployment and round when checking the original entries and private log commitment. The batch supplies audit evidence. Authority continues to depend on the policy for each issuance. |
+| `root-announcement` | Retain verification against the locally configured GID under ADR-0137 and require the current full sender identity and role. |
+| `peer-advertisement` | Retain verification against the locally configured GID under ADR-0137 and require the current full identity, route scope and applicable role. |
+| `bootstrap-list` | Retain the configured Site context and independently check the expected GID and freshness per ADR-0136. Keep discovery separate from admission. |
+| `l2-boot-nonce` | Retain the configured 16-byte group context under ADR-0138. Require current membership and the applicable generation/replay rules. |
+| `l2-group-epoch` | Retain the configured group context under ADR-0138. Check issuer role, recipient and durable group epoch policy. |
+| `l2-pairwise-init` | Retain configured group context under ADR-0138. Check full participant identities and current key-establishment context. |
+| `l2-pairwise-response` | Retain configured group context under ADR-0138. Check the matching initiation and participants before accepting keys. |
+| `tls-key-delegation` | Retain explicit checks of the configured GID, expected certificate role/key, full four-key binding, derived address and validity. A valid delegation still requires live proof of possession and applicable admission. |
+
+Additional retained signatures need their own checks. Bind the raw RAC proof
+to the verified challenge, expected Site key and selected scope. Bind each raw
+officer authorization to the full deployment, round and intended subject.
+Bind AEM control to its authenticated peer and network before accepting
+state. #79 tracks the inventory and conformance of raw signing inputs,
+including the PinSketch failure and disaster helpers that still pass digest
+inputs. An adapter consuming a credential or an MLS/application signing
+operation must have a separate expected context. Check certificate,
+allowlist, group or service mappings in the selected production consumer. A
+passing Prudent signature test cannot establish an adapter's behavior.
+
+## Evidence before rollout
+
+- Produce Rust and Go byte-equality vectors for each retained new or changed
+  artifact, including canonical claim bytes, COSE protected fields, exact
+  external AAD, predecessor reference and verification result. Use independently
+  prescribed COSE inputs where applicable.
+- Use two domains with intentionally reused roots and device keys as a
+  verifier negative. Verify each scoped proof through its actual receiving
+  operation. Include the wrong domain with an otherwise authorized issuer, a
+  valid credential in the intentionally shared federation audience, and an
+  issuer status object that remains valid for exact authorized references.
+- Verify rotation, wrong predecessor, rollback, conflicting successor,
+  withdrawal, root replacement, unsupported and downgraded suites. Preserve
+  unrelated members' validity. Exercise restart and recovery with the same
+  production policy through tokio and deterministic simulation where supported.
+- Present a known contact with an issuer-signed but unapproved replacement key.
+  Verify that the client withholds private content until there is a validated
+  transition or explicit out-of-band reverification. Exercise device removal,
+  a client behind a router, and group rekeying on the selected application.
+- Inspect public discovery output, logged commitments, exported diagnostics
+  and normal peer presentations. Verify that public and cross-domain output
+  lacks shared per-member identifiers, shared device keys, or contact records.
+  Verify actual address cutover and old-key withdrawal on the selected network
+  consumer.

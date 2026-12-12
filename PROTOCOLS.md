@@ -245,9 +245,15 @@ For ChaCha20-Poly1305 at the protocols' signing/encryption surface:
 
 ## 4. Cross-protocol cryptographic identifiers
 
-### 4.1 Member identity is one keypair
+[ADR-0142](decisions/ADR-0142-scoped-identity-lifecycle.md) proposes scoped
+human membership and device-key transitions while preserving this section's
+current cross-binding for a device in a network. Its
+[wire and test plan](docs/scoped-identity-wire.md) tracks the required
+context checks and cutover evidence under #62/#79.
 
-Both protocols bind to a single member identity. A member generates four keys exactly once:
+### 4.1 Member device key binding
+
+Both protocols bind a member device to the same four keypairs in the current profile:
 
 ```
 ed25519_priv, ed25519_pub      ← Ed25519 keygen
@@ -266,11 +272,14 @@ pubkey_thumbprint = SHA-256(
 
 Where `‖` is bytewise concatenation in this fixed order. The pubkey thumbprint is:
 - The `subject_pubkey_thumbprint` field in admission-layer member VCs
-- The HKDF input (with network GID salt) that produces the mesh-routing IPv6 interface ID
 - The identifier in mesh-routing root election (lowest thumbprint wins)
 - The identifier in mesh-routing peer advertisements
 
-**A verifier holding a member's VC can derive the member's expected mesh-routing IPv6 address** without further information, and vice versa: the IPv6 address binds to the four public keys, which bind to the VC.
+The IPv6 interface ID uses the same concatenated public-key bytes as HKDF
+input, with the configured network GID in the salt. A verifier can therefore
+derive the device's expected IPv6 address from the credential's public key
+tuple and the configured network GID. A bare address supplies neither the
+public keys nor evidence of a valid credential.
 
 ### 4.2 Site identity is also one keypair
 
