@@ -12,8 +12,11 @@ The phasing roadmap in *Prudent Protocols* §5 defines the four operational phas
 
 [Readiness and evidence](docs/readiness.md) records current software
 coverage and outstanding deployment gates. Historical phase-closeout entries
-record what those phases demonstrated. Pilot exit requires the selected-path
-evidence in [Milestone 1](https://github.com/bobby/prudent-network/milestone/1).
+record what those phases demonstrated. [ADR-0085](decisions/ADR-0085-trusted-community-pilot-scope.md)
+proposes a mobile messaging trial and a separate synthetic HaLow field exercise.
+It specifies the existing-routing comparison, the circumstances that would
+make a custom data plane a pilot dependency, and the evidence the selected paths
+must produce for [Milestone 1](https://github.com/bobby/prudent-network/milestone/1).
 
 ## 2. Lessons learned from prior work
 
