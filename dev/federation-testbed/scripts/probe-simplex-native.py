@@ -170,40 +170,40 @@ def check_partition(nodes, endpoints, clients, daemons):
     }
 
 
-def check_checkpoint_growth(source, daemon, slots, start_ms):
+def check_checkpoint_growth(source, daemon, nodes, slots, start_ms):
     env = os.environ | {"SSL_CERT_FILE": str(source.ca)}
 
-    def refresh(slot):
+    def refresh(index):
         return subprocess.run(
-            (daemon, "refresh-checkpoint-history", "--config", slot / "mesh.toml",
-             "--log-url", CHECKPOINT_PREFIX),
+            namespace(nodes[index], daemon, "refresh-checkpoint-history", "--config",
+                      slots[index] / "mesh.toml", "--log-url", CHECKPOINT_PREFIX),
             env=env, check=False, capture_output=True, text=True, timeout=20,
         )
 
-    def accepted(slot):
-        result = refresh(slot)
+    def accepted(index):
+        result = refresh(index)
         simplex.require(result.returncode == 0, f"checkpoint refresh failed: {result.stderr.strip()}")
         return result.stdout.strip()
 
     original = f"checkpoint tree size 3 first observed at {start_ms // 1000}"
-    for slot in slots.values():
-        simplex.require(accepted(slot) == original, "reading the same head changed its observation")
+    for index in slots:
+        simplex.require(accepted(index) == original, "reading the same head changed its observation")
     source.set_tile_available(False)
     source.serve_grown_checkpoint(True)
     previous = source.count_responses(503, TILE_PATH)
-    rejected = refresh(slots[1])
+    rejected = refresh(1)
     simplex.require(rejected.returncode != 0 and source.count_responses(503, TILE_PATH) == previous + 1,
                     "the stock refresh accepted growth without the required tile")
     source.serve_grown_checkpoint(False)
-    simplex.require(accepted(slots[1]) == original, "unavailable tile advanced the retained checkpoint")
+    simplex.require(accepted(1) == original, "unavailable tile advanced the retained checkpoint")
 
     source.set_tile_available(True)
     source.serve_grown_checkpoint(True)
-    for slot in slots.values():
-        grown = accepted(slot)
+    for index in slots:
+        grown = accepted(index)
         simplex.require(grown.startswith("checkpoint tree size 4 first observed at "),
                         "the consistent grown checkpoint was not retained")
-        simplex.require(accepted(slot) == grown, "an unchanged HTTPS checkpoint renewed its authority")
+        simplex.require(accepted(index) == grown, "an unchanged HTTPS checkpoint renewed its authority")
     return {
         "missing_tile": "growth_rejected_with_original_floor_retained",
         "consistent_growth": "accepted_at_all_receivers",
@@ -278,7 +278,7 @@ table inet prudent_lab {{
         size = simplex.verify_transfer(directory, alice, bob, "Bob")
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
-        checkpoint = check_checkpoint_growth(source, daemon, slots, start_ms) if checkpoint_check else None
+        checkpoint = check_checkpoint_growth(source, daemon, nodes, slots, start_ms) if checkpoint_check else None
 
         if source is not None:
             already_failed = source.count_responses(503)
