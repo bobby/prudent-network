@@ -456,3 +456,19 @@ native probe checks group removal before its separate signed-network
 withdrawal. The group check does not measure removal of previously delivered
 content or a field operator's device recovery workflow.
 [Upstream group commands](https://simplex.chat/docs/cli.html#groups)
+
+### Temporary loss of a gateway's upstream link
+
+Use `--behind-gateways --partition-check` with the native command. The drill
+takes down one gateway's upstream interface while leaving its client LAN
+link up. A local ping still reaches the isolated gateway, and the connected
+LANs continue their SimpleX exchange. The isolated client's relay connection
+fails and its new message is accepted locally. The recipient watches for
+early delivery for eight seconds.
+
+The probe restores the link, then requires fresh relay access, delivery of
+that same queued message, and a new reply over the existing contacts. The
+daemon, relay and clients keep running throughout this phase. The trial uses
+one virtual gateway link and pre-provisioned peers. Longer partitions,
+stable-root reconvergence, and local service at both physical sites need
+their own evidence.
