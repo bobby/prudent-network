@@ -167,7 +167,7 @@ impl<'a, C: STHCache> RekorClientBuilder<'a, C> {
     }
 }
 
-fn checkpoint_client_builder() -> reqwest::ClientBuilder {
+pub(super) fn checkpoint_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -176,7 +176,7 @@ fn checkpoint_client_builder() -> reqwest::ClientBuilder {
         .timeout(std::time::Duration::from_secs(RESPONSE_TIMEOUT_SECS))
 }
 
-fn valid_checkpoint_url(url: &Url) -> bool {
+pub(super) fn valid_checkpoint_url(url: &Url) -> bool {
     url.scheme() == "https"
         && url.has_host()
         && url.username().is_empty()
@@ -191,7 +191,7 @@ fn valid_checkpoint_url(url: &Url) -> bool {
 /// trailing slash) would otherwise see `refresh_sth("checkpoint")`
 /// resolve against `https://logs.example/checkpoint` instead of
 /// `https://logs.example/prudent/checkpoint`.
-fn normalise_base_url(mut url: Url) -> Url {
+pub(super) fn normalise_base_url(mut url: Url) -> Url {
     if !url.path().ends_with('/') {
         let new_path = format!("{}/", url.path());
         url.set_path(&new_path);
@@ -359,29 +359,7 @@ impl<C: STHCache> RekorClient<'_, C> {
                 resp.status()
             )));
         }
-        // Reject early on a misbehaved server that *does* advertise a
-        // body bigger than our cap, before any bytes are pulled.
-        if let Some(len) = resp.content_length() {
-            if len > MAX_RESPONSE_BYTES as u64 {
-                return Err(RekorError::Transport(format!(
-                    "response body too large: content-length {len}"
-                )));
-            }
-        }
-        // Stream-accumulate so we hit the cap before the full body is
-        // ever buffered. content-length is advisory; chunked transfers
-        // and lying servers are the case this guards against.
-        let mut buf = Vec::with_capacity(4 * 1024);
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| RekorError::Transport(e.to_string()))?;
-            if chunk.len() > MAX_RESPONSE_BYTES - buf.len() {
-                return Err(RekorError::Transport(format!(
-                    "response body too large: would exceed {MAX_RESPONSE_BYTES} bytes"
-                )));
-            }
-            buf.extend_from_slice(&chunk);
-        }
+        let buf = bounded_body(resp, MAX_RESPONSE_BYTES).await?;
         self.ingest_checkpoint(&buf, time.now_ms()? / 1_000)
     }
 
@@ -390,6 +368,33 @@ impl<C: STHCache> RekorClient<'_, C> {
     pub fn cache(&self) -> &C {
         self.cache
     }
+}
+
+pub(super) async fn bounded_body(
+    response: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, RekorError> {
+    if let Some(len) = response.content_length() {
+        if len > max as u64 {
+            return Err(RekorError::Transport(format!(
+                "response body too large: content-length {len}"
+            )));
+        }
+    }
+    // Content-Length is advisory. Cap streamed and undeclared bodies too.
+    let mut bytes = Vec::with_capacity(max.min(4 * 1024));
+    let mut body = response.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk =
+            chunk.map_err(|error| RekorError::Transport(error.without_url().to_string()))?;
+        if chunk.len() > max - bytes.len() {
+            return Err(RekorError::Transport(format!(
+                "response body too large: would exceed {max} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

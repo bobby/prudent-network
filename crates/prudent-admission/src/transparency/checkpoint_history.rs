@@ -67,6 +67,14 @@ pub struct CheckpointHistory {
 }
 
 impl CheckpointHistory {
+    pub(super) fn log_id(&self) -> LogId {
+        self.pin.id()
+    }
+
+    pub(super) fn origin(&self) -> &str {
+        self.pin.origin()
+    }
+
     /// Initialize a new floor from an operator-provisioned signed note and
     /// its trusted observation time. An existing file is never overwritten.
     pub fn initialize(

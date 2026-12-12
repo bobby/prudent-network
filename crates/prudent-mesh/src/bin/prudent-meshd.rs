@@ -81,6 +81,14 @@ enum Cmd {
         #[arg(long, value_name = "BINARY_PATH")]
         proof: PathBuf,
     },
+    /// Fetch and verify a checkpoint advance from a C2SP tiled log.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    RefreshCheckpointHistory {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "HTTPS_PREFIX")]
+        log_url: String,
+    },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
     /// stats UDS, and blocks until SIGTERM / SIGINT.
@@ -241,6 +249,28 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             let history = checkpoint::configured_history(&config)?;
             let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
             let checkpoint = checkpoint::advance(history, &note, &proof, time)?;
+            println!(
+                "checkpoint tree size {} first observed at {}",
+                checkpoint.tree_size, checkpoint.observed_at
+            );
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::RefreshCheckpointHistory { config, log_url } => {
+            use prudent_core::clock::{DecisionTime, SystemClock};
+            use prudent_mesh::daemon::checkpoint;
+
+            let config = validate_config(&config)?;
+            let history = checkpoint::configured_history(&config)?;
+            let source = checkpoint::tile_source(history, &log_url)?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(DaemonError::Runtime)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let checkpoint = runtime
+                .block_on(source.refresh(time))
+                .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
             println!(
                 "checkpoint tree size {} first observed at {}",
                 checkpoint.tree_size, checkpoint.observed_at
