@@ -5,6 +5,9 @@
 **Deciders:** Bobby Calderwood (Evident Systems)
 **Related:** ADR-0042 (Phase 2B.1 routing freshness-signal decision — pattern this ADR mirrors); ADR-0040 (project-wide L25 tag pin); ADR-0048 (inter-peer datagram framing, the channel `PinSketchFailure` rides); ADR-0049 / 0050 (hybrid TLS, the per-connection auth this ADR relies on); `MESH_ROUTING.md §6`; NEGENTROPY.md; lessons **L7**, **L11**, **L14**, **L18**, **L25**, **L26**, **L27**
 
+The planned PinSketch failure wire message and preparatory signing input
+were retired by [ADR-0145](ADR-0145-retire-unused-aem-failure-message.md).
+
 ## Context
 
 `MESH_ROUTING.md §6` defines a two-tier anti-entropy stack: PinSketch primary (§6.1), Negentropy fallback (§6.2), schedule + backoff (§6.3), cuckoo-filter FPR demerit (§6.4). The spec text leaves **three load-bearing questions unresolved**. Each affects wire format and state-machine semantics, so they MUST be decided in an ADR before any algorithm code lands (Phase 2D.1 PinSketch, 2D.3 Negentropy, 2D.4 schedule, 2D.5 demerit).

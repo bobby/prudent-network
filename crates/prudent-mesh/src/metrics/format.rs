@@ -665,7 +665,7 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     emit(
         &mut s,
         "aem_pinsketch_decode_failed_total",
-        "PinSketch decode failures signalled by a peer (PinSketchFailure wire artifact received); drives the §6.2 transition to Negentropy fallback.",
+        "Local PinSketch decode failures in an in-flight reconciliation.",
         metrics.aem_pinsketch_decode_failed_total(),
     );
     emit(

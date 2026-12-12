@@ -20,8 +20,6 @@
 
 use thiserror::Error;
 
-use super::transition::PinSketchFailureReason;
-
 /// Wire-level + I/O errors raised by the [`crate::aem`] module (L11).
 #[derive(Debug, Error)]
 pub enum AemError {
@@ -48,8 +46,7 @@ pub enum AemError {
     },
 
     /// The wire artifact carried a known field with an unknown
-    /// discriminator value (e.g., a `PinSketchFailureReason` future
-    /// protocol revision added without bumping the protocol `v` field).
+    /// discriminator value.
     #[error("aem unknown discriminator for field {field:?}: {value}")]
     UnknownDiscriminator { field: &'static str, value: u64 },
 }
@@ -78,13 +75,6 @@ pub enum AemRejection {
     #[error("aem peer-demerit observation for unknown peer")]
     UnknownPeerForDemerit,
 
-    /// `PinSketchFailure` arrived but the reason field is a known
-    /// discriminator that the engine has no transition rule for
-    /// (e.g., a future-protocol reason backported via a downgrade
-    /// — defensive guard).
-    #[error("aem PinSketchFailure with reason {reason:?} has no transition rule")]
-    UnhandledFailureReason { reason: PinSketchFailureReason },
-
     /// Engine `peer_state` map is at `MAX_TRACKED_PEERS` and the
     /// inbound input came from a peer not already tracked. Caller
     /// must evict before this input can be re-processed.
@@ -106,7 +96,7 @@ pub enum AemRejection {
     SimultaneousSessionsAtCap { cap: usize },
 }
 
-/// Frame-kind discriminator for [`AemRejection::OutOfPhase`].
+/// Frame or local decode-event discriminator for [`AemRejection::OutOfPhase`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameKind {
     PinSketch,

@@ -1,11 +1,8 @@
 //! `PinSketch` wire type for the §6.1 primary reconciliation path
 //! (Phase 2D.1).
 //!
-//! Carries a serialized `minisketch` set-reconciliation sketch
-//! between peers. When differences exceed the sketch capacity, the
-//! receiver signals failure via
-//! [`super::pinsketch_failure::PinSketchFailure`], triggering the
-//! §6.2 Negentropy fallback per ADR-0055.
+//! Carries a serialized minisketch set-reconciliation sketch between peers.
+//! The mesh receiver passes decoding failures to its local reconciler.
 //!
 //! # Wire format
 //!
