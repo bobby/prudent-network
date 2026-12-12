@@ -39,9 +39,12 @@ fn presentation(vc: &LoggedEnvelope44) -> VcPresentation {
     }
 }
 impl Harness {
-    async fn new(a: &Party, vc: &LoggedEnvelope44) -> Self {
+    async fn new(a: &Party, b: &Party, vc: &LoggedEnvelope44) -> Self {
         let clock = Arc::new(FixedClock::new(NOW_MS));
         let context = AdmissionContext {
+            credential_recipients: Arc::new(std::collections::HashSet::from([b
+                .typed
+                .thumbprint()])),
             local_vc: Arc::new(presentation(vc)),
             clock: clock.clone(),
             revocation_source: None,
@@ -286,7 +289,7 @@ impl FlowFixture {
                 required_scope: Scope::admission("mesh.peer").unwrap(),
             });
         }
-        let harness = Harness::new(&a, &avc).await;
+        let harness = Harness::new(&a, &b, &avc).await;
         let forwarding = tokio::spawn(crate::data_plane::outbound_loop(
             harness.tun.clone(),
             harness.next_hop(&a),

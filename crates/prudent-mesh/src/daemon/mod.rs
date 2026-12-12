@@ -454,6 +454,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 });
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
+            credential_recipients: Arc::new(cfg.credential_recipients.clone()),
             clock: clock.clone(),
             revocation_source,
             admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -863,6 +864,10 @@ fn handle_sighup_reload(
     let probe_cfg: &DaemonConfig = reloaded_cfg.as_ref().unwrap_or(in_memory_cfg);
     if probe_cfg.status_history != in_memory_cfg.status_history {
         tracing::warn!("reload: status history configuration changed; restart to apply");
+    }
+
+    if probe_cfg.credential_recipients != in_memory_cfg.credential_recipients {
+        tracing::warn!("reload: credential recipients changed. Restart to apply");
     }
 
     if probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history

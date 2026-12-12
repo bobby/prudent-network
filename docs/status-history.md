@@ -76,6 +76,22 @@ bytes supply identity only. Use `status_source = "snapshot"` to read
 authority from the separately configured local status file. Changing the
 mode or HTTPS catalogue requires a restart.
 
+## Credential recipients
+
+Set the top-level `credential_recipients` array to the full, lowercase,
+64-character hex device thumbprints of peers permitted to receive this
+node's admission credential. Read the thumbprint with
+`prudent-meshd node-info --keys-dir <dir>` on the device. Verify that
+identity through a trusted enrollment channel and configure both ends
+of each link. With
+an empty or absent list, the admission-enabled daemon starts and closes
+peer connections before sharing credentials. Discovery and bootstrap
+continue to locate peers. The node confirms the full identity against
+the certificate authenticated by the live TLS handshake before sending
+any credential evidence. All ordinary admission checks still apply.
+Restart to apply recipient changes.
+
+
 ## Pinned checkpoint history
 
 Both status modes require a separate protected checkpoint history when

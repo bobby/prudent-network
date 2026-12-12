@@ -309,6 +309,11 @@ async fn native_withdrawal(hop: Option<usize>, unavailable_member_status: bool) 
         vec![],
         watch::channel(Vec::new()).1,
         Some(AdmissionContext {
+            credential_recipients: Arc::new(std::collections::HashSet::from([w
+                .remote
+                .keys
+                .thumbprint()
+                .unwrap()])),
             local_vc: Arc::new(presentation(&w, false)),
             clock: clock.clone(),
             revocation_source: Some(RevocationSource {

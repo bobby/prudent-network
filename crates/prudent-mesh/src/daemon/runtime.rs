@@ -984,10 +984,10 @@ pub type AdmittedMemberRegistry = Arc<
 #[cfg(feature = "admission-trust")]
 #[derive(Clone)]
 pub struct AdmissionContext {
-    /// The VC presentation this daemon offers to every peer. Wrapped
-    /// in `Arc` so the per-task clones don't reallocate the
-    /// underlying CBOR bytes.
+    /// The VC presentation offered to explicitly provisioned recipients.
     pub local_vc: Arc<crate::trust::VcPresentation>,
+    /// Full TLS-authenticated device identities eligible to receive the presentation.
+    pub credential_recipients: Arc<std::collections::HashSet<PubkeyThumbprint>>,
     /// Wall-clock source for `vc_negotiate`. Held behind
     /// `Arc<dyn Clock>` so the gate site never reads
     /// `std::time::SystemTime::now()` directly — production passes
@@ -1222,6 +1222,12 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
     #[cfg(feature = "admission-trust")]
     if let Some(admission) = &admission {
         if conn.endpoint().trust_mode().requires_vc_exchange() {
+            if !admission.credential_recipients.contains(&peer_thumb) {
+                metrics.inc_production_credential_recipient_denied();
+                conn.retire();
+                return Ok(());
+            }
+
             // L26: now_ms is sourced from the caller-supplied
             // `Arc<dyn Clock>` on `AdmissionContext`, not from a
             // direct `SystemTime::now()` read. Production wires

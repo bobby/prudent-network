@@ -73,6 +73,7 @@ pub enum FrameKind {
 pub struct MeshMetrics {
     production_connection_closed_rejected: AtomicU64,
     production_connection_missing_context: AtomicU64,
+    production_credential_recipient_denied: AtomicU64,
     production_connection_policy_changed: AtomicU64,
     production_connection_replaced: AtomicU64,
     production_connection_duplicate_rejected: AtomicU64,
@@ -1837,6 +1838,15 @@ impl MeshMetrics {
         self.production_connection_closed_rejected
             .load(Ordering::Relaxed)
     }
+    pub fn inc_production_credential_recipient_denied(&self) {
+        self.production_credential_recipient_denied
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn production_credential_recipient_denied_total(&self) -> u64 {
+        self.production_credential_recipient_denied
+            .load(Ordering::Relaxed)
+    }
+
     pub fn inc_production_connection_missing_context(&self) {
         self.production_connection_missing_context
             .fetch_add(1, Ordering::Relaxed);

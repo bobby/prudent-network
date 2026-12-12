@@ -77,6 +77,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "production_credential_recipient_denied_total",
+        "Connections closed before sending any admission credentials because the TLS peer is outside the configured recipient set.",
+        metrics.production_credential_recipient_denied_total(),
+    );
+    emit(
+        &mut s,
         "production_connection_missing_context_total",
         "Connections rejected because required admission context was absent.",
         metrics.production_connection_missing_context_total(),
