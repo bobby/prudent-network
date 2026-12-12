@@ -303,6 +303,18 @@ impl World {
         self.cache = cache;
     }
 
+    pub fn grow_log_and_refresh_receipts(&mut self, now: u64) {
+        let mut unrelated = self.vc.clone();
+        unrelated.vc_id[0] ^= 1;
+        Self::anchor(
+            &self.log,
+            &self.sites[self.sites.len() - 1],
+            unrelated.encode_payload(),
+            CosePurpose::MemberVc,
+        );
+        self.refresh_receipts(now);
+    }
+
     pub fn refresh_receipts(&mut self, now: u64) {
         for e in core::iter::once(&mut self.evidence.envelope)
             .chain(self.evidence.chain.iter_mut().map(|l| &mut l.envelope))

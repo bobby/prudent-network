@@ -737,22 +737,10 @@ fn missing_foreign_path_and_unused_direct_path_are_rejected() {
 }
 #[test]
 fn checkpoint_recovery_requires_a_new_challenge_after_original_authority_expiry() {
-    use prudent_admission::transparency::{STHCache, SignedCheckpoint};
     let mut world = World::new(0);
-    let cp = &world.evidence.envelope.receipt.inclusion.checkpoint;
-    world
-        .cache
-        .advance(
-            &LOG,
-            SignedCheckpoint {
-                origin: "test-model".into(),
-                tree_size: cp.tree_size,
-                root_hash: cp.root_hash,
-                note_bytes: vec![],
-                observed_at: NOW / 1000 - 86_400 + 1,
-            },
-        )
-        .unwrap();
+    world.seed_checkpoint_observation(
+        NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
+    );
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
@@ -766,7 +754,7 @@ fn checkpoint_recovery_requires_a_new_challenge_after_original_authority_expiry(
         Err(RacError::ChallengeExpired { .. })
     ));
     assert!(store.get(&ID).unwrap().is_some());
-    world.refresh_receipts(NOW + 2002);
+    world.grow_log_and_refresh_receipts(NOW + 2002);
     assert!(matches!(
         server.handle_proof(
             &proof.encode(),
