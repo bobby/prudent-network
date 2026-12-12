@@ -116,8 +116,15 @@ claim; a subsequently received signed advertisement must pass the current
 ingest policy. Aggregate removal counters describe local cache transitions,
 not downstream enforcement acknowledgements. Native packet tests establish
 denial after the role event is applied, not at TLS completion or mailbox enqueue.
-Whole-session expiry/revocation and relayed advertisement provenance remain
-separate requirements (#72/#80).
+
+**Native session withdrawal (ADR-0114).** On a successful member-status poll,
+the native daemon MUST retire and close the exact still-current connection
+whose admitted member view was found inactive. The daemon checks ownership
+again after source I/O. An in-flight poll of a displaced connection cannot
+close its replacement. Physical connection cleanup publishes PeerDown for
+the current owner. Bytes dispatched before retirement may already be in
+flight. Retained authority-chain enforcement, polling failures and relayed
+advertisement provenance remain separate requirements (#72/#80).
 
 ### 3.4 Root election and RootAnnouncement
 

@@ -1,6 +1,6 @@
 # ADR-0075 — Mid-session revocation eviction (disconnect-sweep by revoked thumbprint)
 
-**Status:** Accepted
+**Status:** Superseded by ADR-0114 for the native daemon
 **Date:** 2026-06-01
 **Deciders:** Bobby Calderwood
 **Related:** ADR-0059 (post-handshake VC presentation / admission gate), ADR-0060 (RevocationMutation flood), ADR-0061 (PeerDown VC re-verification), ADR-0066 (disconnect_peer ordering), ADR-0024 (RevocationPoller). Closes issue #11 (eviction loop wired + tested end-to-end at the daemon level; the production signal *source* is dormant pending real status polling — see Scope/Consequences); ADR-0074 deferred this.

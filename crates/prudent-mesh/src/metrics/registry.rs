@@ -327,26 +327,13 @@ pub struct MeshMetrics {
     /// scrape (e.g., `env="prod"` label) or use a non-zero rate
     /// threshold when reading from a sim source.
     aem_disconnect_close_failed: AtomicU64,
-    /// ADR-0075: peers evicted by `TreeRunner::disconnect_revoked` —
-    /// mid-session revocation eviction. Bumped once per peer actually
-    /// found connected and disconnected because its thumbprint appeared
-    /// in the revoked set. Distinct from `aem_peer_disconnected` (which
-    /// counts AEM/operator disconnect *calls*): this is the
-    /// revocation-driven cause specifically (L11 /
-    /// `feedback_dedicated_failure_counters`). A healthy fleet sees this
-    /// move only on genuine credential revocations (a few/day per the
-    /// PROTOCOLS revocation budget).
+    /// Member-status evictions. The native daemon counts current connections
+    /// retired and closed when a successful poll finds the checked credential
+    /// revoked or expired (ADR-0114).
     peer_revocation_evicted: AtomicU64,
 
-    /// M4.2b (L28 / `feedback_dedicated_failure_counters`): the
-    /// `revocation_poll_loop` failed to advance mid-session revocation
-    /// enforcement on a tick — either `RevocationPoller::tick` returned
-    /// an error (an un-fetchable / tamper-failing status bucket), a
-    /// `register_member` call was rejected (poller caps), or the
-    /// `admitted_members` lock was poisoned. Each is a silent-drop path
-    /// that would otherwise halt eviction with no operator signal: a
-    /// persistently-nonzero rate here means connected-but-revoked peers
-    /// are no longer being evicted. A healthy daemon holds this at 0.
+    /// Failed daemon status checks, poller registrations or registry reads.
+    /// Each error may delay enforcement for one or more active connections.
     revocation_poll_failed: AtomicU64,
 
     // QUIC + inter-peer framing counters (Phase 2C.4, ADR-0051).
@@ -1085,16 +1072,12 @@ impl MeshMetrics {
         self.aem_peer_disconnected.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// ADR-0075: bump once per peer evicted by
-    /// `TreeRunner::disconnect_revoked` (mid-session revocation
-    /// eviction).
+    /// Record an eviction due to member status.
     pub fn inc_peer_revocation_evicted(&self) {
         self.peer_revocation_evicted.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// M4.2b (L28): bump once per `revocation_poll_loop` tick that could
-    /// not advance revocation enforcement (tick error, `register_member`
-    /// rejection, or a poisoned `admitted_members` lock).
+    /// Record a native status poll, registration or registry read failure.
     pub fn inc_revocation_poll_failed(&self) {
         self.revocation_poll_failed.fetch_add(1, Ordering::Relaxed);
     }
@@ -1460,13 +1443,11 @@ impl MeshMetrics {
     pub fn aem_peer_demerited_total(&self) -> u64 {
         self.aem_peer_demerited.load(Ordering::Relaxed)
     }
-    /// ADR-0075: cumulative peers evicted by `disconnect_revoked`
-    /// (mid-session revocation eviction).
+    /// Cumulative member-status evictions.
     pub fn peer_revocation_evicted_total(&self) -> u64 {
         self.peer_revocation_evicted.load(Ordering::Relaxed)
     }
-    /// M4.2b (L28): cumulative `revocation_poll_loop` ticks that failed
-    /// to advance revocation enforcement.
+    /// Cumulative failures during native status polling or reconciliation.
     pub fn revocation_poll_failed_total(&self) -> u64 {
         self.revocation_poll_failed.load(Ordering::Relaxed)
     }
