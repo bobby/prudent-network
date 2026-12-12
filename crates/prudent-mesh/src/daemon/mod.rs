@@ -116,6 +116,9 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("checkpoint observation time is in the future")]
     CheckpointObservationInFuture,
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    #[error("checkpoint source refresh: {0}")]
+    CheckpointRefresh(#[source] Box<prudent_admission::transparency::CheckpointTileError>),
     #[cfg(feature = "admission-trust")]
     #[error("HTTPS status source configuration: {source}")]
     HttpsStatus {

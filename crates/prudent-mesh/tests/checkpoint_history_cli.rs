@@ -107,6 +107,15 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
     assert!(!init().status.success());
     let history = CheckpointHistory::open_existing(&store, pin).unwrap();
     assert_eq!(history.current().unwrap().observed_at, observed_at);
+    let wrong_scheme = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        .args(["refresh-checkpoint-history", "--config"])
+        .arg(&config)
+        .args(["--log-url", "http://127.0.0.1/log"])
+        .output()
+        .unwrap();
+    assert!(!wrong_scheme.status.success());
+    assert!(String::from_utf8_lossy(&wrong_scheme.stderr).contains("invalid checkpoint endpoint"));
+    assert_eq!(history.current().unwrap().root_hash, seed);
 
     fs::write(&note_path, note(&signer, 2, grown)).unwrap();
     let advance = || {

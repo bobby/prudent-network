@@ -8,9 +8,10 @@
 //!
 //! `client` refreshes independently pinned signed checkpoints; `cache` enforces
 //! monotonic size, equal-size root equality, and nominal/disaster observation
-//! windows. Receipt roots/times cannot establish this trust. Complete historical
-//! consistency, tile reconstruction, trusted freshness and witness policy remain
-//! #14 gates; monotonic state alone is not an append-only consistency proof.
+//! windows. Receipt roots and times cannot establish this trust. The durable
+//! history verifies append-only consistency on advance. Its C2SP source derives
+//! consistency proofs from bounded hash tiles. Trusted freshness and witness
+//! policy remain deployment gates.
 //! `proof` supplies bounded RFC 6962 math and signed-note validation.
 //!
 //! Logged artifacts use `prudent_core::transparency` detached bundles. No UUID-
@@ -21,6 +22,10 @@ pub mod cache;
 mod checkpoint_history;
 #[cfg(feature = "durable-status")]
 pub use checkpoint_history::{CheckpointHistory, CheckpointHistoryError, MAX_CONSISTENCY_HASHES};
+#[cfg(feature = "durable-status")]
+mod checkpoint_tiles;
+#[cfg(feature = "durable-status")]
+pub use checkpoint_tiles::{CheckpointTileError, CheckpointTileSource};
 pub mod client;
 pub mod proof;
 
