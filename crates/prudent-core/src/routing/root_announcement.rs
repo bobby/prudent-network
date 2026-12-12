@@ -14,7 +14,8 @@ use alloc::vec::Vec;
 use dcbor::{Map, CBOR};
 
 use super::error::RoutingWireError;
-use crate::codec::cose::HybridEnvelope44;
+use crate::address::NetworkGid;
+use crate::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
 use crate::credentials::{
     extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -45,6 +46,11 @@ pub struct RootAnnouncement {
 }
 
 impl RootAnnouncement {
+    /// Select this artifact's COSE purpose and the locally configured GID.
+    pub const fn signing_context(network: &NetworkGid) -> CoseContext<'_> {
+        CoseContext::for_network(CosePurpose::RootAnnouncement, network)
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()

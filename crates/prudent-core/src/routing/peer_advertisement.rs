@@ -18,8 +18,8 @@ use dcbor::{CBORCase, Map, CBOR};
 use super::error::RoutingWireError;
 use super::root_announcement::{decode_keyset_field_named, keyset_to_map};
 use super::tree_coordinate::TreeCoordinate;
-use crate::address::{AddressError, Ipv6Address, Ipv6Prefix};
-use crate::codec::cose::HybridEnvelope44;
+use crate::address::{AddressError, Ipv6Address, Ipv6Prefix, NetworkGid};
+use crate::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
 use crate::credentials::{
     extract_bool, extract_bytes16, extract_bytes32, extract_protocol_version,
     extract_string_capped, extract_u64, insert_bytes, CredentialError, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -89,6 +89,11 @@ pub struct PeerAdvertisement {
 }
 
 impl PeerAdvertisement {
+    /// Select this artifact's COSE purpose and the locally configured GID.
+    pub const fn signing_context(network: &NetworkGid) -> CoseContext<'_> {
+        CoseContext::for_network(CosePurpose::PeerAdvertisement, network)
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()

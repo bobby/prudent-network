@@ -77,6 +77,7 @@ fn spawn_node(
     let thumb = typed.thumbprint();
     let keyset_bytes: KeySetBytes = (&typed).into();
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         // Very long tick interval so election/PeerAd traffic does not
         // saturate mailboxes during the RevMut flood window. The RevMut
         // flood is the thing under test; election convergence is not.

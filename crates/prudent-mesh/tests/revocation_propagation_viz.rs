@@ -86,6 +86,7 @@ fn spawn_node(
     let thumb = typed.thumbprint();
     let keyset_bytes: KeySetBytes = (&typed).into();
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         // Long tick interval — same rationale as the canonical
         // `revocation_propagation` test: keep election traffic from
         // crowding the flood under measurement.

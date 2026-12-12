@@ -22,6 +22,7 @@ use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{PeerAdvertisement, RootAnnouncement, TreeCoordinate};
 
+const FIXTURE_GID: NetworkGid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
 const T0: u64 = 1_700_000_000_000;
 
 const TREE_COORD_SEEDS: [[u8; 32]; 5] =
@@ -81,7 +82,7 @@ fn write_positive_root_announcements(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::RootAnnouncement,
+            RootAnnouncement::signing_context(&FIXTURE_GID),
             &root_sks.ed25519,
             &root_sks.mldsa,
         )
@@ -99,7 +100,7 @@ fn write_positive_root_announcements(dir: &Path) {
 fn write_positive_peer_advertisements(dir: &Path) {
     // Fixed network GID + root pubkey across all PA fixtures so they
     // could plausibly belong to the same tree.
-    let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+    let gid = FIXTURE_GID;
     let (root_ks, _) = derive_keyset_from_seed([0xB0; 32]);
     let root_thumb = root_ks.thumbprint().0;
     for (i, seed) in PEER_SEEDS.iter().enumerate() {
@@ -130,7 +131,7 @@ fn write_positive_peer_advertisements(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            PeerAdvertisement::signing_context(&FIXTURE_GID),
             &node_sks.ed25519,
             &node_sks.mldsa,
         )
@@ -174,7 +175,7 @@ fn write_positive_peer_advertisements(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            PeerAdvertisement::signing_context(&FIXTURE_GID),
             &node_sks.ed25519,
             &node_sks.mldsa,
         )
@@ -225,7 +226,7 @@ fn write_positive_peer_advertisements(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::PeerAdvertisement,
+            PeerAdvertisement::signing_context(&FIXTURE_GID),
             &node_sks.ed25519,
             &node_sks.mldsa,
         )
@@ -375,7 +376,7 @@ fn write_negative_vectors(dir: &Path) {
     // non-gateway. Built by encoding a real advert, decoding to a map,
     // and copying every field EXCEPT is_gateway into a fresh map.
     {
-        let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+        let gid = FIXTURE_GID;
         let (node_ks, _) = derive_keyset_from_seed(PEER_SEEDS[0]);
         let kb: KeySetBytes = (&node_ks).into();
         let addr = derive_address_rfc4193(gid, &kb).expect("derive");
@@ -432,7 +433,7 @@ fn write_negative_vectors(dir: &Path) {
     // The decoder must reject with `MissingField("federated_prefixes")` (L11) —
     // proving the M5 field is required, never defaulted to "no federation".
     {
-        let gid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
+        let gid = FIXTURE_GID;
         let (node_ks, _) = derive_keyset_from_seed(PEER_SEEDS[0]);
         let kb: KeySetBytes = (&node_ks).into();
         let addr = derive_address_rfc4193(gid, &kb).expect("derive");

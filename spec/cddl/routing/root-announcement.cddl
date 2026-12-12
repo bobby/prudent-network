@@ -1,6 +1,7 @@
 ; RootAnnouncement per MESH_ROUTING.md §3.4 — Phase 2B.0 / ADR-0041.
-; Wrapped in HybridEnvelope44; signing input is
-; SHA-256(b"prudent-root-announcement-v1\0" ‖ u32_be(len) ‖ payload).
+; Wrapped in HybridEnvelope44 with the root-announcement COSE purpose.
+; The external binding is the five raw bytes of the locally configured
+; NetworkGid (PROTOCOLS §3.1 / ADR-0137). This binding is outside the payload.
 
 keyset = {
   "ed25519": bstr .size 32,

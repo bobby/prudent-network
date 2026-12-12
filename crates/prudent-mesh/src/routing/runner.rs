@@ -136,6 +136,8 @@ impl FrameSize for RoutingFrame {
 /// per-tick state via `tracing` rather than a `Debug` impl.
 #[derive(Clone)]
 pub struct RunnerConfig {
+    /// Network used for routing signatures and derived peer addresses.
+    pub network_gid: prudent_core::address::NetworkGid,
     /// Periodic-tick cadence. Drives both the election state
     /// machine's `Tick` input and the runner's own RootAnnouncement
     /// refresh (when this node IS the elected root). Default 200ms —
@@ -202,7 +204,7 @@ pub struct RunnerConfig {
     /// Emission is deadline-gated inside the election tick task, so the
     /// effective granularity is `tick_interval`. A *content change*
     /// (gateway flag, federated prefixes, tree position, neighbor
-    /// count, network GID) bypasses the deadline and emits on the next
+    /// count) bypasses the deadline and emits on the next
     /// tick — hot-reload propagation stays at ~one tick regardless of
     /// this interval. Tests that predate the decoupling set this equal
     /// to `tick_interval` to keep their historical per-tick cadence.
@@ -480,14 +482,7 @@ struct RunnerState {
     /// `MAX_FEDERATED_PREFIXES` at the setter (L7, matching the
     /// advert decode cap).
     federated_prefixes: Vec<prudent_core::address::Ipv6Prefix>,
-    /// Network GID used to derive THIS node's mesh IPv6 in
-    /// [`emit_peer_advertisement`]. MUST match the GID the daemon uses
-    /// to register peers in `QuicPeerLinks` (the cert-derived address),
-    /// otherwise the advertised `node_address` won't match the
-    /// transport-layer key and address-keyed lookups (the ADR-0077
-    /// gateway selection, the peer address index) silently fail to
-    /// resolve. Defaults to the all-zero placeholder; the daemon sets
-    /// the real GID via [`TreeRunner::set_network_gid`] before `start()`.
+    /// Fixed network scope for routing signatures and address derivation.
     network_gid: prudent_core::address::NetworkGid,
     /// ADR-0083: clock-ms deadline for the next steady-state
     /// PeerAdvertisement. Initialised to 0 so the very first tick
@@ -553,7 +548,6 @@ struct RunnerState {
 /// not content.)
 #[derive(Clone, PartialEq, Eq)]
 struct AdvertContent {
-    network_gid: prudent_core::address::NetworkGid,
     coord_root: [u8; 32],
     coord_path: Vec<u16>,
     neighbor_count: u32,
@@ -714,10 +708,7 @@ impl TreeRunner {
             // M5: default no federated reach; the daemon supplies the
             // host-configured prefixes via `set_federated_prefixes`.
             federated_prefixes: Vec::new(),
-            // Placeholder GID; the daemon overrides via set_network_gid
-            // before start() so advertised addresses match the real
-            // overlay/peer-links addresses (load-bearing for ADR-0077).
-            network_gid: prudent_core::address::NetworkGid::new([0u8; 5]),
+            network_gid: config.network_gid,
             // ADR-0083: 0-deadlines → the first tick emits an advert
             // and (if self-root) a refresh immediately.
             next_advert_deadline_ms: 0,
@@ -1045,10 +1036,9 @@ impl TreeRunner {
                 // deadline-gated at `advert_interval` + jitter
                 // (`MESH_ROUTING §3.3`, issue #21); a content change
                 // (gateway flag, federated prefixes, tree position,
-                // neighbor count, GID) emits expedited on this tick.
-                // The advertisement carries our current
-                // `self_tree_coord` snapshot + signed via the L25
-                // domain-tagged digest.
+                // neighbor count) emits expedited on this tick.
+                // The advertisement signs our current coordinate in
+                // the configured network context.
                 maybe_emit_peer_advertisement(
                     &mut s,
                     now,
@@ -1352,19 +1342,6 @@ impl TreeRunner {
         let mut s = self.state.lock().await;
         s.federated_prefixes = prefixes;
         Ok(())
-    }
-
-    /// Set the network GID used to derive this node's advertised mesh
-    /// address. The daemon calls this before `start()` with the same GID
-    /// it uses to derive the node's transport cert / `QuicPeerLinks`
-    /// key, so advertised `node_address` matches the real overlay
-    /// address. Without this the runner advertises a placeholder
-    /// (all-zero-GID) address and ADR-0077 gateway selection — which
-    /// matches the advertised address against `peer_links` — never
-    /// resolves a gateway.
-    pub async fn set_network_gid(&self, gid: prudent_core::address::NetworkGid) {
-        let mut s = self.state.lock().await;
-        s.network_gid = gid;
     }
 
     /// Current snapshot.
@@ -2294,10 +2271,8 @@ async fn handle_frame(
                     return Err(());
                 }
             };
-            // Verify the RFC structure with the expected root-announcement purpose.
-
             if let Err(e) = (env).verify_bytes(
-                prudent_core::codec::CosePurpose::RootAnnouncement,
+                RootAnnouncement::signing_context(&s.network_gid),
                 &ann.root_keyset.ed25519,
                 &ann.root_keyset.mldsa,
             ) {
@@ -2532,7 +2507,7 @@ async fn handle_frame(
             };
 
             if let Err(e) = (env).verify_bytes(
-                prudent_core::codec::CosePurpose::PeerAdvertisement,
+                PeerAdvertisement::signing_context(&s.network_gid),
                 &adv.node_keyset.ed25519,
                 &adv.node_keyset.mldsa,
             ) {
@@ -2819,7 +2794,7 @@ async fn mint_and_flood_self_root(
 
     let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        prudent_core::codec::CosePurpose::RootAnnouncement,
+        RootAnnouncement::signing_context(&s.network_gid),
         &s.secrets.ed25519,
         &s.secrets.mldsa,
     ) {
@@ -2883,7 +2858,7 @@ async fn emit_root_announcement_for_current_root(
 
     let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        prudent_core::codec::CosePurpose::RootAnnouncement,
+        RootAnnouncement::signing_context(&s.network_gid),
         &s.secrets.ed25519,
         &s.secrets.mldsa,
     ) {
@@ -3213,7 +3188,6 @@ async fn maybe_emit_peer_advertisement(
     }
     // Emitting: build the owned snapshot now — the only path that clones.
     let content = AdvertContent {
-        network_gid: s.network_gid,
         coord_root: s.self_tree_coord.root_pubkey_thumbprint,
         coord_path: s.self_tree_coord.path.clone(),
         neighbor_count: s.direct_peers.len() as u32,
@@ -3242,8 +3216,7 @@ async fn maybe_emit_peer_advertisement(
 /// `Vec` fields (`coord_path`, `federated_prefixes`) are compared by
 /// reference and only cloned on the emit path.
 fn advert_content_differs(last: &AdvertContent, s: &RunnerState) -> bool {
-    last.network_gid != s.network_gid
-        || last.coord_root != s.self_tree_coord.root_pubkey_thumbprint
+    last.coord_root != s.self_tree_coord.root_pubkey_thumbprint
         || last.neighbor_count != s.direct_peers.len() as u32
         || last.is_gateway != s.is_gateway
         || last.coord_path != s.self_tree_coord.path
@@ -3267,17 +3240,8 @@ async fn emit_peer_advertisement(
     // Derive this node's mesh IPv6 address from its keyset (L15
     // mesh-side cross-binding via `prudent_core::address`). The
     // RFC-4193 form is the default v1 mode.
-    let address = match prudent_core::address::derive_address_rfc4193(
-        // The REAL network GID (set by the daemon via set_network_gid),
-        // so the advertised `node_address` equals the node's actual
-        // overlay / QuicPeerLinks address. This is load-bearing for
-        // ADR-0077 gateway selection (which matches the advertised
-        // address against peer_links) and for the receiver's
-        // address→thumbprint index. (Was an all-zero placeholder, which
-        // silently broke both.)
-        s.network_gid,
-        &s.self_keyset,
-    ) {
+    let address = match prudent_core::address::derive_address_rfc4193(s.network_gid, &s.self_keyset)
+    {
         Ok(a) => a,
         Err(e) => {
             // Shouldn't happen post-derive — but L11 says every
@@ -3316,7 +3280,7 @@ async fn emit_peer_advertisement(
 
     let env = match prudent_core::codec::cose::HybridEnvelope44::sign(
         payload,
-        prudent_core::codec::CosePurpose::PeerAdvertisement,
+        PeerAdvertisement::signing_context(&s.network_gid),
         &s.secrets.ed25519,
         &s.secrets.mldsa,
     ) {

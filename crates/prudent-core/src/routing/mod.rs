@@ -13,9 +13,9 @@
 //!
 //! # COSE authentication
 //!
-//! Both signed types use the strict RFC 9052 profile with the operation-selected
-//! `CosePurpose::RootAnnouncement` or `PeerAdvertisement` (ADR-0090). The caller
-//! verifies both signature legs and the expected sender/network before use.
+//! Both signed types use the strict RFC 9052 profile. The caller selects
+//! the artifact's signing context with the locally configured network
+//! GID and verifies both signatures (ADR-0137).
 //!
 //! # State machines NOT here
 //!

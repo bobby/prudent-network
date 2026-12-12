@@ -2280,6 +2280,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     // non-determinism legitimately enters; the daemon runtime is
     // cfg(not(madsim)) throughout).
     let runner_config = RunnerConfig {
+        network_gid: endpoint.network_gid(),
         tick_interval: Duration::from_millis(200),
         clock: Arc::new(prudent_core::clock::SystemClock),
         // Kernel-RNG-failure discipline: if `getrandom::fill` ever
@@ -2378,13 +2379,6 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         .set_federated_prefixes(federated_prefixes.clone())
         .await
         .map_err(DaemonError::FederatedPrefixes)?;
-    // Critical: give the runner the REAL network GID so its advertised
-    // `node_address` matches the cert-derived address registered in
-    // QuicPeerLinks. Otherwise gateway selection (which matches the
-    // advertised address against peer_links) never resolves a gateway —
-    // the runner otherwise advertises an all-zero-GID placeholder address.
-    tree_runner.set_network_gid(endpoint.network_gid()).await;
-
     // Construct the per-peer inbound data-plane deps once and
     // clone into accept_loop + bootstrap_loop; each spawned
     // per-peer inbound task gets a fresh clone via

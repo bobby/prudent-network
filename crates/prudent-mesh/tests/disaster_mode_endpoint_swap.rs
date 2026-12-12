@@ -296,6 +296,7 @@ fn spawn_idle_node(
         idx as u64 * 0x3E_3E,
     )));
     let runner_cfg = RunnerConfig {
+        network_gid: TEST_GID,
         tick_interval: Duration::from_millis(20),
         // ADR-0083: this test predates the cadence decoupling —
         // keep its historical per-tick advert + root-refresh cadence.

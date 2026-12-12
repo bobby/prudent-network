@@ -6,11 +6,11 @@ use crate::transport::{PeerRoles, RegistryDelivery, TransportRegistry};
 use prudent_core::{
     address::{derive_address_rfc4193, Ipv6Address, Ipv6Prefix, NetworkGid},
     clock::FixedClock,
-    codec::CosePurpose,
     identity::derive_keyset_from_seed,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{sleep, timeout};
+const GID: NetworkGid = NetworkGid([1, 2, 3, 4, 5]);
 const NOW: u64 = 1_000_000;
 
 async fn observed(check: impl Fn() -> bool) -> bool {
@@ -46,7 +46,7 @@ async fn decision(
     };
     let env = HybridEnvelope44::sign(
         ann.encode_payload(),
-        CosePurpose::RootAnnouncement,
+        RootAnnouncement::signing_context(&GID),
         &secret.ed25519,
         &secret.mldsa,
     )
@@ -105,8 +105,7 @@ async fn role_decisions_remove_cached_claims_without_restoring_or_losing_identit
     assert_eq!(a.thumbprint().0.as_slice(), &vector[73..105]);
     let a_bytes = KeySetBytes::from(&a);
     let b_bytes = KeySetBytes::from(&b);
-    let gid = NetworkGid([1, 2, 3, 4, 5]);
-    let b_address = derive_address_rfc4193(gid, &b_bytes).unwrap();
+    let b_address = derive_address_rfc4193(GID, &b_bytes).unwrap();
     let prefix = Ipv6Prefix::new([0xfd, 9, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 48).unwrap();
     let dest = Ipv6Address([0xfd, 9, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
     let registry = Arc::new(TransportRegistry::new());
@@ -125,6 +124,7 @@ async fn role_decisions_remove_cached_claims_without_restoring_or_losing_identit
             self_keyset: a_bytes.clone(),
             secrets: runner_secret,
             config: RunnerConfig {
+                network_gid: GID,
                 tick_interval: hour,
                 advert_interval: hour,
                 root_refresh_interval: hour,
@@ -150,7 +150,6 @@ async fn role_decisions_remove_cached_claims_without_restoring_or_losing_identit
         rx,
         stop,
     );
-    runner.set_network_gid(gid).await;
     let table = runner.peer_table();
     let adv = PeerAdvertisement {
         node_pubkey_thumbprint: b.thumbprint().0,
@@ -169,7 +168,7 @@ async fn role_decisions_remove_cached_claims_without_restoring_or_losing_identit
     };
     let envelope = HybridEnvelope44::sign(
         adv.encode_payload(),
-        CosePurpose::PeerAdvertisement,
+        PeerAdvertisement::signing_context(&GID),
         &b_secret.ed25519,
         &b_secret.mldsa,
     )

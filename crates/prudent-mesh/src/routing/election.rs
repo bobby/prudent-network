@@ -216,7 +216,7 @@ pub struct Sealed(());
 /// Mint a [`VerifiedRootAnnouncement`]. **The caller MUST have
 /// verified the hybrid envelope** via
 /// [`prudent_core::codec::cose::HybridEnvelope44::verify`] with
-/// `CosePurpose::RootAnnouncement` before
+/// [`RootAnnouncement::signing_context`] for the configured GID before
 /// calling this — the witness type is a discipline anchor, not a
 /// cryptographic enforcement boundary. In practice only
 /// [`super::runner`] calls this after verifying the envelope.

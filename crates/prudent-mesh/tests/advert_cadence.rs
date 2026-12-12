@@ -88,6 +88,7 @@ fn spawn_node(
     let keyset_bytes: KeySetBytes = (&typed).into();
     let metrics = MeshMetrics::arc();
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         tick_interval: Duration::from_millis(TICK_MS),
         advert_interval,
         root_refresh_interval,

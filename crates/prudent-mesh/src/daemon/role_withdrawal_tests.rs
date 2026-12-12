@@ -13,7 +13,7 @@ use prudent_core::{
     address::{derive_address_rfc4193, Ipv6Address, Ipv6Prefix},
     capability::{Scope, ScopeSet},
     clock::{DecisionTime, FixedClock},
-    codec::{cose::HybridEnvelope44, CosePurpose},
+    codec::cose::HybridEnvelope44,
     identity::derive_keyset_from_seed,
     routing::{PeerAdvertisement, RootAnnouncement, TreeCoordinate},
     transparency::LoggedEnvelope44,
@@ -58,6 +58,7 @@ impl Harness {
         let (shutdown, shutdown_rx) = broadcast::channel(8);
         let sequence = std::sync::atomic::AtomicU64::new(1);
         let config = RunnerConfig {
+            network_gid: GID,
             tick_interval: Duration::from_secs(3600),
             advert_interval: Duration::from_secs(3600),
             root_refresh_interval: Duration::from_secs(3600),
@@ -91,7 +92,6 @@ impl Harness {
             rx,
             shutdown_rx,
         );
-        runner.set_network_gid(GID).await;
         let (tun, control) = MemoryTunDevice::new();
         Self {
             runner,
@@ -160,7 +160,7 @@ impl Harness {
         };
         let envelope = HybridEnvelope44::sign(
             ann.encode_payload(),
-            CosePurpose::RootAnnouncement,
+            RootAnnouncement::signing_context(&GID),
             &root.secret.ed25519,
             &root.secret.mldsa,
         )
@@ -227,7 +227,7 @@ fn advert(a: &Party, b: &Party, prefix: Ipv6Prefix, stage: u8) -> Vec<u8> {
     };
     HybridEnvelope44::sign(
         adv.encode_payload(),
-        CosePurpose::PeerAdvertisement,
+        PeerAdvertisement::signing_context(&GID),
         &b.secret.ed25519,
         &b.secret.mldsa,
     )

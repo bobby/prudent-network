@@ -6,12 +6,15 @@
 //! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_conformance::{harness::assert_bytes_eq, load_vector};
+use prudent_core::address::NetworkGid;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::derive_keyset_from_seed;
 use prudent_core::routing::group::GroupFrame;
 use prudent_core::routing::{
     PeerAdvertisement, RootAnnouncement, RoutingWireError, TreeCoordinate,
 };
+
+const FIXTURE_GID: NetworkGid = NetworkGid::new([0xFE, 0xED, 0xC0, 0xDE, 0x42]);
 
 const TREE_COORD_VECTORS: &[(&str, [u8; 32])] = &[
     ("routing/positive/tree-coordinate-001.cbor", [0xA0; 32]),
@@ -114,7 +117,7 @@ fn positive_root_announcement_round_trips_and_verifies() {
 
         (env)
             .verify(
-                prudent_core::codec::CosePurpose::RootAnnouncement,
+                RootAnnouncement::signing_context(&FIXTURE_GID),
                 &root_ks.ed25519,
                 &root_ks.mldsa,
             )
@@ -137,7 +140,7 @@ fn positive_peer_advertisement_round_trips_and_verifies() {
 
         (env)
             .verify(
-                prudent_core::codec::CosePurpose::PeerAdvertisement,
+                PeerAdvertisement::signing_context(&FIXTURE_GID),
                 &node_ks.ed25519,
                 &node_ks.mldsa,
             )

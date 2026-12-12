@@ -97,6 +97,7 @@ fn spawn_node(
     let keyset_bytes: KeySetBytes = (&typed).into();
 
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         tick_interval: Duration::from_millis(20),
         // ADR-0083: this test predates the cadence decoupling —
         // keep its historical per-tick advert + root-refresh cadence.
