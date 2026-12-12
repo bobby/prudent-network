@@ -42,6 +42,10 @@ use prudent_mesh::daemon::{generate_keys, validate_config, DaemonError};
 #[cfg(all(unix, not(madsim)))]
 use prudent_mesh::daemon::run_daemon;
 
+#[cfg(all(unix, not(madsim)))]
+#[path = "prudent-meshd/nebula_withdrawals.rs"]
+mod nebula_withdrawals;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "prudent-meshd",
@@ -114,6 +118,30 @@ enum Cmd {
         keys_dir: PathBuf,
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
+    },
+    /// Sign a local inventory for a configured Nebula deployment.
+    #[cfg(all(unix, not(madsim)))]
+    SignNebulaWithdrawals {
+        #[arg(long)]
+        snapshot: PathBuf,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        publisher: PathBuf,
+        #[arg(long)]
+        keys_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a Nebula withdrawal snapshot and emit the verified receiver input.
+    #[cfg(all(unix, not(madsim)))]
+    VerifyNebulaWithdrawals {
+        #[arg(long)]
+        snapshot: PathBuf,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        publisher: PathBuf,
     },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
@@ -326,6 +354,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             publish_new_file(&out, &bytes)
                 .map_err(|source| DaemonError::PublicBootstrapOutput { path: out, source })
         }
+        #[cfg(all(unix, not(madsim)))]
+        Cmd::SignNebulaWithdrawals {
+            snapshot,
+            deployment,
+            publisher,
+            keys_dir,
+            out,
+        } => nebula_withdrawals::sign(&snapshot, &deployment, &publisher, &keys_dir, &out),
+        #[cfg(all(unix, not(madsim)))]
+        Cmd::VerifyNebulaWithdrawals {
+            snapshot,
+            deployment,
+            publisher,
+        } => nebula_withdrawals::verify(&snapshot, &deployment, &publisher),
         Cmd::Run { config } => cmd_run(&config),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),

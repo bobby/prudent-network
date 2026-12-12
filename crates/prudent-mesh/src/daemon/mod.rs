@@ -151,6 +151,8 @@ pub enum DaemonError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("Nebula withdrawals: {0}")]
+    NebulaWithdrawalTool(String),
     #[error("hybrid cert build: {0}")]
     Cert(#[from] crate::tls::CertBuildError),
     #[error("QUIC endpoint bind: {0}")]

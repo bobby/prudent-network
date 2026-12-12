@@ -33,6 +33,7 @@ pub enum CosePurpose {
     L2PairwiseInit,
     L2PairwiseResponse,
     TlsKeyDelegation,
+    NebulaWithdrawals,
 }
 impl CosePurpose {
     pub const fn label(self) -> &'static [u8] {
@@ -61,6 +62,7 @@ impl CosePurpose {
             Self::L2PairwiseInit => b"l2-pairwise-init",
             Self::L2PairwiseResponse => b"l2-pairwise-response",
             Self::TlsKeyDelegation => b"tls-key-delegation",
+            Self::NebulaWithdrawals => b"nebula-withdrawals",
         }
     }
 }
