@@ -60,6 +60,21 @@ fn config_rejects_missing_unknown_or_overlong_history_settings() {
         "[checkpoint_history]\npath='/private/checkpoint.sqlite'\norigin='log.example/mesh'\nverifier_key='{verifier}'\n"
     );
     prudent_mesh::daemon::config::parse_config_str(&format!("{valid}{checkpoint}")).unwrap();
+    prudent_mesh::daemon::config::parse_config_str(&format!(
+        "{valid}{checkpoint}refresh_url='https://log.example/snapshot/'\n"
+    ))
+    .unwrap();
+    for url in [
+        "http://log.example/snapshot/",
+        "https://log.example/snapshot/?q=member",
+    ] {
+        assert!(matches!(
+            prudent_mesh::daemon::config::parse_config_str(&format!(
+                "{valid}{checkpoint}refresh_url='{url}'\n"
+            )),
+            Err(prudent_mesh::daemon::config::ConfigError::CheckpointRefreshUrl(_))
+        ));
+    }
     assert!(prudent_mesh::daemon::config::parse_config_str(&format!(
         "{valid}unknown=true\n{checkpoint}"
     ))

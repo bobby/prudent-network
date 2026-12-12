@@ -57,13 +57,7 @@ impl CheckpointTileSource {
         pin: PinnedContentLog,
         history: Arc<CheckpointHistory>,
     ) -> Result<Self, CheckpointTileError> {
-        if base.len() > MAX_BASE_URL_BYTES {
-            return Err(RekorError::CheckpointEndpoint.into());
-        }
-        let base = Url::parse(base).map_err(|_| RekorError::CheckpointEndpoint)?;
-        if !valid_checkpoint_url(&base) {
-            return Err(RekorError::CheckpointEndpoint.into());
-        }
+        let base = parse_prefix(base)?;
         if history.log_id() != pin.id() || history.origin() != pin.origin() {
             return Err(CheckpointHistoryError::LogMismatch.into());
         }
@@ -76,6 +70,11 @@ impl CheckpointTileSource {
             pin,
             history,
         })
+    }
+
+    /// Check an operator-supplied prefix without doing I/O.
+    pub fn validate_prefix(base: &str) -> Result<(), RekorError> {
+        parse_prefix(base).map(|_| ())
     }
 
     /// Advance the durable history using the authenticated current checkpoint
@@ -207,6 +206,17 @@ impl CheckpointTileSource {
         }
         Ok(bytes.as_chunks::<HASH_BYTES>().0.to_vec())
     }
+}
+
+fn parse_prefix(base: &str) -> Result<Url, RekorError> {
+    if base.len() > MAX_BASE_URL_BYTES {
+        return Err(RekorError::CheckpointEndpoint);
+    }
+    let base = Url::parse(base).map_err(|_| RekorError::CheckpointEndpoint)?;
+    if !valid_checkpoint_url(&base) {
+        return Err(RekorError::CheckpointEndpoint);
+    }
+    Ok(base)
 }
 
 fn require_ok(response: reqwest::Response) -> Result<reqwest::Response, RekorError> {

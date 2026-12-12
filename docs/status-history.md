@@ -87,6 +87,13 @@ prudent-meshd refresh-checkpoint-history --config /etc/prudent/mesh.toml \
   --log-url https://logs.example/site/
 ```
 
+To enable scheduled refresh, set `refresh_url` in the
+`[checkpoint_history]` table to the same HTTPS prefix. The daemon attempts
+its first refresh one hour after startup and waits one hour between attempts. It keeps the
+last committed head during failures and applies its original deadline.
+The manual command remains available for immediate recovery. A source
+configuration change takes effect on restart.
+
 The refresh requests depend on tree sizes. They carry no member
 credential or entry index. The log may observe who refreshes the floor
 and when.
@@ -102,8 +109,8 @@ An established admission keeps the deadline it already received, even
 after the floor advances. Re-ingesting the same root preserves its original
 observation time. The earlier pre-release checkpoint store layout is rejected.
 Reprovision using the independently trusted signed head and its original
-observation time. Scheduled refresh, trusted time, cross-Site rollout and
-receipt distribution beyond the retention window remain open.
+observation time. Trusted time, cross-Site rollout and receipt distribution
+beyond the retention window remain open.
 
 ## Operation and failure handling
 

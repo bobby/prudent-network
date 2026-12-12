@@ -47,6 +47,8 @@ pub(crate) struct StartupTrust {
     pub(crate) mode: TrustMode,
     #[cfg(feature = "admission-trust")]
     pub(crate) status_provider: Option<Arc<dyn prudent_admission::verifier::StatusBucketProvider>>,
+    #[cfg(feature = "admission-trust")]
+    pub(crate) checkpoint_refresh: Option<prudent_admission::transparency::CheckpointTileSource>,
 }
 
 /// L7 cap on an on-disk receipted member credential.
@@ -184,6 +186,7 @@ fn build_admission(
         return Ok(StartupTrust {
             mode: admission_mode(build_stub_verifier(site_root)),
             status_provider: None,
+            checkpoint_refresh: None,
         });
     };
     let snapshot = load_admission_snapshot(path)?;
@@ -192,6 +195,13 @@ fn build_admission(
         checkpoint_history.ok_or(super::config::ConfigError::MissingCheckpointHistory)?;
     super::checkpoint::check_log(checkpoint_config, snapshot.log_id)?;
     let checkpoints = Arc::new(super::checkpoint::open(checkpoint_config)?);
+    let checkpoint_refresh = checkpoint_config
+        .refresh_url
+        .as_deref()
+        .map(|url| {
+            super::checkpoint::tile_source_with_history(checkpoint_config, url, checkpoints.clone())
+        })
+        .transpose()?;
     let provider: Arc<dyn StatusBucketProvider> = match https {
         Some((clock, runtime)) => Arc::new(
             HttpsStatusProvider::new(&snapshot.buckets, history, clock, runtime).map_err(
@@ -220,6 +230,7 @@ fn build_admission(
     Ok(StartupTrust {
         mode: admission_mode(verifier),
         status_provider: Some(provider),
+        checkpoint_refresh,
     })
 }
 
@@ -648,13 +659,14 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("admission-snapshot.cbor");
-        let (checkpoint, member_env) = provision_checkpoint(
+        let (mut checkpoint, member_env) = provision_checkpoint(
             dir.path(),
             &mut snapshot,
             member_env,
             &site_root,
             now_ms / 1_000,
         );
+        checkpoint.refresh_url = Some("https://log.example/mesh/".into());
         std::fs::write(&path, snapshot.encode()).expect("write snapshot");
 
         let history_id = prudent_admission::verifier::StatusHistoryId::new([0xA2; 32]).unwrap();
@@ -664,7 +676,7 @@ mod tests {
             path: history_path,
             id: history_id.to_string(),
         };
-        let mode = build_trust_mode(
+        let startup = build_trust_mode(
             &site_root,
             Some(&path),
             Some(&history),
@@ -672,9 +684,9 @@ mod tests {
             now_ms,
             None,
         )
-        .expect("functional trust mode builds")
-        .mode;
-        let verifier = match mode {
+        .expect("functional trust mode builds");
+        assert!(startup.checkpoint_refresh.is_some());
+        let verifier = match startup.mode {
             TrustMode::AdmissionGated { verifier, .. } => verifier,
             _ => panic!("expected AdmissionGated with a seeded snapshot"),
         };
