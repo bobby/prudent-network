@@ -56,6 +56,7 @@ fn spawn_test_node(
     let thumb: PubkeyThumbprint = typed.thumbprint();
     let keyset_bytes: KeySetBytes = (&typed).into();
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         // Use a slow election tick so it doesn't crowd the AEM tick
         // out of the runtime's scheduler in the test window.
         tick_interval: Duration::from_millis(500),

@@ -191,7 +191,8 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Snake-fallback path through hostile node | Cuckoo demerit on >5% drop rate over 60s; sustained demerit → disconnect | MESH_ROUTING §6.4 |
 | Source-routing amplification | **Source routing explicitly rejected**; each hop makes a local forwarding decision | MESH_ROUTING §3.5 |
 | Tree-coordinate poisoning | PeerAdvertisement hybrid-signed; receivers validate against the peer's pinned thumbprint | MESH_ROUTING §3.3 |
-| RootAnnouncement replay | `root_sequence` monotonicity per root; announcements older than 60s rejected | MESH_ROUTING §3.4 |
+| RootAnnouncement replay | The actor verifies the configured network ID in COSE external AAD and enforces per-root sequence and freshness. | MESH_ROUTING §3.4, ADR-0137 |
+| PeerAdvertisement moved between networks | The actor verifies the COSE binding against its configured network ID before updating the peer table. | MESH_ROUTING §3.3, ADR-0137 |
 | Re-election storm | Hysteresis: 60s suppression after a re-election; >10 re-elections/hour triggers operator alert (L11) | MESH_ROUTING §6.4 |
 
 ### 4.6 Transport (QUIC + TLS 1.3 hybrid)

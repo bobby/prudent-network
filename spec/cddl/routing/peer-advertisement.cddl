@@ -1,6 +1,7 @@
 ; PeerAdvertisement per MESH_ROUTING.md §3.3 — Phase 2B.0 / ADR-0041.
-; Wrapped in HybridEnvelope44; signing input is
-; SHA-256(b"prudent-peer-advertisement-v1\0" ‖ u32_be(len) ‖ payload).
+; Wrapped in HybridEnvelope44 with the peer-advertisement COSE purpose.
+; The external binding is the five raw bytes of the locally configured
+; NetworkGid (PROTOCOLS §3.1 / ADR-0137). This binding is outside the payload.
 
 keyset = {
   "ed25519": bstr .size 32,

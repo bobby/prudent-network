@@ -85,6 +85,17 @@ impl<'a> CoseContext<'a> {
             binding: &[],
         }
     }
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_network(
+        purpose: CosePurpose,
+        network: &'a crate::address::NetworkGid,
+    ) -> Self {
+        Self {
+            purpose,
+            binding: &network.0,
+        }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

@@ -52,6 +52,7 @@ Sections (omit if N/A):
 | [0132](ADR-0132-minimize-native-peer-diagnostics.md) | Limit native admission responses and connection diagnostics | Accepted | 2026-12-11 |
 | [0133](ADR-0133-native-credential-recipients.md) | Require explicit native credential recipients | Accepted | 2026-12-11 |
 | [0134](ADR-0134-native-recipient-presentations.md) | Select native federation evidence per device | Accepted | 2026-12-11 |
+| [0137](ADR-0137-network-bound-routing.md) | Bind routing control signatures to the configured network | Accepted | 2026-12-11 |
 | [0136](ADR-0136-public-bootstrap-directory.md) | Publish bootstrap endpoints without credential evidence | Accepted | 2026-12-11 |
 | [0135](ADR-0135-credential-presentation-cli.md) | Provision native recipient presentation files with the stock daemon | Accepted | 2026-12-11 |
 | [0125](ADR-0125-scheduled-checkpoint-refresh.md) | Schedule opt-in log-wide checkpoint refresh in the native daemon | Accepted | 2026-12-11 |

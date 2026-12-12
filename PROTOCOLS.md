@@ -122,12 +122,13 @@ u64_be(len(binding)) || binding`. Purpose is a closed, operation-selected
 ASCII identifier from the codec registry; binding is at most 1024 bytes and is
 supplied from the verifier's expected context. Status mutations bind the
 expected issuer DID (Admission §3.5). Public bootstrap directories bind the
-configured Site DID in their directory context (ADR-0136). Other operations
-may use an empty binding. The authenticated purpose is mandatory. Consumers
+configured Site DID in their directory context (ADR-0136). Root announcements
+and peer advertisements bind the exact five bytes of the configured network
+GID (ADR-0137). Other operations may use an empty binding. The authenticated purpose is mandatory. Consumers
 must validate signed issuer, audience, network, and peer fields wherever the
 artifact defines them. An empty binding does not add
-network isolation to artifacts that omit such fields (notably root announcements
-and some L2 controls). The scoped-identity and cross-network replay review in
+network isolation to artifacts that omit such fields, including some L2
+controls. The scoped-identity and cross-network replay review in
 #62/#79 must disposition those cases before sensitive deployment; this COSE
 repair does not establish that broader property. A verifier MUST NOT select its
 expected purpose or binding solely from untrusted envelope content. This is the

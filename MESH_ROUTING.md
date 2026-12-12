@@ -83,6 +83,12 @@ A node at depth `d` has a coordinate of length `d`. The root's coordinate is `[]
 
 ### 3.3 PeerAdvertisement
 
+Peer advertisements and root announcements authenticate the local
+network ID in COSE external AAD. The signing and receiving nodes each use
+the five bytes of their configured `NetworkGid`. Forwarding within that
+network preserves the signature. Advertised federation prefixes describe
+reachability from the local network. See ADR-0137.
+
 Each node advertises its tree coordinate to its directly-connected peers at regular intervals:
 
 ```

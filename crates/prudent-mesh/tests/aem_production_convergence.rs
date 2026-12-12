@@ -87,6 +87,7 @@ fn spawn_node(
     let thumb = typed.thumbprint();
     let keyset_bytes: KeySetBytes = (&typed).into();
     let runner_cfg = RunnerConfig {
+        network_gid: prudent_core::address::NetworkGid::new([0; 5]),
         // Slow election tick so it doesn't crowd the AEM tick out of
         // the runtime scheduler in this small-scale test.
         tick_interval: Duration::from_millis(500),
