@@ -329,3 +329,43 @@ expected roster, raw chaos/Site logs and both current outputs under a distinct
 run directory. Label it **synthetic poller observation**. Failures must retain
 missing outcomes and errors. For actual pilot/security readiness use the
 consumer enforcement fixture and evidence requirements linked above.
+
+
+## Disconnected SimpleX application control
+
+The pilot scope compares Prudent networking with a plain LAN. This control
+uses three isolated Linux network namespaces for two Chat clients and a
+local SMP/XFTP relay. The control has no route out of the test LAN before or
+after the exchange. It creates fresh synthetic profiles, exchanges a full
+invitation, compares and verifies both contact codes, delivers text in both
+directions and checks the downloaded 128 KiB file byte for byte. It discards
+the chat databases, relay state and certificates on exit. The driver uses
+the client automation API on each client's own loopback. The output contains
+the measured outcomes without invitation links or contact codes.
+[Proposed pilot scope](../../decisions/ADR-0085-trusted-community-pilot-scope.md)
+
+Use Linux x86-64 with Python 3.11+, iproute2, OpenSSL and unprivileged user
+and network namespaces. Stage the release assets before taking the test
+environment offline. The script verifies their SHA-256 digests before use.
+The published Chat v7.1.7 asset reports `v7.1.6.0` at runtime.
+[Chat release](https://github.com/simplex-chat/simplex-chat/releases/tag/v7.1.7)
+[SMP and XFTP releases](https://github.com/simplex-chat/simplexmq/releases/tag/v6.5.0)
+
+```sh
+mkdir -p /path/to/simplex-pilot-assets
+gh release download v7.1.7 --repo simplex-chat/simplex-chat \
+  --pattern simplex-chat-ubuntu-24_04-x86_64 --dir /path/to/simplex-pilot-assets
+gh release download v6.5.0 --repo simplex-chat/simplexmq \
+  --pattern smp-server-ubuntu-24_04-x86-64 --pattern xftp-server-ubuntu-24_04-x86-64 \
+  --dir /path/to/simplex-pilot-assets
+chmod u+x /path/to/simplex-pilot-assets/*-ubuntu-24_04-x86*
+python3 -m venv /path/to/simplex-pilot-venv
+/path/to/simplex-pilot-venv/bin/pip install 'websocket-client==1.9.0'
+/path/to/simplex-pilot-venv/bin/python -B dev/federation-testbed/scripts/probe-simplex-local.py \
+  --bin-dir /path/to/simplex-pilot-assets
+```
+
+Contact-code verification here confirms that both test clients agree on the
+conversation keys. The physical pilot still needs witnessed human/device
+enrolment, group and mobile workflows, selected Prudent transport paths, and
+two-site outage and recovery drills.
