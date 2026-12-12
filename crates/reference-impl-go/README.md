@@ -38,3 +38,9 @@ keys. The Go tests independently derive synthetic issuer and subject
 keys, reproduce all ten Rust member envelopes byte for byte and reject all
 four locked member negatives. Admission also requires status, proof of
 possession, transparency and any applicable federation policy.
+
+ADR-0129 adds the independent Cross-Site Trust Credential and Federation
+Group claim codecs. Go verifies and reproduces ten trust links and five
+groups, and checks the six locked negatives, including a signed trust
+link whose scope exceeds its parent's scope. Applying federation policy
+still requires an authenticated chain, current status and transparency.

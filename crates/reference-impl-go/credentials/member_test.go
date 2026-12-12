@@ -49,7 +49,7 @@ func fixtureKeys(t *testing.T, seed byte) (ed25519.PrivateKey, *mldsa.PrivateKey
 	}
 }
 
-func readMemberFixture(t *testing.T, lane, file string) []byte {
+func readCredentialFixture(t *testing.T, lane, file string) []byte {
 	t.Helper()
 	wire, err := os.ReadFile(filepath.Join(credentialCorpus, lane, file))
 	if err != nil {
@@ -72,7 +72,7 @@ func TestMemberCredentialCorpus(t *testing.T) {
 			if filepath.Base(file) != name {
 				t.Fatalf("unexpected member fixture %q", file)
 			}
-			wire := readMemberFixture(t, "positive", name)
+			wire := readCredentialFixture(t, "positive", name)
 			env, err := cose.Decode(wire, cose.Hybrid44, maxClaimBytes)
 			if err != nil {
 				t.Fatal(err)
@@ -139,7 +139,7 @@ func TestMemberCredentialRejectsLockedNegatives(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			wire := readMemberFixture(t, "negative", test.name)
+			wire := readCredentialFixture(t, "negative", test.name)
 			_, err := VerifyMember(wire, "did:web:site-a.example", test.keys.Ed25519[:], test.keys.MLDSA[:], 1_700_000_000_000)
 			if err == nil || test.want != nil && !errors.Is(err, test.want) {
 				t.Fatalf("got %v, want rejection %v", err, test.want)
@@ -149,7 +149,7 @@ func TestMemberCredentialRejectsLockedNegatives(t *testing.T) {
 }
 
 func TestMemberCredentialRejectsWrongTrustAndPurpose(t *testing.T) {
-	wire := readMemberFixture(t, "positive", "member-vc-001.cbor")
+	wire := readCredentialFixture(t, "positive", "member-vc-001.cbor")
 	ed, ml, issuer := fixtureKeys(t, 0x50)
 	_, _, other := fixtureKeys(t, 0x51)
 	const now = 1_700_000_000_000
@@ -183,7 +183,7 @@ func TestMemberCredentialRejectsWrongTrustAndPurpose(t *testing.T) {
 }
 
 func TestMemberClaimRejectsOutsideDeterministicProfile(t *testing.T) {
-	wire := readMemberFixture(t, "positive", "member-vc-001.cbor")
+	wire := readCredentialFixture(t, "positive", "member-vc-001.cbor")
 	env, err := cose.Decode(wire, cose.Hybrid44, maxClaimBytes)
 	if err != nil {
 		t.Fatal(err)
