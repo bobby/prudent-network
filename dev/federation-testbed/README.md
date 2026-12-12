@@ -128,14 +128,31 @@ publisher or deployment. The signature authenticates the inventory snapshot.
 Receiver restart, actual traffic denial, fleet acknowledgements, and key
 rotation retain their own evidence requirements. [ADR-0151](../../decisions/ADR-0151-authenticated-nebula-withdrawals.md)
 
-The opt-in integration test publishes one signed artifact on a synthetic HTTP
-server inside isolated network namespaces. Both pinned Linux receivers fetch
-the same bytes. One receiver deliberately fetches late and must continue to
-accept traffic until it receives its update. The test records each expected
-receiver's acknowledgement and observed denial times, checks both rejected
-certificates after receiver restart, and verifies a retained client's traffic
-at both receivers. The lab publisher serves synthetic artifacts only. Fleet
-transport, receiver inventory, and mobile enforcement remain deployment gates.
+Serve the immutable artifact from a private HTTPS origin that requires client
+certificates. Give each receiver its own transport key and certificate, plus
+the operator's transport CA bundle. Configure the origin to accept only the
+deployment's authorized client certificates and disable request histories.
+The one-shot receiver command can run under the operator's usual scheduler.
+It verifies the HTTPS server identity and then verifies the signed artifact
+before updating the receiver. The endpoint must speak HTTP/1.1 over TLS 1.3
+and provide a `Content-Length` for the binary artifact. A failed poll exits
+without changing the locally retained withdrawal state.
+
+```sh
+python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
+  --nebula "$nebula" --prudent-meshd "$prudent_meshd" \
+  --url "$withdrawal_https_url" --deployment "$deployment_id" \
+  --publisher "$publisher_pin" --transport-ca "$transport_ca_bundle" \
+  --client-cert "$receiver_tls_cert" --client-key "$receiver_tls_key"
+```
+
+The opt-in integration test uses OpenSSL to create throwaway TLS credentials
+and starts a mutual TLS publisher in isolated network namespaces. Both Linux
+receivers fetch the same signed publication. The test exercises failed fetches,
+delayed delivery, reload acknowledgements, actual denial after restart and
+retained-client traffic at both receivers. The lab publisher serves synthetic
+artifacts. Fleet enrolment and certificate rotation, operational scheduling,
+and mobile enforcement remain deployment gates. [ADR-0152](../../decisions/ADR-0152-nebula-https-withdrawal-sync.md)
 
 ```sh
 PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \

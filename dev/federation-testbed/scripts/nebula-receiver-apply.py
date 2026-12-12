@@ -2,21 +2,27 @@
 """Install a locally trusted Nebula inventory snapshot and acknowledge the reload."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import signal
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlsplit
 
 VERSION = "1.12.0"
 MAX_FINGERPRINTS = 65536
 MAX_FILE_BYTES = 5 * 1024 * 1024
+MAX_SIGNED_SNAPSHOT_BYTES = MAX_FINGERPRINTS * 32 + 128 + 4096
+FETCH_TIMEOUT_SECONDS = 15
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
 FRAGMENT_NAME = "90-prudent-withdrawals.yaml"
 STATE_NAME = ".prudent-withdrawals.json"
@@ -151,6 +157,50 @@ def verify_snapshot(args):
     return inventory(json.loads(result.stdout, object_pairs_hook=strict_map)), source_hash
 
 
+def fetch_snapshot(args, destination):
+    if any(ord(character) <= 32 or ord(character) >= 127 for character in args.url):
+        raise ApplyError("invalid HTTPS withdrawal publisher URL")
+    url = urlsplit(args.url)
+    if url.scheme != "https" or not url.hostname or url.username is not None or "#" in args.url:
+        raise ApplyError("invalid HTTPS withdrawal publisher URL")
+    path = url.path or "/"
+    if url.query:
+        path += "?" + url.query
+
+    def timed_out(_signal, _frame):
+        raise TimeoutError("withdrawal fetch exceeded its deadline")
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols(["http/1.1"])
+    context.load_verify_locations(cafile=args.transport_ca)
+    context.load_cert_chain(certfile=args.client_cert, keyfile=args.client_key)
+    previous_handler = signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, FETCH_TIMEOUT_SECONDS)
+    try:
+        with closing(http.client.HTTPSConnection(url.hostname, port=url.port, context=context,
+                                                timeout=FETCH_TIMEOUT_SECONDS)) as connection:
+            connection.request("GET", path, headers={"Accept": "application/octet-stream", "Accept-Encoding": "identity"})
+            with connection.getresponse() as response:
+                lengths = [value for name, value in response.getheaders() if name.lower() == "content-length"]
+                if (response.status != 200 or response.getheader("Transfer-Encoding") is not None
+                        or response.getheader("Content-Encoding") not in (None, "identity")
+                        or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,8}", lengths[0])):
+                    raise ApplyError("invalid withdrawal publisher response")
+                size = int(lengths[0])
+                if not 0 < size <= MAX_SIGNED_SNAPSHOT_BYTES:
+                    raise ApplyError("withdrawal publisher response exceeds size limit or is empty")
+                artifact = response.read(size)
+                if len(artifact) != size:
+                    raise ApplyError("withdrawal publisher response was truncated")
+        destination.write_bytes(artifact)
+    except (OSError, http.client.HTTPException) as error:
+        raise ApplyError("HTTPS withdrawal publisher transfer failed") from error
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def validate_transition(previous, target):
     if previous is None:
         return
@@ -183,12 +233,11 @@ def reload_receiver(executable, config_dir):
         raise ApplyError("Nebula reload was not acknowledged")
 
 
-def apply_snapshot(args, state_path):
+def apply_snapshot(args, state_path, target, source):
     version = subprocess.check_output((args.nebula, "-version"), timeout=8).strip()
     if version != f"Version: {VERSION}".encode():
         raise ApplyError(f"expected Nebula {VERSION}")
     previous, acknowledged, _, previous_source = read_state(state_path)
-    target, source = verify_snapshot(args)
     if previous_source not in (None, "local", source):
         raise ApplyError("withdrawal source differs from the retained publisher and deployment")
     validate_transition(previous, target)
@@ -217,17 +266,30 @@ def main():
     apply.add_argument("--nebula", type=Path, required=True)
     apply.add_argument("--snapshot", type=Path, required=True)
     signed = commands.add_parser("apply-signed")
-    for name in ("nebula", "snapshot", "prudent-meshd", "publisher"):
-        signed.add_argument(f"--{name}", type=Path, required=True)
-    signed.add_argument("--deployment", required=True)
+    signed.add_argument("--snapshot", type=Path, required=True)
+    sync = commands.add_parser("sync-signed")
+    sync.add_argument("--url", required=True)
+    for name in ("transport-ca", "client-cert", "client-key"):
+        sync.add_argument(f"--{name}", type=Path, required=True)
+    for operation in (signed, sync):
+        for name in ("nebula", "prudent-meshd", "publisher"):
+            operation.add_argument(f"--{name}", type=Path, required=True)
+        operation.add_argument("--deployment", required=True)
     commands.add_parser("status")
     args = parser.parse_args()
+    if args.operation == "sync-signed":
+        with tempfile.TemporaryDirectory() as directory:
+            args.snapshot = Path(directory) / "withdrawals.cose"
+            fetch_snapshot(args, args.snapshot)
+            target, source = verify_snapshot(args)
+    elif args.operation != "status":
+        target, source = verify_snapshot(args)
     with exclusive(args.config_dir):
         state_path = args.config_dir / STATE_NAME
         if args.operation == "status":
             target, acknowledged, pending, _ = read_state(state_path)
         else:
-            target, acknowledged, pending = apply_snapshot(args, state_path)
+            target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
         missing = target["withdrawn_subjects_without_records"] if target else 0
         print(json.dumps({"target_generation": target["generation"] if target else None,
                           "last_acknowledged_generation": acknowledged,
@@ -241,5 +303,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except ApplyError as error:
         sys.exit(str(error))
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+    except (OSError, subprocess.SubprocessError, http.client.HTTPException, ValueError, RecursionError):
         sys.exit("could not validate, persist or reload the Nebula receiver configuration")
