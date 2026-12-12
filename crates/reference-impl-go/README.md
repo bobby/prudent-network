@@ -17,8 +17,8 @@ The Conformance workflow runs these checks and checks regeneration for drift.
 The decoder borrows slices from its input; keep that input immutable until
 verification and use are complete. The signer is for public conformance
 fixtures; it does not provide a deployment key store or key-erasure contract.
-Full admission authorization, remaining credential payloads and parity on
-every vector remain part of #74 and the v1-freeze gate.
+Full admission authorization and parity on every retained protocol remain
+part of #74 and the v1-freeze gate.
 
 ADR-0100 adds a test-only RAC wire/crypto witness in `cose/reaffirmation_test.go`.
 It parses the bounded flat message shapes, checks mandatory credential digests,
@@ -44,3 +44,9 @@ Group claim codecs. Go verifies and reproduces ten trust links and five
 groups, and checks the six locked negatives, including a signed trust
 link whose scope exceeds its parent's scope. Applying federation policy
 still requires an authenticated chain, current status and transparency.
+
+ADR-0130 completes signed-claim conformance for the main credential
+corpus with Capability Delta, RAC and Offline Credential Offer verification.
+Go reproduces all 40 Rust positives and checks all 12 locked negatives in
+that corpus. An additional RAC test joins an authenticated flow member
+to its signed token using the exact member ID and credential digest.

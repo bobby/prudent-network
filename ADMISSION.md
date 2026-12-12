@@ -517,19 +517,26 @@ Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.
 
 ### 6.2 QR-bound Credential Offer (offline / disaster path)
 
-For deployments where the OID4VCI HTTPS endpoint is unreachable (offline event, disaster), Sites support a **fully-offline Credential Offer** carrying the issued VC directly:
+When the OID4VCI HTTPS endpoint is unreachable, a Site can deliver a
+pre-issued Member VC in an offline Credential Offer. The following closed
+dCBOR map is the payload of a `COSE_Sign1` envelope. The Site root signs the
+RFC 9052 signing structure with the authenticated `offline-offer` purpose
+defined in *Prudent Protocols* §3.1.
 
 ```
 OfflineCredentialOffer = {
   "v": 1,
   "type": "offline_credential_offer",
   "issuer_did": "did:web:site.example",
-  "credential": <Prudent CBOR credential bytes>,            // pre-issued VC
-  "delivery_proof": <COSE_Sign1>,           // Site root signs the offer envelope
+  "credential": <pre-issued Member VC envelope bytes>,
   "offer_id": <16-byte UUIDv7>,
   "expires_at": <epoch ms>
 }
 ```
+
+The receiver rejects an offer when `now > expires_at` and records its
+`offer_id` in the replay cache after verifying the delivery signature.
+The embedded credential passes through normal admission verification.
 
 The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
 
