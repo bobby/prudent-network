@@ -7,7 +7,6 @@ import (
 	"crypto/hkdf"
 	"crypto/mldsa"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -101,31 +100,17 @@ func tlsPayload(wire []byte) (tlsBinding, error) {
 	return out, nil
 }
 
-func tlsUint(out []byte, n uint64) []byte {
-	switch {
-	case n < 24:
-		return append(out, byte(n))
-	case n <= 255:
-		return append(out, 0x18, byte(n))
-	case n <= 65535:
-		return binary.BigEndian.AppendUint16(append(out, 0x19), uint16(n))
-	case n <= 0xffffffff:
-		return binary.BigEndian.AppendUint32(append(out, 0x1a), uint32(n))
-	default:
-		return binary.BigEndian.AppendUint64(append(out, 0x1b), n)
-	}
-}
 func tlsEncode(claim tlsBinding) []byte {
 	out := []byte{0xa9, 0, 1, 1}
 	out = item(out, 0x60, []byte("tls-key-delegation"))
 	out = append(out, 2)
-	out = tlsUint(out, 0x0904)
+	out = appendCanonicalUint(out, 0x0904)
 	for i, field := range [][]byte{claim.key, claim.subject, claim.gid, claim.address} {
 		out = append(out, byte(i+3))
 		out = item(out, 0x40, field)
 	}
-	out = tlsUint(append(out, 7), claim.start)
-	return tlsUint(append(out, 8), claim.end)
+	out = appendCanonicalUint(append(out, 7), claim.start)
+	return appendCanonicalUint(append(out, 8), claim.end)
 }
 func (claim tlsBinding) matches(expected tlsBinding, now uint64) bool {
 	return bytes.Equal(claim.key, expected.key) && bytes.Equal(claim.subject, expected.subject) && bytes.Equal(claim.gid, expected.gid) && bytes.Equal(claim.address, expected.address) && claim.start == expected.start && claim.end == expected.end && now >= claim.start && now < claim.end

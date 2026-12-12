@@ -59,7 +59,7 @@ func ExternalAAD(purpose string, binding []byte) ([]byte, error) {
 		"meshcore-psk", "status-bucket", "status-snapshot", "status-mutation",
 		"did-document", "disaster-officer-set", "disaster-log-entry", "disaster-batch",
 		"root-announcement", "peer-advertisement", "bootstrap-list", "l2-boot-nonce",
-		"l2-group-epoch", "l2-pairwise-init", "l2-pairwise-response", "tls-key-delegation":
+		"l2-group-epoch", "l2-pairwise-init", "l2-pairwise-response", "tls-key-delegation", "nebula-withdrawals":
 	default:
 		return nil, errProfile
 	}

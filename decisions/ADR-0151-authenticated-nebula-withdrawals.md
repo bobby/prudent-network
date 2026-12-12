@@ -25,3 +25,9 @@ verified deployment as an unsigned local feed. The signed snapshot can only add
 withdrawals, so receipt does not refresh ordinary authorization deadlines.
 Freshness monitoring, key rotation, transfer scheduling, a rollback anchor
 outside the receiver filesystem and mobile application remain separate gates.
+
+The checked-in Go witness corpus provides independent byte equality for empty
+and populated snapshots. Rust and Go both reject the malformed, noncanonical,
+wrong-context and corrupted-signature witnesses. The independent Ruby CDDL
+check covers the envelope and nested payload shapes.
+[Witness corpus](../spec/vectors/nebula-withdrawals/README.md)

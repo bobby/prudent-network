@@ -11,11 +11,15 @@ nebula-withdrawals = {
 }
 
 signed-nebula-withdrawals = [
-  protected: bstr .cbor { 3 => "application/octet-stream" },
+  protected: bstr .cbor nebula-body-header,
   unprotected: {},
   payload: bstr .cbor nebula-withdrawals,
   signatures: [
-    [bstr .cbor { 1 => -19 }, {}, bstr .size 64],
-    [bstr .cbor { 1 => -48 }, {}, bstr .size 2420]
+    [bstr .cbor nebula-ed25519-header, {}, bstr .size 64],
+    [bstr .cbor nebula-mldsa44-header, {}, bstr .size 2420]
   ]
 ]
+
+nebula-body-header = { 3 => "application/octet-stream" }
+nebula-ed25519-header = { 1 => -19 }
+nebula-mldsa44-header = { 1 => -48 }

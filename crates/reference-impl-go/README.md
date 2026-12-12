@@ -50,3 +50,9 @@ corpus with Capability Delta, RAC and Offline Credential Offer verification.
 Go reproduces all 40 Rust positives and checks all 12 locked negatives in
 that corpus. An additional RAC test joins an authenticated flow member
 to its signed token using the exact member ID and credential digest.
+
+The Nebula withdrawal oracle independently generates and verifies the ADR-0151
+COSE envelopes. Rust verifies and reproduces those same bytes. Coverage includes
+context binding, strict payload encoding, both signature legs, and ordered
+fingerprints. This witness says nothing about deployment-time delivery or
+receiver acknowledgements. [Witness corpus](../../spec/vectors/nebula-withdrawals/README.md)
