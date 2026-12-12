@@ -53,6 +53,7 @@ Sections (omit if N/A):
 | [0133](ADR-0133-native-credential-recipients.md) | Require explicit native credential recipients | Accepted | 2026-12-11 |
 | [0134](ADR-0134-native-recipient-presentations.md) | Select native federation evidence per device | Accepted | 2026-12-11 |
 | [0140](ADR-0140-durable-offline-redemption.md) | Retain offline offer redemptions in a protected local store | Accepted | 2026-12-11 |
+| [0141](ADR-0141-bounded-outage-policy.md) | Bound admission and recovery during outages | Proposed | 2026-12-11 |
 | [0139](ADR-0139-offline-offer-redemption.md) | Redeem offline offers atomically within issuer scope | Accepted | 2026-12-11 |
 | [0138](ADR-0138-group-bound-l2-controls.md) | Bind L2 control signatures to the configured group | Accepted | 2026-12-11 |
 | [0137](ADR-0137-network-bound-routing.md) | Bind routing control signatures to the configured network | Accepted | 2026-12-11 |

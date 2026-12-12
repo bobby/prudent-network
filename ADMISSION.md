@@ -739,7 +739,12 @@ nominal signed freshness and includes each consumed status expiry in authority.
 
 ## 8. Disaster mode
 
-The novel operational guarantee: **trust survives partition.**
+The design aims to preserve communication within explicit authority limits
+during a partition. The stock native daemon uses current retained status and
+checkpoint evidence within their signed deadlines and has no automatic
+disaster-mode configuration. A source failure cannot extend a signed lifetime.
+[ADR-0141](decisions/ADR-0141-bounded-outage-policy.md) proposes the pilot
+operation policy and verification requirements.
 
 ### 8.1 Pre-distributed status snapshots
 
@@ -771,7 +776,12 @@ claiming the target 30-day admission behavior.
 
 ### 8.2 Time source
 
-Roughtime (draft-ietf-ntp-roughtime-19) provides the partition-tolerant timestamp. Each status snapshot embeds a Roughtime proof so verifiers without their own time source can validate freshness via the Roughtime ecology's signed responses.
+[Roughtime (RFC 10049)](https://www.rfc-editor.org/rfc/rfc10049.html) is a
+candidate for authenticated time evidence. A proof included in an old snapshot
+does not establish current time. Decisions still require a trustworthy current
+time interval, including an upper bound for expiry and freshness. The stock
+daemon uses the host wall clock. Source selection, uncertainty, offline
+holdover and restart continuity remain #63 requirements.
 
 ### 8.3 Out-of-band Re-Affirmation
 
@@ -779,7 +789,9 @@ Members refresh Re-Affirmation Credentials by presenting Message 1 (§7.1) over 
 
 ### 8.4 Local-quorum disaster issuance: wire format
 
-A Site declares Disaster Mode when its Rekor mirror has been unreachable for >72 hours.
+Rekor mirror unreachability is an operational signal. It cannot authorize a
+disaster round on its own. ADR-0141 proposes the conditions for Site activation and local issuance. This section describes the round
+and issuance artifacts.
 
 **Officer co-signature structure:**
 
@@ -851,7 +863,10 @@ The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, 
 
 ### 8.6 Capability scope of disaster-issued credentials
 
-Disaster-issued credentials carry the same `mesh.peer` capability as regular member credentials. Consumers that admit credentials under a disaster-mode trust path (e.g., Prudent Mesh's `TrustMode::Disaster`) require the same scope they would under normal-mode admission — `mesh.peer` — not a narrower disaster-specific scope. The 30-day cached-snapshot staleness window (§8.1) is the security bound on disaster admission; the admission scope is not. Decision pinned by `decisions/ADR-0065-disaster-mode-scope.md`; the consumer-side rationale (preserving partition-time communication, which is the point of disaster mode) is recorded there.
+The library disaster-mode path uses the ordinary `mesh.peer` scope per
+[ADR-0065](decisions/ADR-0065-disaster-mode-scope.md). The 30-day snapshot age
+is an outer design ceiling. Effective authority also depends on the signed
+evidence deadlines and the deployment policy proposed in ADR-0141.
 
 ## 9. did:web Document schema
 
@@ -1129,7 +1144,7 @@ Every top-level CBOR map carries `v` at key 0. Map keys [0, 23] reserved for the
 - **Credential integrity and authenticity** against any adversary not holding a Site's signing keys
 - **Public auditability of mis-issuance** via the federation transparency log
 - **Federation-time-bounded blast radius** for Site compromise
-- **Operational continuity under partition** for up to 30 days via cached snapshots and Re-Affirmation Credentials
+- **Operational continuity under partition** within authenticated evidence deadlines. Longer emergency windows up to 30 days remain a design target under §8 and ADR-0141.
 - **Disaster-mode emergency issuance** via local-quorum officers with retroactive audit
 
 ### 14.2 Does not provide
