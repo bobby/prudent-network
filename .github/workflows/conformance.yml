@@ -13,6 +13,9 @@ on:
       - "crates/prudent-mesh/**"
       - "spec/cddl/trust/**"
       - "spec/cddl/bootstrap/**"
+      - "spec/cddl/admission/nebula-withdrawals.cddl"
+      - "spec/vectors/nebula-withdrawals/**"
+      - "dev/check-nebula-withdrawals-cddl.py"
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
       - "dev/check-admission-carrier-cddl.py"
@@ -58,6 +61,9 @@ on:
       - "crates/prudent-mesh/**"
       - "spec/cddl/trust/**"
       - "spec/cddl/bootstrap/**"
+      - "spec/cddl/admission/nebula-withdrawals.cddl"
+      - "spec/vectors/nebula-withdrawals/**"
+      - "dev/check-nebula-withdrawals-cddl.py"
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
       - "dev/check-admission-carrier-cddl.py"
@@ -156,6 +162,10 @@ jobs:
         run: python3 dev/check-transparency-cddl.py
       - name: Independent CDDL validates bounded admission carriers
         run: python3 dev/check-admission-carrier-cddl.py
+      - name: Reciprocal Nebula withdrawal witnesses and independent CDDL
+        run: |
+          cargo test -p prudent-core --test nebula_withdrawal_vectors
+          python3 dev/check-nebula-withdrawals-cddl.py
       - name: Production carriers validate Group evidence and locked shapes
         run: cargo test -p prudent-mesh --all-features --test admission_carrier_vectors --test federation_carriers
       - name: Admission codec and verifier under madsim cfg

@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/binary"
-	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,55 +17,12 @@ import (
 
 const racDir = "../../../spec/vectors/reaffirmation"
 
-var errFlat = errors.New("invalid bounded flat RAC map")
-
 type flatValue struct {
 	kind   byte
 	data   []byte
 	number uint64
 }
-type flatReader struct {
-	wire []byte
-	pos  int
-}
 
-func (r *flatReader) head() (byte, uint64, error) {
-	if r.pos >= len(r.wire) {
-		return 0, 0, errFlat
-	}
-	b := r.wire[r.pos]
-	r.pos++
-	n := uint64(b & 31)
-	major := b >> 5
-	if n < 24 {
-		return major, n, nil
-	}
-	width := 0
-	switch n {
-	case 24:
-		width = 1
-	case 25:
-		width = 2
-	case 26:
-		width = 4
-	case 27:
-		width = 8
-	default:
-		return 0, 0, errFlat
-	}
-	if width > len(r.wire)-r.pos {
-		return 0, 0, errFlat
-	}
-	n = 0
-	for _, v := range r.wire[r.pos : r.pos+width] {
-		n = n<<8 | uint64(v)
-	}
-	r.pos += width
-	if (width == 1 && n < 24) || (width == 2 && n <= 255) || (width == 4 && n <= 65535) || (width == 8 && n <= 0xffffffff) {
-		return 0, 0, errFlat
-	}
-	return major, n, nil
-}
 func (r *flatReader) value() (flatValue, error) {
 	kind, n, err := r.head()
 	if err != nil {
