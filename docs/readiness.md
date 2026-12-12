@@ -1,7 +1,7 @@
 # Prudent readiness and evidence
 
 Prudent is pre-release. The trusted-community pilot is still scoped by the
-[proposed pilot ADR](../decisions/ADR-0085-trusted-community-pilot-scope.md)
+[pilot scope ADR](../decisions/ADR-0085-trusted-community-pilot-scope.md)
 and [Milestone 1](https://github.com/bobby/prudent-network/milestone/1).
 This assessment distinguishes library support, daemon integration, upstream
 enforcement, independent verification and field acceptance. The descriptions
@@ -16,7 +16,7 @@ below apply to this checkout. Pending integration work is tracked in the
 | Adjacent-link authentication and privacy | Native QUIC requires mutual ML-DSA-44 live proofs, hybrid identity delegation and the hybrid X25519MLKEM768 key agreement. Relay processes can read forwarded IPv6 payloads. Admission and relay eligibility are separate from conversation participation. | Independent authentication review, per-consumer algorithm profiles and application end-to-end protection. See [#65](https://github.com/bobby/prudent-network/issues/65), [#77](https://github.com/bobby/prudent-network/issues/77), [#79](https://github.com/bobby/prudent-network/issues/79) and [#64](https://github.com/bobby/prudent-network/issues/64). |
 | Upstream adapters | The isolated Nebula drill follows a signed issuer decision through publisher and receiving systems to live denial with overlapping certificates. Nebula manifests, Yggdrasil peering lists, MeshCore group-key delivery artifacts and Tor authorization files are implemented as experimental integrations. Their enforcement boundaries and known gaps differ. | Exercise the pinned upstream consumer and its real apply path. Verify effective access denial with retained credentials, sustained denial for existing sessions and permitted traffic for a retained control. See [consumer enforcement contracts](consumer-enforcement.md), [#71](https://github.com/bobby/prudent-network/issues/71) and [#72](https://github.com/bobby/prudent-network/issues/72). |
 | L2 edge deployment | Prudent L2 has pairwise and group datapaths and a daemon. The client-behind-node resolver has software coverage. The live membership feed is tracked separately. | If selected, exercise live membership and generation handling, and verify the TT resolver and unicast/rekey behavior on actual hardware. See [#49](https://github.com/bobby/prudent-network/issues/49), [#50](https://github.com/bobby/prudent-network/issues/50), [PR #56](https://github.com/bobby/prudent-network/pull/56), [#58](https://github.com/bobby/prudent-network/issues/58) and [#30](https://github.com/bobby/prudent-network/issues/30). |
-| Application and client usability | The mesh group channel has library and wire tests. The proposed SimpleX application has synthetic plain LAN, Nebula and native trials for direct messaging and file transfer. The native and plain LAN trials also exercise group removal. Representative phone/tablet workflows remain a selection criterion. | Demonstrate human/device attestation, current correspondent keys, participant-only access to content, lost-device recovery and operation over local links during internet loss. See [#60](https://github.com/bobby/prudent-network/issues/60), [#61](https://github.com/bobby/prudent-network/issues/61), [#73](https://github.com/bobby/prudent-network/issues/73) and [#78](https://github.com/bobby/prudent-network/issues/78). |
+| Application and client usability | The mesh group channel has library and wire tests. The selected SimpleX candidate has synthetic plain LAN, Nebula and native trials for direct messaging and file transfer. The native and plain LAN trials also exercise group removal. Representative phone/tablet workflows remain a selection criterion. | Demonstrate human/device attestation, current correspondent keys, participant-only access to content, lost-device recovery and operation over local links during internet loss. See [#60](https://github.com/bobby/prudent-network/issues/60), [#61](https://github.com/bobby/prudent-network/issues/61), [#73](https://github.com/bobby/prudent-network/issues/73) and [#78](https://github.com/bobby/prudent-network/issues/78). |
 
 ## Reproduce the software evidence
 
@@ -43,6 +43,6 @@ and when they run.
 The [two-Site pilot issue](https://github.com/bobby/prudent-network/issues/78)
 records the required application, device, outage, recovery and operator
 evidence. The [independent review issue](https://github.com/bobby/prudent-network/issues/77)
-records the review and retest gate. The [review brief](independent-pilot-review.md) ties the proposed scope to
+records the review and retest gate. The [review brief](independent-pilot-review.md) ties the selected scope to
 the implementation, lab commands and required independent evidence. Until those and the selected-path gates
 are satisfied, use synthetic identities and non-sensitive traffic.
