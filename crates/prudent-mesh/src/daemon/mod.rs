@@ -390,7 +390,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let keyset = keyset_from_secrets(&secrets);
 
     let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
-    let bootstrap = load_daemon_bootstrap(&cfg, &site_root)?;
+    let (bootstrap, bootstrap_validity) = load_daemon_bootstrap(&cfg, &site_root)?;
     let gid = bootstrap.network_gid;
     tracing::info!(
         network_gid = %hex::encode(gid.as_bytes()),
@@ -521,7 +521,10 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let (runtime_shutdown_tx, runtime_shutdown_rx) = broadcast::channel::<()>(4);
     let runtime_endpoint = endpoint.clone();
     let runtime_metrics = Arc::clone(&metrics);
-    let bootstrap_peers = bootstrap.peers.clone();
+    let bootstrap_peers = match bootstrap_validity {
+        Some(validity) => runtime::BootstrapPeers::with_deadline(bootstrap.peers, validity),
+        None => bootstrap.peers.into(),
+    };
 
     // Topology 2 self-assembly (M1): when mDNS is enabled, advertise this node
     // and browse for radio-adjacent neighbours on the 802.11s segment, feeding
@@ -737,7 +740,7 @@ fn spawn_kernel_runtime(
     self_thumb: prudent_core::identity::PubkeyThumbprint,
     self_keyset: KeySetBytes,
     secrets: SecretKeyBundle,
-    bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    bootstrap_peers: runtime::BootstrapPeers,
     candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     endpoint: PeerEndpoint,
     network_gid: prudent_core::address::NetworkGid,
@@ -797,7 +800,7 @@ fn spawn_kernel_runtime(
     _self_thumb: prudent_core::identity::PubkeyThumbprint,
     _self_keyset: KeySetBytes,
     _secrets: SecretKeyBundle,
-    _bootstrap_peers: Vec<crate::bootstrap::BootstrapPeer>,
+    _bootstrap_peers: runtime::BootstrapPeers,
     _candidates_rx: Option<tokio::sync::mpsc::Receiver<crate::bootstrap::BootstrapCandidate>>,
     _endpoint: PeerEndpoint,
     _network_gid: prudent_core::address::NetworkGid,
@@ -818,19 +821,21 @@ fn spawn_kernel_runtime(
 fn load_daemon_bootstrap(
     cfg: &DaemonConfig,
     site: &crate::trust::SiteRootPubkey,
-) -> Result<BootstrapList, DaemonError> {
+) -> Result<(BootstrapList, Option<prudent_core::clock::DecisionValidity>), DaemonError> {
+    use crate::bootstrap::public_directory::{load_public_directory, PublicDirectoryError};
+    use prudent_core::clock::{DecisionTime, DecisionValidity, SystemClock};
+
     if let Some(gid) = cfg.bootstrap_network_gid {
-        let time = prudent_core::clock::DecisionTime::new(std::sync::Arc::new(
-            prudent_core::clock::SystemClock,
-        ));
-        Ok(crate::bootstrap::public_directory::load_public_directory(
-            &cfg.bootstrap_list_path,
-            site,
-            gid,
-            &time,
-        )?)
+        let time = DecisionTime::new(Arc::new(SystemClock));
+        let list = load_public_directory(&cfg.bootstrap_list_path, site, gid, &time)?;
+        let validity =
+            DecisionValidity::new(time, list.valid_until).map_err(PublicDirectoryError::from)?;
+        Ok((list, Some(validity)))
     } else {
-        Ok(BootstrapList::load_from_file(&cfg.bootstrap_list_path)?)
+        Ok((
+            BootstrapList::load_from_file(&cfg.bootstrap_list_path)?,
+            None,
+        ))
     }
 }
 
@@ -936,7 +941,7 @@ fn handle_sighup_reload(
     }
 
     let bootstrap = if probe_cfg.bootstrap_network_gid.is_some() {
-        site_root.and_then(|site| load_daemon_bootstrap(probe_cfg, &site))
+        site_root.and_then(|site| load_daemon_bootstrap(probe_cfg, &site).map(|(list, _)| list))
     } else {
         BootstrapList::load_from_file(&probe_cfg.bootstrap_list_path).map_err(Into::into)
     };
@@ -1071,7 +1076,9 @@ mod tests {
         };
         let signed = sign_public_directory(&list, &site, &secrets).unwrap();
         std::fs::write(&path, signed).unwrap();
-        assert_eq!(load_daemon_bootstrap(&config, &site).unwrap(), list);
+        let (loaded, validity) = load_daemon_bootstrap(&config, &site).unwrap();
+        assert_eq!(loaded, list);
+        assert_eq!(validity.unwrap().valid_until(), list.valid_until);
         std::fs::write(&path, list.encode()).unwrap();
         assert!(matches!(
             load_daemon_bootstrap(&config, &site),
