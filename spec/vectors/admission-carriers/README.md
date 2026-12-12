@@ -11,7 +11,8 @@ a real member with these seeds or publish real membership bundles as test data.
 The decision fixtures contain only a version and a boolean. The previous result shape with diagnostic text is rejected.
 
 `admission_carrier_vectors` checks production codec acceptance/rejection and byte
-round trips. `dev/check-admission-carrier-cddl.py` independently checks all 27
+round trips. The Go `TestLockedAdmissionCarriers` checks the same corpus in CI.
+`dev/check-admission-carrier-cddl.py` independently checks all 27
 shapes using the locked Ruby CDDL validator. The schema does not authenticate
 nested bundles or impose the aggregate serialized-body budget; production tests
 check those separately. `federation_carriers` exercises real QUIC negotiation and
