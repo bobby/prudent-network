@@ -122,6 +122,9 @@ impl StatusHistoryConfig {
         Ok(())
     }
 }
+const MIN_CHECKPOINT_REFRESH_SECONDS: u64 = 60;
+const DEFAULT_CHECKPOINT_REFRESH_SECONDS: u64 = 3600;
+
 /// A single explicitly pinned checkpoint log and its protected local floor.
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +137,8 @@ pub struct CheckpointHistoryConfig {
     verifier_key: String,
     #[serde(default, deserialize_with = "de_checkpoint_refresh_url")]
     pub(super) refresh_url: Option<String>,
+    #[serde(default)]
+    refresh_interval_seconds: Option<u64>,
 }
 
 impl CheckpointHistoryConfig {
@@ -144,12 +149,20 @@ impl CheckpointHistoryConfig {
             origin,
             verifier_key,
             refresh_url: None,
+            refresh_interval_seconds: None,
         }
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
         if !self.path.is_absolute() {
             return Err(ConfigError::CheckpointHistoryPath);
+        }
+        if self.refresh_interval_seconds.is_some_and(|seconds| {
+            self.refresh_url.is_none()
+                || !(MIN_CHECKPOINT_REFRESH_SECONDS..=DEFAULT_CHECKPOINT_REFRESH_SECONDS)
+                    .contains(&seconds)
+        }) {
+            return Err(ConfigError::CheckpointRefreshInterval);
         }
         #[cfg(feature = "admission-trust")]
         {
@@ -160,6 +173,14 @@ impl CheckpointHistoryConfig {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "admission-trust")]
+    pub(super) fn refresh_interval(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.refresh_interval_seconds
+                .unwrap_or(DEFAULT_CHECKPOINT_REFRESH_SECONDS),
+        )
     }
 
     #[cfg(feature = "admission-trust")]
@@ -259,6 +280,8 @@ pub enum ConfigError {
     #[cfg(feature = "admission-trust")]
     #[error("checkpoint refresh URL: {0}")]
     CheckpointRefreshUrl(#[source] prudent_admission::transparency::RekorError),
+    #[error("checkpoint refresh interval must be 60–3600 seconds and requires refresh_url")]
+    CheckpointRefreshInterval,
     #[error(
         "HTTPS status requires an admission-trust build and a configured admission_snapshot_path"
     )]

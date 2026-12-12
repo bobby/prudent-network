@@ -64,6 +64,23 @@ fn config_rejects_missing_unknown_or_overlong_history_settings() {
         "{valid}{checkpoint}refresh_url='https://log.example/snapshot/'\n"
     ))
     .unwrap();
+    let schedule = format!("{valid}{checkpoint}refresh_url='https://log.example/snapshot/'\n");
+    for seconds in [60, 3600] {
+        prudent_mesh::daemon::config::parse_config_str(&format!(
+            "{schedule}refresh_interval_seconds={seconds}\n"
+        ))
+        .unwrap();
+    }
+    for invalid in [
+        format!("{valid}{checkpoint}refresh_interval_seconds=60\n"),
+        format!("{schedule}refresh_interval_seconds=59\n"),
+        format!("{schedule}refresh_interval_seconds=3601\n"),
+    ] {
+        assert!(matches!(
+            prudent_mesh::daemon::config::parse_config_str(&invalid),
+            Err(prudent_mesh::daemon::config::ConfigError::CheckpointRefreshInterval)
+        ));
+    }
     for url in [
         "http://log.example/snapshot/",
         "https://log.example/snapshot/?q=member",

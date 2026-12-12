@@ -6,31 +6,26 @@ use prudent_admission::{transparency::CheckpointTileSource, verifier::HttpsStatu
 use prudent_core::clock::{Clock, DecisionTime};
 use tokio::{sync::broadcast, time::sleep};
 
-const CHECKPOINT_PERIOD: Duration = Duration::from_secs(60 * 60);
 const STATUS_PERIOD: Duration = Duration::from_secs(15);
 
 pub(super) async fn run_checkpoint(
     source: CheckpointTileSource,
+    interval: Duration,
     clock: Arc<dyn Clock>,
     shutdown: broadcast::Receiver<()>,
 ) {
     let source = &source;
     let clock = &clock;
-    periodically(
-        CHECKPOINT_PERIOD,
-        CHECKPOINT_PERIOD,
-        shutdown,
-        || async move {
-            match source.refresh(DecisionTime::new(Arc::clone(clock))).await {
-                Ok(head) => tracing::debug!(
-                    tree_size = head.tree_size,
-                    observed_at = head.observed_at,
-                    "checkpoint refresh completed"
-                ),
-                Err(error) => tracing::warn!(%error, "checkpoint refresh failed"),
-            }
-        },
-    )
+    periodically(interval, interval, shutdown, || async move {
+        match source.refresh(DecisionTime::new(Arc::clone(clock))).await {
+            Ok(head) => tracing::debug!(
+                tree_size = head.tree_size,
+                observed_at = head.observed_at,
+                "checkpoint refresh completed"
+            ),
+            Err(error) => tracing::warn!(%error, "checkpoint refresh failed"),
+        }
+    })
     .await;
 }
 
@@ -82,6 +77,8 @@ async fn periodically<F, Attempt>(
 mod tests {
     use super::*;
     use tokio::sync::{mpsc, Notify};
+
+    const CHECKPOINT_PERIOD: Duration = Duration::from_secs(60);
 
     #[tokio::test(start_paused = true)]
     async fn fixed_cadence_starts_after_one_period_and_cancels_in_flight_refresh() {

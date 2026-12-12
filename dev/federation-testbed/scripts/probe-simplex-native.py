@@ -6,12 +6,13 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import time
 
-from https_status_lab import CHECKPOINT_PREFIX, TILE_PATH, StatusSource
+from https_status_lab import CHECKPOINT_PATH, CHECKPOINT_PREFIX, TILE_PATH, StatusSource
 from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab as simplex
 
@@ -32,7 +33,7 @@ else:
 """
 
 
-def provision(directory, daemon, authority, start_ms, gateways, https):
+def provision(directory, daemon, authority, start_ms, gateways, https, scheduled_refresh):
     mode = "gateways" if gateways else "initial"
     status_flag = ("--https",) if https else ()
     pin = json.loads(run(authority, mode, directory, str(start_ms), *status_flag))
@@ -53,6 +54,7 @@ def provision(directory, daemon, authority, start_ms, gateways, https):
         history_id = run(daemon, "init-status-history", "--out", status).rsplit("\nstore_id=", 1)[1]
         config = slot / "mesh.toml"
         prefixes = [LAN_PREFIXES[index] + "/64"] if gateways else []
+        refresh = f'refresh_url = "{CHECKPOINT_PREFIX}"\nrefresh_interval_seconds = 60\n' if scheduled_refresh else ""
         config.write_text(f"""
 listen = "192.0.2.{index}:{PORT}"
 federated_prefixes = {json.dumps(prefixes)}
@@ -71,16 +73,18 @@ id = "{history_id}"
 path = {json.dumps(str(slot / "checkpoint.sqlite"))}
 origin = {json.dumps(pin["origin"])}
 verifier_key = {json.dumps(pin["verifier_key"])}
-""")
+{refresh}""")
         run(daemon, "check-config", config)
         run(daemon, "init-checkpoint-history", "--config", config,
             "--note", directory / "checkpoint.note", "--observed-at-seconds", str(start_ms // 1000))
     return slots, identities
 
 
-def start_daemon(stack, node, daemon, slot, suffix, source):
+def start_daemon(stack, node, daemon, slot, suffix, source, scheduled_refresh):
     log = stack.enter_context((slot / f"daemon-{suffix}.log").open("wb"))
     env = os.environ.copy()
+    if scheduled_refresh:
+        env["RUST_LOG"] = "info,prudent_mesh::daemon::authority_refresh=debug"
     if source is not None:
         # Scope the private lab CA to this daemon process.
         env["SSL_CERT_FILE"] = str(source.ca)
@@ -213,10 +217,39 @@ def check_checkpoint_growth(source, daemon, nodes, slots, start_ms):
     }
 
 
-def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check, https, checkpoint_check):
+def check_scheduled_growth(source, slots):
+    logs = [slot / "daemon-initial.log" for slot in slots.values()]
+
+    def observations(log):
+        pattern = r"checkpoint refresh completed tree_size=4 observed_at=(\d+)"
+        return re.findall(pattern, log.read_text())
+
+    eventually(lambda: source.count_responses(503, TILE_PATH) >= len(slots),
+               "checkpoint workers did not request the unavailable tile", seconds=70)
+    simplex.require(all(not observations(log) for log in logs),
+                    "a checkpoint worker committed growth without a consistency tile")
+    source.set_tile_available(True)
+    eventually(lambda: all(observations(log) for log in logs),
+               "scheduled checkpoint recovery did not commit consistent growth", seconds=70)
+    first = [observations(log)[0] for log in logs]
+    eventually(lambda: all(len(observations(log)) >= 2 for log in logs),
+               "checkpoint workers did not revisit the unchanged head", seconds=70)
+    for log, observed_at in zip(logs, first, strict=True):
+        simplex.require(set(observations(log)) == {observed_at},
+                        "the background refresh renewed an unchanged checkpoint")
+    return {
+        "background_growth": "committed_at_all_receivers",
+        "first_attempt_with_missing_tile": "failed",
+        "unchanged_head_observation": "preserved",
+        "configured_interval_seconds": 60,
+    }
+
+
+def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check,
+            https, checkpoint_check, scheduled_refresh):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
-    slots, identities = provision(directory, daemon, authority, start_ms, gateways, https)
+    slots, identities = provision(directory, daemon, authority, start_ms, gateways, https, scheduled_refresh)
     relay_ip = LAN_PREFIXES[1] + "2" if gateways else identities[1]["address"]
     hosts = directory / "hosts"
     hosts.write_text(f"127.0.0.1 localhost\n::1 localhost\n{relay_ip} {RELAY_NAME}\n")
@@ -226,12 +259,18 @@ def conduct(directory, daemon, authority, assets, gateways, group_check, partiti
     with ExitStack() as stack:
         nodes = {i: network_node(stack, i) for i in slots}
         source = StatusSource(stack, directory) if https else None
+        if scheduled_refresh:
+            source.set_tile_available(False)
+            source.serve_grown_checkpoint(True)
         endpoints = {i: attach_lan(stack, nodes[i], i) for i in slots} if gateways else nodes
         tested_nodes = [*nodes.values(), *endpoints.values()] if gateways else nodes.values()
         if source is not None:
             tested_nodes = [*tested_nodes, source.node]
         simplex.check_disconnected(tested_nodes)
-        daemons = {i: start_daemon(stack, nodes[i], daemon, slots[i], "initial", source) for i in slots}
+        daemons = {
+            i: start_daemon(stack, nodes[i], daemon, slots[i], "initial", source, scheduled_refresh)
+            for i in slots
+        }
         if gateways:
             add_gateway_routes(nodes)
         for index in (2, 3):
@@ -251,6 +290,9 @@ table inet prudent_lab {{
         if source is not None:
             eventually(lambda: source.count_responses(503) >= 3,
                        "not all cold daemons attempted an HTTPS status refresh", seconds=10)
+            if scheduled_refresh:
+                simplex.require(source.count_responses(200, CHECKPOINT_PATH) == 0,
+                                "checkpoint scheduler ran before its first interval")
             for index in (2, 3):
                 simplex.require(tcp_probe(endpoints[index], RELAY_NAME, SMP_PORT) == "denied",
                                 "cold daemon admitted a peer without an HTTPS observation")
@@ -279,6 +321,7 @@ table inet prudent_lab {{
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
         checkpoint = check_checkpoint_growth(source, daemon, nodes, slots, start_ms) if checkpoint_check else None
+        scheduled = check_scheduled_growth(source, slots) if scheduled_refresh else None
 
         if source is not None:
             already_failed = source.count_responses(503)
@@ -307,7 +350,7 @@ table inet prudent_lab {{
             source.unavailable()
         for index, process in daemons.items():
             stop(process)
-            daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart", source)
+            daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart", source, scheduled_refresh)
         if gateways:
             add_gateway_routes(nodes)
         eventually(lambda: tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
@@ -340,6 +383,8 @@ table inet prudent_lab {{
     if checkpoint is not None:
         checkpoint["older_member_receipts_after_restart"] = "retained_member_admitted"
         report["checkpoint"] = checkpoint
+    if scheduled is not None:
+        report["scheduled_checkpoint"] = scheduled
     if https:
         report["status_source"] = {
             "cold_start_with_unavailable_source": "denied",
@@ -361,10 +406,12 @@ def main():
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--partition-check", action="store_true")
     parser.add_argument("--https-status", action="store_true")
-    parser.add_argument("--checkpoint-check", action="store_true")
+    checkpoint_modes = parser.add_mutually_exclusive_group()
+    checkpoint_modes.add_argument("--checkpoint-check", action="store_true")
+    checkpoint_modes.add_argument("--scheduled-checkpoint-check", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.checkpoint_check:
+    if args.checkpoint_check or args.scheduled_checkpoint_check:
         args.https_status = True
     if args.partition_check and not args.behind_gateways:
         parser.error("--partition-check requires --behind-gateways")
@@ -387,6 +434,8 @@ def main():
             command += ("--https-status",)
         if args.checkpoint_check:
             command += ("--checkpoint-check",)
+        if args.scheduled_checkpoint_check:
+            command += ("--scheduled-checkpoint-check",)
         os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
@@ -399,7 +448,8 @@ def main():
         try:
             result = conduct(directory, args.daemon, args.authority,
                              simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check,
-                             args.partition_check, args.https_status, args.checkpoint_check)
+                             args.partition_check, args.https_status, args.checkpoint_check,
+                             args.scheduled_checkpoint_check)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)

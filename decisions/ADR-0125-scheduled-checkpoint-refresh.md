@@ -5,14 +5,18 @@
 - Applies to: #14, #61, #63, #80 and #81
 - Lessons: L7, L11, L12, L18, L22, L23 and L26
 
-An optional `checkpoint_history.refresh_url` configures hourly refresh
+An optional `checkpoint_history.refresh_url` configures periodic refresh
 from the C2SP log namespace in ADR-0123. Without a configured URL the
 operator commands remain the way to advance the store. The same pinned
 store instance serves the verifier and the refresh worker.
 
-The first scheduled attempt runs one hour after startup. Attempts are
-serial. After an attempt finishes, the worker waits another hour. A configured mirror can serve all
-requests without involving the authoritative log in routine reads.
+The default interval is one hour. With a configured mirror, operators can
+choose `checkpoint_history.refresh_interval_seconds` between 60 and 3600
+seconds to recover sooner after intermittent source failures. This is a
+deployment-wide cadence. Configure it for the mirror's capacity and the
+required recovery time. The first scheduled attempt happens after one
+interval. Attempts are serial and each completes before the next interval
+begins. A mirror can serve routine reads independently of the authoritative log.
 The requests have the same log-wide inputs and bounded I/O as the manual
 command and are independent of enrollment, connection, and traffic events.
 Failure leaves the retained history and its deadline intact. The next

@@ -508,5 +508,14 @@ three histories advance, and checks that rereading either unchanged head
 preserves its original observation time. After restart, the retained
 member still uses its original receipt from the earlier, consistent head.
 This test uses the normal operator command against an isolated model.
-Scheduled refresh, production Rekor operation and a real deployment's log
-governance remain separate checks.
+Production Rekor operation and a real deployment's log governance remain
+separate checks.
+
+Use `--scheduled-checkpoint-check` in place of `--checkpoint-check` to
+exercise the daemon's background worker. The lab configures a fixed
+60-second interval through the stock daemon configuration. The test
+checks that the first request waits, withholds the consistency tile for
+the first attempt, and then lets the worker recover on its next attempt.
+A third attempt re-reads the unchanged head and must preserve its
+original observation. The test takes several minutes because it uses
+the actual daemon timer.

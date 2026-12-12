@@ -56,7 +56,10 @@ pub(crate) struct StartupTrust {
     #[cfg(feature = "admission-trust")]
     pub(crate) status_provider: Option<Arc<dyn prudent_admission::verifier::StatusBucketProvider>>,
     #[cfg(feature = "admission-trust")]
-    pub(crate) checkpoint_refresh: Option<prudent_admission::transparency::CheckpointTileSource>,
+    pub(crate) checkpoint_refresh: Option<(
+        prudent_admission::transparency::CheckpointTileSource,
+        std::time::Duration,
+    )>,
     #[cfg(feature = "admission-trust")]
     pub(crate) status_refresh: Option<Arc<prudent_admission::verifier::HttpsStatusProvider>>,
 }
@@ -425,6 +428,7 @@ fn build_admission(
         .as_deref()
         .map(|url| {
             super::checkpoint::tile_source_with_history(checkpoint_config, url, checkpoints.clone())
+                .map(|source| (source, checkpoint_config.refresh_interval()))
         })
         .transpose()?;
     let trusted_roots = vec![site_root.to_trusted_root()];
