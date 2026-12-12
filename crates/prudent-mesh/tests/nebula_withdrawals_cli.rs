@@ -107,4 +107,25 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
+    let receivers = report["receiver_outcomes"].as_object().unwrap();
+    assert_eq!(receivers.len(), 2);
+    for name in ["1", "5"] {
+        let receiver = &receivers[name];
+        assert_eq!(receiver["acknowledged_generation"], 3);
+        assert_eq!(receiver["new_access_after_restart"], "denied");
+        assert_eq!(receiver["retained_control"], "allowed");
+        assert!(
+            receiver["decision_to_established_denial_ms"]
+                .as_u64()
+                .unwrap()
+                >= receiver["decision_to_ack_ms"].as_u64().unwrap()
+        );
+    }
+    assert!(
+        receivers["5"]["decision_to_ack_ms"].as_u64().unwrap()
+            >= receivers["1"]["decision_to_established_denial_ms"]
+                .as_u64()
+                .unwrap()
+    );
+    println!("{report}");
 }

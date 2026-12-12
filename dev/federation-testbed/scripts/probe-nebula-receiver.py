@@ -20,6 +20,20 @@ SERVICE_PORT = 24567
 REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
+PUBLISHER_PORT = 24568
+MAX_SIGNED_SNAPSHOT_BYTES = 65_536 * 32 + 128 + 4096
+FETCH_SIGNED = """
+from pathlib import Path
+from urllib.request import ProxyHandler, build_opener
+import sys
+
+limit = int(sys.argv[3])
+with build_opener(ProxyHandler({})).open(sys.argv[1], timeout=4) as response:
+    artifact = response.read(limit + 1)
+if not 0 < len(artifact) <= limit:
+    raise ValueError('unexpected signed snapshot length')
+Path(sys.argv[2]).write_bytes(artifact)
+"""
 OPERATOR_BLOCK = "fd" * 32
 SERVICE = """
 import socketserver
@@ -114,25 +128,25 @@ def network_node(stack, index):
 
 
 def config_path(directory, node):
-    if node == 1:
-        return directory / "receiver"
+    if node in (1, 5):
+        return directory / f"receiver-{node}"
     return directory / f"nebula-{node}.json"
 
 
-def write_config(directory, node):
+def write_config(directory, node, node_indices):
     config = {
         "pki": {
             "ca": str(directory / "trust.crt"),
             "cert": str(directory / f"node-{node}.crt"),
             "key": str(directory / f"node-{node}.key"),
-            "blocklist": [OPERATOR_BLOCK] if node == 1 else [],
+            "blocklist": [OPERATOR_BLOCK] if node in (1, 5) else [],
             "disconnect_invalid": True,
         },
         "listen": {"host": f"192.0.2.{node}", "port": 4242},
         "static_host_map": {f"10.252.0.{peer}": [f"192.0.2.{peer}:4242"]
-                            for peer in range(1, 5) if peer != node},
+                            for peer in node_indices if peer != node},
         "tun": {"dev": "nebula0"},
-        "logging": {"format": "json", "level": "debug" if node == 1 else "info"},
+        "logging": {"format": "json", "level": "debug" if node in (1, 5) else "info"},
         "local_api": {"control": {"enabled": False}},
         "firewall": {
             "outbound": [{"host": "any", "port": "any", "proto": "any"}],
@@ -140,7 +154,7 @@ def write_config(directory, node):
         },
     }
     path = config_path(directory, node)
-    if node == 1:
+    if node in (1, 5):
         path.mkdir(mode=0o700)
         config["local_api"]["control"] = {"enabled": True, "socket": str(path / "ctl.sock")}
         path = path / "10-operator.yaml"
@@ -166,15 +180,15 @@ def ping(process):
     return read_line(process)
 
 
-def open_client(stack, node):
+def open_client(stack, node, receiver=1):
     return start(stack, *namespace(node, sys.executable, "-c", CLIENT,
-                                   "10.252.0.1", str(SERVICE_PORT)),
+                                   f"10.252.0.{receiver}", str(SERVICE_PORT)),
                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
-def echo_once(node):
+def echo_once(node, receiver=1):
     with ExitStack() as stack:
-        process = open_client(stack, node)
+        process = open_client(stack, node, receiver)
         return read_line(process) == "connected" and ping(process) == "echo"
 
 
@@ -197,8 +211,14 @@ def probe(nebula, certificate, directory, signing_fixture):
     run(*inventory, "init")
     fingerprints = []
     recorded_commands = []
-    for index, name, ca in ((1, "receiver", "original"), (2, REMOVED_SUBJECT, "original"),
-                            (3, REMOVED_SUBJECT, "renewal"), (4, "retained", "renewal")):
+    hosts = [(1, "receiver-one", "original"), (2, REMOVED_SUBJECT, "original"),
+             (3, REMOVED_SUBJECT, "renewal"), (4, "retained", "renewal")]
+    receiver_indices = (1,)
+    if signing_fixture is not None:
+        hosts.append((5, "receiver-two", "renewal"))
+        receiver_indices = (1, 5)
+    node_indices = tuple(index for index, _, _ in hosts)
+    for index, name, ca in hosts:
         output = directory / f"node-{index}.crt"
         key_path = output.with_suffix(".key")
         if name == REMOVED_SUBJECT:
@@ -241,7 +261,7 @@ def probe(nebula, certificate, directory, signing_fixture):
             record_manif += ("--ca", directory / "trust.crt")
             run(*inventory, *record_manif)
             recorded_commands.append(record_manif)
-        write_config(directory, index)
+        write_config(directory, index, node_indices)
     require(len(set(fingerprints)) == 2, "expected distinct original and renewal fingerprints")
     run(*inventory, *recorded_commands[0])
     require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
@@ -250,7 +270,7 @@ def probe(nebula, certificate, directory, signing_fixture):
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
-        nodes = {index: network_node(stack, index) for index in range(1, 5)}
+        nodes = {index: network_node(stack, index) for index in node_indices}
         def launch_daemon(index, log_name):
             log = stack.enter_context((directory / log_name).open("w"))
             node = nodes[index]
@@ -262,12 +282,20 @@ def probe(nebula, certificate, directory, signing_fixture):
             return process
 
         daemons = {index: launch_daemon(index, f"node-{index}.log") for index in nodes}
-        start(stack, *namespace(nodes[1], sys.executable, "-c", SERVICE, "10.252.0.1", str(SERVICE_PORT)))
-        for index in (2, 3, 4):
-            eventually(lambda: echo_once(nodes[index]), f"initial application probe failed for node {index}")
-        session = open_client(stack, nodes[2])
-        require(read_line(session) == "connected" and ping(session) == "echo", "initial session failed")
+        sessions = {}
+        for receiver in receiver_indices:
+            start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
+                                    f"10.252.0.{receiver}", str(SERVICE_PORT)))
+            for index in (2, 3, 4):
+                eventually(lambda: echo_once(nodes[index], receiver),
+                           f"initial application probe failed for node {index} at receiver {receiver}")
+            session = open_client(stack, nodes[2], receiver)
+            require(read_line(session) == "connected" and ping(session) == "echo",
+                    f"initial session failed at receiver {receiver}")
+            sessions[receiver] = session
+        session = sessions[1]
 
+        decision_at = time.monotonic()
         marker = directory / "prudent-withdrawal.yaml"
         marker.write_text(json.dumps({"name": REMOVED_SUBJECT, "revoked_at_ms": round(time.time() * 1000)}))
         run(*inventory, "withdraw", "--marker", marker)
@@ -281,24 +309,59 @@ def probe(nebula, certificate, directory, signing_fixture):
         receiver_dir = config_path(directory, 1)
         socket_path = receiver_dir / "ctl.sock"
         eventually(socket_path.is_socket, "receiver did not open its local control socket")
-        applier = (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", receiver_dir)
+        def applier_for(receiver):
+            return (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config_path(directory, receiver))
+
+        applier = applier_for(1)
         unsigned_apply = (*applier, "apply", "--nebula", nebula)
         fixture_number = count()
+        publications = {}
+        downloads = {}
+        if signing_fixture is not None:
+            publisher_node = network_node(stack, 6)
+            publication_dir = directory / "publications"
+            publication_dir.mkdir()
+            start(stack, *namespace(publisher_node, sys.executable, "-m", "http.server",
+                                    str(PUBLISHER_PORT), "--bind", "192.0.2.6",
+                                    "--directory", str(publication_dir)),
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-        def apply(path):
+            def publisher_listening():
+                command = (sys.executable, "-c",
+                           "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), .2).close()",
+                           "192.0.2.6", str(PUBLISHER_PORT))
+                check = subprocess.run(namespace(nodes[1], *command), capture_output=True, timeout=3)
+                return check.returncode == 0
+
+            eventually(publisher_listening, "isolated publisher did not begin listening")
+
+        def apply(path, receiver=1):
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
             deployment = "21" * 32
-            signed = directory / f"inventory-{next(fixture_number)}.cose"
-            run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
-                "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
-            return (*applier, "apply-signed", "--nebula", nebula, "--prudent-meshd", prudent_meshd,
-                    "--snapshot", signed, "--deployment", deployment, "--publisher", publisher)
+            content = path.read_bytes()
+            if content not in publications:
+                signed = publication_dir / f"inventory-{next(fixture_number)}.cose"
+                run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
+                    "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
+                publications[content] = signed
+            artifact = publications[content]
+            key = (artifact, receiver)
+            if key not in downloads:
+                destination = directory / f"received-{receiver}-{artifact.name}"
+                url = f"http://192.0.2.6:{PUBLISHER_PORT}/{artifact.name}"
+                run(*namespace(nodes[receiver], sys.executable, "-c", FETCH_SIGNED, url, destination,
+                               str(MAX_SIGNED_SNAPSHOT_BYTES)))
+                require(destination.read_bytes() == artifact.read_bytes(), "receiver did not get the published wire bytes")
+                downloads[key] = destination
+            return (*applier_for(receiver), "apply-signed", "--nebula", nebula, "--prudent-meshd", prudent_meshd,
+                    "--snapshot", downloads[key], "--deployment", deployment, "--publisher", publisher)
         previous = directory / "previous-inventory.json"
         previous.write_text(json.dumps({**published, "generation": 2, "pki": {"blocklist": []}}))
-        initial = json.loads(run(*apply(previous)))
-        require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
+        for receiver in receiver_indices:
+            initial = json.loads(run(*apply(previous, receiver)))
+            require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
         target = directory / "target-inventory.json"
         target.write_text(json.dumps(published))
         moved_socket = socket_path.with_suffix(".offline")
@@ -324,6 +387,7 @@ def probe(nebula, certificate, directory, signing_fixture):
         if signing_fixture is not None:
             require_rejected("withdrawal source differs from the retained publisher and deployment",
                              *unsigned_apply, "--snapshot", target)
+        first_ack_ms = round((time.monotonic() - decision_at) * 1000)
         continued_after_reload = False
 
         def session_denied():
@@ -335,6 +399,22 @@ def probe(nebula, certificate, directory, signing_fixture):
 
         eventually(session_denied, "established TCP session still delivered after withdrawal", seconds=18)
         observed_denial_ms = round((time.monotonic() - reload_requested_at) * 1000)
+        first_denial_ms = round((time.monotonic() - decision_at) * 1000)
+        receiver_outcomes = {1: {"acknowledged_generation": 3, "decision_to_ack_ms": first_ack_ms,
+                                 "decision_to_established_denial_ms": first_denial_ms}}
+        if signing_fixture is not None:
+            delayed = json.loads(run(*applier_for(5), "status"))
+            require(delayed["last_acknowledged_generation"] == 2 and ping(sessions[5]) == "echo",
+                    "delayed receiver failed to demonstrate retained access before delivery")
+            require((publications[target.read_bytes()], 5) not in downloads,
+                    "the delayed receiver downloaded its snapshot prematurely")
+            delayed = json.loads(run(*apply(target, 5)))
+            require(delayed["last_acknowledged_generation"] == 3 and not delayed["reload_pending"],
+                    "delayed receiver did not acknowledge the published generation")
+            delayed_ack_ms = round((time.monotonic() - decision_at) * 1000)
+            eventually(lambda: ping(sessions[5]) == "denied", "delayed receiver kept established traffic", seconds=18)
+            receiver_outcomes[5] = {"acknowledged_generation": 3, "decision_to_ack_ms": delayed_ack_ms,
+                                    "decision_to_established_denial_ms": round((time.monotonic() - decision_at) * 1000)}
         for index in (2, 3):
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
@@ -353,6 +433,28 @@ def probe(nebula, certificate, directory, signing_fixture):
         (receiver_dir / "90-prudent-withdrawals.yaml").unlink()
         repaired = json.loads(run(*apply(target)))
         require(repaired == applied, "retry did not reconstruct the missing managed fragment")
+        # Discard tunnel state on both sides while retaining the exact certificates
+        # and the applied receiver configuration. The next TCP probes require new
+        # handshakes rather than depending on the old tunnel's teardown.
+        for index, daemon in daemons.items():
+            stop(daemon)
+            daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
+        require(set(receiver_outcomes) == set(receiver_indices), "receiver coverage incomplete")
+        for receiver in receiver_indices:
+            for index in (2, 3):
+                require(not echo_once(nodes[index], receiver), f"node {index} gained access after receiver {receiver} restarted")
+            eventually(lambda: echo_once(nodes[4], receiver), "retained member failed to reconnect after restart")
+            events = [json.loads(line) for line in
+                      (directory / f"node-{receiver}-restart.log").read_text().splitlines()]
+            rejected_addresses = {event["from"]["direct"] for event in events
+                                  if event.get("error") == "verify cert: certificate is in the block list"}
+            require({"192.0.2.2:4242", "192.0.2.3:4242"} <= rejected_addresses,
+                    f"receiver {receiver} did not report both blocked handshakes")
+            retained = json.loads(run(*applier_for(receiver), "status"))
+            require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
+                    f"receiver {receiver} lost its generation acknowledgement across restart")
+            receiver_outcomes[receiver].update(new_access_after_restart="denied", retained_control="allowed")
+        require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
         incomplete = directory / "incomplete-inventory.json"
         incomplete.write_text(json.dumps({**published, "generation": 4, "withdrawn_subjects_without_records": 1}))
         result = subprocess.run(apply(incomplete),
@@ -362,27 +464,11 @@ def probe(nebula, certificate, directory, signing_fixture):
                  "reload_pending": False, "withdrawn_subjects_without_records": 1},
                 "receiver did not distinguish applied denies from incomplete issuance coverage")
 
-        # Discard tunnel state on both sides while retaining the exact certificates
-        # and the applied receiver configuration. The next TCP probes require new
-        # handshakes rather than depending on the old tunnel's teardown.
-        for index, daemon in daemons.items():
-            stop(daemon)
-            daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
-        for index in (2, 3):
-            require(not echo_once(nodes[index]), f"node {index} gained access after restart")
-        eventually(lambda: echo_once(nodes[4]), "retained member failed to reconnect after restart")
-        require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
-        events_after_restart = [json.loads(line) for line in (directory / "node-1-restart.log").read_text().splitlines()]
-        rejected_addresses = {
-            event["from"]["direct"] for event in events_after_restart
-            if event.get("error") == "verify cert: certificate is in the block list"
-        }
-        require({"192.0.2.2:4242", "192.0.2.3:4242"} <= rejected_addresses,
-                "receiver did not report a blocked handshake from both certificates")
         print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
                           "last_acknowledged_generation": applied["last_acknowledged_generation"],
                           "signed_delivery": signing_fixture is not None,
+                          "receiver_outcomes": receiver_outcomes,
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,
                           "reload_to_last_tunnel_teardown_ms": round(
