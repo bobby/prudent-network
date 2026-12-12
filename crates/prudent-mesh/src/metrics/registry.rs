@@ -521,9 +521,7 @@ pub struct MeshMetrics {
     /// (response to a new-thumbprint PeerAdvertisement; 100–500 ms
     /// jittered per ADR-0055 §6.3).
     aem_expedited_cycles_initiated: AtomicU64,
-    /// PinSketch decode failures signalled by a peer
-    /// (`PinSketchFailure` wire artifact received) — drives the
-    /// §6.2 transition to Negentropy fallback.
+    /// Local PinSketch decode failures in an in-flight reconciliation.
     aem_pinsketch_decode_failed: AtomicU64,
     /// Reconciliation cycles that transitioned from PinSketch to
     /// Negentropy fallback per ADR-0055 §6.2.

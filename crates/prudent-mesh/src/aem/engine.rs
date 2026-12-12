@@ -116,8 +116,7 @@ pub enum AemInput<'a> {
         sketch_bytes: &'a [u8],
     },
 
-    /// Peer signalled PinSketch decode failure — transition to
-    /// Negentropy fallback (`MESH_ROUTING §6.2` per ADR-0055).
+    /// The local reconciler failed to decode this peer’s sketch.
     PinSketchFailure {
         from: PubkeyThumbprint,
         reason: PinSketchFailureReason,
@@ -462,9 +461,7 @@ impl ReconciliationEngine {
         };
         match state.phase {
             SchedulePhase::PinSketchInflight => {
-                // §6.2 transition: signalled failure → switch to
-                // Negentropy fallback for the remainder of this
-                // cycle.
+                // Switch this peer to Negentropy for the in-flight cycle.
                 let cycle_id = state.current_cycle_id.unwrap_or([0u8; 16]);
                 state.phase = SchedulePhase::NegentropyInflight;
                 state.last_failure_reason = Some(reason);

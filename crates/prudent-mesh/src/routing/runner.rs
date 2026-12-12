@@ -2640,6 +2640,7 @@ async fn handle_frame(
                         metrics.inc_aem_cycle_completed();
                     }
                     ReconcilerStep::Failed { reason } => {
+                        metrics.inc_aem_pinsketch_decode_failed();
                         let follow = s.aem_engine.step(
                             crate::aem::AemInput::PinSketchFailure { from, reason },
                             now_ms,

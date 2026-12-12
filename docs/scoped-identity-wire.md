@@ -106,10 +106,10 @@ isolation.
 Additional retained signatures need their own checks. Bind the raw RAC proof
 to the verified challenge, expected Site key and selected scope. Bind each raw
 officer authorization to the full deployment, round and intended subject.
-Bind AEM control to its authenticated peer and network before accepting
-state. #79 tracks the inventory and conformance of raw signing inputs,
+The current AEM control frames use the direct network-bound QUIC peer.
+ADR-0145 retires the unused PinSketch failure signing input. #79 tracks the inventory and conformance of raw signing inputs,
 including the remaining digest-based inputs. ADR-0143 specifies the literal
-inputs for the two disaster authorization roles. An adapter consuming a credential or an MLS/application signing
+inputs for the two disaster authorization roles and ADR-0144 for RAC proofs. An adapter consuming a credential or an MLS/application signing
 operation must have a separate expected context. Check certificate,
 allowlist, group or service mappings in the selected production consumer. A
 passing Prudent signature test cannot establish an adapter's behavior.

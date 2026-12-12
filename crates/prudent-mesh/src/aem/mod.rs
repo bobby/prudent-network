@@ -5,7 +5,7 @@
 //!
 //! | Sub-batch | Scope | Status |
 //! |-----------|-------|--------|
-//! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton + transition wire types** | **Landed** |
+//! | **2D.0** | **Module scaffold + ADR-0055 architecture + reconciliation engine skeleton** | **Landed** |
 //! | 2D.1 | PinSketch primary path via `minisketch-rs` | **Landed** |
 //! | 2D.2 | `rbsr` crate scaffold + V1 codec + Storage trait + conformance vectors | **Landed** |
 //! | **2D.3** | **Negentropy fallback integration + §6.2 transition handshake** | **Landed** |
@@ -21,14 +21,13 @@
 //! | [`engine`] | Pure `ReconciliationEngine` state machine |
 //! | [`reconciler`] | `Reconciler` trait — the seam PinSketch + Negentropy fill |
 //! | [`schedule`] | `PeerReconciliationState` + `SchedulePhase` |
-//! | [`transition`] | Re-exports of `prudent_core::aem::pinsketch_failure` |
+//! | [`transition`] | Local PinSketch failure reasons |
 //! | [`error`] | `AemError` (wire-level) + `AemRejection` (protocol-level) |
 //!
 //! # Discipline
 //!
 //! - **L7** — `MAX_TRACKED_PEERS = 4096` engine-state cap;
-//!   `MAX_RECENTLY_COMPLETED = 1024` LRU cap; per-wire-type
-//!   `MAX_PINSKETCH_FAILURE_PAYLOAD` decode cap.
+//!   `MAX_RECENTLY_COMPLETED = 1024` LRU cap and per-wire-type decode caps.
 //! - **L11** — every silent-drop path is a discriminated variant
 //!   ([`error::AemError`] for wire; [`error::AemRejection`] for
 //!   protocol). Out-of-phase inputs are rejected, not absorbed.
@@ -37,10 +36,6 @@
 //!   impls follow. Trait shape stable across the phase.
 //! - **L18** — pure state machine; deterministic given inputs.
 //!   Tests under both tokio and madsim CI lanes.
-//! - **L25** — [`transition::pinsketch_failure_signing_input`]
-//!   uses the project-wide-pinned `prudent-mesh-aem-pinsketch-failure-v1`
-//!   domain tag; pinned in
-//!   `prudent_core::codec::domain_separated::tests::project_wide_tag_and_length_prefix_pin`.
 //! - **L26** — engine takes `now_ms: u64` as explicit parameter;
 //!   `jitter_ms` for expedited-cycle scheduling is caller-supplied.
 
@@ -73,9 +68,6 @@ pub use schedule::{
     BASELINE_JITTER_MAX_MS, MIN_RECONCILIATION_INTERVAL_MS,
 };
 pub use transition::{
-    pinsketch_failure_signing_input, PinSketch, PinSketchDecodeError, PinSketchFailure,
-    PinSketchFailureDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,
-    MAX_PINSKETCH_FAILURE_PAYLOAD, MAX_PINSKETCH_PAYLOAD, MAX_PINSKETCH_SKETCH_BYTES,
-    PINSKETCH_FAILURE_DOMAIN_TAG, PINSKETCH_FAILURE_PAYLOAD_LEN, PINSKETCH_FAILURE_TYPE_TAG,
-    PINSKETCH_TYPE_TAG,
+    PinSketch, PinSketchDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,
+    MAX_PINSKETCH_PAYLOAD, MAX_PINSKETCH_SKETCH_BYTES, PINSKETCH_TYPE_TAG,
 };

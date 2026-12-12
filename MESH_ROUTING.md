@@ -455,7 +455,14 @@ The membership state Prudent Mesh reconciles between peers is:
 - Range-based hashing with adaptive bucket splitting (per Negentropy v1)
 - Multiple round-trips until reconciled
 
-**Selection rule.** Both peers begin with PinSketch. If PinSketch decoder fails after one exchange, both transition to Negentropy for this reconciliation cycle. Future cycles begin again with PinSketch (the previous failure was a difference spike, not a permanent state). **The transition is signalled** per ADR-0055: the receiver of a sketch that fails to decode emits an explicit `PinSketchFailure` wire artifact carrying `(reason, cycle_id)`; both sides then drive Negentropy from a known start state. The artifact rides the inter-peer TLS channel (ADR-0049) and inherits per-connection authentication; the project-wide L25 tag `prudent-mesh-aem-pinsketch-failure-v1\0` covers the signing-input shape that a future relayed-delivery revision would consume.
+**Selection rule.** The reconciler starts with PinSketch. On a local sketch
+decode failure, the production runner records the failure, transitions its
+in-flight cycle and sends the first Negentropy frame over the authenticated
+direct QUIC connection. There is no separate failure frame or signature. The
+receiving engine currently accepts a Negentropy frame only when its own peer
+state is already in the Negentropy phase. Coordinating a one-sided fallback
+and applying the resulting membership differences in production remain #70
+gates. See [ADR-0145](decisions/ADR-0145-retire-unused-aem-failure-message.md).
 
 ### 6.3 Schedule
 

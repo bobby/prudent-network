@@ -34,14 +34,12 @@ pub const BACKOFF_CASCADE_MS: [u64; 5] = [
 /// Drives the engine's "out of phase" rejection logic
 /// ([`crate::aem::error::AemRejection::OutOfPhase`]): inbound
 /// `PinSketchReceived` / `NegentropyFrame` / `PinSketchFailure`
-/// frames are only valid when the corresponding inflight phase
-/// is active.
+/// inputs require the corresponding inflight phase.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SchedulePhase {
     /// No reconciliation cycle is in flight for this peer.
     Idle,
-    /// A PinSketch cycle is in flight; awaiting PinSketch reply OR
-    /// PinSketchFailure signal from the peer.
+    /// A PinSketch cycle is in flight and awaiting a peer sketch.
     PinSketchInflight,
     /// A Negentropy cycle is in flight (post-fallback); awaiting
     /// NegentropyFrame from the peer.

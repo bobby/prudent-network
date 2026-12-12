@@ -248,3 +248,97 @@ async fn two_node_aem_frames_flow() {
     drop(agg_tx);
     let _ = drain.await;
 }
+
+/// Exercise the real receive dispatch with one deliberately invalid fixture
+/// on the simulated link. The receiver counts the local decode failure and
+/// sends Negentropy on the same link.
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn local_sketch_failure_records_one_fallback() {
+    use bytes::Bytes;
+    use prudent_mesh::routing::runner::RoutingFrame;
+
+    let clock = FixedClock::new(1_700_000_000_000);
+    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0x3F_03)));
+    let (agg_tx, mut agg_rx) = mpsc::channel(32);
+    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
+    let receiver = spawn_node(1, &clock, Arc::clone(&nonce_rng), agg_tx.clone());
+    let sender = spawn_node(2, &clock, nonce_rng, agg_tx.clone());
+
+    let (fixture_tx, mut fixture_rx) = mpsc::channel(32);
+    let target = receiver.actor.mailbox_tx();
+    let forwarding_target = target.clone();
+    let forward = tokio::spawn(async move {
+        while let Some(event) = fixture_rx.recv().await {
+            if matches!(
+                event,
+                TransportEvent::Frame {
+                    frame: RoutingFrame::AemPinSketch(_),
+                    ..
+                }
+            ) {
+                continue;
+            }
+            if forwarding_target.send(event).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let params = LinkKind::Loopback.default_params();
+    receiver
+        .actor
+        .transport()
+        .wire_link(
+            sender.thumb,
+            sender.actor.mailbox_tx(),
+            LinkKind::Loopback,
+            params.clone(),
+        )
+        .await;
+    sender
+        .actor
+        .transport()
+        .wire_link(receiver.thumb, fixture_tx, LinkKind::Loopback, params)
+        .await;
+    let metrics = receiver.actor.runner().metrics();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.inter_peer_frame_sent_total(FrameKind::AemPinSketch) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("receiver must have an in-flight sketch");
+    target
+        .send(TransportEvent::Frame {
+            from: sender.thumb,
+            // Two bytes cannot encode a supported sketch.
+            frame: RoutingFrame::AemPinSketch(Bytes::from_static(&[0; 2])),
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.inter_peer_frame_sent_total(FrameKind::AemNegentropy) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!(
+        "AEM received pin={} failures={} fallbacks={} phase_rejections={} negentropy_sends_failed={}",
+        metrics.inter_peer_frame_received_total(FrameKind::AemPinSketch),
+        metrics.aem_pinsketch_decode_failed_total(),
+        metrics.aem_negentropy_fallback_total(),
+        metrics.aem_out_of_phase_inputs_rejected_total(),
+        metrics.inter_peer_frame_send_failed_total(FrameKind::AemNegentropy),
+    ));
+    assert_eq!(metrics.aem_pinsketch_decode_failed_total(), 1);
+    assert_eq!(metrics.aem_negentropy_fallback_total(), 1);
+
+    sender.actor.shutdown().await;
+    forward.abort();
+    let _ = forward.await;
+    receiver.actor.shutdown().await;
+    drop(agg_tx);
+    let _ = drain.await;
+}
