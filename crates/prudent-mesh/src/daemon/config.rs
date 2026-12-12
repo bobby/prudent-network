@@ -38,6 +38,9 @@ pub const MAX_LISTEN_BYTES: usize = 128;
 /// deployment we want to support without an explicit ADR.
 pub const MAX_MEMBER_VC_PATHS: usize = 64;
 
+/// Maximum additional issuers with locally pinned status publications.
+pub const MAX_STATUS_ISSUER_KEY_PATHS: usize = 64;
+
 /// L7 cap on one `federated_prefixes` entry string. The longest legal
 /// value is a full uncompressed IPv6 address (39 chars) + "/128" (4) =
 /// 43 bytes; 64 leaves headroom without admitting runaway strings.
@@ -95,6 +98,9 @@ pub struct StatusHistoryConfig {
     pub path: PathBuf,
     #[serde(deserialize_with = "de_status_history_id")]
     pub id: String,
+    /// Additional Site public-key files pinned only for status publications.
+    #[serde(default, deserialize_with = "de_status_issuer_key_paths")]
+    pub issuer_key_paths: Vec<PathBuf>,
 }
 impl StatusHistoryConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -103,6 +109,13 @@ impl StatusHistoryConfig {
             || !valid_history_id(&self.id)
         {
             return Err(ConfigError::StatusHistory);
+        }
+        if self.issuer_key_paths.len() > MAX_STATUS_ISSUER_KEY_PATHS
+            || self.issuer_key_paths.iter().any(|path| {
+                !path.is_absolute() || path.as_os_str().as_encoded_bytes().len() > MAX_PATH_BYTES
+            })
+        {
+            return Err(ConfigError::StatusIssuerKeyPaths);
         }
         Ok(())
     }
@@ -250,6 +263,10 @@ pub enum ConfigError {
     HttpsStatusNeedsAdmissionSnapshot,
     #[error("status history requires an absolute bounded path and a nonzero 64-character lowercase hex ID")]
     StatusHistory,
+    #[error("status_history.issuer_key_paths requires at most {MAX_STATUS_ISSUER_KEY_PATHS} bounded absolute paths")]
+    StatusIssuerKeyPaths,
+    #[error("additional status issuer pins require an admission-trust build and a configured admission_snapshot_path")]
+    StatusIssuerKeysNeedSnapshot,
     #[error("config file read failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -437,6 +454,11 @@ impl DaemonConfigRaw {
 
         if let Some(history) = &self.status_history {
             history.validate()?;
+            if !history.issuer_key_paths.is_empty()
+                && (!cfg!(feature = "admission-trust") || self.admission_snapshot_path.is_none())
+            {
+                return Err(ConfigError::StatusIssuerKeysNeedSnapshot);
+            }
         }
         if cfg!(feature = "admission-trust") && self.admission_snapshot_path.is_some() {
             if self.status_history.is_none() {
@@ -581,6 +603,44 @@ where
     Ok(PathBuf::from(s))
 }
 
+fn de_status_issuer_key_paths<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<PathBuf>, D::Error> {
+    #[derive(Deserialize)]
+    struct BoundedPath(#[serde(deserialize_with = "de_capped_path_req")] PathBuf);
+
+    struct Paths;
+    impl<'de> serde::de::Visitor<'de> for Paths {
+        type Value = Vec<PathBuf>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "at most {MAX_STATUS_ISSUER_KEY_PATHS} status issuer paths"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut paths = Vec::new();
+            while paths.len() < MAX_STATUS_ISSUER_KEY_PATHS {
+                match seq.next_element::<BoundedPath>()? {
+                    Some(BoundedPath(path)) => paths.push(path),
+                    None => return Ok(paths),
+                }
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("too many status issuer paths"));
+            }
+            Ok(paths)
+        }
+    }
+
+    de.deserialize_seq(Paths)
+}
+
 fn de_capped_path_vec<'de, D>(de: D) -> Result<Vec<PathBuf>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -664,6 +724,40 @@ mod tests {
         bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
         member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
     "#;
+
+    #[test]
+    fn status_issuer_paths_are_bounded_and_need_seeded_admission() {
+        let history = format!("path='/var/lib/status.sqlite'\nid='{}'", "ab".repeat(32));
+        let paths_config = |paths: &str| format!("{history}\nissuer_key_paths=[{paths}]");
+        let remote = "'/etc/prudent/remote.cbor'";
+        let parsed: StatusHistoryConfig = toml::from_str(&paths_config(remote)).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(
+            parsed.issuer_key_paths,
+            [PathBuf::from("/etc/prudent/remote.cbor")]
+        );
+
+        let config = format!("{MINIMAL}\n[status_history]\n{}", paths_config(remote));
+        assert!(matches!(
+            parse_config_str(&config),
+            Err(ConfigError::StatusIssuerKeysNeedSnapshot)
+        ));
+        let relative: StatusHistoryConfig =
+            toml::from_str(&paths_config("'relative.cbor'")).unwrap();
+        assert!(matches!(
+            relative.validate(),
+            Err(ConfigError::StatusIssuerKeyPaths)
+        ));
+        let long = format!("'/{}'", "x".repeat(MAX_PATH_BYTES));
+        let too_many = vec![remote; MAX_STATUS_ISSUER_KEY_PATHS + 1].join(",");
+        for invalid in [&long, &too_many] {
+            let input = format!("{MINIMAL}\n[status_history]\n{}", paths_config(invalid));
+            assert!(matches!(
+                parse_config_str(&input),
+                Err(ConfigError::Toml(_))
+            ));
+        }
+    }
 
     #[test]
     fn minimal_config_parses_with_defaults() {

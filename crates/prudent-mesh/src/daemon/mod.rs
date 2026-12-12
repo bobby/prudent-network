@@ -129,6 +129,13 @@ pub enum DaemonError {
     },
     #[error("config: {0}")]
     Config(#[from] ConfigError),
+
+    #[cfg(feature = "admission-trust")]
+    #[error("duplicate status issuer {issuer} in key file {path}")]
+    DuplicateStatusIssuer {
+        path: PathBuf,
+        issuer: prudent_core::credentials::DidUri,
+    },
     #[error("keyfile: {0}")]
     Keyfile(#[from] KeyfileError),
     /// Bootstrap-list file failed to load, decode, or validate. The
@@ -855,7 +862,7 @@ fn handle_sighup_reload(
     };
     let probe_cfg: &DaemonConfig = reloaded_cfg.as_ref().unwrap_or(in_memory_cfg);
     if probe_cfg.status_history != in_memory_cfg.status_history {
-        tracing::warn!("reload: status history path/ID changed; active history retained, restart and authorized migration required");
+        tracing::warn!("reload: status history configuration changed; restart to apply");
     }
 
     if probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history
