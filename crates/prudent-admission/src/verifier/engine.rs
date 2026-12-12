@@ -239,6 +239,10 @@ impl VerifiedClaim {
     pub fn check_time(&self) -> Result<u64, VerifierError> {
         Ok(self.validity.check()?)
     }
+    /// Read the original time validity, retaining its live clock and floor.
+    pub fn validity(&self) -> &DecisionValidity {
+        &self.validity
+    }
     pub fn valid_until(&self) -> u64 {
         self.validity.valid_until()
     }

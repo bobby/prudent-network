@@ -1283,6 +1283,12 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
         }
     }
 
+    #[cfg(feature = "admission-trust")]
+    let conn = match &verified_admission {
+        Some(claim) => conn.with_admission_validity(claim.validity().clone()),
+        None => conn,
+    };
+
     // Reserve one atomic lifecycle event before taking any registry lock.
     let peer_ready = mailbox_tx
         .clone()
@@ -1512,15 +1518,21 @@ async fn peer_inbound_task<T: crate::tun::TunDevice + 'static>(
         }
     };
 
-    let result = crate::data_plane::forwarder::inbound_loop_for_connection(
+    let forwarding = crate::data_plane::forwarder::inbound_loop_for_connection(
         conn.clone(),
         Arc::clone(&data_plane.tun),
         Arc::clone(&data_plane.next_hop),
         peers.data_plane_view(),
         Arc::clone(&metrics),
         on_control,
-    )
-    .await;
+    );
+    #[cfg(feature = "admission-trust")]
+    let result = tokio::select! {
+        error = conn.wait_for_admission_end() => Err(error.into()),
+        result = forwarding => result,
+    };
+    #[cfg(not(feature = "admission-trust"))]
+    let result = forwarding.await;
 
     match result {
         Ok(()) => {

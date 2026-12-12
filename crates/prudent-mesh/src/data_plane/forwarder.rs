@@ -151,6 +151,7 @@ where
             metrics.inc_production_connection_retired_frame();
             return Ok(());
         }
+        connection.ensure_usable()?;
         match frame {
             ReceivedFrame::Data(body) => {
                 let bytes = body.as_ref();

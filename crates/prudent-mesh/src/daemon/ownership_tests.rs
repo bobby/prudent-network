@@ -591,3 +591,35 @@ async fn closed_candidate_cannot_publish_or_install_an_owner() {
     assert!(peers.is_empty());
     assert!(rx.try_recv().is_err());
 }
+
+#[cfg(feature = "admission-trust")]
+#[tokio::test]
+async fn queued_control_send_cannot_start_under_expired_authority() {
+    use crate::metrics::FrameKind;
+    use prudent_core::clock::{DecisionValidity, FixedClock};
+
+    let (server, client) = (endpoint(0x63), endpoint(0x73));
+    let (outgoing, incoming) = pair(&server, &client).await;
+    let clock = FixedClock::new(100);
+    let outgoing =
+        outgoing.with_admission_validity(DecisionValidity::new(clock.decision(), 200).unwrap());
+    let metrics = client.metrics();
+    outgoing
+        .send_revocation_mutation(b"queued before expiry")
+        .unwrap();
+    // No yield on this runtime until the queued worker observes the deadline.
+    clock.set(200);
+
+    let close = timeout(Duration::from_secs(3), incoming.quinn().closed())
+        .await
+        .expect("the queued control operation must retire its expired connection");
+    assert!(
+        matches!(close, quinn::ConnectionError::ApplicationClosed(close)
+        if close.reason.as_ref() == b"member authority ended")
+    );
+    assert_eq!(
+        metrics.inter_peer_frame_sent_total(FrameKind::RevocationMutation),
+        0
+    );
+    assert_eq!(metrics.production_connection_authority_ended_total(), 1);
+}

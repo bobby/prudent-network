@@ -126,6 +126,14 @@ the current owner. Bytes dispatched before retirement may already be in
 flight. Retained authority-chain enforcement, polling failures and relayed
 advertisement provenance remain separate requirements (#72/#80).
 
+**Native session authority deadline (ADR-0115).** The daemon attaches the
+original verified authority deadline and decision clock before publishing a
+connection. Native dispatch checks that decision before accepting or sending
+frames. The daemon retires the physical connection on expiry or observed clock
+regression, including when no status check succeeds. Idle checks run on a
+timer independent of the status source. Cached authority never gains time
+from a refreshed status response. Already-dispatched frames may be in flight.
+
 ### 3.4 Root election and RootAnnouncement
 
 Root election is **lowest-pubkey-thumbprint-wins** within the connected component, with re-election triggered when the current root is unreachable for >30 seconds.

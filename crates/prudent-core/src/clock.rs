@@ -79,14 +79,15 @@ impl DecisionTime {
 
     /// A later sample cannot lower the floor observed by any operation clone.
     pub fn now_ms(&self) -> Result<u64, DecisionTimeError> {
+        let floor = self.0.last.load(Ordering::SeqCst);
         let now = self.0.clock.now_ms();
-        self.0
-            .last
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
-                (now >= last).then_some(now)
-            })
-            .map_err(|last| DecisionTimeError::Regression { now, last })?;
-        Ok(now)
+        if now < floor {
+            return Err(DecisionTimeError::Regression { now, last: floor });
+        }
+        // A concurrent observation may advance the floor while this sample
+        // is in flight. Use the newer observation instead of mistaking the
+        // completion order for a clock regression.
+        Ok(self.0.last.fetch_max(now, Ordering::SeqCst).max(now))
     }
 
     /// Recheck at the last blocking/publication boundary; expiry is exclusive.
@@ -212,6 +213,57 @@ mod tests {
                 last: 200
             })
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn concurrent_late_sample_uses_newer_observed_deadline() {
+        use std::sync::{mpsc, Mutex};
+
+        #[derive(Debug)]
+        struct SequencedClock {
+            calls: AtomicU64,
+            sampled: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Clock for SequencedClock {
+            fn now_ms(&self) -> u64 {
+                match self.calls.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => 100,
+                    2 => {
+                        self.sampled.send(()).unwrap();
+                        self.release.lock().unwrap().recv().unwrap();
+                        150
+                    }
+                    _ => 200,
+                }
+            }
+        }
+
+        let (sampled, observed) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let lease = DecisionValidity::new(
+            DecisionTime::new(Arc::new(SequencedClock {
+                calls: AtomicU64::new(0),
+                sampled,
+                release: Mutex::new(resume),
+            })),
+            200,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| lease.check());
+            observed.recv().unwrap();
+            let expiry = lease.check();
+            release.send(()).unwrap();
+            let expected = Err(DecisionTimeError::Expired {
+                now: 200,
+                valid_until: 200,
+            });
+            assert_eq!(expiry, expected);
+            assert_eq!(slow.join().unwrap(), expected);
+        });
     }
 
     #[test]
