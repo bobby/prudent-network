@@ -157,6 +157,8 @@ pub enum DaemonError {
     Quic(#[from] crate::quic::QuicError),
     #[error("system time before unix epoch (clock skew): {0}")]
     Clock(#[from] std::time::SystemTimeError),
+    #[error("authority time: {0}")]
+    AuthorityTime(#[from] prudent_core::clock::DecisionTimeError),
     #[cfg(all(unix, not(madsim)))]
     #[error("stats UDS: {0}")]
     Stats(#[from] stats::StatsError),
@@ -390,7 +392,10 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let keyset = keyset_from_secrets(&secrets);
 
     let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
-    let (bootstrap, bootstrap_validity) = load_daemon_bootstrap(&cfg, &site_root)?;
+    use prudent_core::clock::{Clock, RegressionCheckedClock, SystemClock};
+
+    let clock: Arc<dyn Clock> = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let (bootstrap, bootstrap_validity) = load_daemon_bootstrap(&cfg, &site_root, clock.clone())?;
     let gid = bootstrap.network_gid;
     tracing::info!(
         network_gid = %hex::encode(gid.as_bytes()),
@@ -440,7 +445,6 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         )
     };
 
-    let clock: Arc<dyn prudent_core::clock::Clock> = Arc::new(prudent_core::clock::SystemClock);
     let startup_trust = trust_anchors::build_trust_mode_async(
         site_root.clone(),
         cfg.admission_snapshot_path.clone(),
@@ -612,7 +616,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let checkpoint_refresh = startup_trust.checkpoint_refresh.map(|source| {
         tokio::spawn(authority_refresh::run_checkpoint(
             source,
-            clock,
+            clock.clone(),
             runtime_shutdown_tx.subscribe(),
         ))
     });
@@ -640,8 +644,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 // policy is "no inline blocking I/O in async paths."
                 let path_for_reload = config_path.clone();
                 let cfg_for_reload = cfg.clone();
+                let clock_for_reload = clock.clone();
                 match tokio::task::spawn_blocking(move || {
-                    handle_sighup_reload(&path_for_reload, &cfg_for_reload)
+                    handle_sighup_reload(&path_for_reload, &cfg_for_reload, clock_for_reload)
                 })
                 .await
                 {
@@ -821,12 +826,13 @@ fn spawn_kernel_runtime(
 fn load_daemon_bootstrap(
     cfg: &DaemonConfig,
     site: &crate::trust::SiteRootPubkey,
+    clock: Arc<dyn prudent_core::clock::Clock>,
 ) -> Result<(BootstrapList, Option<prudent_core::clock::DecisionValidity>), DaemonError> {
     use crate::bootstrap::public_directory::{load_public_directory, PublicDirectoryError};
-    use prudent_core::clock::{DecisionTime, DecisionValidity, SystemClock};
+    use prudent_core::clock::{DecisionTime, DecisionValidity};
 
     if let Some(gid) = cfg.bootstrap_network_gid {
-        let time = DecisionTime::new(Arc::new(SystemClock));
+        let time = DecisionTime::new(clock);
         let list = load_public_directory(&cfg.bootstrap_list_path, site, gid, &time)?;
         let validity =
             DecisionValidity::new(time, list.valid_until).map_err(PublicDirectoryError::from)?;
@@ -877,6 +883,7 @@ fn load_daemon_bootstrap(
 fn handle_sighup_reload(
     config_path: &Path,
     in_memory_cfg: &DaemonConfig,
+    clock: Arc<dyn prudent_core::clock::Clock>,
 ) -> Option<(bool, Vec<prudent_core::address::Ipv6Prefix>)> {
     // 1. Re-parse + re-validate the TOML config from disk. Catches:
     //    operator edited config.toml with a typo, added an over-cap
@@ -941,7 +948,8 @@ fn handle_sighup_reload(
     }
 
     let bootstrap = if probe_cfg.bootstrap_network_gid.is_some() {
-        site_root.and_then(|site| load_daemon_bootstrap(probe_cfg, &site).map(|(list, _)| list))
+        site_root
+            .and_then(|site| load_daemon_bootstrap(probe_cfg, &site, clock).map(|(list, _)| list))
     } else {
         BootstrapList::load_from_file(&probe_cfg.bootstrap_list_path).map_err(Into::into)
     };
@@ -1049,10 +1057,13 @@ mod tests {
 
     #[cfg(all(unix, not(madsim)))]
     #[test]
-    fn configured_public_directory_requires_the_signature() {
+    fn configured_public_directory_requires_a_signature_and_current_authority() {
         use crate::bootstrap::{public_directory::sign_public_directory, BootstrapList};
         use crate::trust::SiteRootPubkey;
         use prudent_core::address::NetworkGid;
+        use prudent_core::clock::{
+            Clock, DecisionTime, DecisionTimeError, FixedClock, RegressionCheckedClock,
+        };
         use prudent_core::credentials::DidUri;
         use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 
@@ -1071,17 +1082,43 @@ mod tests {
             version: 1,
             network_gid: NetworkGid::new([1, 2, 3, 4, 5]),
             valid_from: 0,
-            valid_until: u64::MAX,
+            valid_until: 200,
             peers: vec![],
         };
         let signed = sign_public_directory(&list, &site, &secrets).unwrap();
         std::fs::write(&path, signed).unwrap();
-        let (loaded, validity) = load_daemon_bootstrap(&config, &site).unwrap();
+        let wall = FixedClock::new(100);
+        let clock: Arc<dyn Clock> = Arc::new(RegressionCheckedClock::new(Arc::new(wall.clone())));
+        let (loaded, validity) = load_daemon_bootstrap(&config, &site, clock.clone()).unwrap();
         assert_eq!(loaded, list);
-        assert_eq!(validity.unwrap().valid_until(), list.valid_until);
+        let validity = validity.unwrap();
+        assert_eq!(validity.valid_until(), list.valid_until);
+
+        // A separate authority operation observes a higher time. The directory
+        // cannot supply either a live lease or a new one after the regression.
+        wall.set(201);
+        assert_eq!(DecisionTime::new(clock.clone()).now_ms(), Ok(201));
+        wall.set(150);
+        assert_eq!(
+            validity.check(),
+            Err(DecisionTimeError::Regression {
+                now: 150,
+                last: 201
+            })
+        );
+        assert!(matches!(
+            load_daemon_bootstrap(&config, &site, clock.clone()),
+            Err(DaemonError::PublicBootstrap(
+                crate::bootstrap::public_directory::PublicDirectoryError::Time(
+                    DecisionTimeError::Regression { .. }
+                )
+            ))
+        ));
+
+        wall.set(201);
         std::fs::write(&path, list.encode()).unwrap();
         assert!(matches!(
-            load_daemon_bootstrap(&config, &site),
+            load_daemon_bootstrap(&config, &site, clock),
             Err(DaemonError::PublicBootstrap(_))
         ));
     }

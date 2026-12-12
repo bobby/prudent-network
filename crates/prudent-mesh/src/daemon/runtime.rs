@@ -992,18 +992,9 @@ pub struct AdmissionContext {
     pub credential_recipients: Arc<std::collections::HashSet<PubkeyThumbprint>>,
     /// Selects the exact evidence for a listed recipient. Other listed devices receive the local VC.
     pub recipient_presentations: Arc<HashMap<PubkeyThumbprint, crate::trust::VcPresentation>>,
-    /// Wall-clock source for `vc_negotiate`. Held behind
-    /// `Arc<dyn Clock>` so the gate site never reads
-    /// `std::time::SystemTime::now()` directly — production passes
-    /// `SystemClock`; tests / determinism lanes pass `FixedClock`.
-    /// Matches the L26 / `feedback_no_internal_random` discipline:
-    /// non-deterministic inputs to library code are caller-supplied
-    /// so a future flip of `daemon::runtime` into the madsim lane
-    /// stays sound. (Today `daemon::runtime` is
-    /// `#[cfg(all(unix, not(madsim)))]`, so the determinism check
-    /// doesn't exercise it — but threading the clock now keeps the
-    /// surface honest before more call sites accrete around the
-    /// direct-`SystemTime` shape.)
+    /// Authority clock shared by negotiation and installed sessions.
+    /// The daemon supplies a process-wide regression check. Tests can
+    /// inject a controllable source per L26.
     pub clock: Arc<dyn prudent_core::clock::Clock>,
     /// Configured status source for polling and retiring inactive member
     /// connections. Online authoritative refresh remains #14.
@@ -1232,12 +1223,6 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                 return Ok(());
             }
 
-            // L26: now_ms is sourced from the caller-supplied
-            // `Arc<dyn Clock>` on `AdmissionContext`, not from a
-            // direct `SystemTime::now()` read. Production wires
-            // `SystemClock` at `run_daemon` boot; the determinism
-            // lane (if a future change ever lands the gate under
-            // madsim) would wire `FixedClock`.
             let time = prudent_core::clock::DecisionTime::new(admission.clock.clone());
             let presentation = admission
                 .recipient_presentations

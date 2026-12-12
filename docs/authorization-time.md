@@ -27,6 +27,17 @@ recompute capability policy. `restrict_valid_until()` can only tighten a claim.
 Refreshing a source cannot extend an already-verified claim or a previously
 issued challenge's original authority.
 
+The native daemon uses one `RegressionCheckedClock` for admission, installed
+session deadlines, signed bootstrap, and status and checkpoint refreshes.
+A new operation beginning below the highest observed authority sample is
+rejected, even if no earlier operation is still running. A rejected starting
+sample invalidates that operation. A later operation can start when the clock
+again reaches the observed floor. Existing deadlines still apply, and retired
+connections must negotiate again. This floor is process-local. Retained status
+and checkpoint histories keep their own durable checks. Authenticating current
+time, bounding uncertainty and detecting rollback of the entire machine remain
+part of ADR-0141 and #63.
+
 The same context is required by membership/RAC verification, RAC request/proof,
 direct poll ticks, signed bootstrap verification/fetch and mesh VC negotiation.
 Poller run loops and the stock mesh daemon obtain it from their configured live

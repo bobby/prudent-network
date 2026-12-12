@@ -221,7 +221,7 @@ impl StatusBucketProvider for HttpsStatusProvider {
 // Observe time across operations without making a durable write for each
 // member request. The durable history checks its committed floor separately.
 fn local_time(clock: &dyn Clock, floor: &AtomicU64, minimum: u64) -> Result<u64, StatusError> {
-    let now = clock.now_ms();
+    let now = clock.checked_now_ms()?;
     let previous = floor.fetch_max(now, Ordering::SeqCst);
     if now < minimum.max(previous) {
         return Err(StatusError::Rollback(StatusRollback::ObservationTime));

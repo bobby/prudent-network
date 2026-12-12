@@ -59,6 +59,8 @@ pub enum StatusError {
 
     #[error("status rollback rejected: {0}")]
     Rollback(StatusRollback),
+    #[error("status authority time: {0}")]
+    AuthorityTime(#[from] DecisionTimeError),
 
     #[error("status observation history reached its count or byte cap")]
     HistoryFull,
