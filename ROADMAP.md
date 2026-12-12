@@ -10,6 +10,11 @@ Two protocols, one identity, composed cleanly with existing data-plane and edge 
 
 The phasing roadmap in *Prudent Protocols* §5 defines the four operational phases and is normative; this document is the implementation plan that gets us to each phase.
 
+[Readiness and evidence](docs/readiness.md) records current software
+coverage and outstanding deployment gates. Historical phase-closeout entries
+record what those phases demonstrated. Pilot exit requires the selected-path
+evidence in [Milestone 1](https://github.com/bobby/prudent-network/milestone/1).
+
 ## 2. Lessons learned from prior work
 
 Lessons distilled from the sylvan implementation (commits `b63d7a5..f13c7b5` across Phases 1–5.3) and the RETICULUM_V2 design pass. Each lesson is named for searchability in code review.
@@ -283,10 +288,10 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 - **Gate** (amended at close-out): Rust-side byte-equality on every credential type locked via `spec/vectors/credentials/` (ADR-0030); first public draft `ADMISSION.md` v0.9 published. **Go reference implementation byte-equality gate split to Phase 1E** per ADR-0030 §6 + ADR-0037; 30-day external deployment retained as per-release operator activity on dedicated infrastructure (independent of the close-out commit).
 - **Rekor federation operations** (mirror setup, audit tooling) not included in 1D and not blocking close-out; deferred to v1.5 per §11. Tracked separately.
 
-**1E — Go reference implementation + v1.0 close-out** (not yet started)
-- Build `reference-impl-go/` consuming the same `spec/vectors/credentials/` corpus 1D froze
+**1E — Go reference implementation + v1.0 close-out** (in progress)
+- The [Go module](crates/reference-impl-go/README.md) independently checks the envelope profile and selected credential and protocol corpora.
 - Per-type byte-equality between Rust + Go on every locked vector
-- v1.0 close-out: bump `ADMISSION.md` from v0.9 to v1.0; record the parity attestation
+- v1.0 close-out: freeze the retained admission contracts and record the parity attestation
 - **Gate:** byte-equality holds across both implementations for every positive + negative fixture; CDDL validation passes both sides; ADR-0033 / ADR-0035 / ADR-0036 helpers are byte-identical across implementations.
 
 ### 5.2 Phase 1 testing pattern
@@ -295,7 +300,7 @@ Goal: deployable admission layer driving Nebula and Yggdrasil consumers, with TO
 - **Integration:** end-to-end OID4VCI issuance + verifier acceptance + revocation + Re-Affirmation, all through the production API (L12).
 - **Simulation:** `prudent-sim` runs 100-Site, 10k-member federations under madsim with seed-driven Site outages, partition events, and Disaster Mode declarations. Each seed is a deterministic regression (L18).
 - **Negative:** the `spec/vectors/negative/` set is comprehensive; stripping-attack, non-canonical, expired, revoked, replayed-nonce, stale-STH, cross-Site chain break — every category from `ADMISSION.md §12.2` has 10+ vectors and the test harness rejects all of them.
-- **Conformance gate:** `cargo test -p prudent-conformance` runs the full vector set across both Rust and Go implementations; PR cannot merge unless byte-identical.
+- **Conformance gate:** Rust and Go run separate checks against locked corpora. The Conformance workflow exercises the currently covered artifacts. Every retained wire type requires independent parity before v1 freeze.
 
 ## 6. Phase 2: Mesh Routing ships in TOFU mode
 
@@ -466,7 +471,7 @@ Per `PROTOCOLS.md §5.4`. v2 spec work begins **only after**: (a) v1 conformance
 | Determinism | `RUSTFLAGS="--cfg madsim" cargo test` | Seed-driven sim | Every PR; failing seed → regression vector |
 | Parallel scale | Tokio actor-sim | 100/1k/10k nodes | Per sub-phase exit gate |
 | EC2 scale | `dev/ec2-benchmark-launch.sh` (adapted from sylvan) | 10k+ nodes, vmmap memory | Phase-2F + Phase-3 gates |
-| Conformance gate | Rust + Go byte-equality | Every credential, every wire type | Pre-merge to main |
+| Conformance gate | Rust + Go byte-equality | Every retained credential and wire type | Before v1 freeze |
 | Soak | 24-hour madsim + 7-day in-cluster | Phase exit only | Once per phase |
 
 **Madsim seeds are first-class regression vectors.** When a madsim run fails, the seed and the schedule trace go into `spec/vectors/sim-regressions/SEED-{hex}.bincode` and the test is added to the deterministic suite. This is L18 in action: any bug found in stochastic scale runs becomes a deterministic test the next day.
@@ -503,15 +508,15 @@ Pulling these locally so we can cite paragraph-level when ADRs reference them, a
 - FIPS 203 (ML-KEM)
 - FIPS 204 (ML-DSA)
 - RFC 8032 (Ed25519), RFC 7748 (X25519), RFC 8439 (ChaCha20-Poly1305)
-- draft-ietf-tls-ecdhe-mlkem-04
+- [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) (hybrid TLS key agreement)
 - draft-ietf-pquip-hybrid-signature-spectrums
-- draft-ietf-cose-dilithium, draft-ietf-cose-kyber (track for IANA allocation cutover)
+- [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) (ML-DSA for JOSE and COSE)
 
 **Time, addressing, transport**
 - draft-ietf-ntp-roughtime-19
 - RFC 4193, RFC 3972, RFC 7343
 - RFC 9000 (QUIC), RFC 9221 (QUIC datagrams), RFC 9420 (MLS)
-- RFC 9200 (ACE-OAuth), RFC 9596 (CWT-VC)
+- RFC 9200 (ACE-OAuth), [RFC 8392](https://www.rfc-editor.org/rfc/rfc8392.html) (CWT), [RFC 9596](https://www.rfc-editor.org/rfc/rfc9596.html) (COSE type header)
 
 **Anti-pattern reference (do not implement)**
 - Stainton 2023 KEM-Sphinx — for the explicit "do not do this" reference

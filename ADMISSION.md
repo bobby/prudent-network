@@ -1,6 +1,6 @@
 # Prudent Admission — Federated, PQ-Aware Admission and Key-Rotation Layer
 
-**Status:** Public draft, **v0.9** (Phase 1D close-out — Go reference implementation deferred to Phase 1E per ADR-0030)
+**Status:** Public draft, **v0.9** (Phase 1E in progress)
 **Scope:** Control plane only — issues, distributes, and revokes credentials consumed by existing data-plane overlays
 **Companion documents:** *Prudent Mesh* (data plane), *Prudent Protocols* (shared crypto IDs, phasing roadmap)
 
@@ -15,10 +15,12 @@ This is the first public draft. Every credential type, the federation graph, sta
 
 Phase 1D close-out is **ADR-0037**.
 
-### What v0.9 means vs. v1.0
+### Release gates
 
-- **v0.9 ships now.** The Rust reference implementation is locked: 40 positive + 6 negative locked credential conformance vectors at `spec/vectors/credentials/`, full CDDL schemas at `spec/cddl/credentials/` + `spec/cddl/discovery/`, every signing path L25-domain-separated (per ADR-0033 + ADR-0035 day-one for snapshots), all three CI lanes green (`cargo test --workspace --release`, `--no-default-features`, madsim multi-seed with `MADSIM_TEST_CHECK_DETERMINISM`).
-- **v1.0 is gated on Phase 1E.** `ROADMAP §5.1` originally required "two-implementation byte-equality." The Go reference implementation lands in Phase 1E (ADR-0030 §6) reading the same locked corpus this v0.9 freezes. When `reference-impl-go/` ships and conformance-vector parity holds, this document publishes as v1.0.
+- The Phase 1D close-out recorded Rust credential fixtures and schemas.
+- Phase 1E requires independent parity across every retained artifact before
+  v1.0. The Go module covers selected parts of the contract. See
+  [readiness and evidence](docs/readiness.md).
 
 The 30-day external-deployment soak from the original ROADMAP §5.1 gate remains a per-release operator activity on dedicated infrastructure; the 5-Site testbed (ADR-0029) ran a 1-hour smoke at Phase 1C close-out with p95 = 29.9 s (target 60 s).
 
@@ -359,15 +361,24 @@ Consumers SHOULD subscribe to the feed when available; absence falls back to per
 |------|-----------|-------|
 | Site root (10-year) | **ML-DSA-65 + Ed25519 hybrid** | NIST Level 3 (~AES-192). Sized for long-lived roots. |
 | Per-member (1-year) | **ML-DSA-44 + Ed25519 hybrid** | Level 2 acceptable for credentials with bounded validity. |
-| Re-Affirmation (1–24 hour) | **Ed25519 only** | PQ resistance bounded by short validity; size matters at QR scale. |
+| Re-Affirmation (1–24 hour) | **Ed25519 only** | Bounded liveness assertion with classical authentication. |
 
-Algorithm identifiers (COSE registry) — see *Prudent Protocols* for current and proposed codepoints. **Verifiers MUST require both signatures to verify** for hybrid algorithms; single-signature acceptance is a stripping attack.
+The Site-root row describes the intended long-lived root profile. The
+current verifier and stock mesh provisioned Site keys use
+`KeySetBytes` with ML-DSA-44 for the Member VC and X-Site credential paths.
+That implementation does not establish the long-lived ML-DSA-65 root
+profile. Root and issuing-key migration remain
+[#62](https://github.com/bobby/prudent-network/issues/62) and
+[#79](https://github.com/bobby/prudent-network/issues/79).
+
+See *Prudent Protocols* for registered COSE algorithm identifiers. Hybrid
+authentication requires both signatures to verify.
 
 ### 4.2 KEM (for consumers)
 
 The admission layer does not establish sessions, but publishes member KEM keys for consumers:
 
-- **X25519 + ML-KEM-768 hybrid**, encoded per draft-ietf-tls-ecdhe-mlkem-04
+- **X25519 and ML-KEM-768** public keys are carried in the Prudent identity profile. The native mesh combines them for TLS using the group defined in [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
 
 ### 4.3 Symmetric and AEAD
 
@@ -1078,68 +1089,21 @@ All admission-layer artifacts are CBOR per RFC 8949 with **dCBOR deterministic e
 
 ### 12.1 CDDL schema files
 
-Normative wire contracts live at `spec/cddl/`:
-
-```
-spec/cddl/
-├── core/
-│   ├── types.cddl              # primitive types, UUIDs, timestamps, DIDs
-│   ├── cose.cddl               # COSE_Sign / COSE_Sign1 profiles
-│   └── multibase.cddl          # multibase / multikey encoding rules
-├── credentials/
-│   ├── member-vc.cddl          # Member Verifiable Credential
-│   ├── x-site-tc.cddl          # Cross-Site Trust Credential
-│   ├── reaffirmation.cddl      # Re-Affirmation Credential
-│   ├── capability-delta.cddl   # Capability Delta Credential
-│   └── federation-group.cddl   # Federation Group Credential
-├── enrolment/
-│   ├── oid4vci-cwt.cddl        # CWT-format OID4VCI credential
-│   └── offline-offer.cddl      # offline Credential Offer envelope
-├── reaffirmation/
-│   ├── request.cddl            # Message 1
-│   ├── challenge.cddl          # Message 2
-│   └── proof.cddl              # Message 3
-├── status/
-│   ├── bucket.cddl             # status list bucket
-│   ├── snapshot.cddl           # daily status snapshot
-│   └── mutation-feed.cddl      # mutation feed entry
-├── transparency/
-│   ├── inclusion-proof.cddl    # Rekor inclusion proof
-│   └── sth-ref.cddl            # Signed Tree Head reference
-├── disaster/
-│   ├── authorization.cddl      # DisasterAuthorization
-│   ├── log-entry.cddl          # DisasterLogEntry
-│   ├── batch.cddl              # DisasterBatch (Rekor submission)
-│   └── officer-set.cddl        # Officer set service entry
-└── did-doc/
-    └── service-types.cddl      # admission-layer service entry types
-```
+The contract includes [core COSE](spec/cddl/core/cose.cddl),
+[credentials and transparency bundles](spec/cddl/credentials/),
+[status publications](spec/cddl/status-list/),
+[federation discovery](spec/cddl/discovery/),
+[disaster artifacts](spec/cddl/disaster/) and
+[daemon admission provisioning](spec/cddl/admission/).
 
 ### 12.2 Conformance vectors
 
-Test vectors at `spec/vectors/`:
-
-```
-spec/vectors/
-├── positive/                   # well-formed artifacts, expected to verify
-│   ├── member-vc-{001..050}.cbor
-│   ├── x-site-tc-{001..020}.cbor
-│   ├── reaffirmation-flow-{001..010}/  # multi-message flows
-│   ├── status-bucket-{001..010}.cbor
-│   ├── disaster-batch-{001..005}.cbor
-│   └── did-doc-{001..010}.json
-├── negative/                   # malformed or attack-shaped, expected to fail
-│   ├── stripping-attack-{001..010}.cbor   # missing ML-DSA half
-│   ├── non-canonical-{001..020}.cbor      # dCBOR violations
-│   ├── expired-vc-{001..010}.cbor
-│   ├── revoked-vc-{001..010}.cbor
-│   ├── replayed-nonce-{001..010}/         # multi-message flows
-│   ├── stale-sth-{001..010}.cbor
-│   └── cross-site-chain-break-{001..010}.cbor
-└── README.md                   # vector format conventions
-```
-
-**Status:** the CDDL files and conformance vectors enumerated above do not yet exist; they will be authored alongside the reference implementation. This document is the design specification; the CDDL is the wire contract; they ship together.
+The checked-in corpora cover [credentials](spec/vectors/credentials/),
+[Re-Affirmation flows](spec/vectors/reaffirmation/),
+[status](spec/vectors/status-list/),
+[transparency commitments](spec/vectors/transparency/) and
+[checkpoints](spec/vectors/checkpoint/). Shape, deterministic encoding
+and authorization semantics have separate checks.
 
 ### 12.3 Two-implementation gate
 
@@ -1178,7 +1142,7 @@ Every top-level CBOR map carries `v` at key 0. Map keys [0, 23] reserved for the
 - **Re-Affirmation Credential cadence** under high-churn membership depends on deployment-specific hardware capacity
 - **Transparency-log operational governance** is a federation-bylaws decision
 - **Threshold ML-DSA standardisation timeline** is genuinely uncertain (2027–2029 range)
-- **OID4VCI CWT credential format adoption** in mainstream SSI wallets is partial as of 2026; deployment may require shipping a custom wallet alongside the protocol
+- **Enrollment interoperability** requires a client that implements the Prudent enrollment and credential profiles. Verify a selected client before the pilot.
 
 ## 16. What we deferred
 

@@ -7,9 +7,8 @@
 //! enforced by keeping every type that participates in the binding —
 //! the four-pubkey [`identity::PubkeyThumbprint`], the HKDF inputs for
 //! IPv6 IID derivation, the VC subject identifier, the COSE-Sign hybrid
-//! envelope discipline (L4) — in a single crate. Drift between admission
-//! and mesh on any of those bindings is a compile-time impossibility
-//! rather than a coordination problem.
+//! envelope discipline (L4) — in a single crate. Both runtimes use the same
+//! derivation code and wire types.
 //!
 //! # Module layout (per ADR-0003)
 //!
@@ -17,17 +16,13 @@
 //! |--------|------|-------|
 //! | [`identity`] | Four-pubkey KeySet + `PubkeyThumbprint` (`PROTOCOLS §4.1`) | **Landed** (Phase 0.A→0.D) |
 //! | [`codec::cbor`] | dCBOR strict subset (L1–L3) | **Landed** (Phase 0.F / ADR-0005) |
-//! | [`codec::cose`] | `COSE_Sign` hybrid envelope rejection rules (L4) | **Landed** (Phase 0.F / ADR-0005) |
+//! | [`codec::cose`] | `COSE_Sign` hybrid envelope rejection rules (L4) | **Landed** (ADR-0090) |
 //! | [`crypto::primitives`] | Ed25519, ML-DSA, X25519, ML-KEM wrappers (L10) | **Landed** (Phase 0.E / ADR-0004) |
 //! | [`crypto::hybrid`] | Hybrid sign/verify, 5-case cross-verify (L6) | **Landed** (Phase 0.E / ADR-0004) |
-//! | `address` | RFC 4193 IID + ORCHIDv2 + CGA Sec | Phase 1 |
-//! | `credentials` | VC, X-Site TC, RAC, Capability Delta, Federation Group wire types | Phase 1 |
-//! | `status_list` | Bitstring Status List 2025 wire format + bucket math | Phase 1 |
-//! | `capability` | ACE-OAuth scope grammar | Phase 1 |
-//!
-//! Phase 0 closed at 0.I (no_std + alloc migration, ADR-0008). The
-//! `address` / `credentials` / `status_list` / `capability` rows are
-//! still empty until Phase 1A.
+//! | [`address`] | RFC 4193 IID and alternative derived addressing | Implemented |
+//! | [`credentials`] | Member, federation, Re-Affirmation and capability claims | Implemented |
+//! | [`status_list`] | Prudent status bitstrings and bucket math | Implemented |
+//! | [`capability`] | Prudent capability scopes | Implemented |
 //!
 //! # Feature flags
 //!

@@ -14,7 +14,7 @@ Both companion specs reference this document by name where algorithm identifiers
 Both protocols use **CBOR per RFC 8949** with the **dCBOR deterministic encoding profile** (draft-mcnally-deterministic-cbor at the time of writing; track for RFC promotion).
 
 dCBOR requires, briefly:
-- Canonical map-key ordering (lengths-first, then bytewise)
+- Map keys in bytewise lexicographic order of their CBOR encodings
 - Shortest-form integer encoding
 - No indefinite-length items
 - No floating-point NaN payload
@@ -32,7 +32,7 @@ tests catch encoder bugs but do not replace strict input validation.
 - Go: `dcbor-go` (Blockchain Commons)
 - Swift: `BCSwiftDCBOR`
 
-All four are byte-equivalent and are the recommended substrate for cross-implementation conformance.
+The locked test corpus defines the byte-equivalence gate. The Rust and Go conformance implementations described in the readiness matrix exercise selected artifacts independently. See [readiness and evidence](docs/readiness.md).
 
 ### 2.1 Decoder resource profile (ADR-0086)
 
@@ -56,9 +56,10 @@ Per-field schema limits remain mandatory and may be tighter.
 
 ## 3. COSE algorithm registry
 
-The signing profile uses assigned, fully specified algorithms. The current
-pre-release contract replaces prior envelope/signing conventions atomically;
-there is no legacy acceptance or algorithm negotiation inside these envelopes.
+The pre-release signing profile uses assigned, fully specified algorithms
+and selects the required algorithms by artifact.
+See the [IANA COSE algorithm registry](https://www.iana.org/assignments/cose/cose.xhtml#algorithms)
+and [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html).
 
 ### 3.1 Signing algorithms and envelope profile
 
@@ -119,9 +120,12 @@ Prudent's context is in COSE external AAD, not the ML-DSA context argument.
 `b"prudent-cose-v1\0" || u64_be(len(purpose)) || purpose ||
 u64_be(len(binding)) || binding`. Purpose is a closed, operation-selected
 ASCII identifier from the codec registry; binding is at most 1024 bytes and is
-supplied from the verifier's expected context. Current callers use an empty external binding; the authenticated purpose is
-mandatory. Consumers must still validate signed issuer, audience, network, and
-peer fields wherever the artifact defines them. An empty binding does not add
+supplied from the verifier's expected context. Status mutations bind the
+expected issuer DID (Admission §3.5). Public bootstrap directories bind the
+configured Site DID in their directory context (ADR-0136). Other operations
+may use an empty binding. The authenticated purpose is mandatory. Consumers
+must validate signed issuer, audience, network, and peer fields wherever the
+artifact defines them. An empty binding does not add
 network isolation to artifacts that omit such fields (notably root announcements
 and some L2 controls). The scoped-identity and cross-network replay review in
 #62/#79 must disposition those cases before sensitive deployment; this COSE
@@ -198,18 +202,19 @@ only; it is neither an authentication proof nor a signing input. Zeroize the
 transient exporter bytes; do not persist or log the digest. See *Prudent Mesh*
 §4.1 for connection ownership and simultaneous-dial selection.
 
-The normative wire shapes live in `spec/cddl/core/cose.cddl`. This is a Prudent
-credential/application profile carried in standard COSE, not a claim of general
-W3C VC/CWT compatibility. Replace all pre-release test/provisioned artifacts
-with the current profile; no dual verification, fallback, or migration shim.
+The normative shapes live in `spec/cddl/core/cose.cddl`. Prudent-specific
+claims are carried in standard COSE. CWT is specified in RFC 8392,
+and RFC 9596 defines the COSE `typ` header. See [RFC 8392](https://www.rfc-editor.org/rfc/rfc8392.html)
+and [RFC 9596](https://www.rfc-editor.org/rfc/rfc9596.html). Replace pre-release
+test and provisioned artifacts with the current profile.
 
 ### 3.2 KEM (key encapsulation) algorithms
 
 | Algorithm | Standard | IANA TLS/COSE | Status | Notes |
 |-----------|----------|---------------|--------|-------|
 | X25519 | RFC 7748 | TLS 0x001D | Finalised | |
-| ML-KEM-768 | FIPS 203 | TBD via draft-ietf-cose-kyber | Draft | TLS allocation in draft-ietf-tls-ecdhe-mlkem |
-| X25519 + ML-KEM-768 hybrid | draft-ietf-tls-ecdhe-mlkem-04 | TLS 0x11EC (X25519MLKEM768) | Stable in TLS, draft in COSE | Use TLS codepoint; ~43% of Cloudflare human traffic uses this |
+| ML-KEM-768 | FIPS 203 | No standalone COSE KEM identifier used here | Standardised primitive | One component of the configured TLS group |
+| X25519 + ML-KEM-768 hybrid | [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) | TLS 0x11EC (X25519MLKEM768) | Registered TLS group | Native mesh uses the TLS group |
 
 Hybrid KEM follows the TLS construction: classical ECDH and PQ KEM run in parallel, shared secrets concatenated, HKDF-Extract feeds the key schedule.
 
@@ -340,7 +345,7 @@ dCBOR is a subset of CBOR; the deviations from default CBOR are small but matter
 | Permissive CBOR | dCBOR rule |
 |-----------------|------------|
 | Multiple integer encodings (e.g., `1` as `0x01` or `0x1801`) | Shortest form only |
-| Map keys in any order | Canonical order: shorter encoding first, then bytewise lexicographic |
+| Map keys in any order | Bytewise lexicographic order of the encoded keys |
 | Indefinite-length arrays/maps | Definite-length only |
 | NaN with payload bits set | NaN normalised to canonical NaN; any NaN equality semantics MUST be agnostic to payload |
 | Floats stored at wider precision than needed | Smallest float type that exactly represents the value |
@@ -357,9 +362,7 @@ Implementations MUST round-trip-verify their encoder output during conformance t
 
 ## 8. Known unknowns
 
-- **COSE PQ algorithm allocations** are likely to land between 2026 and 2027; the private-use codepoints above are operational placeholders. When IANA values are allocated, a coordinated wire-format bump is required (both protocols cut to new codepoints simultaneously).
-- **draft-ietf-tls-ecdhe-mlkem** is stable in TLS (multiple production deployments) but the COSE codepoint allocations for the underlying primitives are still draft. The TLS handshake works either way; only the COSE encoding of stored credentials depends on COSE allocations.
-- **dCBOR draft promotion to RFC** is on the IETF agenda but not yet scheduled. If dCBOR fails to promote, implementations MUST migrate to whichever deterministic profile reaches RFC status (likely a small variant); the cross-implementation conformance vector suite is the migration safety net.
+- **dCBOR standardization** remains open. Future encoding changes require an explicit profile decision and matching conformance vectors. See the [dCBOR Internet-Draft](https://datatracker.ietf.org/doc/draft-mcnally-deterministic-cbor/).
 - **Threshold ML-DSA** is a 2027–2029 candidate for standardisation; until it exists, neither spec attempts threshold-PQ signing, by deliberate choice.
 
 ## 9. prudent-l2 L2 data-plane registry (ADR-0084)
