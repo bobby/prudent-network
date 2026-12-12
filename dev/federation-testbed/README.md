@@ -37,9 +37,10 @@ the observed application outcomes. The work directory and logs are temporary.
 
 The probe uses synthetic Prudent manifests and a removal marker. It verifies
 and records both certificates in a fresh durable inventory before producing the
-receiver blocklist. The probe supplies the result directly to one Linux
-receiver. Authenticated multi-receiver distribution and mobile apply behavior
-remain #71/#72 requirements.
+receiver blocklist. It exercises the local applier against one Linux receiver,
+including an unavailable control socket, a successful retry, and restart.
+Authenticated multi-receiver distribution and mobile apply behavior remain
+#71/#72 requirements.
 
 ## Operate the local Nebula issuance inventory
 
@@ -68,6 +69,38 @@ records. Integrators must merge the fingerprint list with existing receiver
 configuration and preserve other denies. Publishing the snapshot gives no
 receiver apply acknowledgement. Whole-database restore and multi-operator
 coordination require separate continuity and recovery controls. [ADR-0149](../../decisions/ADR-0149-nebula-issuance-inventory.md)
+
+## Apply a trusted snapshot on a Linux receiver
+
+Run Nebula v1.12.0 with `-config` pointing at a private directory owned by the
+same operator who applies withdrawals. Use an operator config such as
+`10-operator.yaml` in that directory. Enable the local control socket at a
+private path for this receiver. Reserve `90-prudent-withdrawals.yaml` for the
+applier and keep other blocklist entries in the operator config. Additional
+operator config must load before the managed fragment and preserve its
+`disconnect_invalid` setting. Give the applier the same configuration directory
+as the daemon. The pinned Nebula CLI finds the local socket from that config.
+
+Install the snapshot through an approved local administrator path. The applier
+expects the JSON output of the issuance inventory.
+
+```sh
+applier=dev/federation-testbed/scripts/nebula-receiver-apply.py
+python3 "$applier" --config-dir "$receiver_config_dir" apply \
+  --nebula "$nebula" --snapshot "$inventory_snapshot"
+python3 "$applier" --config-dir "$receiver_config_dir" status
+```
+
+On failure, `status` shows the retained target, the last acknowledged
+generation, and whether the reload remains pending. Retry the same snapshot
+once the receiver is available. Older generations and changes to a retained
+fingerprint list that remove a deny are rejected. A nonzero count of withdrawn
+subjects with missing issuance records gives an incomplete outcome after the
+known denies are applied. A reload acknowledgement records only the receiver's
+configuration result. Check application traffic for effective denial. The
+configuration and state directory keep their normal operator trust boundary.
+Use [ADR-0150](../../decisions/ADR-0150-nebula-local-receiver-apply.md) and the
+[Nebula control-socket reference](https://nebula.defined.net/docs/guides/local-control-and-info-api/).
 
 ## Run an observation smoke
 
