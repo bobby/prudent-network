@@ -178,6 +178,7 @@ impl NebulaAgent {
             groups,
             host_pubkey_x25519_hex,
             duration_secs,
+            not_after_ms: now_ms + duration_secs * 1000,
         })
     }
 
@@ -425,6 +426,7 @@ mod tests {
         );
         let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
         assert_eq!(manifest.duration_secs, 7 * 86_400);
+        assert_eq!(manifest.not_after_ms, 1_700_000_000_000 + 7 * 86_400 * 1000);
     }
 
     #[test]
@@ -436,7 +438,8 @@ mod tests {
             1_700_000_000_000 + 86_400 * 1000, // 1 day
         );
         let manifest = agent.manifest_for(&m, 1_700_000_000_000).unwrap();
-        assert_eq!(manifest.duration_secs, 86_400); // 1 day, not 7
+        assert_eq!(manifest.duration_secs, 86_400);
+        assert_eq!(manifest.not_after_ms, m.valid_until);
     }
 
     #[test]

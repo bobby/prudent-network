@@ -17,6 +17,8 @@ import time
 
 VERSION = "1.12.0"
 SERVICE_PORT = 24567
+REMOVED_SUBJECT = "ab" * 32
+INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 SERVICE = """
 import socketserver
 import sys
@@ -52,6 +54,12 @@ except OSError:
 
 def run(*command):
     return subprocess.check_output(command, text=True, timeout=12).strip()
+
+
+def require_rejected(reason, *command):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=12)
+    require(result.returncode != 0 and result.stderr.strip() == reason,
+            f"inventory did not reject input as expected: {reason}")
 
 
 def start(stack, *command, **kwargs):
@@ -177,12 +185,15 @@ def probe(nebula, certificate, directory):
     removed_private = directory / "removed.key"
     run(certificate, "keygen", "-out-pub", removed_public, "-out-key", removed_private)
 
+    inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory", directory / "issuance.sqlite")
+    run(*inventory, "init")
     fingerprints = []
-    for index, name, ca in ((1, "receiver", "original"), (2, "removed", "original"),
-                            (3, "removed", "renewal"), (4, "retained", "renewal")):
+    recorded_commands = []
+    for index, name, ca in ((1, "receiver", "original"), (2, REMOVED_SUBJECT, "original"),
+                            (3, REMOVED_SUBJECT, "renewal"), (4, "retained", "renewal")):
         output = directory / f"node-{index}.crt"
         key_path = output.with_suffix(".key")
-        if name == "removed":
+        if name == REMOVED_SUBJECT:
             key_path.symlink_to(removed_private)
             signing_key_args = ("-in-pub", removed_public)
         else:
@@ -190,12 +201,43 @@ def probe(nebula, certificate, directory):
         run(certificate, "sign", "-ca-crt", directory / f"{ca}.crt", "-ca-key", directory / f"{ca}.key",
             "-name", name, "-duration", "30m", "-networks", f"10.252.0.{index}/24",
             "-groups", "peers", "-out-crt", output, *signing_key_args)
-        if name == "removed":
+        if name == REMOVED_SUBJECT:
             printed = json.loads(run(certificate, "print", "-json", "-path", output))
             require(len(printed) == 1, "expected one issued certificate")
-            fingerprints.append(printed[0]["fingerprint"])
+            cert, = printed
+            fingerprints.append(cert["fingerprint"])
+            expiry = datetime.fromisoformat(cert["details"]["notAfter"])
+            manifest = directory / f"prudent-manifest-{index}.yaml"
+            claims = {
+                "name": REMOVED_SUBJECT,
+                "host_pubkey_x25519_hex": cert["publicKey"],
+                "groups": ["peers"],
+                "vc_id": f"{index:032x}",
+                "duration_secs": 1800,
+                "not_after_ms": round(expiry.timestamp() * 1000),
+            }
+            manifest.write_text(json.dumps(claims))
+            record = ("record", "--certificate", output,
+                      "--nebula-cert", certificate, "--network", f"10.252.0.{index}/24")
+            record_manif = (*record, "--manifest", manifest)
+            if index == 2:
+                require_rejected("nebula-cert rejected the input", *inventory, *record_manif,
+                                 "--ca", directory / "renewal.crt")
+                invalid_manifest = directory / "invalid-manifest.yaml"
+                for invalid_claim in ({"not_after_ms": claims["not_after_ms"] - 1},
+                                      {"host_pubkey_x25519_hex": "11" * 32}):
+                    invalid_manifest.write_text(json.dumps(claims | invalid_claim))
+                    require_rejected("verified certificate does not match the Prudent manifest and endpoint networks",
+                                     *inventory, *record, "--manifest", invalid_manifest,
+                                     "--ca", directory / "trust.crt")
+            record_manif += ("--ca", directory / "trust.crt")
+            run(*inventory, *record_manif)
+            recorded_commands.append(record_manif)
         write_config(directory, index, [])
     require(len(set(fingerprints)) == 2, "expected distinct original and renewal fingerprints")
+    run(*inventory, *recorded_commands[0])
+    require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
+            "re-recording the same certificate changed the inventory generation")
 
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
@@ -218,7 +260,17 @@ def probe(nebula, certificate, directory):
         session = open_client(stack, nodes[2])
         require(read_line(session) == "connected" and ping(session) == "echo", "initial session failed")
 
-        write_config(directory, 1, fingerprints)
+        marker = directory / "prudent-withdrawal.yaml"
+        marker.write_text(json.dumps({"name": REMOVED_SUBJECT, "revoked_at_ms": round(time.time() * 1000)}))
+        run(*inventory, "withdraw", "--marker", marker)
+        run(*inventory, "withdraw", "--marker", marker)
+        require_rejected("subject already withdrawn", *inventory, *recorded_commands[0])
+        published = json.loads(run(*inventory, "snapshot"))
+        require(published["pki"]["blocklist"] == sorted(fingerprints),
+                "inventory omitted or changed a recorded fingerprint")
+        require(published["generation"] == 3 and published["withdrawn_subjects_without_records"] == 0,
+                "inventory produced an incomplete withdrawal")
+        write_config(directory, 1, published["pki"]["blocklist"])
         receiver_log = directory / "node-1.log"
         reload_requested_at = time.monotonic()
         daemons[1].send_signal(signal.SIGHUP)
@@ -263,7 +315,7 @@ def probe(nebula, certificate, directory):
         }
         require({"192.0.2.2:4242", "192.0.2.3:4242"} <= rejected_addresses,
                 "receiver did not report a blocked handshake from both certificates")
-        print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "receiver_blocklist",
+        print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,

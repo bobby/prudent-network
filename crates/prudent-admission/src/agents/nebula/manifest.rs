@@ -54,6 +54,9 @@ pub struct NebulaCertManifest {
     /// `ADMISSION.md §10.1` at 7 days; tightened to the VC's own
     /// `valid_until - now` if that's shorter.
     pub duration_secs: u64,
+    /// Absolute epoch-ms deadline computed when Prudent projects this manifest.
+    /// A delayed signer must still end the certificate by this time.
+    pub not_after_ms: u64,
 }
 
 /// Emitted alongside the manifest when a member transitions from
@@ -112,6 +115,7 @@ mod tests {
             groups: vec!["peers".to_string(), "gateways".to_string()],
             host_pubkey_x25519_hex: "11".repeat(32),
             duration_secs: 7 * 86_400,
+            not_after_ms: 1_701_104_800_000,
         };
         let yaml = serde_saphyr::to_string(&m).expect("encode");
         let back: NebulaCertManifest = serde_saphyr::from_str(&yaml).expect("decode");

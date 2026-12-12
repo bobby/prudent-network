@@ -52,10 +52,11 @@ Implementation anchors: [common state](../crates/prudent-admission/src/agents/co
 ## Revocation, sessions and stale state
 
 The [isolated Nebula receiver probe](../dev/federation-testbed/README.md#run-the-isolated-nebula-receiver-probe)
-exercises upstream Linux traffic with a manual blocklist. A completed reload can
-precede the end of established traffic. Measure actual application denial and
-retain separate apply and teardown timestamps. Automated Prudent projection
-and receiver distribution remain #71 work.
+exercises upstream Linux traffic with a blocklist built by the local issuance
+inventory. A completed reload can precede the end of established traffic.
+Measure actual application denial and retain separate apply and teardown
+timestamps. Protected input provisioning, certified issuance coverage and
+verified receiver distribution remain #71 work.
 
 | Consumer | New-access denial that must be demonstrated | Existing-session behavior that must be demonstrated | Current gap and failure/restart posture |
 |---|---|---|---|
