@@ -94,6 +94,9 @@ pub fn verify_status_mutation(
                 "missing authenticated checkpoint",
             ))
         }
+        STHLookup::Unavailable => {
+            return Err(MutationLogError::Invalid("checkpoint history unavailable"))
+        }
         STHLookup::Stale => {
             return Err(MutationLogError::Invalid("stale authenticated checkpoint"))
         }

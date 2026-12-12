@@ -99,7 +99,7 @@ pub const VC_NEGOTIATION_TIMEOUT_MS: u64 = 30_000;
 /// ```
 #[derive(Clone)]
 pub struct VcPresentation {
-    /// CBOR-serialised `HybridEnvelope44` containing the member VC.
+    /// CBOR-serialised `LoggedEnvelope44` containing the member VC and its receipt.
     pub vc_cbor: Vec<u8>,
     /// CBOR-serialised X-Site TC chain links. Empty vec for within-site VCs
     /// where the issuer IS a trusted root.

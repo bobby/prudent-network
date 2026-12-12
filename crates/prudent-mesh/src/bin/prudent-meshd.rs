@@ -61,6 +61,26 @@ enum Cmd {
         #[arg(long, value_name = "ABSOLUTE_FILE")]
         out: PathBuf,
     },
+    /// Initialize the configured history with a trusted checkpoint observation.
+    #[cfg(feature = "admission-trust")]
+    InitCheckpointHistory {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SIGNED_NOTE")]
+        note: PathBuf,
+        #[arg(long)]
+        observed_at_seconds: u64,
+    },
+    /// Advance the configured history using an append-only consistency proof.
+    #[cfg(feature = "admission-trust")]
+    AdvanceCheckpointHistory {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SIGNED_NOTE")]
+        note: PathBuf,
+        #[arg(long, value_name = "BINARY_PATH")]
+        proof: PathBuf,
+    },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
     /// stats UDS, and blocks until SIGTERM / SIGINT.
@@ -184,6 +204,46 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             println!(
                 "initialized status history at {}\nstore_id={id}",
                 out.display()
+            );
+            Ok(())
+        }
+        #[cfg(feature = "admission-trust")]
+        Cmd::InitCheckpointHistory {
+            config,
+            note,
+            observed_at_seconds,
+        } => {
+            use prudent_core::clock::{Clock, SystemClock};
+            use prudent_mesh::daemon::checkpoint;
+
+            let config = validate_config(&config)?;
+            let history = checkpoint::configured_history(&config)?;
+            if observed_at_seconds > SystemClock.now_ms() / 1_000 {
+                return Err(DaemonError::CheckpointObservationInFuture);
+            }
+            checkpoint::initialize(history, &note, observed_at_seconds)?;
+            println!(
+                "initialized checkpoint history at {}",
+                history.path.display()
+            );
+            Ok(())
+        }
+        #[cfg(feature = "admission-trust")]
+        Cmd::AdvanceCheckpointHistory {
+            config,
+            note,
+            proof,
+        } => {
+            use prudent_core::clock::{DecisionTime, SystemClock};
+            use prudent_mesh::daemon::checkpoint;
+
+            let config = validate_config(&config)?;
+            let history = checkpoint::configured_history(&config)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let checkpoint = checkpoint::advance(history, &note, &proof, time)?;
+            println!(
+                "checkpoint tree size {} first observed at {}",
+                checkpoint.tree_size, checkpoint.observed_at
             );
             Ok(())
         }

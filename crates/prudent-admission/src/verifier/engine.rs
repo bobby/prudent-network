@@ -758,6 +758,9 @@ impl Verifier {
             }
             STHLookup::Stale => return Err(crate::transparency::RekorError::STHStale.into()),
             STHLookup::Missing => return Err(crate::transparency::RekorError::NoCachedSTH.into()),
+            STHLookup::Unavailable => {
+                return Err(crate::transparency::RekorError::STHUnavailable.into())
+            }
         };
         verify_content_inclusion(&leaf, &logged.receipt.inclusion, &checkpoint)?;
         Ok(deadline)

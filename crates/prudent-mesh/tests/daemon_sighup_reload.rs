@@ -24,9 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dcbor::{ByteString, Map, CBOR};
-use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::DidUri;
-use prudent_core::crypto::hybrid::HybridSignature44;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
 use prudent_mesh::daemon::generate_keys;
 use prudent_mesh::trust::SiteRootPubkey;
@@ -64,23 +62,9 @@ fn write_valid_site_root_cbor(path: &Path) {
     std::fs::write(path, sr.encode()).expect("write site-root.cbor");
 }
 
-/// Build a structurally-valid Member VC `HybridEnvelope44` CBOR
-/// file at `path`. Payload + signatures are zeroed — `run_daemon`
-/// at this sub-batch (3-D.3c.0c) only structurally decodes the
-/// envelope; admission verification (chain walk, hybrid sig
-/// verify, status list, Rekor) happens at `vc_negotiate` time
-/// when the `admission-trust` feature is on (3-D.3c.2+). A
-/// zero-signature fixture is sufficient for the load-time
-/// canary; valid-signature fixtures arrive with 3-D.3c.4's
-/// admission-trust e2e test.
+/// Load a canonical logged envelope for the structural file and reload check.
 fn write_valid_member_vc_cbor(path: &Path) {
-    let signature = HybridSignature44::new([0u8; 64], vec![0u8; 2420])
-        .expect("zero-byte hybrid signature is structurally well-formed");
-    let env = HybridEnvelope44 {
-        payload: vec![0x42; 16],
-        signature,
-    };
-    let bytes = env.encode().expect("encode HybridEnvelope44");
+    let bytes = include_bytes!("../../../spec/vectors/transparency/positive/rust-logged44.cbor");
     std::fs::write(path, bytes).expect("write vc.cbor");
 }
 
@@ -129,14 +113,7 @@ fn sighup_triggers_reload_without_shutdown() {
     let bootstrap_path = dir.join("bootstrap.cbor");
     write_bootstrap_list_cbor(&bootstrap_path, [0x42; 5]);
 
-    // 3-D.3c.0b/0c: `run_daemon` now decodes BOTH the Site root
-    // pubkey AND every Member VC file at startup (fatal on
-    // failure per ADR-0068 §4), so this test writes valid
-    // fixtures for each. The Member VC fixture is a
-    // structurally-valid `HybridEnvelope44` with zero signatures
-    // — admission verification happens later in the
-    // `vc_negotiate` call (3-D.3c.2+); the daemon's load-time
-    // check is structural decode only.
+    // The reload probes both the Site root and the logged member credential.
     let site_root = dir.join("site-root.cbor");
     write_valid_site_root_cbor(&site_root);
     let vc_path = dir.join("vc.cbor");

@@ -95,6 +95,8 @@ pub enum RekorError {
     /// retrying.
     #[error("no cached STH available for the pinned Rekor log")]
     NoCachedSTH,
+    #[error("configured checkpoint storage is unavailable")]
+    STHUnavailable,
 
     /// The cached STH expired against the active TTL. Verifier must
     /// refresh before retrying. Distinct from `NoCachedSTH` per L11:
@@ -281,6 +283,7 @@ impl<C: STHCache> RekorClient<'_, C> {
             STHLookup::InvalidTime => return Err(RekorError::STHTimeInvalid),
             STHLookup::Stale => return Err(RekorError::STHStale),
             STHLookup::Missing => return Err(RekorError::NoCachedSTH),
+            STHLookup::Unavailable => return Err(RekorError::STHUnavailable),
         };
         check_proof_matches_sth(proof, &sth)?;
         verify_inclusion_proof(leaf_hash, proof, &sth.root_hash)?;
@@ -311,6 +314,7 @@ impl<C: STHCache> RekorClient<'_, C> {
             STHLookup::Fresh(accepted, _) => Ok(accepted),
             STHLookup::Stale => Err(RekorError::STHStale),
             STHLookup::Missing => Err(RekorError::NoCachedSTH),
+            STHLookup::Unavailable => Err(RekorError::STHUnavailable),
             STHLookup::InvalidTime => Err(RekorError::STHTimeInvalid),
         }
     }
