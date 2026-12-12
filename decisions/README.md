@@ -50,6 +50,7 @@ Sections (omit if N/A):
 | [0130](ADR-0130-go-remaining-credential-claims.md) | Complete Go claim conformance for the credential corpus | Accepted | 2026-12-11 |
 | [0131](ADR-0131-daemon-federation-status-pins.md) | Configure status publishers independently of the native admission anchor | Accepted | 2026-12-11 |
 | [0132](ADR-0132-minimize-native-peer-diagnostics.md) | Limit native admission responses and connection diagnostics | Accepted | 2026-12-11 |
+| [0133](ADR-0133-native-credential-recipients.md) | Require explicit native credential recipients | Accepted | 2026-12-11 |
 | [0125](ADR-0125-scheduled-checkpoint-refresh.md) | Schedule opt-in log-wide checkpoint refresh in the native daemon | Accepted | 2026-12-11 |
 | [0124](ADR-0124-local-checkpoint-ancestry-for-receipts.md) | Verify older receipts against a fresh append-only head using local consistency proofs | Accepted | 2026-12-11 |
 | [0123](ADR-0123-operator-checkpoint-tile-refresh.md) | Refresh the pinned checkpoint floor from C2SP hash tiles | Accepted | 2026-12-11 |

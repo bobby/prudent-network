@@ -219,6 +219,62 @@ async fn admission_required_without_context_cannot_become_tofu_ready() {
 
 #[cfg(feature = "admission-trust")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unlisted_tls_peer_receives_no_presentation_bytes() {
+    let (server, client) = (endpoint(0x91), endpoint(0xA1));
+    let (outgoing, incoming) = pair(&server, &client).await;
+    server.set_trust_mode(gated_mode());
+
+    // The configured identity differs from the authenticated peer only
+    // in the last byte. An address or truncated ID is insufficient.
+    let mut configured = incoming.peer_thumbprint().unwrap();
+    configured.0[31] ^= 1;
+    let context = AdmissionContext {
+        local_vc: Arc::new(crate::trust::VcPresentation {
+            vc_cbor: vec![42],
+            chain_cbor: vec![],
+            federation_groups_cbor: vec![],
+        }),
+        credential_recipients: Arc::new(std::collections::HashSet::from([configured])),
+        clock: Arc::new(prudent_core::clock::FixedClock::new(1_750_000_000_000)),
+        revocation_source: None,
+        admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    };
+    let peers = Arc::new(QuicPeerLinks::new(GID));
+    let metrics = MeshMetrics::arc();
+    let (tx, mut rx) = mpsc::channel(1);
+
+    // Opening and writing the initiator's stream makes it visible to
+    // the acceptor. Without the recipient gate it can write a reply.
+    let (mut send, mut recv) = outgoing.quinn().open_bi().await.unwrap();
+    send.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
+    let gate = handle_accepted_connection(
+        incoming.clone(),
+        peers.clone(),
+        tx,
+        metrics.clone(),
+        data_plane(&peers),
+        Some(context),
+        false,
+    );
+    let read = async {
+        let mut byte = [0];
+        let result = recv.read(&mut byte).await;
+        assert!(
+            !matches!(result, Ok(Some(_))),
+            "peer received presentation bytes"
+        );
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(gate, read) })
+        .await
+        .expect("unlisted device is disconnected before exchanging credentials");
+    result.unwrap();
+    assert!(incoming.is_retired());
+    assert!(peers.is_empty() && rx.try_recv().is_err());
+    assert_eq!(metrics.production_credential_recipient_denied_total(), 1);
+}
+
+#[cfg(feature = "admission-trust")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_change_during_publication_wait_rejects_prior_tofu_candidate() {
     let (server, client) = (endpoint(0xB1), endpoint(0xC1));
     let (_outgoing, incoming) = pair(&server, &client).await;
@@ -404,6 +460,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
     };
     let clock = Arc::new(FixedClock::new(NOW_MS));
     let context = AdmissionContext {
+        credential_recipients: Arc::new(std::collections::HashSet::from([b.typed.thumbprint()])),
         local_vc: Arc::new(presentation(&avc)),
         clock: clock.clone(),
         revocation_source: None,

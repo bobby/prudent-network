@@ -499,17 +499,16 @@ subject's full thumbprint must match the identity authenticated by the TLS
 certificate. A raw transport source address is not the member's derived overlay
 address. Applications use the derived address per §2.1.
 
-The peer learns the presented credential's Site/path/Group identifiers before
-mutual admission completes, including if it is subsequently rejected. TLS
-self-identity alone is not community membership. Confidential pre-admission
-disclosure policy remains #61 work. Send only evidence appropriate for the
-recipient and do not treat this exchange as enforcement of that policy. The library accepts a presentation per
-connection; the stock daemon currently provisions one within-Site presentation.
-Federated per-peer proof selection/provisioning remains unfinished. Live-channel
-hybrid proof of possession (#65), status freshness/rollback (#80), outage trust
-policy (#63) and existing-session withdrawal (#67/#72) remain gates. This exchange
-does not implement RAC-based partition admission; separate admission RAC APIs
-remain available, but an unverified RAC is not an authorization fallback.
+The stock daemon uses an explicit recipient set keyed by full
+TLS-authenticated device thumbprints (ADR-0133). It checks the set before
+opening or responding on the credential stream. Recipients are eligible
+to see the presentation before the subsequent mutual admission decision.
+
+An eligible recipient sees the presented credential's Site, path and Group
+identifiers even if it later fails admission. The stock daemon provisions
+one within-Site presentation. SDK consumers select the per-connection
+presentation and enforce their own recipient policy. Recipient-specific
+federation provisioning and public bootstrap disclosure remain #61 work.
 
 **There is no built-in CA in this protocol.** Admission control is the admission layer's concern. Sites that want admission deploy the admission layer; sites that don't, use TOFU.
 

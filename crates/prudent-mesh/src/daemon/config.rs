@@ -10,9 +10,11 @@
 //! from runaway input; per-field caps additionally bound post-parse
 //! memory.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use prudent_core::identity::PubkeyThumbprint;
 use serde::Deserialize;
 
 /// Default UDP port for the QUIC listener — IANA user range,
@@ -267,6 +269,8 @@ pub enum ConfigError {
     StatusIssuerKeyPaths,
     #[error("additional status issuer pins require an admission-trust build and a configured admission_snapshot_path")]
     StatusIssuerKeysNeedSnapshot,
+    #[error("credential_recipients requires an admission-trust build")]
+    CredentialRecipientsNeedAdmission,
     #[error("config file read failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -342,6 +346,10 @@ struct DaemonConfigRaw {
     /// (ADR-0059).
     #[serde(deserialize_with = "de_capped_path_vec")]
     member_vc_paths: Vec<PathBuf>,
+
+    /// TLS-authenticated devices eligible to receive our credential.
+    #[serde(default, deserialize_with = "de_credential_recipients")]
+    credential_recipients: HashSet<PubkeyThumbprint>,
 
     /// Optional CBOR file: seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
     /// (M4.1, ADR-0080). When set AND the `admission-trust` feature is on,
@@ -419,6 +427,7 @@ pub struct DaemonConfig {
     pub site_root_pubkey_path: PathBuf,
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
+    pub credential_recipients: HashSet<PubkeyThumbprint>,
     /// Optional seeded admission snapshot (M4.1, ADR-0080) — the daemon's
     /// functional-verifier provisioning source. Set from the raw config's
     /// `admission_snapshot_path` TOML key.
@@ -450,6 +459,10 @@ impl DaemonConfigRaw {
             return Err(ConfigError::TooManyVcPaths {
                 len: self.member_vc_paths.len(),
             });
+        }
+
+        if !self.credential_recipients.is_empty() && !cfg!(feature = "admission-trust") {
+            return Err(ConfigError::CredentialRecipientsNeedAdmission);
         }
 
         if let Some(history) = &self.status_history {
@@ -504,6 +517,7 @@ impl DaemonConfigRaw {
             site_root_pubkey_path: self.site_root_pubkey_path,
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
+            credential_recipients: self.credential_recipients,
             admission_snapshot_path: self.admission_snapshot_path,
             status_history: self.status_history,
             checkpoint_history: self.checkpoint_history,
@@ -601,6 +615,52 @@ where
         )));
     }
     Ok(PathBuf::from(s))
+}
+
+fn de_credential_recipients<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<HashSet<PubkeyThumbprint>, D::Error> {
+    use crate::routing::runner::MAX_DIRECT_PEERS;
+    use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct Recipients;
+    impl<'de> Visitor<'de> for Recipients {
+        type Value = HashSet<PubkeyThumbprint>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded array of unique 64-character lowercase hex thumbprints")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut recipients = HashSet::new();
+            while recipients.len() < MAX_DIRECT_PEERS {
+                let Some(value) = seq.next_element::<String>()? else {
+                    return Ok(recipients);
+                };
+                let mut thumbprint = [0; 32];
+                if value.len() != 64
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    || hex::decode_to_slice(value, &mut thumbprint).is_err()
+                {
+                    return Err(A::Error::custom("invalid credential recipient thumbprint"));
+                }
+                if !recipients.insert(PubkeyThumbprint(thumbprint)) {
+                    return Err(A::Error::custom(
+                        "duplicate credential recipient thumbprint",
+                    ));
+                }
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(A::Error::custom("too many credential recipients"));
+            }
+            Ok(recipients)
+        }
+    }
+
+    de.deserialize_seq(Recipients)
 }
 
 fn de_status_issuer_key_paths<'de, D: serde::Deserializer<'de>>(
@@ -724,6 +784,36 @@ mod tests {
         bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
         member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
     "#;
+
+    #[test]
+    fn credential_recipients_use_full_unique_thumbprints() {
+        let valid = "ab".repeat(32);
+        let input = format!("{MINIMAL}\ncredential_recipients=['{valid}']");
+        #[cfg(feature = "admission-trust")]
+        assert!(parse_config_str(&input)
+            .unwrap()
+            .credential_recipients
+            .contains(&PubkeyThumbprint([0xab; 32])));
+        #[cfg(not(feature = "admission-trust"))]
+        assert!(matches!(
+            parse_config_str(&input),
+            Err(ConfigError::CredentialRecipientsNeedAdmission)
+        ));
+        assert!(parse_config_str(MINIMAL)
+            .unwrap()
+            .credential_recipients
+            .is_empty());
+        for bad in [
+            format!("'{valid}','{valid}'"),
+            "'abababab'".into(),
+            format!("'{}'", valid.to_uppercase()),
+        ] {
+            assert!(matches!(
+                parse_config_str(&format!("{MINIMAL}\ncredential_recipients=[{bad}]")),
+                Err(ConfigError::Toml(_))
+            ));
+        }
+    }
 
     #[test]
     fn status_issuer_paths_are_bounded_and_need_seeded_admission() {

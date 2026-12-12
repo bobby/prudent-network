@@ -40,11 +40,15 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use prudent_admission::verifier::{StatusHistory, StatusHistoryId, Verifier};
+use prudent_admission::verifier::{
+    KnownStatusCeiling, KnownStatusReferences, StatusBucketProvider, StatusError, StatusHistory,
+    StatusHistoryId, Verifier, WithdrawalEvidence,
+};
 use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
 use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
+use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::bootstrap::BootstrapPeer;
@@ -133,8 +137,12 @@ fn dump_vc_counters(m: &MeshMetrics) -> String {
     )
 }
 
-fn admission_ctx(env: &LoggedEnvelope44) -> AdmissionContext {
+fn admission_ctx(
+    env: &LoggedEnvelope44,
+    recipient: prudent_core::identity::PubkeyThumbprint,
+) -> AdmissionContext {
     AdmissionContext {
+        credential_recipients: Arc::new(std::collections::HashSet::from([recipient])),
         local_vc: Arc::new(VcPresentation {
             vc_cbor: env.encode().expect("envelope encode"),
             chain_cbor: vec![],
@@ -199,7 +207,7 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&alice_env)),
+        Some(admission_ctx(&alice_env, b_thumb)),
         a_shutdown_rx,
     ));
 
@@ -223,7 +231,7 @@ async fn two_daemons_with_valid_vcs_register_peer() {
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
+        Some(admission_ctx(&bob_env, a_thumb)),
         b_shutdown_rx,
     ));
 
@@ -435,7 +443,7 @@ async fn wrong_scope_vc_blocked_at_gate() {
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&alice_env)),
+        Some(admission_ctx(&alice_env, b_thumb)),
         a_shutdown_rx,
     ));
 
@@ -458,7 +466,7 @@ async fn wrong_scope_vc_blocked_at_gate() {
         tokio::sync::watch::channel(false).1, // no gateway hot-reload here (sender dropped → no-op)
         Vec::new(),                           // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
+        Some(admission_ctx(&bob_env, a_thumb)),
         b_shutdown_rx,
     ));
 
@@ -595,6 +603,45 @@ async fn revocation_poll_evicts_after_the_retained_revocation_publication_expire
     check_snapshot_withdrawal(true).await;
 }
 
+// Production history deliberately reports database contention without waiting.
+// Serialize the fixture's two history handles so the test exercises signed
+// expiry rather than whether a background poll wins the SQLite write lock.
+struct CoordinatedStatusProvider {
+    provider: Arc<dyn StatusBucketProvider>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl StatusBucketProvider for CoordinatedStatusProvider {
+    fn fetch(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: u64,
+    ) -> Result<StatusListBucket, StatusError> {
+        let _guard = self.gate.lock().unwrap();
+        self.provider.fetch(issuer, reference, now)
+    }
+
+    fn retained_withdrawals(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: u64,
+    ) -> Result<Option<WithdrawalEvidence>, StatusError> {
+        let _guard = self.gate.lock().unwrap();
+        self.provider.retained_withdrawals(issuer, reference, now)
+    }
+
+    fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        now: u64,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        let _guard = self.gate.lock().unwrap();
+        self.provider.check_known(references, now)
+    }
+}
+
 async fn check_snapshot_withdrawal(expire_before_poll: bool) {
     const ALICE_SEED: u8 = 0x71;
     const BOB_SEED: u8 = 0x72;
@@ -626,7 +673,11 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
         .unwrap()
     };
     let history = open_history();
-    let provider = build_file_status_provider(&snap_path, history).unwrap();
+    let gate = Arc::new(Mutex::new(()));
+    let provider: Arc<dyn StatusBucketProvider> = Arc::new(CoordinatedStatusProvider {
+        provider: build_file_status_provider(&snap_path, history).unwrap(),
+        gate: gate.clone(),
+    });
     let clear_snapshot = admission_snapshot_for(&issuer, &make_bucket(&issuer, &[]));
     std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
     let alice_verifier = clear_snapshot
@@ -674,6 +725,7 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
     // a short interval so the test doesn't wait a full 30 s.
     let clock = Arc::new(FixedClock::new(NOW_MS));
     let a_ctx = AdmissionContext {
+        credential_recipients: Arc::new(std::collections::HashSet::from([b_thumb])),
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
             chain_cbor: vec![],
@@ -724,7 +776,7 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
         tokio::sync::watch::channel(false).1,
         Vec::new(),                                // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
+        Some(admission_ctx(&bob_env, a_thumb)),
         b_shutdown_rx,
     ));
 
@@ -767,11 +819,12 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
         // The issuer's publication is observed through an independent
         // SQLite handle. The native poll only sees it after its short
         // signed interval has ended; the original session is still live.
+        let _guard = gate.lock().unwrap();
         let publisher = build_file_status_provider(&updated, open_history()).unwrap();
         publisher
             .fetch(
                 &issuer.did,
-                &prudent_core::credentials::StatusListRef::new(BUCKET_URL, 0, 11).unwrap(),
+                &StatusListRef::new(BUCKET_URL, 0, 11).unwrap(),
                 revoked.issued_at,
             )
             .unwrap();
@@ -874,7 +927,7 @@ async fn session_authority_end(scenario: AuthorityEnd) {
     let src = derive_address_rfc4193(TEST_GID, &client.self_keyset).unwrap();
 
     let clock = Arc::new(FixedClock::new(NOW_MS));
-    let mut context = admission_ctx(&alice_env);
+    let mut context = admission_ctx(&alice_env, client.thumb);
     let failed_status = scenario == AuthorityEnd::ExpiryWithFailedStatus;
     context.clock = clock.clone();
     context.revocation_source = failed_status.then(|| RevocationSource {
@@ -913,7 +966,11 @@ async fn session_authority_end(scenario: AuthorityEnd) {
     .await
     .unwrap()
     .unwrap();
-    let presentation = admission_ctx(&bob_env).local_vc;
+    let presentation = VcPresentation {
+        vc_cbor: bob_env.encode().unwrap(),
+        chain_cbor: vec![],
+        federation_groups_cbor: vec![],
+    };
     connection
         .vc_negotiate(true, &presentation, DecisionTime::new(clock.clone()))
         .await
@@ -1031,7 +1088,7 @@ async fn unauthorized_gateway_advert_downgraded() {
         tokio::sync::watch::channel(false).1,
         Vec::new(),                                // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&alice_env)),
+        Some(admission_ctx(&alice_env, b_thumb)),
         a_shutdown_rx,
     ));
 
@@ -1056,7 +1113,7 @@ async fn unauthorized_gateway_advert_downgraded() {
         tokio::sync::watch::channel(true).1,       // startup watch value matches
         Vec::new(),                                // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
+        Some(admission_ctx(&bob_env, a_thumb)),
         b_shutdown_rx,
     ));
 
@@ -1135,7 +1192,7 @@ async fn unauthorized_federation_advert_cleared() {
         tokio::sync::watch::channel(false).1,
         Vec::new(),                                // no federated prefixes (M5)
         tokio::sync::watch::channel(Vec::new()).1, // no federated-prefix hot-reload (M5.1c)
-        Some(admission_ctx(&alice_env)),
+        Some(admission_ctx(&alice_env, b_thumb)),
         a_shutdown_rx,
     ));
 
@@ -1165,7 +1222,7 @@ async fn unauthorized_federation_advert_cleared() {
         tokio::sync::watch::channel(false).1,
         vec![bob_prefix], // B's unauthorized federation claim
         tokio::sync::watch::channel(vec![bob_prefix]).1, // no hot-reload (M5.1c)
-        Some(admission_ctx(&bob_env)),
+        Some(admission_ctx(&bob_env, a_thumb)),
         b_shutdown_rx,
     ));
 
