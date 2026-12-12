@@ -128,7 +128,7 @@ def add_gateway_routes(gateways):
                 run(*namespace(gateway, "ip", "-6", "route", "replace", f"{prefix}/64", "dev", "prdt0"))
 
 
-def conduct(directory, daemon, authority, assets, gateways):
+def conduct(directory, daemon, authority, assets, gateways, group_check):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
     slots, identities = provision(directory, daemon, authority, start_ms, gateways)
@@ -178,6 +178,7 @@ table inet prudent_lab {{
         simplex.exchange(bob, alice, "Alice", "synthetic-native-before-beta")
         simplex.exchange(carol, alice, "Alice", "synthetic-native-retained-before")
         size = simplex.verify_transfer(directory, alice, bob, "Bob")
+        group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
 
         run(authority, "withdraw", directory, str(start_ms), str(round(time.time() * 1000)))
         eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
@@ -194,7 +195,7 @@ table inet prudent_lab {{
         simplex.require(all(process.poll() is None for process in daemons.values()),
                         "a stock native daemon exited")
         simplex.check_disconnected(tested_nodes)
-    return {
+    report = {
         "application_path": "SMP_and_XFTP_over_Prudent_kernel_TUN",
         "bootstrap": "operator_provisioned",
         "application_endpoints": "behind_gateways" if gateways else "direct_mesh_members",
@@ -208,6 +209,9 @@ table inet prudent_lab {{
         "retained_messages_after_withdrawal_and_restart": "delivered_both_directions",
         "underlay_app_ports": "denied",
     }
+    if group is not None:
+        report["group"] = group
+    return report
 
 
 def main():
@@ -216,6 +220,7 @@ def main():
     parser.add_argument("--daemon", type=Path, required=True)
     parser.add_argument("--authority", type=Path, required=True)
     parser.add_argument("--behind-gateways", action="store_true")
+    parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_namespaces is None:
@@ -229,6 +234,8 @@ def main():
                              "--parent-namespaces", *(str(parent) for parent in parents))
         if args.behind_gateways:
             command += ("--behind-gateways",)
+        if args.group_check:
+            command += ("--group-check",)
         os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
@@ -240,7 +247,7 @@ def main():
         directory = Path(temporary)
         try:
             result = conduct(directory, args.daemon, args.authority,
-                             simplex.checked_assets(args.bin_dir), args.behind_gateways)
+                             simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)

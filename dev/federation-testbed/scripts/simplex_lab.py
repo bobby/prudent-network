@@ -94,7 +94,7 @@ class ChatClient:
         self.pipe.stdin.flush()
         return json.loads(self.read())
 
-    def command(self, text):
+    def command(self, text, *, expect_rejection=False):
         self.counter += 1
         corr_id = str(self.counter)
         packet = self.receive({"corrId": corr_id, "cmd": text})
@@ -102,7 +102,9 @@ class ChatClient:
             require(packet, "SimpleX did not answer the command")
             if packet.get("corrId") == corr_id:
                 response = packet["resp"]
-                require(response["type"] != "chatCmdError", f"SimpleX rejected {text.split()[0]}")
+                rejected = response["type"] == "chatCmdError"
+                require(rejected == expect_rejection,
+                        f"unexpected SimpleX response for {text.split()[0]}: {response['type']}")
                 return response
             self.events.append(packet["resp"])
             packet = self.receive()
@@ -219,6 +221,63 @@ def has_message(event, message):
 def exchange(sender, recipient, peer, message):
     sender.command(f"@{peer} {message}")
     recipient.event("newChatItems", lambda event: has_message(event, message))
+
+
+def verify_group_removal(alice, bob, carol):
+    group = "#PilotGroup"
+    created = alice.command(f"/g {group}")
+    require(created["type"] == "groupCreated", "SimpleX did not create the private group")
+    member_group_ids = {}
+    for member, name in ((bob, "Bob"), (carol, "Carol")):
+        invited = alice.command(f"/a {group} @{name}")
+        require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {name}")
+        member.event("receivedGroupInvitation")
+        joined = member.command(f"/j {group}")
+        require(joined["type"] == "userAcceptedGroupSent", f"{name} could not join the group")
+        ack = member.event("userJoinedGroup")
+        member_group_ids[name] = ack["groupInfo"]["groupId"]
+        alice.event("joinedGroupMember")
+
+    all_members = "synthetic-group-before-removal"
+    alice.command(f"{group} {all_members}")
+    for member in (bob, carol):
+        member.event("newChatItems", lambda event: has_message(event, all_members))
+
+    bob_send = f"/_send #{member_group_ids['Bob']} text"
+    before = "synthetic-bob-group-before-removal"
+    sent = bob.command(f"{bob_send} {before}")
+    require(sent["type"] == "newChatItems", "Bob could not send to the group before removal")
+    alice.event("newChatItems", lambda event: has_message(event, before))
+
+    removed = alice.command(f"/rm {group} @Bob")
+    require(removed["type"] == "userDeletedMembers", "SimpleX did not remove Bob")
+    bob.event("deletedMemberUser")
+    carol.event("deletedMember")
+    bob.command(f"{bob_send} synthetic-removed-group-send", expect_rejection=True)
+
+    after = "synthetic-group-after-removal"
+    alice.command(f"{group} {after}")
+    carol.event("newChatItems", lambda event: has_message(event, after))
+    reply = "synthetic-retained-group-reply"
+    carol.command(f"{group} {reply}")
+    alice.event("newChatItems", lambda event: has_message(event, reply))
+
+    # Check the removed device's direct contact as a live control on
+    # the same relay and transport, following the group removal.
+    exchange(alice, bob, "Bob", "synthetic-direct-still-online")
+    exchange(bob, alice, "Alice", "synthetic-direct-still-online-reply")
+    arrival = bob.observe(
+        "newChatItems", lambda event: has_message(event, after) or has_message(event, reply),
+        seconds=8,
+    )
+    require(arrival is None, "removed contact received a new group message")
+    return {
+        "all_members_received_before_removal": True,
+        "removed_member_group_send": "rejected",
+        "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
+        "remaining_members_group_delivery": "delivered_both_directions",
+        "removed_member_direct_delivery": "delivered_both_directions",
+    }
 
 
 def verify_transfer(directory, sender, recipient, peer):
