@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0120](ADR-0120-durable-checkpoint-floor.md) | Persist the authenticated floor for a pinned checkpoint and require a consistency proof for each advance | Accepted | 2026-12-11 |
 | [0119](ADR-0119-checkpoint-observation-nonrenewal.md) | An unchanged authenticated checkpoint keeps its original observation time and deadline | Accepted | 2026-12-11 |
 | [0118](ADR-0118-daemon-https-status-source.md) | Share a configured status provider between admission and session polling with opt-in bounded HTTPS refresh | Accepted | 2026-12-11 |
 | [0117](ADR-0117-native-status-failure-isolation.md) | Apply confirmed native session withdrawals when a different status bucket is unavailable | Accepted | 2026-12-11 |

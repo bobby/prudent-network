@@ -17,6 +17,10 @@
 //! only leaf, embedded proof, fake key or unpinned-origin profile is retained.
 
 pub mod cache;
+#[cfg(feature = "durable-status")]
+mod checkpoint_history;
+#[cfg(feature = "durable-status")]
+pub use checkpoint_history::{CheckpointHistory, CheckpointHistoryError};
 pub mod client;
 pub mod proof;
 
