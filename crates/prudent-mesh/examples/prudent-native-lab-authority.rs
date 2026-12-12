@@ -71,7 +71,7 @@ fn publish(
     fs::rename(staging, directory.join("snapshot.cbor")).expect("publish signed status snapshot");
 }
 
-fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>) {
+fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool) {
     let issuer = DidUri::new("did:web:native-fixture.example").expect("fixture issuer");
     let (issuer_public, issuer_keys) = derive_keyset_from_seed([0x51; 32]);
     let (_, log_keys) = derive_keyset_from_seed([0x52; 32]);
@@ -89,6 +89,12 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>) {
     let site_root = SiteRootPubkey::new(issuer.clone(), issuer_bytes.clone());
     fs::write(directory.join("site.cbor"), site_root.encode()).expect("write fixture site pin");
     let mut members = Vec::new();
+    let scopes = if gateways {
+        ScopeSet::from_strings(["mesh.peer", "mesh.federation"])
+    } else {
+        ScopeSet::from_strings(["mesh.peer"])
+    }
+    .expect("fixture scopes");
     for index in 0..3u8 {
         let (member, secrets) = derive_keyset_from_seed([0x53 + index; 32]);
         let slot = directory.join(format!("node-{}", index + 1));
@@ -99,7 +105,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>) {
             issuer: issuer.clone(),
             subject_pubkey_thumbprint: member.thumbprint(),
             subject_keys: KeySetBytes::from(&member),
-            capabilities: ScopeSet::from_strings(["mesh.peer"]).expect("fixture scope"),
+            capabilities: scopes.clone(),
             valid_from: start,
             valid_until: start + LIFETIME_MS,
             status_list_ref: StatusListRef::new(BUCKET_URL.to_owned(), 0, u32::from(index))
@@ -154,12 +160,14 @@ fn main() {
             .expect("numeric timestamp")
     };
     match arguments.as_slice() {
-        [action, path, start] if action == "initial" => {
-            prepare(Path::new(path), parse_ms(start), None);
+        [action, path, start] if action == "initial" || action == "gateways" => {
+            prepare(Path::new(path), parse_ms(start), None, action == "gateways");
         }
         [action, path, start, now] if action == "withdraw" => {
-            prepare(Path::new(path), parse_ms(start), Some(parse_ms(now)));
+            prepare(Path::new(path), parse_ms(start), Some(parse_ms(now)), false);
         }
-        _ => panic!("expected initial OUTPUT START_MS or withdraw OUTPUT START_MS DECISION_MS"),
+        _ => panic!(
+            "expected initial|gateways OUTPUT START_MS or withdraw OUTPUT START_MS DECISION_MS"
+        ),
     }
 }

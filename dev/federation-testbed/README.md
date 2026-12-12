@@ -428,3 +428,14 @@ denial and the same two eight-second SimpleX delivery checks used with Nebula.
 The retained member must still exchange text after withdrawal and restart.
 The comparison uses directly attached mesh nodes. Keep the client-behind-gateway,
 physical two-site, mobile and live log tests as separate pilot gates.
+
+For the client-behind-gateway comparison, add `--behind-gateways` to the same
+command. Each SimpleX device sits on its own IPv6-only LAN, connected through
+a separate Prudent gateway. Each gateway advertises only its LAN's /64 and its
+fixture credential carries `mesh.federation`. The lab uses static routes and
+the devices have no mesh keys or internet route.
+
+The withdrawal applies to the enrolled gateway. It tests whether the LAN
+behind that gateway loses its remote application path while the other LANs
+continue to exchange messages. A deployment that needs to revoke one device
+while leaving its shared LAN connected still needs a device-level control.
