@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 
+from https_status_lab import StatusSource
 from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab as simplex
 
@@ -31,9 +32,10 @@ else:
 """
 
 
-def provision(directory, daemon, authority, start_ms, gateways):
+def provision(directory, daemon, authority, start_ms, gateways, https):
     mode = "gateways" if gateways else "initial"
-    pin = json.loads(run(authority, mode, directory, str(start_ms)))
+    status_flag = ("--https",) if https else ()
+    pin = json.loads(run(authority, mode, directory, str(start_ms), *status_flag))
     slots = {index: directory / f"node-{index}" for index in (1, 2, 3)}
     identities = {
         index: dict(line.split("=", 1) for line in run(
@@ -54,6 +56,7 @@ def provision(directory, daemon, authority, start_ms, gateways):
         config.write_text(f"""
 listen = "192.0.2.{index}:{PORT}"
 federated_prefixes = {json.dumps(prefixes)}
+status_source = {json.dumps("https" if https else "snapshot")}
 keys_dir = {json.dumps(str(slot / "keys"))}
 site_root_pubkey_path = {json.dumps(str(directory / "site.cbor"))}
 bootstrap_list_path = {json.dumps(str(bootstrap))}
@@ -75,10 +78,14 @@ verifier_key = {json.dumps(pin["verifier_key"])}
     return slots, identities
 
 
-def start_daemon(stack, node, daemon, slot, suffix):
+def start_daemon(stack, node, daemon, slot, suffix, source):
     log = stack.enter_context((slot / f"daemon-{suffix}.log").open("wb"))
+    env = os.environ.copy()
+    if source is not None:
+        # Scope the private lab CA to this daemon process.
+        env["SSL_CERT_FILE"] = str(source.ca)
     process = start(stack, *namespace(node, daemon, "run", "--config", slot / "mesh.toml"),
-                    stdout=log, stderr=log)
+                    stdout=log, stderr=log, env=env)
     eventually(lambda: process.poll() is None and
                "prdt0" in run(*namespace(node, "ip", "-brief", "addr", "show")),
                "stock daemon did not start its kernel TUN", seconds=15)
@@ -163,10 +170,10 @@ def check_partition(nodes, endpoints, clients, daemons):
     }
 
 
-def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check):
+def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check, https):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
-    slots, identities = provision(directory, daemon, authority, start_ms, gateways)
+    slots, identities = provision(directory, daemon, authority, start_ms, gateways, https)
     relay_ip = LAN_PREFIXES[1] + "2" if gateways else identities[1]["address"]
     hosts = directory / "hosts"
     hosts.write_text(f"127.0.0.1 localhost\n::1 localhost\n{relay_ip} {RELAY_NAME}\n")
@@ -175,10 +182,13 @@ def conduct(directory, daemon, authority, assets, gateways, group_check, partiti
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
         nodes = {i: network_node(stack, i) for i in slots}
+        source = StatusSource(stack, directory) if https else None
         endpoints = {i: attach_lan(stack, nodes[i], i) for i in slots} if gateways else nodes
         tested_nodes = [*nodes.values(), *endpoints.values()] if gateways else nodes.values()
+        if source is not None:
+            tested_nodes = [*tested_nodes, source.node]
         simplex.check_disconnected(tested_nodes)
-        daemons = {i: start_daemon(stack, nodes[i], daemon, slots[i], "initial") for i in slots}
+        daemons = {i: start_daemon(stack, nodes[i], daemon, slots[i], "initial", source) for i in slots}
         if gateways:
             add_gateway_routes(nodes)
         for index in (2, 3):
@@ -195,10 +205,20 @@ table inet prudent_lab {{
 """, text=True, check=True, timeout=8)
         smp = simplex.relay(stack, endpoints[1], smp_binary, directory, "smp", RELAY_NAME, SMP_PORT)
         xftp = simplex.relay(stack, endpoints[1], xftp_binary, directory, "xftp", RELAY_NAME, XFTP_PORT)
+        if source is not None:
+            eventually(lambda: source.count_responses(503) >= 3,
+                       "not all cold daemons attempted an HTTPS status refresh", seconds=10)
+            for index in (2, 3):
+                simplex.require(tcp_probe(endpoints[index], RELAY_NAME, SMP_PORT) == "denied",
+                                "cold daemon admitted a peer without an HTTPS observation")
+            source.available()
+            eventually(lambda: source.count_responses(200) >= 3,
+                       "the configured source did not recover", seconds=22)
         for index in (2, 3):
             for port in (SMP_PORT, XFTP_PORT):
                 eventually(lambda: tcp_probe(endpoints[index], RELAY_NAME, port) == "connected",
-                           "admitted device did not reach the relay over the native TUN", seconds=20)
+                           "admitted device did not reach the relay over the native TUN",
+                           seconds=85 if source is not None else 20)
                 simplex.require(tcp_probe(endpoints[index], "192.0.2.1", port) == "denied",
                                 "lab underlay exposed the application")
         alice, bob, carol = clients = tuple(
@@ -216,18 +236,42 @@ table inet prudent_lab {{
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
 
-        run(authority, "withdraw", directory, str(start_ms), str(round(time.time() * 1000)))
+        if source is not None:
+            already_failed = source.count_responses(503)
+            source.unavailable()
+            eventually(lambda: source.count_responses(503) > already_failed,
+                       "warmed daemon did not observe the source outage", seconds=22)
+            simplex.exchange(bob, alice, "Alice", "synthetic-native-retained-status-during-outage")
+            simplex.exchange(alice, bob, "Bob", "synthetic-native-retained-status-reply")
+        catalogue = (directory / "snapshot.cbor").read_bytes()
+        status_flag = ("--https",) if source is not None else ()
+        run(authority, "withdraw", directory, str(start_ms), str(round(time.time() * 1000)), *status_flag)
+        if source is not None:
+            simplex.require((directory / "snapshot.cbor").read_bytes() == catalogue,
+                            "HTTPS status update overwrote the configured catalogue")
+            prior_successes = source.count_responses(200)
+            source.available()
+            eventually(lambda: source.count_responses(200) >= prior_successes + 3,
+                       "the daemons did not fetch the signed withdrawal", seconds=22)
+        # Native withdrawal runs on the separate 30-second session poll.
         eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
-                   "native runtime did not withdraw access after the signed publication", seconds=20)
+                   "native runtime did not withdraw access after the signed publication",
+                   seconds=35 if source is not None else 20)
         check_withdrawal(endpoints, clients, "after-withdrawal")
+        if source is not None:
+            already_failed = source.count_responses(503)
+            source.unavailable()
         for index, process in daemons.items():
             stop(process)
-            daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart")
+            daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart", source)
         if gateways:
             add_gateway_routes(nodes)
         eventually(lambda: tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
                    "retained device could not reach the relay after the restart", seconds=20)
         check_withdrawal(endpoints, clients, "after-restart")
+        if source is not None:
+            simplex.require(source.count_responses(503) > already_failed,
+                            "restarted daemon did not encounter the continued outage")
         simplex.require(all(process.poll() is None for process in daemons.values()),
                         "a stock native daemon exited")
         simplex.check_disconnected(tested_nodes)
@@ -249,6 +293,15 @@ table inet prudent_lab {{
         report["group"] = group
     if partition is not None:
         report["partition"] = partition
+    if https:
+        report["status_source"] = {
+            "cold_start_with_unavailable_source": "denied",
+            "admission_after_https_recovery": "allowed",
+            "existing_access_during_warm_outage": "allowed_with_current_signed_status",
+            "signed_withdrawal_after_https_recovery": "enforced",
+            "known_withdrawal_across_restart_and_outage": "enforced",
+            "retained_member_across_restart_and_outage": "allowed",
+        }
     return report
 
 
@@ -260,6 +313,7 @@ def main():
     parser.add_argument("--behind-gateways", action="store_true")
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--partition-check", action="store_true")
+    parser.add_argument("--https-status", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.partition_check and not args.behind_gateways:
@@ -279,6 +333,8 @@ def main():
             command += ("--group-check",)
         if args.partition_check:
             command += ("--partition-check",)
+        if args.https_status:
+            command += ("--https-status",)
         os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
@@ -291,7 +347,7 @@ def main():
         try:
             result = conduct(directory, args.daemon, args.authority,
                              simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check,
-                             args.partition_check)
+                             args.partition_check, args.https_status)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)
