@@ -52,11 +52,13 @@
 
 #![cfg(all(unix, not(madsim)))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use prudent_core::clock::DecisionValidity;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use tokio::sync::{broadcast, mpsc, watch, Semaphore};
@@ -1595,6 +1597,50 @@ fn translate_received_frame(
 
 // ===== Bootstrap connect loop (3-D.3a.3) ================================
 
+/// Operator-provisioned bootstrap peers and, for a public directory, the
+/// signed dial deadline bound to its original verification clock.
+pub struct BootstrapPeers {
+    peers: Vec<BootstrapPeer>,
+    validity: Option<DecisionValidity>,
+}
+
+impl From<Vec<BootstrapPeer>> for BootstrapPeers {
+    fn from(peers: Vec<BootstrapPeer>) -> Self {
+        Self {
+            peers,
+            validity: None,
+        }
+    }
+}
+
+impl BootstrapPeers {
+    /// Apply the same deadline to all addresses provisioned by the directory.
+    pub fn with_deadline(peers: Vec<BootstrapPeer>, validity: DecisionValidity) -> Self {
+        Self {
+            peers,
+            validity: Some(validity),
+        }
+    }
+}
+
+struct DirectoryDialValidity {
+    validity: DecisionValidity,
+    unavailable: AtomicBool,
+}
+
+impl DirectoryDialValidity {
+    fn allows_dial(&self) -> bool {
+        if let Err(error) = self.validity.check() {
+            if !self.unavailable.swap(true, Ordering::SeqCst) {
+                tracing::warn!(%error, "public bootstrap directory no longer permits new dials");
+            }
+        }
+        !self.unavailable.load(Ordering::SeqCst)
+    }
+}
+
+type BootstrapAddress = (PubkeyThumbprint, SocketAddr);
+
 /// Run the bootstrap connect loop on `bootstrap_peers` forever (until
 /// `shutdown_rx` fires).
 ///
@@ -1647,7 +1693,7 @@ fn translate_received_frame(
 #[allow(clippy::too_many_arguments)]
 pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     endpoint: PeerEndpoint,
-    bootstrap_peers: Vec<BootstrapPeer>,
+    bootstrap_peers: impl Into<BootstrapPeers>,
     // Topology 2 self-assembly (M1): mDNS-discovered neighbors arrive here and
     // are merged into the eligible set at runtime. `None` when mDNS is disabled
     // — the loop then dials only the static `bootstrap_peers`.
@@ -1660,6 +1706,10 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     #[cfg(feature = "admission-trust")] admission: Option<AdmissionContext>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) -> Result<(), DaemonError> {
+    let BootstrapPeers {
+        peers: bootstrap_peers,
+        validity,
+    } = bootstrap_peers.into();
     if bootstrap_peers.len() > crate::bootstrap::MAX_BOOTSTRAP_PEERS {
         return Err(DaemonError::TooManyBootstrapPeers(
             bootstrap_peers.len(),
@@ -1677,6 +1727,20 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
         .map(|p| (p.thumbprint, p))
         .collect();
 
+    let mut directory = HashSet::new();
+    let mut directory_validity = validity.map(|validity| {
+        Arc::new(DirectoryDialValidity {
+            validity,
+            unavailable: AtomicBool::new(false),
+        })
+    });
+    if directory_validity.is_some() {
+        for peer in eligible.values() {
+            peer.validate()?;
+            directory.extend(peer.addresses.iter().map(|addr| (peer.thumbprint, *addr)));
+        }
+    }
+
     // Nothing to dial AND no discovery source → just wait for shutdown. (With
     // mDNS enabled we proceed even with an empty static list — the loop parks
     // on the candidate channel until a neighbour is discovered.)
@@ -1689,11 +1753,24 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
     }
 
     loop {
+        if directory_validity
+            .as_ref()
+            .is_some_and(|validity| !validity.allows_dial())
+        {
+            eligible.retain(|thumbprint, peer| {
+                peer.addresses
+                    .retain(|addr| !directory.contains(&(*thumbprint, *addr)));
+                !peer.addresses.is_empty()
+            });
+            directory.clear();
+            directory_validity = None;
+        }
+
         // Drain any pending mDNS-discovered candidates into the eligible set
         // before computing this sweep (Topology 2 self-assembly).
         if let Some(rx) = candidates_rx.as_mut() {
             while let Ok(cand) = rx.try_recv() {
-                if merge_candidate(&mut eligible, cand, self_thumb) {
+                if merge_candidate(&mut eligible, &mut directory, cand, self_thumb) {
                     metrics.inc_production_bootstrap_discovered();
                 }
             }
@@ -1726,6 +1803,8 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
                 run_bootstrap_sweep(
                     &endpoint,
                     &unconnected,
+                    &directory,
+                    directory_validity.as_ref(),
                     Arc::clone(&peer_links),
                     mailbox_tx.clone(),
                     Arc::clone(&metrics),
@@ -1751,7 +1830,7 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
             cand = next_candidate(&mut candidates_rx) => {
                 match cand {
                     Some(cand) => {
-                        if merge_candidate(&mut eligible, cand, self_thumb) {
+                        if merge_candidate(&mut eligible, &mut directory, cand, self_thumb) {
                             metrics.inc_production_bootstrap_discovered();
                         }
                     }
@@ -1773,6 +1852,7 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
 /// the set unboundedly.
 fn merge_candidate(
     eligible: &mut HashMap<PubkeyThumbprint, BootstrapPeer>,
+    directory: &mut HashSet<BootstrapAddress>,
     cand: BootstrapCandidate,
     self_thumb: PubkeyThumbprint,
 ) -> bool {
@@ -1781,9 +1861,12 @@ fn merge_candidate(
     }
     match eligible.get_mut(&cand.thumbprint) {
         Some(peer) => {
-            if peer.addresses.contains(&cand.address)
-                || peer.addresses.len() >= crate::bootstrap::MAX_ADDRESSES_PER_PEER
-            {
+            if peer.addresses.contains(&cand.address) {
+                // The address now also has an independent discovery source.
+                directory.remove(&(cand.thumbprint, cand.address));
+                return false;
+            }
+            if peer.addresses.len() >= crate::bootstrap::MAX_ADDRESSES_PER_PEER {
                 return false;
             }
             peer.addresses.push(cand.address);
@@ -1851,6 +1934,8 @@ async fn next_candidate(
 async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
     endpoint: &PeerEndpoint,
     unconnected: &[&BootstrapPeer],
+    directory: &HashSet<BootstrapAddress>,
+    directory_validity: Option<&Arc<DirectoryDialValidity>>,
     peer_links: Arc<QuicPeerLinks>,
     mailbox_tx: mpsc::Sender<TransportEvent<RoutingFrame>>,
     metrics: Arc<MeshMetrics>,
@@ -1864,7 +1949,16 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
         // Clone the per-peer parameters before moving into the task.
         let endpoint = endpoint.clone();
         let expected_thumb = peer.thumbprint;
-        let addresses = peer.addresses.clone();
+        let addresses: Vec<_> = peer
+            .addresses
+            .iter()
+            .map(|addr| {
+                let deadline = directory_validity
+                    .filter(|_| directory.contains(&(expected_thumb, *addr)))
+                    .cloned();
+                (*addr, deadline)
+            })
+            .collect();
 
         if addresses.is_empty() {
             // Defense in depth: `BootstrapPeer::validate` rejects
@@ -1910,17 +2004,32 @@ async fn run_bootstrap_sweep<T: crate::tun::TunDevice + 'static>(
             // increment the attempts + failures counters so a
             // multi-homed peer with one bad address shows up
             // correctly in the metrics.
-            for addr in &addresses {
+            for (addr, deadline) in addresses {
+                if deadline
+                    .as_ref()
+                    .is_some_and(|deadline| !deadline.allows_dial())
+                {
+                    continue;
+                }
                 metrics.inc_production_bootstrap_connect_attempts();
 
                 let connect_result = tokio::time::timeout(
                     BOOTSTRAP_CONNECT_TIMEOUT,
-                    connect(&endpoint, *addr, BOOTSTRAP_SERVER_NAME),
+                    connect(&endpoint, addr, BOOTSTRAP_SERVER_NAME),
                 )
                 .await;
 
                 match connect_result {
                     Ok(Ok(conn)) => {
+                        if deadline
+                            .as_ref()
+                            .is_some_and(|deadline| !deadline.allows_dial())
+                        {
+                            conn.quinn()
+                                .close(1u32.into(), b"bootstrap directory expired");
+                            metrics.inc_production_bootstrap_connect_failures();
+                            continue;
+                        }
                         match conn.peer_thumbprint() {
                             Ok(actual_thumb) => {
                                 if actual_thumb != expected_thumb {
@@ -2088,7 +2197,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
     self_thumb: PubkeyThumbprint,
     self_keyset: prudent_core::identity::KeySetBytes,
     secrets: SecretKeyBundle,
-    bootstrap_peers: Vec<BootstrapPeer>,
+    bootstrap_peers: impl Into<BootstrapPeers>,
     // Topology 2 self-assembly (M1): mDNS-discovered candidates, forwarded to
     // `bootstrap_loop`. `None` when mDNS discovery is disabled.
     candidates_rx: Option<mpsc::Receiver<BootstrapCandidate>>,
@@ -2138,10 +2247,11 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         prudent_core::address::derive_address_rfc4193(endpoint.network_gid(), &self_keyset)
             .map_err(DaemonError::SelfAddressDerive)?;
 
+    let bootstrap_peers = bootstrap_peers.into();
     tracing::info!(
         self_thumb = %hex::encode(self_thumb.0),
         self_address = %std::net::Ipv6Addr::from(self_address.0),
-        bootstrap_peers = bootstrap_peers.len(),
+        bootstrap_peers = bootstrap_peers.peers.len(),
         "run_runtime: starting"
     );
 
@@ -2610,6 +2720,21 @@ async fn revocation_poll_loop(
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_clock_regression_disables_dials_until_reload() {
+        let clock = prudent_core::clock::FixedClock::new(100);
+        let deadline = DirectoryDialValidity {
+            validity: DecisionValidity::new(clock.decision(), 200).unwrap(),
+            unavailable: AtomicBool::new(false),
+        };
+        clock.set(150);
+        assert!(deadline.allows_dial());
+        clock.set(149);
+        assert!(!deadline.allows_dial());
+        clock.set(151);
+        assert!(!deadline.allows_dial());
+    }
+
     fn cand(thumb: u8, addr: &str) -> BootstrapCandidate {
         BootstrapCandidate {
             thumbprint: PubkeyThumbprint([thumb; 32]),
@@ -2625,27 +2750,34 @@ mod tests {
         let self_thumb = PubkeyThumbprint([0xaa; 32]);
         let one = PubkeyThumbprint([0x01; 32]);
         let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+        let mut directory = HashSet::new();
 
         // New peer => inserted.
         assert!(merge_candidate(
             &mut eligible,
+            &mut directory,
             cand(0x01, "[fd00::1]:16384"),
             self_thumb
         ));
         assert_eq!(eligible.len(), 1);
         assert_eq!(eligible[&one].addresses.len(), 1);
 
-        // Same peer + same address => no-op.
+        // Independent discovery of the same address does not increase
+        // the eligible count, and retains the address after expiry.
+        directory.insert((one, eligible[&one].addresses[0]));
         assert!(!merge_candidate(
             &mut eligible,
+            &mut directory,
             cand(0x01, "[fd00::1]:16384"),
             self_thumb
         ));
         assert_eq!(eligible[&one].addresses.len(), 1);
+        assert!(directory.is_empty());
 
         // Same peer + new address => appended.
         assert!(merge_candidate(
             &mut eligible,
+            &mut directory,
             cand(0x01, "[fd00::2]:16384"),
             self_thumb
         ));
@@ -2654,6 +2786,7 @@ mod tests {
         // Self => skipped.
         assert!(!merge_candidate(
             &mut eligible,
+            &mut directory,
             cand(0xaa, "[fd00::9]:16384"),
             self_thumb
         ));
@@ -2663,6 +2796,7 @@ mod tests {
         for i in 0..(crate::bootstrap::MAX_ADDRESSES_PER_PEER as u16 + 5) {
             merge_candidate(
                 &mut eligible,
+                &mut directory,
                 cand(0x01, &format!("[fd00::a{i:x}]:16384")),
                 self_thumb,
             );
@@ -2679,6 +2813,7 @@ mod tests {
     fn merge_candidate_caps_total_peers() {
         let self_thumb = PubkeyThumbprint([0xff; 32]);
         let mut eligible: HashMap<PubkeyThumbprint, BootstrapPeer> = HashMap::new();
+        let mut directory = HashSet::new();
         for i in 0..crate::bootstrap::MAX_BOOTSTRAP_PEERS {
             let mut t = [0u8; 32];
             t[0] = (i & 0xff) as u8;
@@ -2688,12 +2823,13 @@ mod tests {
                 address: "[fd00::1]:1".parse().unwrap(),
                 source: crate::bootstrap::BootstrapSource::Mdns,
             };
-            merge_candidate(&mut eligible, c, self_thumb);
+            merge_candidate(&mut eligible, &mut directory, c, self_thumb);
         }
         assert_eq!(eligible.len(), crate::bootstrap::MAX_BOOTSTRAP_PEERS);
         // A further distinct peer is rejected at the cap.
         assert!(!merge_candidate(
             &mut eligible,
+            &mut directory,
             cand(0x7e, "[fd00::2]:1"),
             self_thumb
         ));

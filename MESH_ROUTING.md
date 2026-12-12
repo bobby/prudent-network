@@ -352,8 +352,9 @@ Distribute the Site root pin and expected network ID independently.
 After obtaining the public directory, set `bootstrap_list_path` to its
 local path, `site_root_pubkey_path` to the pinned Site file and
 `bootstrap_network_gid` to the expected network ID as ten hex digits.
-The daemon verifies signatures and freshness at load. Restart to load
-a replacement. The directory schema and binding are defined in
+The daemon verifies signatures and freshness at load. It stops using
+directory endpoints for new connections when the directory expires or
+it detects a clock regression. Restart to load a replacement. The directory schema and binding are defined in
 `spec/cddl/bootstrap/public-bootstrap-directory.cddl` and ADR-0136.
 
 ### 5.3 Admission-layer-discoverable bootstrap

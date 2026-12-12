@@ -23,8 +23,11 @@ transport boundary. The directory grants no membership or access.
 
 The stock daemon takes the provisioned directory from a file. It verifies
 freshness when loading the file at startup and during the SIGHUP probe.
-Replacing the file takes effect at restart. A running daemon can continue
-to retry endpoints it loaded before the validity window ended. The
-member-signed DID-discoverable SDK format in ADR-0097 carries credential
+Replacing the file takes effect at restart. The runtime reuses the
+verification clock and checks the same deadline before each directory
+dial and when the handshake returns. Expiry or an observed clock
+regression retires the directory from further dialing until restart.
+Already established connections continue to use the admission and
+session policies. Local discovery remains available. The member-signed DID-discoverable SDK format in ADR-0097 carries credential
 evidence and is for restricted distribution. Operators should use the
 public directory for publicly readable distribution.

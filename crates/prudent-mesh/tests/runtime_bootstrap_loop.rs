@@ -20,10 +20,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prudent_core::address::NetworkGid;
+use prudent_core::clock::{DecisionValidity, FixedClock};
 use prudent_core::identity::{derive_keyset_from_seed, PubkeyThumbprint};
-use prudent_mesh::bootstrap::BootstrapPeer;
+use prudent_mesh::bootstrap::{BootstrapCandidate, BootstrapPeer, BootstrapSource};
 use prudent_mesh::daemon::runtime::{
-    accept_loop, bootstrap_loop, DirectPeersNextHopTable, InboundDataPlaneDeps, QuicPeerLinks,
+    accept_loop, bootstrap_loop, BootstrapPeers, DirectPeersNextHopTable, InboundDataPlaneDeps,
+    QuicPeerLinks,
 };
 use prudent_mesh::metrics::MeshMetrics;
 use prudent_mesh::quic::PeerEndpoint;
@@ -96,6 +98,167 @@ async fn wait_for_connected_metric(metrics: &MeshMetrics) {
     })
     .await
     .expect("connection metric is published after PeerUp");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_directory_expires_without_disabling_local_discovery() {
+    let directory_peer = build_endpoint([0xB1; 32], [0xB2; 32]);
+    let local_peer = build_endpoint([0xB3; 32], [0xB4; 32]);
+    let connector = build_endpoint([0xB5; 32], [0xB6; 32]);
+    let (stop_tx, _) = broadcast::channel(4);
+    let (listener_tx, _listener_rx) = mpsc::channel(64);
+    let listeners: Vec<_> = [&directory_peer, &local_peer]
+        .into_iter()
+        .map(|listener| {
+            let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+            tokio::spawn(accept_loop(
+                listener.endpoint.clone(),
+                peers.clone(),
+                listener_tx.clone(),
+                listener.metrics.clone(),
+                test_data_plane(&peers),
+                #[cfg(feature = "admission-trust")]
+                None,
+                stop_tx.subscribe(),
+            ))
+        })
+        .collect();
+
+    let clock = FixedClock::new(100);
+    let validity = DecisionValidity::new(clock.decision(), 200).unwrap();
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let (candidate_tx, candidate_rx) = mpsc::channel(8);
+    let (mailbox_tx, mut mailbox_rx) = mpsc::channel(64);
+    let bootstrap = tokio::spawn(bootstrap_loop(
+        connector.endpoint.clone(),
+        BootstrapPeers::with_deadline(
+            vec![BootstrapPeer {
+                thumbprint: directory_peer.thumb,
+                addresses: vec![directory_peer.endpoint.local_addr().unwrap()],
+                comment: None,
+            }],
+            validity,
+        ),
+        Some(candidate_rx),
+        connector.thumb,
+        peers.clone(),
+        mailbox_tx,
+        connector.metrics.clone(),
+        test_data_plane(&peers),
+        #[cfg(feature = "admission-trust")]
+        None,
+        stop_tx.subscribe(),
+    ));
+
+    assert!(matches!(
+        next_event(&mut mailbox_rx).await,
+        TransportEvent::PeerReady { thumb, .. } if thumb == directory_peer.thumb
+    ));
+    clock.set(200);
+    // A directory connection made before expiry can stay up. Removing
+    // it manually makes the original endpoint eligible for a dial again
+    // if the directory were incorrectly treated as a permanent seed.
+    assert!(peers.get(directory_peer.thumb).is_some());
+    peers.unregister(directory_peer.thumb);
+    candidate_tx
+        .send(BootstrapCandidate {
+            thumbprint: local_peer.thumb,
+            address: local_peer.endpoint.local_addr().unwrap(),
+            source: BootstrapSource::Mdns,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_event(&mut mailbox_rx).await,
+        TransportEvent::PeerReady { thumb, .. } if thumb == local_peer.thumb
+    ));
+
+    // The loop handles shutdown after its in-flight sweep joins.
+    stop_tx.send(()).unwrap();
+    timeout(Duration::from_secs(6), bootstrap)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        connector
+            .metrics
+            .production_bootstrap_connect_attempts_total(),
+        2
+    );
+    assert!(peers.get(directory_peer.thumb).is_none());
+    for listener in listeners {
+        timeout(Duration::from_secs(3), listener)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_handshake_finishing_at_expiry_does_not_register() {
+    let listener = build_endpoint([0xBA; 32], [0xBB; 32]);
+    let connector = build_endpoint([0xBC; 32], [0xBD; 32]);
+    let clock = FixedClock::new(100);
+    let peers = Arc::new(QuicPeerLinks::new(TEST_GID));
+    let (stop_tx, stop_rx) = broadcast::channel(4);
+    let (mailbox_tx, mut mailbox_rx) = mpsc::channel(64);
+    let bootstrap = tokio::spawn(bootstrap_loop(
+        connector.endpoint.clone(),
+        BootstrapPeers::with_deadline(
+            vec![BootstrapPeer {
+                thumbprint: listener.thumb,
+                addresses: vec![listener.endpoint.local_addr().unwrap()],
+                comment: None,
+            }],
+            DecisionValidity::new(clock.decision(), 200).unwrap(),
+        ),
+        None,
+        connector.thumb,
+        peers.clone(),
+        mailbox_tx,
+        connector.metrics.clone(),
+        test_data_plane(&peers),
+        #[cfg(feature = "admission-trust")]
+        None,
+        stop_rx,
+    ));
+
+    // Observe the actual dial before advancing time. Withhold the
+    // listener's acceptance so TLS cannot finish before expiry.
+    let incoming = timeout(Duration::from_secs(3), listener.endpoint.quinn().accept())
+        .await
+        .unwrap()
+        .unwrap();
+    clock.set(200);
+    let _listener_handshake = timeout(Duration::from_secs(3), incoming.accept().unwrap())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), async {
+        while connector
+            .metrics
+            .production_bootstrap_connect_failures_total()
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(connector.metrics.quic_handshakes_succeeded_total(), 1);
+    assert!(peers.is_empty());
+    assert!(matches!(
+        mailbox_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    stop_tx.send(()).unwrap();
+    timeout(Duration::from_secs(3), bootstrap)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
