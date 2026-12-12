@@ -134,6 +134,12 @@ regression, including when no status check succeeds. Idle checks run on a
 timer independent of the status source. Cached authority never gains time
 from a refreshed status response. Already-dispatched frames may be in flight.
 
+**Retained native status evidence (ADR-0116).** The poller checks each
+status reference consumed by the verified connection, including its
+member credential, trust links and federation Groups. A successful poll
+that finds any of those references revoked retires the checked current
+connection even if its member credential is still valid.
+
 ### 3.4 Root election and RootAnnouncement
 
 Root election is **lowest-pubkey-thumbprint-wins** within the connected component, with re-election triggered when the current root is unreachable for >30 seconds.

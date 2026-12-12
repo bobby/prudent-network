@@ -110,6 +110,32 @@ fn revoked_addition_and_removal_reject_instead_of_silently_skipping() {
 }
 
 #[test]
+fn established_polling_withdraws_authority_from_a_revoked_delta() {
+    use prudent_admission::agents::{PollerConfig, RevocationPoller};
+
+    for removal in [false, true] {
+        let w = world(removal);
+        let clock = Arc::new(FixedClock::new(NOW));
+        let verified = w.verifier.verify(input(&w, clock.decision())).unwrap();
+        let (poller, _) =
+            RevocationPoller::new(w.source.clone(), PollerConfig::default(), clock.clone());
+        poller.register_verified_member(&verified).unwrap();
+        assert_eq!(poller.tick(clock.decision()).unwrap().members.len(), 1);
+
+        w.publish_status(&w.deltas[0].status_list_ref, 2, Some(11), NOW);
+        let state = poller.tick(clock.decision()).unwrap();
+        assert!(state.members.is_empty());
+        assert!(state
+            .revoked_thumbprints
+            .contains(&verified.claim.subject_pubkey_thumbprint));
+        assert!(
+            verified.check_time().is_ok(),
+            "original authority deadline is still in the future"
+        );
+    }
+}
+
+#[test]
 fn missing_delta_bucket_is_a_discriminated_failure() {
     let w = world(false);
     w.raw.remove(DELTA_URL);

@@ -915,7 +915,7 @@ async fn session_authority_end(scenario: AuthorityEnd) {
     })
     .await
     .expect("the connection must be active under the configured source condition");
-    let deadline = admitted.lock().unwrap()[&client.thumb].valid_until;
+    let deadline = admitted.lock().unwrap()[&client.thumb].valid_until();
     clock.set(deadline - 1);
 
     let mut packet = vec![0; 41];
