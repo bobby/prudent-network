@@ -819,7 +819,15 @@ DisasterAuthorization = {
 }
 ```
 
-Each officer signature is over `SHA-256(canonical(DisasterAuthorization without officer_signatures and site_root_sig))`. Officer identifiers and Ed25519 public keys are listed in the Site's `DisasterOfficerSet` service entry (§9).
+Officers sign `b"prudent-disaster-officer-v1\0" ‖ u64_be(len(payload)) ‖ payload`.
+Their canonical dCBOR payload excludes both signature fields. The Site root
+countersigns using `b"prudent-disaster-site-root-v1\0" ‖ u64_be(len(payload)) ‖ payload`.
+Its canonical payload includes the officer signatures and excludes
+`site_root_sig`. Verification requires the inline Site root countersignature
+and the officer quorum. The two signature roles sign their tagged bytes
+directly, as specified by [ADR-0143](decisions/ADR-0143-disaster-signing-inputs.md).
+Officer identifiers and Ed25519 public keys are listed in the Site's
+`DisasterOfficerSet` service entry (§9).
 
 **Local append-only log structure:**
 

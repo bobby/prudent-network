@@ -108,8 +108,8 @@ to the verified challenge, expected Site key and selected scope. Bind each raw
 officer authorization to the full deployment, round and intended subject.
 Bind AEM control to its authenticated peer and network before accepting
 state. #79 tracks the inventory and conformance of raw signing inputs,
-including the PinSketch failure and disaster helpers that still pass digest
-inputs. An adapter consuming a credential or an MLS/application signing
+including the remaining digest-based inputs. ADR-0143 specifies the literal
+inputs for the two disaster authorization roles. An adapter consuming a credential or an MLS/application signing
 operation must have a separate expected context. Check certificate,
 allowlist, group or service mappings in the selected production consumer. A
 passing Prudent signature test cannot establish an adapter's behavior.

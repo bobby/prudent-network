@@ -149,11 +149,11 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         // officer quorum alone is not a substitute (officers are
         // resolved out-of-band; the inline Site root sig binds the
         // issuer Site directly).
-        let digest = authorization.site_root_signing_input();
+        let signing_input = authorization.site_root_signing_input();
         let hybrid = prudent_core::crypto::hybrid::sign_hybrid_44(
             &self.site_secrets.ed25519,
             &self.site_secrets.mldsa,
-            &digest,
+            &signing_input,
         );
         authorization.site_root_sig = Some(hybrid);
 

@@ -1,11 +1,8 @@
 //! Disaster Mode wire types + verification primitives (`ADMISSION.md §8`).
 //!
-//! When a Site's Rekor mirror is unreachable for >72 hours, the Site
-//! declares Disaster Mode and issues credentials locally under an
-//! officer quorum (N-of-M Ed25519 co-signatures) for up to 30 days.
-//! Each issuance is appended to a hash-chained local log; the log is
-//! retroactively submitted to Rekor as a single
-//! `urn:admission:disaster_batch:v1` entry once connectivity recovers.
+//! The local issuance path records authorization in a hash-chained log. On
+//! recovery a Site can submit a private commitment to the signed batch. Site
+//! activation and bounded outage policy are specified separately in ADR-0141.
 //!
 //! # Module layout
 //!
@@ -28,15 +25,10 @@
 //!
 //! # Cryptographic disciplines
 //!
-//! - Officer signatures: raw Ed25519 over
-//!   `SHA-256(canonical_cbor(authorization without officer_signatures
-//!    and site_root_sig))`. Domain separation is provided by the
-//!   `"type": "disaster_authorization"` discriminator inside the
-//!   canonical encoding (same posture as
-//!   [`crate::credentials::OfflineCredentialOffer`]; see ADR-0021 §4).
-//! - Site root sigs on authorizations: hybrid Ed25519 + ML-DSA-44
-//!   ([`crate::codec::cose::HybridEnvelope44`]). 30-day validity
-//!   warrants hybrid per `PROTOCOLS §3.1`.
+//! - Officer signatures use Ed25519 over the role-tagged canonical bytes
+//!   from [authorization::officer_signing_input] (ADR-0143).
+//! - The inline Site countersignature uses Ed25519 and ML-DSA-44 over its own
+//!   [authorization::DisasterAuthorization::site_root_signing_input] (ADR-0143).
 //! - Site root sigs on log entries: Ed25519 only
 //!   ([`crate::codec::cose_sign1::Ed25519Envelope`]). Log entries are
 //!   short-validity operational records; the retroactive batch
@@ -80,7 +72,7 @@ pub mod quorum;
 
 pub use authorization::{
     officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
-    DISASTER_AUTH_DOMAIN_TAG,
+    DISASTER_OFFICER_DOMAIN_TAG, DISASTER_SITE_ROOT_DOMAIN_TAG,
 };
 pub use batch::{DisasterBatch, DisasterLogRecord};
 pub use chain::verify_log_chain;

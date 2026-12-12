@@ -1,32 +1,14 @@
-; DisasterAuthorization — ADMISSION.md §8.4.
-; Phase 1B.4 landing per ADR-0021, with the 1B.5 follow-up adding
-; the inline `site_root_sig` field (review C-1) and the explicit
-; domain tag on the officer signing input (review H-3).
+; DisasterAuthorization — ADMISSION.md §8.4 and ADR-0143.
 ;
-; N-of-M officer-co-signed authorisation to issue a member credential
-; locally during Disaster Mode. Each officer signs
-;   SHA-256(DISASTER_AUTH_DOMAIN_TAG || len_be(canonical) ||
-;           canonical(disaster_authorization_claim without
-;                     officer_signatures AND site_root_sig))
-; per ADMISSION.md §8.4 line 429. The Site root countersigns the
-; same authorization, either:
-;   (a) inline via the `site_root_sig` field (a HybridSignature44
-;       over SHA-256(DISASTER_AUTH_DOMAIN_TAG || len_be(payload) ||
-;       canonical(auth without `site_root_sig`)) — the
-;       officer_signatures ARE included), or
-;   (b) by wrapping the whole canonical encoding (including the
-;       optional `site_root_sig` if set) in a COSE_Sign hybrid
-;       envelope.
-; A verifier MUST validate at least one of (a) / (b).
-;
-; Domain separation: the explicit DISASTER_AUTH_DOMAIN_TAG prefix
-; (`b"prudent-disaster-auth-v1\0"`) plus the 4-byte big-endian length
-; prefix make the signing input structurally distinct from any other
-; Prudent artifact signed under the same officer or Site root key,
-; per the project's crypto-design discipline (CLAUDE.md "Crypto +
-; state-machine design discipline"). The "type":
-; "disaster_authorization" discriminator inside the CBOR remains as a
-; secondary defense.
+; N-of-M officer-co-signed authorization to issue a member credential
+; locally during Disaster Mode. Officer signing bytes are:
+;   b"prudent-disaster-officer-v1\0" || u64_be(len(payload)) || payload
+; Payload is canonical dCBOR without officer_signatures or site_root_sig.
+; The Site root then signs:
+;   b"prudent-disaster-site-root-v1\0" || u64_be(len(payload)) || payload
+; Its payload includes officer_signatures and excludes site_root_sig.
+; Each signer signs the complete tagged bytes directly. The authorization
+; used by the verifier must carry the inline Site root countersignature.
 ;
 ; L7 caps (enforced at decode):
 ;   officer_signatures list: ≤ 64 entries (MAX_OFFICERS_PER_AUTH)
@@ -81,8 +63,5 @@ disaster_authorization_claim = {
   "site_did":           did_uri,
   "round_id":           bstr .size 8,
   "officer_signatures": [* officer_signature],
-  ? "site_root_sig":    site_root_hybrid_sig   ; optional inline
-                                              ; countersignature
-                                              ; per ADMISSION.md §8.4
-                                              ; line 429
+  ? "site_root_sig":    site_root_hybrid_sig   ; required for verification
 }

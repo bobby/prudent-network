@@ -206,6 +206,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_retired_officer_signature_input() {
+        let (set, mut auth, _) = build(NOW_MS - 1000, NOW_MS + 1_000_000);
+        let (_, alice) = derive_keyset_from_seed([0x01; 32]);
+        let old_digest = crate::codec::domain_separated_digest(
+            b"prudent-disaster-auth-v1\0",
+            &auth.officer_signing_payload(),
+        );
+        auth.officer_signatures[0].ed25519_sig = sign_ed25519(&alice.ed25519, &old_digest);
+
+        assert!(matches!(
+            verify_officer_quorum(&auth, &set, NOW_MS),
+            Err(DisasterError::OfficerSignatureFailed { officer_id }) if officer_id == "alice"
+        ));
+    }
+
+    #[test]
     fn rejects_below_threshold() {
         let (set, mut auth, _) = build(NOW_MS - 1000, NOW_MS + 1_000_000);
         // Drop bob → only alice signs (1 < 2).
