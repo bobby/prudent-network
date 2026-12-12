@@ -495,3 +495,18 @@ This exercises stock online status and restart behavior with a pinned local
 model checkpoint. Live checkpoint growth, extended expiry, hardware and
 field-source operations have separate acceptance tests.
 [HTTPS catalogue decision](../../decisions/ADR-0126-https-status-catalogue-refresh.md)
+
+Add `--checkpoint-check` to the native command to include a tiled HTTPS
+checkpoint advance. This also enables the HTTPS status exercise. The model
+log starts with the three member receipts and appends a fourth synthetic
+entry. The stock `refresh-checkpoint-history` command checks the signed head
+and obtains the four-entry C2SP partial tile over TLS.
+
+The test first withholds that tile and checks that the growth fails and
+the old floor remains. It then makes the tile available, verifies that all
+three histories advance, and checks that rereading either unchanged head
+preserves its original observation time. After restart, the retained
+member still uses its original receipt from the earlier, consistent head.
+This test uses the normal operator command against an isolated model.
+Scheduled refresh, production Rekor operation and a real deployment's log
+governance remain separate checks.

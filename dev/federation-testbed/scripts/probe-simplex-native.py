@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from https_status_lab import StatusSource
+from https_status_lab import CHECKPOINT_PREFIX, TILE_PATH, StatusSource
 from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab as simplex
 
@@ -170,7 +170,50 @@ def check_partition(nodes, endpoints, clients, daemons):
     }
 
 
-def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check, https):
+def check_checkpoint_growth(source, daemon, slots, start_ms):
+    env = os.environ | {"SSL_CERT_FILE": str(source.ca)}
+
+    def refresh(slot):
+        return subprocess.run(
+            (daemon, "refresh-checkpoint-history", "--config", slot / "mesh.toml",
+             "--log-url", CHECKPOINT_PREFIX),
+            env=env, check=False, capture_output=True, text=True, timeout=20,
+        )
+
+    def accepted(slot):
+        result = refresh(slot)
+        simplex.require(result.returncode == 0, f"checkpoint refresh failed: {result.stderr.strip()}")
+        return result.stdout.strip()
+
+    original = f"checkpoint tree size 3 first observed at {start_ms // 1000}"
+    for slot in slots.values():
+        simplex.require(accepted(slot) == original, "reading the same head changed its observation")
+    source.set_tile_available(False)
+    source.serve_grown_checkpoint(True)
+    previous = source.count_responses(503, TILE_PATH)
+    rejected = refresh(slots[1])
+    simplex.require(rejected.returncode != 0 and source.count_responses(503, TILE_PATH) == previous + 1,
+                    "the stock refresh accepted growth without the required tile")
+    source.serve_grown_checkpoint(False)
+    simplex.require(accepted(slots[1]) == original, "unavailable tile advanced the retained checkpoint")
+
+    source.set_tile_available(True)
+    source.serve_grown_checkpoint(True)
+    for slot in slots.values():
+        grown = accepted(slot)
+        simplex.require(grown.startswith("checkpoint tree size 4 first observed at "),
+                        "the consistent grown checkpoint was not retained")
+        simplex.require(accepted(slot) == grown, "an unchanged HTTPS checkpoint renewed its authority")
+    return {
+        "missing_tile": "growth_rejected_with_original_floor_retained",
+        "consistent_growth": "accepted_at_all_receivers",
+        "unchanged_head": "original_observation_preserved",
+        "initial_tree_size": 3,
+        "retained_tree_size": 4,
+    }
+
+
+def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check, https, checkpoint_check):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
     slots, identities = provision(directory, daemon, authority, start_ms, gateways, https)
@@ -235,6 +278,7 @@ table inet prudent_lab {{
         size = simplex.verify_transfer(directory, alice, bob, "Bob")
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
+        checkpoint = check_checkpoint_growth(source, daemon, slots, start_ms) if checkpoint_check else None
 
         if source is not None:
             already_failed = source.count_responses(503)
@@ -293,6 +337,9 @@ table inet prudent_lab {{
         report["group"] = group
     if partition is not None:
         report["partition"] = partition
+    if checkpoint is not None:
+        checkpoint["older_member_receipts_after_restart"] = "retained_member_admitted"
+        report["checkpoint"] = checkpoint
     if https:
         report["status_source"] = {
             "cold_start_with_unavailable_source": "denied",
@@ -314,8 +361,11 @@ def main():
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--partition-check", action="store_true")
     parser.add_argument("--https-status", action="store_true")
+    parser.add_argument("--checkpoint-check", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.checkpoint_check:
+        args.https_status = True
     if args.partition_check and not args.behind_gateways:
         parser.error("--partition-check requires --behind-gateways")
     if args.parent_namespaces is None:
@@ -335,6 +385,8 @@ def main():
             command += ("--partition-check",)
         if args.https_status:
             command += ("--https-status",)
+        if args.checkpoint_check:
+            command += ("--checkpoint-check",)
         os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
@@ -347,7 +399,7 @@ def main():
         try:
             result = conduct(directory, args.daemon, args.authority,
                              simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check,
-                             args.partition_check, args.https_status)
+                             args.partition_check, args.https_status, args.checkpoint_check)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)
