@@ -1,7 +1,7 @@
 ; prudent-l2 boot-nonce announcement per PROTOCOLS.md §9.6 — ADR-0084 §3.
-; Control tag 0x03. Wrapped in HybridEnvelope44 (dual-verify, L4);
-; signing input is
-; SHA-256(b"prudent-l2-boot-nonce-v1\0" ‖ u32_be(len) ‖ payload).
+; Control tag 0x03. The HybridEnvelope44 uses COSE purpose l2-boot-nonce.
+; Its external binding is the configured 16-byte L2 group ID
+; (PROTOCOLS §9.7 / ADR-0138).
 ;
 ; Per-sender group traffic keys are KDF(DEK_epoch, src_mac ‖ boot_nonce);
 ; the 8-byte nonce is fresh per boot so N senders never share a nonce

@@ -16,7 +16,8 @@
 ; Every body IS canonical CBOR: a hybrid-signed COSE_Sign envelope
 ; (HybridEnvelope44, dual-verify per L4 — epochs persist past the 24 h
 ; COSE_Sign1 ceiling) whose payload is one of the four executable
-; contracts in this directory:
+; contracts in this directory. The signature binding is the configured
+; 16-byte L2 group ID (PROTOCOLS §9.7 / ADR-0138):
 ;
 ;   tag 0x01 -> pairwise-init.cddl        (l2_pairwise_init)
 ;   tag 0x02 -> pairwise-resp.cddl        (l2_pairwise_resp)

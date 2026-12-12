@@ -25,6 +25,7 @@ use prudent_core::l2::{
     BootNonceAnnouncement, GroupEpochEnvelope, MacAddr, PairwiseInit, PairwiseResp,
 };
 
+const FIXTURE_GROUP: [u8; 16] = [0x4C; 16];
 const T0: u64 = 1_700_000_000_000;
 
 /// Initiator identities (also the epoch-envelope recipients).
@@ -91,7 +92,7 @@ fn write_positive_pairwise_inits(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2PairwiseInit,
+            PairwiseInit::signing_context(&FIXTURE_GROUP),
             &init_sks.ed25519,
             &init_sks.mldsa,
         )
@@ -135,7 +136,7 @@ fn write_positive_pairwise_resps(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            PairwiseResp::signing_context(&FIXTURE_GROUP),
             &resp_sks.ed25519,
             &resp_sks.mldsa,
         )
@@ -159,7 +160,7 @@ fn write_positive_boot_nonces(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2BootNonce,
+            BootNonceAnnouncement::signing_context(&FIXTURE_GROUP),
             &sks.ed25519,
             &sks.mldsa,
         )
@@ -200,7 +201,7 @@ fn write_positive_group_epoch_envelopes(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            GroupEpochEnvelope::signing_context(&FIXTURE_GROUP),
             &dist_sks.ed25519,
             &dist_sks.mldsa,
         )
@@ -240,7 +241,7 @@ fn write_negative_vectors(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2PairwiseInit,
+            PairwiseInit::signing_context(&FIXTURE_GROUP),
             &sks.ed25519,
             &sks.mldsa,
         )
@@ -282,7 +283,7 @@ fn write_negative_vectors(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            GroupEpochEnvelope::signing_context(&FIXTURE_GROUP),
             &dist_sks.ed25519,
             &dist_sks.mldsa,
         )
@@ -317,7 +318,7 @@ fn write_negative_vectors(dir: &Path) {
 
         let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
             payload.to_vec(),
-            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            PairwiseResp::signing_context(&FIXTURE_GROUP),
             &sks.ed25519,
             &sks.mldsa,
         )

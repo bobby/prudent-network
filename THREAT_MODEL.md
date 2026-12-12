@@ -193,6 +193,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Tree-coordinate poisoning | PeerAdvertisement hybrid-signed; receivers validate against the peer's pinned thumbprint | MESH_ROUTING §3.3 |
 | RootAnnouncement replay | The actor verifies the configured network ID in COSE external AAD and enforces per-root sequence and freshness. | MESH_ROUTING §3.4, ADR-0137 |
 | PeerAdvertisement moved between networks | The actor verifies the COSE binding against its configured network ID before updating the peer table. | MESH_ROUTING §3.3, ADR-0137 |
+| L2 control moved between groups | The receiver verifies each control envelope against its COSE purpose and the configured group ID before any control-state update. | PROTOCOLS §9.7, ADR-0138 |
 | Re-election storm | Hysteresis: 60s suppression after a re-election; >10 re-elections/hour triggers operator alert (L11) | MESH_ROUTING §6.4 |
 
 ### 4.6 Transport (QUIC + TLS 1.3 hybrid)

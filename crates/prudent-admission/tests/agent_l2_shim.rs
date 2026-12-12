@@ -53,7 +53,7 @@ fn state(members: Vec<MemberView>, now_ms: u64, gen: u64) -> AgentState {
 }
 
 /// The distributor's emitted epoch envelope decodes, verifies under its
-/// hybrid identity (L25 digest), and the recipient recovers the DEK
+/// hybrid identity and configured group, and the recipient recovers the DEK
 /// through the KEM-then-DEM open path.
 #[test]
 fn distributor_envelope_verifies_and_recipient_opens_dek() {
@@ -73,13 +73,13 @@ fn distributor_envelope_verifies_and_recipient_opens_dek() {
     let (recipient, bytes) = &out.envelopes[0];
     assert_eq!(*recipient, recip_ks.thumbprint());
 
-    // Decode envelope, verify hybrid signature over the L25 digest
+    // Decode envelope, verify hybrid signature in the group context
     // against the DISTRIBUTOR's identity.
     let env = HybridEnvelope44::decode(bytes).expect("decode env");
 
     (env)
         .verify(
-            prudent_core::codec::CosePurpose::L2GroupEpoch,
+            GroupEpochEnvelope::signing_context(agent.group_id()),
             &dist_ks.ed25519,
             &dist_ks.mldsa,
         )
@@ -121,7 +121,7 @@ fn boot_nonce_announcement_verifies() {
 
     (env)
         .verify(
-            prudent_core::codec::CosePurpose::L2BootNonce,
+            BootNonceAnnouncement::signing_context(agent.group_id()),
             &dist_ks.ed25519,
             &dist_ks.mldsa,
         )

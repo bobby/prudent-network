@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use dcbor::{Map, CBOR};
 
 use super::{extract_bytes_boxed, extract_epoch, L2WireError};
-use crate::codec::cose::HybridEnvelope44;
+use crate::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
 use crate::credentials::{
     extract_bytes, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, open_map_with_limit, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -75,13 +75,18 @@ pub struct GroupEpochEnvelope {
 }
 
 impl GroupEpochEnvelope {
+    /// Select this control artifact's COSE purpose and configured L2 group.
+    pub const fn signing_context(group_id: &[u8; 16]) -> CoseContext<'_> {
+        CoseContext::for_l2_group(CosePurpose::L2GroupEpoch, group_id)
+    }
+
     /// Canonical dCBOR payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()
     }
 
-    /// Wrap a signature produced by the COSE signer with `CosePurpose::L2GroupEpoch`.
+    /// Wrap a signature produced with this type's configured-group signing context.
     /// This structural helper does not sign or verify; prefer the envelope signing API.
     pub fn encode_to_envelope(&self, signature: HybridSignature44) -> HybridEnvelope44 {
         HybridEnvelope44 {
@@ -91,7 +96,7 @@ impl GroupEpochEnvelope {
     }
 
     /// Decode the typed payload only. Separately verify the envelope with
-    /// `CosePurpose::L2GroupEpoch` and the expected signer before authorizing.
+    /// the configured group signing context and the expected signer before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }

@@ -8,12 +8,14 @@
 
 use prudent_conformance::{harness::assert_bytes_eq, load_vector};
 use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44};
-use prudent_core::codec::CosePurpose;
+use prudent_core::codec::CoseContext;
 use prudent_core::credentials::CredentialError;
 use prudent_core::identity::derive_keyset_from_seed;
 use prudent_core::l2::{
     BootNonceAnnouncement, GroupEpochEnvelope, L2WireError, PairwiseInit, PairwiseResp,
 };
+
+const FIXTURE_GROUP: [u8; 16] = [0x4C; 16];
 
 const PAIRWISE_INIT_VECTORS: &[(&str, [u8; 32])] = &[
     ("l2/positive/pairwise-init-001.cbor", [0xD0; 32]),
@@ -42,12 +44,12 @@ const GROUP_EPOCH_VECTORS: &[(&str, [u8; 32])] = &[
 ];
 
 /// Decode envelope + verify the hybrid signature against the signer
-/// seed's keyset over the L25-domain-separated digest; return the
+/// seed's keyset with the expected group and purpose. Return the
 /// envelope for payload-level assertions.
 fn decode_and_verify(
     vector: &str,
     signer_seed: [u8; 32],
-    purpose: CosePurpose,
+    context: CoseContext<'_>,
 ) -> HybridEnvelope44 {
     let bytes = load_vector(vector).expect("vector load");
     let env = HybridEnvelope44::decode(&bytes).expect("decode envelope");
@@ -58,7 +60,7 @@ fn decode_and_verify(
 
     // L25: recompute the signing input from the payload and dual-verify.
     let (ks, _) = derive_keyset_from_seed(signer_seed);
-    env.verify(purpose, &ks.ed25519, &ks.mldsa)
+    env.verify(context, &ks.ed25519, &ks.mldsa)
         .unwrap_or_else(|e| panic!("hybrid verify failed for {vector}: {e}"));
     env
 }
@@ -66,7 +68,7 @@ fn decode_and_verify(
 #[test]
 fn positive_pairwise_init_round_trips_and_verifies() {
     for (vector, seed) in PAIRWISE_INIT_VECTORS {
-        let env = decode_and_verify(vector, *seed, CosePurpose::L2PairwiseInit);
+        let env = decode_and_verify(vector, *seed, PairwiseInit::signing_context(&FIXTURE_GROUP));
         let msg = PairwiseInit::decode_from_envelope(&env).expect("decode payload");
         // The payload re-encodes byte-identically (L5, payload layer).
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
@@ -79,7 +81,7 @@ fn positive_pairwise_init_round_trips_and_verifies() {
 #[test]
 fn positive_pairwise_resp_round_trips_and_verifies() {
     for (vector, seed) in PAIRWISE_RESP_VECTORS {
-        let env = decode_and_verify(vector, *seed, CosePurpose::L2PairwiseResponse);
+        let env = decode_and_verify(vector, *seed, PairwiseResp::signing_context(&FIXTURE_GROUP));
         let msg = PairwiseResp::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
     }
@@ -88,7 +90,11 @@ fn positive_pairwise_resp_round_trips_and_verifies() {
 #[test]
 fn positive_boot_nonce_round_trips_and_verifies() {
     for (vector, seed) in BOOT_NONCE_VECTORS {
-        let env = decode_and_verify(vector, *seed, CosePurpose::L2BootNonce);
+        let env = decode_and_verify(
+            vector,
+            *seed,
+            BootNonceAnnouncement::signing_context(&FIXTURE_GROUP),
+        );
         let msg = BootNonceAnnouncement::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
         let (ks, _) = derive_keyset_from_seed(*seed);
@@ -99,7 +105,11 @@ fn positive_boot_nonce_round_trips_and_verifies() {
 #[test]
 fn positive_group_epoch_round_trips_and_verifies() {
     for (i, (vector, seed)) in GROUP_EPOCH_VECTORS.iter().enumerate() {
-        let env = decode_and_verify(vector, *seed, CosePurpose::L2GroupEpoch);
+        let env = decode_and_verify(
+            vector,
+            *seed,
+            GroupEpochEnvelope::signing_context(&FIXTURE_GROUP),
+        );
         let msg = GroupEpochEnvelope::decode_from_envelope(&env).expect("decode payload");
         assert_bytes_eq(&msg.encode_payload(), &env.payload, vector);
         let (ks, _) = derive_keyset_from_seed(*seed);
@@ -142,14 +152,18 @@ fn negative_cross_tag_replay_fails_verification() {
 
     let (ks, _) = derive_keyset_from_seed([0xD0; 32]);
     assert!(
-        env.verify(CosePurpose::L2PairwiseInit, &ks.ed25519, &ks.mldsa)
-            .is_err(),
+        env.verify(
+            PairwiseInit::signing_context(&FIXTURE_GROUP),
+            &ks.ed25519,
+            &ks.mldsa
+        )
+        .is_err(),
         "signature made under the resp tag must NOT verify as an init"
     );
 
     (env)
         .verify(
-            prudent_core::codec::CosePurpose::L2PairwiseResponse,
+            PairwiseResp::signing_context(&FIXTURE_GROUP),
             &ks.ed25519,
             &ks.mldsa,
         )

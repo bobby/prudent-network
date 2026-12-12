@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use dcbor::{Map, CBOR};
 
 use super::{extract_bytes_boxed, extract_mac, L2WireError, MacAddr};
-use crate::codec::cose::HybridEnvelope44;
+use crate::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
 use crate::credentials::{
     extract_bytes16, extract_bytes32, extract_protocol_version, extract_string_capped, extract_u64,
     insert_bytes, open_map_with_limit, MAX_TYPE_DISCRIMINATOR_LEN,
@@ -57,6 +57,11 @@ pub struct PairwiseInit {
 }
 
 impl PairwiseInit {
+    /// Select this control artifact's COSE purpose and configured L2 group.
+    pub const fn signing_context(group_id: &[u8; 16]) -> CoseContext<'_> {
+        CoseContext::for_l2_group(CosePurpose::L2PairwiseInit, group_id)
+    }
+
     /// Canonical payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
@@ -72,7 +77,7 @@ impl PairwiseInit {
     }
 
     /// Decode the typed payload only; verify with the operation-selected
-    /// `CosePurpose::L2PairwiseInit` or `L2PairwiseResponse` before authorizing.
+    /// this type's configured-group signing context before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }
@@ -142,6 +147,11 @@ pub struct PairwiseResp {
 }
 
 impl PairwiseResp {
+    /// Select this control artifact's COSE purpose and configured L2 group.
+    pub const fn signing_context(group_id: &[u8; 16]) -> CoseContext<'_> {
+        CoseContext::for_l2_group(CosePurpose::L2PairwiseResponse, group_id)
+    }
+
     /// Canonical payload authenticated by the RFC COSE signing structure.
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
@@ -157,7 +167,7 @@ impl PairwiseResp {
     }
 
     /// Decode the typed payload only; verify with the operation-selected
-    /// `CosePurpose::L2PairwiseInit` or `L2PairwiseResponse` before authorizing.
+    /// this type's configured-group signing context before authorizing.
     pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, L2WireError> {
         Self::decode_payload(&env.payload)
     }

@@ -124,13 +124,12 @@ supplied from the verifier's expected context. Status mutations bind the
 expected issuer DID (Admission §3.5). Public bootstrap directories bind the
 configured Site DID in their directory context (ADR-0136). Root announcements
 and peer advertisements bind the exact five bytes of the configured network
-GID (ADR-0137). Other operations may use an empty binding. The authenticated purpose is mandatory. Consumers
-must validate signed issuer, audience, network, and peer fields wherever the
-artifact defines them. An empty binding does not add
-network isolation to artifacts that omit such fields, including some L2
-controls. The scoped-identity and cross-network replay review in
-#62/#79 must disposition those cases before sensitive deployment; this COSE
-repair does not establish that broader property. A verifier MUST NOT select its
+GID (ADR-0137). L2 control frames bind the configured 16-byte group ID
+(ADR-0138). Other operations may use an empty binding. The authenticated
+purpose is mandatory. Consumers must validate signed issuer, audience,
+network, and peer fields wherever the artifact defines them. Artifacts
+without a checked network field or binding require a separate scoping
+decision before the pilot (#62/#79). A verifier MUST NOT select its
 expected purpose or binding solely from untrusted envelope content. This is the
 maintainer-approved COSE-only L25 amendment (ADR-0087); raw non-COSE signatures
 retain their literal tag-and-length-prefix rule.
@@ -444,12 +443,12 @@ Control-frame payload (under ethertype `0x88B6`) is a one-byte tag ‖ body,
 ADR-0048 style (`spec/cddl/l2/control-frame.cddl`). Every body is a
 canonical dCBOR map wrapped in a hybrid-signed `HybridEnvelope44`.
 
-| Tag | Body | CDDL | Domain tag (§9.7) |
+| Tag | Body | CDDL | COSE purpose (§9.7) |
 |-----|------|------|-------------------|
-| `0x01` | `l2_pairwise_init` | `pairwise-init.cddl` | `prudent-l2-pairwise-init-v1` |
-| `0x02` | `l2_pairwise_resp` | `pairwise-resp.cddl` | `prudent-l2-pairwise-resp-v1` |
-| `0x03` | `l2_boot_nonce` | `boot-nonce.cddl` | `prudent-l2-boot-nonce-v1` |
-| `0x04` | `l2_group_epoch` | `group-epoch-envelope.cddl` | `prudent-l2-group-epoch-v1` |
+| `0x01` | `l2_pairwise_init` | `pairwise-init.cddl` | `l2-pairwise-init` |
+| `0x02` | `l2_pairwise_resp` | `pairwise-resp.cddl` | `l2-pairwise-response` |
+| `0x03` | `l2_boot_nonce` | `boot-nonce.cddl` | `l2-boot-nonce` |
+| `0x04` | `l2_group_epoch` | `group-epoch-envelope.cddl` | `l2-group-epoch` |
 
 Unknown tags are counted drops. Every body map carries `"v": 1` as its
 first key per the project CBOR conventions.
@@ -486,18 +485,13 @@ first key per the project CBOR conventions.
   threshold 2⁴⁸ frames. Revocation tears the SA down immediately — no
   grace for unicast.
 
-### 9.7 Domain-separation tags and HKDF info strings
+### 9.7 Control authentication and HKDF info strings
 
-Signing-input tags (all NUL-terminated, used via
-`domain_separated_digest` = SHA-256(tag ‖ u32_be(len) ‖ payload); pinned in
-the project-wide L25 table in `prudent_core::codec::domain_separated`):
-
-| Tag | Artifact |
-|-----|----------|
-| `prudent-l2-pairwise-init-v1\0` | `l2_pairwise_init` |
-| `prudent-l2-pairwise-resp-v1\0` | `l2_pairwise_resp` |
-| `prudent-l2-boot-nonce-v1\0` | `l2_boot_nonce` |
-| `prudent-l2-group-epoch-v1\0` | `l2_group_epoch` |
+The four control artifacts use the COSE purposes in §9.5 and the RFC
+COSE signature structures in §3.1. For each artifact the external
+binding is exactly the sixteen bytes of the locally configured L2 group
+ID (ADR-0138). Both peers and the distributor use the same ID for a
+group. Configure different IDs for independent groups.
 
 HKDF-SHA-256 info strings (each Expand yields 36 bytes =
 `key(32) ‖ nonce_salt(4)` per §9.4; all distinct from the MeshCore agent's
