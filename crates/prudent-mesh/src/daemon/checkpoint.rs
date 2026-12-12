@@ -48,6 +48,17 @@ pub(super) fn check_log(
     Ok(())
 }
 
+/// Open the configured history and bind a C2SP HTTPS source to its pin.
+#[cfg(all(unix, not(madsim)))]
+pub fn tile_source(
+    config: &CheckpointHistoryConfig,
+    log_url: &str,
+) -> Result<prudent_admission::transparency::CheckpointTileSource, DaemonError> {
+    let history = std::sync::Arc::new(open(config)?);
+    prudent_admission::transparency::CheckpointTileSource::new(log_url, config.pin()?, history)
+        .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))
+}
+
 pub(super) fn open(config: &CheckpointHistoryConfig) -> Result<CheckpointHistory, DaemonError> {
     CheckpointHistory::open_existing(&config.path, config.pin()?)
         .map_err(|source| store_error(config, source))

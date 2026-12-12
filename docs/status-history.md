@@ -79,12 +79,24 @@ prudent-meshd advance-checkpoint-history --config /etc/prudent/mesh.toml \
   --note /path/to/new-signed-checkpoint --proof /path/to/proof.bin
 ```
 
+For a tiled log, the command can fetch the signed checkpoint and
+reconstruct the consistency proof directly from the C2SP HTTPS prefix:
+
+```bash
+prudent-meshd refresh-checkpoint-history --config /etc/prudent/mesh.toml \
+  --log-url https://logs.example/site/
+```
+
+The refresh requests depend on tree sizes. They carry no member
+credential or entry index. The log may observe who refreshes the floor
+and when.
+
 The daemon observes committed database advances without a restart. New
 admissions require receipts against the current checkpoint. Coordinate
 advancement with provisioning matching local logged credential bundles
 and restarting the presenting daemons. The original checkpoint deadline
 still applies to established authority. The same signed root keeps its
-original deadline after re-ingestion. Online checkpoint refresh and
+original deadline after re-ingestion. Scheduled refresh with synchronized
 receipt recovery, trusted time, and cross-Site rollout remain open.
 
 ## Operation and failure handling
