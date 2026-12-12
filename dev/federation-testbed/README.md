@@ -128,8 +128,14 @@ publisher or deployment. The signature authenticates the inventory snapshot.
 Receiver restart, actual traffic denial, fleet acknowledgements, and key
 rotation retain their own evidence requirements. [ADR-0151](../../decisions/ADR-0151-authenticated-nebula-withdrawals.md)
 
-The opt-in integration test runs signing, verification, reload and effective
-traffic denial against the pinned Linux Nebula fixture from the earlier probe.
+The opt-in integration test publishes one signed artifact on a synthetic HTTP
+server inside isolated network namespaces. Both pinned Linux receivers fetch
+the same bytes. One receiver deliberately fetches late and must continue to
+accept traffic until it receives its update. The test records each expected
+receiver's acknowledgement and observed denial times, checks both rejected
+certificates after receiver restart, and verifies a retained client's traffic
+at both receivers. The lab publisher serves synthetic artifacts only. Fleet
+transport, receiver inventory, and mobile enforcement remain deployment gates.
 
 ```sh
 PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
