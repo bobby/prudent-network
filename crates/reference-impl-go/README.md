@@ -56,3 +56,10 @@ COSE envelopes. Rust verifies and reproduces those same bytes. Coverage includes
 context binding, strict payload encoding, both signature legs, and ordered
 fingerprints. This witness says nothing about deployment-time delivery or
 receiver acknowledgements. [Witness corpus](../../spec/vectors/nebula-withdrawals/README.md)
+
+The admission carrier codec checks the versioned peer presentation, decision
+and signed bootstrap formats from ADR-0097. It reproduces all four positive
+carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
+decoder checks the nested COSE and detached receipt shapes. Full verification
+still requires the signer, expected network and authenticated log checkpoint.
+[Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
