@@ -472,3 +472,26 @@ daemon, relay and clients keep running throughout this phase. The trial uses
 one virtual gateway link and pre-provisioned peers. Longer partitions,
 stable-root reconvergence, and local service at both physical sites need
 their own evidence.
+
+### HTTPS status outages and receiver restart
+
+Add `--https-status` to the native command. This starts a local TLS publisher
+on an additional isolated underlay node and sets `status_source = "https"`
+on the stock daemons. The test uses OpenSSL to create a throwaway CA and
+server certificate. The CA bundle is local to each test daemon process.
+The configured snapshot supplies the expected issuer, canonical URL, and
+bucket identity. The publisher serves a separate issuer-signed status object.
+
+The lab starts with the source returning HTTP 503 and requires cold peers
+to deny relay access. It restores HTTPS, establishes the contacts, makes
+the source unavailable again while current signed status is retained, then
+checks bidirectional chat. Next it publishes the signed withdrawal via HTTPS
+while preserving the original catalogue on disk. Both fresh-access denial and
+retained-client messaging must still hold after restarting the daemons with
+the source unavailable. The previously retained status remains within its
+signed validity during the trial.
+
+This exercises stock online status and restart behavior with a pinned local
+model checkpoint. Live checkpoint growth, extended expiry, hardware and
+field-source operations have separate acceptance tests.
+[HTTPS catalogue decision](../../decisions/ADR-0126-https-status-catalogue-refresh.md)

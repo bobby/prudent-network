@@ -23,6 +23,7 @@ use prudent_core::{
 use prudent_mesh::trust::SiteRootPubkey;
 
 const BUCKET_URL: &str = "https://native-fixture.example/status/0.cbor";
+const HTTPS_BUCKET_URL: &str = "https://192.0.2.4:5444/status/0.cbor";
 const ORIGIN: &str = "native-fixture.example/log";
 const LIFETIME_MS: u64 = 3_600_000;
 
@@ -33,14 +34,16 @@ fn publish(
     pin: &PinnedContentLog,
     start: u64,
     withdrawal: Option<u64>,
+    https: bool,
 ) {
+    let bucket_url = if https { HTTPS_BUCKET_URL } else { BUCKET_URL };
     let now = withdrawal.unwrap_or(start);
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(&[if withdrawal.is_some() { 0x40 } else { 0 }])
         .expect("write status bits");
     let status = StatusListBucket {
         bucket: 0,
-        bucket_url: BUCKET_URL.to_owned(),
+        bucket_url: bucket_url.to_owned(),
         issuer_did: issuer.clone(),
         size: 8,
         frozen: false,
@@ -57,12 +60,20 @@ fn publish(
     .expect("sign status")
     .encode()
     .expect("encode status");
+    if https {
+        let stage = directory.join("status.next");
+        fs::write(&stage, &envelope).expect("stage signed HTTPS status");
+        fs::rename(stage, directory.join("status.cose")).expect("publish signed HTTPS status");
+        if withdrawal.is_some() {
+            return;
+        }
+    }
     let snapshot = AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: pin.id().0,
         captured_at_ms: now,
         buckets: vec![SnapshotBucket {
-            url: BUCKET_URL.to_owned(),
+            url: bucket_url.to_owned(),
             envelope_bytes: envelope,
         }],
     };
@@ -71,7 +82,8 @@ fn publish(
     fs::rename(staging, directory.join("snapshot.cbor")).expect("publish signed status snapshot");
 }
 
-fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool) {
+fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool, https: bool) {
+    let bucket_url = if https { HTTPS_BUCKET_URL } else { BUCKET_URL };
     let issuer = DidUri::new("did:web:native-fixture.example").expect("fixture issuer");
     let (issuer_public, issuer_keys) = derive_keyset_from_seed([0x51; 32]);
     let (_, log_keys) = derive_keyset_from_seed([0x52; 32]);
@@ -81,7 +93,15 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
     let pin = PinnedContentLog::new(ORIGIN.into(), verifier_key.clone()).expect("fixture log pin");
     if let Some(now) = withdrawal {
         assert!(now > start && now < start + LIFETIME_MS);
-        publish(directory, &issuer, &issuer_keys, &pin, start, Some(now));
+        publish(
+            directory,
+            &issuer,
+            &issuer_keys,
+            &pin,
+            start,
+            Some(now),
+            https,
+        );
         return;
     }
 
@@ -108,7 +128,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
             capabilities: scopes.clone(),
             valid_from: start,
             valid_until: start + LIFETIME_MS,
-            status_list_ref: StatusListRef::new(BUCKET_URL.to_owned(), 0, u32::from(index))
+            status_list_ref: StatusListRef::new(bucket_url.to_owned(), 0, u32::from(index))
                 .expect("fixture status reference"),
         };
         let envelope = HybridEnvelope44::sign(
@@ -143,7 +163,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
     let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("model checkpoint");
     note.add_sigs(&[&signer]).expect("sign model checkpoint");
     fs::write(directory.join("checkpoint.note"), note.to_bytes()).expect("write model checkpoint");
-    publish(directory, &issuer, &issuer_keys, &pin, start, None);
+    publish(directory, &issuer, &issuer_keys, &pin, start, None, https);
     println!(
         "{}",
         serde_json::json!({"origin": ORIGIN, "verifier_key": verifier_key})
@@ -151,7 +171,13 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
 }
 
 fn main() {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    let https = arguments
+        .last()
+        .is_some_and(|argument| argument == "--https");
+    if https {
+        arguments.pop();
+    }
     let parse_ms = |value: &std::ffi::OsStr| {
         value
             .to_str()
@@ -161,10 +187,22 @@ fn main() {
     };
     match arguments.as_slice() {
         [action, path, start] if action == "initial" || action == "gateways" => {
-            prepare(Path::new(path), parse_ms(start), None, action == "gateways");
+            prepare(
+                Path::new(path),
+                parse_ms(start),
+                None,
+                action == "gateways",
+                https,
+            );
         }
         [action, path, start, now] if action == "withdraw" => {
-            prepare(Path::new(path), parse_ms(start), Some(parse_ms(now)), false);
+            prepare(
+                Path::new(path),
+                parse_ms(start),
+                Some(parse_ms(now)),
+                false,
+                https,
+            );
         }
         _ => panic!(
             "expected initial|gateways OUTPUT START_MS or withdraw OUTPUT START_MS DECISION_MS"
