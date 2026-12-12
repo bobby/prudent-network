@@ -56,7 +56,9 @@ verifier_key = "<trusted C2SP checkpoint verifier key>"
 ```
 
 Provision the pin independently. Its derived full log ID must match the
-snapshot log ID. Set `member_vc_paths` to the issuer's logged credential
+snapshot log ID. Regenerate older snapshots that carry an `sth` field using
+the [status-only schema](../spec/cddl/admission/admission-snapshot.cddl).
+Set `member_vc_paths` to the issuer's logged credential
 bundle, including its detached receipt.
 
 Create the database as the daemon account after obtaining the correct

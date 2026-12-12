@@ -2,6 +2,8 @@
 
 Status: Accepted (2026-07-01)
 
+The snapshot checkpoint provisions were superseded by [ADR-0121](ADR-0121-daemon-pinned-checkpoint-history.md) and removed by [ADR-0122](ADR-0122-status-only-admission-snapshot.md).
+
 ## Context
 
 The in-workspace admission loop is complete and proven end-to-end

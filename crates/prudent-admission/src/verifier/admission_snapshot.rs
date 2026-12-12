@@ -1,66 +1,12 @@
-//! [`AdmissionSnapshot`] — on-disk seeded provisioning for a
-//! **functional** admission verifier (M4.1; ADR-0080).
+//! Local seeded status provisioning for the native daemon and L2 adapter.
 //!
-//! # Why this exists
+//! The artifact lists signed status buckets and the expected log ID.
+//! Status authority comes from the configured issuer keys and retained status
+//! history. Checkpoint authority comes from the verifier's separately
+//! configured checkpoint source (ADR-0121).
 //!
-//! The in-workspace admission loop (admit / wrong-scope-reject /
-//! revocation-evict) is already proven end-to-end in
-//! `tests/runtime_admission_e2e.rs` — but those tests **inject** a
-//! pre-seeded `Verifier` into `PeerEndpoint::bind`. The daemon's *own*
-//! provisioning path (`trust_anchors::build_trust_mode` →
-//! `build_admission_verifier`) still builds the **fail-closed stub**: an
-//! empty `InMemoryStatusProvider`, an empty [`MemorySTHCache`], and an
-//! all-zero [`LogId`]. On real hardware that verifier admits **nobody**.
-//!
-//! `AdmissionSnapshot` closes that gap. It is the seeded "cold-start /
-//! partition floor" an operator installs at `cfg.admission_snapshot_path`;
-//! the daemon reads it at boot and builds a verifier that actually admits
-//! legitimately-issued members. See `spec/cddl/admission/admission-snapshot.cddl`.
-//!
-//! # Not an inter-node wire type
-//!
-//! This artifact is **node-local operator config** — it never crosses the
-//! network, so it is out of scope for the two-implementation byte-equality
-//! gate (same class as a Site-root pubkey and the bootstrap list). It gets a
-//! CDDL contract (L1) + round-trip / negative unit tests, but no
-//! cross-implementation `spec/vectors/`.
-//!
-//! # Shared home (ADR-0084)
-//!
-//! The status-bucket half of this format — the [`SnapshotFileStatusSource`]
-//! that re-reads the file live + [`build_file_status_provider`] — is
-//! consumed by BOTH `prudent-meshd` (the admission verifier) and
-//! `prudent-l2d` (the live membership feed, ADR-0084 §3/§10). It therefore
-//! lives here in `prudent-admission`, decoupled from any one plane's
-//! Site-root wrapper: the provider builders take a pinned
-//! `{issuer_did → VerifyingKey}` map and the verifier builder takes a
-//! `Vec<TrustedRoot>` directly. `prudent-mesh` re-exports these and adapts
-//! its `SiteRootPubkey` into those inputs.
-//!
-//! # Trust model
-//!
-//! - Status buckets are eagerly verified against the pinned Site status key
-//!   through `SignedStatusProvider`, with the `StatusBucket` COSE purpose.
-//!   A tampered, foreign-signed, or missing bucket is fatal at boot.
-//! - `log_id` and `sth` remain trusted local seed artifacts, protected by the
-//!   filesystem and install channel. Online checkpoint authentication is a
-//!   separate production-source requirement.
-//!
-//! The seeded snapshot is the disaster-tolerant **floor**; the **online
-//! freshness layer** (periodic refresh of the STH + revoked set) is the
-//! [`RevocationPoller`](crate::agents::common::RevocationPoller) (M4.2). A
-//! seeded STH older than the NOMINAL 24h staleness window fails-closed by
-//! design until the poller refreshes it — we deliberately do NOT flip
-//! [`STHCache::set_disaster_mode`] here.
-//!
-//! # Discipline
-//!
-//! - **L1** — CDDL before types (`admission-snapshot.cddl`).
-//! - **L3** — explicit `ByteString` at every byte-string field.
-//! - **L7** — decode-time caps on the file, the bucket count, each bucket
-//!   URL, and each envelope; every field a discriminated error variant.
-//! - **L15** — the verifier this builds enforces the cross-protocol binding;
-//!   we only provision its inputs.
+//! The local CDDL in `spec/cddl/admission/admission-snapshot.cddl` defines the
+//! deterministic encoding and limits. Loading and decoding are bounded.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -70,10 +16,7 @@ use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use ed25519_dalek::VerifyingKey;
 
-use crate::transparency::cache::{DISASTER_TTL_SECS, NOMINAL_TTL_SECS};
-use crate::transparency::{
-    CacheStats, LogId, MemorySTHCache, STHCache, STHError, STHLookup, SignedCheckpoint,
-};
+use crate::transparency::{LogId, STHCache};
 use crate::verifier::{
     InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider, StatusBucketProvider,
     StatusError, TrustedRoot, Verifier,
@@ -118,19 +61,7 @@ pub struct SnapshotBucket {
     pub envelope_bytes: Vec<u8>,
 }
 
-/// Seeded Rekor Signed Tree Head. `root_hash` + `tree_size` must match the
-/// checkpoint reference in each admitted credential's detached receipt.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SnapshotSth {
-    /// Number of leaves in the pinned log at capture time.
-    pub tree_size: u64,
-    /// Merkle root at capture time.
-    pub root_hash: [u8; 32],
-    /// Epoch ms the STH was fetched (drives the NOMINAL 24h window).
-    pub observed_at_ms: u64,
-}
-
-/// On-disk seeded admission snapshot. See module docs + the CDDL contract.
+/// Local snapshot of seeded signed status buckets for one configured log.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmissionSnapshot {
     /// Format version (currently [`ADMISSION_SNAPSHOT_VERSION`]).
@@ -143,9 +74,6 @@ pub struct AdmissionSnapshot {
     pub captured_at_ms: u64,
     /// Seeded status-list buckets (L7-capped at [`MAX_SNAPSHOT_BUCKETS`]).
     pub buckets: Vec<SnapshotBucket>,
-    /// Seeded Rekor STH. `None` seeds an empty STH cache — the verifier's
-    /// Rekor step then fails-closed on every credential (no admission).
-    pub rekor_sth: Option<SnapshotSth>,
 }
 
 /// Discriminated errors for the [`AdmissionSnapshot`] decode + provisioning
@@ -214,11 +142,6 @@ pub enum AdmissionSnapshotError {
     /// root (tampered / foreign-signed seed) — fatal at boot.
     #[error("bucket `{url}` failed site-signature verification: {reason}")]
     BucketVerify { url: String, reason: String },
-
-    /// Seeding the STH cache failed (non-monotonic advance — cannot happen
-    /// on a freshly-constructed cache, so this is a regression guard).
-    #[error("seed STH cache: {0}")]
-    Sth(String),
 }
 
 impl AdmissionSnapshot {
@@ -242,14 +165,6 @@ impl AdmissionSnapshot {
             })
             .collect();
         m.insert("buckets", entries);
-
-        if let Some(sth) = &self.rekor_sth {
-            let mut sm = Map::new();
-            sm.insert("tree_size", sth.tree_size);
-            sm.insert("root_hash", ByteString::from(sth.root_hash.as_slice()));
-            sm.insert("observed_at", sth.observed_at_ms);
-            m.insert("sth", CBOR::from(sm));
-        }
 
         let cbor: CBOR = m.into();
         cbor.to_cbor_data()
@@ -315,53 +230,46 @@ impl AdmissionSnapshot {
                 }
             };
             let url = extract_string(&entry_map, "url")?;
+            if url.is_empty() {
+                return Err(AdmissionSnapshotError::Structural(
+                    "empty bucket URL".into(),
+                ));
+            }
             if url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
                 return Err(AdmissionSnapshotError::BucketUrlTooLong {
                     got: url.len(),
                     max: MAX_SNAPSHOT_BUCKET_URL_LEN,
                 });
             }
-            let envelope_bytes = extract_bytes(&entry_map, "envelope")?;
-            if envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
+            let envelope = extract_byte_string(&entry_map, "envelope")?;
+            if envelope.is_empty() || entry_map.len() != 2 {
+                return Err(AdmissionSnapshotError::Structural(
+                    "invalid bucket entry fields".into(),
+                ));
+            }
+            if envelope.len() > MAX_BUCKET_ENVELOPE_BYTES {
                 return Err(AdmissionSnapshotError::BucketEnvelopeTooLong {
-                    got: envelope_bytes.len(),
+                    got: envelope.len(),
                     max: MAX_BUCKET_ENVELOPE_BYTES,
                 });
             }
             buckets.push(SnapshotBucket {
                 url,
-                envelope_bytes,
+                envelope_bytes: envelope.data().to_vec(),
             });
         }
 
-        let rekor_sth = match map.get::<&str, CBOR>("sth") {
-            None => None,
-            Some(sth_cbor) => {
-                let sth_map = match sth_cbor.into_case() {
-                    CBORCase::Map(m) => m,
-                    _ => {
-                        return Err(AdmissionSnapshotError::Structural(
-                            "sth field is not a map".into(),
-                        ))
-                    }
-                };
-                let tree_size = extract_u64(&sth_map, "tree_size")?;
-                let root_hash = extract_bytes32(&sth_map, "root_hash")?;
-                let observed_at_ms = extract_u64(&sth_map, "observed_at")?;
-                Some(SnapshotSth {
-                    tree_size,
-                    root_hash,
-                    observed_at_ms,
-                })
-            }
-        };
+        if map.len() != 5 {
+            return Err(AdmissionSnapshotError::Structural(
+                "unexpected snapshot field".into(),
+            ));
+        }
 
         Ok(Self {
             version: ADMISSION_SNAPSHOT_VERSION,
             log_id,
             captured_at_ms,
             buckets,
-            rekor_sth,
         })
     }
 
@@ -432,15 +340,8 @@ impl AdmissionSnapshot {
     /// the supplied `status_provider`, trusting exactly the supplied
     /// `trusted_roots`.
     ///
-    /// Both the `status_provider` and the `sth_cache` are supplied by the
-    /// caller — either the static in-memory forms
-    /// ([`in_memory_status_provider`](Self::in_memory_status_provider) +
-    /// [`in_memory_sth_cache`](Self::in_memory_sth_cache)) for tests, or the
-    /// live file-backed forms ([`build_file_status_provider`] +
-    /// [`build_file_sth_cache`]) for the daemon. The file-backed forms re-read
-    /// the snapshot file on every access, so an operator refreshing the file
-    /// (new revocations, a fresh STH) propagates to the running verifier
-    /// without a restart.
+    /// The caller provisions both the status provider and the checkpoint
+    /// source. The snapshot cannot create or advance checkpoint authority.
     ///
     /// Eagerly verify every bucket through `SignedStatusProvider`, reusing the
     /// same expected COSE purpose and pinned key as admission-time checks.
@@ -488,32 +389,6 @@ impl AdmissionSnapshot {
             sth_cache,
             LogId(self.log_id),
         )))
-    }
-
-    /// Build the static in-memory STH cache seeded from this snapshot's
-    /// `rekor_sth` (the M4.1 behaviour), keyed by `log_id`, **NOMINAL** (no
-    /// disaster flip; the seeded STH obeys the 24h staleness window). Suitable
-    /// for tests + any boot verifier that only needs the seed state. The daemon
-    /// prefers [`build_file_sth_cache`] (which re-reads the file live so an
-    /// operator's STH refresh resets the staleness window without a restart —
-    /// closing the ~24h admission cliff, #6).
-    pub fn in_memory_sth_cache(&self) -> Result<Arc<dyn STHCache>, AdmissionSnapshotError> {
-        let sth_cache = MemorySTHCache::new();
-        if let Some(sth) = &self.rekor_sth {
-            sth_cache
-                .advance(
-                    &LogId(self.log_id),
-                    SignedCheckpoint {
-                        origin: "admission-snapshot".to_string(),
-                        tree_size: sth.tree_size,
-                        root_hash: sth.root_hash,
-                        note_bytes: Vec::new(),
-                        observed_at: sth.observed_at_ms / 1_000,
-                    },
-                )
-                .map_err(|e| AdmissionSnapshotError::Sth(format!("{e:?}")))?;
-        }
-        Ok(Arc::new(sth_cache))
     }
 }
 
@@ -568,125 +443,6 @@ pub fn build_file_status_provider(
     Ok(Arc::new(SignedStatusProvider::new(raw, history)))
 }
 
-/// A [`STHCache`] that **re-reads the seeded snapshot file's `rekor_sth` on
-/// every lookup**, so an operator refreshing the STH (bumping `observed_at`)
-/// resets the staleness window WITHOUT a daemon restart — closing the ~24h
-/// admission cliff a static seeded STH would otherwise hit once it ages past
-/// the nominal TTL (#6). The symmetric STH counterpart of
-/// [`SnapshotFileStatusSource`].
-///
-/// **Read-only**: the snapshot file is the source of truth; [`advance`] is a
-/// no-op (out-of-band ingestion updates the file, and the verifier only calls
-/// `lookup`). A stale STH surfaces as [`STHLookup::Stale`] (admits nobody until
-/// the operator refreshes the file) rather than a silent accept — the honest
-/// fail-closed behaviour.
-///
-/// [`advance`]: STHCache::advance
-#[derive(Debug)]
-pub struct SnapshotFileSthCache {
-    path: PathBuf,
-    disaster_mode: std::sync::atomic::AtomicBool,
-}
-
-impl SnapshotFileSthCache {
-    /// Point the cache at the on-disk snapshot file.
-    pub fn new(path: PathBuf) -> Self {
-        Self {
-            path,
-            disaster_mode: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-
-    fn ttl_secs(&self) -> u64 {
-        if self
-            .disaster_mode
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            DISASTER_TTL_SECS
-        } else {
-            NOMINAL_TTL_SECS
-        }
-    }
-}
-
-impl STHCache for SnapshotFileSthCache {
-    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
-        // Re-read the file live so a refreshed STH resets the window.
-        let snapshot = match AdmissionSnapshot::load_from_file(&self.path) {
-            Ok(s) => s,
-            // Unreadable / malformed file → fail-closed (no admission), matching
-            // the empty-cache Missing semantics. But a corrupt/truncated live
-            // snapshot is NOT the same operational condition as a never-fetched
-            // STH: the verifier can only surface `Missing` as `NoCachedSTH`,
-            // which points the operator at the wrong cause. Log loudly with the
-            // path + concrete error so the real failure is visible (L11/L28) —
-            // this restores the path-attributed signal the old fatal boot-time
-            // seed produced before the live re-read moved the load here.
-            Err(e) => {
-                tracing::error!(
-                    path = %self.path.display(),
-                    error = %e,
-                    "admission STH cache: live snapshot unreadable/malformed — \
-                     failing closed as Missing (admits nobody until repaired); \
-                     this is a corrupt-file condition, not a never-fetched STH",
-                );
-                return STHLookup::Missing;
-            }
-        };
-        if log != &LogId(snapshot.log_id) {
-            return STHLookup::Missing;
-        }
-        let Some(sth) = &snapshot.rekor_sth else {
-            return STHLookup::Missing;
-        };
-        let observed_at = sth.observed_at_ms / 1_000;
-        crate::transparency::cache::checkpoint_window(
-            SignedCheckpoint {
-                origin: "admission-snapshot".to_string(),
-                tree_size: sth.tree_size,
-                root_hash: sth.root_hash,
-                note_bytes: Vec::new(),
-                observed_at,
-            },
-            now_secs,
-            self.ttl_secs(),
-        )
-    }
-
-    fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
-        // Read-only: the file is authoritative. The verifier never calls
-        // advance on the admission path; accept as a no-op so any consumer that
-        // does call it doesn't error.
-        Ok(())
-    }
-
-    fn cache_stats(&self) -> CacheStats {
-        let entries = AdmissionSnapshot::load_from_file(&self.path)
-            .ok()
-            .and_then(|s| s.rekor_sth.map(|_| 1usize))
-            .unwrap_or(0);
-        CacheStats {
-            entries,
-            disaster_mode: self
-                .disaster_mode
-                .load(std::sync::atomic::Ordering::Relaxed),
-        }
-    }
-
-    fn set_disaster_mode(&self, on: bool) {
-        self.disaster_mode
-            .store(on, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// Build a **live, file-backed** STH cache from the seeded snapshot at
-/// `snapshot_path` (via [`SnapshotFileSthCache`]). The daemon uses this instead
-/// of a static seeded [`MemorySTHCache`] so an operator's STH refresh resets the
-/// staleness window without a restart (#6).
-pub fn build_file_sth_cache(snapshot_path: &Path) -> Arc<dyn STHCache> {
-    Arc::new(SnapshotFileSthCache::new(snapshot_path.to_path_buf()))
-}
-
 // ------ Local extract helpers (the prudent-core variants are
 // `pub(crate)`; site_root.rs sets the precedent of rolling our own). ------
 
@@ -706,26 +462,22 @@ fn extract_string(map: &Map, key: &'static str) -> Result<String, AdmissionSnaps
         })
 }
 
-fn extract_bytes(map: &Map, key: &'static str) -> Result<Vec<u8>, AdmissionSnapshotError> {
-    let bs =
-        map.extract::<&str, ByteString>(key)
-            .map_err(|e| match map.get::<&str, CBOR>(key) {
-                None => AdmissionSnapshotError::MissingField(key),
-                Some(_) => AdmissionSnapshotError::Structural(format!("field `{key}`: {e}")),
-            })?;
-    Ok(bs.data().to_vec())
+fn extract_byte_string(map: &Map, key: &'static str) -> Result<ByteString, AdmissionSnapshotError> {
+    map.extract::<&str, ByteString>(key)
+        .map_err(|error| match map.get::<&str, CBOR>(key) {
+            None => AdmissionSnapshotError::MissingField(key),
+            Some(_) => AdmissionSnapshotError::Structural(format!("field `{key}`: {error}")),
+        })
 }
 
 fn extract_bytes32(map: &Map, key: &'static str) -> Result<[u8; 32], AdmissionSnapshotError> {
-    let bytes = extract_bytes(map, key)?;
-    if bytes.len() != 32 {
-        return Err(AdmissionSnapshotError::WrongLength {
+    let bytes = extract_byte_string(map, key)?;
+    bytes
+        .data()
+        .try_into()
+        .map_err(|_| AdmissionSnapshotError::WrongLength {
             field: key,
             got: bytes.len(),
             expected: 32,
-        });
-    }
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&bytes);
-    Ok(arr)
+        })
 }

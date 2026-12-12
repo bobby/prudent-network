@@ -65,7 +65,6 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
         log_id: [0x01; 32],
         captured_at_ms: observed_at * 1_000,
         buckets: Vec::new(),
-        rekor_sth: None,
     };
     fs::write(&snapshot_path, snapshot.encode()).unwrap();
     fs::write(
