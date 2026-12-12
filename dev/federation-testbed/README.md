@@ -439,3 +439,20 @@ The withdrawal applies to the enrolled gateway. It tests whether the LAN
 behind that gateway loses its remote application path while the other LANs
 continue to exchange messages. A deployment that needs to revoke one device
 while leaving its shared LAN connected still needs a device-level control.
+
+### Application group membership
+
+Add `--group-check` to either the plain-LAN or native SimpleX command. The
+drill creates a three-member group and verifies delivery to every
+member before the owner removes one member. The removed client's group
+send must be rejected. The two retained members then exchange fresh group
+messages, and the removed client is observed for eight seconds for new
+group delivery.
+
+A direct exchange with the removed client uses the same relay after removal
+and verifies that the device is still connected. The probe uses synthetic
+profiles and records outcomes without message bodies or contact codes. The
+native probe checks group removal before its separate signed-network
+withdrawal. The group check does not measure removal of previously delivered
+content or a field operator's device recovery workflow.
+[Upstream group commands](https://simplex.chat/docs/cli.html#groups)
