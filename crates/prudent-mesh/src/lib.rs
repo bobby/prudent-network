@@ -5,22 +5,16 @@
 //! machines + transport integration that turn those bytes into a
 //! working single-tier Yggdrasil-class overlay (`MESH_ROUTING.md`).
 //!
-//! # Module layout
+//! # Runtime boundaries
 //!
-//! | Module | Role | Phase |
-//! |--------|------|-------|
-//! | [`routing::election`] | Pure root election state machine | **Landed** (Phase 2B.1, ADR-0042) |
-//! | [`routing::runner`] | `prudent_sim::TreeRunnerLike` impl wrapping the election state machine | **Landed** (Phase 2B.1) |
-//! | [`peer::selection`] | `SelectionPolicy` trait + `RoundRobin` reference impl (L14 day-one) | **Landed** (Phase 2B.1) |
-//! | `routing::forward` | Greedy + snake forwarding | Phase 2B.2 |
-//! | `peer::selection` (other impls) | `RandomReachable`, `SignalStrengthTopK` | Phase 2B.3 |
-//! | `routing::grinding` | Root-grinding detector | Phase 2B.4 |
-//! | [`tls`] | Hybrid TLS 1.3 (X25519MLKEM768) config builders | **Landed** (Phase 2C.2, ADR-0049) |
-//! | `quic` | `quinn` + `PeerTransport` glue | Phase 2C.4 |
-//! | `tun` | User-facing IPv6 interface (Linux + macOS) | Phase 2C.5 |
-//! | `aem` | Anti-entropy (PinSketch + Negentropy) | Phase 2D |
-//! | `bootstrap` | mDNS + static + admission-served bootstrap | Phase 2E |
-//! | [`trust`] | TOFU + admission-integrated trust modes | **Landed** (Phase 3A, ADR-0059) |
+//! [`routing`] and [`aem`] maintain overlay routes and reconcile routing
+//! state. [`quic`] and [`tls`] protect adjacent links and authenticate
+//! devices. [`trust`] provides TOFU and admission modes. [`bootstrap`]
+//! provides discovery and [`tun`] connects the overlay to an IP device.
+//!
+//! The feature-gated stock daemon wires these components together.
+//! Applications needing confidentiality from relays must provide end-to-end
+//! protection above the mesh. The deployment gates are in `docs/readiness.md`.
 //!
 //! # Discipline anchors
 //!

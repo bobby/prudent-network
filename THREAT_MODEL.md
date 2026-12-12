@@ -96,8 +96,9 @@ This document enumerates those seams, names the mitigations that already exist i
 
 The table separates intended controls from known implementation gaps. It is not a
 claim that the current prototype defends against every listed adversary. In
-particular, issuer auditability, federation withdrawal, and active PQ
-authentication remain blocked by the linked milestone work.
+particular, issuer governance, measured federation withdrawal, and
+independent authentication review remain pilot gates. See
+[readiness and evidence](docs/readiness.md).
 
 | ID | Adversary | Capability | Defended? |
 |----|-----------|-----------|-----------|
@@ -105,11 +106,11 @@ authentication remain blocked by the linked milestone work.
 | A1 | Active on-path | Can modify, drop, inject, reorder; holds no keys | **Yes** — hybrid sigs, TLS 1.3 hybrid KEX, replay windows |
 | A2 | Compromised member device | Holds one member's hybrid keypair | **Time-bounded** — revocation + Re-Affirmation cadence |
 | A3 | Compromised Disaster officer (single) | Holds one officer's Ed25519 key | **Yes** — N-of-M quorum (default 4-of-7) |
-| A4 | Compromised Site root | Holds Site's hybrid signing key | **Incomplete detection/withdrawal** — fix credential commitments and chain revocation (#66, #67); attestation alone cannot protect against key substitution |
+| A4 | Compromised Site root | Holds Site's hybrid signing key | **Incomplete detection and recovery** — content-bound receipts and per-link withdrawal checks constrain retained authority. An issuer holding its trusted signing keys can issue new assertions until verifiers apply the relevant trust or status changes. |
 | A5 | Sybil attacker | Generates unlimited identities cheaply | **Conditional** — defended under admission integration; *not* defended under TOFU mode |
 | A6 | Quantum-capable adversary | Breaks classical (Ed25519, X25519) | **Path-dependent** — hybrid KEX protects passive collection under its assumptions; mesh live TLS authentication requires ML-DSA-44 with hybrid identity delegation (ADR-0108/0109); its live proof depends on ML-DSA, independent review remains #65/#77, and other consumer/control paths need review (#79) |
 | A7 | Global Passive Adversary | Sees all traffic everywhere | **No** — out of scope per Anonymity Trilemma |
-| A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Incomplete** — per-link revocation/transparency and explicit transitivity policy are required (#67, #80) |
+| A8 | Federation insider (legitimate Site, turned adversarial) | Issues X-Site TCs, Re-Affirmation Credentials, attests Disaster batches | **Conditional** — each retained link requires status and a receipt. An anchor-issued Group must explicitly authorize a multi-hop path. Publisher completeness, delayed updates and partition recovery still bound enforcement (#67, #80). |
 | A9 | Disaster-quorum compromise | ≥N of M officers under partition | **Operational** — geographic distribution, hardware tokens, dual control |
 | A10 | Rekor / transparency log operator | Forges inclusion proofs or hides entries | **Split-trust mitigation** — Sites maintain own logs; cross-witnessing in v2 |
 | A11 | Legitimate infrastructure administrator or relay | Operates routing/issuance services, sees local topology and metadata, may retain diagnostics | **Content requires endpoint E2E**; default minimization and confidential audit are pilot requirements (§0), metadata hiding is not guaranteed |

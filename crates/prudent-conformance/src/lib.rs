@@ -4,8 +4,8 @@
 //!
 //! 1. **Load locked vectors from `spec/vectors/`** in a language-agnostic
 //!    way. Each vector is a file on disk keyed by its category +
-//!    filename; consumers (Rust here, Go in `reference-impl-go/`
-//!    when that lands) read the same bytes through the same paths.
+//!    filename. The independent Go module under `crates/reference-impl-go/`
+//!    reads the locked bytes for the artifacts it covers.
 //! 2. **Host the byte-equality harness** that L5 + L6 require. KAT
 //!    oracle tests (libcrux as the independent implementation) live here;
 //!    codec round-trip canonicality tests live here.
@@ -22,17 +22,16 @@
 //! - [`loader`] — workspace-root-relative vector paths + a read helper.
 //! - [`harness`] — assertion helpers ([`harness::assert_bytes_eq`],
 //!   [`harness::assert_roundtrip`]) shared across the test set. The
-//!   byte-equality helper is the one that downstream cross-language
-//!   gates (Go reference impl, future implementations) will call into.
+//!   Rust suite and the Go module run their own checks against the shared
+//!   corpus.
 //! - [`vectors`] — `pub const` paths for every locked vector, so test
 //!   code refers to a name not a path string.
 //!
 //! # No production runtime role
 //!
 //! Despite being a `[lib]` crate, `prudent-conformance` is consumed
-//! exclusively by `tests/` and the future `reference-impl-go/` cross-
-//! language harness. The library exists so the loader + harness logic
-//! is testable; the actual gates live in `crates/prudent-conformance/tests/`.
+//! by Rust test suites. See the Conformance workflow for the independent
+//! Go and format checks that complement those tests.
 
 pub mod harness;
 pub mod loader;

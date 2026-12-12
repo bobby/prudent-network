@@ -5,7 +5,7 @@
 //!
 //! - Definite-length encoding only (no indefinite arrays/maps/strings)
 //! - Shortest-form integer encoding
-//! - Canonical map-key ordering (shorter encoding first, then bytewise lex)
+//! - Map keys in bytewise lexicographic order of their CBOR encodings
 //! - No invalid UTF-8 in text strings
 //! - No semantically-unnecessary CBOR tags
 //!

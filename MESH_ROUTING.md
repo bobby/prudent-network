@@ -202,6 +202,10 @@ The forwarding decision (§3.5) consumes the inner IPv6 packet's destination add
 
 ### 4.1 QUIC with TLS 1.3 hybrid handshake (inter-peer link)
 
+Each relay terminates its adjacent QUIC links and can read the IPv6
+payload it forwards. Applications that require confidentiality from relays
+or network administrators must protect their content end to end.
+
 Inter-peer sessions use QUIC (RFC 9000), TLS 1.3 and hybrid X25519MLKEM768-only
 key exchange. Per ADR-0108/0109, a dedicated ML-DSA-44 TLS key supplies standard
 CertificateVerify in both directions (scheme `0x0904`). A self-signed X.509 v3
@@ -577,62 +581,24 @@ All control-plane messages (root announcement, peer advertisement, anti-entropy 
 
 ### 10.1 CDDL schema files
 
-Normative wire contracts live at `spec/cddl/`:
-
-```
-spec/cddl/
-├── core/
-│   ├── types.cddl              # primitive types
-│   ├── keyset.cddl             # four-pubkey KeySet structure
-│   ├── address.cddl            # IPv6 address derivation rules
-│   └── cose.cddl               # COSE_Sign / COSE_Sign1 profiles
-├── routing/
-│   ├── tree-coordinate.cddl    # tree coordinate format
-│   ├── root-announcement.cddl  # RootAnnouncement
-│   ├── peer-advertisement.cddl # PeerAdvertisement
-│   └── forwarding-frame.cddl   # forwarded packet metadata
-├── bootstrap/
-│   ├── bootstrap-list.cddl     # BootstrapList CBOR
-│   ├── mdns-txt.cddl           # mDNS TXT record format
-│   └── admission-bootstrap.cddl # admission-layer-served bootstrap
-├── anti-entropy/
-│   ├── pinsketch-message.cddl  # PinSketch sketch envelope
-│   ├── negentropy-message.cddl # Negentropy round envelope
-│   └── cuckoo-filter.cddl      # cuckoo filter advertisement
-└── trust-plane/
-    └── vc-presentation.cddl    # how VCs are presented during QUIC handshake
-```
+The wire schemas cover [core COSE](spec/cddl/core/cose.cddl),
+[address derivation](spec/cddl/address/), [routing](spec/cddl/routing/),
+[anti-entropy](spec/cddl/aem/), [bootstrap](spec/cddl/bootstrap/),
+[peer admission](spec/cddl/trust/) and [TLS delegation](spec/cddl/tls/).
 
 ### 10.2 Conformance vectors
 
-Test vectors at `spec/vectors/`:
-
-```
-spec/vectors/
-├── positive/
-│   ├── address-derivation-{001..020}.cbor   # known-key → known-address
-│   ├── tree-coordinate-{001..020}.cbor
-│   ├── root-election-{001..010}/            # multi-message election scenarios
-│   ├── pinsketch-reconciliation-{001..010}/
-│   ├── negentropy-reconciliation-{001..010}/
-│   └── bootstrap-{001..005}.cbor
-├── negative/
-│   ├── stripping-attack-{001..010}.cbor     # missing ML-DSA half
-│   ├── non-canonical-{001..020}.cbor
-│   ├── root-grinding-{001..010}.cbor        # detection of suspicious low-thumbprint roots
-│   ├── stale-announcement-{001..010}.cbor
-│   └── replay-{001..010}.cbor
-├── interop/
-│   ├── yggdrasil-coord-compatible-{001..005}.cbor  # for Yggdrasil-style verification
-│   └── quic-hybrid-handshake-{001..005}/    # full QUIC handshake transcripts
-└── README.md
-```
-
-**Status:** the CDDL files and conformance vectors enumerated above do not yet exist; they will be authored alongside the reference implementation.
+The [vector corpora](spec/vectors/) include address and routing
+artifacts, bootstrap and admission carriers, and TLS delegation and certificate
+fixtures. The [readiness matrix](docs/readiness.md) records current coverage
+and the remaining independent verification gates.
 
 ### 10.3 Two-implementation gate
 
-v1 is not frozen until at least two independent implementations pass the conformance vectors byte-for-byte. Rust primary (built on `quinn`, `dcbor`, `minisketch-rs`); second implementation SHOULD be Go (on `quic-go`) to surface byte-identity bugs across stacks.
+The v1 freeze requires byte equality across two independent implementations
+on all retained wire types. The [Go module](crates/reference-impl-go/README.md)
+checks selected contracts including TLS delegation and certificates. Mesh
+routing and transport parity remain outstanding.
 
 ### 10.4 Versioning
 

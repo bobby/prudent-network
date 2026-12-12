@@ -1,24 +1,26 @@
 # Prudent
 
-Federated, partition-tolerant, post-quantum-aware admission control for sovereign mesh networks — the credential layer no existing tool ships. Composes with [Nebula](https://github.com/slackhq/nebula), [Yggdrasil](https://yggdrasil-network.github.io/), [MeshCore](https://meshcore.dev/), and [Tor v3](https://www.torproject.org/) rather than replacing them.
+Federated, partition-tolerant, post-quantum-aware admission control for sovereign mesh networks. Composes with [Nebula](https://github.com/slackhq/nebula), [Yggdrasil](https://yggdrasil-network.github.io/), [MeshCore](https://meshcore.dev/), and [Tor v3](https://www.torproject.org/) rather than replacing them.
 
-**Status:** Phase 0 implementation. Design specs at v0.2. Not yet production. See [`ROADMAP.md §4.3`](ROADMAP.md#43-phase-0-follow-up-items-discovered-during-landing) for open follow-up items — these are also the best entry points for first contributions.
+**Status:** Pre-release. The workspace includes admission libraries, the native mesh and L2 daemons, experimental consumer adapters, and an independent Go conformance implementation for selected artifacts. See [readiness and evidence](docs/readiness.md) for tested behavior and remaining deployment gates.
 
 ## What this is
 
 Prudent is three documents and a set of Rust crates that together address one specific gap in the sovereign-mesh ecosystem: **federated admission and revocation across organisational boundaries, with disaster-mode liveness under partition, designed for the post-quantum cryptographic horizon**. The data-plane work composes with existing overlays rather than replacing them.
 
-- **[Prudent Admission](ADMISSION.md)** (v0.2) — the federated, PQ-aware admission and key-rotation control plane. Issues Prudent-profile membership credentials over standard COSE, manages revocation via W3C Bitstring Status List 2025 with partition-tolerant Re-Affirmation Credentials, anchors mis-issuance detection in Sigstore Rekor v2, and supports Disaster Mode local-quorum emergency issuance with retroactive transparency-log reconciliation. Each Site is a [W3C DID](https://www.w3.org/TR/did-1.1/); federation is by mutual Cross-Site Trust Credentials with no global root. This is the genuinely novel artefact in the design.
+- **[Prudent Admission](ADMISSION.md)** (v0.2) — the federated, PQ-aware admission and key-rotation control plane. Issues Prudent-profile membership credentials over standard COSE, manages revocation using a Prudent profile of compressed status bitstrings and supports bounded Re-Affirmation Credentials, anchors mis-issuance detection in Sigstore Rekor v2, and supports Disaster Mode local-quorum emergency issuance with retroactive transparency-log reconciliation. Each Site is a [W3C DID](https://www.w3.org/TR/did-1.1/); federation is by mutual Cross-Site Trust Credentials with no global root. This is the genuinely novel artefact in the design.
 
-- **[Prudent Mesh](MESH_ROUTING.md)** (v0.2) — a single-tier IP overlay mesh routing protocol that exercises Prudent Admission end-to-end. Yggdrasil-class tree routing with snake fallback. PinSketch + Negentropy anti-entropy for membership reconciliation. QUIC with TLS 1.3, hybrid X25519 + ML-KEM-768 key exchange, mutual ML-DSA-44 live authentication and Ed25519 + ML-DSA-44 identity delegation. RFC 4193 ULA addressing with key-derived interface IDs.
+- **[Prudent Mesh](MESH_ROUTING.md)** (v0.2) — a single-tier IP overlay mesh routing protocol that exercises Prudent Admission end-to-end. Yggdrasil-class tree routing with snake fallback. PinSketch + Negentropy anti-entropy for membership reconciliation. QUIC with TLS 1.3, hybrid X25519 + ML-KEM-768 key exchange, mutual ML-DSA-44 live authentication and Ed25519 + ML-DSA-44 identity delegation. RFC 4193 ULA addressing with key-derived interface IDs. Forwarded traffic is visible at native mesh relays after link decryption.
 
 - **[Prudent Protocols](PROTOCOLS.md)** (v0.2) — the shared algorithm registry and phasing roadmap both specs reference. Establishes the load-bearing cross-protocol identity binding: one hybrid keypair set per member (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768), with `pubkey_thumbprint = SHA-256` over the canonical four-pubkey concatenation feeding both the admission VC subject and the mesh-routing IPv6 interface ID. A verifier holding a member's VC can derive the expected IPv6 address; the converse is true at TLS handshake time.
 
 ## Why this exists
 
-There are good sovereign-mesh tools. [Headscale](https://github.com/juanfont/headscale) needs an online controller. [Nebula](https://github.com/slackhq/nebula)'s CA is per-deployment but cannot federate. [SCION](https://scion-architecture.net/)'s TRC is federated but AS-scale and heavyweight. [libp2p](https://libp2p.io/)'s PSK is symmetric. None of these solve **disaster-mode admission across federated organisations with PQ-aware credentials**. Prudent does.
-
-The data-plane novelty is more modest: Prudent Mesh is "Yggdrasil-with-conformance-discipline" — production-validated primitives composed into one stack, with locked byte-exact test vectors and a two-implementation gate before any version freezes. The genuine novelty is concentrated in the admission and revocation layer; the routing layer is the validating reference data plane.
+Communities can use existing overlays for transport while requiring their own
+membership attestations, revocation and federation policies. Prudent Admission
+provides those controls. Prudent Mesh exercises them in a reference data plane.
+Applications that need private conversations must protect content end to end
+and authenticate the people or devices participating in those conversations.
 
 ## Architecture
 
@@ -54,56 +56,51 @@ The data-plane novelty is more modest: Prudent Mesh is "Yggdrasil-with-conforman
 | [`ADMISSION.md`](ADMISSION.md) | Prudent Admission specification (v0.2) |
 | [`MESH_ROUTING.md`](MESH_ROUTING.md) | Prudent Mesh specification (v0.2) |
 | [`PROTOCOLS.md`](PROTOCOLS.md) | Shared crypto registry and cross-protocol identity binding (v0.2) |
-| [`ROADMAP.md`](ROADMAP.md) | Implementation plan with 24 lessons learned and Phase 0 follow-up tracking |
+| [`ROADMAP.md`](ROADMAP.md) | Implementation plan, lessons learned, and release gates |
+| [`docs/readiness.md`](docs/readiness.md) | Current capabilities, reproducible checks, and remaining pilot evidence |
 | [`THREAT_MODEL.md`](THREAT_MODEL.md) | Joint threat model covering integrated-system seams |
 | [`DEPENDENCIES.md`](DEPENDENCIES.md) | Workspace dependency pin survey |
 | [`NEGENTROPY.md`](NEGENTROPY.md) | Scoping for the `rbsr` upstream-contribution crate |
 | [`REKOR_V2.md`](REKOR_V2.md) | Scoping for the `rekor-tiles-rs` upstream-contribution crate |
 | [`BRAND.md`](BRAND.md) | Trademark and namespace clearance for the "Prudent" name |
-| [`CLAUDE.md`](CLAUDE.md) | Contributor orientation: design discipline, document map, the 24 lessons, the relationship to prior implementations |
 | [`decisions/`](decisions/) | Architecture Decision Records (`ADR-NNNN.md`) |
 | [`research/`](research/) | 38 reference items (RFCs, IETF drafts, FIPS standards, academic papers, W3C / OIDF / Sigstore specs). Each subdirectory has a `NOTES.md` keyed to the spec section that cites it. |
 
-## Current state
+## Workspace
 
-Two Phase 0 crates have landed end-to-end (consolidated per [ADR-0003](decisions/ADR-0003-crate-consolidation.md)):
-
-- **`crates/prudent-sim`** (formerly `crates/sim-actor`) — actor-based simulation framework. One tokio task per simulated node, each running real production code (currently a `StubTreeRunner`; real `mesh-routing-core::TreeRunner` slots in at Phase 1) against a `VirtualTransport` trait. Generic over `R: TreeRunnerLike`, so the framework survives the eventual real-runner landing without changes to actor / aggregator / fleet / transport / peer. Multi-node convergence verified to N=200 mesh-degree-32. 40 tests across unit + integration.
-
-- **`crates/prudent-core`** (formerly `crates/identity`) — the no-I/O algorithms-and-wire-types layer. Today exposes the `identity` module (typed `KeySet` + `PubkeyThumbprint` primitives); future modules (`codec`, `crypto`, `address`, `credentials`, `status_list`, `capability`) sit alongside it. The locked all-zero-stand-ins thumbprint vector `0x8ce8ba8e726ee892…` is pinned as a `pub const` with an external Python witness in [`crates/prudent-core/tests/witness_check.md`](crates/prudent-core/tests/witness_check.md) per the cross-language conformance discipline. 15 tests with all-features.
-
-Plus the foundation: workspace `Cargo.toml` with the normative dependency pinset, `rust-toolchain.toml` at 1.85, `deny.toml` for cargo-deny Apache-2.0-compatible-only licence enforcement, and `.github/workflows/` carrying five workflows (Rust build/test with five lanes, CDDL schema validation, Rust ↔ Go conformance harness skeleton, security audit, plus a PR template).
-
-The next Phase 0 module is `prudent_core::crypto`, which will close [follow-up item #1](ROADMAP.md#43-phase-0-follow-up-items-discovered-during-landing) (secret-bundle return type for `prudent_core::identity::derive_keyset_from_seed`).
+| Component | Role |
+| --- | --- |
+| [`prudent-core`](crates/prudent-core/) | Shared wire types, identity, addressing and cryptographic primitives |
+| [`prudent-admission`](crates/prudent-admission/) | Verification, issuance, federation, revocation and feature-gated consumer adapters |
+| [`prudent-mesh`](crates/prudent-mesh/) | Native routing, QUIC transport, discovery and the `prudent-meshd` daemon |
+| [`prudent-l2`](crates/prudent-l2/) | Payload protection over an existing L2 substrate and the `prudent-l2d` daemon |
+| [`prudent-sim`](crates/prudent-sim/), [`prudent-interop`](crates/prudent-interop/) | Simulation and integration test infrastructure |
+| [`prudent-conformance`](crates/prudent-conformance/), [`reference-impl-go`](crates/reference-impl-go/) | Locked vectors, implementation comparisons and format oracles |
+| [`rbsr`](crates/rbsr/), [`minisketch`](crates/minisketch/) | Negentropy and PinSketch reconciliation |
 
 ## Build and test
 
-```bash
-# All gates that CI runs.
-cargo build --workspace --release
-cargo test --workspace
+The workspace pins Rust 1.89. These commands exercise the main local Rust
+checks. See the [workflow index](.github/workflows/README.md) for the full
+CI matrix, including its feature-specific builds and independent format checks.
+
+```sh
+cargo test --workspace --all-features
 cargo test --workspace --no-default-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
-
-# Deterministic-simulation compile-check (runtime wiring is Phase 0.X work).
-RUSTFLAGS="--cfg madsim" cargo check -p prudent-sim
-
-# Single-crate test runs.
-cargo test -p prudent-core --all-features
-cargo test -p prudent-sim
+RUSTFLAGS="--cfg madsim" MADSIM_TEST_SEED=1 MADSIM_TEST_NUM=10 MADSIM_TEST_CHECK_DETERMINISM=1 bash dev/run-madsim-tests.sh
+(cd crates/reference-impl-go && go test ./... -count=1 -race)
 ```
-
-[`.github/workflows/rust.yml`](.github/workflows/rust.yml) is the canonical CI surface. Five lanes: tokio test, madsim compile-check, no-default-features, MSRV check (Rust 1.85), and doc build with `-D warnings`.
 
 ## Contributing
 
-This is an early-stage open-source project. The most useful entry points are the five OPEN items in [`ROADMAP.md §4.3`](ROADMAP.md#43-phase-0-follow-up-items-discovered-during-landing) — each is bounded, well-scoped, and gates a downstream phase. Two of the items (`rbsr` Negentropy port and `rekor-tiles-rs` Rekor v2 client) are also tracked as standalone upstream-contribution candidates with their own scoping docs.
-
-Before opening a PR, read [`CLAUDE.md §"Design Discipline"`](CLAUDE.md#design-discipline--load-bearing-rules) — the 24 lessons (L1–L24) name the load-bearing rules. The [PR template](.github/PULL_REQUEST_TEMPLATE.md) asks you to cite the relevant `L#` when load-bearing behaviour changes.
-
-ADR conventions are in [`decisions/README.md`](decisions/README.md): one ADR per non-obvious decision, append-only numbering, status transitions documented.
+Use [Milestone 1](https://github.com/bobby/prudent-network/milestone/1) to pick
+an open task. Read [ROADMAP §2](ROADMAP.md#2-lessons-learned-from-prior-work)
+for the design discipline and cite the relevant lessons when changing
+load-bearing behavior. Record design decisions in
+[`decisions/`](decisions/README.md).
 
 ## Provenance
 
