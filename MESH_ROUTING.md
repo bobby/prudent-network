@@ -472,7 +472,14 @@ gates. See [ADR-0145](decisions/ADR-0145-retire-unused-aem-failure-message.md).
 | On peer connect | Immediate anti-entropy cycle | Bootstrap recovery |
 | On receipt of `PeerAdvertisement` referencing unknown thumbprint | Schedule expedited anti-entropy with the advertising peer **within a 100–500 ms uniformly-jittered window**; multiple unknown thumbprints from the same peer **coalesce into one expedited cycle** per ADR-0055 | Faster propagation of new members; bursty advertisements don't fan out into a storm |
 | On receipt of admission-layer revocation mutation | Schedule expedited anti-entropy with all peers | Faster revocation propagation |
-| Backoff on PinSketch decode failure | Exponential: 1 m, 2 m, 5 m, 15 m, 30 m max | Per-peer; resets on success |
+| Backoff after the cycle times out or Negentropy fails | Exponential: 1 m, 2 m, 5 m, 15 m, 30 m max | Per-peer; resets on success |
+
+A reconciliation attempt has a 30-second local deadline measured from
+its start. Negentropy fallback shares that deadline. The first late reply
+or periodic tick at or after expiry releases the session slot, discards
+unfinished Negentropy state and starts backoff. New advertisements do not
+shorten backoff. The runner counts timed-out attempts without recording
+peer identity. See [ADR-0148](decisions/ADR-0148-aem-cycle-deadlines.md).
 
 ### 6.4 DoS surface and rate limits
 

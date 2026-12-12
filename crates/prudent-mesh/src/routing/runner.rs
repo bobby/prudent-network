@@ -1125,20 +1125,24 @@ impl TreeRunner {
                 );
                 let mut s = aem_tick_state.lock().await;
                 aem_tick_metrics.inc_aem_tick_elapsed();
-                let out = s.aem_engine.step(
-                    crate::aem::AemInput::Tick {
-                        baseline_jitter_ms: nonce.aem_jitter_ms,
-                    },
-                    now,
-                );
-                execute_aem_output(
-                    out,
-                    &mut s,
-                    now,
-                    &aem_tick_delivery,
-                    &aem_tick_snapshot_tx,
-                    &aem_tick_metrics,
-                );
+                let tick = crate::aem::AemInput::Tick {
+                    baseline_jitter_ms: nonce.aem_jitter_ms,
+                };
+                loop {
+                    let out = s.aem_engine.step(tick.clone(), now);
+                    let swept = matches!(out, crate::aem::AemOutput::CyclesTimedOut { .. });
+                    execute_aem_output(
+                        out,
+                        &mut s,
+                        now,
+                        &aem_tick_delivery,
+                        &aem_tick_snapshot_tx,
+                        &aem_tick_metrics,
+                    );
+                    if !swept {
+                        break;
+                    }
+                }
             }
         });
 
@@ -3408,6 +3412,12 @@ fn execute_aem_output(
             );
             metrics.inc_aem_negentropy_fallback();
             initiate_negentropy(s, peer, delivery, metrics);
+        }
+        AemOutput::CyclesTimedOut { peers } => {
+            for peer in peers {
+                s.aem_negentropy.discard_cycle(peer);
+                metrics.inc_aem_cycle_timed_out();
+            }
         }
         AemOutput::CycleCompleted { peer, cycle_id } => {
             tracing::trace!(

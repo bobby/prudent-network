@@ -251,10 +251,11 @@ async fn two_node_aem_frames_flow() {
 
 /// Exercise the real receive dispatch with one deliberately invalid fixture
 /// on the simulated link. The receiver counts the local decode failure and
-/// sends Negentropy on the same link.
+/// sends Negentropy on the same link. The unanswered attempt expires and
+/// permits a new PinSketch attempt after backoff.
 #[cfg_attr(madsim, madsim::test)]
 #[cfg_attr(not(madsim), tokio::test)]
-async fn local_sketch_failure_records_one_fallback() {
+async fn unanswered_sketch_fallback_expires_and_retries() {
     use bytes::Bytes;
     use prudent_mesh::routing::runner::RoutingFrame;
 
@@ -334,6 +335,31 @@ async fn local_sketch_failure_records_one_fallback() {
     ));
     assert_eq!(metrics.aem_pinsketch_decode_failed_total(), 1);
     assert_eq!(metrics.aem_negentropy_fallback_total(), 1);
+
+    let sketches = metrics.inter_peer_frame_sent_total(FrameKind::AemPinSketch);
+    clock.advance(prudent_mesh::aem::RECONCILIATION_TIMEOUT_MS);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.aem_cycles_timed_out_total() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the production runner must retire the unanswered fallback");
+    assert_eq!(metrics.aem_cycles_timed_out_total(), 1);
+    assert_eq!(
+        metrics.inter_peer_frame_sent_total(FrameKind::AemPinSketch),
+        sketches
+    );
+
+    clock.advance(prudent_mesh::aem::BACKOFF_CASCADE_MS[0]);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while metrics.inter_peer_frame_sent_total(FrameKind::AemPinSketch) == sketches {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the production runner must send a new sketch after backoff");
+    assert_eq!(metrics.aem_cycles_timed_out_total(), 1);
 
     sender.actor.shutdown().await;
     forward.abort();

@@ -65,7 +65,7 @@ pub use pinsketch_reconciler::{PinSketchReconciler, DEFAULT_PINSKETCH_BITS};
 pub use reconciler::{Reconciler, ReconcilerStep};
 pub use schedule::{
     PeerReconciliationState, SchedulePhase, BACKOFF_CASCADE_MS, BASELINE_INTERVAL_MS,
-    BASELINE_JITTER_MAX_MS, MIN_RECONCILIATION_INTERVAL_MS,
+    BASELINE_JITTER_MAX_MS, MIN_RECONCILIATION_INTERVAL_MS, RECONCILIATION_TIMEOUT_MS,
 };
 pub use transition::{
     PinSketch, PinSketchDecodeError, PinSketchFailureReason, MAX_PINSKETCH_BITS,

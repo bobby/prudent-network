@@ -10,6 +10,9 @@ use super::transition::PinSketchFailureReason;
 /// Baseline anti-entropy interval per `MESH_ROUTING.md §6.3`.
 pub const BASELINE_INTERVAL_MS: u64 = 30_000;
 
+/// Time allowed for a complete PinSketch and Negentropy attempt.
+pub const RECONCILIATION_TIMEOUT_MS: u64 = 30_000;
+
 /// Maximum baseline jitter in milliseconds (±5 s).
 pub const BASELINE_JITTER_MAX_MS: u32 = 5_000;
 
@@ -84,6 +87,15 @@ pub struct PeerReconciliationState {
 }
 
 impl PeerReconciliationState {
+    pub(crate) fn cycle_deadline(&self) -> Option<u64> {
+        match self.phase {
+            SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => self
+                .last_reconciliation_attempt_at_ms
+                .map(|started| started.saturating_add(RECONCILIATION_TIMEOUT_MS)),
+            SchedulePhase::Idle | SchedulePhase::Backoff => None,
+        }
+    }
+
     /// Construct an Idle entry for a freshly-tracked peer.
     pub fn new_idle(peer: PubkeyThumbprint) -> Self {
         Self {

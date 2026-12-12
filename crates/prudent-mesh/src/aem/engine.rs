@@ -81,11 +81,10 @@ pub const MAX_SIMULTANEOUS_SESSIONS: usize = 1_000;
 /// internal clock, no internal randomness, no internal I/O.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AemInput<'a> {
-    /// Periodic tick. The engine scans all tracked peers and emits
-    /// `InitiateBaseline` for any Idle peer whose
-    /// `next_scheduled_at_ms <= now_ms`, or transitions a Backoff
-    /// peer whose cooldown has expired back to Idle (which makes it
-    /// eligible on the next tick).
+    /// Periodic tick. Retires all due attempts or starts the earliest
+    /// due baseline attempt for an idle peer or a peer out of backoff.
+    /// When the tick retires attempts, the caller may tick again at
+    /// the same time to start a due baseline attempt.
     ///
     /// `baseline_jitter_ms` is caller-supplied per L26; clamped to
     /// `0..=BASELINE_JITTER_MAX_MS` by the engine.
@@ -189,6 +188,8 @@ pub enum AemOutput {
         peer: PubkeyThumbprint,
         cycle_id: [u8; 16],
     },
+    /// Attempts that reached their deadline and entered backoff.
+    CyclesTimedOut { peers: Vec<PubkeyThumbprint> },
     /// Input rejected (L11-discriminated cause).
     Rejected(AemRejection),
 }
@@ -268,11 +269,21 @@ impl ReconciliationEngine {
             AemInput::PeerAdvertisementNewThumb { peer, jitter_ms } => {
                 self.step_new_thumb(peer, jitter_ms, now_ms)
             }
-            AemInput::PinSketchReceived { from, .. } => self.step_pinsketch_received(from),
+            AemInput::PinSketchReceived { from, .. } => {
+                if let Some(timeout) = self.timeout_if_due(from, now_ms) {
+                    return timeout;
+                }
+                self.step_pinsketch_received(from)
+            }
             AemInput::PinSketchFailure { from, reason } => {
                 self.step_pinsketch_failure(from, reason)
             }
-            AemInput::NegentropyFrame { from, .. } => self.step_negentropy_frame(from),
+            AemInput::NegentropyFrame { from, .. } => {
+                if let Some(timeout) = self.timeout_if_due(from, now_ms) {
+                    return timeout;
+                }
+                self.step_negentropy_frame(from)
+            }
             AemInput::CycleFailed { peer } => self.step_cycle_failed(peer, now_ms),
             AemInput::PeerDemerit {
                 peer,
@@ -283,70 +294,82 @@ impl ReconciliationEngine {
 
     // --- per-input handlers -----------------------------------------
 
+    fn timeout_if_due(&mut self, peer: PubkeyThumbprint, now_ms: u64) -> Option<AemOutput> {
+        let state = self.peer_state.get_mut(&peer)?;
+        if now_ms < state.cycle_deadline()? {
+            return None;
+        }
+        self.inflight_session_count -= 1;
+        enter_backoff(state, now_ms);
+        Some(AemOutput::CyclesTimedOut { peers: vec![peer] })
+    }
+
     fn step_tick(&mut self, now_ms: u64, baseline_jitter_ms: u32) -> AemOutput {
-        // First pass: find the peer key (immutable borrow).
+        let mut timed_out = Vec::new();
+        for (&peer, state) in &mut self.peer_state {
+            if state
+                .cycle_deadline()
+                .is_some_and(|deadline| deadline <= now_ms)
+            {
+                enter_backoff(state, now_ms);
+                timed_out.push(peer);
+            }
+        }
+        if !timed_out.is_empty() {
+            self.inflight_session_count -= timed_out.len();
+            return AemOutput::CyclesTimedOut { peers: timed_out };
+        }
+
         let peer = self
             .peer_state
             .iter()
-            .filter(|(_, s)| s.next_scheduled_at_ms.is_some_and(|t| t <= now_ms))
-            .min_by_key(|(_, s)| s.next_scheduled_at_ms.unwrap_or(u64::MAX))
-            .map(|(&peer, _)| peer);
+            .filter(|(_, state)| {
+                matches!(state.phase, SchedulePhase::Idle | SchedulePhase::Backoff)
+            })
+            .filter_map(|(&peer, state)| {
+                let due = state.next_scheduled_at_ms?;
+                (due <= now_ms).then_some((peer, due))
+            })
+            .min_by_key(|&(_, due)| due)
+            .map(|(peer, _)| peer);
 
-        match peer {
-            Some(peer) => {
-                // Read phase immutably, mint cycle ID, then mutate.
-                match self.peer_state.get(&peer).unwrap().phase {
-                    SchedulePhase::Idle | SchedulePhase::Backoff => {
-                        // 2D.5: rate-limit check.
-                        if let Some(last) = self
-                            .peer_state
-                            .get(&peer)
-                            .unwrap()
-                            .last_reconciliation_attempt_at_ms
-                        {
-                            let elapsed = now_ms.saturating_sub(last);
-                            if elapsed < MIN_RECONCILIATION_INTERVAL_MS {
-                                let retry_after = MIN_RECONCILIATION_INTERVAL_MS - elapsed;
-                                let state = self.peer_state.get_mut(&peer).unwrap();
-                                state.next_scheduled_at_ms =
-                                    Some(now_ms.saturating_add(retry_after));
-                                return AemOutput::Rejected(AemRejection::RateLimited {
-                                    retry_after_ms: retry_after,
-                                });
-                            }
-                        }
-                        // 2D.5: session-cap check.
-                        if self.inflight_session_count >= MAX_SIMULTANEOUS_SESSIONS {
-                            let state = self.peer_state.get_mut(&peer).unwrap();
-                            state.next_scheduled_at_ms =
-                                Some(now_ms.saturating_add(BASELINE_INTERVAL_MS));
-                            return AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap {
-                                cap: MAX_SIMULTANEOUS_SESSIONS,
-                            });
-                        }
-                        let cycle_id = self.mint_cycle_id();
-                        let state = self.peer_state.get_mut(&peer).unwrap();
-                        state.phase = SchedulePhase::PinSketchInflight;
-                        state.current_cycle_id = Some(cycle_id);
-                        state.last_reconciliation_attempt_at_ms = Some(now_ms);
-                        let jitter =
-                            (baseline_jitter_ms as u64).clamp(0, BASELINE_JITTER_MAX_MS as u64);
-                        state.next_scheduled_at_ms =
-                            Some(now_ms.saturating_add(BASELINE_INTERVAL_MS + jitter));
-                        self.inflight_session_count += 1;
-                        AemOutput::InitiateBaseline { peer, cycle_id }
-                    }
-                    SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => {
-                        // A cycle is already in flight and its baseline
-                        // schedule fired while waiting.  Leave the
-                        // schedule in the past so the next tick after
-                        // completion fires immediately.
-                        AemOutput::NoChange
-                    }
-                }
+        let Some(peer) = peer else {
+            return AemOutput::NoChange;
+        };
+        // 2D.5: rate-limit check.
+        if let Some(last) = self
+            .peer_state
+            .get(&peer)
+            .unwrap()
+            .last_reconciliation_attempt_at_ms
+        {
+            let elapsed = now_ms.saturating_sub(last);
+            if elapsed < MIN_RECONCILIATION_INTERVAL_MS {
+                let retry_after = MIN_RECONCILIATION_INTERVAL_MS - elapsed;
+                let state = self.peer_state.get_mut(&peer).unwrap();
+                state.next_scheduled_at_ms = Some(now_ms.saturating_add(retry_after));
+                return AemOutput::Rejected(AemRejection::RateLimited {
+                    retry_after_ms: retry_after,
+                });
             }
-            None => AemOutput::NoChange,
         }
+        // 2D.5: session-cap check.
+        if self.inflight_session_count >= MAX_SIMULTANEOUS_SESSIONS {
+            let state = self.peer_state.get_mut(&peer).unwrap();
+            state.next_scheduled_at_ms = Some(now_ms.saturating_add(BASELINE_INTERVAL_MS));
+            return AemOutput::Rejected(AemRejection::SimultaneousSessionsAtCap {
+                cap: MAX_SIMULTANEOUS_SESSIONS,
+            });
+        }
+        let cycle_id = self.mint_cycle_id();
+        let state = self.peer_state.get_mut(&peer).unwrap();
+        state.phase = SchedulePhase::PinSketchInflight;
+        state.current_cycle_id = Some(cycle_id);
+        state.last_reconciliation_attempt_at_ms = Some(now_ms);
+        let jitter = (baseline_jitter_ms as u64).clamp(0, BASELINE_JITTER_MAX_MS as u64);
+        state.next_scheduled_at_ms = Some(now_ms.saturating_add(BASELINE_INTERVAL_MS + jitter));
+        self.inflight_session_count += 1;
+        AemOutput::InitiateBaseline { peer, cycle_id }
     }
 
     fn step_new_thumb(&mut self, peer: PubkeyThumbprint, jitter_ms: u32, now_ms: u64) -> AemOutput {
@@ -364,9 +387,14 @@ impl ReconciliationEngine {
                     // Cycle already in flight — coalesce, no new emit.
                     return AemOutput::NoChange;
                 }
-                SchedulePhase::Idle | SchedulePhase::Backoff => {
-                    // Fall through to schedule the expedited cycle.
+                SchedulePhase::Backoff
+                    if state
+                        .next_scheduled_at_ms
+                        .is_some_and(|retry| now_ms < retry) =>
+                {
+                    return AemOutput::NoChange;
                 }
+                SchedulePhase::Idle | SchedulePhase::Backoff => {}
             }
         }
 
@@ -512,16 +540,8 @@ impl ReconciliationEngine {
         };
         match state.phase {
             SchedulePhase::NegentropyInflight => {
-                self.inflight_session_count = self.inflight_session_count.saturating_sub(1);
-                let idx = state.backoff_cascade_index as usize;
-                let backoff_ms = BACKOFF_CASCADE_MS
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(*BACKOFF_CASCADE_MS.last().unwrap_or(&30_000));
-                state.backoff_cascade_index = state.backoff_cascade_index.saturating_add(1);
-                state.phase = SchedulePhase::Backoff;
-                state.current_cycle_id = None;
-                state.next_scheduled_at_ms = Some(now_ms.saturating_add(backoff_ms));
+                self.inflight_session_count -= 1;
+                enter_backoff(state, now_ms);
                 AemOutput::NoChange
             }
             other => AemOutput::Rejected(AemRejection::OutOfPhase {
@@ -624,16 +644,8 @@ impl ReconciliationEngine {
         };
         match state.phase {
             SchedulePhase::PinSketchInflight | SchedulePhase::NegentropyInflight => {
-                self.inflight_session_count = self.inflight_session_count.saturating_sub(1);
-                let idx = state.backoff_cascade_index as usize;
-                let backoff_ms = BACKOFF_CASCADE_MS
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(*BACKOFF_CASCADE_MS.last().unwrap_or(&30_000));
-                state.backoff_cascade_index = state.backoff_cascade_index.saturating_add(1);
-                state.phase = SchedulePhase::Backoff;
-                state.current_cycle_id = None;
-                state.next_scheduled_at_ms = Some(now_ms.saturating_add(backoff_ms));
+                self.inflight_session_count -= 1;
+                enter_backoff(state, now_ms);
                 AemOutput::NoChange
             }
             other => AemOutput::Rejected(AemRejection::OutOfPhase {
@@ -642,6 +654,14 @@ impl ReconciliationEngine {
             }),
         }
     }
+}
+
+fn enter_backoff(state: &mut PeerReconciliationState, now_ms: u64) {
+    let index = usize::from(state.backoff_cascade_index).min(BACKOFF_CASCADE_MS.len() - 1);
+    state.backoff_cascade_index = state.backoff_cascade_index.saturating_add(1);
+    state.phase = SchedulePhase::Backoff;
+    state.current_cycle_id = None;
+    state.next_scheduled_at_ms = Some(now_ms.saturating_add(BACKOFF_CASCADE_MS[index]));
 }
 
 fn phase_kind(p: SchedulePhase) -> PhaseKind {
@@ -1044,12 +1064,18 @@ mod tests {
     }
 
     #[test]
-    fn tick_skips_inflight_peer_with_past_schedule() {
-        let mut e = ReconciliationEngine::new(me());
-        let now = 1_000_000u64;
-
-        // Expedited cycle starts; peer is inflight.
-        let _ = e.step(
+    fn tick_skips_inflight_peer_with_past_expedited_schedule() {
+        let mut engine = ReconciliationEngine::new(me());
+        let now = 1_000_000;
+        let _ = engine.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer: peer_b(),
+                jitter_ms: 200,
+            },
+            now - 20_000,
+        );
+        let _ = engine.force_complete_cycle(peer_b(), now - 20_000);
+        let _ = engine.step(
             AemInput::PeerAdvertisementNewThumb {
                 peer: peer_a(),
                 jitter_ms: 200,
@@ -1057,16 +1083,102 @@ mod tests {
             now,
         );
 
-        // Tick while inflight → NoChange (schedule is in the past).
+        assert!(matches!(
+            engine.step(AemInput::Tick { baseline_jitter_ms: 0 }, now + 10_000),
+            AemOutput::InitiateBaseline { peer, .. } if peer == peer_b()
+        ));
         assert_eq!(
-            e.step(
-                AemInput::Tick {
-                    baseline_jitter_ms: 0,
+            engine.peer_state(peer_a()).unwrap().phase,
+            SchedulePhase::PinSketchInflight
+        );
+    }
+
+    #[test]
+    fn tick_retires_all_due_attempts_and_releases_slots() {
+        use super::super::schedule::RECONCILIATION_TIMEOUT_MS;
+
+        let mut engine = ReconciliationEngine::new(me());
+        let start = 100;
+        for peer in [peer_a(), peer_b()] {
+            let _ = engine.step(
+                AemInput::PeerAdvertisementNewThumb {
+                    peer,
+                    jitter_ms: 200,
                 },
-                now + 10_000,
+                start,
+            );
+        }
+        let tick = AemInput::Tick {
+            baseline_jitter_ms: 0,
+        };
+        let deadline = start + RECONCILIATION_TIMEOUT_MS;
+        assert_eq!(engine.step(tick.clone(), deadline - 1), AemOutput::NoChange);
+        assert_eq!(engine.inflight_session_count, 2);
+        assert_eq!(
+            engine.step(tick.clone(), deadline),
+            AemOutput::CyclesTimedOut {
+                peers: vec![peer_a(), peer_b()]
+            },
+        );
+        assert_eq!(engine.inflight_session_count, 0);
+        assert_eq!(engine.step(tick.clone(), deadline), AemOutput::NoChange);
+        let retry = deadline + BACKOFF_CASCADE_MS[0];
+        assert_eq!(
+            engine.step(
+                AemInput::PeerAdvertisementNewThumb {
+                    peer: peer_a(),
+                    jitter_ms: 200
+                },
+                retry - 1
             ),
             AemOutput::NoChange,
         );
+        assert!(
+            matches!(engine.step(tick, retry), AemOutput::InitiateBaseline { peer, .. } if peer == peer_a())
+        );
+    }
+
+    #[test]
+    fn negentropy_reply_cannot_extend_the_initial_deadline() {
+        use super::super::schedule::RECONCILIATION_TIMEOUT_MS;
+
+        let mut engine = ReconciliationEngine::new(me());
+        let peer = peer_a();
+        let _ = engine.step(
+            AemInput::PeerAdvertisementNewThumb {
+                peer,
+                jitter_ms: 200,
+            },
+            0,
+        );
+        let deadline = RECONCILIATION_TIMEOUT_MS;
+        assert!(matches!(
+            engine.step(
+                AemInput::PinSketchFailure {
+                    from: peer,
+                    reason: PinSketchFailureReason::DecodeError,
+                },
+                deadline - 1
+            ),
+            AemOutput::BeginNegentropyFallback { .. }
+        ));
+        let reply = AemInput::NegentropyFrame {
+            from: peer,
+            frame: &[],
+        };
+        assert_eq!(
+            engine.step(reply.clone(), deadline - 1),
+            AemOutput::NoChange
+        );
+        assert_eq!(
+            engine.step(reply, deadline),
+            AemOutput::CyclesTimedOut { peers: vec![peer] }
+        );
+        assert_eq!(
+            engine.peer_state(peer).unwrap().phase,
+            SchedulePhase::Backoff
+        );
+        assert_eq!(engine.inflight_session_count, 0);
     }
 
     #[test]

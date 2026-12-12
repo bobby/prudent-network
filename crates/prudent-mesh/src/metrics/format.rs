@@ -682,6 +682,12 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
     );
     emit(
         &mut s,
+        "aem_cycles_timed_out_total",
+        "Reconciliation attempts retired at their deadline.",
+        metrics.aem_cycles_timed_out_total(),
+    );
+    emit(
+        &mut s,
         "aem_out_of_phase_inputs_rejected_total",
         "Engine inputs rejected as out-of-phase (L11 visibility; e.g., NegentropyFrame for a peer in PinSketchInflight phase).",
         metrics.aem_out_of_phase_inputs_rejected_total(),
