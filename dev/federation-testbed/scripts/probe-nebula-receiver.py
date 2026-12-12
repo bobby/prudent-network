@@ -2,6 +2,7 @@
 """Exercise receiver-side withdrawal with the pinned upstream Nebula binaries."""
 
 import argparse
+from base64 import b64encode
 from contextlib import ExitStack
 from datetime import datetime
 import json
@@ -9,7 +10,6 @@ from itertools import count
 import os
 from pathlib import Path
 import selectors
-import shutil
 import shutil
 import subprocess
 import sys
@@ -260,22 +260,57 @@ def publisher_credentials(directory):
     return trusted[0], publisher, receivers, untrusted[0], other_client
 
 
-def probe(nebula, certificate, directory, signing_fixture):
+def authority_keys(program, directory):
+    import yaml
+
+    authority_directory = directory / "authority"
+    authority_directory.mkdir(mode=0o700)
+    start_ms = str(round(time.time() * 1000))
+    subjects = json.loads(run(program, "initial", authority_directory, start_ms))
+    marker_dir = Path(subjects["marker_dir"])
+    keys = {}
+    for role in ("removed", "retained"):
+        subject = subjects[role]
+        manifest = directory / f"{role}-manifest.yaml"
+        shutil.copyfile(marker_dir / f"{subject}.yaml", manifest)
+        claims = yaml.safe_load(manifest.read_text())
+        require(claims["name"] == subject and claims["groups"] == ["peers"],
+                "unexpected admission projection")
+        public_key = directory / f"{role}.pub"
+        encoded = b64encode(bytes.fromhex(claims["host_pubkey_x25519_hex"])).decode("ascii")
+        public_key.write_text(
+            f"-----BEGIN NEBULA X25519 PUBLIC KEY-----\n{encoded}\n-----END NEBULA X25519 PUBLIC KEY-----\n"
+        )
+        keys[subject] = (public_key, authority_directory / f"{role}.key", manifest, claims)
+    return subjects, keys, (program, "withdraw", authority_directory, start_ms)
+
+
+def probe(nebula, certificate, directory, signing_fixture, authority_fixture):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
             "-out-key", directory / f"{ca}.key", "-duration", "1h")
     (directory / "trust.crt").write_bytes((directory / "original.crt").read_bytes()
                                           + (directory / "renewal.crt").read_bytes())
-    removed_public = directory / "removed.pub"
-    removed_private = directory / "removed.key"
-    run(certificate, "keygen", "-out-pub", removed_public, "-out-key", removed_private)
+    projected_keys = {}
+    if authority_fixture is None:
+        removed_subject, retained_subject = REMOVED_SUBJECT, "retained"
+        marker_dir = directory / "markers"
+        marker_dir.mkdir(mode=0o700)
+        removed_public = directory / "removed.pub"
+        removed_private = directory / "removed.key"
+        run(certificate, "keygen", "-out-pub", removed_public, "-out-key", removed_private)
+        projected_keys[removed_subject] = (removed_public, removed_private, None, None)
+    else:
+        subjects, projected_keys, withdraw = authority_keys(authority_fixture, directory)
+        removed_subject, retained_subject = subjects["removed"], subjects["retained"]
+        marker_dir = Path(subjects["marker_dir"])
 
     inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory", directory / "issuance.sqlite")
     run(*inventory, "init")
     fingerprints = []
     recorded_commands = []
-    hosts = [(1, "receiver-one", "original"), (2, REMOVED_SUBJECT, "original"),
-             (3, REMOVED_SUBJECT, "renewal"), (4, "retained", "renewal")]
+    hosts = [(1, "receiver-one", "original"), (2, removed_subject, "original"),
+             (3, removed_subject, "renewal"), (4, retained_subject, "renewal")]
     receiver_indices = (1,)
     if signing_fixture is not None:
         hosts.append((5, "receiver-two", "renewal"))
@@ -284,30 +319,32 @@ def probe(nebula, certificate, directory, signing_fixture):
     for index, name, ca in hosts:
         output = directory / f"node-{index}.crt"
         key_path = output.with_suffix(".key")
-        if name == REMOVED_SUBJECT:
-            key_path.symlink_to(removed_private)
-            signing_key_args = ("-in-pub", removed_public)
+        if name in projected_keys:
+            public, private, manifest, claims = projected_keys[name]
+            key_path.symlink_to(private)
+            signing_key_args = ("-in-pub", public)
         else:
             signing_key_args = ("-out-key", key_path)
         run(certificate, "sign", "-ca-crt", directory / f"{ca}.crt", "-ca-key", directory / f"{ca}.key",
             "-name", name, "-duration", "30m", "-networks", f"10.252.0.{index}/24",
             "-groups", "peers", "-out-crt", output, *signing_key_args)
-        if name == REMOVED_SUBJECT:
+        if name == removed_subject:
             printed = json.loads(run(certificate, "print", "-json", "-path", output))
             require(len(printed) == 1, "expected one issued certificate")
             cert, = printed
             fingerprints.append(cert["fingerprint"])
             expiry = datetime.fromisoformat(cert["details"]["notAfter"])
-            manifest = directory / f"prudent-manifest-{index}.yaml"
-            claims = {
-                "name": REMOVED_SUBJECT,
-                "host_pubkey_x25519_hex": cert["publicKey"],
-                "groups": ["peers"],
-                "vc_id": f"{index:032x}",
-                "duration_secs": 1800,
-                "not_after_ms": round(expiry.timestamp() * 1000),
-            }
-            manifest.write_text(json.dumps(claims))
+            if manifest is None:
+                manifest = directory / f"prudent-manifest-{index}.yaml"
+                claims = {
+                    "name": removed_subject,
+                    "host_pubkey_x25519_hex": cert["publicKey"],
+                    "groups": ["peers"],
+                    "vc_id": f"{index:032x}",
+                    "duration_secs": 1800,
+                    "not_after_ms": round(expiry.timestamp() * 1000),
+                }
+                manifest.write_text(json.dumps(claims))
             record = ("record", "--certificate", output,
                       "--nebula-cert", certificate, "--network", f"10.252.0.{index}/24")
             record_manif = (*record, "--manifest", manifest)
@@ -315,7 +352,7 @@ def probe(nebula, certificate, directory, signing_fixture):
                 require_rejected("nebula-cert rejected the input", *inventory, *record_manif,
                                  "--ca", directory / "renewal.crt")
                 invalid_manifest = directory / "invalid-manifest.yaml"
-                for invalid_claim in ({"not_after_ms": claims["not_after_ms"] - 1},
+                for invalid_claim in ({"not_after_ms": round(expiry.timestamp() * 1000) - 1},
                                       {"host_pubkey_x25519_hex": "11" * 32}):
                     invalid_manifest.write_text(json.dumps(claims | invalid_claim))
                     require_rejected("verified certificate does not match the Prudent manifest and endpoint networks",
@@ -358,9 +395,7 @@ def probe(nebula, certificate, directory, signing_fixture):
             sessions[receiver] = session
         session = sessions[1]
 
-        marker_dir = directory / "markers"
-        marker_dir.mkdir(mode=0o700)
-        marker = marker_dir / f"{REMOVED_SUBJECT}.revoked.yaml"
+        marker = marker_dir / f"{removed_subject}.revoked.yaml"
         publication_dir = directory / "publications"
         publication_dir.mkdir(mode=0o700)
         publications = {}
@@ -381,7 +416,15 @@ def probe(nebula, certificate, directory, signing_fixture):
             shutil.copyfile(current, initial_artifact)
             publications[json.dumps(previous, sort_keys=True)] = initial_artifact
         decision_at = time.monotonic()
-        marker.write_text(json.dumps({"name": REMOVED_SUBJECT, "revoked_at_ms": round(time.time() * 1000)}))
+        if authority_fixture is None:
+            marker.write_text(json.dumps({"name": removed_subject, "revoked_at_ms": round(time.time() * 1000)}))
+        else:
+            updated = json.loads(run(*withdraw, str(round(time.time() * 1000))))
+            require(updated == subjects and marker.is_file(), "authority did not project the withdrawal")
+            require(not (marker_dir / f"{removed_subject}.yaml").exists(),
+                    "authority retained the withdrawn member's manifest")
+            require((marker_dir / f"{retained_subject}.yaml").is_file(),
+                    "authority removed the retained member's manifest")
         if signing_fixture is not None:
             update = json.loads(run(*normal_publish))
             require(update["published_generation"] == 3 and update["changed"],
@@ -572,6 +615,7 @@ def probe(nebula, certificate, directory, signing_fixture):
         print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
                           "last_acknowledged_generation": applied["last_acknowledged_generation"],
+                          "signed_authority": authority_fixture is not None,
                           "signed_delivery": signing_fixture is not None,
                           "mutual_tls_delivery": signing_fixture is not None,
                           "atomic_publication": signing_fixture is not None,
@@ -588,6 +632,7 @@ def main():
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--signing-fixture", nargs=3, type=Path,
                         metavar=("PRUDENT_MESHD", "KEYS_DIR", "PUBLISHER"))
+    parser.add_argument("--authority-fixture", type=Path)
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     nebula, certificate = (args.bin_dir.resolve() / binary for binary in ("nebula", "nebula-cert"))
@@ -604,6 +649,8 @@ def main():
                    "--parent-netns-fd", str(parent))
         if args.signing_fixture is not None:
             command += ("--signing-fixture", *(str(path.resolve(strict=True)) for path in args.signing_fixture))
+        if args.authority_fixture is not None:
+            command += ("--authority-fixture", str(args.authority_fixture.resolve(strict=True)))
         os.execvp("unshare", command)
     parent_path = f"/proc/self/fd/{args.parent_netns_fd}"
     require(os.readlink(parent_path).startswith("net:[")
@@ -613,7 +660,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="prudent-nebula-receiver-") as temporary:
         directory = Path(temporary)
         try:
-            probe(nebula, certificate, directory, args.signing_fixture)
+            probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture)
         except Exception:
             for log in sorted(directory.glob("node-*.log")):
                 print(f"{log.name}:\n{log.read_text()[-5000:]}", file=sys.stderr)
