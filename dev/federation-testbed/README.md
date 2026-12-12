@@ -15,7 +15,8 @@ recovery and the physical pilot remain open.
 
 The receiver probe exercises Nebula v1.12.0 with actual TUN interfaces and an
 application TCP echo service. It requires Linux user and network namespaces,
-`/dev/net/tun`, Python 3.10+, `ip`, `unshare`, `nsenter`, and the two pinned
+`/dev/net/tun`, Python 3.10+ with PyYAML and SQLite 3.37+, `ip`, `unshare`,
+`nsenter`, and the two pinned
 [upstream binaries](https://github.com/slackhq/nebula/releases/tag/v1.12.0).
 Verify the archive against the release asset's digest before extracting it.
 
@@ -34,9 +35,39 @@ still exchange traffic.
 The JSON report distinguishes a completed reload from tunnel teardown and from
 the observed application outcomes. The work directory and logs are temporary.
 
-This exercises a manually supplied blocklist for one Linux receiver. Mapping
-Prudent admission decisions to issued fingerprints, authenticated multi-receiver
-distribution, and mobile apply behavior remain #71/#72 requirements.
+The probe uses synthetic Prudent manifests and a removal marker. It verifies
+and records both certificates in a fresh durable inventory before producing the
+receiver blocklist. The probe supplies the result directly to one Linux
+receiver. Authenticated multi-receiver distribution and mobile apply behavior
+remain #71/#72 requirements.
+
+## Operate the local Nebula issuance inventory
+
+Use a private directory owned by the inventory operator, with mode `0700`.
+Keep the trusted CA bundle and Prudent artifact inputs under operator control.
+A cert signer should use the manifest's remaining absolute lifetime and hold
+back the certificate until `record` succeeds. Supply every approved endpoint
+address including its prefix. Repeat `--network` for a multi-address endpoint.
+
+```sh
+inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" init
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" record \
+  --manifest "$manifest" --certificate "$host_certificate" --ca "$ca_bundle" \
+  --nebula-cert "$nebula_cert" --network 10.252.0.5/24
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" withdraw --marker "$marker"
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" snapshot
+```
+
+Include all certificates that may already be in use before relying on this
+inventory. A reported `withdrawn_subjects_without_records` greater than zero
+requires reconciliation with the issuing inventory. An empty snapshot alone
+cannot establish coverage. `snapshot` outputs a generation and a receiver
+`pki.blocklist` object, with the count of withdrawals that lack issuance
+records. Integrators must merge the fingerprint list with existing receiver
+configuration and preserve other denies. Publishing the snapshot gives no
+receiver apply acknowledgement. Whole-database restore and multi-operator
+coordination require separate continuity and recovery controls. [ADR-0149](../../decisions/ADR-0149-nebula-issuance-inventory.md)
 
 ## Run an observation smoke
 
