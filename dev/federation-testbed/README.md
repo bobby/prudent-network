@@ -8,8 +8,35 @@ that they deny a revoked member's traffic.
 
 The full consumer obligations are in
 [`docs/consumer-enforcement.md`](../../docs/consumer-enforcement.md). Actual
-upstream application, receiver acknowledgements, retained-credential denial,
-existing-session behavior, outage recovery and the physical pilot remain open.
+upstream application from Prudent artifacts, receiver acknowledgements, outage
+recovery and the physical pilot remain open.
+
+## Run the isolated Nebula receiver probe
+
+The receiver probe exercises Nebula v1.12.0 with actual TUN interfaces and an
+application TCP echo service. It requires Linux user and network namespaces,
+`/dev/net/tun`, Python 3.10+, `ip`, `unshare`, `nsenter`, and the two pinned
+[upstream binaries](https://github.com/slackhq/nebula/releases/tag/v1.12.0).
+Verify the archive against the release asset's digest before extracting it.
+
+```sh
+python3 dev/federation-testbed/scripts/probe-nebula-receiver.py --bin-dir /path/to/nebula-v1.12.0
+```
+
+The probe generates temporary certificates and starts four nodes behind an
+isolated bridge with no internet route. Both synthetic certificates for the
+removed member and a retained control first exchange traffic. The probe applies
+both fingerprints at the receiver, keeps testing the established TCP session,
+and checks fresh handshakes after a restart. The removed member's certificates
+share one public key and come from two trusted CAs. Distinct overlay addresses
+let both certificates participate in the same run. The retained control must
+still exchange traffic.
+The JSON report distinguishes a completed reload from tunnel teardown and from
+the observed application outcomes. The work directory and logs are temporary.
+
+This exercises a manually supplied blocklist for one Linux receiver. Mapping
+Prudent admission decisions to issued fingerprints, authenticated multi-receiver
+distribution, and mobile apply behavior remain #71/#72 requirements.
 
 ## Run an observation smoke
 
