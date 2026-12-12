@@ -89,6 +89,20 @@ enum Cmd {
         #[arg(long, value_name = "HTTPS_PREFIX")]
         log_url: String,
     },
+    /// Assemble a recipient presentation from logged member, trust and Group bundles.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    BuildCredentialPresentation {
+        #[arg(long, value_name = "FILE")]
+        member: PathBuf,
+        /// Trust credential bundles in anchor-to-issuer order.
+        #[arg(long, value_name = "FILE")]
+        chain: Vec<PathBuf>,
+        /// Applicable Federation Group bundles.
+        #[arg(long, value_name = "FILE")]
+        group: Vec<PathBuf>,
+        #[arg(long, value_name = "NEW_FILE")]
+        out: PathBuf,
+    },
     /// Run the daemon. Loads the config, derives the hybrid cert from
     /// the on-disk PEM keyset, binds the QUIC endpoint, exposes the
     /// stats UDS, and blocks until SIGTERM / SIGINT.
@@ -277,6 +291,13 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             );
             Ok(())
         }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::BuildCredentialPresentation {
+            member,
+            chain,
+            group,
+            out,
+        } => cmd_build_credential_presentation(&member, &chain, &group, &out),
         Cmd::Run { config } => cmd_run(&config),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),
@@ -296,6 +317,38 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             cmd_gen_stub_site_root(&out, did.as_deref(), seed_hex.as_deref())
         }
     }
+}
+
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+fn cmd_build_credential_presentation(
+    member: &std::path::Path,
+    chain: &[PathBuf],
+    group: &[PathBuf],
+    out: &std::path::Path,
+) -> Result<(), DaemonError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let bytes =
+        prudent_mesh::daemon::trust_anchors::build_credential_presentation(member, chain, group)?;
+    let output_error = |source| DaemonError::CredentialPresentationOutput {
+        path: out.to_path_buf(),
+        source,
+    };
+    let directory = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(output_error)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(output_error)?;
+    temp.write_all(&bytes).map_err(output_error)?;
+    temp.as_file().sync_all().map_err(output_error)?;
+    temp.persist_noclobber(out)
+        .map_err(|error| output_error(error.error))?;
+    Ok(())
 }
 
 #[cfg(all(unix, not(madsim)))]

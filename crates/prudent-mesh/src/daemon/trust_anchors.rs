@@ -147,6 +147,8 @@ pub fn validate_member_vc(path: &Path) -> Result<(), DaemonError> {
 pub enum CredentialPresentationError {
     #[error("read presentation: {0}")]
     Io(#[from] std::io::Error),
+    #[error("presentation exceeds the trust path or federation Group count cap")]
+    TooManyEntries,
     #[error("presentation exceeds the per-file or aggregate byte limit")]
     TooLarge,
     #[error(transparent)]
@@ -201,8 +203,21 @@ fn load_recipient_presentation(
     limit: usize,
     signed_member: &[u8],
 ) -> Result<(VcPresentation, usize), CredentialPresentationError> {
-    use prudent_core::credentials::{FederationGroup, MemberVC, XSiteTC};
+    let bytes = read_presentation_bytes(path, limit)?;
+    let presentation = VcPresentation::decode(&bytes)?;
+    let member = LoggedEnvelope44::decode(&presentation.vc_cbor)?;
+    if member.envelope.encode().map_err(BundleError::from)? != signed_member {
+        return Err(CredentialPresentationError::MemberMismatch);
+    }
+    validate_presentation_evidence(&presentation, &member)?;
+    Ok((presentation, bytes.len()))
+}
 
+#[cfg(feature = "admission-trust")]
+fn read_presentation_bytes(
+    path: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, CredentialPresentationError> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(limit as u64 + 1)
@@ -210,11 +225,16 @@ fn load_recipient_presentation(
     if bytes.len() > limit {
         return Err(CredentialPresentationError::TooLarge);
     }
-    let presentation = VcPresentation::decode(&bytes)?;
-    let member = LoggedEnvelope44::decode(&presentation.vc_cbor)?;
-    if member.envelope.encode().map_err(BundleError::from)? != signed_member {
-        return Err(CredentialPresentationError::MemberMismatch);
-    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "admission-trust")]
+fn validate_presentation_evidence(
+    presentation: &VcPresentation,
+    member: &LoggedEnvelope44,
+) -> Result<(), CredentialPresentationError> {
+    use prudent_core::credentials::{FederationGroup, MemberVC, XSiteTC};
+
     let claim = MemberVC::decode_from_envelope(&member.envelope)?;
     let log_id = member.receipt.inclusion.log_id;
     let mut previous_subject = None;
@@ -239,7 +259,57 @@ fn load_recipient_presentation(
         }
         FederationGroup::decode_from_envelope(&group.envelope)?;
     }
-    Ok((presentation, bytes.len()))
+    Ok(())
+}
+
+/// Build a canonical on-disk presentation from existing logged bundles.
+/// This checks the file and evidence shape. The receiving peer authorizes it.
+#[cfg(feature = "admission-trust")]
+pub fn build_credential_presentation(
+    member_path: &Path,
+    chain_paths: &[PathBuf],
+    group_paths: &[PathBuf],
+) -> Result<Vec<u8>, DaemonError> {
+    use crate::trust::vc_present::MAX_VC_PRESENTATION_BYTES;
+    use prudent_admission::verifier::chain::MAX_CHAIN_HOPS;
+    use prudent_core::credentials::MAX_PRESENTED_GROUPS;
+
+    let assemble_error = |source| DaemonError::CredentialPresentationLoad {
+        path: member_path.to_path_buf(),
+        source,
+    };
+    if chain_paths.len() > MAX_CHAIN_HOPS || group_paths.len() > MAX_PRESENTED_GROUPS {
+        return Err(assemble_error(CredentialPresentationError::TooManyEntries));
+    }
+
+    let member = load_member_vc(member_path)?;
+    let vc_cbor = member.encode().map_err(DaemonError::MemberVcEncode)?;
+    let mut remaining = MAX_VC_PRESENTATION_BYTES
+        .checked_sub(vc_cbor.len())
+        .ok_or_else(|| assemble_error(CredentialPresentationError::TooLarge))?;
+    let mut load_entries = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| {
+                let entry = read_presentation_bytes(path, remaining.min(MAX_MEMBER_VC_BYTES))
+                    .map_err(|source| DaemonError::CredentialPresentationLoad {
+                        path: path.clone(),
+                        source,
+                    })?;
+                remaining -= entry.len();
+                Ok(entry)
+            })
+            .collect::<Result<Vec<_>, DaemonError>>()
+    };
+    let presentation = VcPresentation {
+        vc_cbor,
+        chain_cbor: load_entries(chain_paths)?,
+        federation_groups_cbor: load_entries(group_paths)?,
+    };
+    validate_presentation_evidence(&presentation, &member).map_err(assemble_error)?;
+    presentation
+        .encode()
+        .map_err(|error| assemble_error(error.into()))
 }
 
 // ---- Admission Verifier construction (3-D.3c.1) --------------------------

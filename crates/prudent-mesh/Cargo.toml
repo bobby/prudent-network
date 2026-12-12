@@ -62,9 +62,11 @@ daemon = [
     "dep:getrandom",
     "dep:clap",
     "dep:tracing-subscriber",
+    "dep:tempfile",
 ]
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 # Wire types + identity + hybrid signing/verify primitives + the
 # project-wide `Clock` trait. ADR-0041 wire types live here; ADR-0042
 # promoted the `Clock` trait from prudent-admission into prudent-core
