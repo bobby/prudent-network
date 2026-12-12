@@ -7,6 +7,9 @@
 **Date:** 2026-12-11
 **Related:** #63, #80, #67, #74; ADR-0018, ADR-0091, ADR-0096, ADR-0099
 
+The Message 3 signing-input computation was superseded by
+[ADR-0144](ADR-0144-rac-member-signing-input.md).
+
 ## Problem
 
 The RAC issuer trusts a raw member-key registry, permits a missing status source,

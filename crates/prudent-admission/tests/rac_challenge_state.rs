@@ -135,6 +135,38 @@ fn invalid_proof_fields_preserve_a_legitimate_challenge() {
 }
 
 #[test]
+fn retired_digest_proof_is_rejected_without_consuming_the_challenge() {
+    use prudent_core::crypto::primitives::sign_ed25519;
+    use prudent_core::reaffirmation::{proof_signing_input, RAC_PROOF_DOMAIN_TAG};
+    use sha2::{Digest, Sha256};
+
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let f = Fixture::new(store.clone());
+    let challenge = f.challenge(NOW);
+    let valid = f.proof(&challenge);
+    let current_input = proof_signing_input(&challenge, f.server.site_verifying_key().as_bytes());
+    let fields = current_input.strip_prefix(RAC_PROOF_DOMAIN_TAG).unwrap();
+    let mut old_input = b"prudent-rac-proof-v1\0".to_vec();
+    old_input.extend_from_slice(fields);
+    let digest = Sha256::digest(old_input);
+    let retired = ReAffirmProof {
+        challenge_id: valid.challenge_id,
+        member_sig: sign_ed25519(&f.world.member.secret.ed25519, &digest),
+    };
+    assert!(matches!(
+        f.server.handle_proof(
+            &retired.encode(),
+            &f.world.evidence,
+            prudent_core::clock::FixedClock::new(NOW + 1).decision(),
+            [0x33; 16],
+        ),
+        Err(RacError::MemberSignatureFailed)
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    f.redeem(&valid, NOW + 2);
+}
+
+#[test]
 fn malformed_and_oversized_proofs_do_not_consume() {
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::new(store.clone());

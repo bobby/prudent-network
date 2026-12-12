@@ -1,6 +1,8 @@
 //! Bounded, credential-bound RAC challenge flow (ADR-0100).
 //! Member proofs bind every signed challenge field using the raw L25 layout.
 
+use alloc::vec::Vec;
+
 use dcbor::{CBORCase, Map};
 use thiserror::Error;
 
@@ -80,15 +82,15 @@ pub(crate) fn open_message_with_limit(
     }
 }
 
-/// Raw member proof preimage prefix (L25); all fields are individually
+/// Literal member proof signing prefix (L25). All fields are individually
 /// u32-length-prefixed, including each eight-byte big-endian timestamp.
-pub const RAC_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v1\0";
+pub const RAC_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v2\0";
 
-/// SHA-256 of tag and length-prefixed challenge ID, nonce, Site timestamp,
-/// challenge expiry, authority expiry, VC ID, credential digest, Site DID and the pinned Site Ed25519 public key.
+/// Ed25519 signing bytes containing the tag and length-prefixed challenge ID,
+/// nonce, Site timestamp, challenge expiry, authority expiry, VC ID,
+/// credential digest, Site DID and pinned Site Ed25519 public key.
 /// Both the production member builder and issuer use this exact helper.
-pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
+pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32]) -> Vec<u8> {
     let issued = challenge.site_timestamp.to_be_bytes();
     let expires = challenge.valid_until.to_be_bytes();
     let authority = challenge.authority_valid_until.to_be_bytes();
@@ -103,11 +105,10 @@ pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32
         challenge.site_did.as_str().as_bytes(),
         site_ed25519,
     ];
-    let mut hash = Sha256::new();
-    hash.update(RAC_PROOF_DOMAIN_TAG);
+    let mut input = RAC_PROOF_DOMAIN_TAG.to_vec();
     for field in fields {
-        hash.update((field.len() as u32).to_be_bytes());
-        hash.update(field);
+        input.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        input.extend_from_slice(field);
     }
-    hash.finalize().into()
+    input
 }
