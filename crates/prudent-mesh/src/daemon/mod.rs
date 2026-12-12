@@ -21,6 +21,8 @@
 
 #[cfg(feature = "admission-trust")]
 pub mod checkpoint;
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+mod checkpoint_refresh;
 pub mod config;
 pub mod keyfile;
 // NB: no outer `///` doc here on purpose. `provision.rs`'s own `//!`
@@ -445,7 +447,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
                 });
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
-            clock,
+            clock: clock.clone(),
             revocation_source,
             admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
@@ -584,6 +586,15 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         )?,
     };
 
+    #[cfg(feature = "admission-trust")]
+    let checkpoint_refresh = startup_trust.checkpoint_refresh.map(|source| {
+        tokio::spawn(checkpoint_refresh::run(
+            source,
+            clock,
+            runtime_shutdown_tx.subscribe(),
+        ))
+    });
+
     // Block on signals. SIGTERM/SIGINT exit the loop; SIGHUP
     // triggers a sanity-check reload (Wave D) without affecting
     // the running runtime.
@@ -657,6 +668,13 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         }
         Err(e) => {
             tracing::error!(error = %e, "runtime task panicked or was cancelled");
+        }
+    }
+
+    #[cfg(feature = "admission-trust")]
+    if let Some(task) = checkpoint_refresh {
+        if let Err(error) = task.await {
+            tracing::error!(%error, "checkpoint refresh worker ended unexpectedly");
         }
     }
 

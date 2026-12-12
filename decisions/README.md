@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0125](ADR-0125-scheduled-checkpoint-refresh.md) | Schedule opt-in log-wide checkpoint refresh in the native daemon | Accepted | 2026-12-11 |
 | [0124](ADR-0124-local-checkpoint-ancestry-for-receipts.md) | Verify older receipts against a fresh append-only head using local consistency proofs | Accepted | 2026-12-11 |
 | [0123](ADR-0123-operator-checkpoint-tile-refresh.md) | Refresh the pinned checkpoint floor from C2SP hash tiles | Accepted | 2026-12-11 |
 | [0122](ADR-0122-status-only-admission-snapshot.md) | Remove unsigned checkpoint state from the local admission snapshot | Accepted | 2026-12-11 |

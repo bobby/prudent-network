@@ -54,7 +54,15 @@ pub fn tile_source(
     config: &CheckpointHistoryConfig,
     log_url: &str,
 ) -> Result<prudent_admission::transparency::CheckpointTileSource, DaemonError> {
-    let history = std::sync::Arc::new(open(config)?);
+    tile_source_with_history(config, log_url, std::sync::Arc::new(open(config)?))
+}
+
+#[cfg(all(unix, not(madsim)))]
+pub(super) fn tile_source_with_history(
+    config: &CheckpointHistoryConfig,
+    log_url: &str,
+    history: std::sync::Arc<CheckpointHistory>,
+) -> Result<prudent_admission::transparency::CheckpointTileSource, DaemonError> {
     prudent_admission::transparency::CheckpointTileSource::new(log_url, config.pin()?, history)
         .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))
 }

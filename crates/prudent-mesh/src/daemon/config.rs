@@ -117,6 +117,8 @@ pub struct CheckpointHistoryConfig {
     origin: String,
     #[serde(deserialize_with = "de_checkpoint_verifier")]
     verifier_key: String,
+    #[serde(default, deserialize_with = "de_checkpoint_refresh_url")]
+    pub(super) refresh_url: Option<String>,
 }
 
 impl CheckpointHistoryConfig {
@@ -126,6 +128,7 @@ impl CheckpointHistoryConfig {
             path,
             origin,
             verifier_key,
+            refresh_url: None,
         }
     }
 
@@ -134,7 +137,13 @@ impl CheckpointHistoryConfig {
             return Err(ConfigError::CheckpointHistoryPath);
         }
         #[cfg(feature = "admission-trust")]
-        self.pin()?;
+        {
+            self.pin()?;
+            if let Some(url) = &self.refresh_url {
+                prudent_admission::transparency::CheckpointTileSource::validate_prefix(url)
+                    .map_err(ConfigError::CheckpointRefreshUrl)?;
+            }
+        }
         Ok(())
     }
 
@@ -156,6 +165,21 @@ fn de_checkpoint_origin<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Strin
 
 fn de_checkpoint_verifier<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
     de_checkpoint_string::<D, 4096>(de)
+}
+
+fn de_checkpoint_refresh_url<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    let url = Option::<String>::deserialize(de)?;
+    if url
+        .as_ref()
+        .is_some_and(|url| url.is_empty() || url.len() > 2048)
+    {
+        return Err(serde::de::Error::custom(
+            "checkpoint refresh URL length is out of bounds",
+        ));
+    }
+    Ok(url)
 }
 
 fn de_checkpoint_string<'de, D: serde::Deserializer<'de>, const CAP: usize>(
@@ -217,6 +241,9 @@ pub enum ConfigError {
     #[cfg(feature = "admission-trust")]
     #[error("checkpoint pin rejected: {0}")]
     CheckpointPin(#[source] prudent_admission::transparency::ContentLogError),
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint refresh URL: {0}")]
+    CheckpointRefreshUrl(#[source] prudent_admission::transparency::RekorError),
     #[error(
         "HTTPS status requires an admission-trust build and a configured admission_snapshot_path"
     )]
