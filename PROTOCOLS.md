@@ -208,6 +208,10 @@ and RFC 9596 defines the COSE `typ` header. See [RFC 8392](https://www.rfc-edito
 and [RFC 9596](https://www.rfc-editor.org/rfc/rfc9596.html). Replace pre-release
 test and provisioned artifacts with the current profile.
 
+See the [consumer cryptographic profiles](docs/consumer-cryptography.md) for
+the path-specific claims and [ADR-0146](decisions/ADR-0146-consumer-crypto-profiles.md)
+for the proposed pilot requirements and migration policy.
+
 ### 3.2 KEM (key encapsulation) algorithms
 
 | Algorithm | Standard | IANA TLS/COSE | Status | Notes |

@@ -7,6 +7,9 @@ pilot. All adapter deployments remain **experimental** until their real apply
 and traffic-denial contract is demonstrated. Selecting the first consumer and
 devices remains #60; this document neither selects nor retires a data plane.
 
+The [consumer cryptographic profiles](consumer-cryptography.md) document
+key agreement, authentication, forward secrecy and recovery for these paths.
+
 ## What a successful operation establishes
 
 1. **Verification:** a credential/path has passed the verifier's signature,
