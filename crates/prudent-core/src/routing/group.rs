@@ -103,9 +103,7 @@ pub const GROUP_FRAME_DOMAIN_TAG: &[u8] = b"prudent-group-frame-v1\0";
 /// Build the MLS `authenticated_data` (AAD) that binds a [`GroupFrame`]'s
 /// cleartext metadata to its ciphertext (ADR-0078 §3).
 ///
-/// Layout (domain-tag + per-field length prefix, identical discipline to
-/// [`crate::reaffirmation::proof_signing_input`], but returning the raw bytes
-/// rather than a digest — see the module docs):
+/// Layout of the literal tag and the authenticated fields:
 ///
 /// ```text
 /// GROUP_FRAME_DOMAIN_TAG

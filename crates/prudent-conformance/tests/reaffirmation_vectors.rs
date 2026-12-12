@@ -48,7 +48,7 @@ fn signed_flow_content_and_reciprocal_proof_bytes_match() {
     assert_eq!(challenge.vc_id, request.vc_id);
     assert_eq!(
         proof_signing_input(&challenge, site.as_bytes()).as_slice(),
-        k["proof_digest"]
+        k["proof_input"]
     );
     let proof = ReAffirmProof::decode(&read("positive/proof.cbor")).unwrap();
     assert_eq!(proof.encode(), read("positive/proof.cbor"));

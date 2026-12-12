@@ -1,4 +1,4 @@
-# Credential-bound RAC witnesses (ADR-0100)
+# Credential-bound RAC witnesses (ADR-0100 and ADR-0144)
 
 These are **public synthetic test identities**, including the explicitly named
 member seed in `synthetic-witness.tsv`. Never deploy these keys. Generate after
@@ -7,8 +7,8 @@ the credential corpus with `cargo run -p prudent-core --example gen-reaffirmatio
 Positive request, signed challenge, compact proof and signed RAC reference the
 exact inner hybrid `member-vc-001` envelope copied as `positive/member.cbor`.
 The digest excludes detachable transparency metadata. The Go standard crypto
-oracle independently verifies the member/challenge signatures, recomputes both
-tagged digests (including pinned Site signing-key context) and regenerates byte-identical member proof/signature bytes.
+oracle independently verifies the member/challenge signatures, recomputes the credential digest and literal member signing input with the
+pinned Site key, and regenerates byte-identical proof and signature bytes.
 
 The ten negative files contain old/extra-field maps or invalid RAC lifetimes.
 Every signed negative has a valid Site signature under the correct COSE purpose;

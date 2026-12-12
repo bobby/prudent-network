@@ -1,4 +1,4 @@
-// Test-only ADR-0100 wire and raw-signature oracle. This does not implement
+// Test-only ADR-0100 and ADR-0144 wire and raw-signature oracle. This does not implement
 // membership status, federation policy or the full credential peer (#74).
 package cose
 
@@ -151,8 +151,8 @@ var challengeShape = map[string]int{"challenge_id": 16, "nonce": 16, "site_times
 var proofShape = map[string]int{"challenge_id": 16, "member_sig": 64}
 var racShape = map[string]int{"rac_id": 16, "vc_id_ref": 16, "credential_digest": 32, "issued_at": 0, "valid_until": 0, "issuer_did": -1}
 
-func rawProofDigest(c map[string]flatValue, sitePublic []byte) [32]byte {
-	input := []byte("prudent-rac-proof-v1\x00")
+func rawProofInput(c map[string]flatValue, sitePublic []byte) []byte {
+	input := []byte("prudent-rac-proof-v2\x00")
 	for _, name := range []string{"challenge_id", "nonce", "site_timestamp", "valid_until", "authority_valid_until", "vc_id", "credential_digest", "site_did"} {
 		data := c[name].data
 		if c[name].kind == 0 {
@@ -162,8 +162,7 @@ func rawProofDigest(c map[string]flatValue, sitePublic []byte) [32]byte {
 		input = append(input, data...)
 	}
 	input = binary.BigEndian.AppendUint32(input, uint32(len(sitePublic)))
-	input = append(input, sitePublic...)
-	return sha256.Sum256(input)
+	return append(input, sitePublic...)
 }
 func encodeProof(id, sig []byte) []byte {
 	// Independently order the four canonical map keys, with literal v=1.
@@ -239,11 +238,11 @@ func TestIndependentReaffirmationBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hash := rawProofDigest(challenge, metadata["site_ed25519"])
-	if !bytes.Equal(hash[:], metadata["proof_digest"]) {
-		t.Fatal("raw preimage drift (tag, field order or individual timestamp prefixes)")
+	input := rawProofInput(challenge, metadata["site_ed25519"])
+	if !bytes.Equal(input, metadata["proof_input"]) {
+		t.Fatal("raw signing input drift (tag, field order or individual timestamp prefixes)")
 	}
-	if !ed25519.Verify(metadata["member_ed25519"], hash[:], proof["member_sig"].data) {
+	if !ed25519.Verify(metadata["member_ed25519"], input, proof["member_sig"].data) {
 		t.Fatal("member proof did not verify")
 	}
 	if !bytes.Equal(request["credential_digest"].data, digest[:]) || !bytes.Equal(challenge["credential_digest"].data, digest[:]) || !bytes.Equal(proof["challenge_id"].data, challenge["challenge_id"].data) {
@@ -254,7 +253,7 @@ func TestIndependentReaffirmationBinding(t *testing.T) {
 	if !bytes.Equal(key.Public().(ed25519.PublicKey), metadata["member_ed25519"]) {
 		t.Fatal("synthetic key mismatch")
 	}
-	if !bytes.Equal(encodeProof(challenge["challenge_id"].data, ed25519.Sign(key, hash[:])), proofWire) {
+	if !bytes.Equal(encodeProof(challenge["challenge_id"].data, ed25519.Sign(key, input)), proofWire) {
 		t.Fatal("reciprocal proof bytes differ")
 	}
 	for _, field := range []string{"challenge_id", "nonce", "site_timestamp", "valid_until", "authority_valid_until", "vc_id", "credential_digest", "site_did"} {
@@ -267,16 +266,16 @@ func TestIndependentReaffirmationBinding(t *testing.T) {
 			changed.data[0] ^= 1
 		}
 		challenge[field] = changed
-		wrong := rawProofDigest(challenge, metadata["site_ed25519"])
-		if ed25519.Verify(metadata["member_ed25519"], wrong[:], proof["member_sig"].data) {
+		wrong := rawProofInput(challenge, metadata["site_ed25519"])
+		if ed25519.Verify(metadata["member_ed25519"], wrong, proof["member_sig"].data) {
 			t.Fatal("unbound field", field)
 		}
 		challenge[field] = original
 	}
 	wrongSite := bytes.Clone(metadata["site_ed25519"])
 	wrongSite[0] ^= 1
-	wrongContext := rawProofDigest(challenge, wrongSite)
-	if ed25519.Verify(metadata["member_ed25519"], wrongContext[:], proof["member_sig"].data) {
+	wrongContext := rawProofInput(challenge, wrongSite)
+	if ed25519.Verify(metadata["member_ed25519"], wrongContext, proof["member_sig"].data) {
 		t.Fatal("unbound Site key")
 	}
 	for _, name := range []string{"request-legacy", "request-extra-field", "proof-legacy", "proof-extra-field"} {

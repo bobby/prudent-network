@@ -56,6 +56,7 @@ Sections (omit if N/A):
 | [0141](ADR-0141-bounded-outage-policy.md) | Bound admission and recovery during outages | Proposed | 2026-12-11 |
 | [0142](ADR-0142-scoped-identity-lifecycle.md) | Scope member identity and authorize device-key transitions | Proposed | 2026-12-11 |
 | [0143](ADR-0143-disaster-signing-inputs.md) | Distinguish raw disaster authorization signatures by role | Accepted | 2026-12-11 |
+| [0144](ADR-0144-rac-member-signing-input.md) | Sign the literal RAC member proof input | Accepted | 2026-12-11 |
 | [0139](ADR-0139-offline-offer-redemption.md) | Redeem offline offers atomically within issuer scope | Accepted | 2026-12-11 |
 | [0138](ADR-0138-group-bound-l2-controls.md) | Bind L2 control signatures to the configured group | Accepted | 2026-12-11 |
 | [0137](ADR-0137-network-bound-routing.md) | Bind routing control signatures to the configured network | Accepted | 2026-12-11 |

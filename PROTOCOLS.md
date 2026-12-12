@@ -134,12 +134,12 @@ expected purpose or binding solely from untrusted envelope content. This is the
 maintainer-approved COSE-only L25 amendment (ADR-0087); raw non-COSE signatures
 retain their literal tag-and-length-prefix rule.
 
-ADR-0100 specifies the remaining raw RAC member proof in *Prudent Admission*
-§7: its tagged SHA-256 preimage includes a u32 big-endian length before each
-challenge field, including all timestamps. The Site's challenge and RAC still
-use standard COSE purposes. The credential-content digest is separately tagged
-and excludes detachable transparency metadata; neither digest is a capability
-grant or a claim to solve the #63/#80 time/freshness policy gates.
+[ADR-0144](decisions/ADR-0144-rac-member-signing-input.md) specifies the raw
+RAC member proof in *Prudent Admission* §7. Ed25519 signs the literal proof tag
+followed by a u32 big-endian length and bytes for each challenge field,
+including the pinned Site key context. The Site's challenge and RAC use
+standard COSE purposes. The separately tagged credential-content digest
+excludes detachable transparency metadata.
 
 Receive operations enforce their artifact-specific encoded byte budget;
 ordinary codec decoding defaults to 1 MiB. An explicit receiver-selected budget

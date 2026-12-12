@@ -192,7 +192,7 @@ fn main() {
     )
     .unwrap();
     // These are public test seeds, not a private-key export mechanism.
-    let metadata=format!("site_ed25519\t{}\nsite_mldsa44\t{}\nmember_ed25519\t{}\nsynthetic_member_ed_seed\t{}\ncredential_digest\t{}\nproof_digest\t{}\n",
+    let metadata=format!("site_ed25519\t{}\nsite_mldsa44\t{}\nmember_ed25519\t{}\nsynthetic_member_ed_seed\t{}\ncredential_digest\t{}\nproof_input\t{}\n",
         hex(&site_keys.ed25519.to_bytes()),hex(&KeySetBytes::from(&site_keys).mldsa),
         hex(&subject.ed25519.verifying_key().to_bytes()),hex(&subject.ed25519.to_bytes()),
         hex(&digest.0),hex(&proof_signing_input(&challenge, &site_keys.ed25519.to_bytes())));

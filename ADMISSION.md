@@ -644,13 +644,13 @@ reaffirm_proof = {
 }
 ```
 
-The raw Ed25519 member proof signs SHA-256 of
-`b"prudent-rac-proof-v1\0"` followed by a **u32 big-endian length before every
+The raw Ed25519 member proof directly signs
+`b"prudent-rac-proof-v2\0"` followed by a **u32 big-endian length before every
 field**, in this exact order: challenge ID, nonce, Site timestamp, challenge
 expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes). All
 three times are eight-byte big-endian values. The issuer reconstructs the
 challenge from immutable cached state; redundant nonce/time/VC echoes are
-removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input` (L25).
+removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input` ([ADR-0144](decisions/ADR-0144-rac-member-signing-input.md), L25).
 
 On a valid proof the issuer returns `COSE_Sign1` under purpose `reaffirmation`,
 with this eight-field payload:
