@@ -1,0 +1,14 @@
+; Public discovery directory. Payload is the canonical BootstrapList
+; with comments omitted. It carries peer thumbprints and addresses.
+; External AAD uses the BootstrapList purpose and the public-directory
+; binding defined in ADR-0136. The envelope is untagged COSE_Sign.
+
+public-bootstrap-directory = [
+  protected: bstr .cbor { 3 => "application/octet-stream" },
+  unprotected: {},
+  payload: bstr .size (1..65536),
+  signatures: [
+    [bstr .cbor { 1 => -19 }, {}, bstr .size 64],
+    [bstr .cbor { 1 => -48 }, {}, bstr .size 2420]
+  ]
+]

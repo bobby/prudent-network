@@ -144,6 +144,13 @@ pub enum DaemonError {
     /// MESH_ROUTING §5.2), so a failure here is a fatal startup error.
     #[error("bootstrap list: {0}")]
     Bootstrap(#[from] BootstrapError),
+    #[error("public bootstrap directory: {0}")]
+    PublicBootstrap(#[from] crate::bootstrap::public_directory::PublicDirectoryError),
+    #[error("could not create public bootstrap directory {path}: {source}")]
+    PublicBootstrapOutput {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("hybrid cert build: {0}")]
     Cert(#[from] crate::tls::CertBuildError),
     #[error("QUIC endpoint bind: {0}")]
@@ -382,30 +389,16 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let secrets = load_keyset(&cfg.keys_dir)?;
     let keyset = keyset_from_secrets(&secrets);
 
-    // Wave C: derive `network_gid` from the operator's bootstrap list
-    // rather than reading it from the TOML config. The bootstrap file
-    // is currently a static unsigned `BootstrapList` (operator has
-    // fs-level trust over the bytes); 3-D.3c will swap to a
-    // `SignedBootstrapList` verified against trust anchors, preserving
-    // this extraction shape.
-    let bootstrap = BootstrapList::load_from_file(&cfg.bootstrap_list_path)?;
+    let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
+    let bootstrap = load_daemon_bootstrap(&cfg, &site_root)?;
     let gid = bootstrap.network_gid;
     tracing::info!(
         network_gid = %hex::encode(gid.as_bytes()),
         peers = bootstrap.peers.len(),
         bootstrap_path = %cfg.bootstrap_list_path.display(),
-        "bootstrap list loaded; network_gid derived from list"
+        "bootstrap list loaded"
     );
 
-    // 3-D.3c.0b: load + decode the Site root pubkey from
-    // `cfg.site_root_pubkey_path`. Fatal on any failure per ADR-0068
-    // §4 — the daemon must not silently degrade trust-anchor
-    // discipline. The loaded value is logged + held; 3-D.3c.1 wires
-    // it into the admission `Verifier` when the `admission-trust`
-    // feature is on. Until then it serves as a startup-time
-    // canary: a corrupt or missing file fails fast, before peers
-    // start connecting against an unbacked trust anchor.
-    let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
     tracing::info!(
         site_did = %site_root.site_did.as_str(),
         site_root_path = %cfg.site_root_pubkey_path.display(),
@@ -821,6 +814,26 @@ fn spawn_kernel_runtime(
     ))
 }
 
+#[cfg(all(unix, not(madsim)))]
+fn load_daemon_bootstrap(
+    cfg: &DaemonConfig,
+    site: &crate::trust::SiteRootPubkey,
+) -> Result<BootstrapList, DaemonError> {
+    if let Some(gid) = cfg.bootstrap_network_gid {
+        let time = prudent_core::clock::DecisionTime::new(std::sync::Arc::new(
+            prudent_core::clock::SystemClock,
+        ));
+        Ok(crate::bootstrap::public_directory::load_public_directory(
+            &cfg.bootstrap_list_path,
+            site,
+            gid,
+            &time,
+        )?)
+    } else {
+        Ok(BootstrapList::load_from_file(&cfg.bootstrap_list_path)?)
+    }
+}
+
 /// Sanity-check reload triggered by `SIGHUP` (Wave D).
 ///
 /// Re-reads the same on-disk artifacts that [`run_daemon`] consumes at
@@ -908,9 +921,26 @@ fn handle_sighup_reload(
         ),
     }
 
-    // 3. Re-load the bootstrap list. Catches: operator swapped in a
-    //    list for the wrong network, corrupted CBOR, missing file.
-    match BootstrapList::load_from_file(&probe_cfg.bootstrap_list_path) {
+    // Probe the Site pin and verify any signed bootstrap directory with it.
+    let site_root = trust_anchors::load_site_root_pubkey(&probe_cfg.site_root_pubkey_path);
+    match &site_root {
+        Ok(_) => tracing::info!(
+            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
+            "reload: site_root_pubkey OK"
+        ),
+        Err(e) => tracing::warn!(
+            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
+            error = %e,
+            "reload: site_root_pubkey FAILED — next restart would refuse to start"
+        ),
+    }
+
+    let bootstrap = if probe_cfg.bootstrap_network_gid.is_some() {
+        site_root.and_then(|site| load_daemon_bootstrap(probe_cfg, &site))
+    } else {
+        BootstrapList::load_from_file(&probe_cfg.bootstrap_list_path).map_err(Into::into)
+    };
+    match bootstrap {
         Ok(list) => tracing::info!(
             network_gid = %hex::encode(list.network_gid.as_bytes()),
             peers = list.peers.len(),
@@ -924,21 +954,6 @@ fn handle_sighup_reload(
         ),
     }
 
-    // 4. Site root pubkey: re-decode (3-D.3c.0b upgraded this
-    //    from a metadata-only probe to a full parse) so a
-    //    corrupted file shows up at SIGHUP time rather than at
-    //    the next restart.
-    match trust_anchors::validate_site_root_pubkey(&probe_cfg.site_root_pubkey_path) {
-        Ok(()) => tracing::info!(
-            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
-            "reload: site_root_pubkey OK"
-        ),
-        Err(e) => tracing::warn!(
-            site_root_path = %probe_cfg.site_root_pubkey_path.display(),
-            error = %e,
-            "reload: site_root_pubkey FAILED — next restart would refuse to start"
-        ),
-    }
     // 5. Member VC files: 3-D.3c.0c upgraded these from
     //    metadata-only probes to full HybridEnvelope44 decodes,
     //    same rationale as site_root_pubkey above. Per-VC
@@ -1025,6 +1040,43 @@ mod tests {
         generate_keys(dir.path()).expect("genkey");
         // load_keyset must succeed against what we just wrote.
         let _bundle = load_keyset(dir.path()).expect("load");
+    }
+
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn configured_public_directory_requires_the_signature() {
+        use crate::bootstrap::{public_directory::sign_public_directory, BootstrapList};
+        use crate::trust::SiteRootPubkey;
+        use prudent_core::address::NetworkGid;
+        use prudent_core::credentials::DidUri;
+        use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("public.cbor");
+        let (keys, secrets) = derive_keyset_from_seed([0x57; 32]);
+        let site = SiteRootPubkey::new(
+            DidUri::new("did:web:relay.example").unwrap(),
+            KeySetBytes::from(&keys),
+        );
+        let config = config::parse_config_str(&format!(
+            "site_root_pubkey_path='/x/site.cbor'\nbootstrap_list_path='{}'\nmember_vc_paths=[]\nbootstrap_network_gid='0102030405'",
+            path.display()
+        )).unwrap();
+        let list = BootstrapList {
+            version: 1,
+            network_gid: NetworkGid::new([1, 2, 3, 4, 5]),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            peers: vec![],
+        };
+        let signed = sign_public_directory(&list, &site, &secrets).unwrap();
+        std::fs::write(&path, signed).unwrap();
+        assert_eq!(load_daemon_bootstrap(&config, &site).unwrap(), list);
+        std::fs::write(&path, list.encode()).unwrap();
+        assert!(matches!(
+            load_daemon_bootstrap(&config, &site),
+            Err(DaemonError::PublicBootstrap(_))
+        ));
     }
 
     #[test]
