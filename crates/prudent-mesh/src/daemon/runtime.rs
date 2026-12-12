@@ -1741,17 +1741,6 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
         }
     }
 
-    // Nothing to dial AND no discovery source → just wait for shutdown. (With
-    // mDNS enabled we proceed even with an empty static list — the loop parks
-    // on the candidate channel until a neighbour is discovered.)
-    if eligible.is_empty() && candidates_rx.is_none() {
-        tracing::info!(
-            "bootstrap_loop: no eligible bootstrap peers and no discovery; sleeping until shutdown"
-        );
-        let _ = shutdown_rx.recv().await;
-        return Ok(());
-    }
-
     loop {
         if directory_validity
             .as_ref()
@@ -1764,6 +1753,17 @@ pub async fn bootstrap_loop<T: crate::tun::TunDevice + 'static>(
             });
             directory.clear();
             directory_validity = None;
+        }
+
+        // Nothing to dial AND no discovery source → just wait for shutdown. (With
+        // mDNS enabled we proceed even with an empty static list — the loop parks
+        // on the candidate channel until a neighbour is discovered.)
+        if eligible.is_empty() && candidates_rx.is_none() {
+            tracing::info!(
+                "bootstrap_loop: no eligible bootstrap peers and no discovery; sleeping until shutdown"
+            );
+            let _ = shutdown_rx.recv().await;
+            return Ok(());
         }
 
         // Drain any pending mDNS-discovered candidates into the eligible set

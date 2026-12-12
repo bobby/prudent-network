@@ -232,9 +232,10 @@ async fn directory_handshake_finishing_at_expiry_does_not_register() {
         .unwrap()
         .unwrap();
     clock.set(200);
-    let _listener_handshake = timeout(Duration::from_secs(3), incoming.accept().unwrap())
-        .await
-        .unwrap();
+    // The connector can close immediately after its handshake, before
+    // the listener finishes. Keep the listener's Connecting alive and
+    // assert handshake completion at the connector.
+    let _listener_handshake = incoming.accept().unwrap();
     timeout(Duration::from_secs(3), async {
         while connector
             .metrics
