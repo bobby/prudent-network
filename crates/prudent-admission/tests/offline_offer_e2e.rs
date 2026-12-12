@@ -391,3 +391,185 @@ fn full_replay_cache_rejects_new_claims_and_preserves_existing_claims() {
     ));
     assert_eq!(replay.len().unwrap(), MAX_REDEEMED_OFFERS);
 }
+
+#[cfg(all(feature = "durable-status", unix, not(madsim)))]
+mod durable {
+    use std::{path::PathBuf, process::Command, sync::Barrier, thread};
+
+    use prudent_admission::issuer::offline_offer::{
+        SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS,
+    };
+
+    use super::*;
+
+    const STORE_ID: [u8; 32] = [0xB3; 32];
+    const CHILD_PATH: &str = "PRUDENT_OFFLINE_REDEMPTION_CHILD_DATABASE";
+
+    #[test]
+    fn persisted_claim_survives_worker_exit() {
+        let (issuer, public_key, signing_key) = site_keys();
+        let wire = build_offer(&sample_offer(), &signing_key)
+            .unwrap()
+            .encode()
+            .unwrap();
+
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let replay = SqliteReplayCache::open_existing(&PathBuf::from(path), STORE_ID).unwrap();
+            validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay).unwrap();
+            // Leave the committed WAL in place without closing SQLite.
+            std::process::exit(0);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let worker = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "durable::persisted_claim_survives_worker_exit"])
+            .env(CHILD_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(
+            worker.status.success(),
+            "child redemption failed: {} {}",
+            String::from_utf8_lossy(&worker.stdout),
+            String::from_utf8_lossy(&worker.stderr)
+        );
+
+        let replay = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        assert!(matches!(
+            validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay),
+            Err(OfferError::Replayed)
+        ));
+        let other = OfflineCredentialOffer {
+            issuer_did: DidUri::new("did:web:other.example").unwrap(),
+            ..sample_offer()
+        };
+        let other_wire = build_offer(&other, &signing_key).unwrap().encode().unwrap();
+        validate_offer(&other_wire, &other.issuer_did, &public_key, NOW_MS, &replay)
+            .expect("another issuer can redeem its own offer ID");
+    }
+
+    #[test]
+    fn independent_connections_share_one_redemption() {
+        let (issuer, public_key, signing_key) = site_keys();
+        let wire = build_offer(&sample_offer(), &signing_key)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let first = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        let second = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        let start = Barrier::new(2);
+        let results = thread::scope(|scope| {
+            let handles = [&first, &second].map(|replay| {
+                scope.spawn(|| {
+                    start.wait();
+                    validate_offer(&wire, &issuer, &public_key, NOW_MS, replay)
+                })
+            });
+            handles.map(|worker| worker.join().unwrap())
+        });
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        for (result, replay) in results.into_iter().zip([&first, &second]) {
+            if let Err(error) = result {
+                assert!(matches!(
+                    error,
+                    OfferError::Replayed | OfferError::ReplayCache(ReplayCacheError::Unavailable)
+                ));
+                assert!(matches!(
+                    validate_offer(&wire, &issuer, &public_key, NOW_MS, replay),
+                    Err(OfferError::Replayed)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn durable_store_checks_identity_and_refuses_implicit_initialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        assert!(SqliteReplayCache::open_existing(&path, STORE_ID).is_err());
+        assert!(!path.exists());
+        assert!(matches!(
+            SqliteReplayCache::initialize(&path, [0; 32]),
+            Err(SqliteReplayCacheError::EmptyId)
+        ));
+        assert!(!path.exists());
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        assert!(SqliteReplayCache::initialize(&path, STORE_ID).is_err());
+        assert!(matches!(
+            SqliteReplayCache::open_existing(&path, [0xC4; 32]),
+            Err(SqliteReplayCacheError::StoreMismatch)
+        ));
+
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("CREATE TABLE unexpected (x INTEGER)", [])
+            .unwrap();
+        assert!(matches!(
+            SqliteReplayCache::open_existing(&path, STORE_ID),
+            Err(SqliteReplayCacheError::Format("unexpected schema object"))
+        ));
+    }
+
+    #[test]
+    fn unavailable_writer_leaves_offer_available_for_retry() {
+        let (issuer, public_key, signing_key) = site_keys();
+        let wire = build_offer(&sample_offer(), &signing_key)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let replay = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        let mut other = rusqlite::Connection::open(&path).unwrap();
+        let reservation = other
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        assert!(matches!(
+            validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay),
+            Err(OfferError::ReplayCache(ReplayCacheError::Unavailable))
+        ));
+        reservation.rollback().unwrap();
+        validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay)
+            .expect("offer remains available after the writer lock is released");
+    }
+
+    #[test]
+    fn durable_capacity_preserves_prior_claims() {
+        let (issuer, public_key, signing_key) = site_keys();
+        let offer = sample_offer();
+        let wire = build_offer(&offer, &signing_key).unwrap().encode().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let replay = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay).unwrap();
+
+        // Occupy the final sequence slot without writing all preceding rows.
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO prudent_offline_claims (sequence, claim) VALUES (?1, ?2)",
+                rusqlite::params![MAX_DURABLE_REDEEMED_OFFERS, [0xE2u8; 32].as_slice()],
+            )
+            .unwrap();
+        let fresh = OfflineCredentialOffer {
+            offer_id: [0xE4; 16],
+            ..offer
+        };
+        let fresh_wire = build_offer(&fresh, &signing_key).unwrap().encode().unwrap();
+        assert!(matches!(
+            validate_offer(&fresh_wire, &issuer, &public_key, NOW_MS, &replay),
+            Err(OfferError::ReplayCache(ReplayCacheError::AtCapacity))
+        ));
+        assert!(matches!(
+            validate_offer(&wire, &issuer, &public_key, NOW_MS, &replay),
+            Err(OfferError::Replayed)
+        ));
+    }
+}
