@@ -128,7 +128,42 @@ def add_gateway_routes(gateways):
                 run(*namespace(gateway, "ip", "-6", "route", "replace", f"{prefix}/64", "dev", "prdt0"))
 
 
-def conduct(directory, daemon, authority, assets, gateways, group_check):
+def check_partition(nodes, endpoints, clients, daemons):
+    alice, bob, carol = clients
+    pending = "synthetic-native-queued-during-partition"
+    run(*namespace(nodes[2], "ip", "link", "set", "upstream", "down"))
+    try:
+        run(*namespace(endpoints[2], "ping", "-6", "-c", "1", "-W", "2", LAN_PREFIXES[2] + "1"))
+        simplex.require(tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
+                        "isolated client still reached the remote relay")
+        accepted = bob.command(f"@Alice {pending}")
+        simplex.require(accepted["type"] == "newChatItems" and simplex.has_message(accepted, pending),
+                        "isolated client did not accept the synthetic send locally")
+        simplex.exchange(carol, alice, "Alice", "synthetic-native-connected-side")
+        simplex.exchange(alice, carol, "Carol", "synthetic-native-connected-reply")
+        premature = alice.observe("newChatItems", lambda event: simplex.has_message(event, pending),
+                                  seconds=OBSERVATION_SECONDS)
+        simplex.require(premature is None, "queued message arrived during the partition")
+    finally:
+        run(*namespace(nodes[2], "ip", "link", "set", "upstream", "up"))
+
+    eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "connected",
+               "isolated client did not regain relay access after link restoration", seconds=25)
+    alice.event("newChatItems", lambda event: simplex.has_message(event, pending))
+    simplex.exchange(alice, bob, "Bob", "synthetic-native-restored-reply")
+    simplex.require(all(daemon.poll() is None for daemon in daemons.values()),
+                    "a native daemon exited during the partition drill")
+    return {
+        "isolated_lan_gateway": "reachable",
+        "isolated_lan_remote_relay": "unreachable",
+        "connected_side_messages": "delivered_both_directions",
+        "isolated_send": "accepted_locally_delivery_not_observed_for_8_seconds",
+        "queued_send_after_link_restoration": "delivered",
+        "fresh_reply_after_link_restoration": "delivered",
+    }
+
+
+def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
     slots, identities = provision(directory, daemon, authority, start_ms, gateways)
@@ -179,6 +214,7 @@ table inet prudent_lab {{
         simplex.exchange(carol, alice, "Alice", "synthetic-native-retained-before")
         size = simplex.verify_transfer(directory, alice, bob, "Bob")
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
+        partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
 
         run(authority, "withdraw", directory, str(start_ms), str(round(time.time() * 1000)))
         eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
@@ -211,6 +247,8 @@ table inet prudent_lab {{
     }
     if group is not None:
         report["group"] = group
+    if partition is not None:
+        report["partition"] = partition
     return report
 
 
@@ -221,8 +259,11 @@ def main():
     parser.add_argument("--authority", type=Path, required=True)
     parser.add_argument("--behind-gateways", action="store_true")
     parser.add_argument("--group-check", action="store_true")
+    parser.add_argument("--partition-check", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.partition_check and not args.behind_gateways:
+        parser.error("--partition-check requires --behind-gateways")
     if args.parent_namespaces is None:
         parents = [os.open(f"/proc/self/ns/{name}", os.O_RDONLY) for name in ("net", "mnt")]
         for parent in parents:
@@ -236,6 +277,8 @@ def main():
             command += ("--behind-gateways",)
         if args.group_check:
             command += ("--group-check",)
+        if args.partition_check:
+            command += ("--partition-check",)
         os.execvp("unshare", command)
     for name, fd in zip(("net", "mnt"), args.parent_namespaces, strict=True):
         parent = os.readlink(f"/proc/self/fd/{fd}")
@@ -247,7 +290,8 @@ def main():
         directory = Path(temporary)
         try:
             result = conduct(directory, args.daemon, args.authority,
-                             simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check)
+                             simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check,
+                             args.partition_check)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)
