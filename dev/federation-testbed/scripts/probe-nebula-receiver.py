@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import selectors
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +18,8 @@ VERSION = "1.12.0"
 SERVICE_PORT = 24567
 REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
+RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
+OPERATOR_BLOCK = "fd" * 32
 SERVICE = """
 import socketserver
 import sys
@@ -112,16 +113,18 @@ def network_node(stack, index):
 
 
 def config_path(directory, node):
+    if node == 1:
+        return directory / "receiver"
     return directory / f"nebula-{node}.json"
 
 
-def write_config(directory, node, fingerprints):
+def write_config(directory, node):
     config = {
         "pki": {
             "ca": str(directory / "trust.crt"),
             "cert": str(directory / f"node-{node}.crt"),
             "key": str(directory / f"node-{node}.key"),
-            "blocklist": fingerprints,
+            "blocklist": [OPERATOR_BLOCK] if node == 1 else [],
             "disconnect_invalid": True,
         },
         "listen": {"host": f"192.0.2.{node}", "port": 4242},
@@ -136,6 +139,10 @@ def write_config(directory, node, fingerprints):
         },
     }
     path = config_path(directory, node)
+    if node == 1:
+        path.mkdir(mode=0o700)
+        config["local_api"]["control"] = {"enabled": True, "socket": str(path / "ctl.sock")}
+        path = path / "10-operator.yaml"
     staging = path.with_suffix(".tmp")
     staging.write_text(json.dumps(config), encoding="utf-8")
     staging.replace(path)
@@ -233,7 +240,7 @@ def probe(nebula, certificate, directory):
             record_manif += ("--ca", directory / "trust.crt")
             run(*inventory, *record_manif)
             recorded_commands.append(record_manif)
-        write_config(directory, index, [])
+        write_config(directory, index)
     require(len(set(fingerprints)) == 2, "expected distinct original and renewal fingerprints")
     run(*inventory, *recorded_commands[0])
     require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
@@ -270,12 +277,38 @@ def probe(nebula, certificate, directory):
                 "inventory omitted or changed a recorded fingerprint")
         require(published["generation"] == 3 and published["withdrawn_subjects_without_records"] == 0,
                 "inventory produced an incomplete withdrawal")
-        write_config(directory, 1, published["pki"]["blocklist"])
+        receiver_dir = config_path(directory, 1)
+        socket_path = receiver_dir / "ctl.sock"
+        eventually(socket_path.is_socket, "receiver did not open its local control socket")
+        applier = (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", receiver_dir)
+        apply = (*applier, "apply", "--nebula", nebula)
+        previous = directory / "previous-inventory.json"
+        previous.write_text(json.dumps({**published, "generation": 2, "pki": {"blocklist": []}}))
+        initial = json.loads(run(*apply, "--snapshot", previous))
+        require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
+        target = directory / "target-inventory.json"
+        target.write_text(json.dumps(published))
+        moved_socket = socket_path.with_suffix(".offline")
+        socket_path.rename(moved_socket)
+        try:
+            require_rejected("Nebula reload was not acknowledged", *apply, "--snapshot", target)
+        finally:
+            moved_socket.rename(socket_path)
+        pending = json.loads(run(*applier, "status"))
+        require(pending["target_generation"] == 3 and pending["last_acknowledged_generation"] == 2
+                and pending["reload_pending"],
+                "failed reload did not retain the pending target and prior acknowledgement")
+        require_rejected("inventory generation regressed", *apply, "--snapshot", previous)
+        require(ping(session) == "echo", "failed reload incorrectly changed live application access")
+        conflict = directory / "conflicting-inventory.json"
+        conflict.write_text(json.dumps({**published, "pki": {"blocklist": []}}))
+        require_rejected("inventory conflicts with the retained generation", *apply,
+                         "--snapshot", conflict)
         receiver_log = directory / "node-1.log"
         reload_requested_at = time.monotonic()
-        daemons[1].send_signal(signal.SIGHUP)
-        eventually(lambda: "Config reload complete" in receiver_log.read_text(),
-                   "receiver did not complete reload")
+        applied = json.loads(run(*apply, "--snapshot", target))
+        require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
+                "target receiver acknowledgement missing")
         continued_after_reload = False
 
         def session_denied():
@@ -293,11 +326,28 @@ def probe(nebula, certificate, directory):
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited during the probe")
 
         events = [json.loads(line) for line in receiver_log.read_text().splitlines()]
-        reload_at = next(datetime.fromisoformat(event["time"]) for event in events
-                         if event["msg"] == "Config reload complete")
+        reload_at = max(datetime.fromisoformat(event["time"]) for event in events
+                        if event["msg"] == "Config reload complete")
+        require(any(event["msg"] == "Blocklisted certificates" and event["fingerprintCount"] == 3
+                    for event in events), "Nebula did not keep the operator's deny entry")
         blocked = {event["fingerprint"]: datetime.fromisoformat(event["time"])
                    for event in events if event["msg"] == "Remote certificate is blocked, tearing down the tunnel"}
         require(blocked.keys() == set(fingerprints), "receiver did not tear down both blocked tunnels")
+        conflict.write_text(json.dumps({**published, "generation": 4, "pki": {"blocklist": []}}))
+        require_rejected("inventory would remove a retained fingerprint", *apply,
+                         "--snapshot", conflict)
+        (receiver_dir / "90-prudent-withdrawals.yaml").unlink()
+        repaired = json.loads(run(*apply, "--snapshot", target))
+        require(repaired == applied, "retry did not reconstruct the missing managed fragment")
+        incomplete = directory / "incomplete-inventory.json"
+        incomplete.write_text(json.dumps({**published, "generation": 4, "withdrawn_subjects_without_records": 1}))
+        result = subprocess.run((*apply, "--snapshot", incomplete),
+                                capture_output=True, text=True, timeout=12)
+        require(result.returncode == 1 and json.loads(result.stdout) ==
+                {"target_generation": 4, "last_acknowledged_generation": 4,
+                 "reload_pending": False, "withdrawn_subjects_without_records": 1},
+                "receiver did not distinguish applied denies from incomplete issuance coverage")
+
         # Discard tunnel state on both sides while retaining the exact certificates
         # and the applied receiver configuration. The next TCP probes require new
         # handshakes rather than depending on the old tunnel's teardown.
@@ -317,6 +367,7 @@ def probe(nebula, certificate, directory):
                 "receiver did not report a blocked handshake from both certificates")
         print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
+                          "last_acknowledged_generation": applied["last_acknowledged_generation"],
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,
                           "reload_to_last_tunnel_teardown_ms": round(

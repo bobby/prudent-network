@@ -53,10 +53,11 @@ Implementation anchors: [common state](../crates/prudent-admission/src/agents/co
 
 The [isolated Nebula receiver probe](../dev/federation-testbed/README.md#run-the-isolated-nebula-receiver-probe)
 exercises upstream Linux traffic with a blocklist built by the local issuance
-inventory. A completed reload can precede the end of established traffic.
-Measure actual application denial and retain separate apply and teardown
-timestamps. Protected input provisioning, certified issuance coverage and
-verified receiver distribution remain #71 work.
+inventory. The local applier preserves operator denies and records a reload
+acknowledgement or a pending target. A completed reload can precede the end
+of established traffic. Measure actual application denial and retain separate
+apply and teardown timestamps. Protected input provisioning, certified issuance
+coverage and verified distribution to all receivers remain #71 work.
 
 | Consumer | New-access denial that must be demonstrated | Existing-session behavior that must be demonstrated | Current gap and failure/restart posture |
 |---|---|---|---|
