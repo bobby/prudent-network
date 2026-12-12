@@ -9,15 +9,16 @@ use std::{
 };
 
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
+use prudent_core::transparency::CheckpointRef;
 use rusqlite::{params, Connection, TransactionBehavior};
 use sigstore_merkle::verify_consistency_proof;
 use sigstore_types::Sha256Hash;
 
 use super::{
     cache::{checkpoint_window, observation_advances, DISASTER_TTL_SECS, NOMINAL_TTL_SECS},
-    proof::MAX_CHECKPOINT_BYTES,
-    verify_signed_checkpoint, CacheStats, LogId, PinnedContentLog, ProofError, STHCache, STHError,
-    STHLookup, SignedCheckpoint,
+    proof::{check_checkpoint_matches, MAX_CHECKPOINT_BYTES},
+    verify_signed_checkpoint, CacheStats, LogId, PinnedContentLog, ProofError, RekorError,
+    STHCache, STHError, STHLookup, SignedCheckpoint,
 };
 use crate::verifier::{
     status_history::{blob, durability, initialize_database, open_database, sync_new_database},
@@ -27,6 +28,7 @@ use crate::verifier::{
 const APP_ID: i64 = 0x50434c31;
 const SCHEMA: &str = include_str!("../../../../spec/local/checkpoint-history.sql");
 pub const MAX_CONSISTENCY_HASHES: usize = 65;
+const MAX_ANCESTORS: i64 = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointHistoryError {
@@ -50,6 +52,8 @@ pub enum CheckpointHistoryError {
     ProofTooLong,
     #[error("checkpoint consistency proof rejected")]
     Consistency,
+    #[error(transparent)]
+    Receipt(#[from] RekorError),
 }
 
 struct Store {
@@ -112,7 +116,10 @@ impl CheckpointHistory {
         if check != "ok" {
             return Err(CheckpointHistoryError::Format("database integrity"));
         }
-        read(&connection, &pin)?;
+        let tx = connection.unchecked_transaction()?;
+        let head = read(&tx, &pin)?;
+        verify_ancestry(&tx, reference(&head), 0)?;
+        tx.commit()?;
         Ok(Self {
             pin,
             store: Mutex::new(Store {
@@ -137,12 +144,41 @@ impl CheckpointHistory {
     }
 
     pub fn lookup(&self, now_secs: u64) -> Result<STHLookup, CheckpointHistoryError> {
-        let ttl = if self.disaster_mode.load(Ordering::Relaxed) {
+        Ok(checkpoint_window(self.current()?, now_secs, self.ttl()))
+    }
+
+    fn ttl(&self) -> u64 {
+        if self.disaster_mode.load(Ordering::Relaxed) {
             DISASTER_TTL_SECS
         } else {
             NOMINAL_TTL_SECS
-        };
-        Ok(checkpoint_window(self.current()?, now_secs, ttl))
+        }
+    }
+
+    fn read_receipt(
+        &self,
+        requested: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, CheckpointHistoryError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CheckpointHistoryError::Unavailable)?;
+        if store.poisoned {
+            return Err(CheckpointHistoryError::Unavailable);
+        }
+        // The signed head and links must come from the same SQLite snapshot.
+        let tx = store.connection.unchecked_transaction()?;
+        let head = read(&tx, &self.pin)?;
+        let (head, deadline) = checkpoint_window(head, now_secs, self.ttl()).require_fresh()?;
+        let mut proven = reference(&head);
+        if requested.tree_size < proven.tree_size {
+            proven = verify_ancestry(&tx, proven, requested.tree_size)?;
+        }
+        check_checkpoint_matches(requested, proven.tree_size, &proven.root_hash)
+            .map_err(RekorError::from)?;
+        tx.commit()?;
+        Ok(deadline)
     }
 
     /// Verify a signed observation and its append-only path to the current
@@ -173,19 +209,24 @@ impl CheckpointHistory {
             return Ok(current);
         }
 
-        let hashes: Vec<_> = consistency_path
-            .iter()
-            .copied()
-            .map(Sha256Hash::from_bytes)
-            .collect();
-        verify_consistency_proof(
-            current.tree_size,
-            next.tree_size,
-            &hashes,
-            &Sha256Hash::from_bytes(current.root_hash),
-            &Sha256Hash::from_bytes(next.root_hash),
-        )
-        .map_err(|_| CheckpointHistoryError::Consistency)?;
+        verify_edge(&reference(&current), &reference(&next), consistency_path)?;
+        if current.tree_size != 0 {
+            tx.execute(
+                "INSERT INTO prudent_checkpoint_ancestor (tree_size, root_hash, proof) VALUES (?1, ?2, ?3)",
+                params![
+                    current.tree_size.to_be_bytes().as_slice(),
+                    current.root_hash.as_slice(),
+                    consistency_path.as_flattened(),
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM prudent_checkpoint_ancestor WHERE tree_size IN (
+                    SELECT tree_size FROM prudent_checkpoint_ancestor
+                    ORDER BY tree_size DESC LIMIT -1 OFFSET ?1
+                )",
+                [MAX_ANCESTORS],
+            )?;
+        }
 
         next.observed_at = time.now_ms()? / 1_000;
         tx.execute(
@@ -211,6 +252,25 @@ impl STHCache for CheckpointHistory {
         })
     }
 
+    fn receipt_deadline(
+        &self,
+        log: &LogId,
+        requested: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        if *log != self.pin.id() {
+            return Err(RekorError::NoCachedSTH);
+        }
+        self.read_receipt(requested, now_secs)
+            .map_err(|error| match error {
+                CheckpointHistoryError::Receipt(error) => error,
+                error => {
+                    tracing::error!(%error, "could not authenticate the retained checkpoint chain");
+                    RekorError::STHUnavailable
+                }
+            })
+    }
+
     fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
         Err(STHError::ProofRequired)
     }
@@ -225,6 +285,74 @@ impl STHCache for CheckpointHistory {
     fn set_disaster_mode(&self, on: bool) {
         self.disaster_mode.store(on, Ordering::Relaxed);
     }
+}
+
+fn reference(checkpoint: &SignedCheckpoint) -> CheckpointRef {
+    CheckpointRef {
+        tree_size: checkpoint.tree_size,
+        root_hash: checkpoint.root_hash,
+    }
+}
+
+fn verify_edge(
+    older: &CheckpointRef,
+    newer: &CheckpointRef,
+    path: &[[u8; 32]],
+) -> Result<(), CheckpointHistoryError> {
+    let hashes: Vec<_> = path.iter().copied().map(Sha256Hash::from_bytes).collect();
+    verify_consistency_proof(
+        older.tree_size,
+        newer.tree_size,
+        &hashes,
+        &Sha256Hash::from_bytes(older.root_hash),
+        &Sha256Hash::from_bytes(newer.root_hash),
+    )
+    .map_err(|_| CheckpointHistoryError::Consistency)
+}
+
+fn verify_ancestry(
+    connection: &Connection,
+    mut proven: CheckpointRef,
+    through_size: u64,
+) -> Result<CheckpointRef, CheckpointHistoryError> {
+    let mut statement = connection.prepare(
+        "SELECT tree_size, root_hash, proof FROM prudent_checkpoint_ancestor
+         ORDER BY tree_size DESC LIMIT ?1",
+    )?;
+    let mut rows = statement.query([MAX_ANCESTORS + 1])?;
+    let mut count = 0;
+    while let Some(row) = rows.next()? {
+        count += 1;
+        if count > MAX_ANCESTORS {
+            return Err(CheckpointHistoryError::Format("ancestor count"));
+        }
+        let tree_size = u64::from_be_bytes(
+            blob(row, 0, 8)?
+                .try_into()
+                .map_err(|_| CheckpointHistoryError::Format("ancestor size"))?,
+        );
+        if tree_size == 0 || tree_size >= proven.tree_size {
+            return Err(CheckpointHistoryError::Format("ancestor order"));
+        }
+        if tree_size < through_size {
+            break;
+        }
+        let root_hash = blob(row, 1, 32)?
+            .try_into()
+            .map_err(|_| CheckpointHistoryError::Format("ancestor root"))?;
+        let proof = blob(row, 2, MAX_CONSISTENCY_HASHES * 32)?;
+        let (path, remainder) = proof.as_chunks::<32>();
+        if path.is_empty() || !remainder.is_empty() {
+            return Err(CheckpointHistoryError::Format("ancestor proof"));
+        }
+        let older = CheckpointRef {
+            tree_size,
+            root_hash,
+        };
+        verify_edge(&older, &proven, path)?;
+        proven = older;
+    }
+    Ok(proven)
 }
 
 fn observation_value(observed_at: u64) -> Result<i64, CheckpointHistoryError> {
@@ -283,16 +411,26 @@ fn validate_schema(connection: &Connection) -> Result<(), CheckpointHistoryError
         [],
         |row| row.get(0),
     )?;
-    let table: String = connection.query_row(
-        "SELECT sql FROM sqlite_schema WHERE name = 'prudent_checkpoint' AND type = 'table'",
-        [],
-        |row| row.get(0),
+    let mut statement = connection.prepare(
+        "SELECT sql FROM sqlite_schema WHERE type = 'table'
+         AND name IN ('prudent_checkpoint', 'prudent_checkpoint_ancestor') ORDER BY name",
     )?;
+    let mut rows = statement.query([])?;
+    let mut actual = Vec::new();
+    while let Some(row) = rows.next()? {
+        actual.push(row.get::<_, String>(0)?);
+    }
     let expected = SCHEMA
-        .split_once("CREATE TABLE")
-        .map(|(_, body)| body.trim_end().trim_end_matches(';'))
-        .ok_or(CheckpointHistoryError::Format("normative schema"))?;
-    if objects != 1 || table.strip_prefix("CREATE TABLE") != Some(expected) {
+        .split("CREATE TABLE ")
+        .skip(1)
+        .map(|body| body.trim_end().trim_end_matches(';'));
+    if objects != 2
+        || actual.len() != 2
+        || !actual
+            .iter()
+            .filter_map(|sql| sql.strip_prefix("CREATE TABLE "))
+            .eq(expected)
+    {
         return Err(CheckpointHistoryError::Format("table schema"));
     }
     Ok(())
@@ -448,6 +586,88 @@ mod tests {
             .observe(&two, &[*b.as_bytes()], clock.decision())
             .unwrap();
         std::process::exit(77);
+    }
+
+    #[test]
+    fn receipt_history_prunes_oldest_links_and_rechecks_retained_proofs_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint.sqlite");
+        let (signer, pin) = signer(1);
+        let original = hash_leaf(b"original");
+        let sibling = hash_leaf(b"subtree fixture");
+        CheckpointHistory::initialize(&path, &pin, &note(&signer, 1, &original), NOW).unwrap();
+        let history = CheckpointHistory::open_existing(&path, pin.clone()).unwrap();
+        let clock = FixedClock::new((NOW + 1) * 1000);
+        let mut root = original;
+        let retained_root = hash_children(&original, &sibling);
+        for height in 1..=MAX_ANCESTORS + 1 {
+            root = hash_children(&root, &sibling);
+            history
+                .observe(
+                    &note(&signer, 1 << height, &root),
+                    &[*sibling.as_bytes()],
+                    clock.decision(),
+                )
+                .unwrap();
+        }
+        drop(history);
+
+        let history = CheckpointHistory::open_existing(&path, pin.clone()).unwrap();
+        let first = CheckpointRef {
+            tree_size: 1,
+            root_hash: *original.as_bytes(),
+        };
+        let retained = CheckpointRef {
+            tree_size: 2,
+            root_hash: *retained_root.as_bytes(),
+        };
+        let wrong = CheckpointRef {
+            tree_size: 2,
+            root_hash: *original.as_bytes(),
+        };
+        assert!(matches!(
+            history.receipt_deadline(&pin.id(), &first, NOW + 1),
+            Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
+        ));
+        assert!(matches!(
+            history.receipt_deadline(&pin.id(), &wrong, NOW + 1),
+            Err(RekorError::Proof(ProofError::CheckpointRootMismatch { .. }))
+        ));
+        let expiry = NOW + 1 + NOMINAL_TTL_SECS;
+        assert_eq!(
+            history
+                .receipt_deadline(&pin.id(), &retained, expiry - 1)
+                .unwrap(),
+            expiry * 1_000
+        );
+        assert!(matches!(
+            history.receipt_deadline(&pin.id(), &retained, expiry),
+            Err(RekorError::STHStale)
+        ));
+
+        let disk = open_database(&path).unwrap();
+        assert_eq!(
+            disk.query_row(
+                "SELECT count(*) FROM prudent_checkpoint_ancestor",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            MAX_ANCESTORS
+        );
+        disk.execute(
+            "UPDATE prudent_checkpoint_ancestor SET proof = zeroblob(32) WHERE tree_size = ?1",
+            [2u64.to_be_bytes().as_slice()],
+        )
+        .unwrap();
+        assert!(matches!(
+            history.receipt_deadline(&pin.id(), &retained, NOW + 1),
+            Err(RekorError::STHUnavailable)
+        ));
+        assert!(matches!(
+            CheckpointHistory::open_existing(&path, pin),
+            Err(CheckpointHistoryError::Consistency)
+        ));
     }
 
     #[test]

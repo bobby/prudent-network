@@ -13,7 +13,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use prudent_core::transparency::ContentInclusion;
+use prudent_core::transparency::{CheckpointRef, ContentInclusion};
 
 use sigstore_merkle::proof::verify_inclusion_proof as merkle_verify;
 use sigstore_types::Sha256Hash;
@@ -338,16 +338,22 @@ pub fn check_proof_matches_sth(
     proof: &ContentInclusion,
     sth: &SignedCheckpoint,
 ) -> Result<(), ProofError> {
-    if proof.checkpoint.tree_size != sth.tree_size {
+    check_checkpoint_matches(&proof.checkpoint, sth.tree_size, &sth.root_hash)
+}
+
+pub(super) fn check_checkpoint_matches(
+    reference: &CheckpointRef,
+    tree_size: u64,
+    root_hash: &[u8; 32],
+) -> Result<(), ProofError> {
+    if reference.tree_size != tree_size {
         return Err(ProofError::CheckpointSizeMismatch {
-            proof: proof.checkpoint.tree_size,
-            sth: sth.tree_size,
+            proof: reference.tree_size,
+            sth: tree_size,
         });
     }
-    if proof.checkpoint.root_hash != sth.root_hash {
-        return Err(ProofError::CheckpointRootMismatch {
-            tree_size: sth.tree_size,
-        });
+    if reference.root_hash != *root_hash {
+        return Err(ProofError::CheckpointRootMismatch { tree_size });
     }
     Ok(())
 }

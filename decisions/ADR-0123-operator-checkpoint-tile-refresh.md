@@ -26,8 +26,10 @@ cap decoded proof-local tiles at 128. Fetching the candidate and proof
 has a 30-second budget. Storage failures return separately. No failed
 transport or proof result advances the history.
 
-Refresh remains operator-triggered because new admissions require
+The initial deployment used operator-triggered refresh because new admissions required
 receipts against the exact committed checkpoint. Coordinate advances
 with receipt distribution. Trusted time and automated receipt recovery
 remain unresolved. The log or network can observe which daemon
 retrieves these aggregate resources and when.
+
+[ADR-0124](ADR-0124-local-checkpoint-ancestry-for-receipts.md) adds bounded local receipt continuity across advances.

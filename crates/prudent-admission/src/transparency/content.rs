@@ -1,6 +1,6 @@
 //! Content-bound log submission and proof checks (ADR-0091).
 //! Only blinded AnchorRequest data reaches a submitter, never raw credentials.
-use super::{LogId, ProofError, SignedCheckpoint};
+use super::{LogId, ProofError, RekorError, STHCache, SignedCheckpoint};
 use prudent_core::transparency::{
     AnchorRequest, BundleError, CheckpointRef, ContentInclusion, TransparencyReceipt,
 };
@@ -197,18 +197,26 @@ pub fn verify_logged_hybrid44(
         .envelope
         .verify_bytes(purpose, &issuer.ed25519, &issuer.mldsa)?;
     let leaf = logged.expected_leaf(purpose, issuer, &log.0)?;
-    let checkpoint = match cache.lookup(&log, now_secs) {
-        super::STHLookup::Fresh(checkpoint, _) => checkpoint,
-        super::STHLookup::InvalidTime => {
-            return Err(ContentLogError::Rekor(super::RekorError::STHTimeInvalid))
-        }
-        super::STHLookup::Stale => return Err(ContentLogError::Rekor(super::RekorError::STHStale)),
-        super::STHLookup::Missing => {
-            return Err(ContentLogError::Rekor(super::RekorError::NoCachedSTH))
-        }
-        super::STHLookup::Unavailable => {
-            return Err(ContentLogError::Rekor(super::RekorError::STHUnavailable))
-        }
-    };
-    verify_content_inclusion(&leaf, &logged.receipt.inclusion, &checkpoint)
+    verify_receipt_at(cache, log, &leaf, &logged.receipt.inclusion, now_secs)?;
+    Ok(())
+}
+
+/// Authenticate the receipt's checkpoint through the configured cache, then
+/// verify the inclusion path. The returned deadline belongs to the head that
+/// established authority for this decision.
+pub(crate) fn verify_receipt_at(
+    cache: &dyn STHCache,
+    log: LogId,
+    leaf: &[u8; 32],
+    proof: &ContentInclusion,
+    now_secs: u64,
+) -> Result<u64, ContentLogError> {
+    let deadline = cache
+        .receipt_deadline(&log, &proof.checkpoint, now_secs)
+        .map_err(|error| match error {
+            RekorError::Proof(error) => ContentLogError::Proof(error),
+            error => ContentLogError::Rekor(error),
+        })?;
+    verify_content_math(leaf, proof)?;
+    Ok(deadline)
 }
