@@ -10,26 +10,9 @@
 //!
 //! # At-rest wire form
 //!
-//! Per `PROTOCOLS §3.1` ("Re-Affirmation (1–24 hour): Ed25519 only.
-//! PQ resistance bounded by short validity; size matters at QR scale.")
-//! and the Rac precedent, the offer at-rest is an
-//! [`Ed25519Envelope`] (`COSE_Sign1`) whose payload is the canonical
-//! dCBOR encoding of an [`OfflineCredentialOffer`] map. The site root's
-//! Ed25519 signature over those payload bytes is the offer's delivery
-//! proof.
-//!
-//! This deviates slightly from the spec's literal "delivery_proof:
-//! COSE_Sign1" nested-field shape: the implementation collapses the
-//! nested envelope into the outer envelope so the canonical signing
-//! input is `canonical_cbor(offer fields)` rather than
-//! `canonical_cbor(offer fields except delivery_proof)`. The deviation
-//! is documented in `decisions/ADR-0020-offline-offer.md` and chosen
-//! for consistency with [`crate::credentials::Rac`] and
-//! [`crate::credentials::MemberVC`] which use the same envelope
-//! discipline. Functionally identical security posture: the
-//! `type = "offline_credential_offer"` discriminator inside the
-//! signed payload provides domain separation, and the Site's Ed25519
-//! root key is the trust anchor either way.
+//! The payload is the canonical dCBOR map below. The Site signs the RFC 9052
+//! `COSE_Sign1` signing structure with the authenticated `offline-offer` purpose
+//! per `PROTOCOLS §3.1` and ADR-0090. The offer has one outer delivery envelope.
 //!
 //! # Threat model
 //!
@@ -132,6 +115,12 @@ impl OfflineCredentialOffer {
         let credential = extract_bytes_capped(&map, "credential", MAX_OFFER_CREDENTIAL_BYTES)?;
         let offer_id = extract_bytes16(&map, "offer_id")?;
         let expires_at = extract_u64(&map, "expires_at")?;
+        if map.len() != 6 {
+            return Err(CredentialError::WrongField {
+                field: "offline_offer",
+                reason: "expected exactly six fields",
+            });
+        }
 
         Ok(Self {
             issuer_did,
@@ -223,9 +212,7 @@ mod tests {
         let (ks, sks) = derive_keyset_from_seed([7u8; 32]);
         let offer = sample_offer();
         let payload = offer.encode_payload();
-        // Sign the domain-separated digest, NOT the raw payload — the
-        // verifier checks the same digest, so a bare-payload signature
-        // (the pre-domain-tag posture) would fail to verify here.
+        // The COSE signing structure authenticates the offer purpose.
 
         let sig = crate::codec::cose_sign1::Ed25519Envelope::sign(
             payload.to_vec(),
@@ -247,6 +234,31 @@ mod tests {
             .verify(crate::codec::CosePurpose::OfflineOffer, &ks.ed25519)
             .expect("sig still verifies");
         assert_eq!(decoded, offer);
+    }
+
+    #[test]
+    fn decode_rejects_signed_unknown_field() {
+        use crate::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
+        use crate::identity::derive_keyset_from_seed;
+
+        let (keys, secrets) = derive_keyset_from_seed([7u8; 32]);
+        let mut map = sample_offer().to_map();
+        map.insert("delivery_proof", true);
+        let payload = CBOR::from(map).to_cbor_data();
+        let envelope =
+            Ed25519Envelope::sign(payload, CosePurpose::OfflineOffer, &secrets.ed25519).unwrap();
+        let wire = envelope.encode().unwrap();
+        let parsed = Ed25519Envelope::decode(&wire).unwrap();
+        parsed
+            .verify(CosePurpose::OfflineOffer, &keys.ed25519)
+            .unwrap();
+        assert!(matches!(
+            OfflineCredentialOffer::decode_from_envelope(&parsed),
+            Err(CredentialError::WrongField {
+                field: "offline_offer",
+                ..
+            })
+        ));
     }
 
     #[test]
