@@ -132,6 +132,18 @@ async fn await_marker(
     );
 }
 
+// The receiving task can observe the TUN send before the forwarding task
+// records the successful write.
+async fn await_egress_counter(counter: impl Fn() -> u64, name: &str) {
+    timeout(Duration::from_secs(5), async {
+        while counter() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} did not record the successful TUN write"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_daemons_round_trip_ipv6_packets_through_tun_quic_tun() {
     let daemon_a = build_daemon(DAEMON_A_SEED, DAEMON_A_TLS_SEED);
@@ -442,10 +454,7 @@ async fn gateway_egresses_non_member_destination_across_two_daemons() {
         daemon_a.metrics.forwarding_drop_total(),
         daemon_b.metrics.gateway_egress_total(),
     );
-    assert!(
-        daemon_b.metrics.gateway_egress_total() >= 1,
-        "B should have recorded at least one gateway egress",
-    );
+    await_egress_counter(|| daemon_b.metrics.gateway_egress_total(), "gateway egress").await;
 
     let _ = a_shutdown_tx.send(());
     let _ = b_shutdown_tx.send(());
@@ -823,10 +832,11 @@ async fn federated_prefix_hot_reload_carries_federated_dest_without_restart() {
         daemon_a.metrics.federation_selected_total() >= 1,
         "A should have counted at least one federation carrier selection"
     );
-    assert!(
-        daemon_b.metrics.federation_egress_total() >= 1,
-        "B should have counted at least one federation egress"
-    );
+    await_egress_counter(
+        || daemon_b.metrics.federation_egress_total(),
+        "federation egress",
+    )
+    .await;
     assert_eq!(
         daemon_b.metrics.federation_reload_applied_total(),
         1,
