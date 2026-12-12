@@ -365,10 +365,12 @@ python3 -m venv /path/to/simplex-pilot-venv
   --bin-dir /path/to/simplex-pilot-assets
 ```
 
-Contact-code verification here confirms that both test clients agree on the
-conversation keys. The physical pilot still needs witnessed human/device
-enrolment, group and mobile workflows, selected Prudent transport paths, and
-two-site outage and recovery drills.
+With `--group-check`, the receiving client also checks that a second
+contact's real verification code cannot verify the first contact. The
+correct code must still verify before the group trial continues. This
+checks that verification is specific to the conversation. The field drill
+still checks the binding to witnessed human/device enrollment and the
+operator and member workflow when a device or app key changes.
 
 ### SimpleX over Nebula with signed withdrawal
 
@@ -390,7 +392,9 @@ PRUDENT_SIMPLEX_LAB_BIN_DIR=/path/to/simplex-pilot-assets \
 
 The withdrawn device and one retained device establish contacts before
 withdrawal. The withdrawn device exchanges text and receives a verified file.
-After the first receiver applies the signed withdrawal and again after the
+Before withdrawal, SimpleX rejects the retained contact's verification code
+when used for the contact about to be withdrawn, then verifies the correct
+code. After the first receiver applies the signed withdrawal and again after the
 Nebula daemons restart, its SimpleX client still accepts a new message locally.
 The intended recipient observes no delivery during each eight-second check,
 while the retained device can exchange new messages in both directions.
