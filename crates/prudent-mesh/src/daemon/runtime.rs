@@ -3555,5 +3555,13 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "test_support.rs"]
+mod test_support;
+
+#[cfg(test)]
 #[path = "ownership_tests.rs"]
 mod ownership_tests;
+
+#[cfg(all(test, feature = "admission-trust"))]
+#[path = "role_withdrawal_tests.rs"]
+mod role_withdrawal_tests;

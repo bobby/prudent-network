@@ -824,16 +824,7 @@ impl TreeRunner {
                                 } else {
                                     if let TransportEvent::PeerReady { roles, .. } = &event {
                                         #[cfg(feature = "admission-trust")]
-                                        match roles {
-                                            Some(roles) => {
-                                                s.vc_gateway_authorization.insert(p, roles.gateway);
-                                                s.vc_federation_authorization.insert(p, roles.federation);
-                                            }
-                                            None => {
-                                                s.vc_gateway_authorization.remove(&p);
-                                                s.vc_federation_authorization.remove(&p);
-                                            }
-                                        }
+                                        apply_peer_roles(&mut s, p, *roles, &event_metrics);
                                         #[cfg(not(feature = "admission-trust"))]
                                         let _ = roles;
                                     }
@@ -1430,13 +1421,14 @@ impl TreeRunner {
         if !admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics) {
             return Ok(false);
         }
-        s.vc_gateway_authorization.insert(
+        apply_peer_roles(
+            &mut s,
             peer_thumb,
-            crate::trust::vc_authorizes_gateway(&claim.effective_capabilities),
-        );
-        s.vc_federation_authorization.insert(
-            peer_thumb,
-            crate::trust::vc_authorizes_federation(&claim.effective_capabilities),
+            Some(crate::transport::PeerRoles {
+                gateway: crate::trust::vc_authorizes_gateway(&claim.effective_capabilities),
+                federation: crate::trust::vc_authorizes_federation(&claim.effective_capabilities),
+            }),
+            &self.metrics,
         );
         s.peer_connections.insert(peer_thumb, conn);
         Ok(true)
@@ -2198,6 +2190,36 @@ impl TreeRunnerLike for TreeRunner {
 
     fn subscribe(&self) -> watch::Receiver<Self::Snapshot> {
         self.subscribe()
+    }
+}
+
+/// Apply one current role decision and withdraw its already-cached privileges
+/// in the same actor/verified-library admission critical section (ADR-0112).
+#[cfg(feature = "admission-trust")]
+fn apply_peer_roles(
+    state: &mut RunnerState,
+    peer: PubkeyThumbprint,
+    roles: Option<crate::transport::PeerRoles>,
+    metrics: &crate::metrics::MeshMetrics,
+) {
+    match roles {
+        Some(roles) => {
+            state.vc_gateway_authorization.insert(peer, roles.gateway);
+            state
+                .vc_federation_authorization
+                .insert(peer, roles.federation);
+            let withdrawn = state.peer_table.restrict_roles(peer, roles);
+            if withdrawn.gateway {
+                metrics.inc_gateway_cached_role_withdrawn();
+            }
+            if withdrawn.federation {
+                metrics.inc_federation_cached_role_withdrawn();
+            }
+        }
+        None => {
+            state.vc_gateway_authorization.remove(&peer);
+            state.vc_federation_authorization.remove(&peer);
+        }
     }
 }
 
@@ -3781,3 +3803,7 @@ mod rate_limit_tests {
         assert!(rl.entries.len() <= MAX_RATE_LIMITED_ROOTS);
     }
 }
+
+#[cfg(all(test, feature = "admission-trust"))]
+#[path = "role_withdrawal_tests.rs"]
+mod role_withdrawal_tests;

@@ -88,6 +88,14 @@ pub enum UpdateOutcome {
     FullRefusedNew { thumb: PubkeyThumbprint },
 }
 
+/// Actual cached claims removed by a current verified role decision.
+#[cfg(feature = "admission-trust")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WithdrawnRoles {
+    pub(crate) gateway: bool,
+    pub(crate) federation: bool,
+}
+
 /// Concurrent peer table. `Arc<RwLock<...>>` because the runner's
 /// event loop writes from one task while
 /// [`super::super::routing::forward::pick_next_hop`] reads from
@@ -192,6 +200,32 @@ impl PeerTable {
         } else {
             false
         }
+    }
+
+    /// Remove cached privileges that the current verified admission denies.
+    /// Never restore a stripped claim: positive claims still require an advert.
+    /// No address/routing/liveness metadata or reverse index is changed.
+    #[cfg(feature = "admission-trust")]
+    pub(crate) fn restrict_roles(
+        &self,
+        peer: PubkeyThumbprint,
+        roles: crate::transport::PeerRoles,
+    ) -> WithdrawnRoles {
+        let mut inner = self.inner.write().expect("peer table rwlock poisoned");
+        let Some(entry) = inner.entries.get_mut(&peer) else {
+            return WithdrawnRoles::default();
+        };
+        let removed = WithdrawnRoles {
+            gateway: !roles.gateway && entry.is_gateway,
+            federation: !roles.federation && !entry.federated_prefixes.is_empty(),
+        };
+        if !roles.gateway {
+            entry.is_gateway = false;
+        }
+        if !roles.federation {
+            entry.federated_prefixes.clear();
+        }
+        removed
     }
 
     /// Look up one entry. Returns `None` if the peer is unknown.

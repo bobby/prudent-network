@@ -43,6 +43,7 @@ Sections (omit if N/A):
 
 | # | Title | Status | Date |
 |---|-------|--------|------|
+| [0112](ADR-0112-cached-role-withdrawal.md) | Withdraw cached gateway and federation claims on reduced admission | Accepted | 2026-12-11 |
 | [0111](ADR-0111-connection-scoped-peer-ownership.md) | Connection-scoped cleanup, duplicate arbitration and atomic native admission events | Accepted | 2026-12-11 |
 | [0109](ADR-0109-ml-dsa-tls-runtime.md) | Adopt standard mutual ML-DSA TLS, COSE delegation and strict certificate bounds; purge classical delegation | Accepted | 2026-12-11 |
 | [0108](ADR-0108-tls-key-delegation-and-live-pq-authentication.md) | Bounded COSE TLS-key delegation; staged standard ML-DSA live-authentication migration | Accepted; runtime ADR-0109 | 2026-12-11 |

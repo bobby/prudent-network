@@ -304,6 +304,12 @@ role decisions; old-task cleanup cannot remove a replacement's admission view.
 The registry cap is 1024 direct peers. Online refresh and complete active-session
 withdrawal remain #14/#72; policy-change rejection here covers pending candidates.
 
+**Cached forwarding roles (ADR-0112).** A reduced verified role decision clears
+the corresponding cached gateway flag/federated prefixes when the actor applies
+it, preserving member routing and identity metadata. A grant does not recreate a
+stripped claim without a received advert passing the current policy. Whole-session
+withdrawal and authoritative refresh remain #72/#80/#14.
+
 ## What Prudent does not do
 
 Boundaries chosen deliberately. Future-session sessions: do not propose extending into these areas unless explicitly asked.
