@@ -80,18 +80,23 @@ fn signed_inventory_is_released_only_for_the_configured_deployment() {
 }
 
 #[test]
-#[ignore = "requires Nebula v1.12.0 binaries, OpenSSL, Python/PyYAML, and Linux user/network namespaces"]
+#[ignore = "requires the Prudent lab authority, Nebula v1.12.0, OpenSSL, PyYAML and Linux network namespaces"]
 fn signed_snapshot_drives_the_live_nebula_receiver() {
     let directory = tempfile::tempdir().unwrap();
     let (keys, pin) = publisher(directory.path());
     let bin_dir =
         std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").expect("set PRUDENT_NEBULA_LAB_BIN_DIR");
+    let authority = std::env::var_os("PRUDENT_NEBULA_LAB_AUTHORITY").expect(
+        "set PRUDENT_NEBULA_LAB_AUTHORITY to the built prudent-nebula-lab-authority example",
+    );
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/probe-nebula-receiver.py");
     let result = Command::new("python3")
         .arg(script)
         .arg("--bin-dir")
         .arg(bin_dir)
+        .arg("--authority-fixture")
+        .arg(authority)
         .arg("--signing-fixture")
         .arg(DAEMON)
         .arg(keys)
@@ -104,6 +109,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         String::from_utf8_lossy(&result.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["signed_authority"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
     assert_eq!(report["atomic_publication"], true);

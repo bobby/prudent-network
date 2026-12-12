@@ -150,12 +150,17 @@ The opt-in integration test uses OpenSSL to create throwaway TLS credentials
 and starts a mutual TLS publisher in isolated network namespaces. Both Linux
 receivers fetch the same signed publication. The test exercises failed fetches,
 delayed delivery, reload acknowledgements, actual denial after restart and
-retained-client traffic at both receivers. The lab publisher serves synthetic
-artifacts. Fleet enrolment and certificate rotation, operational scheduling,
-and mobile enforcement remain deployment gates. [ADR-0152](../../decisions/ADR-0152-nebula-https-withdrawal-sync.md)
+retained-client traffic at both receivers. A deterministic lab issuer signs
+two Prudent membership credentials and status updates. The production verifier,
+poller and Nebula agent generate the manifests used to issue both overlapping
+certificates, then produce the removal marker from the signed revocation. The
+lab pins a synthetic transparency checkpoint. Live issuer and log operation,
+fleet enrolment, and mobile enforcement remain deployment gates. [ADR-0152](../../decisions/ADR-0152-nebula-https-withdrawal-sync.md)
 
 ```sh
+cargo build -p prudent-admission --features agent-nebula --example prudent-nebula-lab-authority
 PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
+  PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/debug/examples/prudent-nebula-lab-authority" \
   cargo test -p prudent-mesh --features daemon --test nebula_withdrawals_cli -- --include-ignored
 ```
 

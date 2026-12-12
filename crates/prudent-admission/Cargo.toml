@@ -159,3 +159,8 @@ required-features = ["agent-nebula", "agent-yggdrasil", "agent-meshcore", "agent
 [[example]]
 name = "gen-status-history-vectors"
 required-features = ["durable-status"]
+
+# Synthetic authority for the isolated live Nebula consumer drill.
+[[example]]
+name = "prudent-nebula-lab-authority"
+required-features = ["agent-nebula"]
