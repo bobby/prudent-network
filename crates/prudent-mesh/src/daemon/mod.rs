@@ -615,9 +615,10 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     };
 
     #[cfg(feature = "admission-trust")]
-    let checkpoint_refresh = startup_trust.checkpoint_refresh.map(|source| {
+    let checkpoint_refresh = startup_trust.checkpoint_refresh.map(|(source, interval)| {
         tokio::spawn(authority_refresh::run_checkpoint(
             source,
+            interval,
             clock.clone(),
             runtime_shutdown_tx.subscribe(),
         ))

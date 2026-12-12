@@ -167,8 +167,10 @@ prudent-meshd refresh-checkpoint-history --config /etc/prudent/mesh.toml \
 ```
 
 To enable scheduled refresh, set `refresh_url` in the
-`[checkpoint_history]` table to the same HTTPS prefix. The daemon attempts
-its first refresh one hour after startup and waits one hour between attempts. It keeps the
+`[checkpoint_history]` table to the same HTTPS prefix. The interval defaults
+to one hour. With the URL set, `refresh_interval_seconds` accepts 60 to
+3600 seconds. The first attempt waits one interval, and each later
+interval starts when the preceding attempt finishes. The daemon keeps the
 last committed head during failures and applies its original deadline.
 The manual command remains available for immediate recovery. A source
 configuration change takes effect on restart.
