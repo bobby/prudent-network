@@ -140,6 +140,12 @@ member credential, trust links and federation Groups. A successful poll
 that finds any of those references revoked retires the checked current
 connection even if its member credential is still valid.
 
+**Native status failure isolation (ADR-0117).** An unavailable bucket
+does not suppress withdrawal established by another authenticated, fresh
+bucket. Partial polls do not grant permission, renew deadlines or
+publish an active member list. Missing evidence alone leaves the current
+connection subject to its original authority deadline.
+
 ### 3.4 Root election and RootAnnouncement
 
 Root election is **lowest-pubkey-thumbprint-wins** within the connected component, with re-election triggered when the current root is unreachable for >30 seconds.

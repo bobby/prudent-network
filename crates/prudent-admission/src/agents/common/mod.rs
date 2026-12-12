@@ -35,7 +35,7 @@ pub mod clock;
 pub mod poller;
 
 pub use clock::{Clock, FixedClock, SystemClock};
-pub use poller::{PollerConfig, RevocationPoller};
+pub use poller::{ConfirmedWithdrawals, PollerConfig, RevocationPoller};
 
 /// Atomic file write: write `bytes` to a sibling `.tmp` file, then
 /// rename onto `path`. `rename(2)` is atomic within a filesystem on

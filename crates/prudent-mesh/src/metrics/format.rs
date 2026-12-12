@@ -431,6 +431,25 @@ pub fn render(metrics: &MeshMetrics, metric_prefix: &str) -> String {
         metrics.peer_revocation_evicted_total(),
     );
 
+    emit(
+        &mut s,
+        "revocation_poll_failed_total",
+        "Native status polling or reconciliation failures, including partial polls.",
+        metrics.revocation_poll_failed_total(),
+    );
+    emit(
+        &mut s,
+        "revocation_poll_unavailable_buckets_total",
+        "Distinct unavailable status buckets summed across native polls.",
+        metrics.revocation_poll_unavailable_buckets_total(),
+    );
+    emit(
+        &mut s,
+        "revocation_poll_invalid_references_total",
+        "Individual invalid status reference reads summed across native polls.",
+        metrics.revocation_poll_invalid_references_total(),
+    );
+
     // --- QUIC + inter-peer framing (Phase 2C.4, ADR-0051) ---
     emit(
         &mut s,

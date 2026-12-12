@@ -249,18 +249,24 @@ async fn real_quic_admission_requires_valid_unrevoked_group_evidence() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_session_is_withdrawn_when_any_federation_link_is_revoked() {
     for hop in 0..3 {
-        native_withdrawal(Some(hop)).await;
+        native_withdrawal(Some(hop), false).await;
     }
 }
 
 #[cfg(all(unix, feature = "daemon", not(madsim)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_session_is_withdrawn_when_federation_group_is_revoked() {
-    native_withdrawal(None).await;
+    native_withdrawal(None, false).await;
 }
 
 #[cfg(all(unix, feature = "daemon", not(madsim)))]
-async fn native_withdrawal(hop: Option<usize>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_applies_confirmed_withdrawal_during_a_partial_source_outage() {
+    native_withdrawal(Some(1), true).await;
+}
+
+#[cfg(all(unix, feature = "daemon", not(madsim)))]
+async fn native_withdrawal(hop: Option<usize>, unavailable_member_status: bool) {
     use prudent_core::{
         address::derive_address_rfc4193, clock::FixedClock, identity::derive_keyset_from_seed,
     };
@@ -348,6 +354,27 @@ async fn native_withdrawal(hop: Option<usize>) {
         Some(packet.clone())
     );
 
+    if unavailable_member_status {
+        w.remove_remote_member_status();
+        timeout(Duration::from_secs(3), async {
+            while metrics.revocation_poll_unavailable_buckets_total() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the unavailable bucket must be observable");
+        assert_eq!(metrics.peer_revocation_evicted_total(), 0);
+
+        packet[40] = 2;
+        connection.send_data(&packet).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(3), packets.recv_inbound())
+                .await
+                .unwrap(),
+            Some(packet.clone()),
+        );
+    }
+
     match hop {
         Some(hop) => w.revoke_link(hop),
         None => w.revoke_group(),
@@ -362,8 +389,13 @@ async fn native_withdrawal(hop: Option<usize>) {
     );
     assert_eq!(metrics.peer_revocation_evicted_total(), 1);
     assert_eq!(metrics.production_connection_authority_ended_total(), 0);
-    assert_eq!(metrics.revocation_poll_failed_total(), 0);
-    packet[40] = 2;
+    if unavailable_member_status {
+        assert!(metrics.revocation_poll_failed_total() > 0);
+        assert!(metrics.revocation_poll_unavailable_buckets_total() > 0);
+    } else {
+        assert_eq!(metrics.revocation_poll_failed_total(), 0);
+    }
+    packet[40] = 3;
     assert!(connection.send_data(&packet).is_err());
     assert!(timeout(Duration::from_millis(100), packets.recv_inbound())
         .await
