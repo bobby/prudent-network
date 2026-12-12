@@ -138,11 +138,7 @@ async fn evidence_expiring_while_waiting_for_peer_result_is_not_admitted() {
             "local membership verification must have succeeded before this delay"
         );
         remote_clock.set(NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS);
-        let bytes = prudent_mesh::trust::vc_present::VcResult {
-            accepted: true,
-            error: None,
-        }
-        .encode();
+        let bytes = prudent_mesh::trust::vc_present::VcResult { accepted: true }.encode();
         send.write_all(&(bytes.len() as u32).to_le_bytes())
             .await
             .unwrap();
@@ -304,7 +300,7 @@ async fn rejects_revoked_vc() {
 
     use prudent_mesh::trust::TrustError;
     assert!(
-        matches!(alice_result.unwrap_err(), TrustError::PeerRejected { .. }),
+        matches!(alice_result.unwrap_err(), TrustError::PeerRejected),
         "alice should see PeerRejected (bob rejected our VC)",
     );
     assert!(
@@ -382,7 +378,7 @@ async fn rejects_wrong_scope_vc() {
 
     use prudent_mesh::trust::TrustError;
     assert!(
-        matches!(alice_result.unwrap_err(), TrustError::PeerRejected { .. }),
+        matches!(alice_result.unwrap_err(), TrustError::PeerRejected),
         "alice should see PeerRejected",
     );
     assert!(
@@ -396,7 +392,7 @@ async fn rejects_wrong_scope_vc() {
 /// guarantees that:
 ///   1. Both sides still receive a `VcResult` (no hang on the second read).
 ///   2. The negotiation completes well under [`VC_NEGOTIATION_TIMEOUT_MS`].
-///   3. The initiator sees `PeerRejected`; the acceptor sees `PeerVcInvalid`.
+///   3. The initiator receives the fixed rejection map.
 ///
 /// Pre-fix this test would have hung the acceptor's second read until its
 /// own stream timeout fired.
@@ -411,7 +407,7 @@ async fn rejects_malformed_vc_envelope_without_hang() {
 
     // Alice's `vc_cbor` is garbage — neither a valid HybridEnvelope44 nor
     // anything the verifier can extract a claim from. `VcPresentation`
-    // itself still decodes (it's a 3-field map of bytes); the failure
+    // itself still decodes; the failure
     // surfaces inside `verify_peer_vc` and exercises the
     // "send-rejection-then-propagate" path on bob's side.
     let mut bob_env = build_vc(&vc_id, &bob, &issuer, mesh_peer, 11);
@@ -452,27 +448,44 @@ async fn rejects_malformed_vc_envelope_without_hang() {
     let alice_conn = connect(&alice_ep, bob_addr, "127.0.0.1")
         .await
         .expect("connect ok");
-    let alice_fut = alice_conn.vc_negotiate(
-        true,
-        &alice_vc,
-        prudent_core::clock::FixedClock::new(NOW_MS).decision(),
-    );
-    let alice_result = tokio::time::timeout(std::time::Duration::from_secs(5), alice_fut)
-        .await
-        .expect("alice negotiation must complete within 5 s (no hang)");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        // Inspect the bytes returned by the production acceptor to this peer.
+        let (mut send, mut recv) = alice_conn.quinn().open_bi().await.unwrap();
+        let payload = alice_vc.encode().unwrap();
+        send.write_all(&(payload.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        send.write_all(&payload).await.unwrap();
+        let mut header = [0; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        let size = u32::from_le_bytes(header) as usize;
+        assert!(size <= prudent_mesh::trust::vc_present::MAX_VC_PRESENTATION_BYTES);
+        let mut payload = vec![0; size];
+        recv.read_exact(&mut payload).await.unwrap();
+        VcPresentation::decode(&payload).unwrap();
 
+        recv.read_exact(&mut header).await.unwrap();
+        assert_eq!(u32::from_le_bytes(header), 5);
+        let mut decision = [0; 5];
+        recv.read_exact(&mut decision).await.unwrap();
+        assert_eq!(decision, [0xa2, 0x00, 0x01, 0x01, 0xf4]);
+
+        let accepted = prudent_mesh::trust::VcResult { accepted: true }.encode();
+        send.write_all(&(accepted.len() as u32).to_le_bytes())
+            .await
+            .unwrap();
+        send.write_all(&accepted).await.unwrap();
+        send.finish().unwrap();
+    })
+    .await
+    .expect("acceptor must send its rejection within 5 seconds");
     let bob_result = tokio::time::timeout(std::time::Duration::from_secs(5), bob_task)
         .await
         .expect("bob negotiation must complete within 5 s (no hang)")
         .expect("bob task panicked");
 
     use prudent_mesh::trust::TrustError;
-    let alice_err = alice_result.unwrap_err();
     let bob_err = bob_result.unwrap_err();
-    assert!(
-        matches!(alice_err, TrustError::PeerRejected { .. }),
-        "alice (sender of garbage) should see PeerRejected from bob, got: {alice_err:?}",
-    );
     // Bob's discriminated rejection is `Codec` for a malformed
     // HybridEnvelope (decode fails before verify); a future change that
     // routes this through the verifier instead would surface

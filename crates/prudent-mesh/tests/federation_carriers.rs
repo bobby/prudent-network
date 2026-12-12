@@ -228,7 +228,7 @@ async fn negotiate(case: &str) {
         assert!(local_result.is_ok(), "{local_result:?}");
     } else {
         assert!(
-            matches!(remote_result, Err(TrustError::PeerRejected { .. })),
+            matches!(remote_result, Err(TrustError::PeerRejected)),
             "{case}: {remote_result:?}"
         );
         assert!(
@@ -410,7 +410,7 @@ async fn native_withdrawal(hop: Option<usize>, unavailable_member_status: bool) 
     .unwrap();
     let result = fresh.vc_negotiate(true, &remote_vc, clock.decision()).await;
     assert!(
-        matches!(result, Err(TrustError::PeerRejected { .. })),
+        matches!(result, Err(TrustError::PeerRejected)),
         "{result:?}"
     );
     assert_eq!(metrics.production_peer_connected_total(), 1);

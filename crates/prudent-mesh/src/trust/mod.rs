@@ -202,13 +202,13 @@ impl std::fmt::Debug for TrustMode {
 /// Discriminated errors from the post-handshake VC trust protocol (L11).
 ///
 /// Every path that rejects a peer connection or fails VC negotiation has
-/// one variant. The runner logs the specific cause and bumps a metric counter.
+/// one variant. The daemon routes negotiation failures to aggregate counters.
 #[derive(Debug, Error)]
 pub enum TrustError {
     /// The remote peer sent `VcResult { accepted: false }` in response to our
     /// presentation. The peer has rejected our credential.
-    #[error("peer rejected our VC presentation: {reason}")]
-    PeerRejected { reason: String },
+    #[error("peer rejected our VC presentation")]
+    PeerRejected,
 
     /// Our local verification of the peer's presented VC failed. The peer's VC
     /// may be expired, revoked, or structurally invalid for the required scope.

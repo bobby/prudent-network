@@ -41,7 +41,7 @@ fn locked_admission_carriers_reject_all_invalid_shapes_and_preserve_valid_bytes(
             checked += 1;
         }
     }
-    assert_eq!(checked, 30, "corpus must be reviewed when changed");
+    assert_eq!(checked, 27, "corpus must be reviewed when changed");
 }
 #[test]
 fn public_presentation_encoding_checks_count_field_and_aggregate_budgets() {
@@ -72,7 +72,9 @@ fn public_presentation_encoding_checks_count_field_and_aggregate_budgets() {
     p.chain_cbor.pop();
     assert!(p.encode().is_ok());
     assert!(VcPresentation::decode(&vec![0; 512 * 1024 + 1]).is_err());
-    assert!(VcResult::decode(&vec![0; 1025]).is_err());
+    assert!(
+        VcResult::decode(&[0; prudent_mesh::trust::vc_present::MAX_VC_RESULT_BYTES + 1]).is_err()
+    );
 }
 #[test]
 fn credential_carrier_debug_does_not_dump_private_bundle_bytes() {

@@ -49,8 +49,6 @@ use prudent_core::credentials::{MAX_PRESENTED_CREDENTIAL_BYTES, MAX_PRESENTED_GR
 use prudent_core::transparency::LoggedEnvelope44;
 #[cfg(feature = "admission-trust")]
 use quinn::{RecvStream, SendStream};
-#[cfg(feature = "admission-trust")]
-use unicode_normalization::UnicodeNormalization as _;
 
 #[cfg(feature = "admission-trust")]
 use super::TrustError;
@@ -63,15 +61,8 @@ use super::TrustError;
 /// evidence is bounded before copying; large combinations can exceed this cap.
 pub const MAX_VC_PRESENTATION_BYTES: usize = 512 * 1024;
 
-/// Maximum size of a `VcResult` CBOR body in bytes.
-///
-/// `VcResult` carries a boolean and an optional error string. 1 KiB is ample.
-pub const MAX_VC_RESULT_BYTES: usize = 1024;
-
-/// Maximum length of the `error` field in a `VcResult` (L7), in **bytes**
-/// (not chars). Enforced on both encode (truncate at char boundary) and
-/// decode (reject over-cap).
-pub const MAX_VC_RESULT_ERROR_LEN: usize = 512;
+/// Exact size of the canonical two-field VC result.
+pub const MAX_VC_RESULT_BYTES: usize = 5;
 
 /// Maximum wall-clock time the symmetric VC negotiation may take, in
 /// milliseconds. Bounds the four QUIC stream operations (open/accept +
@@ -118,22 +109,10 @@ impl std::fmt::Debug for VcPresentation {
     }
 }
 
-/// Result sent by each peer after verifying the other's `VcPresentation`.
-///
-/// CDDL (normative, spec/cddl/trust/vc-result.cddl):
-/// ```cddl
-/// vc-result = {
-///   0 => 1,
-///   1 => bool,          ; accepted
-///   2 => text / false,  ; bounded diagnostic, false if absent
-/// }
-/// ```
-#[derive(Clone, Debug)]
+/// Decision sent by each peer after verifying the other's presentation.
+#[derive(Clone, Copy, Debug)]
 pub struct VcResult {
-    /// `true` if the peer's VC was verified and grants the required scope.
     pub accepted: bool,
-    /// Human-readable rejection reason. Present on `accepted = false`.
-    pub error: Option<String>,
 }
 
 // --- dCBOR encode/decode ----------------------------------------------------
@@ -237,19 +216,6 @@ impl VcResult {
         let mut map = Map::new();
         map.insert(0u64, 1u64);
         map.insert(1u64, self.accepted);
-        // Empty string is normalised to `false` so the wire has exactly one
-        // representation for "no error". Otherwise truncate at the last char
-        // boundary <= MAX_VC_RESULT_ERROR_LEN bytes so the encoded value can
-        // never violate the peer's decode cap (L7, self-DoS guard).
-        match self.error.as_deref() {
-            Some(e) if !e.is_empty() => {
-                let truncated = bounded_diagnostic(e);
-                map.insert(2u64, truncated);
-            }
-            _ => {
-                map.insert(2u64, false);
-            }
-        }
         let cbor: CBOR = map.into();
         cbor.to_cbor_data()
     }
@@ -262,7 +228,7 @@ impl VcResult {
             _ => return Err(TrustError::Codec("VcResult: expected CBOR map".into())),
         };
 
-        exact_versioned_map(map, 3, "VcResult")?;
+        exact_versioned_map(map, 2, "VcResult")?;
         let accepted = match map.get::<u64, CBOR>(1u64) {
             Some(cbor) => match cbor.as_case() {
                 CBORCase::Simple(Simple::True) => true,
@@ -276,27 +242,7 @@ impl VcResult {
             }
         };
 
-        let error = match map.get::<u64, CBOR>(2u64) {
-            Some(cbor) => match cbor.as_case() {
-                CBORCase::Text(s) => {
-                    if s.is_empty() || s.len() > MAX_VC_RESULT_ERROR_LEN {
-                        return Err(TrustError::Codec(format!(
-                            "VcResult.error exceeds L7 cap {MAX_VC_RESULT_ERROR_LEN}"
-                        )));
-                    }
-                    Some(s.to_string())
-                }
-                CBORCase::Simple(Simple::False) => None,
-                _ => {
-                    return Err(TrustError::Codec(
-                        "VcResult.error: expected text or false".into(),
-                    ))
-                }
-            },
-            None => return Err(TrustError::Codec("VcResult: missing key 2 (error)".into())),
-        };
-
-        let result = VcResult { accepted, error };
+        let result = VcResult { accepted };
         if result.encode() != bytes {
             return Err(TrustError::Codec("noncanonical VcResult".into()));
         }
@@ -447,15 +393,8 @@ async fn negotiate_vc_inner(
     // Steps 4+5: exchange VcResults concurrently. We always send a result —
     // including when our decode of the peer's presentation failed — so the
     // peer never hangs on its second read.
-    let local_result = match &verify_outcome {
-        Ok(_) => VcResult {
-            accepted: true,
-            error: None,
-        },
-        Err(e) => VcResult {
-            accepted: false,
-            error: Some(format!("{e}")),
-        },
+    let local_result = VcResult {
+        accepted: verify_outcome.is_ok(),
     };
     let local_result_bytes = local_result.encode();
     let (write_result2, peer_result_bytes) = tokio::join!(
@@ -487,9 +426,7 @@ async fn negotiate_vc_inner(
     // sending our own so the peer always receives our VcResult before we
     // close the connection (even if we rejected them).
     if !peer_result.accepted {
-        return Err(TrustError::PeerRejected {
-            reason: peer_result.error.unwrap_or_default(),
-        });
+        return Err(TrustError::PeerRejected);
     }
 
     // The peer exchange/FIN acknowledgement may outlive the evidence window.
@@ -541,38 +478,6 @@ async fn verify_peer_vc(
         .verify_async(input)
         .await
         .map_err(|_| TrustError::PeerVcInvalid)
-}
-
-// --- String truncation -----------------------------------------------------
-
-/// Truncate `s` to at most `max_bytes` bytes, snapping to the previous
-/// `char` boundary so the result is still valid UTF-8. Used by
-/// `VcResult::encode` to guarantee the encoded `error` field is always
-/// within the L7 cap regardless of the input string's char width.
-#[cfg(feature = "admission-trust")]
-fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// Normalize only bounded input, then cap the normalized UTF-8 output. NFC can
-/// expand a string (for example U+0344), so capping only before CBOR is unsafe.
-#[cfg(feature = "admission-trust")]
-fn bounded_diagnostic(value: &str) -> String {
-    let mut result = String::new();
-    for ch in truncate_at_char_boundary(value, MAX_VC_RESULT_ERROR_LEN).nfc() {
-        if result.len() + ch.len_utf8() > MAX_VC_RESULT_ERROR_LEN {
-            break;
-        }
-        result.push(ch);
-    }
-    result
 }
 
 // --- dCBOR decode helpers ---------------------------------------------------
@@ -638,97 +543,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncate_at_char_boundary_ascii() {
-        assert_eq!(truncate_at_char_boundary("abcdef", 3), "abc");
-        assert_eq!(truncate_at_char_boundary("abc", 10), "abc");
-        assert_eq!(truncate_at_char_boundary("", 5), "");
-    }
-
-    #[test]
-    fn truncate_at_char_boundary_preserves_utf8() {
-        // "é" is 2 bytes (0xC3 0xA9). At max_bytes=1, the cap falls
-        // mid-char; the truncator must back up to byte 0.
-        assert_eq!(truncate_at_char_boundary("é", 1), "");
-        assert_eq!(truncate_at_char_boundary("aé", 2), "a");
-        // 4-byte char (e.g. 🦀 = 0xF0 0x9F 0xA6 0x80). max_bytes=3 backs
-        // up to the previous boundary at byte 0.
-        assert_eq!(truncate_at_char_boundary("🦀", 3), "");
-        assert_eq!(truncate_at_char_boundary("ab🦀cd", 5), "ab");
-    }
-
-    #[test]
-    fn vc_result_encode_normalises_empty_error_to_false() {
-        // Some("") and None must produce identical encoded bytes so the
-        // wire has exactly one representation for "no error".
-        let r_none = VcResult {
-            accepted: false,
-            error: None,
-        };
-        let r_empty = VcResult {
-            accepted: false,
-            error: Some(String::new()),
-        };
-        assert_eq!(r_none.encode(), r_empty.encode());
-        // Round-trip both back to None.
-        assert!(VcResult::decode(&r_none.encode()).unwrap().error.is_none());
-        assert!(VcResult::decode(&r_empty.encode()).unwrap().error.is_none());
-    }
-
-    #[test]
-    fn vc_result_encode_truncates_oversize_error_within_decode_cap() {
-        // A 4 KiB error string would exceed MAX_VC_RESULT_ERROR_LEN (512)
-        // on decode and self-DoS — both sides would fail with a cap-
-        // violation Codec error instead of seeing the actual reason. The
-        // encode-side truncation guarantees we always stay under the cap.
-        let huge = "x".repeat(4 * 1024);
-        let r = VcResult {
-            accepted: false,
-            error: Some(huge),
-        };
-        let bytes = r.encode();
-        let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
-        let err = decoded.error.expect("error must be preserved");
-        assert!(
-            err.len() <= MAX_VC_RESULT_ERROR_LEN,
-            "encoded error len {} > L7 cap {}",
-            err.len(),
-            MAX_VC_RESULT_ERROR_LEN,
-        );
-        assert_eq!(err.len(), MAX_VC_RESULT_ERROR_LEN);
-    }
-
-    #[test]
-    fn vc_result_encode_truncates_multibyte_error_safely() {
-        // 4-byte chars: ensure truncation never lands mid-char (which
-        // would break UTF-8) and never exceeds the byte cap.
-        let s: String = "🦀".repeat(200); // 800 bytes
-        let r = VcResult {
-            accepted: false,
-            error: Some(s),
-        };
-        let bytes = r.encode();
-        let decoded = VcResult::decode(&bytes).expect("encoded form must decode");
-        let err = decoded.error.expect("error must be preserved");
-        assert!(err.len() <= MAX_VC_RESULT_ERROR_LEN);
-        // The truncated string must still be valid UTF-8 — implicit in
-        // round-tripping through dCBOR text, but assert explicitly that
-        // every char is the crab.
-        assert!(err.chars().all(|c| c == '🦀'));
-    }
-
-    #[test]
-    fn vc_result_caps_nfc_expansion_before_emitting_the_wire() {
-        // 512 input bytes expand to 1024 bytes under NFC. The old pre-encode
-        // cap emitted a result that its own decoder rejected.
-        let result = VcResult {
-            accepted: false,
-            error: Some("\u{0344}".repeat(256)),
-        };
-        let bytes = result.encode();
-        assert!(bytes.len() <= MAX_VC_RESULT_BYTES);
-        let decoded = VcResult::decode(&bytes).unwrap();
-        let diagnostic = decoded.error.unwrap();
-        assert!(diagnostic.len() <= MAX_VC_RESULT_ERROR_LEN);
-        assert!(unicode_normalization::is_nfc(&diagnostic));
+    fn vc_result_encodes_only_the_decision() {
+        for accepted in [true, false] {
+            let result = VcResult { accepted };
+            let expected = [0xa2, 0x00, 0x01, 0x01, if accepted { 0xf5 } else { 0xf4 }];
+            assert_eq!(result.encode(), expected);
+            assert_eq!(VcResult::decode(&expected).unwrap().accepted, accepted);
+        }
     }
 }

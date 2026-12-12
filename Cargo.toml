@@ -47,7 +47,6 @@ rusqlite = { version = "=0.44.0", default-features = false, features = ["bundled
 dcbor             = { version = "0.25.2", default-features = false }
 # ADR-0097: the same resolved normalizer used by dCBOR; bound NFC diagnostics
 # before encoding rather than letting normalization expand past the wire cap.
-unicode-normalization = { version = "=0.1.25", default-features = false }
 coset             = { version = "0.4.2",  default-features = false }
 
 # B. Classical crypto (zeroize ON at the workspace pin — L10).

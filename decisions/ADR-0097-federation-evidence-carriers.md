@@ -25,6 +25,8 @@ separate admission-layer RAC issuance/verification APIs. There is no fallback
 for the old map or an unsupported RAC-based trust extension. Correct the mesh
 specification to describe the implemented exchange and outstanding #63 policy.
 
+ADR-0132 supersedes the diagnostic field and result bounds described below.
+
 Keep the existing symmetric QUIC stream exchange and its framing. Give result
 maps a mandatory version at key 0 too; exact fields are version, acceptance and
 bounded optional diagnostic (`false` for none). Reject unknown/missing fields

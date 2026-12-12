@@ -36,9 +36,9 @@ def main():
                     if result.returncode not in (0, 1) or (result.returncode == 0) != accept:
                         raise SystemExit(f"Unexpected carrier CDDL result: {fixture.name}\n{result.stdout[-3000:]}\n{result.stderr[-3000:]}")
                     checked[accept] += 1
-    if checked != {True: 4, False: 26}:
+    if checked != {True: 4, False: 23}:
         raise SystemExit(f"Unexpected carrier corpus count: {checked}")
-    print("Carrier CDDL: 4 positive shapes accepted; 26 negative shapes rejected")
+    print("Carrier CDDL: 4 positive shapes accepted; 23 negative shapes rejected")
 
 
 if __name__ == "__main__":
