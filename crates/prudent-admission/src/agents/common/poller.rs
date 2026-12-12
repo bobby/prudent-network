@@ -402,7 +402,7 @@ impl RevocationPoller {
                             &time,
                             time.now_ms()?,
                         ) {
-                            Ok(bucket) => Some(bucket),
+                            Ok(bucket) => Some(bucket.into_withdrawals()),
                             Err(StatusCheckError::Time(
                                 error @ DecisionTimeError::Regression { .. },
                             )) => {
@@ -410,7 +410,15 @@ impl RevocationPoller {
                             }
                             Err(_) => {
                                 outcome.unavailable_buckets += 1;
-                                None
+                                inner
+                                    .provider
+                                    .retained_withdrawals(
+                                        &query.issuer,
+                                        &query.reference,
+                                        time.now_ms()?,
+                                    )
+                                    .ok()
+                                    .flatten()
                             }
                         };
                         entry.insert(value)
@@ -418,20 +426,13 @@ impl RevocationPoller {
                 };
 
                 let Some(bucket) = observation else { continue };
-                match bucket.is_revoked_at(query.reference.bucket_index, &time) {
+                match bucket.has_revocation(query.reference.bucket_index) {
                     Ok(true) => {
                         outcome
                             .revoked
                             .insert(member.view.subject_pubkey_thumbprint);
                     }
                     Ok(false) => {}
-                    Err(StatusCheckError::Time(error @ DecisionTimeError::Regression { .. })) => {
-                        return Err(error.into());
-                    }
-                    Err(StatusCheckError::Time(DecisionTimeError::Expired { .. })) => {
-                        outcome.unavailable_buckets += 1;
-                        *observation = None;
-                    }
                     Err(_) => outcome.invalid_references += 1,
                 }
             }
@@ -658,6 +659,54 @@ mod tests {
         assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
         assert_eq!(outcome.unavailable_buckets, 1);
         assert_eq!(outcome.invalid_references, 1);
+    }
+
+    #[test]
+    fn expired_authenticated_observation_can_only_withdraw() {
+        use crate::verifier::{InMemoryRawStatusProvider, SignedStatusProvider, StatusHistory};
+        use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
+        use prudent_core::status_list::StatusListBucketError;
+
+        let mut bucket = sample_bucket(&[0]);
+        bucket.valid_until = bucket.issued_at + 1;
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0xa1; 32]);
+        let envelope = Ed25519Envelope::sign(
+            bucket.encode_payload().to_vec(),
+            CosePurpose::StatusBucket,
+            &key,
+        )
+        .unwrap();
+        let raw = InMemoryRawStatusProvider::new();
+        raw.insert(&bucket.bucket_url, envelope);
+        let provider = SignedStatusProvider::new(
+            raw,
+            StatusHistory::in_memory(HashMap::from([(
+                bucket.issuer_did.clone(),
+                key.verifying_key(),
+            )])),
+        );
+        let revoked = sample_view(1, 0);
+        provider
+            .fetch(&revoked.issuer, &revoked.status_list_ref, bucket.issued_at)
+            .unwrap();
+
+        let clock = Arc::new(super::super::clock::FixedClock::new(bucket.valid_until));
+        let (poller, watcher) =
+            RevocationPoller::new(Arc::new(provider), PollerConfig::default(), clock.clone());
+        poller.register_member(revoked).unwrap();
+        poller.register_member(sample_view(2, 1)).unwrap();
+
+        let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
+        assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
+        assert_eq!(outcome.unavailable_buckets, 1);
+        assert_eq!(outcome.invalid_references, 0);
+        assert!(matches!(
+            poller.tick(clock.decision()),
+            Err(AgentError::StatusBitstring(
+                StatusListBucketError::Expired { .. }
+            ))
+        ));
+        assert_eq!(watcher.borrow().generation, 0);
     }
 
     #[test]

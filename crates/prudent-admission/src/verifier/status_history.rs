@@ -2,7 +2,8 @@
 //! Memory is caller-selected; persistent stores are initialized separately.
 use super::known_status::{KnownStatusCeiling, KnownStatusRef, KnownStatusReferences};
 use super::status::{
-    bind_bucket, StatusError, StatusRollback, MAX_STATUS_HISTORY_BYTES, MAX_TRACKED_STATUS_BUCKETS,
+    bind_bucket, StatusError, StatusRollback, WithdrawalEvidence, MAX_STATUS_HISTORY_BYTES,
+    MAX_TRACKED_STATUS_BUCKETS,
 };
 use dcbor::CBOR;
 #[cfg(feature = "durable-status")]
@@ -239,9 +240,37 @@ impl StatusHistory {
         reference: &StatusListRef,
         now: u64,
     ) -> Result<StatusListBucket, StatusError> {
+        self.with_selected(issuer, reference, now, |observation| {
+            observation.bucket.validate_at(now)?;
+            Ok(observation.bucket.clone())
+        })
+    }
+
+    pub(super) fn retained_withdrawals(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: u64,
+    ) -> Result<WithdrawalEvidence, StatusError> {
+        self.with_selected(issuer, reference, now, |observation| {
+            Ok(WithdrawalEvidence(observation.bits.clone()))
+        })
+    }
+
+    fn with_selected<T>(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: u64,
+        use_observation: impl FnOnce(&Observation) -> Result<T, StatusError>,
+    ) -> Result<T, StatusError> {
         let query = KnownStatusRef {
             issuer: issuer.clone(),
             reference: reference.clone(),
+        };
+        let bound = |observation: &Observation| {
+            bind_bucket(&observation.bucket, issuer, reference)?;
+            use_observation(observation)
         };
         match &self.0.backend {
             Backend::Memory(lock) => {
@@ -254,13 +283,13 @@ impl StatusHistory {
                     .rows
                     .get(&key)
                     .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
-                observation.current_bucket(&query, now)
+                bound(observation)
             }
             #[cfg(feature = "durable-status")]
             Backend::Sqlite(lock) => lock
                 .lock()
                 .map_err(|_| StatusError::HistoryUnavailable)?
-                .read_current(&query, now, &self.0.pins),
+                .with_selected(&query, now, &self.0.pins, bound),
         }
     }
 
@@ -341,17 +370,6 @@ impl Observation {
             self.bucket.bucket,
         )
     }
-    #[cfg(not(madsim))]
-    fn current_bucket(
-        &self,
-        query: &KnownStatusRef,
-        now: u64,
-    ) -> Result<StatusListBucket, StatusError> {
-        bind_bucket(&self.bucket, &query.issuer, &query.reference)?;
-        self.bucket.validate_at(now)?;
-        Ok(self.bucket.clone())
-    }
-
     fn check_known(&self, query: &KnownStatusRef) -> Result<u64, StatusError> {
         bind_bucket(&self.bucket, &query.issuer, &query.reference)?;
         if self.bits.is_revoked(query.reference.bucket_index)? {

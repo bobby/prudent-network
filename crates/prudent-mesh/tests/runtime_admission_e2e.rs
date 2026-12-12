@@ -40,12 +40,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use prudent_admission::verifier::Verifier;
+use prudent_admission::verifier::{StatusHistory, StatusHistoryId, Verifier};
 use prudent_core::address::{derive_address_rfc4193, NetworkGid};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
+use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
+use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::bootstrap::BootstrapPeer;
 use prudent_mesh::daemon::runtime::{run_runtime, AdmissionContext, RevocationSource};
 use prudent_mesh::metrics::MeshMetrics;
@@ -559,32 +560,21 @@ async fn wrong_scope_vc_blocked_at_gate() {
         .expect("daemon-B run_runtime returned Err on shutdown");
 }
 
-/// Use the strict RFC COSE signing/verification API with the operation-selected
-/// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
-fn signed_bucket_envelope_bytes(issuer: &Party, revoked: &[u32]) -> Vec<u8> {
-    let payload = make_bucket(issuer, revoked).encode_payload();
-
-    let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::StatusBucket,
+/// A seeded status file for the test log. The verifier has a separate checkpoint cache.
+fn admission_snapshot_for(issuer: &Party, bucket: &StatusListBucket) -> AdmissionSnapshot {
+    let envelope = Ed25519Envelope::sign(
+        bucket.encode_payload(),
+        CosePurpose::StatusBucket,
         &issuer.secret.ed25519,
     )
-    .expect("COSE payload must fit the profile")
-    .signature;
-    Ed25519Envelope { payload, signature }
-        .encode()
-        .expect("envelope encode")
-}
-
-/// A seeded status file for the test log. The verifier has a separate checkpoint cache.
-fn admission_snapshot_for(issuer: &Party, revoked: &[u32]) -> AdmissionSnapshot {
+    .expect("COSE payload must fit the profile");
     AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: [LOG_BYTE; 32],
-        captured_at_ms: NOW_MS,
+        captured_at_ms: bucket.issued_at,
         buckets: vec![SnapshotBucket {
             url: BUCKET_URL.to_string(),
-            envelope_bytes: signed_bucket_envelope_bytes(issuer, revoked),
+            envelope_bytes: envelope.encode().expect("envelope encode"),
         }],
     }
 }
@@ -597,6 +587,15 @@ fn site_root_for(issuer: &Party) -> SiteRootPubkey {
 /// the live native QUIC connection and halts traffic at both TUN boundaries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revocation_poll_evicts_via_live_snapshot_file() {
+    check_snapshot_withdrawal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_poll_evicts_after_the_retained_revocation_publication_expires() {
+    check_snapshot_withdrawal(true).await;
+}
+
+async fn check_snapshot_withdrawal(expire_before_poll: bool) {
     const ALICE_SEED: u8 = 0x71;
     const BOB_SEED: u8 = 0x72;
     let issuer = Party::from_seed(0x70, "issuer.poll-evict.example");
@@ -615,18 +614,25 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     // with bob's bucket bit (index 11) CLEAR so A admits B initially.
     let dir = tempfile::tempdir().expect("tempdir");
     let snap_path = dir.path().join("admission-snapshot.cbor");
-    let clear_snapshot = admission_snapshot_for(&issuer, &[]);
+    let history_path = dir.path().join("status.sqlite");
+    let history_id = StatusHistoryId::new([0xa9; 32]).unwrap();
+    StatusHistory::initialize(&history_path, history_id).unwrap();
+    let open_history = || {
+        StatusHistory::open_existing(
+            &history_path,
+            history_id,
+            prudent_mesh::trust::admission_snapshot::pinned_site_key(&site_root).unwrap(),
+        )
+        .unwrap()
+    };
+    let history = open_history();
+    let provider = build_file_status_provider(&snap_path, history).unwrap();
+    let clear_snapshot = admission_snapshot_for(&issuer, &make_bucket(&issuer, &[]));
     std::fs::write(&snap_path, clear_snapshot.encode()).expect("write snapshot");
     let alice_verifier = clear_snapshot
         .build_verifier(
             vec![site_root.to_trusted_root()],
-            build_file_status_provider(
-                &snap_path,
-                prudent_admission::verifier::StatusHistory::in_memory(
-                    prudent_mesh::trust::admission_snapshot::pinned_site_key(&site_root).unwrap(),
-                ),
-            )
-            .expect("A file provider"),
+            Arc::clone(&provider),
             checkpoint_cache(&checkpoint),
             NOW_MS,
         )
@@ -666,21 +672,16 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
 
     // daemon-A AdmissionContext WITH a live poll source pointed at the file, at
     // a short interval so the test doesn't wait a full 30 s.
+    let clock = Arc::new(FixedClock::new(NOW_MS));
     let a_ctx = AdmissionContext {
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
             chain_cbor: vec![],
             federation_groups_cbor: Vec::new(),
         }),
-        clock: Arc::new(FixedClock::new(NOW_MS)),
+        clock: clock.clone(),
         revocation_source: Some(RevocationSource {
-            provider: build_file_status_provider(
-                &snap_path,
-                prudent_admission::verifier::StatusHistory::in_memory(
-                    prudent_mesh::trust::admission_snapshot::pinned_site_key(&site_root).unwrap(),
-                ),
-            )
-            .expect("poll provider"),
+            provider,
             poll_interval: Duration::from_millis(200),
         }),
         admitted_members: Arc::new(Mutex::new(HashMap::new())),
@@ -755,8 +756,28 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     );
 
     let updated = dir.path().join("updated.cbor");
-    std::fs::write(&updated, admission_snapshot_for(&issuer, &[11]).encode())
-        .expect("write updated snapshot");
+    let mut revoked = make_bucket(&issuer, &[11]);
+    if expire_before_poll {
+        revoked.issued_at = NOW_MS + 1_000;
+        revoked.valid_until = revoked.issued_at + 1;
+    }
+    let publication = admission_snapshot_for(&issuer, &revoked);
+    std::fs::write(&updated, publication.encode()).expect("write updated snapshot");
+    if expire_before_poll {
+        // The issuer's publication is observed through an independent
+        // SQLite handle. The native poll only sees it after its short
+        // signed interval has ended; the original session is still live.
+        let publisher = build_file_status_provider(&updated, open_history()).unwrap();
+        publisher
+            .fetch(
+                &issuer.did,
+                &prudent_core::credentials::StatusListRef::new(BUCKET_URL, 0, 11).unwrap(),
+                revoked.issued_at,
+            )
+            .unwrap();
+        drop(publisher);
+        clock.set(revoked.valid_until);
+    }
     std::fs::rename(updated, snap_path).expect("publish the complete snapshot");
 
     timeout(Duration::from_secs(5), async {
@@ -769,7 +790,11 @@ async fn revocation_poll_evicts_via_live_snapshot_file() {
     .await
     .expect("the status poll must close the native connection at both ends");
     assert_eq!(a_metrics.peer_revocation_evicted_total(), 1);
-    assert_eq!(a_metrics.revocation_poll_failed_total(), 0);
+    if expire_before_poll {
+        assert!(a_metrics.revocation_poll_failed_total() > 0);
+    } else {
+        assert_eq!(a_metrics.revocation_poll_failed_total(), 0);
+    }
 
     let a_drops = a_metrics.forwarding_drop_total();
     let b_drops = b_metrics.forwarding_drop_total();

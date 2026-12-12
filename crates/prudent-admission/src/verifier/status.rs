@@ -137,6 +137,18 @@ pub trait StatusBucketProvider: Send + Sync {
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError>;
 
+    /// Read previously authenticated revocation bits for this precise
+    /// bucket, including after the signed interval expires. A clear bit
+    /// carries no positive authority. This lookup performs no source I/O.
+    fn retained_withdrawals(
+        &self,
+        _issuer: &DidUri,
+        _reference: &StatusListRef,
+        _now_ms: u64,
+    ) -> Result<Option<WithdrawalEvidence>, StatusError> {
+        Ok(None)
+    }
+
     /// Read only retained local state in one snapshot; never fetch remotely.
     /// Reject known revocations and missing/untrusted state. Return the earliest
     /// retained expiry as an additional ceiling, not renewed positive authority.
@@ -145,6 +157,16 @@ pub trait StatusBucketProvider: Send + Sync {
         references: &KnownStatusReferences,
         now_ms: u64,
     ) -> Result<KnownStatusCeiling, StatusError>;
+}
+
+/// Authenticated denial evidence for the selected bucket. A missing bit
+/// cannot establish freshness or authorize access.
+pub struct WithdrawalEvidence(pub(super) DecompressedBucket);
+
+impl WithdrawalEvidence {
+    pub fn has_revocation(&self, index: u32) -> Result<bool, StatusListBucketError> {
+        self.0.is_revoked(index)
+    }
 }
 
 /// Per-operation evidence only. The verifier bounds credential/link/Group counts;
@@ -200,16 +222,8 @@ impl CheckedStatusBucket {
         })
     }
 
-    pub(crate) fn is_revoked_at(
-        &self,
-        index: u32,
-        time: &DecisionTime,
-    ) -> Result<bool, StatusCheckError> {
-        time.check_until(self.valid_until)
-            .map_err(StatusCheckError::Time)?;
-        self.bits
-            .is_revoked(index)
-            .map_err(StatusCheckError::Bucket)
+    pub(crate) fn into_withdrawals(self) -> WithdrawalEvidence {
+        WithdrawalEvidence(self.bits)
     }
 }
 
@@ -482,6 +496,17 @@ impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
 }
 
 impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R> {
+    fn retained_withdrawals(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now_ms: u64,
+    ) -> Result<Option<WithdrawalEvidence>, StatusError> {
+        self.history
+            .retained_withdrawals(issuer, reference, now_ms)
+            .map(Some)
+    }
+
     fn check_known(
         &self,
         references: &KnownStatusReferences,

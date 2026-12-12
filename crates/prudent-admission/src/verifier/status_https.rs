@@ -16,8 +16,8 @@ use tokio::sync::Mutex;
 
 use super::{
     known_status::KnownStatusRef, KnownStatusCeiling, KnownStatusReferences, SnapshotBucket,
-    StatusBucketProvider, StatusError, StatusHistory, StatusRollback, MAX_BUCKET_ENVELOPE_BYTES,
-    MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
+    StatusBucketProvider, StatusError, StatusHistory, StatusRollback, WithdrawalEvidence,
+    MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
 };
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -157,24 +157,12 @@ impl HttpsStatusProvider {
         .await
         .map_err(|_| StatusError::HistoryUnavailable)?
     }
-}
 
-impl StatusBucketProvider for HttpsStatusProvider {
-    fn check_known(
-        &self,
-        references: &KnownStatusReferences,
-        now_ms: u64,
-    ) -> Result<KnownStatusCeiling, StatusError> {
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
-        self.history.check_known(references, now)
-    }
-
-    fn fetch(
+    fn require_configured_identity(
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,
-        now_ms: u64,
-    ) -> Result<StatusListBucket, StatusError> {
+    ) -> Result<(), StatusError> {
         let entry = self
             .catalogue
             .get(&reference.bucket_url)
@@ -191,6 +179,40 @@ impl StatusBucketProvider for HttpsStatusProvider {
                 actual: reference.bucket,
             });
         }
+        Ok(())
+    }
+}
+
+impl StatusBucketProvider for HttpsStatusProvider {
+    fn retained_withdrawals(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now_ms: u64,
+    ) -> Result<Option<WithdrawalEvidence>, StatusError> {
+        self.require_configured_identity(issuer, reference)?;
+        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        self.history
+            .retained_withdrawals(issuer, reference, now)
+            .map(Some)
+    }
+
+    fn check_known(
+        &self,
+        references: &KnownStatusReferences,
+        now_ms: u64,
+    ) -> Result<KnownStatusCeiling, StatusError> {
+        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        self.history.check_known(references, now)
+    }
+
+    fn fetch(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now_ms: u64,
+    ) -> Result<StatusListBucket, StatusError> {
+        self.require_configured_identity(issuer, reference)?;
         let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
         self.history.read_current(issuer, reference, now)
     }
@@ -478,6 +500,18 @@ mod tests {
             provider.fetch(&issuer, &reference, NOW + 100),
             Err(StatusError::InvalidBucket(_))
         ));
+        let retained = provider
+            .retained_withdrawals(&issuer, &reference, NOW + 100)
+            .unwrap()
+            .unwrap();
+        assert!(retained.has_revocation(0).unwrap());
+        assert!(!retained.has_revocation(1).unwrap());
+        let wrong_bucket = StatusListRef::new(reference.bucket_url.clone(), 1, 0).unwrap();
+        assert!(matches!(
+            provider.retained_withdrawals(&issuer, &wrong_bucket, NOW + 100),
+            Err(StatusError::BucketMismatch { .. })
+        ));
+
         // After observing expiry, an in-process rollback inside the signed
         // window cannot restore authority.
         clock.set(NOW + 50);

@@ -97,7 +97,7 @@ pub use known_status::{
 };
 pub use status::{
     InMemoryRawStatusProvider, InMemoryStatusProvider, RawStatusBucketProvider,
-    SignedStatusProvider, StatusBucketProvider, StatusError, StatusRollback,
+    SignedStatusProvider, StatusBucketProvider, StatusError, StatusRollback, WithdrawalEvidence,
 };
 
 /// Maximum number of Capability Delta envelopes a single
