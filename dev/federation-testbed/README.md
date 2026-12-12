@@ -159,6 +159,50 @@ PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
   cargo test -p prudent-mesh --features daemon --test nebula_withdrawals_cli -- --include-ignored
 ```
 
+## Schedule publication and receiver pulls on Linux
+
+The publication command consumes the real Nebula agent's `.revoked.yaml`
+files, snapshots the private issuance inventory, and writes the next signed
+artifact atomically. It verifies the current artifact before replacing it.
+Repeated runs at the same generation leave the current file in place. The
+publisher reports any withdrawn subjects with no issuance record even though
+it publishes the known deny entries.
+
+```sh
+python3 -B "$publisher_program" --inventory "$issuance_inventory" \
+  --withdrawal-dir "$nebula_agent_directory" --prudent-meshd "$prudent_meshd" \
+  --deployment "$deployment_id" --publisher "$publisher_pin" \
+  --keys-dir "$publisher_keys" --out "$https_publication_file"
+```
+
+The [systemd examples](systemd/) use `/usr/local/lib/prudent-nebula` for the
+Python tools, including `nebula_withdrawal_io.py`, and `/usr/local/bin` for
+both Nebula and `prudent-meshd`. Set the publisher account and paths to match
+the deployment. The publisher account needs read access to the protected agent
+output, publisher keys and pin, and write access to its issuance and publication
+directories. The HTTPS server needs read access only to the signed artifact.
+Keep directory listing disabled. For a separate web service account, use a
+setgid publication directory with a group authorized to read the artifact.
+The publisher emits the file with mode `0640`.
+
+The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
+receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
+must use the same private `/etc/nebula` directory and operating-system account
+as the running Nebula daemon. Configure its TLS files and publisher pin as in
+the HTTPS example above. Start each service manually on its assigned host to
+verify the setup before enabling the corresponding timer. Adjust the example
+cadence to the pilot's measured withdrawal budget.
+
+Publisher and receiver failures are visible in their systemd service results.
+Use `systemctl status` to check execution and the receiver applier's `status`
+to compare its target generation and last acknowledgement. Use the actual
+traffic probe to establish effective denial, including when publication or a
+receiver update is delayed. During repair, keep the last known publication
+and receiver blocklist. Restore service with a consistent current inventory
+and publication after checking each receiver's floor. A signer and inventory
+recovered from backup still need the deployment's independent continuity
+check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
+
 ## Run an observation smoke
 
 Prerequisites: Docker Compose, Python 3.10+, Bash and jq. From the repository root:

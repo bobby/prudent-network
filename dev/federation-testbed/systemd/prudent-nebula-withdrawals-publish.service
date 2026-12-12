@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish the signed Prudent Nebula inventory
+
+[Service]
+Type=oneshot
+User=prudent-nebula-publisher
+Group=prudent-nebula-publisher
+EnvironmentFile=/etc/prudent-nebula-publisher/publisher.env
+ExecStart=/usr/bin/python3 -B /usr/local/lib/prudent-nebula/nebula-publish-withdrawals.py --prudent-meshd /usr/local/bin/prudent-meshd --inventory /var/lib/prudent-nebula-publisher/issuance/inventory.sqlite --withdrawal-dir /var/lib/prudent-nebula-publisher/markers --deployment ${NEBULA_WITHDRAWAL_DEPLOYMENT} --publisher /etc/prudent-nebula-publisher/publisher.cbor --keys-dir /etc/prudent-nebula-publisher/keys --out /var/lib/prudent-nebula-publisher/publications/withdrawals.cose
+TimeoutStartSec=90s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/prudent-nebula-publisher/issuance /var/lib/prudent-nebula-publisher/publications
+UMask=0077
