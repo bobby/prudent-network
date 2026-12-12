@@ -170,6 +170,7 @@ The purpose registry is closed:
 | Root announcement | `root-announcement` |
 | Peer advertisement | `peer-advertisement` |
 | Bootstrap list | `bootstrap-list` |
+| Nebula withdrawal snapshot (ADR-0151) | `nebula-withdrawals` |
 | L2 boot nonce | `l2-boot-nonce` |
 | L2 group epoch | `l2-group-epoch` |
 | L2 pairwise initiation | `l2-pairwise-init` |

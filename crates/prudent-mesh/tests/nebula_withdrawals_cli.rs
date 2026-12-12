@@ -1,0 +1,110 @@
+//! Verify the publisher and receiver boundary through the actual daemon binary.
+#![cfg(all(feature = "daemon", unix, not(madsim)))]
+
+use std::{fs, path::PathBuf, process::Command};
+
+use prudent_core::{credentials::DidUri, identity::derive_keyset_from_seed};
+use prudent_mesh::{daemon::write_keyset, trust::SiteRootPubkey};
+
+const DAEMON: &str = env!("CARGO_BIN_EXE_prudent-meshd");
+
+fn publisher(directory: &std::path::Path) -> (PathBuf, PathBuf) {
+    let (keys, secrets) = derive_keyset_from_seed([0x42; 32]);
+    let keys_dir = directory.join("keys");
+    write_keyset(&keys_dir, &secrets).unwrap();
+    let path = directory.join("publisher.cbor");
+    let pin = SiteRootPubkey::new(
+        DidUri::new("did:web:publisher.example").unwrap(),
+        (&keys).into(),
+    );
+    fs::write(&path, pin.encode()).unwrap();
+    (keys_dir, path)
+}
+
+#[test]
+fn signed_inventory_is_released_only_for_the_configured_deployment() {
+    let directory = tempfile::tempdir().unwrap();
+    let (keys_dir, pin) = publisher(directory.path());
+    let snapshot = directory.path().join("inventory.json");
+    let signed = directory.path().join("inventory.cose");
+    let deployment = "21".repeat(32);
+    let expected = serde_json::json!({"generation": 3, "pki": {"blocklist": ["ab".repeat(32)]},
+                                      "withdrawn_subjects_without_records": 1});
+    fs::write(&snapshot, expected.to_string()).unwrap();
+    let output = Command::new(DAEMON)
+        .arg("sign-nebula-withdrawals")
+        .arg("--snapshot")
+        .arg(&snapshot)
+        .args(["--deployment", &deployment])
+        .arg("--publisher")
+        .arg(&pin)
+        .arg("--keys-dir")
+        .arg(&keys_dir)
+        .arg("--out")
+        .arg(&signed)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let check = |deployment: &str| {
+        Command::new(DAEMON)
+            .arg("verify-nebula-withdrawals")
+            .arg("--snapshot")
+            .arg(&signed)
+            .args(["--deployment", deployment])
+            .arg("--publisher")
+            .arg(&pin)
+            .output()
+            .unwrap()
+    };
+    let verified = check(&deployment);
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&verified.stdout).unwrap(),
+        expected
+    );
+    let denied = check(&"22".repeat(32));
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    let mut bytes = fs::read(&signed).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&signed, bytes).unwrap();
+    let denied = check(&deployment);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+}
+
+#[test]
+#[ignore = "requires Nebula v1.12.0 binaries, Python/PyYAML, and Linux user/network namespaces"]
+fn signed_snapshot_drives_the_live_nebula_receiver() {
+    let directory = tempfile::tempdir().unwrap();
+    let (keys, pin) = publisher(directory.path());
+    let bin_dir =
+        std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").expect("set PRUDENT_NEBULA_LAB_BIN_DIR");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dev/federation-testbed/scripts/probe-nebula-receiver.py");
+    let result = Command::new("python3")
+        .arg(script)
+        .arg("--bin-dir")
+        .arg(bin_dir)
+        .arg("--signing-fixture")
+        .arg(DAEMON)
+        .arg(keys)
+        .arg(pin)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["signed_delivery"], true);
+    assert_eq!(report["new_access_after_restart"], "denied");
+    assert_eq!(report["retained_control"], "allowed");
+}

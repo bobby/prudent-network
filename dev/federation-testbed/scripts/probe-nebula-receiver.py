@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime
 import json
+from itertools import count
 import os
 from pathlib import Path
 import selectors
@@ -182,7 +183,7 @@ def require(condition, label):
         raise RuntimeError(label)
 
 
-def probe(nebula, certificate, directory):
+def probe(nebula, certificate, directory, signing_fixture):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
             "-out-key", directory / f"{ca}.key", "-duration", "1h")
@@ -281,34 +282,48 @@ def probe(nebula, certificate, directory):
         socket_path = receiver_dir / "ctl.sock"
         eventually(socket_path.is_socket, "receiver did not open its local control socket")
         applier = (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", receiver_dir)
-        apply = (*applier, "apply", "--nebula", nebula)
+        unsigned_apply = (*applier, "apply", "--nebula", nebula)
+        fixture_number = count()
+
+        def apply(path):
+            if signing_fixture is None:
+                return (*unsigned_apply, "--snapshot", path)
+            prudent_meshd, keys_dir, publisher = signing_fixture
+            deployment = "21" * 32
+            signed = directory / f"inventory-{next(fixture_number)}.cose"
+            run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
+                "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
+            return (*applier, "apply-signed", "--nebula", nebula, "--prudent-meshd", prudent_meshd,
+                    "--snapshot", signed, "--deployment", deployment, "--publisher", publisher)
         previous = directory / "previous-inventory.json"
         previous.write_text(json.dumps({**published, "generation": 2, "pki": {"blocklist": []}}))
-        initial = json.loads(run(*apply, "--snapshot", previous))
+        initial = json.loads(run(*apply(previous)))
         require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
         target = directory / "target-inventory.json"
         target.write_text(json.dumps(published))
         moved_socket = socket_path.with_suffix(".offline")
         socket_path.rename(moved_socket)
         try:
-            require_rejected("Nebula reload was not acknowledged", *apply, "--snapshot", target)
+            require_rejected("Nebula reload was not acknowledged", *apply(target))
         finally:
             moved_socket.rename(socket_path)
         pending = json.loads(run(*applier, "status"))
         require(pending["target_generation"] == 3 and pending["last_acknowledged_generation"] == 2
                 and pending["reload_pending"],
                 "failed reload did not retain the pending target and prior acknowledgement")
-        require_rejected("inventory generation regressed", *apply, "--snapshot", previous)
+        require_rejected("inventory generation regressed", *apply(previous))
         require(ping(session) == "echo", "failed reload incorrectly changed live application access")
         conflict = directory / "conflicting-inventory.json"
         conflict.write_text(json.dumps({**published, "pki": {"blocklist": []}}))
-        require_rejected("inventory conflicts with the retained generation", *apply,
-                         "--snapshot", conflict)
+        require_rejected("inventory conflicts with the retained generation", *apply(conflict))
         receiver_log = directory / "node-1.log"
         reload_requested_at = time.monotonic()
-        applied = json.loads(run(*apply, "--snapshot", target))
+        applied = json.loads(run(*apply(target)))
         require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
                 "target receiver acknowledgement missing")
+        if signing_fixture is not None:
+            require_rejected("withdrawal source differs from the retained publisher and deployment",
+                             *unsigned_apply, "--snapshot", target)
         continued_after_reload = False
 
         def session_denied():
@@ -334,14 +349,13 @@ def probe(nebula, certificate, directory):
                    for event in events if event["msg"] == "Remote certificate is blocked, tearing down the tunnel"}
         require(blocked.keys() == set(fingerprints), "receiver did not tear down both blocked tunnels")
         conflict.write_text(json.dumps({**published, "generation": 4, "pki": {"blocklist": []}}))
-        require_rejected("inventory would remove a retained fingerprint", *apply,
-                         "--snapshot", conflict)
+        require_rejected("inventory would remove a retained fingerprint", *apply(conflict))
         (receiver_dir / "90-prudent-withdrawals.yaml").unlink()
-        repaired = json.loads(run(*apply, "--snapshot", target))
+        repaired = json.loads(run(*apply(target)))
         require(repaired == applied, "retry did not reconstruct the missing managed fragment")
         incomplete = directory / "incomplete-inventory.json"
         incomplete.write_text(json.dumps({**published, "generation": 4, "withdrawn_subjects_without_records": 1}))
-        result = subprocess.run((*apply, "--snapshot", incomplete),
+        result = subprocess.run(apply(incomplete),
                                 capture_output=True, text=True, timeout=12)
         require(result.returncode == 1 and json.loads(result.stdout) ==
                 {"target_generation": 4, "last_acknowledged_generation": 4,
@@ -368,6 +382,7 @@ def probe(nebula, certificate, directory):
         print(json.dumps({"consumer": f"Nebula {VERSION}", "withdrawal": "inventory_receiver_blocklist",
                           "established_session": "denied", "continued_after_reload": continued_after_reload,
                           "last_acknowledged_generation": applied["last_acknowledged_generation"],
+                          "signed_delivery": signing_fixture is not None,
                           "retained_certificates": 2, "new_access_after_restart": "denied", "retained_control": "allowed",
                           "reload_request_to_observed_denial_ms": observed_denial_ms,
                           "reload_to_last_tunnel_teardown_ms": round(
@@ -378,6 +393,8 @@ def probe(nebula, certificate, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
+    parser.add_argument("--signing-fixture", nargs=3, type=Path,
+                        metavar=("PRUDENT_MESHD", "KEYS_DIR", "PUBLISHER"))
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     nebula, certificate = (args.bin_dir.resolve() / binary for binary in ("nebula", "nebula-cert"))
@@ -389,9 +406,12 @@ def main():
             require(shutil.which(name), f"missing prerequisite: {name}")
         parent = os.open("/proc/self/ns/net", os.O_RDONLY)
         os.set_inheritable(parent, True)
-        os.execvp("unshare", ("unshare", "--user", "--map-root-user", "--net", "--", sys.executable,
-                              str(Path(__file__).resolve()), "--bin-dir", str(args.bin_dir.resolve()),
-                              "--parent-netns-fd", str(parent)))
+        command = ("unshare", "--user", "--map-root-user", "--net", "--", sys.executable,
+                   str(Path(__file__).resolve()), "--bin-dir", str(args.bin_dir.resolve()),
+                   "--parent-netns-fd", str(parent))
+        if args.signing_fixture is not None:
+            command += ("--signing-fixture", *(str(path.resolve(strict=True)) for path in args.signing_fixture))
+        os.execvp("unshare", command)
     parent_path = f"/proc/self/fd/{args.parent_netns_fd}"
     require(os.readlink(parent_path).startswith("net:[")
             and os.readlink(parent_path) != os.readlink("/proc/self/ns/net"),
@@ -400,7 +420,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="prudent-nebula-receiver-") as temporary:
         directory = Path(temporary)
         try:
-            probe(nebula, certificate, directory)
+            probe(nebula, certificate, directory, args.signing_fixture)
         except Exception:
             for log in sorted(directory.glob("node-*.log")):
                 print(f"{log.name}:\n{log.read_text()[-5000:]}", file=sys.stderr)

@@ -102,6 +102,40 @@ configuration and state directory keep their normal operator trust boundary.
 Use [ADR-0150](../../decisions/ADR-0150-nebula-local-receiver-apply.md) and the
 [Nebula control-socket reference](https://nebula.defined.net/docs/guides/local-control-and-info-api/).
 
+## Verify snapshots distributed between hosts
+
+Use a dedicated Prudent publisher keyset and provision the same publisher pin
+and deployment ID at each receiver. The publisher pin uses the existing
+`SiteRootPubkey` public file format. A deployment ID is a nonzero 32-byte value
+represented as 64 lowercase hexadecimal digits. It is a public scope value.
+With `prudent-meshd` built using its `daemon` feature, sign the inventory output
+and deliver the resulting binary artifact over your normal transport.
+
+```sh
+prudent-meshd sign-nebula-withdrawals --snapshot "$inventory_snapshot" \
+  --deployment "$deployment_id" --publisher "$publisher_pin" \
+  --keys-dir "$publisher_keys" --out "$signed_snapshot"
+python3 "$applier" --config-dir "$receiver_config_dir" apply-signed \
+  --nebula "$nebula" --snapshot "$signed_snapshot" --deployment "$deployment_id" \
+  --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd"
+```
+
+The applier verifies the artifact with the configured public pin before
+staging a generation. A receiver with existing local state can move to the
+signed feed if it preserves that receiver's generation and deny list. After
+binding the signed feed, the receiver refuses unsigned input and any other
+publisher or deployment. The signature authenticates the inventory snapshot.
+Receiver restart, actual traffic denial, fleet acknowledgements, and key
+rotation retain their own evidence requirements. [ADR-0151](../../decisions/ADR-0151-authenticated-nebula-withdrawals.md)
+
+The opt-in integration test runs signing, verification, reload and effective
+traffic denial against the pinned Linux Nebula fixture from the earlier probe.
+
+```sh
+PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
+  cargo test -p prudent-mesh --features daemon --test nebula_withdrawals_cli -- --include-ignored
+```
+
 ## Run an observation smoke
 
 Prerequisites: Docker Compose, Python 3.10+, Bash and jq. From the repository root:

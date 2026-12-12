@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -111,8 +112,10 @@ def read_state(path):
     try:
         value = load(path)
     except FileNotFoundError:
-        return None, None, False
-    state = fields(value, {"target", "last_acknowledged_generation", "reload_pending"})
+        return None, None, False, None
+    if isinstance(value, dict) and set(value) == {"target", "last_acknowledged_generation", "reload_pending"}:
+        value["source"] = "local"
+    state = fields(value, {"target", "last_acknowledged_generation", "reload_pending", "source"})
     target = inventory(state["target"])
     acknowledged = state["last_acknowledged_generation"]
     if acknowledged is not None and (type(acknowledged) is not int
@@ -121,7 +124,31 @@ def read_state(path):
     pending = state["reload_pending"]
     if type(pending) is not bool or (not pending and acknowledged != target["generation"]):
         raise ApplyError("invalid receiver reload state")
-    return target, acknowledged, pending
+    source = state["source"]
+    if source != "local" and (not isinstance(source, str) or not FINGERPRINT.fullmatch(source)):
+        raise ApplyError("invalid retained receiver source")
+    return target, acknowledged, pending, source
+
+
+def verify_snapshot(args):
+    if args.operation == "apply":
+        return inventory(load(args.snapshot)), "local"
+    if not FINGERPRINT.fullmatch(args.deployment):
+        raise ApplyError("invalid configured deployment ID")
+    with args.publisher.open("rb") as source:
+        pin = source.read(16 * 1024 + 1)
+    if not pin or len(pin) > 16 * 1024:
+        raise ApplyError("invalid configured publisher pin size")
+    source_hash = hashlib.sha256(bytes.fromhex(args.deployment) + pin).hexdigest()
+    with tempfile.TemporaryDirectory() as directory:
+        pin_path = Path(directory) / "publisher.cbor"
+        pin_path.write_bytes(pin)
+        result = subprocess.run((args.prudent_meshd, "verify-nebula-withdrawals", "--snapshot",
+                                 args.snapshot, "--deployment", args.deployment, "--publisher", pin_path),
+                                capture_output=True, timeout=12)
+    if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
+        raise ApplyError("Nebula withdrawal signature or publisher binding failed")
+    return inventory(json.loads(result.stdout, object_pairs_hook=strict_map)), source_hash
 
 
 def validate_transition(previous, target):
@@ -160,8 +187,10 @@ def apply_snapshot(args, state_path):
     version = subprocess.check_output((args.nebula, "-version"), timeout=8).strip()
     if version != f"Version: {VERSION}".encode():
         raise ApplyError(f"expected Nebula {VERSION}")
-    previous, acknowledged, _ = read_state(state_path)
-    target = inventory(load(args.snapshot))
+    previous, acknowledged, _, previous_source = read_state(state_path)
+    target, source = verify_snapshot(args)
+    if previous_source not in (None, "local", source):
+        raise ApplyError("withdrawal source differs from the retained publisher and deployment")
     validate_transition(previous, target)
     blocklist = target["pki"]["blocklist"]
     fragment_path = args.config_dir / FRAGMENT_NAME
@@ -169,7 +198,8 @@ def apply_snapshot(args, state_path):
     if fragment is not None and (previous is None or not set(fragment).issubset(blocklist)):
         raise ApplyError("managed Nebula fragment conflicts with the receiver state")
 
-    state = {"target": target, "last_acknowledged_generation": acknowledged, "reload_pending": True}
+    state = {"target": target, "last_acknowledged_generation": acknowledged,
+             "reload_pending": True, "source": source}
     atomic_write(state_path, state)
     atomic_write(fragment_path, {"pki": {"blocklist": blocklist, "disconnect_invalid": True}})
     reload_receiver(args.nebula, args.config_dir)
@@ -186,12 +216,16 @@ def main():
     apply = commands.add_parser("apply")
     apply.add_argument("--nebula", type=Path, required=True)
     apply.add_argument("--snapshot", type=Path, required=True)
+    signed = commands.add_parser("apply-signed")
+    for name in ("nebula", "snapshot", "prudent-meshd", "publisher"):
+        signed.add_argument(f"--{name}", type=Path, required=True)
+    signed.add_argument("--deployment", required=True)
     commands.add_parser("status")
     args = parser.parse_args()
     with exclusive(args.config_dir):
         state_path = args.config_dir / STATE_NAME
         if args.operation == "status":
-            target, acknowledged, pending = read_state(state_path)
+            target, acknowledged, pending, _ = read_state(state_path)
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path)
         missing = target["withdrawn_subjects_without_records"] if target else 0
@@ -199,7 +233,7 @@ def main():
                           "last_acknowledged_generation": acknowledged,
                           "reload_pending": pending,
                           "withdrawn_subjects_without_records": missing}))
-        return int(args.operation == "apply" and missing > 0)
+        return int(args.operation != "status" and missing > 0)
 
 
 if __name__ == "__main__":

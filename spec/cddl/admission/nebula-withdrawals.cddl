@@ -1,0 +1,21 @@
+; Nebula withdrawals, ADR-0151. The payload is carried by the existing
+; Ed25519 + ML-DSA-44 untagged COSE_Sign profile.
+; Fingerprints are concatenated in strictly increasing byte order.
+; Length must be a multiple of 32. The deployment ID must be nonzero.
+nebula-withdrawals = {
+  0 => 1,
+  1 => bstr .size 32,           ; deployment ID
+  2 => 0..9223372036854775807,  ; inventory generation
+  3 => 0..65536,                ; withdrawals without issuance records
+  4 => bstr .size (0..2097152), ; packed SHA-256 certificate fingerprints
+}
+
+signed-nebula-withdrawals = [
+  protected: bstr .cbor { 3 => "application/octet-stream" },
+  unprotected: {},
+  payload: bstr .cbor nebula-withdrawals,
+  signatures: [
+    [bstr .cbor { 1 => -19 }, {}, bstr .size 64],
+    [bstr .cbor { 1 => -48 }, {}, bstr .size 2420]
+  ]
+]
