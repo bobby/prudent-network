@@ -1,37 +1,50 @@
-//! Operator-selected HTTPS status buckets with durable signed observations.
-use std::collections::HashMap;
-use std::sync::{mpsc, Arc};
+//! Refresh the configured signed status catalogue independently of admission.
+use std::collections::BTreeMap;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt};
 use prudent_core::clock::Clock;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef};
+use prudent_core::status_list::StatusListBucket;
 use reqwest::{Client, Url};
-use tokio::runtime::Handle;
-use tokio::sync::Semaphore;
+use tokio::sync::Mutex;
 
 use super::{
-    KnownStatusCeiling, KnownStatusReferences, SnapshotBucket, StatusBucketProvider, StatusError,
-    StatusHistory, StatusRollback, MAX_BUCKET_ENVELOPE_BYTES, MAX_SNAPSHOT_BUCKETS,
-    MAX_SNAPSHOT_BUCKET_URL_LEN,
+    known_status::KnownStatusRef, KnownStatusCeiling, KnownStatusReferences, SnapshotBucket,
+    StatusBucketProvider, StatusError, StatusHistory, StatusRollback, MAX_BUCKET_ENVELOPE_BYTES,
+    MAX_SNAPSHOT_BUCKETS, MAX_SNAPSHOT_BUCKET_URL_LEN,
 };
-use prudent_core::status_list::StatusListBucket;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_FETCHES: usize = 16;
 
-/// Exact configured URLs are eligible for HTTP requests. The transport does not
-/// grant authority. Every received object must pass the history's signature,
-/// freshness, issuer and reference checks before it can be returned.
+#[derive(Clone)]
+struct CatalogueEntry {
+    url: Url,
+    expected: KnownStatusRef,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StatusRefreshSummary {
+    pub observed: usize,
+    pub unavailable: usize,
+}
+
+/// The configured catalogue is the only input to HTTPS refresh. Admission and
+/// polling read locally authenticated observations through the provider trait.
 pub struct HttpsStatusProvider {
-    urls: HashMap<String, Url>,
+    catalogue: BTreeMap<String, CatalogueEntry>,
     client: Client,
-    runtime: Handle,
-    permits: Arc<Semaphore>,
+    refresh_lock: Mutex<()>,
     history: StatusHistory,
     clock: Arc<dyn Clock>,
+    observed_time: Arc<AtomicU64>,
 }
 
 impl HttpsStatusProvider {
@@ -39,12 +52,11 @@ impl HttpsStatusProvider {
         seeds: &[SnapshotBucket],
         history: StatusHistory,
         clock: Arc<dyn Clock>,
-        runtime: Handle,
     ) -> Result<Self, StatusError> {
         if seeds.is_empty() || seeds.len() > MAX_SNAPSHOT_BUCKETS {
             return Err(transport("invalid configured status bucket count"));
         }
-        let mut urls = HashMap::with_capacity(seeds.len());
+        let mut catalogue = BTreeMap::new();
         for seed in seeds {
             if seed.url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
                 return Err(transport("configured status URL exceeds size limit"));
@@ -62,7 +74,16 @@ impl HttpsStatusProvider {
                     "status URL must be canonical HTTPS without credentials, query or fragment",
                 ));
             }
-            if urls.insert(seed.url.clone(), url).is_some() {
+            if seed.envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
+                return Err(transport("configured status envelope exceeds size limit"));
+            }
+            let envelope = Ed25519Envelope::decode(&seed.envelope_bytes)
+                .map_err(|_| transport("invalid configured status envelope"))?;
+            let expected = history.catalogue_entry(envelope, &seed.url)?;
+            if catalogue
+                .insert(seed.url.clone(), CatalogueEntry { url, expected })
+                .is_some()
+            {
                 return Err(transport("duplicate configured status URL"));
             }
         }
@@ -71,13 +92,70 @@ impl HttpsStatusProvider {
             .build()
             .map_err(|_| transport("status client construction failed"))?;
         Ok(Self {
-            urls,
+            catalogue,
             client,
-            runtime,
-            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
+            refresh_lock: Mutex::new(()),
             history,
             clock,
+            observed_time: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Sweep the complete configured catalogue with a fixed concurrency bound.
+    /// A rejected response leaves that bucket's previous signed state intact.
+    pub async fn refresh(&self) -> StatusRefreshSummary {
+        let _sweep = self.refresh_lock.lock().await;
+        let entries: Vec<_> = self.catalogue.values().cloned().collect();
+        let mut attempts = stream::iter(entries)
+            .map(|entry| async move {
+                let result = self.fetch_entry(&entry).await;
+                (entry, result)
+            })
+            .buffer_unordered(MAX_CONCURRENT_FETCHES);
+        let mut summary = StatusRefreshSummary::default();
+        while let Some((entry, result)) = attempts.next().await {
+            let result = match result {
+                Ok((envelope, started_at)) => {
+                    self.observe_entry(&entry, envelope, started_at).await
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(_) => summary.observed += 1,
+                Err(error) => {
+                    summary.unavailable += 1;
+                    tracing::debug!(%error, "status refresh refused a catalogue observation");
+                }
+            }
+        }
+        summary
+    }
+
+    async fn fetch_entry(
+        &self,
+        entry: &CatalogueEntry,
+    ) -> Result<(Ed25519Envelope, u64), StatusError> {
+        let started_at = local_time(self.clock.as_ref(), &self.observed_time, 0)?;
+        let envelope = fetch_envelope(self.client.clone(), entry.url.clone()).await?;
+        Ok((envelope, started_at))
+    }
+
+    async fn observe_entry(
+        &self,
+        entry: &CatalogueEntry,
+        envelope: Ed25519Envelope,
+        started_at: u64,
+    ) -> Result<StatusListBucket, StatusError> {
+        let history = self.history.clone();
+        let expected = entry.expected.clone();
+        let clock = self.clock.clone();
+        let floor = self.observed_time.clone();
+        tokio::task::spawn_blocking(move || {
+            let observed_at = local_time(clock.as_ref(), &floor, started_at)?;
+            history.check_and_observe(envelope, &expected.issuer, &expected.reference, observed_at)
+        })
+        .await
+        .map_err(|_| StatusError::HistoryUnavailable)?
     }
 }
 
@@ -87,47 +165,46 @@ impl StatusBucketProvider for HttpsStatusProvider {
         references: &KnownStatusReferences,
         now_ms: u64,
     ) -> Result<KnownStatusCeiling, StatusError> {
-        self.history.check_known(references, now_ms)
+        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        self.history.check_known(references, now)
     }
 
-    /// Call from the blocking verifier or poller boundary. HTTP work runs on
-    /// the supplied runtime, with an outer wait bound if it cannot make progress.
     fn fetch(
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError> {
-        let url = self
-            .urls
+        let entry = self
+            .catalogue
             .get(&reference.bucket_url)
-            .ok_or_else(|| transport("status URL is not configured"))?
-            .clone();
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| transport("status fetch concurrency limit"))?;
-        let client = self.client.clone();
-        let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let request = self.runtime.spawn(async move {
-            let _permit = permit;
-            let _ = result_tx.send(fetch_envelope(client, url).await);
-        });
-        let envelope = match result_rx.recv_timeout(FETCH_TIMEOUT) {
-            Ok(result) => result?,
-            Err(_) => {
-                request.abort();
-                return Err(transport("status fetch did not complete"));
-            }
-        };
-        let observed_at = self.clock.now_ms();
-        if observed_at < now_ms {
-            return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+            .ok_or_else(|| transport("status URL is not configured"))?;
+        if issuer != &entry.expected.issuer {
+            return Err(StatusError::IssuerMismatch {
+                expected: entry.expected.issuer.clone(),
+                actual: issuer.clone(),
+            });
         }
-        self.history
-            .check_and_observe(envelope, issuer, reference, observed_at)
+        if reference.bucket != entry.expected.reference.bucket {
+            return Err(StatusError::BucketMismatch {
+                expected: entry.expected.reference.bucket,
+                actual: reference.bucket,
+            });
+        }
+        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        self.history.read_current(issuer, reference, now)
     }
+}
+
+// Observe time across operations without making a durable write for each
+// member request. The durable history checks its committed floor separately.
+fn local_time(clock: &dyn Clock, floor: &AtomicU64, minimum: u64) -> Result<u64, StatusError> {
+    let now = clock.now_ms();
+    let previous = floor.fetch_max(now, Ordering::SeqCst);
+    if now < minimum.max(previous) {
+        return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+    }
+    Ok(now)
 }
 
 fn client_builder() -> reqwest::ClientBuilder {
@@ -175,7 +252,7 @@ mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
     use prudent_core::{clock::FixedClock, codec::CosePurpose};
-    use std::io::Write;
+    use std::{collections::HashMap, io::Write};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -208,7 +285,6 @@ mod tests {
 
     #[tokio::test]
     async fn only_exact_canonical_https_urls_can_be_configured() {
-        let runtime = Handle::current();
         let clock = Arc::new(FixedClock::new(NOW));
         for url in [
             "http://127.0.0.1/bucket",
@@ -227,28 +303,35 @@ mod tests {
                     &[seed],
                     StatusHistory::in_memory(HashMap::new()),
                     clock.clone(),
-                    runtime.clone(),
                 )
                 .is_err(),
                 "{url}"
             );
         }
+        let issuer = DidUri::new("did:web:site.example").unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
         let provider = HttpsStatusProvider::new(
             &[SnapshotBucket {
                 url: CANONICAL_URL.into(),
-                envelope_bytes: vec![],
+                envelope_bytes: signed_bucket(CANONICAL_URL, &issuer, &key, 0),
             }],
-            StatusHistory::in_memory(HashMap::new()),
+            StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())])),
             clock,
-            runtime,
         )
         .unwrap();
-        let issuer = DidUri::new("did:web:site.example").unwrap();
         let unconfigured = StatusListRef::new("https://status.example/other", 0, 0).unwrap();
         assert!(matches!(
             provider.fetch(&issuer, &unconfigured, NOW),
             Err(StatusError::Transport(reason)) if reason == "status URL is not configured"
         ));
+    }
+
+    async fn refresh_one(
+        provider: &HttpsStatusProvider,
+        entry: &CatalogueEntry,
+    ) -> Result<StatusListBucket, StatusError> {
+        let (envelope, started_at) = provider.fetch_entry(entry).await?;
+        provider.observe_entry(entry, envelope, started_at).await
     }
 
     #[tokio::test]
@@ -324,11 +407,10 @@ mod tests {
         let mut provider = HttpsStatusProvider::new(
             &[SnapshotBucket {
                 url: url.clone(),
-                envelope_bytes: vec![],
+                envelope_bytes: signed_bucket(&url, &issuer, &key, 0),
             }],
             StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())])),
-            clock,
-            Handle::current(),
+            clock.clone(),
         )
         .unwrap();
         provider.client = client_builder()
@@ -337,16 +419,72 @@ mod tests {
             .build()
             .unwrap();
         let reference = StatusListRef::new(url, 0, 0).unwrap();
-        tokio::task::spawn_blocking(move || {
-            assert_eq!(provider.fetch(&issuer, &reference, NOW).unwrap().generation, 0);
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::SignatureRejected(_))));
-            assert!(provider.fetch(&issuer, &reference, NOW).unwrap().decompress().unwrap().is_revoked(0).unwrap());
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::Rollback(StatusRollback::Generation))));
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::Transport(reason)) if reason == "status HTTP response was not OK"));
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::Transport(reason)) if reason == "status response exceeds size limit"));
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::Transport(reason)) if reason == "status response exceeds size limit"));
-            assert!(matches!(provider.fetch(&issuer, &reference, NOW), Err(StatusError::InvalidBucket(_))));
-        }).await.unwrap();
+        let entry = provider.catalogue.get(&reference.bucket_url).unwrap();
+        assert!(matches!(
+            provider.fetch(&issuer, &reference, NOW),
+            Err(StatusError::MissingObservation(_))
+        ));
+        assert_eq!(
+            provider.refresh().await,
+            StatusRefreshSummary {
+                observed: 1,
+                unavailable: 0
+            }
+        );
+        assert_eq!(
+            provider.fetch(&issuer, &reference, NOW).unwrap().generation,
+            0
+        );
+        assert!(matches!(
+            refresh_one(&provider, entry).await,
+            Err(StatusError::SignatureRejected(_))
+        ));
+        assert_eq!(
+            provider.fetch(&issuer, &reference, NOW).unwrap().generation,
+            0
+        );
+        assert_eq!(
+            provider.refresh().await,
+            StatusRefreshSummary {
+                observed: 1,
+                unavailable: 0
+            }
+        );
+        assert!(provider
+            .fetch(&issuer, &reference, NOW)
+            .unwrap()
+            .decompress()
+            .unwrap()
+            .is_revoked(0)
+            .unwrap());
+        assert!(matches!(
+            refresh_one(&provider, entry).await,
+            Err(StatusError::Rollback(StatusRollback::Generation))
+        ));
+        assert!(
+            matches!(refresh_one(&provider, entry).await, Err(StatusError::Transport(reason)) if reason == "status HTTP response was not OK")
+        );
+        assert!(
+            matches!(refresh_one(&provider, entry).await, Err(StatusError::Transport(reason)) if reason == "status response exceeds size limit")
+        );
+        assert!(
+            matches!(refresh_one(&provider, entry).await, Err(StatusError::Transport(reason)) if reason == "status response exceeds size limit")
+        );
+        assert!(matches!(
+            refresh_one(&provider, entry).await,
+            Err(StatusError::InvalidBucket(_))
+        ));
+        assert!(matches!(
+            provider.fetch(&issuer, &reference, NOW + 100),
+            Err(StatusError::InvalidBucket(_))
+        ));
+        // After observing expiry, an in-process rollback inside the signed
+        // window cannot restore authority.
+        clock.set(NOW + 50);
+        assert!(matches!(
+            provider.fetch(&issuer, &reference, NOW + 50),
+            Err(StatusError::Rollback(StatusRollback::ObservationTime))
+        ));
         server.await.unwrap();
     }
 }

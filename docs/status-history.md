@@ -36,12 +36,19 @@ do not acquire admission or SQLite merely by enabling the daemon.
 ## Authoritative HTTPS status
 
 Set `status_source = "https"` alongside `admission_snapshot_path` to have
-the daemon fetch status from the exact canonical HTTPS URLs in that snapshot.
-Requests carry the bucket URL and no member credential. The daemon verifies the signed response against the Site pin and durable
-history. This mode needs reachable publishers during startup and does not
-fall back to file status when a publisher fails. The default mode
-`status_source = "snapshot"` reads status from the local file. Changing the
-mode or the HTTPS allowlist requires a restart.
+the daemon periodically refresh the exact canonical HTTPS URLs from the
+signed catalogue. The first sweep starts immediately. Subsequent sweeps
+start 15 seconds after the previous one finishes. Requests are independent
+of credential presentations and carry no member credential.
+
+Admission and session polling use the last authenticated durable observation
+for each bucket. HTTPS startup works with retained data during an outage.
+A bucket with missing or expired evidence denies admission until a valid
+publication arrives. An unavailable or rejected remote response preserves
+the previous observation and its original signed expiry. HTTPS catalogue
+bytes supply identity only. Use `status_source = "snapshot"` to read
+authority from the separately configured local status file. Changing the
+mode or HTTPS catalogue requires a restart.
 
 ## Pinned checkpoint history
 
