@@ -52,6 +52,16 @@ fn config_rejects_missing_unknown_or_overlong_history_settings() {
         "{base}[status_history]\npath='/private/status.sqlite'\nid='{}'\n",
         "a".repeat(64)
     );
-    prudent_mesh::daemon::config::parse_config_str(&valid).unwrap();
-    assert!(prudent_mesh::daemon::config::parse_config_str(&(valid + "unknown=true\n")).is_err());
+    let name = signed_note::KeyName::new("log.example/mesh".into()).unwrap();
+    let (_, key) = prudent_core::identity::derive_keyset_from_seed([0x13; 32]);
+    let verifier =
+        signed_note::new_encoded_ed25519_verifier_key(&name, &key.ed25519.verifying_key());
+    let checkpoint = format!(
+        "[checkpoint_history]\npath='/private/checkpoint.sqlite'\norigin='log.example/mesh'\nverifier_key='{verifier}'\n"
+    );
+    prudent_mesh::daemon::config::parse_config_str(&format!("{valid}{checkpoint}")).unwrap();
+    assert!(prudent_mesh::daemon::config::parse_config_str(&format!(
+        "{valid}unknown=true\n{checkpoint}"
+    ))
+    .is_err());
 }

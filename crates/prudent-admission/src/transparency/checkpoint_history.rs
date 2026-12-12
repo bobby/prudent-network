@@ -1,6 +1,12 @@
 //! Durable floor for one independently pinned transparency log.
 
-use std::{path::Path, sync::Mutex};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+};
 
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -8,9 +14,10 @@ use sigstore_merkle::verify_consistency_proof;
 use sigstore_types::Sha256Hash;
 
 use super::{
-    cache::{checkpoint_window, observation_advances, NOMINAL_TTL_SECS},
+    cache::{checkpoint_window, observation_advances, DISASTER_TTL_SECS, NOMINAL_TTL_SECS},
     proof::MAX_CHECKPOINT_BYTES,
-    verify_signed_checkpoint, PinnedContentLog, ProofError, STHError, STHLookup, SignedCheckpoint,
+    verify_signed_checkpoint, CacheStats, LogId, PinnedContentLog, ProofError, STHCache, STHError,
+    STHLookup, SignedCheckpoint,
 };
 use crate::verifier::{
     status_history::{blob, durability, initialize_database, open_database, sync_new_database},
@@ -19,7 +26,7 @@ use crate::verifier::{
 
 const APP_ID: i64 = 0x50434c31;
 const SCHEMA: &str = include_str!("../../../../spec/local/checkpoint-history.sql");
-const MAX_CONSISTENCY_HASHES: usize = 65;
+pub const MAX_CONSISTENCY_HASHES: usize = 65;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckpointHistoryError {
@@ -56,6 +63,7 @@ struct Store {
 pub struct CheckpointHistory {
     pin: PinnedContentLog,
     store: Mutex<Store>,
+    disaster_mode: AtomicBool,
 }
 
 impl CheckpointHistory {
@@ -103,6 +111,7 @@ impl CheckpointHistory {
                 connection,
                 poisoned: false,
             }),
+            disaster_mode: AtomicBool::new(false),
         })
     }
 
@@ -120,11 +129,12 @@ impl CheckpointHistory {
     }
 
     pub fn lookup(&self, now_secs: u64) -> Result<STHLookup, CheckpointHistoryError> {
-        Ok(checkpoint_window(
-            self.current()?,
-            now_secs,
-            NOMINAL_TTL_SECS,
-        ))
+        let ttl = if self.disaster_mode.load(Ordering::Relaxed) {
+            DISASTER_TTL_SECS
+        } else {
+            NOMINAL_TTL_SECS
+        };
+        Ok(checkpoint_window(self.current()?, now_secs, ttl))
     }
 
     /// Verify a signed observation and its append-only path to the current
@@ -179,6 +189,33 @@ impl CheckpointHistory {
             return Err(error.into());
         }
         Ok(next)
+    }
+}
+
+impl STHCache for CheckpointHistory {
+    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
+        if *log != self.pin.id() {
+            return STHLookup::Missing;
+        }
+        self.lookup(now_secs).unwrap_or_else(|error| {
+            tracing::error!(%error, "could not read the configured checkpoint history");
+            STHLookup::Unavailable
+        })
+    }
+
+    fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
+        Err(STHError::ProofRequired)
+    }
+
+    fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            entries: usize::from(self.current().is_ok()),
+            disaster_mode: self.disaster_mode.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_disaster_mode(&self, on: bool) {
+        self.disaster_mode.store(on, Ordering::Relaxed);
     }
 }
 

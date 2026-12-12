@@ -89,6 +89,9 @@ pub struct SignedCheckpoint {
 /// Errors returned by `STHCache::advance`.
 #[derive(Debug, Error)]
 pub enum STHError {
+    /// This store accepts advancement only through authenticated proof ingestion.
+    #[error("checkpoint advancement requires its signed note and consistency proof")]
+    ProofRequired,
     /// New STH's `tree_size` was strictly less than the cached entry's.
     /// Rekor v2 logs are append-only; a downward advance is a split-
     /// view / rollback / oracle failure. Reject with L11 visibility.
@@ -132,6 +135,8 @@ pub enum STHLookup {
     Stale,
     /// No STH has ever been observed for the log.
     Missing,
+    /// The configured checkpoint store could not return an authenticated record.
+    Unavailable,
 }
 
 /// The exact consumed checkpoint carries its own half-open deadline (ADR-0103).
@@ -185,7 +190,10 @@ pub trait STHCache: Send + Sync {
     fn latest(&self, log: &LogId, now_secs: u64) -> Option<SignedCheckpoint> {
         match self.lookup(log, now_secs) {
             STHLookup::Fresh(s, _) => Some(s),
-            STHLookup::Stale | STHLookup::Missing | STHLookup::InvalidTime => None,
+            STHLookup::Stale
+            | STHLookup::Missing
+            | STHLookup::InvalidTime
+            | STHLookup::Unavailable => None,
         }
     }
 

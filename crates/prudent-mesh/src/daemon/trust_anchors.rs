@@ -23,9 +23,14 @@
 
 #![cfg(all(unix, not(madsim)))]
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
-use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::credentials::MAX_PRESENTED_CREDENTIAL_BYTES;
+use prudent_core::transparency::{BundleError, LoggedEnvelope44};
 
 use crate::trust::{SiteRootPubkey, TrustMode};
 
@@ -33,7 +38,7 @@ use std::sync::Arc;
 
 use prudent_core::clock::Clock;
 
-use super::config::{StatusHistoryConfig, StatusSourceKind};
+use super::config::{CheckpointHistoryConfig, StatusHistoryConfig, StatusSourceKind};
 use super::DaemonError;
 
 type HttpsRuntime = (Arc<dyn Clock>, tokio::runtime::Handle);
@@ -44,15 +49,8 @@ pub(crate) struct StartupTrust {
     pub(crate) status_provider: Option<Arc<dyn prudent_admission::verifier::StatusBucketProvider>>,
 }
 
-/// L7 cap on the on-disk encoded Member VC envelope. A
-/// `HybridEnvelope44`'s fixed overhead is ~2484 bytes (64-byte
-/// Ed25519 sig + 2420-byte ML-DSA-44 sig); the credential payload
-/// itself is bounded by
-/// [`prudent_core::credentials::MAX_CREDENTIAL_PAYLOAD`] (64 KiB).
-/// 80 KiB gives generous CBOR-framing headroom while still
-/// rejecting an adversarially-padded fixture before the codec
-/// layer would.
-pub const MAX_MEMBER_VC_BYTES: usize = 80 * 1024;
+/// L7 cap on an on-disk receipted member credential.
+pub const MAX_MEMBER_VC_BYTES: usize = MAX_PRESENTED_CREDENTIAL_BYTES;
 
 /// Read + decode the [`SiteRootPubkey`] at `path`. Wraps
 /// [`SiteRootPubkey::load_from_file`] into the daemon's
@@ -93,49 +91,35 @@ pub enum MemberVcError {
     /// malformed CBOR".
     #[error("body size {got} exceeds cap {max}", max = MAX_MEMBER_VC_BYTES)]
     TooLarge { got: usize },
-    /// Envelope structural decode failed —
-    /// [`HybridEnvelope44::decode`] rejected the bytes (wrong COSE
-    /// alg id, single-Sig stripping attempt, malformed structure,
-    /// or wrong-length signature buffers).
-    #[error("envelope decode: {0}")]
-    Envelope(#[from] prudent_core::codec::cose::EnvelopeError),
+    /// The receipted credential failed strict structural decoding.
+    #[error("logged member VC decode: {0}")]
+    Envelope(#[from] BundleError),
 }
 
-/// Read + decode a Member VC `HybridEnvelope44` at `path`. Wraps
-/// the codec-layer error into the daemon's path-bearing variant
-/// for journald visibility.
-///
-/// **Structural decode only.** This step proves the bytes are a
-/// well-formed COSE_Sign envelope with the correct hybrid algorithm
-/// pair (L4 stripping defence stays in force at decode time per
-/// `prudent_core::codec::cose` discipline). It does NOT verify the
-/// inner credential's signature, check temporal validity, walk the
-/// X-Site TC chain, query the status list, or verify Rekor
-/// inclusion — all of that is the admission `Verifier`'s job,
-/// wired in 3-D.3c.2+. Structural decode at startup is the fast
-/// "would the verifier even look at this?" canary.
-pub fn load_member_vc(path: &Path) -> Result<HybridEnvelope44, DaemonError> {
-    let bytes = std::fs::read(path).map_err(|source| DaemonError::MemberVcLoad {
+/// Read and structurally decode the same receipted VC that admission peers
+/// expect. Signature, identity, status and inclusion checks belong to the
+/// admission verifier.
+pub fn load_member_vc(path: &Path) -> Result<LoggedEnvelope44, DaemonError> {
+    let with_path = |source| DaemonError::MemberVcLoad {
         path: path.to_path_buf(),
-        source: MemberVcError::Io(source),
-    })?;
+        source,
+    };
+    let file = File::open(path).map_err(|source| with_path(MemberVcError::Io(source)))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MEMBER_VC_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| with_path(MemberVcError::Io(source)))?;
     if bytes.len() > MAX_MEMBER_VC_BYTES {
         return Err(DaemonError::MemberVcLoad {
             path: path.to_path_buf(),
             source: MemberVcError::TooLarge { got: bytes.len() },
         });
     }
-    HybridEnvelope44::decode(&bytes).map_err(|source| DaemonError::MemberVcLoad {
-        path: path.to_path_buf(),
-        source: MemberVcError::Envelope(source),
-    })
+    LoggedEnvelope44::decode(&bytes).map_err(|source| with_path(MemberVcError::Envelope(source)))
 }
 
-/// Vector variant: load every path in `paths` in order, returning
-/// the loaded envelopes. Fails fast on the first file that
-/// doesn't load (`DaemonError::MemberVcLoad` carries the offending
-/// path). Mirrors `cfg.member_vc_paths` shape.
-pub fn load_member_vcs(paths: &[PathBuf]) -> Result<Vec<HybridEnvelope44>, DaemonError> {
+/// Load each logged member credential in configuration order.
+pub fn load_member_vcs(paths: &[PathBuf]) -> Result<Vec<LoggedEnvelope44>, DaemonError> {
     paths.iter().map(|p| load_member_vc(p)).collect()
 }
 
@@ -187,6 +171,7 @@ fn build_admission(
     site_root: &SiteRootPubkey,
     snapshot_path: Option<&Path>,
     status_history: Option<&StatusHistoryConfig>,
+    checkpoint_history: Option<&CheckpointHistoryConfig>,
     now_ms: u64,
     https: Option<HttpsRuntime>,
 ) -> Result<StartupTrust, DaemonError> {
@@ -202,18 +187,11 @@ fn build_admission(
         });
     };
     let snapshot = load_admission_snapshot(path)?;
-    match &snapshot.rekor_sth {
-        None => tracing::warn!(
-            path = %path.display(),
-            "admission snapshot has no checkpoint. Admission will deny peers until one is configured"
-        ),
-        Some(sth) => tracing::info!(
-            sth_observed_at_ms = sth.observed_at_ms,
-            "admission checkpoint loaded"
-        ),
-    }
-
     let history = open_status_history(site_root, status_history)?;
+    let checkpoint_config =
+        checkpoint_history.ok_or(super::config::ConfigError::MissingCheckpointHistory)?;
+    super::checkpoint::check_log(checkpoint_config, snapshot.log_id)?;
+    let checkpoints = Arc::new(super::checkpoint::open(checkpoint_config)?);
     let provider: Arc<dyn StatusBucketProvider> = match https {
         Some((clock, runtime)) => Arc::new(
             HttpsStatusProvider::new(&snapshot.buckets, history, clock, runtime).map_err(
@@ -232,7 +210,7 @@ fn build_admission(
         .build_verifier(
             vec![site_root.to_trusted_root()],
             Arc::clone(&provider),
-            crate::trust::admission_snapshot::build_file_sth_cache(path),
+            checkpoints,
             now_ms,
         )
         .map_err(|source| DaemonError::AdmissionSnapshotLoad {
@@ -310,6 +288,7 @@ pub(crate) async fn build_trust_mode_async(
     site_root: SiteRootPubkey,
     snapshot: Option<std::path::PathBuf>,
     history: Option<StatusHistoryConfig>,
+    checkpoint_history: Option<CheckpointHistoryConfig>,
     source: StatusSourceKind,
     clock: Arc<dyn Clock>,
 ) -> Result<StartupTrust, DaemonError> {
@@ -321,6 +300,7 @@ pub(crate) async fn build_trust_mode_async(
             &site_root,
             snapshot.as_deref(),
             history.as_ref(),
+            checkpoint_history.as_ref(),
             now_ms,
             https,
         )
@@ -334,16 +314,24 @@ fn build_trust_mode(
     site_root: &SiteRootPubkey,
     snapshot: Option<&Path>,
     history: Option<&StatusHistoryConfig>,
+    checkpoint_history: Option<&CheckpointHistoryConfig>,
     now_ms: u64,
     https: Option<HttpsRuntime>,
 ) -> Result<StartupTrust, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
-        build_admission(site_root, snapshot, history, now_ms, https)
+        build_admission(
+            site_root,
+            snapshot,
+            history,
+            checkpoint_history,
+            now_ms,
+            https,
+        )
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (site_root, snapshot, history, now_ms);
+        let _ = (site_root, snapshot, history, checkpoint_history, now_ms);
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
@@ -444,47 +432,29 @@ mod tests {
         validate_site_root_pubkey(&path).expect("validate ok");
     }
 
-    /// Build a structurally valid `HybridEnvelope44` for fixture
-    /// use. Payload + signatures are zeroed — this is the
-    /// "decodes cleanly, would fail crypto-verify" fixture the
-    /// daemon's 3-D.3c.0c loader expects (verifier-side checks
-    /// land in 3-D.3c.2+).
-    ///
-    /// **Scope of this fixture.** Appropriate ONLY for testing the
-    /// structural-decode layer (loader IO, error path discrimination,
-    /// L7 caps). If you need a fixture that survives the verifier's
-    /// 8-step pipeline — hybrid signature verification, chain walk,
-    /// status-list check, Rekor inclusion — reach past structural
-    /// decode and use `tests/vc_handshake.rs`'s real-keyed fixture
-    /// builder, or land your test inside the 3-D.3c.4 admission-trust
-    /// e2e harness instead. The zero-signature shape used here would
-    /// fail every crypto check at the verifier.
-    fn fixture_member_vc_envelope() -> HybridEnvelope44 {
-        use prudent_core::crypto::hybrid::HybridSignature44;
-        let signature =
-            HybridSignature44::new([0u8; 64], vec![0u8; 2420]).expect("valid sig lengths");
-        HybridEnvelope44 {
-            payload: vec![0x42; 16],
-            signature,
-        }
-    }
+    const LOGGED_FIXTURE: &[u8] =
+        include_bytes!("../../../../spec/vectors/transparency/positive/rust-logged44.cbor");
 
     fn write_member_vc_envelope(dir: &Path, filename: &str) -> PathBuf {
         let path = dir.join(filename);
-        let env = fixture_member_vc_envelope();
-        let bytes = env.encode().expect("encode envelope");
-        std::fs::write(&path, bytes).expect("write member vc");
+        std::fs::write(&path, LOGGED_FIXTURE).expect("write member VC");
         path
     }
 
     #[test]
-    fn load_member_vc_round_trips() {
+    fn load_member_vc_round_trips_logged_bundle() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_member_vc_envelope(dir.path(), "vc.cbor");
         let env = load_member_vc(&path).expect("load");
-        assert_eq!(env.payload, vec![0x42; 16]);
-        assert_eq!(env.signature.ed25519, [0u8; 64]);
-        assert_eq!(env.signature.mldsa, vec![0u8; 2420]);
+        assert_eq!(env.encode().unwrap(), LOGGED_FIXTURE);
+        std::fs::write(&path, env.envelope.encode().unwrap()).unwrap();
+        assert!(matches!(
+            load_member_vc(&path),
+            Err(DaemonError::MemberVcLoad {
+                source: MemberVcError::Envelope(_),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -596,7 +566,7 @@ mod tests {
         let site_root = load_site_root_pubkey(&path).expect("load");
         // `None` snapshot → fail-closed stub, but still AdmissionGated with
         // the loaded Site root + mesh.peer required scope.
-        let mode = build_trust_mode(&site_root, None, None, 0, None)
+        let mode = build_trust_mode(&site_root, None, None, None, 0, None)
             .expect("build_trust_mode")
             .mode;
         match &mode {
@@ -626,15 +596,67 @@ mod tests {
     /// pre-seeded verifier); here the verifier is built by the daemon from
     /// its own on-disk provisioning.
     #[cfg(feature = "admission-trust")]
+    fn provision_checkpoint(
+        dir: &Path,
+        snapshot: &mut crate::trust::AdmissionSnapshot,
+        mut member: prudent_core::transparency::LoggedEnvelope44,
+        root: &SiteRootPubkey,
+        observed_at: u64,
+    ) -> (
+        CheckpointHistoryConfig,
+        prudent_core::transparency::LoggedEnvelope44,
+    ) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use prudent_admission::transparency::{CheckpointHistory, PinnedContentLog};
+        use prudent_core::codec::CosePurpose;
+
+        let origin = "log.example/mesh";
+        let name = signed_note::KeyName::new(origin.to_owned()).unwrap();
+        let (_, signing) = derive_keyset_from_seed([0xa5; 32]);
+        let verifier_key =
+            signed_note::new_encoded_ed25519_verifier_key(&name, &signing.ed25519.verifying_key());
+        let signer = signed_note::Ed25519NoteSigner::new(name, signing.ed25519.clone());
+        let pin = PinnedContentLog::new(origin.into(), verifier_key.clone()).unwrap();
+        member = crate::trust::admission_snapshot::content_log::logged(
+            member.envelope,
+            CosePurpose::MemberVc,
+            &root.root_keyset,
+            pin.id(),
+        );
+        snapshot.log_id = pin.id().0;
+        let path = dir.join("checkpoint.sqlite");
+        let cp = &member.receipt.inclusion.checkpoint;
+        let body = format!(
+            "{origin}\n{}\n{}\n",
+            cp.tree_size,
+            STANDARD.encode(cp.root_hash)
+        );
+        let mut note = signed_note::Note::new(body.as_bytes(), &[]).unwrap();
+        note.add_sigs(&[&signer]).unwrap();
+        CheckpointHistory::initialize(&path, &pin, &note.to_bytes(), observed_at).unwrap();
+        let config = CheckpointHistoryConfig::for_test(path, origin.into(), verifier_key);
+        (config, member)
+    }
+
+    #[cfg(feature = "admission-trust")]
     #[test]
     fn build_trust_mode_with_seeded_snapshot_admits_member() {
         use prudent_core::capability::Scope;
 
-        let (snapshot, member_env, site_root, now_ms) =
+        let (mut snapshot, member_env, site_root, now_ms) =
             crate::trust::admission_snapshot::test_support::legit_member_setup();
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("admission-snapshot.cbor");
+        let (checkpoint, member_env) = provision_checkpoint(
+            dir.path(),
+            &mut snapshot,
+            member_env,
+            &site_root,
+            now_ms / 1_000,
+        );
+        // Snapshot checkpoint fields never supply daemon authority, even at boot.
+        snapshot.rekor_sth.as_mut().unwrap().root_hash = [0; 32];
         std::fs::write(&path, snapshot.encode()).expect("write snapshot");
 
         let history_id = prudent_admission::verifier::StatusHistoryId::new([0xA2; 32]).unwrap();
@@ -644,15 +666,24 @@ mod tests {
             path: history_path,
             id: history_id.to_string(),
         };
-        let mode = build_trust_mode(&site_root, Some(&path), Some(&history), now_ms, None)
-            .expect("functional trust mode builds")
-            .mode;
+        let mode = build_trust_mode(
+            &site_root,
+            Some(&path),
+            Some(&history),
+            Some(&checkpoint),
+            now_ms,
+            None,
+        )
+        .expect("functional trust mode builds")
+        .mode;
         let verifier = match mode {
             TrustMode::AdmissionGated { verifier, .. } => verifier,
             _ => panic!("expected AdmissionGated with a seeded snapshot"),
         };
+        let member_path = dir.path().join("member.cbor");
+        std::fs::write(&member_path, member_env.encode().unwrap()).unwrap();
         let input = prudent_admission::verifier::VerifierInput::new(
-            member_env,
+            load_member_vc(&member_path).unwrap(),
             Scope::admission("mesh.peer").expect("scope"),
             prudent_core::clock::FixedClock::new(now_ms).decision(),
         );
@@ -665,8 +696,15 @@ mod tests {
     #[tokio::test]
     async fn https_startup_rejects_unapproved_scheme_without_file_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut snapshot, _, site_root, now_ms) =
+        let (mut snapshot, member, site_root, now_ms) =
             crate::trust::admission_snapshot::test_support::legit_member_setup();
+        let (checkpoint, _) = provision_checkpoint(
+            dir.path(),
+            &mut snapshot,
+            member,
+            &site_root,
+            now_ms / 1_000,
+        );
         snapshot.buckets[0].url = "http://127.0.0.1/bucket".into();
         let snapshot_path = dir.path().join("snapshot.cbor");
         std::fs::write(&snapshot_path, snapshot.encode()).unwrap();
@@ -680,6 +718,7 @@ mod tests {
                 path: history_path,
                 id: id.to_string(),
             }),
+            Some(checkpoint),
             StatusSourceKind::Https,
             Arc::new(prudent_core::clock::FixedClock::new(now_ms)),
         )
@@ -701,7 +740,7 @@ mod tests {
         std::fs::write(&snap_path, b"\x00 not a valid snapshot").expect("write garbage");
 
         // `expect_err` would require `TrustMode: Debug` (it isn't), so match.
-        let err = match build_trust_mode(&site_root, Some(&snap_path), None, 0, None) {
+        let err = match build_trust_mode(&site_root, Some(&snap_path), None, None, 0, None) {
             Ok(_) => panic!("corrupt snapshot must be fatal at boot"),
             Err(e) => e,
         };
@@ -725,7 +764,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_valid_site_root(dir.path());
         let site_root = load_site_root_pubkey(&path).expect("load");
-        let mode = build_trust_mode(&site_root, None, None, 0, None)
+        let mode = build_trust_mode(&site_root, None, None, None, 0, None)
             .expect("build_trust_mode")
             .mode;
         assert!(matches!(mode, TrustMode::TofuOpen));
@@ -745,8 +784,10 @@ mod tests {
         use std::io::Write as _;
         let (mut snapshot, member, root, now) =
             crate::trust::admission_snapshot::test_support::legit_member_setup();
-        let original = snapshot.encode();
         let dir = tempfile::tempdir().unwrap();
+        let (checkpoint, member) =
+            provision_checkpoint(dir.path(), &mut snapshot, member, &root, now / 1_000);
+        let original = snapshot.encode();
         let path = dir.path().join("admission.cbor");
         let history_path = dir.path().join("status.sqlite");
         let id = StatusHistoryId::new([0xB2; 32]).unwrap();
@@ -756,9 +797,16 @@ mod tests {
             id: id.to_string(),
         };
         std::fs::write(&path, &original).unwrap();
-        let mode = build_trust_mode(&root, Some(&path), Some(&config), now, None)
-            .unwrap()
-            .mode;
+        let mode = build_trust_mode(
+            &root,
+            Some(&path),
+            Some(&config),
+            Some(&checkpoint),
+            now,
+            None,
+        )
+        .unwrap()
+        .mode;
         let TrustMode::AdmissionGated { verifier, .. } = mode else {
             panic!("admission")
         };
@@ -799,7 +847,7 @@ mod tests {
         drop(verifier);
         std::fs::write(&path, original).unwrap();
         assert!(
-            matches!(build_trust_mode(&root,Some(&path),Some(&config),now+1,None),Err(DaemonError::AdmissionSnapshotLoad {source:crate::trust::AdmissionSnapshotError::BucketVerify {reason,..},..}) if reason.contains("generation regressed"))
+            matches!(build_trust_mode(&root,Some(&path),Some(&config),Some(&checkpoint),now+1,None),Err(DaemonError::AdmissionSnapshotLoad {source:crate::trust::AdmissionSnapshotError::BucketVerify {reason,..},..}) if reason.contains("generation regressed"))
         );
     }
 }

@@ -206,6 +206,9 @@ pub fn verify_logged_hybrid44(
         super::STHLookup::Missing => {
             return Err(ContentLogError::Rekor(super::RekorError::NoCachedSTH))
         }
+        super::STHLookup::Unavailable => {
+            return Err(ContentLogError::Rekor(super::RekorError::STHUnavailable))
+        }
     };
     verify_content_inclusion(&leaf, &logged.receipt.inclusion, &checkpoint)
 }

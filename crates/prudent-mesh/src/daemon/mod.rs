@@ -19,6 +19,8 @@
 //! want the routing surface don't pay the toml / serde / pkcs8 cost
 //! (L22 lane stays clean).
 
+#[cfg(feature = "admission-trust")]
+pub mod checkpoint;
 pub mod config;
 pub mod keyfile;
 // NB: no outer `///` doc here on purpose. `provision.rs`'s own `//!`
@@ -94,6 +96,26 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint history at {path}: {source}")]
+    CheckpointHistory {
+        path: PathBuf,
+        #[source]
+        source: Box<prudent_admission::transparency::CheckpointHistoryError>,
+    },
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint input at {path}: {source}")]
+    CheckpointInput {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[cfg(feature = "admission-trust")]
+    #[error("configured checkpoint pin does not match the snapshot log ID")]
+    CheckpointLogMismatch,
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint observation time is in the future")]
+    CheckpointObservationInFuture,
     #[cfg(feature = "admission-trust")]
     #[error("HTTPS status source configuration: {source}")]
     HttpsStatus {
@@ -268,7 +290,7 @@ pub enum DaemonError {
     /// instead of a panic in the spawn task.
     #[cfg(feature = "admission-trust")]
     #[error("member VC envelope encode for vc_negotiate presentation: {0}")]
-    MemberVcEncode(prudent_core::codec::cose::EnvelopeError),
+    MemberVcEncode(prudent_core::transparency::BundleError),
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed
@@ -401,6 +423,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         site_root.clone(),
         cfg.admission_snapshot_path.clone(),
         cfg.status_history.clone(),
+        cfg.checkpoint_history.clone(),
         cfg.status_source,
         clock.clone(),
     )
@@ -799,7 +822,8 @@ fn handle_sighup_reload(
         tracing::warn!("reload: status history path/ID changed; active history retained, restart and authorized migration required");
     }
 
-    if probe_cfg.status_source != in_memory_cfg.status_source
+    if probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history
+        || probe_cfg.status_source != in_memory_cfg.status_source
         || probe_cfg.admission_snapshot_path != in_memory_cfg.admission_snapshot_path
     {
         tracing::warn!("reload: admission source configuration changed. Restart to apply");

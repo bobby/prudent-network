@@ -107,6 +107,79 @@ impl StatusHistoryConfig {
         Ok(())
     }
 }
+/// A single explicitly pinned checkpoint log and its protected local floor.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointHistoryConfig {
+    #[serde(deserialize_with = "de_capped_path_req")]
+    pub path: PathBuf,
+    #[serde(deserialize_with = "de_checkpoint_origin")]
+    origin: String,
+    #[serde(deserialize_with = "de_checkpoint_verifier")]
+    verifier_key: String,
+}
+
+impl CheckpointHistoryConfig {
+    #[cfg(all(test, feature = "admission-trust", unix, not(madsim)))]
+    pub(super) fn for_test(path: PathBuf, origin: String, verifier_key: String) -> Self {
+        Self {
+            path,
+            origin,
+            verifier_key,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !self.path.is_absolute() {
+            return Err(ConfigError::CheckpointHistoryPath);
+        }
+        #[cfg(feature = "admission-trust")]
+        self.pin()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "admission-trust")]
+    pub(super) fn pin(
+        &self,
+    ) -> Result<prudent_admission::transparency::PinnedContentLog, ConfigError> {
+        prudent_admission::transparency::PinnedContentLog::new(
+            self.origin.clone(),
+            self.verifier_key.clone(),
+        )
+        .map_err(ConfigError::CheckpointPin)
+    }
+}
+
+fn de_checkpoint_origin<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    de_checkpoint_string::<D, 512>(de)
+}
+
+fn de_checkpoint_verifier<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    de_checkpoint_string::<D, 4096>(de)
+}
+
+fn de_checkpoint_string<'de, D: serde::Deserializer<'de>, const CAP: usize>(
+    de: D,
+) -> Result<String, D::Error> {
+    struct Bounded<const CAP: usize>;
+    impl<const CAP: usize> serde::de::Visitor<'_> for Bounded<CAP> {
+        type Value = String;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "a nonempty checkpoint configuration string of at most {CAP} bytes"
+            )
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<String, E> {
+            if s.is_empty() || s.len() > CAP {
+                return Err(E::custom("invalid checkpoint configuration string length"));
+            }
+            Ok(s.to_owned())
+        }
+    }
+    de.deserialize_str(Bounded::<CAP>)
+}
+
 fn valid_history_id(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -135,6 +208,15 @@ fn de_status_history_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Strin
 pub enum ConfigError {
     #[error("seeded admission requires explicit status_history.path and status_history.id")]
     MissingStatusHistory,
+    #[error("seeded admission requires a configured checkpoint_history table")]
+    MissingCheckpointHistory,
+    #[error("checkpoint history requires an admission-trust build and a configured admission_snapshot_path")]
+    CheckpointHistoryNeedsSnapshot,
+    #[error("checkpoint history requires an absolute path")]
+    CheckpointHistoryPath,
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint pin rejected: {0}")]
+    CheckpointPin(#[source] prudent_admission::transparency::ContentLogError),
     #[error(
         "HTTPS status requires an admission-trust build and a configured admission_snapshot_path"
     )]
@@ -219,14 +301,16 @@ struct DaemonConfigRaw {
 
     /// Optional CBOR file: seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
     /// (M4.1, ADR-0080). When set AND the `admission-trust` feature is on,
-    /// the daemon builds a **functional** verifier from it (status buckets +
-    /// STH + LogId) instead of the fail-closed stub. Absent → the daemon
+    /// the daemon provisions its status buckets and expected log ID from it.
+    /// An independent pinned checkpoint history supplies checkpoint authority. Absent → the daemon
     /// keeps the fail-closed stub + boot warn (admits nobody). Ignored
     /// entirely in non-`admission-trust` (TOFU) builds.
     #[serde(default, deserialize_with = "de_capped_path")]
     admission_snapshot_path: Option<PathBuf>,
     #[serde(default)]
     status_history: Option<StatusHistoryConfig>,
+    #[serde(default)]
+    checkpoint_history: Option<CheckpointHistoryConfig>,
     #[serde(default)]
     status_source: StatusSourceKind,
 
@@ -296,6 +380,7 @@ pub struct DaemonConfig {
     /// `admission_snapshot_path` TOML key.
     pub admission_snapshot_path: Option<PathBuf>,
     pub status_history: Option<StatusHistoryConfig>,
+    pub checkpoint_history: Option<CheckpointHistoryConfig>,
     pub status_source: StatusSourceKind,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
@@ -326,11 +411,19 @@ impl DaemonConfigRaw {
         if let Some(history) = &self.status_history {
             history.validate()?;
         }
-        if cfg!(feature = "admission-trust")
-            && self.admission_snapshot_path.is_some()
-            && self.status_history.is_none()
-        {
-            return Err(ConfigError::MissingStatusHistory);
+        if cfg!(feature = "admission-trust") && self.admission_snapshot_path.is_some() {
+            if self.status_history.is_none() {
+                return Err(ConfigError::MissingStatusHistory);
+            }
+            if self.checkpoint_history.is_none() {
+                return Err(ConfigError::MissingCheckpointHistory);
+            }
+        }
+        if let Some(history) = &self.checkpoint_history {
+            if !cfg!(feature = "admission-trust") || self.admission_snapshot_path.is_none() {
+                return Err(ConfigError::CheckpointHistoryNeedsSnapshot);
+            }
+            history.validate()?;
         }
         if self.status_source == StatusSourceKind::Https
             && (!cfg!(feature = "admission-trust") || self.admission_snapshot_path.is_none())
@@ -364,6 +457,7 @@ impl DaemonConfigRaw {
             member_vc_paths: self.member_vc_paths,
             admission_snapshot_path: self.admission_snapshot_path,
             status_history: self.status_history,
+            checkpoint_history: self.checkpoint_history,
             status_source: self.status_source,
             stats_socket,
             data_plane: self.data_plane,
@@ -569,10 +663,24 @@ mod tests {
             "01".repeat(32),
         );
         #[cfg(feature = "admission-trust")]
-        assert_eq!(
-            parse_config_str(&config).unwrap().status_source,
-            StatusSourceKind::Https
-        );
+        {
+            assert!(matches!(
+                parse_config_str(&config),
+                Err(ConfigError::MissingCheckpointHistory)
+            ));
+            let origin = "log.example/mesh";
+            let name = signed_note::KeyName::new(origin.to_owned()).unwrap();
+            let (_, key) = prudent_core::identity::derive_keyset_from_seed([0x13; 32]);
+            let key =
+                signed_note::new_encoded_ed25519_verifier_key(&name, &key.ed25519.verifying_key());
+            let config = format!(
+                "{config}\n[checkpoint_history]\npath='/var/lib/prudent/checkpoint.sqlite'\norigin='{origin}'\nverifier_key='{key}'",
+            );
+            assert_eq!(
+                parse_config_str(&config).unwrap().status_source,
+                StatusSourceKind::Https
+            );
+        }
         #[cfg(not(feature = "admission-trust"))]
         assert!(matches!(
             parse_config_str(&config),

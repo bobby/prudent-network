@@ -20,7 +20,7 @@ pub mod cache;
 #[cfg(feature = "durable-status")]
 mod checkpoint_history;
 #[cfg(feature = "durable-status")]
-pub use checkpoint_history::{CheckpointHistory, CheckpointHistoryError};
+pub use checkpoint_history::{CheckpointHistory, CheckpointHistoryError, MAX_CONSISTENCY_HASHES};
 pub mod client;
 pub mod proof;
 

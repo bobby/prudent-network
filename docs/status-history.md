@@ -43,8 +43,47 @@ fall back to file status when a publisher fails. The default mode
 `status_source = "snapshot"` reads status from the local file. Changing the
 mode or the HTTPS allowlist requires a restart.
 
-The configured file still supplies the checkpoint for either status mode.
-Authoritative checkpoint refresh and cross-Site rollout remain open.
+## Pinned checkpoint history
+
+Both status modes require a separate protected checkpoint history when
+the native daemon uses seeded admission. Add to the same TOML file:
+
+```toml
+[checkpoint_history]
+path = "/var/lib/prudent/checkpoint.sqlite"
+origin = "<exact C2SP signed note origin>"
+verifier_key = "<trusted C2SP checkpoint verifier key>"
+```
+
+Provision the pin independently. Its derived full log ID must match the
+snapshot log ID. Set `member_vc_paths` to the issuer's logged credential
+bundle, including its detached receipt.
+
+Create the database as the daemon account after obtaining the correct
+signed checkpoint and establishing when it was originally observed.
+Use the original observation time in Unix seconds:
+
+```bash
+prudent-meshd init-checkpoint-history --config /etc/prudent/mesh.toml \
+  --note /path/to/signed-checkpoint --observed-at-seconds "$observed_at_seconds"
+```
+
+To advance the existing floor, obtain the new signed note and an RFC 6962
+consistency proof against the current floor. Supply the ordered siblings
+as consecutive binary 32-byte hashes:
+
+```bash
+prudent-meshd advance-checkpoint-history --config /etc/prudent/mesh.toml \
+  --note /path/to/new-signed-checkpoint --proof /path/to/proof.bin
+```
+
+The daemon observes committed database advances without a restart. New
+admissions require receipts against the current checkpoint. Coordinate
+advancement with provisioning matching local logged credential bundles
+and restarting the presenting daemons. The original checkpoint deadline
+still applies to established authority. The same signed root keeps its
+original deadline after re-ingestion. Online checkpoint refresh and
+receipt recovery, trusted time, and cross-Site rollout remain open.
 
 ## Operation and failure handling
 
