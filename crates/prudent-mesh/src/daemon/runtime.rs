@@ -988,6 +988,8 @@ pub struct AdmissionContext {
     pub local_vc: Arc<crate::trust::VcPresentation>,
     /// Full TLS-authenticated device identities eligible to receive the presentation.
     pub credential_recipients: Arc<std::collections::HashSet<PubkeyThumbprint>>,
+    /// Selects the exact evidence for a listed recipient. Other listed devices receive the local VC.
+    pub recipient_presentations: Arc<HashMap<PubkeyThumbprint, crate::trust::VcPresentation>>,
     /// Wall-clock source for `vc_negotiate`. Held behind
     /// `Arc<dyn Clock>` so the gate site never reads
     /// `std::time::SystemTime::now()` directly — production passes
@@ -1235,10 +1237,11 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
             // lane (if a future change ever lands the gate under
             // madsim) would wire `FixedClock`.
             let time = prudent_core::clock::DecisionTime::new(admission.clock.clone());
-            match conn
-                .vc_negotiate(is_initiator, &admission.local_vc, time)
-                .await
-            {
+            let presentation = admission
+                .recipient_presentations
+                .get(&peer_thumb)
+                .unwrap_or(&admission.local_vc);
+            match conn.vc_negotiate(is_initiator, presentation, time).await {
                 Ok(claim) => {
                     verified_admission = Some(Arc::new(claim));
                 }

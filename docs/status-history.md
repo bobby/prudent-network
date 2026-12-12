@@ -92,6 +92,23 @@ any credential evidence. All ordinary admission checks still apply.
 Restart to apply recipient changes.
 
 
+Select a different presentation for a listed recipient by adding its
+full thumbprint and an absolute path to `[credential_presentations]`.
+
+```toml
+[credential_presentations]
+"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "/etc/prudent/federation/peer.cbor"
+```
+
+The file contains a canonical `VcPresentation` body with the configured
+signed member credential, its detached receipt, the ordered trust path
+and any applicable Federation Group bundles. Prepare the file using
+`prudent_mesh::trust::VcPresentation::encode` with logged bundles issued
+for the intended recipient. A listed recipient without an override
+receives the local member bundle alone. The daemon checks the files at
+startup. Each file is limited to 512 KiB and the full table to 16 MiB
+of retained presentation data.
+
 ## Pinned checkpoint history
 
 Both status modes require a separate protected checkpoint history when

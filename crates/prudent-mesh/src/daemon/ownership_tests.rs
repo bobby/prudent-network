@@ -229,6 +229,7 @@ async fn unlisted_tls_peer_receives_no_presentation_bytes() {
     let mut configured = incoming.peer_thumbprint().unwrap();
     configured.0[31] ^= 1;
     let context = AdmissionContext {
+        recipient_presentations: Arc::new(Default::default()),
         local_vc: Arc::new(crate::trust::VcPresentation {
             vc_cbor: vec![42],
             chain_cbor: vec![],
@@ -271,6 +272,75 @@ async fn unlisted_tls_peer_receives_no_presentation_bytes() {
     assert!(incoming.is_retired());
     assert!(peers.is_empty() && rx.try_recv().is_err());
     assert_eq!(metrics.production_credential_recipient_denied_total(), 1);
+}
+
+#[cfg(feature = "admission-trust")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listed_tls_devices_receive_only_their_selected_presentation() {
+    use crate::trust::VcPresentation;
+
+    let (server, first, second) = (endpoint(0x91), endpoint(0xA1), endpoint(0xB1));
+    let first_pair = pair(&server, &first).await;
+    let second_pair = pair(&server, &second).await;
+    server.set_trust_mode(gated_mode());
+
+    let first_thumb = first_pair.1.peer_thumbprint().unwrap();
+    let second_thumb = second_pair.1.peer_thumbprint().unwrap();
+    let fixture = include_bytes!(
+        "../../../../spec/vectors/admission-carriers/positive/vc-presentation-multihop.cbor"
+    );
+    let selected = VcPresentation::decode(fixture).unwrap();
+    let default = VcPresentation {
+        vc_cbor: selected.vc_cbor.clone(),
+        chain_cbor: vec![],
+        federation_groups_cbor: vec![],
+    };
+    let context = AdmissionContext {
+        local_vc: Arc::new(default.clone()),
+        credential_recipients: Arc::new(std::collections::HashSet::from([
+            first_thumb,
+            second_thumb,
+        ])),
+        recipient_presentations: Arc::new(HashMap::from([(first_thumb, selected)])),
+        clock: Arc::new(prudent_core::clock::FixedClock::new(1_750_000_000_000)),
+        revocation_source: None,
+        admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    };
+
+    let default_bytes = default.encode().unwrap();
+    for ((outgoing, incoming), expected) in [
+        (first_pair, fixture.as_slice()),
+        (second_pair, default_bytes.as_slice()),
+    ] {
+        let peers = Arc::new(QuicPeerLinks::new(GID));
+        let metrics = MeshMetrics::arc();
+        let (tx, _rx) = mpsc::channel(1);
+        let gate = handle_accepted_connection(
+            incoming,
+            peers.clone(),
+            tx,
+            metrics,
+            data_plane(&peers),
+            Some(context.clone()),
+            false,
+        );
+        let read = async {
+            let (mut send, mut recv) = outgoing.quinn().open_bi().await.unwrap();
+            send.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
+            let mut length = [0; 4];
+            recv.read_exact(&mut length).await.unwrap();
+            assert_eq!(u32::from_le_bytes(length) as usize, expected.len());
+            let mut received = vec![0; expected.len()];
+            recv.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+            outgoing.quinn().close(0u32.into(), b"fixture complete");
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async { tokio::join!(gate, read) })
+            .await
+            .expect("listed device receives its presentation");
+        result.unwrap();
+        assert!(peers.is_empty());
+    }
 }
 
 #[cfg(feature = "admission-trust")]
@@ -461,6 +531,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
     let clock = Arc::new(FixedClock::new(NOW_MS));
     let context = AdmissionContext {
         credential_recipients: Arc::new(std::collections::HashSet::from([b.typed.thumbprint()])),
+        recipient_presentations: Arc::new(Default::default()),
         local_vc: Arc::new(presentation(&avc)),
         clock: clock.clone(),
         revocation_source: None,

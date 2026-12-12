@@ -303,6 +303,12 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("member VC envelope encode for vc_negotiate presentation: {0}")]
     MemberVcEncode(prudent_core::transparency::BundleError),
+    #[cfg(feature = "admission-trust")]
+    #[error("credential presentation {path}: {source}")]
+    CredentialPresentationLoad {
+        path: PathBuf,
+        source: trust_anchors::CredentialPresentationError,
+    },
 }
 
 /// Generate a fresh four-algorithm keyset from a random 32-byte seed
@@ -411,9 +417,9 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     tracing::info!(count = member_vcs.len(), "member VC envelope(s) loaded");
 
     // Validate the local presentation before the startup source can make
-    // outbound requests. The built-in daemon presents one within-Site VC.
+    // outbound requests. Every recipient presentation uses the configured member.
     #[cfg(feature = "admission-trust")]
-    let presentation = {
+    let (presentation, recipient_presentations) = {
         if member_vcs.len() > 1 {
             return Err(DaemonError::MultipleMemberVcsNotYetSupported {
                 count: member_vcs.len(),
@@ -423,11 +429,16 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
             .first()
             .ok_or(DaemonError::AdmissionTrustWithoutMemberVc)?;
         let vc_cbor = first_vc.encode().map_err(DaemonError::MemberVcEncode)?;
-        crate::trust::VcPresentation {
-            vc_cbor,
-            chain_cbor: Vec::new(),
-            federation_groups_cbor: Vec::new(),
-        }
+        let recipient_presentations =
+            trust_anchors::load_recipient_presentations(&cfg.credential_presentations, first_vc)?;
+        (
+            crate::trust::VcPresentation {
+                vc_cbor,
+                chain_cbor: Vec::new(),
+                federation_groups_cbor: Vec::new(),
+            },
+            recipient_presentations,
+        )
     };
 
     let clock: Arc<dyn prudent_core::clock::Clock> = Arc::new(prudent_core::clock::SystemClock);
@@ -455,6 +466,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         Some(runtime::AdmissionContext {
             local_vc: Arc::new(presentation),
             credential_recipients: Arc::new(cfg.credential_recipients.clone()),
+            recipient_presentations: Arc::new(recipient_presentations),
             clock: clock.clone(),
             revocation_source,
             admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -866,7 +878,9 @@ fn handle_sighup_reload(
         tracing::warn!("reload: status history configuration changed; restart to apply");
     }
 
-    if probe_cfg.credential_recipients != in_memory_cfg.credential_recipients {
+    if probe_cfg.credential_recipients != in_memory_cfg.credential_recipients
+        || probe_cfg.credential_presentations != in_memory_cfg.credential_presentations
+    {
         tracing::warn!("reload: credential recipients changed. Restart to apply");
     }
 

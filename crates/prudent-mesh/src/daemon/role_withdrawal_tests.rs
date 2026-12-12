@@ -45,6 +45,7 @@ impl Harness {
             credential_recipients: Arc::new(std::collections::HashSet::from([b
                 .typed
                 .thumbprint()])),
+            recipient_presentations: Arc::new(Default::default()),
             local_vc: Arc::new(presentation(vc)),
             clock: clock.clone(),
             revocation_source: None,

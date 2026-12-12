@@ -143,6 +143,7 @@ fn admission_ctx(
 ) -> AdmissionContext {
     AdmissionContext {
         credential_recipients: Arc::new(std::collections::HashSet::from([recipient])),
+        recipient_presentations: Arc::new(Default::default()),
         local_vc: Arc::new(VcPresentation {
             vc_cbor: env.encode().expect("envelope encode"),
             chain_cbor: vec![],
@@ -726,6 +727,7 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
     let clock = Arc::new(FixedClock::new(NOW_MS));
     let a_ctx = AdmissionContext {
         credential_recipients: Arc::new(std::collections::HashSet::from([b_thumb])),
+        recipient_presentations: Arc::new(Default::default()),
         local_vc: Arc::new(VcPresentation {
             vc_cbor: alice_env.encode().expect("encode"),
             chain_cbor: vec![],

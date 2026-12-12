@@ -314,6 +314,7 @@ async fn native_withdrawal(hop: Option<usize>, unavailable_member_status: bool) 
                 .keys
                 .thumbprint()
                 .unwrap()])),
+            recipient_presentations: Arc::new(Default::default()),
             local_vc: Arc::new(presentation(&w, false)),
             clock: clock.clone(),
             revocation_source: Some(RevocationSource {

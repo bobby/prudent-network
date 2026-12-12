@@ -10,7 +10,7 @@
 //! from runaway input; per-field caps additionally bound post-parse
 //! memory.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -271,6 +271,10 @@ pub enum ConfigError {
     StatusIssuerKeysNeedSnapshot,
     #[error("credential_recipients requires an admission-trust build")]
     CredentialRecipientsNeedAdmission,
+    #[error(
+        "credential presentation paths require an explicitly listed recipient and an absolute path"
+    )]
+    CredentialPresentationRecipient,
     #[error("config file read failed: {0}")]
     Io(#[from] std::io::Error),
     #[error(
@@ -351,6 +355,9 @@ struct DaemonConfigRaw {
     #[serde(default, deserialize_with = "de_credential_recipients")]
     credential_recipients: HashSet<PubkeyThumbprint>,
 
+    #[serde(default, deserialize_with = "de_credential_presentations")]
+    credential_presentations: HashMap<PubkeyThumbprint, PathBuf>,
+
     /// Optional CBOR file: seeded [`AdmissionSnapshot`](crate::trust::AdmissionSnapshot)
     /// (M4.1, ADR-0080). When set AND the `admission-trust` feature is on,
     /// the daemon provisions its status buckets and expected log ID from it.
@@ -428,6 +435,7 @@ pub struct DaemonConfig {
     pub bootstrap_list_path: PathBuf,
     pub member_vc_paths: Vec<PathBuf>,
     pub credential_recipients: HashSet<PubkeyThumbprint>,
+    pub credential_presentations: HashMap<PubkeyThumbprint, PathBuf>,
     /// Optional seeded admission snapshot (M4.1, ADR-0080) — the daemon's
     /// functional-verifier provisioning source. Set from the raw config's
     /// `admission_snapshot_path` TOML key.
@@ -463,6 +471,16 @@ impl DaemonConfigRaw {
 
         if !self.credential_recipients.is_empty() && !cfg!(feature = "admission-trust") {
             return Err(ConfigError::CredentialRecipientsNeedAdmission);
+        }
+
+        if self
+            .credential_presentations
+            .iter()
+            .any(|(recipient, path)| {
+                !self.credential_recipients.contains(recipient) || !path.is_absolute()
+            })
+        {
+            return Err(ConfigError::CredentialPresentationRecipient);
         }
 
         if let Some(history) = &self.status_history {
@@ -518,6 +536,7 @@ impl DaemonConfigRaw {
             bootstrap_list_path: self.bootstrap_list_path,
             member_vc_paths: self.member_vc_paths,
             credential_recipients: self.credential_recipients,
+            credential_presentations: self.credential_presentations,
             admission_snapshot_path: self.admission_snapshot_path,
             status_history: self.status_history,
             checkpoint_history: self.checkpoint_history,
@@ -617,6 +636,58 @@ where
     Ok(PathBuf::from(s))
 }
 
+fn decode_recipient(value: &str) -> Result<PubkeyThumbprint, &'static str> {
+    let mut thumbprint = [0; 32];
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || hex::decode_to_slice(value, &mut thumbprint).is_err()
+    {
+        return Err("invalid credential recipient thumbprint");
+    }
+    Ok(PubkeyThumbprint(thumbprint))
+}
+
+fn de_credential_presentations<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<HashMap<PubkeyThumbprint, PathBuf>, D::Error> {
+    use crate::routing::runner::MAX_DIRECT_PEERS;
+    use serde::de::{Error as _, MapAccess, Visitor};
+    use std::fmt;
+
+    #[derive(Deserialize)]
+    struct BoundedPath(#[serde(deserialize_with = "de_capped_path_req")] PathBuf);
+
+    struct Presentations;
+    impl<'de> Visitor<'de> for Presentations {
+        type Value = HashMap<PubkeyThumbprint, PathBuf>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a bounded table from device thumbprints to presentation paths")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut presentations = HashMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if presentations.len() >= MAX_DIRECT_PEERS {
+                    return Err(A::Error::custom("too many credential presentation paths"));
+                }
+                let recipient = decode_recipient(&key).map_err(A::Error::custom)?;
+                let BoundedPath(path) = map.next_value()?;
+                if presentations.insert(recipient, path).is_some() {
+                    return Err(A::Error::custom(
+                        "duplicate credential presentation recipient",
+                    ));
+                }
+            }
+            Ok(presentations)
+        }
+    }
+
+    de.deserialize_map(Presentations)
+}
+
 fn de_credential_recipients<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<HashSet<PubkeyThumbprint>, D::Error> {
@@ -638,16 +709,8 @@ fn de_credential_recipients<'de, D: serde::Deserializer<'de>>(
                 let Some(value) = seq.next_element::<String>()? else {
                     return Ok(recipients);
                 };
-                let mut thumbprint = [0; 32];
-                if value.len() != 64
-                    || !value
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    || hex::decode_to_slice(value, &mut thumbprint).is_err()
-                {
-                    return Err(A::Error::custom("invalid credential recipient thumbprint"));
-                }
-                if !recipients.insert(PubkeyThumbprint(thumbprint)) {
+                let thumbprint = decode_recipient(&value).map_err(A::Error::custom)?;
+                if !recipients.insert(thumbprint) {
                     return Err(A::Error::custom(
                         "duplicate credential recipient thumbprint",
                     ));
@@ -784,6 +847,30 @@ mod tests {
         bootstrap_list_path   = "/etc/prudent-mesh/bootstrap.cbor"
         member_vc_paths       = ["/etc/prudent-mesh/vc.cbor"]
     "#;
+
+    #[cfg(feature = "admission-trust")]
+    #[test]
+    fn presentation_paths_require_a_listed_recipient_and_absolute_file() {
+        let recipient = "ab".repeat(32);
+        let configured = format!("{MINIMAL}\ncredential_recipients=['{recipient}']");
+        let input = |recipient: &str, path: &str| {
+            format!("{configured}\n[credential_presentations]\n'{recipient}'='{path}'")
+        };
+        let cfg = parse_config_str(&input(&recipient, "/etc/prudent/peer.cbor")).unwrap();
+        assert_eq!(
+            cfg.credential_presentations[&PubkeyThumbprint([0xab; 32])],
+            PathBuf::from("/etc/prudent/peer.cbor")
+        );
+        for denied in [
+            input(&recipient, "relative.cbor"),
+            input(&"ac".repeat(32), "/etc/prudent/peer.cbor"),
+        ] {
+            assert!(matches!(
+                parse_config_str(&denied),
+                Err(ConfigError::CredentialPresentationRecipient)
+            ));
+        }
+    }
 
     #[test]
     fn credential_recipients_use_full_unique_thumbprints() {
