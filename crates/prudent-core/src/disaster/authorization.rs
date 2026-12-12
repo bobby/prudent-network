@@ -10,15 +10,13 @@ use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use super::{DisasterError, MAX_DISASTER_AUTH_PAYLOAD, MAX_OFFICERS_PER_AUTH, MAX_OFFICER_ID_LEN};
 use crate::capability::ScopeSet;
-use crate::codec::cose::HybridEnvelope44;
-use crate::codec::domain_separated_digest;
 use crate::credentials::member_vc::decode_keyset;
 use crate::credentials::{
     extract_bytes, extract_bytes16, extract_protocol_version, extract_scope_set,
     extract_string_capped, extract_u64, insert_bytes, open_map_with_limit, scope_set_strings,
     CredentialError, DidUri, MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
-use crate::crypto::hybrid::{HybridSigError, HybridSignature44};
+use crate::crypto::hybrid::HybridSignature44;
 use crate::crypto::primitives::{ED25519_SIG_LEN, MLDSA44_SIG_LEN};
 use crate::identity::KeySetBytes;
 
@@ -44,36 +42,11 @@ pub struct OfficerSig {
     pub ed25519_sig: [u8; ED25519_SIG_LEN],
 }
 
-/// Officer-co-signed authorisation per `ADMISSION.md §8.4`. Each
-/// officer signs `SHA-256(DISASTER_AUTH_DOMAIN_TAG ‖ len_be(canonical)
-/// ‖ canonical_cbor(authorization without officer_signatures and
-/// site_root_sig))` — the canonical signing input is produced by
-/// [`officer_signing_input`] below.
+/// Officer-authorized local issuance with a Site root countersignature.
 ///
-/// # Site root countersignature
-///
-/// ADMISSION.md §8.4 line 429 specifies that an authorization carries
-/// BOTH an N-of-M officer quorum AND a Site root countersignature so
-/// the verifier can authenticate the issuing Site directly without
-/// also having to authenticate the officer roster out-of-band. The
-/// implementation supports two layouts:
-///
-/// 1. **Inline (preferred when a self-contained artifact is needed):**
-///    populate the [`Self::site_root_sig`] field with a
-///    [`HybridSignature44`] over [`Self::site_root_signing_input`].
-///    The full canonical encoding ([`Self::encode_payload`]) carries
-///    the signature inline; verifiers check it via
-///    [`Self::verify_site_root_sig`].
-/// 2. **Envelope-wrapped (back-compat with pre-1B.5 callers):** leave
-///    [`Self::site_root_sig`] = `None` and instead wrap the
-///    authorization in a [`HybridEnvelope44`] via
-///    [`Self::encode_to_envelope`]. The envelope's hybrid signature
-///    covers the same logical content (canonical of auth without
-///    site_root_sig). The verifier decodes the envelope and verifies
-///    against the Site's trusted-root hybrid keys.
-///
-/// A verifier MUST require at least one of the two paths to validate;
-/// see `prudent_admission::disaster::verify::verify_disaster_issued`.
+/// Officers sign the bytes from [officer_signing_input]. After the quorum is
+/// collected the Site root signs [Self::site_root_signing_input] and includes
+/// its inline signature. Verification requires both roles.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DisasterAuthorization {
     pub issuance_id: [u8; 16],
@@ -81,11 +54,7 @@ pub struct DisasterAuthorization {
     pub site_did: DidUri,
     pub round_id: [u8; 8],
     pub officer_signatures: Vec<OfficerSig>,
-    /// Optional Site root hybrid signature over
-    /// [`Self::site_root_signing_input`] — `None` when the
-    /// authorization is delivered via an envelope wrapper instead
-    /// (legacy / convenience path). See the type-level doc-comment
-    /// for the two layouts.
+    /// Site root hybrid countersignature. Absent while collecting signatures.
     pub site_root_sig: Option<HybridSignature44>,
 }
 
@@ -99,25 +68,6 @@ impl DisasterAuthorization {
         cbor.to_cbor_data()
     }
 
-    /// Wrap the authorization in a hybrid envelope. The hybrid signature
-    /// MUST be computed over [`Self::site_root_signing_input`]
-    /// (canonical without `site_root_sig`), NOT over
-    /// [`Self::encode_payload`] — otherwise an inline `site_root_sig`
-    /// would self-reference. The envelope payload still carries the
-    /// full wire form (including inline `site_root_sig` if set) so the
-    /// envelope sig and inline sig are independently verifiable.
-    pub fn encode_to_envelope(
-        &self,
-        ed25519_sig: [u8; ED25519_SIG_LEN],
-        mldsa_sig: Vec<u8>,
-    ) -> Result<HybridEnvelope44, HybridSigError> {
-        let signature = HybridSignature44::new(ed25519_sig, mldsa_sig)?;
-        Ok(HybridEnvelope44 {
-            payload: self.encode_payload(),
-            signature,
-        })
-    }
-
     /// Canonical bytes the Site root signs to populate
     /// [`Self::site_root_sig`]: full authorization MINUS the inline
     /// `site_root_sig` field (the officer signatures ARE included —
@@ -129,50 +79,25 @@ impl DisasterAuthorization {
         cbor.to_cbor_data()
     }
 
-    /// Compute the 32-byte SHA-256 digest the Site root Ed25519 +
-    /// ML-DSA-44 keys sign over to populate [`Self::site_root_sig`].
-    ///
-    /// The hash input is
-    /// `DISASTER_AUTH_DOMAIN_TAG ‖ len_be(payload) ‖ payload`, where
-    /// `payload` is [`Self::site_root_signing_payload`]. NOTE: the
-    /// officer signing input and the Site root signing input share the
-    /// same domain tag but cover different canonical payloads (the
-    /// officer input ALSO excludes `officer_signatures`); they are
-    /// therefore not byte-identical and cannot be cross-replayed.
-    pub fn site_root_signing_input(&self) -> [u8; 32] {
-        let payload = self.site_root_signing_payload();
-        domain_separated_digest(super::DISASTER_AUTH_DOMAIN_TAG, &payload)
+    /// Tagged bytes signed directly by both Site root keys. The canonical
+    /// payload includes the officer signatures and excludes the Site signature.
+    pub fn site_root_signing_input(&self) -> Vec<u8> {
+        tagged_input(
+            DISASTER_SITE_ROOT_DOMAIN_TAG,
+            &self.site_root_signing_payload(),
+        )
     }
 
-    /// Compose an inline Site root signature. Returns a copy of `self`
-    /// with [`Self::site_root_sig`] populated; the caller computes the
-    /// hybrid signature over [`Self::site_root_signing_input`].
-    pub fn with_site_root_sig(mut self, sig: HybridSignature44) -> Self {
-        self.site_root_sig = Some(sig);
-        self
-    }
-
-    /// Verify the inline Site root signature against `site_root_pks`.
-    /// Returns `Ok(())` on success, `Err(())` if no inline signature is
-    /// set, signature length is wrong, or verification fails.
-    ///
-    /// Verifiers MUST treat absence (`site_root_sig.is_none()`) as
-    /// equivalent to a verify failure — the caller's responsibility is
-    /// to either present an inline-signed authorization or to verify
-    /// the envelope wrapper separately.
+    /// Verify the required inline Site root signature against the pinned keys.
     pub fn verify_site_root_sig(&self, site_root_pks: &KeySetBytes) -> Result<(), DisasterError> {
         use crate::crypto::hybrid::verify_hybrid_44_bytes;
         let sig = self
             .site_root_sig
             .as_ref()
             .ok_or(DisasterError::SiteRootSigMissing)?;
-        let digest = self.site_root_signing_input();
-        verify_hybrid_44_bytes(&site_root_pks.ed25519, &site_root_pks.mldsa, &digest, sig)
+        let input = self.site_root_signing_input();
+        verify_hybrid_44_bytes(&site_root_pks.ed25519, &site_root_pks.mldsa, &input, sig)
             .map_err(|source| DisasterError::SiteRootSigFailed { source })
-    }
-
-    pub fn decode_from_envelope(env: &HybridEnvelope44) -> Result<Self, DisasterError> {
-        Self::decode_payload(&env.payload)
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, DisasterError> {
@@ -209,11 +134,8 @@ impl DisasterAuthorization {
         })
     }
 
-    /// Canonical signing input for officer signatures per
-    /// `ADMISSION.md §8.4`: the dCBOR encoding of the authorization
-    /// WITHOUT `officer_signatures` AND WITHOUT `site_root_sig`.
-    /// Officers sign `SHA-256(DISASTER_AUTH_DOMAIN_TAG ‖ len_be(this) ‖ this)`
-    /// via [`officer_signing_input`].
+    /// Canonical payload for officer signing, before either role's signatures
+    /// are present. Use [officer_signing_input] to sign it.
     pub fn officer_signing_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self
             .to_map(/*officer_sigs=*/ false, /*site_root_sig=*/ false)
@@ -386,34 +308,24 @@ fn decode_officer_signatures(map: &Map) -> Result<Vec<OfficerSig>, DisasterError
     Ok(sigs)
 }
 
-/// Domain-separation tag prefixed onto the canonical CBOR before
-/// hashing for officer signatures. Even though officer Ed25519 keys
-/// are dedicated per `ADMISSION.md §9` (so the L15 cross-protocol
-/// surface is narrower than for the Site root key), the project's
-/// crypto-design discipline (CLAUDE.md "Crypto + state-machine design
-/// discipline") still requires an explicit length-prefixed domain tag
-/// on any shared-key signing input — the "type discriminator inside
-/// canonical CBOR" defense is fragile against any future Site-signed
-/// or officer-co-signed artifact whose canonical encoding happens to
-/// share a byte prefix. The trailing NUL is self-terminating.
-pub const DISASTER_AUTH_DOMAIN_TAG: &[u8] = b"prudent-disaster-auth-v1\0";
+/// Literal prefix for raw officer signatures over a disaster authorization.
+pub const DISASTER_OFFICER_DOMAIN_TAG: &[u8] = b"prudent-disaster-officer-v1\0";
+/// Literal prefix for raw Site root countersignatures.
+pub const DISASTER_SITE_ROOT_DOMAIN_TAG: &[u8] = b"prudent-disaster-site-root-v1\0";
 
-/// Compute the SHA-256 hash that officers sign over per
-/// `ADMISSION.md §8.4`.
-///
-/// The hash input is
-/// `DISASTER_AUTH_DOMAIN_TAG ‖ len_be(canonical_payload) ‖ canonical_payload`,
-/// where `canonical_payload` is the dCBOR encoding of the
-/// authorization WITHOUT the `officer_signatures` field and WITHOUT
-/// the optional `site_root_sig` field (both are added post officer
-/// signing — see [`DisasterAuthorization::officer_signing_payload`]).
-///
-/// Both the issuer (when assembling officer sigs) and the verifier
-/// (when validating them) call this helper so the canonical input is
-/// byte-identical on both sides.
-pub fn officer_signing_input(auth: &DisasterAuthorization) -> [u8; 32] {
-    let payload = auth.officer_signing_payload();
-    domain_separated_digest(DISASTER_AUTH_DOMAIN_TAG, &payload)
+/// Tagged bytes signed directly by an officer. Both roles' signatures are
+/// excluded from the canonical payload.
+pub fn officer_signing_input(auth: &DisasterAuthorization) -> Vec<u8> {
+    tagged_input(DISASTER_OFFICER_DOMAIN_TAG, &auth.officer_signing_payload())
+}
+
+fn tagged_input(tag: &[u8], payload: &[u8]) -> Vec<u8> {
+    let length = (payload.len() as u64).to_be_bytes();
+    let mut input = Vec::with_capacity(tag.len() + length.len() + payload.len());
+    input.extend_from_slice(tag);
+    input.extend_from_slice(&length);
+    input.extend_from_slice(payload);
+    input
 }
 
 #[cfg(test)]
@@ -517,16 +429,19 @@ mod tests {
     }
 
     #[test]
-    fn site_root_signing_input_differs_from_officer_signing_input() {
-        // The two signing inputs share a domain tag but cover
-        // different canonical payloads (officer excludes
-        // officer_signatures; site root includes them). They MUST be
-        // distinct so a Site root signature cannot be presented as
-        // an officer signature.
+    fn signing_roles_use_distinct_literal_tags_and_exact_lengths() {
         let auth = sample_auth();
-        let officer = officer_signing_input(&auth);
-        let site_root = auth.site_root_signing_input();
-        assert_ne!(officer, site_root);
+        let officer_payload = auth.officer_signing_payload();
+        let site_payload = auth.site_root_signing_payload();
+        let mut expected_officer = b"prudent-disaster-officer-v1\0".to_vec();
+        expected_officer.extend_from_slice(&(officer_payload.len() as u64).to_be_bytes());
+        expected_officer.extend_from_slice(&officer_payload);
+        let mut expected_site = b"prudent-disaster-site-root-v1\0".to_vec();
+        expected_site.extend_from_slice(&(site_payload.len() as u64).to_be_bytes());
+        expected_site.extend_from_slice(&site_payload);
+
+        assert_eq!(officer_signing_input(&auth), expected_officer);
+        assert_eq!(auth.site_root_signing_input(), expected_site);
     }
 
     #[test]
@@ -551,13 +466,33 @@ mod tests {
 
         let (ks, sks) = derive_keyset_from_seed([0x42; 32]);
         let mut auth = sample_auth();
-        let digest = auth.site_root_signing_input();
-        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &digest);
+        let input = auth.site_root_signing_input();
+        let sig = sign_hybrid_44(&sks.ed25519, &sks.mldsa, &input);
         auth.site_root_sig = Some(sig);
 
         let pks: KeySetBytes = (&ks).into();
         auth.verify_site_root_sig(&pks)
             .expect("inline sig must verify");
+    }
+
+    #[test]
+    fn verify_site_root_sig_rejects_officer_and_retired_digest_inputs() {
+        use crate::{codec::domain_separated_digest, crypto::hybrid::sign_hybrid_44};
+
+        let (keys, secrets) = derive_keyset_from_seed([0x42; 32]);
+        let mut auth = sample_auth();
+        let pks = KeySetBytes::from(&keys);
+        let old_digest = domain_separated_digest(
+            b"prudent-disaster-auth-v1\0",
+            &auth.site_root_signing_payload(),
+        );
+        for input in [officer_signing_input(&auth), old_digest.to_vec()] {
+            auth.site_root_sig = Some(sign_hybrid_44(&secrets.ed25519, &secrets.mldsa, &input));
+            assert!(matches!(
+                auth.verify_site_root_sig(&pks),
+                Err(DisasterError::SiteRootSigFailed { .. })
+            ));
+        }
     }
 
     #[test]

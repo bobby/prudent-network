@@ -402,11 +402,11 @@ fn verifier_rejects_out_of_window_authorization() {
     };
     // Populate the inline Site root sig so the verifier doesn't
     // reject the auth before it gets to the temporal check.
-    let digest = auth.site_root_signing_input();
+    let signing_input = auth.site_root_signing_input();
     let hybrid = prudent_core::crypto::hybrid::sign_hybrid_44(
         &site_secrets.ed25519,
         &site_secrets.mldsa,
-        &digest,
+        &signing_input,
     );
     auth.site_root_sig = Some(hybrid);
 
