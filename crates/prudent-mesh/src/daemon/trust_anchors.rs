@@ -512,7 +512,7 @@ pub(crate) async fn build_trust_mode_async(
     source: StatusSourceKind,
     clock: Arc<dyn Clock>,
 ) -> Result<StartupTrust, DaemonError> {
-    let now_ms = clock.now_ms();
+    let now_ms = clock.checked_now_ms()?;
     let https = (source == StatusSourceKind::Https).then_some(clock);
     tokio::task::spawn_blocking(move || {
         build_trust_mode(

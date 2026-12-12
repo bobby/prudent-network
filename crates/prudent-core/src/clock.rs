@@ -40,6 +40,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub trait Clock: Debug + Send + Sync {
     /// Current epoch milliseconds.
     fn now_ms(&self) -> u64;
+
+    /// Sample for an authority decision. Sources with continuity checks can reject a sample.
+    fn checked_now_ms(&self) -> Result<u64, DecisionTimeError> {
+        Ok(self.now_ms())
+    }
 }
 
 /// Per-operation time samples shared across blocking workers and result leases.
@@ -50,7 +55,7 @@ pub struct DecisionTime(Arc<DecisionClock>);
 #[derive(Debug)]
 struct DecisionClock {
     clock: Arc<dyn Clock>,
-    started_at: u64,
+    started_at: Result<u64, DecisionTimeError>,
     last: AtomicU64,
 }
 
@@ -62,32 +67,67 @@ pub enum DecisionTimeError {
     Expired { now: u64, valid_until: u64 },
 }
 
+/// Share an observed wall-clock floor across authority decisions in one process.
+/// This detects sampled regression. It does not establish time authenticity,
+/// elapsed time, or continuity across process restart.
+#[derive(Debug)]
+pub struct RegressionCheckedClock {
+    source: Arc<dyn Clock>,
+    last: AtomicU64,
+}
+
+impl RegressionCheckedClock {
+    pub fn new(source: Arc<dyn Clock>) -> Self {
+        Self {
+            source,
+            last: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Clock for RegressionCheckedClock {
+    fn now_ms(&self) -> u64 {
+        self.source.now_ms()
+    }
+
+    fn checked_now_ms(&self) -> Result<u64, DecisionTimeError> {
+        observe_sample(&self.last, || self.source.checked_now_ms())
+    }
+}
+
+fn observe_sample(
+    last: &AtomicU64,
+    sample: impl FnOnce() -> Result<u64, DecisionTimeError>,
+) -> Result<u64, DecisionTimeError> {
+    let floor = last.load(Ordering::SeqCst);
+    let now = sample()?;
+    if now < floor {
+        return Err(DecisionTimeError::Regression { now, last: floor });
+    }
+    // A concurrent observation may advance the floor while this sample is in flight.
+    Ok(last.fetch_max(now, Ordering::SeqCst).max(now))
+}
+
 impl DecisionTime {
     /// Sample before any work or worker dispatch. Callers supply the live clock.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        let now = clock.now_ms();
+        let started_at = clock.checked_now_ms();
         Self(Arc::new(DecisionClock {
             clock,
-            started_at: now,
-            last: AtomicU64::new(now),
+            started_at,
+            last: AtomicU64::new(started_at.unwrap_or_default()),
         }))
     }
 
-    pub fn started_at(&self) -> u64 {
+    pub fn started_at(&self) -> Result<u64, DecisionTimeError> {
         self.0.started_at
     }
 
     /// A later sample cannot lower the floor observed by any operation clone.
+    /// An operation that started under a rejected sample stays rejected.
     pub fn now_ms(&self) -> Result<u64, DecisionTimeError> {
-        let floor = self.0.last.load(Ordering::SeqCst);
-        let now = self.0.clock.now_ms();
-        if now < floor {
-            return Err(DecisionTimeError::Regression { now, last: floor });
-        }
-        // A concurrent observation may advance the floor while this sample
-        // is in flight. Use the newer observation instead of mistaking the
-        // completion order for a clock regression.
-        Ok(self.0.last.fetch_max(now, Ordering::SeqCst).max(now))
+        self.started_at()?;
+        observe_sample(&self.0.last, || self.0.clock.checked_now_ms())
     }
 
     /// Recheck at the last blocking/publication boundary; expiry is exclusive.
@@ -211,6 +251,40 @@ mod tests {
             Err(DecisionTimeError::Regression {
                 now: 150,
                 last: 200
+            })
+        );
+    }
+
+    #[test]
+    fn shared_clock_rejects_a_new_decision_below_another_decisions_floor() {
+        let wall_clock = FixedClock::new(100);
+        let clock: Arc<dyn Clock> =
+            Arc::new(RegressionCheckedClock::new(Arc::new(wall_clock.clone())));
+        let first = DecisionTime::new(clock.clone());
+        let lease = DecisionValidity::new(first, 250).unwrap();
+
+        wall_clock.set(300);
+        let later = DecisionTime::new(clock.clone());
+        assert_eq!(later.started_at(), Ok(300));
+
+        wall_clock.set(200);
+        let rejected = DecisionTime::new(clock.clone());
+        let failure = Err(DecisionTimeError::Regression {
+            now: 200,
+            last: 300,
+        });
+        assert_eq!(rejected.started_at(), failure);
+        assert_eq!(rejected.check_until(250), failure);
+        assert_eq!(lease.check(), failure);
+
+        wall_clock.set(301);
+        assert_eq!(rejected.check_until(400), failure);
+        assert_eq!(DecisionTime::new(clock).check_until(400), Ok(301));
+        assert_eq!(
+            lease.check(),
+            Err(DecisionTimeError::Expired {
+                now: 301,
+                valid_until: 250
             })
         );
     }
