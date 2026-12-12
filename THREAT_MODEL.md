@@ -136,6 +136,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
+| Repeated offline offer presentation | The receiver verifies the pinned issuer and deadline before atomically claiming the issuer and offer ID. The guarantee covers receivers sharing that store. | ADMISSION §6.2, ADR-0139 |
 | Member key theft from device | Hardware key storage SHOULD; `ZeroizeOnDrop` on in-memory private keys (L10) | ADMISSION §6.3 |
 | Key rotation under partition | Explicitly not promised; documented as residual | ADMISSION §8.5 |
 | Pubkey-thumbprint preimage attack | SHA-256 binds the complete keyset; the length of the keyset does not increase the hash's security strength | PROTOCOLS §4.1 |
