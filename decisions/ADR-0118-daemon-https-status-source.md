@@ -29,3 +29,5 @@ This change supplies authoritative status reads to the built-in single-Site
 daemon. The checkpoint still comes from the configured file. Online pinned
 checkpoint ingestion, trusted time and production cross-Site configuration
 remain separate #14 and #63 requirements.
+
+[ADR-0126](ADR-0126-https-status-catalogue-refresh.md) supersedes the original request-on-admission and network-dependent startup behavior.

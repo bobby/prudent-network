@@ -19,10 +19,10 @@
 //! want the routing surface don't pay the toml / serde / pkcs8 cost
 //! (L22 lane stays clean).
 
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+mod authority_refresh;
 #[cfg(feature = "admission-trust")]
 pub mod checkpoint;
-#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
-mod checkpoint_refresh;
 pub mod config;
 pub mod keyfile;
 // NB: no outer `///` doc here on purpose. `provision.rs`'s own `//!`
@@ -588,9 +588,17 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
 
     #[cfg(feature = "admission-trust")]
     let checkpoint_refresh = startup_trust.checkpoint_refresh.map(|source| {
-        tokio::spawn(checkpoint_refresh::run(
+        tokio::spawn(authority_refresh::run_checkpoint(
             source,
             clock,
+            runtime_shutdown_tx.subscribe(),
+        ))
+    });
+
+    #[cfg(feature = "admission-trust")]
+    let status_refresh = startup_trust.status_refresh.map(|source| {
+        tokio::spawn(authority_refresh::run_status(
+            source,
             runtime_shutdown_tx.subscribe(),
         ))
     });
@@ -675,6 +683,13 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     if let Some(task) = checkpoint_refresh {
         if let Err(error) = task.await {
             tracing::error!(%error, "checkpoint refresh worker ended unexpectedly");
+        }
+    }
+
+    #[cfg(feature = "admission-trust")]
+    if let Some(task) = status_refresh {
+        if let Err(error) = task.await {
+            tracing::error!(%error, "status refresh worker ended unexpectedly");
         }
     }
 

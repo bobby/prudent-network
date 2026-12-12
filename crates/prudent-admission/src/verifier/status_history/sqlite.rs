@@ -238,6 +238,31 @@ pub(crate) fn open_database(path: &Path) -> Result<Connection, StatusError> {
     connection(path)
 }
 
+fn selected_observation(
+    tx: &Connection,
+    key: &[u8],
+    query: &KnownStatusRef,
+    meta: Counters,
+    pins: &HashMap<DidUri, VerifyingKey>,
+) -> Result<Observation, StatusError> {
+    let bytes = tx
+        .query_row(SELECT_ROW, [key], |row| {
+            blob(row, 0, MAX_HISTORY_RECORD_BYTES)
+        })
+        .optional()?
+        .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
+    let observation = Observation::decode(&bytes, pins)?;
+    if observation.identity() != key {
+        return Err(StatusHistoryError::Format("selected record identity").into());
+    }
+    if meta.count == 0 || observation.observed_at > meta.time_floor {
+        return Err(
+            StatusHistoryError::Format("selected observation accounting/time floor").into(),
+        );
+    }
+    Ok(observation)
+}
+
 impl Store {
     pub(super) fn check_known(
         &mut self,
@@ -271,22 +296,7 @@ impl Store {
             let observation = match selected.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let bytes = tx
-                        .query_row(SELECT_ROW, [entry.key()], |r| {
-                            blob(r, 0, MAX_HISTORY_RECORD_BYTES)
-                        })
-                        .optional()?
-                        .ok_or_else(|| StatusError::MissingObservation(query.clone()))?;
-                    let observation = Observation::decode(&bytes, pins)?;
-                    if observation.identity() != *entry.key() {
-                        return Err(StatusHistoryError::Format("selected record identity").into());
-                    }
-                    if meta.count == 0 || observation.observed_at > meta.time_floor {
-                        return Err(StatusHistoryError::Format(
-                            "selected observation accounting/time floor",
-                        )
-                        .into());
-                    }
+                    let observation = selected_observation(&tx, entry.key(), query, meta, pins)?;
                     entry.insert(observation)
                 }
             };
@@ -294,6 +304,37 @@ impl Store {
         }
         tx.commit()?;
         Ok(KnownStatusCeiling::new(deadline))
+    }
+
+    #[cfg(not(madsim))]
+    pub(super) fn read_current(
+        &mut self,
+        query: &KnownStatusRef,
+        now: u64,
+        pins: &HashMap<DidUri, VerifyingKey>,
+    ) -> Result<StatusListBucket, StatusError> {
+        if self.poisoned {
+            return Err(StatusError::HistoryUnavailable);
+        }
+        let key = status_identity(
+            &query.issuer,
+            &query.reference.bucket_url,
+            query.reference.bucket,
+        );
+        if key.len() > MAX_HISTORY_KEY_BYTES {
+            return Err(StatusHistoryError::Format("identity byte cap").into());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let meta = meta_read(&tx, self.id)?;
+        if now < meta.time_floor {
+            return Err(StatusError::Rollback(StatusRollback::ObservationTime));
+        }
+        let bucket =
+            selected_observation(&tx, &key, query, meta, pins)?.current_bucket(query, now)?;
+        tx.commit()?;
+        Ok(bucket)
     }
 
     pub(super) fn initialize(path: &Path, id: StatusHistoryId) -> Result<(), StatusError> {

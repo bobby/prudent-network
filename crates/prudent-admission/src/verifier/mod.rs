@@ -77,7 +77,7 @@ pub mod status_history;
 mod status_https;
 pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
 #[cfg(not(madsim))]
-pub use status_https::HttpsStatusProvider;
+pub use status_https::{HttpsStatusProvider, StatusRefreshSummary};
 
 pub use admission_snapshot::{
     build_file_status_provider, AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket,
