@@ -235,9 +235,17 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             "not_observed_for_8_seconds"
         );
         assert_eq!(simplex["previously_verified_contact"], true);
-        for case in ["group_removal_online", "group_removal_during_routed_outage"] {
-            let group = &simplex[case];
-            assert_eq!(group["all_members_received_before_removal"], true, "{case}");
+        let online = &simplex["group_removal_online"];
+        let routed_outage = &simplex["group_removal_during_routed_outage"];
+        let restarted_client = &routed_outage["removed_client_restart"];
+        assert_eq!(online["all_members_received_before_removal"], true);
+        assert_eq!(routed_outage["all_members_received_before_removal"], true);
+        assert_eq!(restarted_client["direct_contact_code_preserved"], true);
+        for (case, group) in [
+            ("online", online),
+            ("routed_outage", routed_outage),
+            ("restarted_client", restarted_client),
+        ] {
             assert_eq!(group["removed_member_group_send"], "rejected", "{case}");
             assert_eq!(
                 group["new_group_delivery_to_removed_member"], "not_observed_for_8_seconds",

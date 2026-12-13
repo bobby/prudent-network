@@ -589,8 +589,15 @@ fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
 endpoint. Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
-removal twice. It also verifies sender attribution for the same-named profiles.
-The additional profile runs on a retained Nebula endpoint.
+removal twice. The first member stays online. In the second case, the routed
+member's link is down when the owner removes it and the remaining members
+exchange messages. After the link returns, the client receives the removal
+notice. The probe stops that client, reopens its original database, and checks
+that fresh group sends are still rejected and that no post-removal messages
+arrive during the eight-second observation. The original direct contact code
+and delivery are preserved, and the remaining members still exchange group
+messages. The drill also verifies sender attribution for the same-named
+profiles. The additional profile runs on a retained Nebula endpoint.
 
 The signed Nebula drill queues two attachments on the XFTP relay while the
 departing client is still admitted. It attempts one download after withdrawal
@@ -598,11 +605,7 @@ and the other after receiver restart. Each phase requires the retained client
 to download a fresh, byte-verified control file. The lab observes no completed
 download or destination payload bytes on the withdrawn client during each
 eight-second window. This exercise covers files still on the relay at
-withdrawal time. The first device stays online. In the second case its
-link is down when the owner removes it and the remaining participants
-exchange group messages. After healing, the device receives the removal
-notice and confirms the new group content is absent over the observation
-window. Its group send is rejected and its direct conversation still works.
+withdrawal time.
 
 After network withdrawal and CA retirement, a fresh app profile on a retained
 Linux endpoint uses the withdrawn profile's display name. The recipient sees
