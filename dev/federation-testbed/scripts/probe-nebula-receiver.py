@@ -5,6 +5,7 @@ import argparse
 from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+from hashlib import sha256
 import json
 from itertools import count
 import os
@@ -509,6 +510,61 @@ def check_simplex_withdrawal(simplex, phase):
     require(delivered is None, f"withdrawn member's SimpleX message arrived {phase}")
 
 
+def stage_command(applier, signing_fixture, snapshot, expected_digest):
+    prudent_meshd, _, publisher = signing_fixture
+    return (*applier, "stage-signed", "--snapshot", snapshot,
+            "--expected-sha256", expected_digest, "--deployment", "21" * 32,
+            "--publisher", publisher, "--prudent-meshd", prudent_meshd)
+
+
+def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
+                         signing_fixture, previous, approved):
+    receiver = PARTITIONED_RECEIVER
+    node = nodes[receiver]
+    stop(daemons[receiver])
+    config = directory / "cold-receiver"
+    continuity = directory / "cold-continuity"
+    for path in (config, continuity):
+        path.mkdir(mode=0o700)
+    operator = json.loads((config_path(directory, receiver) / "10-operator.yaml").read_bytes())
+    operator["local_api"]["control"]["socket"] = str(config / "ctl.sock")
+    (config / "10-operator.yaml").write_text(json.dumps(operator), encoding="utf-8")
+    applier = (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config,
+               "--continuity-dir", continuity)
+    run(*applier, "init-continuity")
+    digest = sha256(approved.read_bytes()).hexdigest()
+    require_rejected("withdrawal snapshot differs from the independently approved digest",
+                     *stage_command(applier, signing_fixture, previous, digest))
+    require_rejected("stage an approved signed withdrawal snapshot before starting Nebula",
+                     *applier, "prepare-start")
+    staged = stage_command(applier, signing_fixture, approved, digest)
+    for _ in range(2):
+        state = json.loads(run(*staged))
+        require(state["target_generation"] == 3 and state["last_acknowledged_generation"] is None
+                and state["reload_pending"], "offline staging invented a live acknowledgement")
+    run(*applier, "prepare-start")
+    log_path = directory / "cold-receiver.log"
+    log = stack.enter_context(log_path.open("w"))
+    process = start(stack, *namespace(node, nebula, "-config", config),
+                    stdout=log, stderr=subprocess.STDOUT)
+    eventually(lambda: process.poll() is None and echo_once(nodes[4], receiver),
+               "retained peer did not reach the freshly provisioned receiver")
+    require(not echo_once(nodes[3], receiver),
+            "a withdrawn certificate reached the freshly provisioned receiver")
+    eventually(lambda: "verify cert: certificate is in the block list" in log_path.read_text(),
+               "fresh receiver did not report withdrawal enforcement")
+    state = json.loads(run(*applier, "status"))
+    require(state["target_generation"] == 3 and state["last_acknowledged_generation"] is None
+            and state["reload_pending"], "startup preparation claimed a live reload acknowledgement")
+    return {
+        "stale_snapshot": "rejected",
+        "generation_staged_before_start": state["target_generation"],
+        "withdrawn_client_at_first_start": "denied",
+        "retained_client_at_first_start": "allowed",
+        "live_reload_acknowledged": False,
+    }
+
+
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
@@ -622,6 +678,27 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
     require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
             "re-recording the same certificate changed the inventory generation")
 
+    publication_dir = directory / "publications"
+    publication_dir.mkdir(mode=0o700)
+    publications = {}
+    if signing_fixture is not None:
+        prudent_meshd, keys_dir, publisher = signing_fixture
+        current = publication_dir / "current.cose"
+        archived = directory / "old-issuance.sqlite"
+        require(json.loads(run(*inventory, "backup", "--out", archived))["generation"] == 2,
+                "pre-withdrawal backup lost the recorded certificate generation")
+        previous = json.loads(run(*inventory, "snapshot"))
+        publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
+                   "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
+                   "--deployment", "21" * 32)
+        normal_publish = (*publish, "--inventory", directory / "issuance.sqlite",
+                          "--withdrawal-dir", marker_dir)
+        require(json.loads(run(*normal_publish))["published_generation"] == 2,
+                "could not publish the initial withdrawal generation")
+        initial_artifact = publication_dir / "published-2.cose"
+        shutil.copyfile(current, initial_artifact)
+        publications[json.dumps(previous, sort_keys=True)] = initial_artifact
+
     continuity = {}
     if signing_fixture is not None:
         for receiver in receiver_indices:
@@ -641,6 +718,10 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         run(*applier_for(receiver), "init-continuity")
         require_rejected("independent Nebula withdrawal state already exists",
                          *applier_for(receiver), "init-continuity")
+        require_rejected("stage an approved signed withdrawal snapshot before starting Nebula",
+                         *applier_for(receiver), "prepare-start")
+        run(*stage_command(applier_for(receiver), signing_fixture, initial_artifact,
+                           sha256(initial_artifact.read_bytes()).hexdigest()))
 
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
@@ -676,26 +757,6 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             simplex = start_simplex(stack, directory, router, nodes, simplex_assets)
 
         marker = marker_dir / f"{removed_subject}.revoked.yaml"
-        publication_dir = directory / "publications"
-        publication_dir.mkdir(mode=0o700)
-        publications = {}
-        if signing_fixture is not None:
-            prudent_meshd, keys_dir, publisher = signing_fixture
-            current = publication_dir / "current.cose"
-            archived = directory / "old-issuance.sqlite"
-            require(json.loads(run(*inventory, "backup", "--out", archived))["generation"] == 2,
-                    "pre-withdrawal backup lost the recorded certificate generation")
-            previous = json.loads(run(*inventory, "snapshot"))
-            publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
-                       "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
-                       "--deployment", "21" * 32)
-            normal_publish = (*publish, "--inventory", directory / "issuance.sqlite",
-                              "--withdrawal-dir", marker_dir)
-            require(json.loads(run(*normal_publish))["published_generation"] == 2,
-                    "could not publish the initial withdrawal generation")
-            initial_artifact = publication_dir / "published-2.cose"
-            shutil.copyfile(current, initial_artifact)
-            publications[json.dumps(previous, sort_keys=True)] = initial_artifact
         receiver_dir = config_path(directory, 1)
         socket_path = receiver_dir / "ctl.sock"
         eventually(socket_path.is_socket, "receiver did not open its local control socket")
@@ -1075,6 +1136,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 report["simplex"]["replacement_after_withdrawal"] = (
                     simplex_lab.verify_replacement_contact(alice, replacement)
                 )
+            report["cold_receiver_provisioning"] = verify_cold_receiver(
+                stack, directory, nebula, nodes, daemons, signing_fixture, initial_artifact, current,
+            )
         print(json.dumps(report))
 
 

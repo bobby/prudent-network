@@ -11,6 +11,15 @@ state or from a locally acknowledged generation whose managed fragment
 matches the target. Initialization refuses replacement of an existing
 retained state.
 
+An initialized empty store cannot start Nebula or accept live updates.
+Before first start, an operator stages a signed snapshot and supplies its
+independently approved SHA-256 digest. Verify the digest against the same
+bounded bytes that the pinned publisher and deployment signature check
+consumes. Staging records a pending target in the independent store. It
+creates neither a live reload acknowledgement nor a weaker route around an
+already retained generation. The startup hook installs that target's denies
+before Nebula listens, and the subsequent live sync acknowledges the reload.
+
 When a signed update is applied, the receiver locks both directories and
 persists the accepted target to the independent directory before replacing
 the managed config and asking Nebula to reload. The same state records the

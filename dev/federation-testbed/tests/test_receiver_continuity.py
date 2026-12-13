@@ -44,6 +44,13 @@ class ReceiverContinuityTest(unittest.TestCase):
         (self.config / FRAGMENT).write_text(json.dumps(self.fragment([DENIED])))
         return state
 
+    def test_initialization_alone_refuses_start(self):
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        error = self.call("prepare-start")
+        self.assertEqual(error.returncode, 1)
+        self.assertIn("stage an approved signed withdrawal snapshot", error.stderr)
+        self.assertFalse((self.config / FRAGMENT).exists())
+
     def test_migration_repairs_older_fragment_before_start(self):
         state = self.seed_legacy()
         self.assertEqual(self.call("init-continuity").returncode, 0)
