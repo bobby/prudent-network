@@ -33,32 +33,7 @@ jobs:
       - name: Build and verify the simulator bundle
         shell: bash
         run: |
-          mkdir "$RUNNER_TEMP/ios-build-fixture"
-          python3 - "$RUNNER_TEMP/ios-build-fixture" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          # Packaging-only inputs for a smoke build. No Site or member keys.
-          directory = Path(sys.argv[1])
-          metadata = {
-              'issuer_did': 'did:web:pilot.example',
-              'issuer_url': 'https://pilot.example/enroll/',
-              'required_capability': 'mesh.peer',
-              'status_history_id': '11' * 32,
-              'log_origin': 'log.example/pilot',
-              'log_verifier_key': 'packaging-fixture',
-              'log_tiles_url': 'https://log.example/pilot/',
-          }
-          (directory / 'site.json').write_text(json.dumps(metadata))
-          for key, size in [('ed25519', 32), ('mldsa', 1312), ('x25519', 32), ('mlkem', 1184)]:
-              (directory / f'site-{key}.pub').write_bytes(bytes(size))
-          for name in (
-              'issuer-tls-root.der', 'status-tls-root.der', 'log-tls-root.der',
-              'status-catalogue.cbor', 'status-history.sqlite', 'checkpoint.sqlite',
-          ):
-              (directory / name).write_bytes(b'packaging fixture')
-          PY
+          python3 -B crates/prudent-mobile/platform/packaging-fixture.py "$RUNNER_TEMP/ios-build-fixture"
           export PRUDENT_IOS_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222
           export PRUDENT_IOS_WALLET_PROFILE="$RUNNER_TEMP/ios-build-fixture"
           export PRUDENT_IOS_BUNDLE_ID=org.prudent.enrollment.buildfixture
