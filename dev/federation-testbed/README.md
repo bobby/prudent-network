@@ -48,8 +48,10 @@ test requires both the signed checkpoint and current signed status for new
 enrollment. It checks that a source outage prevents issuance even with
 retained positive status, and that a previously authenticated withdrawal
 still publishes during a status outage. Two isolated Linux receivers then
-apply those signed publications and check live traffic with the certificate
-issued by the upstream signer.
+apply those signed publications. Each receiver first accepts traffic from
+two overlapping certificates for one admitted device. The certificates use
+independently authorized host keys and two trusted CAs. One device withdrawal
+then stops both old and new connections from both certificates.
 
 ## Operate the local Nebula issuance inventory
 

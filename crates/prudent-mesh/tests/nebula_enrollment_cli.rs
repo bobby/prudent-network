@@ -201,21 +201,26 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     };
     write_status(1, now, 0);
     let host_pub = root.join("node-9.pub");
+    let rotated_pub = root.join("node-10.pub");
     if online {
         let nebula_cert = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap())
             .join("nebula-cert");
-        checked(
-            Command::new(nebula_cert)
-                .args(["keygen", "-out-pub"])
-                .arg(&host_pub)
-                .arg("-out-key")
-                .arg(root.join("node-9.key"))
-                .output()
-                .unwrap(),
-        );
+        for (public, private) in [(&host_pub, "node-9.key"), (&rotated_pub, "node-10.key")] {
+            checked(
+                Command::new(&nebula_cert)
+                    .args(["keygen", "-out-pub"])
+                    .arg(public)
+                    .arg("-out-key")
+                    .arg(root.join(private))
+                    .output()
+                    .unwrap(),
+            );
+        }
     } else {
         let (host, _) = derive_keyset_from_seed([0x55; 32]);
         write_nebula_public(&host_pub, &KeySetBytes::from(&host).x25519);
+        let (rotated, _) = derive_keyset_from_seed([0x56; 32]);
+        write_nebula_public(&rotated_pub, &KeySetBytes::from(&rotated).x25519);
     }
     let host_key = STANDARD
         .decode(
@@ -320,6 +325,25 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let renewed: serde_json::Value =
         serde_json::from_slice(&fs::read(renewed_out).unwrap()).unwrap();
     assert_eq!(renewed["name"], name);
+
+    let rotated_authorization = root.join("rotated-authorization.cbor");
+    checked(authorize(&deployment, &rotated_pub, &rotated_authorization));
+    let rotated_out = root.join("rotated-manifest.yaml");
+    let rotated_record = records.join("rotation.json");
+    checked(project(
+        member_keys.thumbprint().0,
+        &deployment,
+        &rotated_record,
+        &rotated_authorization,
+        &rotated_out,
+    ));
+    let rotated: serde_json::Value =
+        serde_json::from_slice(&fs::read(&rotated_out).unwrap()).unwrap();
+    assert_eq!(rotated["name"], name);
+    assert_ne!(
+        rotated["host_pubkey_x25519_hex"],
+        manifest["host_pubkey_x25519_hex"]
+    );
 
     let other_out = root.join("other-manifest.yaml");
     let other_record = root.join("other-record.json");
@@ -482,8 +506,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     if let Some(source) = &https {
         verify_issuance(
             root,
-            &output,
-            &manifest,
+            [(&output, &manifest), (&rotated_out, &rotated)],
             &marker,
             &source.directory.join("source-ca.crt"),
             confirm,
@@ -578,8 +601,7 @@ fn checked(output: Output) -> Vec<u8> {
 
 fn verify_issuance(
     root: &Path,
-    manifest_path: &Path,
-    manifest: &serde_json::Value,
+    manifests: [(&Path, &serde_json::Value); 2],
     marker: &Path,
     status_ca: &Path,
     confirm: impl FnOnce(),
@@ -589,24 +611,34 @@ fn verify_issuance(
     let python = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap());
     let inventory_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/nebula-issuance-inventory.py");
-    let ca = root.join("nebula-ca.crt");
-    let ca_key = root.join("nebula-ca.key");
-    checked(
-        Command::new(&nebula_cert)
-            .args([
-                "ca",
-                "-name",
-                "synthetic-pilot-ca",
-                "-duration",
-                "1h",
-                "-out-crt",
-            ])
-            .arg(&ca)
-            .arg("-out-key")
-            .arg(&ca_key)
-            .output()
-            .unwrap(),
-    );
+    let ca_files = ["nebula-ca", "nebula-renewal-ca"].map(|name| {
+        (
+            root.join(format!("{name}.crt")),
+            root.join(format!("{name}.key")),
+        )
+    });
+    let mut ca_bundle = Vec::new();
+    for (index, (ca, ca_key)) in ca_files.iter().enumerate() {
+        checked(
+            Command::new(&nebula_cert)
+                .args([
+                    "ca",
+                    "-name",
+                    &format!("synthetic-pilot-ca-{index}"),
+                    "-duration",
+                    "1h",
+                    "-out-crt",
+                ])
+                .arg(ca)
+                .arg("-out-key")
+                .arg(ca_key)
+                .output()
+                .unwrap(),
+        );
+        ca_bundle.extend(fs::read(ca).unwrap());
+    }
+    let trust = root.join("nebula-trust.crt");
+    fs::write(&trust, ca_bundle).unwrap();
 
     let inventory = || {
         let mut command = Command::new(&python);
@@ -618,95 +650,96 @@ fn verify_issuance(
         command
     };
     checked(inventory().arg("init").output().unwrap());
-    let sign = || {
+    let sign = |index: usize, manifest_path: &Path, network: &str| {
+        let (ca, ca_key) = &ca_files[index];
         inventory()
             .args(["issue", "--manifest"])
             .arg(manifest_path)
             .arg("--ca")
-            .arg(&ca)
+            .arg(&trust)
             .arg("--signing-ca")
-            .arg(&ca)
+            .arg(ca)
             .arg("--signing-key")
-            .arg(&ca_key)
+            .arg(ca_key)
             .arg("--nebula-cert")
             .arg(&nebula_cert)
             .arg("--withdrawal-dir")
             .arg(root)
-            .args([
-                "--network",
-                "10.252.0.9/24",
-                "--max-duration-seconds",
-                "900",
-            ])
+            .args(["--network", network, "--max-duration-seconds", "900"])
             .output()
             .unwrap()
     };
-    let certificate = root.join("device.crt");
-    fs::write(&certificate, checked(sign())).unwrap();
-    checked(
-        Command::new(&nebula_cert)
-            .args(["verify", "-ca"])
-            .arg(&ca)
-            .arg("-crt")
-            .arg(&certificate)
-            .output()
-            .unwrap(),
-    );
-    let printed = checked(
-        Command::new(&nebula_cert)
-            .args(["print", "-json", "-path"])
-            .arg(&certificate)
-            .output()
-            .unwrap(),
-    );
-    let certs: Vec<serde_json::Value> = serde_json::from_slice(&printed).unwrap();
-    let [cert] = certs.as_slice() else {
-        panic!("expected one host certificate");
-    };
-    assert_eq!(cert["publicKey"], manifest["host_pubkey_x25519_hex"]);
-    assert_eq!(cert["details"]["name"], manifest["name"]);
-    assert_eq!(cert["details"]["groups"], manifest["groups"]);
-    assert_eq!(
-        cert["details"]["networks"],
-        serde_json::json!(["10.252.0.9/24"])
-    );
-    let expiry = checked(Command::new(&python).args(["-B", "-c",
-        "import sys; from datetime import datetime; print(round(datetime.fromisoformat(sys.argv[1]).timestamp() * 1000))",
-    ]).arg(cert["details"]["notAfter"].as_str().unwrap()).output().unwrap());
-    let expiry: u64 = std::str::from_utf8(&expiry)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let deadline = manifest["not_after_ms"].as_u64().unwrap();
-    assert!((deadline - 1_999..=deadline).contains(&expiry));
+
+    let mut fingerprints = Vec::new();
+    let mut issuers = Vec::new();
+    let mut expiry = u64::MAX;
+    for (index, (manifest_path, manifest)) in manifests.into_iter().enumerate() {
+        let node = index + 9;
+        let network = format!("10.252.0.{node}/24");
+        let certificate = root.join(format!("node-{node}.crt"));
+        fs::write(&certificate, checked(sign(index, manifest_path, &network))).unwrap();
+        checked(
+            Command::new(&nebula_cert)
+                .args(["verify", "-ca"])
+                .arg(&trust)
+                .arg("-crt")
+                .arg(&certificate)
+                .output()
+                .unwrap(),
+        );
+        let printed = checked(
+            Command::new(&nebula_cert)
+                .args(["print", "-json", "-path"])
+                .arg(&certificate)
+                .output()
+                .unwrap(),
+        );
+        let certs: Vec<serde_json::Value> = serde_json::from_slice(&printed).unwrap();
+        let [cert] = certs.as_slice() else {
+            panic!("expected one host certificate");
+        };
+        assert_eq!(cert["publicKey"], manifest["host_pubkey_x25519_hex"]);
+        assert_eq!(cert["details"]["name"], manifest["name"]);
+        assert_eq!(cert["details"]["groups"], manifest["groups"]);
+        assert_eq!(cert["details"]["networks"], serde_json::json!([network]));
+        let expiry_ms = checked(Command::new(&python).args(["-B", "-c",
+            "import sys; from datetime import datetime; print(round(datetime.fromisoformat(sys.argv[1]).timestamp() * 1000))",
+        ]).arg(cert["details"]["notAfter"].as_str().unwrap()).output().unwrap());
+        let expiry_ms: u64 = std::str::from_utf8(&expiry_ms)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = manifest["not_after_ms"].as_u64().unwrap();
+        assert!((deadline - 1_999..=deadline).contains(&expiry_ms));
+        expiry = expiry.min(expiry_ms);
+        fingerprints.push(cert["fingerprint"].as_str().unwrap().to_owned());
+        issuers.push(cert["details"]["issuer"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(fingerprints[0], fingerprints[1]);
+    assert_ne!(issuers[0], issuers[1]);
+    fingerprints.sort_unstable();
 
     let snapshot = || -> serde_json::Value {
         serde_json::from_slice(&checked(inventory().arg("snapshot").output().unwrap())).unwrap()
     };
-    assert_eq!(snapshot()["generation"], 1);
+    assert_eq!(snapshot()["generation"], 2);
+    let manifest_path = manifests[0].0;
     let retained_manifest = fs::read(manifest_path).unwrap();
-    publish_reconciled_inventory(
-        root,
-        &python,
-        marker,
-        cert["fingerprint"].as_str().unwrap(),
-        status_ca,
-        || {
-            confirm();
-            fs::write(manifest_path, retained_manifest).unwrap();
-        },
-    );
-    let denied = sign();
+    publish_reconciled_inventory(root, &python, marker, &fingerprints, status_ca, || {
+        confirm();
+        fs::write(manifest_path, retained_manifest).unwrap();
+    });
     assert!(SystemClock.now_ms() < expiry);
-    assert!(!denied.status.success() && denied.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&denied.stderr).contains("subject already withdrawn"));
+    for (index, (manifest_path, _)) in manifests.into_iter().enumerate() {
+        let network = format!("10.252.0.{}/24", index + 9);
+        let denied = sign(index, manifest_path, &network);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("subject already withdrawn"));
+    }
     let after = snapshot();
-    assert_eq!(after["generation"], 2);
-    assert_eq!(
-        after["pki"]["blocklist"],
-        serde_json::json!([cert["fingerprint"]])
-    );
+    assert_eq!(after["generation"], 3);
+    assert_eq!(after["pki"]["blocklist"], serde_json::json!(fingerprints));
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
 
     let receiver_probe = inventory_script.with_file_name("probe-nebula-receiver.py");
@@ -724,6 +757,7 @@ fn verify_issuance(
     );
     let result: serde_json::Value = serde_json::from_slice(&live).unwrap();
     assert_eq!(result["receivers_confirmed"], 2);
+    assert_eq!(result["certificates_withdrawn_per_receiver"], 2);
     assert!(
         SystemClock.now_ms() < expiry,
         "certificate expired during the traffic test"
@@ -734,7 +768,7 @@ fn publish_reconciled_inventory(
     root: &Path,
     python: &Path,
     marker: &Path,
-    fingerprint: &str,
+    fingerprints: &[String],
     status_ca: &Path,
     confirm: impl FnOnce(),
 ) {
@@ -785,7 +819,7 @@ fn publish_reconciled_inventory(
     };
     let initial: serde_json::Value =
         serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
-    assert_eq!(initial["published_generation"], 1);
+    assert_eq!(initial["published_generation"], 2);
     assert_eq!(initial["marker_spool"]["valid_markers"], 0);
     assert_eq!(initial["marker_spool"]["invalid_markers"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
@@ -818,11 +852,11 @@ fn publish_reconciled_inventory(
     // sibling records or marker files.
     fs::remove_file(marker).unwrap();
     let first = publish_degraded(&records, &publication);
-    assert_eq!(first["published_generation"], 2);
+    assert_eq!(first["published_generation"], 3);
     assert_eq!(first["changed"], true);
     assert_eq!(first["marker_spool"]["valid_markers"], 1);
     assert_eq!(first["marker_spool"]["invalid_markers"], 2);
-    assert_eq!(first["reconciliation"]["records_checked"], 2);
+    assert_eq!(first["reconciliation"]["records_checked"], 3);
     assert_eq!(first["reconciliation"]["invalid_records"], 1);
     assert_eq!(first["reconciliation"]["https_catalogue_unavailable"], true);
     assert_eq!(first["reconciliation"]["unavailable_buckets"], 1);
@@ -844,7 +878,7 @@ fn publish_reconciled_inventory(
     let recovered = publications.join("recovered.cose");
     let second = publish_degraded(&root.join("missing-enrollments"), &recovered);
     assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");
-    assert_eq!(second["published_generation"], 2);
+    assert_eq!(second["published_generation"], 3);
     assert_eq!(second["changed"], true);
     assert_eq!(fs::read(&recovered).unwrap(), signed);
 
@@ -889,6 +923,6 @@ fn publish_reconciled_inventory(
     let snapshot: serde_json::Value = serde_json::from_slice(&verified).unwrap();
     assert_eq!(
         snapshot["pki"]["blocklist"],
-        serde_json::json!([fingerprint])
+        serde_json::json!(fingerprints)
     );
 }
