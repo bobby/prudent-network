@@ -25,9 +25,13 @@ independently checks the locked ADR-0100 and ADR-0144 corpus. The reusable
 credential implementation authenticates the expected Site and exact member
 envelope before signing a compact Ed25519 proof. It verifies received proofs
 against an authenticated membership decision and the signed challenge.
-The issuer must still atomically redeem the retained challenge before
-releasing a RAC. RAC possession proves the member held its Ed25519 key for
-the challenge. Hybrid transport proof and the full outage policy are separate
+The Go issuer checks fresh membership at challenge issuance and redemption.
+It retains IDs and nonces until expiry, consumes an exact challenge revision
+once, and suppresses responses that expire before release. It uses a bounded
+in-memory store scoped to one issuer process. Restarts discard outstanding
+challenges. The caller supplies trusted time, fresh nonce material, and the
+Site signing key per operation. The proof checks Ed25519 possession for this
+challenge. Hybrid transport proof and the full outage policy are separate
 protocol requirements.
 
 The ADR-0101 status oracle and the reusable Go status verifier both check
