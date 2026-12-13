@@ -1207,14 +1207,17 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(current.read_bytes() == prior_bytes, "restored inventory replaced the published artifact")
             require_rejected("withdrawal publication already exists", *normal_publish, "--initialize")
             reference_inventory = directory / "reference-issuance.sqlite"
-            require(json.loads(run(*inventory, "backup", "--out", reference_inventory))["generation"] == 3,
-                    "reference backup omitted the recorded withdrawal")
+            reference_backup = json.loads(run(*inventory, "backup", "--out", reference_inventory))
+            reference_digest = reference_backup["sha256"]
+            require(reference_backup["generation"] == 3
+                    and reference_digest == sha256(reference_inventory.read_bytes()).hexdigest(),
+                    "reference backup omitted the recorded withdrawal or reported the wrong digest")
             require_rejected("inventory backup already exists", *inventory, "backup", "--out", reference_inventory)
             old_inventory = inventory_at(archived)
             require_rejected("recovered inventory generation regressed", *old_inventory,
                              "check-recovery", "--reference", reference_inventory)
             old_reference = directory / "old-reference.sqlite"
-            run(*old_inventory, "backup", "--out", old_reference)
+            old_digest = json.loads(run(*old_inventory, "backup", "--out", old_reference))["sha256"]
             alternate_marker = directory / f"{'c3' * 32}.revoked.yaml"
             alternate_marker.write_text(json.dumps({"name": "c3" * 32, "deployment": DEPLOYMENT, "revoked_at_ms": 0}))
             run(*old_inventory, "withdraw", "--marker", alternate_marker)
@@ -1243,12 +1246,17 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(json.loads(run(*regressed_inventory, "snapshot")) == json.loads(run(*restored, "snapshot")),
                     "the regressed signer fixture changed the public withdrawal inventory")
             require_rejected("recovered inventory signer time floor regressed",
-                             *regressed_inventory, "snapshot", "--reference", reference_inventory, empty_stdout=True)
+                             *regressed_inventory, "snapshot", "--reference", reference_inventory,
+                             "--reference-sha256", reference_digest, empty_stdout=True)
+            require_rejected("reference inventory differs from the independently approved digest",
+                             *restored, "snapshot", "--reference", old_reference,
+                             "--reference-sha256", reference_digest, empty_stdout=True)
             approved_publication = directory / "approved-publication.cose"
             approved_publication.write_bytes(prior_bytes)
             digest = sha256(prior_bytes).hexdigest()
-            recovery_options = ("--recover-from", approved_publication, "--expected-sha256", digest,
-                                "--reference-inventory", reference_inventory)
+            recovery_publication = ("--recover-from", approved_publication, "--expected-sha256", digest)
+            recovery_options = (*recovery_publication, "--reference-inventory", reference_inventory,
+                                "--reference-inventory-sha256", reference_digest)
             current.unlink()
             archived_publish = (*publish, "--inventory", archived, "--withdrawal-dir", empty_spool)
             require_rejected(
@@ -1257,10 +1265,16 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             )
             require_rejected("withdrawal snapshot differs from the independently approved digest",
                              *archived_publish, "--recover-from", initial_artifact,
-                             "--expected-sha256", digest, "--reference-inventory", old_reference)
+                             "--expected-sha256", digest, "--reference-inventory", old_reference,
+                             "--reference-inventory-sha256", old_digest)
             require_rejected("inventory conflicts with the retained generation",
                              *archived_publish, "--recover-from", approved_publication,
-                             "--expected-sha256", digest, "--reference-inventory", old_reference)
+                             "--expected-sha256", digest, "--reference-inventory", old_reference,
+                             "--reference-inventory-sha256", old_digest)
+            require_rejected("could not verify the restored issuance inventory",
+                             *publish, "--inventory", restored_inventory, "--withdrawal-dir", empty_spool,
+                             *recovery_publication, "--reference-inventory", old_reference,
+                             "--reference-inventory-sha256", reference_digest, empty_stdout=True)
             require_rejected("could not verify the restored issuance inventory",
                              *publish, "--inventory", regressed_floor, "--withdrawal-dir", empty_spool,
                              *recovery_options, empty_stdout=True)
@@ -1585,6 +1599,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "inventory_recovery_checked": signing_fixture is not None,
             "missing_publication_recovery_checked": signing_fixture is not None,
             "missing_publication_signer_floor_checked": signing_fixture is not None,
+            "approved_reference_inventory_checked": signing_fixture is not None,
             "clock_regression_blocked_issuance": authority_fixture is not None,
             "clock_regression_permitted_withdrawal": authority_fixture is not None,
             "expired_certificate_suppressed_at_release": authority_fixture is not None,

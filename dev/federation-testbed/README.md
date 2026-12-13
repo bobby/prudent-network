@@ -146,7 +146,9 @@ or untrusted membership device.
 ### Rehearse an issuance inventory restore
 
 Create a consistent SQLite backup in a private directory and retain a recent
-copy independently of the live host. Use distinct backup names so an older
+copy independently of the live host. The backup command reports the SHA-256
+digest of the completed SQLite file. Retain that digest with the operator's
+approval in separate custody. Use distinct backup names so an older
 restore cannot overwrite the comparison point. Pause issuance and publication
 while evaluating a candidate restore. Have the second operator check it against
 the latest independently retained copy before restoring service.
@@ -155,7 +157,7 @@ the latest independently retained copy before restoring service.
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
 python3 "$inventory" --inventory "$live_inventory" --deployment "$deployment_id" backup --out "$new_backup"
 python3 "$inventory" --inventory "$candidate_restore" --deployment "$deployment_id" check-recovery \
-  --reference "$independently_retained_inventory"
+  --reference "$independently_retained_inventory" --reference-sha256 "$approved_inventory_digest"
 ```
 
 The check requires both inventories to use the approved deployment ID and
@@ -291,11 +293,13 @@ lost or the publisher storage was restored, stop the publication timer
 and verify the restored private inventory against its independent reference
 as in the [issuance inventory restore](#rehearse-an-issuance-inventory-restore).
 Then use the regular publisher command with the approved signed publication,
-its digest, and the separately retained private inventory.
+its digest, and the separately retained private inventory and its approved
+digest.
 
 ```sh
 --recover-from "$independently_retained_publication" --expected-sha256 "$approved_publication_digest" \
-  --reference-inventory "$independently_retained_inventory"
+  --reference-inventory "$independently_retained_inventory" \
+  --reference-inventory-sha256 "$approved_inventory_digest"
 ```
 
 The command verifies the exact recovery publication under the configured
@@ -303,8 +307,10 @@ publisher and deployment. The new inventory must preserve the generation
 and denies from both the recovery publication and any existing publication.
 It also checks the issuance, withdrawal, host-key retirement and signer
 time history against the reference inventory in the same SQLite read
-transaction that produces the snapshot for signing. Keep both references
-and the approved digest outside the publisher backup and keep the inventory
+transaction that produces the snapshot for signing. It copies the selected
+reference backup into private temporary storage, checks the complete file
+against its approved digest, and reads the verified copy. Keep both
+references and both approved digests outside the publisher backup. Keep the inventory
 reference in private storage outside the served directory.
 Continue checking reconciliation and receiver acknowledgements before the
 Site resumes normal service.
