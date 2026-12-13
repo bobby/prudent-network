@@ -36,6 +36,9 @@ use super::super::common::hex_lower;
 pub struct NebulaCertManifest {
     /// Nebula certificate name and issuance inventory subject.
     pub name: String,
+    /// Scope required by the pilot inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
     /// Hex of the underlying VC's UUIDv7. Lets the operator trace a
     /// cert back to its issuance event.
     pub vc_id: String,
@@ -66,6 +69,9 @@ pub struct NebulaCertManifest {
 pub struct NebulaRemovalMarker {
     /// The inventory subject used in the revoked member's certificates.
     pub name: String,
+    /// Scope required by the pilot inventory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
     /// Wall-clock time (epoch ms) the revocation was observed.
     pub revoked_at_ms: u64,
 }
@@ -86,6 +92,7 @@ impl NebulaRemovalMarker {
     pub fn for_thumbprint(thumbprint: &PubkeyThumbprint, now_ms: u64) -> Self {
         Self {
             name: thumbprint_to_hex(thumbprint),
+            deployment: None,
             revoked_at_ms: now_ms,
         }
     }
@@ -106,6 +113,7 @@ mod tests {
     fn manifest_yaml_round_trip() {
         let m = NebulaCertManifest {
             name: "aabbccdd".repeat(8),
+            deployment: Some("21".repeat(32)),
             vc_id: "f0f0f0f0".to_string(),
             groups: vec!["peers".to_string(), "gateways".to_string()],
             host_pubkey_x25519_hex: "11".repeat(32),
@@ -121,6 +129,7 @@ mod tests {
     fn removal_marker_yaml_round_trip() {
         let r = NebulaRemovalMarker {
             name: "abcd".repeat(16),
+            deployment: Some("21".repeat(32)),
             revoked_at_ms: 1_700_500_000_000,
         };
         let yaml = serde_saphyr::to_string(&r).expect("encode");

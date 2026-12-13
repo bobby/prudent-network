@@ -48,15 +48,19 @@ def reconcile(args):
         return {"error": "reconciliation_failed"}, True
 
 
-def take_inventory(args):
-    inventory_command = (sys.executable, "-B", INVENTORY, "--inventory", args.inventory)
-    spool_raw = call((*inventory_command, "withdraw-spool", "--directory", args.withdrawal_dir),
+def inventory_command(args):
+    return (sys.executable, "-B", INVENTORY, "--inventory", args.inventory,
+            "--deployment", args.deployment)
+
+
+def take_inventory(command, withdrawal_dir):
+    spool_raw = call((*command, "withdraw-spool", "--directory", withdrawal_dir),
                      "could not retain the Prudent withdrawal marker spool", expected=(0, 2))
     spool = fields(json.loads(spool_raw, object_pairs_hook=strict_map),
                    {"valid_markers", "invalid_markers"})
     if any(type(value) is not int or not 0 <= value < 2**32 for value in spool.values()):
         raise ApplyError("invalid withdrawal marker scan result")
-    raw = call((*inventory_command, "snapshot"), "could not read the withdrawal inventory")
+    raw = call((*command, "snapshot"), "could not read the withdrawal inventory")
     return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw, spool
 
 
@@ -64,8 +68,10 @@ def publish(args):
     if args.keys_dir.resolve().is_relative_to(args.out.parent.resolve()):
         raise ApplyError("publisher keys belong outside the published directory")
     with exclusive(args.out.parent, allow_group_read=True):
+        command = inventory_command(args)
+        call((*command, "check-deployment"), "inventory deployment could not be verified")
         reconciliation, incomplete = reconcile(args)
-        target, raw, spool = take_inventory(args)
+        target, raw, spool = take_inventory(command, args.withdrawal_dir)
         try:
             metadata = args.out.lstat()
         except FileNotFoundError:

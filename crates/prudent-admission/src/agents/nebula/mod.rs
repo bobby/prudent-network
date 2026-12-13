@@ -196,6 +196,7 @@ impl NebulaAgent {
             .iter()
             .map(|thumbprint| NebulaRemovalMarker {
                 name: self.certificate_name(thumbprint),
+                deployment: self.deployment.as_ref().map(|id| hex_lower(id)),
                 revoked_at_ms: now_ms,
             })
             .collect();
@@ -235,6 +236,7 @@ impl NebulaAgent {
         let vc_id = hex_lower(&view.vc_id);
         Ok(NebulaCertManifest {
             name,
+            deployment: self.deployment.as_ref().map(|id| hex_lower(id)),
             vc_id,
             groups,
             host_pubkey_x25519_hex,

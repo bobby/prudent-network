@@ -646,7 +646,8 @@ fn verify_issuance(
             .args(["-B"])
             .arg(&inventory_script)
             .arg("--inventory")
-            .arg(root.join("inventory.sqlite"));
+            .arg(root.join("inventory.sqlite"))
+            .args(["--deployment", &"21".repeat(32)]);
         command
     };
     checked(inventory().arg("init").output().unwrap());
@@ -669,6 +670,15 @@ fn verify_issuance(
             .output()
             .unwrap()
     };
+
+    let wrong_manifest = root.join("wrong-scope-manifest.yaml");
+    let mut wrong_claim = manifests[0].1.clone();
+    wrong_claim["deployment"] = ("22".repeat(32)).into();
+    fs::write(&wrong_manifest, serde_json::to_vec(&wrong_claim).unwrap()).unwrap();
+    let wrong = sign(0, &wrong_manifest, "10.252.0.9/24");
+    assert!(!wrong.status.success() && wrong.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&wrong.stderr)
+        .contains("manifest belongs to a different deployment"));
 
     let mut fingerprints = Vec::new();
     let mut issuers = Vec::new();
@@ -807,7 +817,7 @@ fn publish_reconciled_inventory(
     fs::set_permissions(&publications, fs::Permissions::from_mode(0o700)).unwrap();
     let publication = publications.join("withdrawals.cose");
     let daemon = env!("CARGO_BIN_EXE_prudent-meshd");
-    let publish = |directory: &Path, destination: &Path| {
+    let publish_in_scope = |directory: &Path, destination: &Path, scope: &str| {
         let mut command = Command::new(python);
         command
             .env("SSL_CERT_FILE", status_ca)
@@ -817,7 +827,7 @@ fn publish_reconciled_inventory(
             .arg(root.join("inventory.sqlite"))
             .arg("--withdrawal-dir")
             .arg(root)
-            .args(["--prudent-meshd", daemon, "--deployment", &deployment])
+            .args(["--prudent-meshd", daemon, "--deployment", scope])
             .arg("--publisher")
             .arg(&publisher)
             .arg("--keys-dir")
@@ -829,6 +839,15 @@ fn publish_reconciled_inventory(
             .arg("--enrollment-records-dir")
             .arg(directory);
         command.output().unwrap()
+    };
+    let wrong_scope = publish_in_scope(&records, &publication, &"22".repeat(32));
+    assert!(
+        !wrong_scope.status.success() && wrong_scope.stdout.is_empty() && !publication.exists()
+    );
+    assert!(String::from_utf8_lossy(&wrong_scope.stderr)
+        .contains("inventory deployment could not be verified"));
+    let publish = |directory: &Path, destination: &Path| {
+        publish_in_scope(directory, destination, &deployment)
     };
     let initial: serde_json::Value =
         serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
@@ -843,7 +862,8 @@ fn publish_reconciled_inventory(
             .arg("-B")
             .arg(script.with_file_name("nebula-issuance-inventory.py"))
             .arg("--inventory")
-            .arg(path);
+            .arg(path)
+            .args(["--deployment", &deployment]);
         command
     };
     let inventory_path = root.join("inventory.sqlite");
@@ -882,6 +902,7 @@ fn publish_reconciled_inventory(
         &unrelated_marker,
         serde_json::json!({
             "name": "a6".repeat(32),
+            "deployment": deployment,
             "revoked_at_ms": SystemClock.now_ms()
         })
         .to_string(),
@@ -899,6 +920,25 @@ fn publish_reconciled_inventory(
     assert!(String::from_utf8_lossy(&same_generation.stderr)
         .contains("lost a recorded host key retirement"));
     checked(recovery(&inventory_path));
+    let foreign_inventory = root.join("foreign-inventory.sqlite");
+    checked(
+        Command::new(python)
+            .arg("-B")
+            .arg(script.with_file_name("nebula-issuance-inventory.py"))
+            .arg("--inventory")
+            .arg(&foreign_inventory)
+            .args(["--deployment", &"22".repeat(32), "init"])
+            .output()
+            .unwrap(),
+    );
+    let foreign_restore = inventory(&inventory_path)
+        .args(["check-recovery", "--reference"])
+        .arg(foreign_inventory)
+        .output()
+        .unwrap();
+    assert!(!foreign_restore.status.success() && foreign_restore.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&foreign_restore.stderr)
+        .contains("inventory belongs to a different deployment"));
     let rotation: serde_json::Value =
         serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
     assert_eq!(rotation["published_generation"], 3);
@@ -925,6 +965,18 @@ fn publish_reconciled_inventory(
     };
     let damaged_marker = root.join(format!("{}.revoked.yaml", "a4".repeat(32)));
     let linked_marker = root.join(format!("{}.revoked.yaml", "a5".repeat(32)));
+    let foreign_subject = "a7".repeat(32);
+    let foreign_marker = root.join(format!("{foreign_subject}.revoked.yaml"));
+    fs::write(
+        &foreign_marker,
+        serde_json::to_vec(&serde_json::json!({
+            "name": foreign_subject,
+            "deployment": "22".repeat(32),
+            "revoked_at_ms": SystemClock.now_ms(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(&damaged_marker, b"{").unwrap();
     std::os::unix::fs::symlink(marker, &linked_marker).unwrap();
 
@@ -935,7 +987,7 @@ fn publish_reconciled_inventory(
     assert_eq!(first["published_generation"], 4);
     assert_eq!(first["changed"], true);
     assert_eq!(first["marker_spool"]["valid_markers"], 1);
-    assert_eq!(first["marker_spool"]["invalid_markers"], 2);
+    assert_eq!(first["marker_spool"]["invalid_markers"], 3);
     assert_eq!(first["reconciliation"]["records_checked"], 3);
     assert_eq!(first["reconciliation"]["invalid_records"], 1);
     assert_eq!(first["reconciliation"]["https_catalogue_unavailable"], true);
@@ -965,7 +1017,7 @@ fn publish_reconciled_inventory(
     fs::write(&catalogue, &initial_catalogue).unwrap();
     fs::remove_file(root.join("https/status-offline")).unwrap();
     let damaged_spool = publish_degraded(&records, &publication);
-    assert_eq!(damaged_spool["marker_spool"]["invalid_markers"], 2);
+    assert_eq!(damaged_spool["marker_spool"]["invalid_markers"], 3);
     assert_eq!(
         damaged_spool["reconciliation"]["invalid_catalogue_entries"],
         0
@@ -975,6 +1027,7 @@ fn publish_reconciled_inventory(
     assert_eq!(fs::read(&publication).unwrap(), signed);
     fs::remove_file(damaged_marker).unwrap();
     fs::remove_file(linked_marker).unwrap();
+    fs::remove_file(foreign_marker).unwrap();
 
     write_partial_catalogue(&catalogue, &initial_catalogue);
     let partial = publish_degraded(&records, &publication);

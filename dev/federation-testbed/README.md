@@ -68,6 +68,11 @@ receiver CA bundle, and commit its fingerprint before emitting the certificate
 PEM. It checks both recorded withdrawals and the local marker for the member.
 The member already holds the corresponding device private key.
 
+Initialize one inventory per deployment with its nonzero deployment ID.
+The ID must match the value used when projecting manifests and markers and
+when signing publications. A mismatched inventory refuses the operation
+before the publisher reconciles records or signs a snapshot.
+
 Verify the signer's clock before initializing its inventory. The issuer
 blocks certificate release when its clock falls below the retained floor.
 Local withdrawal remains available. The revised inventory schema records
@@ -78,7 +83,7 @@ reprovisioning a fresh inventory and receiver baseline.
 
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
-python3 "$inventory" --inventory "$private_dir/nebula.sqlite" issue \
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" --deployment "$deployment_id" issue \
   --manifest "$manifest" --withdrawal-dir "$marker_dir" \
   --signing-ca "$signing_ca" --signing-key "$signing_key" --ca "$ca_bundle" \
   --nebula-cert "$nebula_cert" --network 10.252.0.5/24 \
@@ -92,12 +97,12 @@ relying on the inventory.
 
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
-python3 "$inventory" --inventory "$private_dir/nebula.sqlite" init
-python3 "$inventory" --inventory "$private_dir/nebula.sqlite" record \
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" --deployment "$deployment_id" init
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" --deployment "$deployment_id" record \
   --manifest "$manifest" --certificate "$host_certificate" --ca "$ca_bundle" \
   --nebula-cert "$nebula_cert" --network 10.252.0.5/24
-python3 "$inventory" --inventory "$private_dir/nebula.sqlite" withdraw --marker "$marker"
-python3 "$inventory" --inventory "$private_dir/nebula.sqlite" snapshot
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" --deployment "$deployment_id" withdraw --marker "$marker"
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" --deployment "$deployment_id" snapshot
 ```
 
 Include all certificates that may already be in use before relying on this
@@ -116,7 +121,7 @@ retiring the old key. Verify the old certificate fingerprint separately
 against the approved rotation record.
 
 ```sh
-python3 "$inventory" --inventory "$live_inventory" retire-host-key \
+python3 "$inventory" --inventory "$live_inventory" --deployment "$deployment_id" retire-host-key \
   --fingerprint "$old_certificate_fingerprint"
 ```
 
@@ -139,13 +144,14 @@ the latest independently retained copy before restoring service.
 
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
-python3 "$inventory" --inventory "$live_inventory" backup --out "$new_backup"
-python3 "$inventory" --inventory "$candidate_restore" check-recovery \
+python3 "$inventory" --inventory "$live_inventory" --deployment "$deployment_id" backup --out "$new_backup"
+python3 "$inventory" --inventory "$candidate_restore" --deployment "$deployment_id" check-recovery \
   --reference "$independently_retained_inventory"
 ```
 
-The check requires every certificate record, recorded withdrawal and key
-retirement from the reference to survive unchanged. The signer time floor
+The check requires both inventories to use the approved deployment ID and
+every certificate record, recorded withdrawal and key retirement from the
+reference to survive unchanged. The signer time floor
 must be at least as recent. It reports only inventory generations. Reconcile
 issuance and withdrawal decisions recorded since the comparison copy, then
 verify the signed publication and each receiver's acknowledgement. Preserve
