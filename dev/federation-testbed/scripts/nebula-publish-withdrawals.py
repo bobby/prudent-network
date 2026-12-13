@@ -13,7 +13,7 @@ import tempfile
 
 from nebula_withdrawal_io import (
     ApplyError, FINGERPRINT, MAX_FILE_BYTES, MAX_RECONCILIATION_CREDENTIALS, MAX_SIGNED_SNAPSHOT_BYTES,
-    atomic_write_bytes, exclusive, fields, inventory, strict_map, validate_transition,
+    atomic_write_bytes, exclusive, fields, inventory, strict_map, validate_transition, verified_snapshot,
 )
 
 INVENTORY = Path(__file__).with_name("nebula-issuance-inventory.py")
@@ -85,26 +85,61 @@ def inventory_roster(command):
         return None
 
 
-def take_inventory(command, withdrawal_dir):
+def take_inventory(command, withdrawal_dir, reference_inventory, reference_sha256):
     spool_raw = call((*command, "withdraw-spool", "--directory", withdrawal_dir),
                      "could not retain the Prudent withdrawal marker spool", expected=(0, 2))
     spool = fields(json.loads(spool_raw, object_pairs_hook=strict_map),
                    {"valid_markers", "invalid_markers"})
     if any(type(value) is not int or not 0 <= value < 2**32 for value in spool.values()):
         raise ApplyError("invalid withdrawal marker scan result")
-    raw = call((*command, "snapshot"), "could not read the withdrawal inventory")
+    snapshot = (*command, "snapshot")
+    if reference_inventory is None:
+        raw = call(snapshot, "could not read the withdrawal inventory")
+    else:
+        raw = call((*snapshot, "--reference", reference_inventory, "--reference-sha256", reference_sha256),
+                   "could not verify the restored issuance inventory")
     return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw, spool
+
+
+def current_publication(args):
+    try:
+        metadata = args.out.lstat()
+    except FileNotFoundError:
+        if not args.initialize and args.recover_from is None:
+            raise ApplyError(
+                "withdrawal publication is missing; initialize the deployment or supply its approved recovery publication"
+            )
+        return None
+    if args.initialize:
+        raise ApplyError("withdrawal publication already exists")
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o027:
+        raise ApplyError("unsafe existing withdrawal publication")
+    raw = call((args.prudent_meshd, "verify-nebula-withdrawals", "--snapshot", args.out,
+                "--deployment", args.deployment, "--publisher", args.publisher),
+               "previous publication could not be verified")
+    return inventory(json.loads(raw, object_pairs_hook=strict_map))
 
 
 def publish(args):
     if args.keys_dir.resolve().is_relative_to(args.out.parent.resolve()):
         raise ApplyError("publisher keys belong outside the published directory")
     with exclusive(args.out.parent, allow_group_read=True):
+        previous = current_publication(args)
+        recovery = None
+        if args.recover_from is not None:
+            if args.reference_inventory.resolve().is_relative_to(args.out.parent.resolve()):
+                raise ApplyError("reference inventory belongs outside the published directory")
+            recovery, _ = verified_snapshot(
+                args.prudent_meshd, args.recover_from, args.deployment, args.publisher,
+                expected_sha256=args.expected_sha256,
+            )
         command = inventory_command(args)
         call((*command, "check-deployment"), "inventory deployment could not be verified")
         expected = inventory_roster(command) if args.enrollment_config is not None else None
         reconciliation, incomplete = reconcile(args, expected)
-        target, raw, spool = take_inventory(command, args.withdrawal_dir)
+        target, raw, spool = take_inventory(
+            command, args.withdrawal_dir, args.reference_inventory, args.reference_inventory_sha256,
+        )
         coverage = None
         if args.enrollment_config is not None:
             current = inventory_roster(command)
@@ -112,18 +147,8 @@ def publish(args):
             new_credentials = None if unavailable else len(current - expected)
             coverage = {"roster_unavailable": unavailable, "new_credentials": new_credentials}
             incomplete = incomplete or unavailable or new_credentials != 0
-        try:
-            metadata = args.out.lstat()
-        except FileNotFoundError:
-            previous = None
-        else:
-            if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o027:
-                raise ApplyError("unsafe existing withdrawal publication")
-            previous_bytes = call((args.prudent_meshd, "verify-nebula-withdrawals", "--snapshot", args.out,
-                                   "--deployment", args.deployment, "--publisher", args.publisher),
-                                  "previous publication could not be verified")
-            previous = inventory(json.loads(previous_bytes, object_pairs_hook=strict_map))
         validate_transition(previous, target)
+        validate_transition(recovery, target)
         changed = previous != target
         if changed:
             with tempfile.TemporaryDirectory() as directory:
@@ -153,10 +178,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("inventory", "withdrawal-dir", "prudent-meshd", "publisher", "keys-dir", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--initialize", action="store_true", help="create the first publication for a new deployment")
+    mode.add_argument("--recover-from", type=Path, help="use the independently approved signed publication as a floor")
+    parser.add_argument("--expected-sha256", help="approved digest of the recovery publication")
+    parser.add_argument("--reference-inventory", type=Path, help="separately retained private issuance inventory")
+    parser.add_argument("--reference-inventory-sha256", help="approved digest of the private reference backup")
     parser.add_argument("--deployment", required=True)
     parser.add_argument("--enrollment-config", type=Path)
     parser.add_argument("--enrollment-records-dir", type=Path)
     args = parser.parse_args()
+    recovery_inputs = (
+        args.recover_from, args.expected_sha256, args.reference_inventory, args.reference_inventory_sha256,
+    )
+    if any(value is None for value in recovery_inputs) and any(value is not None for value in recovery_inputs):
+        parser.error("supply both recovery references and their approved SHA-256 digests together")
     if (args.enrollment_config is None) != (args.enrollment_records_dir is None):
         parser.error("enrollment configuration and records directory must be supplied together")
     return publish(args)

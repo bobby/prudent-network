@@ -1,0 +1,33 @@
+[Unit]
+Description=Serve the signed Prudent Nebula inventory to approved receivers
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+User=prudent-nebula-origin
+Group=prudent-nebula-origin
+EnvironmentFile=/etc/prudent-nebula-origin/origin.env
+Environment=PRUDENT_NEBULA_ORIGIN_CERT=/etc/prudent-nebula-origin/server.pem
+Environment=PRUDENT_NEBULA_ORIGIN_KEY=/etc/prudent-nebula-origin/server.key
+Environment=PRUDENT_NEBULA_ORIGIN_CLIENT_CA=/etc/prudent-nebula-origin/receiver-ca.pem
+Environment=PRUDENT_NEBULA_ORIGIN_RECEIVERS=/etc/prudent-nebula-origin/receivers.pem
+Environment=PRUDENT_NEBULA_ORIGIN_DIRECTORY=/srv/prudent-nebula-withdrawals
+Environment=XDG_DATA_HOME=/var/lib/prudent-nebula-origin
+Environment=XDG_CONFIG_HOME=/var/lib/prudent-nebula-origin
+ExecStartPre=/usr/local/bin/caddy validate --config /etc/prudent-nebula-origin/withdrawals.Caddyfile --adapter caddyfile
+ExecStart=/usr/local/bin/caddy run --config /etc/prudent-nebula-origin/withdrawals.Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=5s
+StateDirectory=prudent-nebula-origin
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/prudent-nebula-publisher -/var/lib/prudent-nebula-publisher
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

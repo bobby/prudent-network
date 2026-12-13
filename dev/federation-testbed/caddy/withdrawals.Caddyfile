@@ -1,0 +1,40 @@
+{
+	admin off
+	auto_https off
+	persist_config off
+	servers {
+		protocols h1
+		strict_sni_host on
+	}
+	log default {
+		level ERROR
+		exclude http.log.access http.log.error
+	}
+}
+
+https://{$PRUDENT_NEBULA_ORIGIN_HOST}:{$PRUDENT_NEBULA_ORIGIN_PORT} {
+	bind {$PRUDENT_NEBULA_ORIGIN_BIND}
+	tls {$PRUDENT_NEBULA_ORIGIN_CERT} {$PRUDENT_NEBULA_ORIGIN_KEY} {
+		protocols tls1.3 tls1.3
+		client_auth {
+			mode require_and_verify
+			trust_pool file {$PRUDENT_NEBULA_ORIGIN_CLIENT_CA}
+			verifier leaf {
+				file {$PRUDENT_NEBULA_ORIGIN_RECEIVERS}
+			}
+		}
+	}
+
+	@publication {
+		method GET HEAD
+		path /withdrawals.cose
+	}
+	handle @publication {
+		root * {$PRUDENT_NEBULA_ORIGIN_DIRECTORY}
+		header Cache-Control "no-store"
+		file_server
+	}
+	handle {
+		respond 404
+	}
+}
