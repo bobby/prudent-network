@@ -1,8 +1,8 @@
 name: Conformance
 
 # ADR-0090/0091/0093: independent COSE, transparency and classical-format witnesses.
-# This covers envelopes, commitments, C2SP checkpoints and classical keyfiles. Full Go credential authorization and
-# every-vector parity remain the #74 / v1-freeze gate; do not claim them here.
+# The workflow verifies the current fixture corpora. See the Go conformance README
+# for remaining protocol coverage and the #74 v1-freeze gate.
 on:
   push:
     branches: [main]
@@ -55,6 +55,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  GOTOOLCHAIN: local
 
 jobs:
   cose-profile:
@@ -71,7 +72,7 @@ jobs:
           go-version-file: crates/reference-impl-go/go.mod
           cache: false
       - name: Rust verifies reciprocal fixtures and strict profile
-        run: cargo test -p prudent-core --all-features --test cose_standard_profile
+        run: cargo test --locked -p prudent-core --all-features --test cose_standard_profile
       - name: Verify the full Rust conformance crate and independent primitive witnesses
         run: cargo test --locked -p prudent-conformance
       - name: Verify Rust CBOR limits and Site root transition claims
@@ -81,11 +82,11 @@ jobs:
       - name: Verify the mobile Nebula host authorization witness
         run: cargo test --locked -p prudent-mobile --test native_enrollment
       - name: Rust verifies content commitments and detached bundle corpus
-        run: cargo test -p prudent-core --all-features --test transparency_commitment
+        run: cargo test --locked -p prudent-core --all-features --test transparency_commitment
       - name: Production checkpoint profile and logged status mutations
-        run: cargo test -p prudent-admission --test checkpoint_standard_profile --test content_transparency
+        run: cargo test --locked -p prudent-admission --test checkpoint_standard_profile --test content_transparency
       - name: Production keyfiles accept independent Go PKCS8 witnesses
-        run: cargo test -p prudent-core identity::keyfile
+        run: cargo test --locked -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
         working-directory: dev/format-oracle
         run: |
@@ -108,7 +109,7 @@ jobs:
           done
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "3.4"
+          ruby-version: "3.4.13"
           bundler-cache: true
           working-directory: dev/cddl-oracle
       - name: Independent CDDL oracle checks empty, nonempty and bounded paths
@@ -135,23 +136,23 @@ jobs:
           done
       - name: Reciprocal Nebula withdrawal witnesses and independent CDDL
         run: |
-          cargo test -p prudent-core --test nebula_withdrawal_vectors
+          cargo test --locked -p prudent-core --test nebula_withdrawal_vectors
           python3 dev/check-nebula-withdrawals-cddl.py
       - name: Production carriers validate Group evidence and locked shapes
-        run: cargo test -p prudent-mesh --all-features --test admission_carrier_vectors --test federation_carriers
+        run: cargo test --locked -p prudent-mesh --all-features --test admission_carrier_vectors --test federation_carriers
       - name: Admission codec and verifier under madsim cfg
         env:
           RUSTFLAGS: "--cfg madsim"
         run: |
-          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --test admission_carrier_vectors --test federation_carriers
-          cargo test -p prudent-mesh --release --features admission-trust,admission-bootstrap --lib trust::vc_present
+          cargo test --locked -p prudent-mesh --release --features admission-trust,admission-bootstrap --test admission_carrier_vectors --test federation_carriers
+          cargo test --locked -p prudent-mesh --release --features admission-trust,admission-bootstrap --lib trust::vc_present
       - name: Admission carrier regeneration is deterministic
         run: |
-          cargo run -p prudent-mesh --all-features --example gen-admission-carrier-vectors
-          cargo run -p prudent-mesh --example gen-bootstrap-vectors
+          cargo run --locked -p prudent-mesh --all-features --example gen-admission-carrier-vectors
+          cargo run --locked -p prudent-mesh --example gen-bootstrap-vectors
       - name: Actual protected-store values and independent local CDDL
         run: |
-          cargo run -p prudent-admission --features durable-status --example gen-status-history-vectors
+          cargo run --locked -p prudent-admission --features durable-status --example gen-status-history-vectors
           python3 dev/check-status-history-cddl.py
       - name: Independent CDDL validates explicit status-reference identity
         run: python3 dev/check-status-reference-cddl.py
@@ -161,39 +162,41 @@ jobs:
         run: python3 dev/check-reaffirmation-cddl.py
       - name: Regenerate signed status-bucket and credential witnesses
         run: |
-          cargo run -p prudent-core --example gen-status-vectors
-          cargo run -p prudent-core --example gen-credential-vectors
-          cargo run -p prudent-core --example gen-reaffirmation-vectors
+          cargo run --locked -p prudent-core --example gen-status-vectors
+          cargo run --locked -p prudent-core --example gen-credential-vectors
+          cargo run --locked -p prudent-core --example gen-reaffirmation-vectors
       - name: Regenerate bounded TLS-key delegation witnesses and check independent CDDL
         run: |
-          cargo run -p prudent-core --example gen-tls-delegation-vectors
+          cargo run --locked -p prudent-core --example gen-tls-delegation-vectors
           python3 dev/check-tls-delegation-cddl.py
       - name: Standard ML-DSA TLS runtime and deterministic DER witnesses
         run: |
-          cargo test -p prudent-mesh --test tls_certificate_vectors --test tls_authentication
-          cargo run -p prudent-mesh --example gen-tls-cert-vectors
+          cargo test --locked -p prudent-mesh --test tls_certificate_vectors --test tls_authentication
+          cargo run --locked -p prudent-mesh --example gen-tls-cert-vectors
       - name: Live Go and Rust mutual TLS profile
         run: |
           cargo build --locked -p prudent-mesh --example check-go-tls-peer
           PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
             go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
       - name: Rust transparency fixture regeneration is deterministic
-        run: cargo run -p prudent-core --example gen-transparency-vectors
+        run: cargo run --locked -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic
         working-directory: crates/reference-impl-go
-        run: go run ./cmd/transparency-fixtures
+        run: go run -mod=readonly ./cmd/transparency-fixtures
       - name: Rust fixture regeneration is deterministic
-        run: cargo run -p prudent-core --example gen-cose-witness
+        run: cargo run --locked -p prudent-core --example gen-cose-witness
       - name: Go fixture regeneration is deterministic
         working-directory: crates/reference-impl-go
-        run: go run ./cmd/cose-fixtures
+        run: go run -mod=readonly ./cmd/cose-fixtures
       - name: Classical format witness regeneration is deterministic
         run: |
-          cargo run -p prudent-admission --example gen-checkpoint-witness
-          cargo run -p prudent-core --example gen-keyfile-witness
+          cargo run --locked -p prudent-admission --example gen-checkpoint-witness
+          cargo run --locked -p prudent-core --example gen-keyfile-witness
           go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
-      - name: Locked vector bytes and file set are unchanged
+      - name: Locked dependencies and fixture corpus are unchanged
         run: |
-          git diff --exit-code -- spec/vectors
+          git diff --exit-code -- Cargo.lock crates/reference-impl-go/go.mod crates/reference-impl-go/go.sum \
+            dev/format-oracle/go.mod dev/format-oracle/go.sum dev/rekor-oracle/go.mod dev/rekor-oracle/go.sum \
+            dev/cddl-oracle/Gemfile.lock spec/vectors
           python3 -c 'import subprocess; extra = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "--", "spec/vectors"]); assert not extra, "Untracked vector files: " + extra.decode()'
