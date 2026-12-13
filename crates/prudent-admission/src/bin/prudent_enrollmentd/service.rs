@@ -1,6 +1,7 @@
 //! The Unix Site enrollment service and witnessed offer command.
 
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     future::IntoFuture,
     io::{self, Read, Write},
@@ -22,10 +23,11 @@ use futures_util::StreamExt as _;
 use prudent_admission::{
     issuer::oid4vci::{
         http::{wallet_routes, CredentialMaterial, RequestMaterial, TokenMaterial},
-        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuer,
-        OID4VCIIssuerBuilder,
+        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
+        OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
     transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
+    verifier::{admission_snapshot::build_file_status_provider, StatusHistory, StatusHistoryId},
 };
 use prudent_core::{
     capability::ScopeSet,
@@ -91,6 +93,9 @@ struct Config {
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
+    status_snapshot: PathBuf,
+    status_history: PathBuf,
+    status_history_id: String,
     log_submit_url: String,
     log_tls_root_der: PathBuf,
     log_origin: String,
@@ -195,8 +200,12 @@ impl OfferPolicy {
         let reference =
             StatusListRef::new(&self.status_url, self.status_bucket, request.status_index)
                 .map_err(|_| invalid)?;
-        let now = self.clock.checked_now_ms().map_err(|_| unavailable)?;
+        let time = DecisionTime::new(self.clock.clone());
+        let now = time.started_at().map_err(|_| unavailable)?;
         let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
+        self.issuer
+            .check_offer_status(&reference, &time)
+            .map_err(offer_status)?;
         let code = entropy().map_err(|_| unavailable)?;
         reserve_slot(&self.slot_directory, request.status_index).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -214,9 +223,16 @@ impl OfferPolicy {
                 now,
                 expires,
                 pin.as_ref().cloned(),
-                DecisionTime::new(self.clock.clone()),
+                time,
             )
-            .map_err(|_| unavailable)
+            .map_err(offer_status)
+    }
+}
+
+fn offer_status(error: OID4VCIError) -> StatusCode {
+    match error {
+        OID4VCIError::StatusSlotRevoked | OID4VCIError::StatusBucketFrozen => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -301,6 +317,19 @@ async fn serve(config: Config) -> Result<(), Failure> {
         config.status_bucket,
     )?;
     require_directory(&config.site_keys, 0o077)?;
+    let site_keys = load_keyset(&config.site_keys)?;
+    let mut history_id = [0; 32];
+    hex::decode_to_slice(&config.status_history_id, &mut history_id)
+        .map_err(|_| "invalid enrollment status history identifier")?;
+    if !config.status_snapshot.is_absolute() {
+        return Err("configure an absolute enrollment status snapshot path".into());
+    }
+    let history = StatusHistory::open_existing(
+        &config.status_history,
+        StatusHistoryId::new(history_id)?,
+        HashMap::from([(issuer.clone(), site_keys.ed25519.verifying_key())]),
+    )?;
+    let status_provider = build_file_status_provider(&config.status_snapshot, history)?;
     let pins = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
     let tls_root =
         reqwest::Certificate::from_der(&read_bounded(&config.log_tls_root_der, MAX_CONFIG_BYTES)?)?;
@@ -313,12 +342,13 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let issuer = Arc::new(
         OID4VCIIssuerBuilder::new(
             issuer,
-            load_keyset(&config.site_keys)?,
+            site_keys,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
             Arc::new(submitter),
         )
         .credential_issuer(https_url(&config.issuer_url)?)?
+        .status_provider(status_provider)
         .build(),
     );
     let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));

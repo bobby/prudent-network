@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Write as _,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -10,17 +11,24 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
     issuer::oid4vci::{
         wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
         PRE_AUTHORIZED_CODE_GRANT,
     },
     transparency::{verify_signed_checkpoint, PinnedContentLog},
+    verifier::{
+        admission_snapshot::{AdmissionSnapshot, SnapshotBucket, ADMISSION_SNAPSHOT_VERSION},
+        StatusHistory, StatusHistoryId,
+    },
 };
 use prudent_core::{
-    codec::CosePurpose,
+    clock::{Clock, SystemClock},
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{DidUri, MemberVC},
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
+    status_list::StatusListBucket,
     transparency::LoggedEnvelope44,
 };
 use reqwest::StatusCode;
@@ -31,6 +39,7 @@ use tokio::{
     net::TcpListener,
 };
 
+const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
 const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
 
@@ -93,6 +102,46 @@ fn unix_client(path: &Path) -> reqwest::Client {
         .expect("Unix client")
 }
 
+fn publish_status(
+    path: &Path,
+    issuer: &DidUri,
+    key: &ed25519_dalek::SigningKey,
+    generation: u64,
+    bits: u8,
+    frozen: bool,
+) {
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&[bits]).expect("fixture status byte");
+    let issued_at = SystemClock.now_ms();
+    let bucket = StatusListBucket {
+        bucket: 0,
+        bucket_url: STATUS_URL.into(),
+        issuer_did: issuer.clone(),
+        size: 8,
+        frozen,
+        issued_at,
+        valid_until: issued_at + 600_000,
+        generation,
+        bitstring: compressed.finish().expect("compressed status"),
+    };
+    let envelope = Ed25519Envelope::sign(bucket.encode_payload(), CosePurpose::StatusBucket, key)
+        .expect("signed status")
+        .encode()
+        .expect("encoded status");
+    let snapshot = AdmissionSnapshot {
+        version: ADMISSION_SNAPSHOT_VERSION,
+        log_id: [0x31; 32],
+        captured_at_ms: issued_at,
+        buckets: vec![SnapshotBucket {
+            url: STATUS_URL.into(),
+            envelope_bytes: envelope,
+        }],
+    };
+    let temporary = path.with_extension("next");
+    fs::write(&temporary, snapshot.encode()).expect("new fixture publication");
+    fs::rename(temporary, path).expect("publish fixture status atomically");
+}
+
 #[tokio::test]
 async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -106,6 +155,19 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let (issuer_public, issuer_keys) = derive_keyset_from_seed([0xdb; 32]);
     let issuer_public = KeySetBytes::from(&issuer_public);
     write_keyset(&root.join("keys"), &issuer_keys).expect("save synthetic Site keys");
+    let status_path = root.join("status.cbor");
+    let history_id = StatusHistoryId::new([0xd1; 32]).expect("status history ID");
+    StatusHistory::initialize(&root.join("status.sqlite"), history_id)
+        .expect("initialize protected status history");
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        1,
+        0b0010_0000,
+        false,
+    );
+    let initial_snapshot = fs::read(&status_path).expect("original publication");
     let (_, device_keys) = derive_keyset_from_seed([0xdc; 32]);
     let enrollment = DeviceEnrollment::new(&did, &device_keys);
     let thumbprint = enrollment.thumbprint().expect("device thumbprint");
@@ -134,63 +196,82 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let key = signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
     let pin = PinnedContentLog::new(ORIGIN.into(), key.clone()).expect("log pin");
     let log_id = pin.id();
+    let log_status = status_path.clone();
+    let displaced_status = root.join("displaced-status.cbor");
+    let log_displaced_status = displaced_status.clone();
     let log_task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("log connection");
-        let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
-        let mut headers = Vec::new();
-        while !headers.ends_with(b"\r\n\r\n") {
-            assert!(headers.len() < 8192);
-            headers.push(stream.read_u8().await.expect("HTTP headers"));
-        }
-        let headers = str::from_utf8(&headers).expect("header text");
-        assert!(headers.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
-        let length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .expect("length header")
-            .parse::<usize>()
-            .expect("length");
-        assert!(length < 4096);
-        let mut request = vec![0; length];
-        stream.read_exact(&mut request).await.expect("log request");
-        let payload: Value = serde_json::from_slice(&request).expect("public log request");
-        let anchor = &payload["hashedRekordRequestV002"];
-        assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
-        let canonical_entry = json!({
-            "apiVersion": "0.0.2",
-            "kind": "hashedrekord",
-            "spec": {"hashedRekordV002": {
-                "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
-                "signature": anchor["signature"],
-            }},
-        });
-        let mut leaf = Sha256::new();
-        leaf.update([0]);
-        leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
-        let leaf = leaf.finalize();
-        let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
-        let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
         let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
-        note.add_sigs(&[&signer]).expect("signed checkpoint");
-        let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
-        let body = serde_json::to_vec(&json!({
+        let mut previous_request = None;
+        let mut checked_note = None;
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().await.expect("log connection");
+            let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 8192);
+                headers.push(stream.read_u8().await.expect("HTTP headers"));
+            }
+            let headers = str::from_utf8(&headers).expect("header text");
+            assert!(headers.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("length header")
+                .parse::<usize>()
+                .expect("length");
+            assert!(length < 4096);
+            let mut request = vec![0; length];
+            stream.read_exact(&mut request).await.expect("log request");
+            if let Some(previous) = &previous_request {
+                assert_eq!(
+                    previous, &request,
+                    "retry must log the same credential commitment"
+                );
+            }
+            let payload: Value = serde_json::from_slice(&request).expect("public log request");
+            previous_request = Some(request);
+            let anchor = &payload["hashedRekordRequestV002"];
+            assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
+            let canonical_entry = json!({
+                "apiVersion": "0.0.2",
+                "kind": "hashedrekord",
+                "spec": {"hashedRekordV002": {
+                    "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
+                    "signature": anchor["signature"],
+                }},
+            });
+            let mut leaf = Sha256::new();
+            leaf.update([0]);
+            leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
+            let leaf = leaf.finalize();
+            let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
+            let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
+            note.add_sigs(&[&signer]).expect("signed checkpoint");
+            let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
+            let body = serde_json::to_vec(&json!({
             "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
             "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
             "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
         })).expect("log response JSON");
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+            if attempt == 0 {
+                fs::rename(&log_status, &log_displaced_status)
+                    .expect("isolate status during logging");
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .await
-            .expect("response headers");
-        stream.write_all(&body).await.expect("log response");
-        stream.shutdown().await.expect("close log response");
-        note
+                .await
+                .expect("response headers");
+            stream.write_all(&body).await.expect("log response");
+            stream.shutdown().await.expect("close log response");
+            checked_note = Some(note);
+        }
+        checked_note.expect("logged checkpoint")
     });
     fs::write(
         root.join("config.toml"),
@@ -207,12 +288,16 @@ member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
 status_capacity = 8
+status_snapshot = "{root}/status.cbor"
+status_history = "{root}/status.sqlite"
+status_history_id = "{history_id}"
 log_submit_url = "https://{address}/api/v2/log/entries"
 log_tls_root_der = "{root}/log.der"
 log_origin = "{ORIGIN}"
 log_verifier_key = "{key}"
 "#,
-            root = root.display()
+            root = root.display(),
+            history_id = hex::encode(history_id.as_bytes())
         ),
     )
     .expect("issuer configuration");
@@ -251,6 +336,15 @@ log_verifier_key = "{key}"
     let rejected = run_offer(root, &device_hex, 8, "out-of-range.json");
     assert!(!rejected.status.success());
     assert!(!root.join("private/out-of-range.json").exists());
+    let revoked_offer = run_offer(root, &device_hex, 2, "revoked.json");
+    assert!(!revoked_offer.status.success());
+    assert!(String::from_utf8_lossy(&revoked_offer.stderr).contains("HTTP 409"));
+    fs::rename(&status_path, &displaced_status).expect("isolate status before offer");
+    let missing_offer = run_offer(root, &device_hex, 3, "missing-status.json");
+    assert!(!missing_offer.status.success());
+    assert!(String::from_utf8_lossy(&missing_offer.stderr).contains("HTTP 503"));
+    assert!(!root.join("private/missing-status.json").exists());
+    fs::rename(&displaced_status, &status_path).expect("restore current status");
     let output = run_offer(root, &device_hex, 3, "offer.json");
     assert!(
         output.status.success(),
@@ -274,6 +368,12 @@ log_verifier_key = "{key}"
                 "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={code}&tx_code=174091"
             ))
     };
+    fs::rename(&status_path, &displaced_status).expect("isolate status before token exchange");
+    assert_eq!(
+        token_response().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::rename(&displaced_status, &status_path).expect("restore status for same offer");
     let result = token_response().send().await.expect("token response");
     assert_eq!(result.status(), StatusCode::OK);
     let token: TokenResponse =
@@ -285,11 +385,22 @@ log_verifier_key = "{key}"
     let proof = enrollment
         .credential_request(&token.c_nonce)
         .expect("device proof");
-    let result = wallet
-        .post("http://localhost/credential")
-        .bearer_auth(&token.access_token)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&proof).unwrap())
+    let credential_response = || {
+        wallet
+            .post("http://localhost/credential")
+            .bearer_auth(&token.access_token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&proof).unwrap())
+    };
+    let withheld = credential_response()
+        .send()
+        .await
+        .expect("withheld response");
+    assert_eq!(withheld.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = serde_json::from_slice(&withheld.bytes().await.unwrap()).unwrap();
+    assert_eq!(error, json!({"error": "temporarily_unavailable"}));
+    fs::rename(&displaced_status, &status_path).expect("restore status for same proof");
+    let result = credential_response()
         .send()
         .await
         .expect("credential response");
@@ -329,9 +440,30 @@ log_verifier_key = "{key}"
     drop(service);
     fs::remove_file(wallet_path).expect("clear stopped fixture socket");
     fs::remove_file(admin_path).expect("clear stopped fixture socket");
-    let _restarted = start(root).await;
+    let restarted = start(root).await;
     let duplicate = run_offer(root, &device_hex, 3, "duplicate.json");
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate.json").exists());
+
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        2,
+        0b0010_0000,
+        true,
+    );
+    let frozen = run_offer(root, &device_hex, 4, "frozen.json");
+    assert!(!frozen.status.success());
+    assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
+
+    drop(restarted);
+    fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
+    fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
+    fs::write(&status_path, initial_snapshot).expect("put older signed status back");
+    let _restored = start(root).await;
+    let rollback = run_offer(root, &device_hex, 4, "roll-back.json");
+    assert!(!rollback.status.success());
+    assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));
 }
