@@ -190,9 +190,13 @@ python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
 
 The opt-in integration test uses OpenSSL to create throwaway TLS credentials
 and starts a mutual TLS publisher in isolated network namespaces. Both Linux
-receivers fetch the same signed publication. The test exercises failed fetches,
-delayed delivery, reload acknowledgements, actual denial after restart and
-retained-client traffic at both receivers. A deterministic lab issuer signs
+receivers fetch the same signed publication. The probe disconnects one
+receiver's dedicated publisher link before the issuer withdraws the member.
+The isolated receiver's pull fails while its prior acknowledgement and
+application access still hold. After the link returns, the probe measures
+time to acknowledgement and actual denial on the established connection.
+It also checks fresh-access denial, an unaffected member, and denial after
+receiver restart. A deterministic lab issuer signs
 two Prudent membership credentials and status updates. The production verifier,
 poller and Nebula agent generate the manifests used to issue both overlapping
 certificates, then produce the removal marker from the signed revocation. The

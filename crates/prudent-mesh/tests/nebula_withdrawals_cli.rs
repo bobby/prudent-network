@@ -143,6 +143,20 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
                 .as_u64()
                 .unwrap()
     );
+    let partitioned = &receivers["5"];
+    assert_eq!(partitioned["publisher_fetch_during_partition"], "failed");
+    assert_eq!(partitioned["last_acknowledged_during_partition"], 2);
+    assert_eq!(
+        partitioned["established_and_new_access_during_partition"],
+        "allowed"
+    );
+    assert!(
+        partitioned["reconnect_to_established_denial_ms"]
+            .as_u64()
+            .unwrap()
+            >= partitioned["reconnect_to_ack_ms"].as_u64().unwrap()
+    );
+    assert_eq!(partitioned["new_access_after_reconnect"], "denied");
     let expiry = report["expiry_with_publisher_offline"].as_object().unwrap();
     assert_eq!(expiry.len(), 2);
     for name in ["1", "5"] {
