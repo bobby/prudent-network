@@ -62,36 +62,33 @@ and CA material. Use the manual flow and the approved local endpoints.
 · [Pinned certificate exchange](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L99-L143)
 · [Pinned key match check](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L259-L268)
 
-Prudent separately requires the witnessed device's member keys to authorize
-that exact Nebula public key for the approved deployment. The current
-authorization command below is a desktop/server CLI. The pinned Mobile
-Nebula flow only supplies the Nebula key and certificate exchange. Before
-counting a phone as enrolled, demonstrate a same-device Prudent signer that
-keeps the member keys on that phone. Send the signed enrollment evidence and host authorization to the issuer
-through the approved private channel. Keep a phone with an unproven
-signer in the plain-LAN control and mark its Nebula enrollment incomplete.
-A router's own enrollment covers its network path. Every endpoint behind it
-still needs its own witnessed identity and correspondent verification.
-[Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
+Build and provision the enrollment app for the approved Site and deployment.
+Use the Site-signed Android package or the Site-provisioned iPhone build.
+Check the deployment ID displayed on the phone before creating or opening its
+Prudent identity. Keep both private key sets on the phone.
+[Android build and witness workflow](../crates/prudent-mobile/platform/android/witness-app/README.md)
+· [iOS build and witness workflow](../crates/prudent-mobile/platform/ios/witness-app/README.md)
+
+Start the [Site enrollment service](site-enrollment-service.md). Have the witness
+compare the full device thumbprint before creating the one-time offer. On that
+phone, redeem the offer and verify the credential using the approved Site
+sources. Import the public PEM from the still-open Mobile Nebula setup into
+the enrollment app. Export the verified member credential and signed host
+authorization and send them to the issuer over the approved private channel.
+The issuer uses the witnessed thumbprint, deployment ID and those artifacts
+for the projection and issuance procedure below.
+
+On each phone platform, record the installed app and embedded Nebula versions.
+Verify certificate import and delivery after restarting the enrolled phone.
+With synthetic data, repeat the procedure with a replacement key and certificate,
+then measure denial for the retired device at every reachable ingress while
+its certificate remains valid. Record the phone as qualified after observing
+both delivery and effective denial. Keep a phone awaiting qualification in the
+plain-LAN control. A router's enrollment covers its network path. Each endpoint
+behind it completes its own witnessed identity and correspondent verification.
+[Field acceptance](pilot-field-acceptance.md)
 · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
-· [Mobile signer delivery #263](https://github.com/bobby/prudent-network/issues/263)
-
-On each phone platform, record the installed app and embedded Nebula
-versions, witness and sign one synthetic enrollment, and verify the
-certificate import and reconnect after restart. Repeat with a replacement
-key and certificate, then measure effective denial for the retired device
-at every reachable ingress while its certificate remains valid. Approve
-the phone setup only after actual delivery and denial are observed. The
-Linux rehearsal exercised the pinned mobile backend's key generation and
-certificate match against a synthetic Nebula 1.12.0 certificate. The phone
-app, VPN integration and same-device Prudent authorization still require
-verification.
-[Pinned mobile backend](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/nebula/mobileNebula.go#L486-L521)
-· [Field acceptance](pilot-field-acceptance.md)
-
-For witnessed mobile issuance, start the
-[Site enrollment service](site-enrollment-service.md) and create the one-time
-offer only after the witness compares the full device thumbprint.
+· [Mobile acceptance #263](https://github.com/bobby/prudent-network/issues/263)
 
 ## Exercise issuance and publication
 
@@ -102,6 +99,10 @@ Witness the device and record its full thumbprint independently of the
 presentation. For HTTPS sources, the command verifies current refresh
 results. For an operator-managed file source, prepare the current signed
 status and checkpoint publications before executing it.
+
+For a desktop client, create the host authorization on the enrolled device
+using the following commands. For a phone, use the authorization exported
+from its enrollment app.
 
 ```sh
 nebula-cert keygen -out-key "$device_nebula_key" -out-pub "$device_nebula_public_key"
