@@ -88,6 +88,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 kind = "normal"
 target = "cfg(hax)"
 
+[[allowances]]
+id = "RUSTSEC-2026-0374"
+advisory_sha256 = "4817464e71fb0162eed7b2f931c4bcb813b8772c25c97bc2f63b4e0bd65d7766"
+package = "basic-toml"
+version = "0.1.10"
+checksum = "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a"
+features = []
+reason = "The binding generator builds Askama templates using a compile-time procedural macro. basic-toml is only reached through that macro and is absent from the mobile library graph with the generator feature disabled. The exact dependency and parent scope expire with the other maintenance dispositions."
+proc_macro = false
+parents_proc_macro = true
+[[allowances.parents]]
+package = "askama_derive"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+kind = "normal"
+target = ""
+
 [[guards]]
 package = "madsim"
 version = "0.2.34"
