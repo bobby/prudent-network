@@ -78,8 +78,8 @@ jobs:
         run: cargo test --locked -p prudent-mobile --test native_enrollment
       - name: Rust verifies content commitments and detached bundle corpus
         run: cargo test -p prudent-core --all-features --test transparency_commitment
-      - name: Production checkpoint pinning and strict C2SP profile
-        run: cargo test -p prudent-admission --test checkpoint_standard_profile
+      - name: Production checkpoint profile and logged status mutations
+        run: cargo test -p prudent-admission --test checkpoint_standard_profile --test content_transparency
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
@@ -163,6 +163,11 @@ jobs:
         run: |
           cargo test -p prudent-mesh --test tls_certificate_vectors --test tls_authentication
           cargo run -p prudent-mesh --example gen-tls-cert-vectors
+      - name: Live Go and Rust mutual TLS profile
+        run: |
+          cargo build --locked -p prudent-mesh --example check-go-tls-peer
+          PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
+            go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic

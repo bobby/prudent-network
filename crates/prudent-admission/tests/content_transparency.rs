@@ -197,7 +197,10 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
         site.site.as_str().as_bytes(),
     )
     .expect("context");
-    let log = MemoryContentLog::new(LogId([0x42; 32]));
+    let origin = "rekor.example/status-mutation";
+    let (signer, verifier_key) = note_key(origin);
+    let pin = PinnedContentLog::new(origin.into(), verifier_key.clone()).expect("test log pin");
+    let log = MemoryContentLog::new(pin.id());
     let now = 1_750_000_000_000;
     let mutation = StatusMutation {
         seq: 7,
@@ -219,19 +222,32 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
     let mut logged = pending.submit(&log, now / 1000).await.expect("log");
     let cp = &logged.receipt.inclusion.checkpoint;
     let cache = MemorySTHCache::new();
-    // Explicitly trusted model checkpoint, not a production signature claim.
+    let body = format!(
+        "{origin}\n{}\n{}\n",
+        cp.tree_size,
+        STANDARD.encode(cp.root_hash)
+    );
+    let mut note = signed_note::Note::new(body.as_bytes(), &[]).expect("checkpoint body");
+    note.add_sigs(&[&signer]).expect("sign checkpoint");
+    let note_bytes = note.to_bytes();
+    let checkpoint = prudent_admission::transparency::verify_signed_checkpoint(
+        &note_bytes,
+        &verifier_key,
+        Some(origin),
+        now / 1000,
+    )
+    .expect("authenticate checkpoint");
     cache
-        .advance(
-            &log.log_id(),
-            prudent_admission::transparency::SignedCheckpoint {
-                origin: "model".into(),
-                tree_size: cp.tree_size,
-                root_hash: cp.root_hash,
-                note_bytes: vec![],
-                observed_at: now / 1000,
-            },
-        )
-        .expect("model trust");
+        .advance(&log.log_id(), checkpoint)
+        .expect("retain checkpoint");
+    assert_eq!(
+        logged.encode().expect("encode"),
+        include_bytes!("../../../spec/vectors/status-mutation/logged.cbor")
+    );
+    assert_eq!(
+        note_bytes,
+        include_bytes!("../../../spec/vectors/status-mutation/checkpoint.note")
+    );
     assert_eq!(
         verify_status_mutation(&logged, &site, log.log_id(), &cache, now).expect("verify"),
         mutation

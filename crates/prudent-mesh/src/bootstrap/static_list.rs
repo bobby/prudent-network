@@ -17,9 +17,9 @@ use prudent_core::identity::PubkeyThumbprint;
 
 use super::types::{
     BootstrapError, BootstrapList, BootstrapPeer, SignedBootstrapList, MAX_ADDRESSES_PER_PEER,
-    MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN, MAX_SIGNED_BOOTSTRAP_CHAIN_LEN,
-    MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES, MAX_SIGNED_BOOTSTRAP_GROUPS,
-    MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
+    MAX_BOOTSTRAP_ADDRESS_LEN, MAX_BOOTSTRAP_LIST_BYTES, MAX_BOOTSTRAP_PEERS, MAX_COMMENT_LEN,
+    MAX_SIGNED_BOOTSTRAP_CHAIN_LEN, MAX_SIGNED_BOOTSTRAP_ENVELOPE_BYTES,
+    MAX_SIGNED_BOOTSTRAP_GROUPS, MAX_SIGNED_BOOTSTRAP_LIST_BYTES,
 };
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::MAX_PRESENTED_CREDENTIAL_BYTES;
@@ -279,6 +279,12 @@ fn decode_inner(bytes: &[u8]) -> Result<BootstrapList, BootstrapError> {
         _ => return Err(BootstrapError::Decode("expected top-level map".into())),
     };
 
+    if map.len() != 5 {
+        return Err(BootstrapError::Decode(
+            "bootstrap list requires exactly five fields".into(),
+        ));
+    }
+
     let version: u64 = extract_u64(&map, "v")?;
     let version: u8 = version
         .try_into()
@@ -340,6 +346,13 @@ fn decode_peer(cbor: &CBOR) -> Result<BootstrapPeer, BootstrapError> {
         _ => return Err(BootstrapError::Decode("peer must be map".into())),
     };
 
+    let has_comment = map.get::<&str, CBOR>("comment").is_some();
+    if map.len() != 2 + usize::from(has_comment) {
+        return Err(BootstrapError::Decode(
+            "unexpected bootstrap peer fields".into(),
+        ));
+    }
+
     let thumbprint = extract_bytes_exact(map, "thumbprint", 32)?;
     let thumbprint = PubkeyThumbprint(thumbprint.try_into().expect("length checked"));
 
@@ -349,14 +362,13 @@ fn decode_peer(cbor: &CBOR) -> Result<BootstrapPeer, BootstrapError> {
     let addresses = decode_addresses(&addresses_cbor)?;
 
     let comment = if let Some(cbor) = map.get::<&str, CBOR>("comment") {
-        let s: String = cbor
-            .clone()
-            .try_into()
-            .map_err(|e| BootstrapError::Decode(format!("comment: {e}")))?;
-        if s.len() > MAX_COMMENT_LEN {
-            return Err(BootstrapError::CommentTooLong(s.len()));
+        let CBORCase::Text(text) = cbor.as_case() else {
+            return Err(BootstrapError::Decode("comment must be text".into()));
+        };
+        if text.len() > MAX_COMMENT_LEN {
+            return Err(BootstrapError::CommentTooLong(text.len()));
         }
-        Some(s)
+        Some(text.clone())
     } else {
         None
     };
@@ -379,12 +391,16 @@ fn decode_addresses(cbor: &CBOR) -> Result<Vec<SocketAddr>, BootstrapError> {
 
     let mut addrs = Vec::with_capacity(arr.len());
     for item in arr {
-        let s: String = item
-            .clone()
-            .try_into()
-            .map_err(|e| BootstrapError::Decode(format!("address string: {e}")))?;
-        let addr = SocketAddr::from_str(&s)
-            .map_err(|e| BootstrapError::Decode(format!("invalid address '{s}': {e}")))?;
+        let CBORCase::Text(text) = item.as_case() else {
+            return Err(BootstrapError::Decode("address must be text".into()));
+        };
+        if text.len() > MAX_BOOTSTRAP_ADDRESS_LEN {
+            return Err(BootstrapError::Decode(
+                "socket address exceeds byte cap".into(),
+            ));
+        }
+        let addr = SocketAddr::from_str(text)
+            .map_err(|e| BootstrapError::Decode(format!("invalid address '{text}': {e}")))?;
         addrs.push(addr);
     }
     Ok(addrs)
@@ -510,6 +526,23 @@ mod tests {
             matches!(err, BootstrapError::CommentTooLong(_)),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn decode_rejects_unknown_fields_and_empty_comment() {
+        let mut list = fixture_list();
+        let mut map = list_to_map(&list);
+        map.insert("unexpected", true);
+        assert!(BootstrapList::decode(&CBOR::from(map).to_cbor_data()).is_err());
+
+        let mut peer = peer_to_map(&list.peers[0]);
+        peer.insert("unexpected", true);
+        let mut map = list_to_map(&list);
+        map.insert("peers", vec![peer]);
+        assert!(BootstrapList::decode(&CBOR::from(map).to_cbor_data()).is_err());
+
+        list.peers[0].comment = Some(String::new());
+        assert!(BootstrapList::decode(&list.encode()).is_err());
     }
 
     #[test]
