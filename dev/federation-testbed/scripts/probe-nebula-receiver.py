@@ -1250,6 +1250,7 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
         write_config(directory, index, indices, False)
 
     initial = fixture / "publications/initial.cose"
+    rotation = fixture / "publications/rotation.cose"
     withdrawn = fixture / "publications/withdrawals.cose"
     digest = sha256(initial.read_bytes()).hexdigest()
     authority = ("--deployment", "21" * 32, "--publisher", fixture / "publisher.cbor",
@@ -1305,15 +1306,30 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
                         f"enrolled endpoint {index} could not establish a session at receiver {receiver}")
                 sessions[receiver, index] = session
 
+        def require_denied(receiver, index):
+            eventually(lambda: ping(sessions[receiver, index]) == "denied",
+                       f"receiver {receiver} continued a withdrawn session for {index}", seconds=18)
+            with ExitStack() as fresh:
+                client = open_client(fresh, nodes[index], receiver)
+                require(read_line(client) == "denied",
+                        f"receiver {receiver} accepted a new withdrawn connection for {index}")
+
+        retired, retained = enrolled
         for receiver in receivers:
-            apply(receiver, withdrawn, 3)
-            for index in enrolled:
-                eventually(lambda: ping(sessions[receiver, index]) == "denied",
-                           f"receiver {receiver} continued a withdrawn session for {index}", seconds=18)
-                with ExitStack() as fresh:
-                    client = open_client(fresh, nodes[index], receiver)
-                    require(read_line(client) == "denied",
-                            f"receiver {receiver} accepted a new withdrawn connection for {index}")
+            apply(receiver, rotation, 3)
+            require_denied(receiver, retired)
+            require(ping(sessions[receiver, retained]) == "echo" and echo_once(nodes[retained], receiver),
+                    f"receiver {receiver} denied the replacement key during rotation")
+            require(echo_once(nodes[control], receiver),
+                    f"receiver {receiver} lost the unaffected control during rotation")
+
+        for receiver in receivers:
+            apply(receiver, withdrawn, 4)
+            require_denied(receiver, retained)
+            with ExitStack() as fresh:
+                client = open_client(fresh, nodes[retired], receiver)
+                require(read_line(client) == "denied",
+                        f"receiver {receiver} restored a previously retired key")
             require(echo_once(nodes[control], receiver),
                     f"receiver {receiver} lost access for the unaffected control")
     print(json.dumps({"receivers_confirmed": len(receivers),
