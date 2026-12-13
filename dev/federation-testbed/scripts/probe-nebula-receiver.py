@@ -457,11 +457,13 @@ table inet prudent_lab {{
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
     check_routed_member_outage(router, alice, bob, carol)
+    separate_group = simplex_lab.verify_group_separation(alice, bob, carol)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol)
     group_during_outage = simplex_lab.verify_group_removal(
         alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
     )
     return SimplexTrial(alice, bob, carol, smp, xftp, {
+        "separate_group": separate_group,
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,

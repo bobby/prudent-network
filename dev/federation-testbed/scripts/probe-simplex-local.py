@@ -14,7 +14,8 @@ from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
     check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
-    reject_other_contact_code, verify_contact, verify_group_removal, verify_transfer,
+    reject_other_contact_code, verify_contact, verify_group_removal, verify_group_separation,
+    verify_transfer,
 )
 
 
@@ -47,10 +48,12 @@ def conduct(directory, assets, group_check, restart_check):
         size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
         group = None
+        separate_group = None
         if group_check:
             connect_contacts(alice, carol, "Alice", "Carol")
             reject_other_contact_code(alice, "Bob", "Carol")
             verify_contact(alice, bob, "Alice", "Bob")
+            separate_group = verify_group_separation(alice, bob, carol)
             group = verify_group_removal(alice, bob, carol)
             group["other_contact_code"] = "rejected_before_group_trial"
         check_disconnected(nodes)
@@ -67,6 +70,7 @@ def conduct(directory, assets, group_check, restart_check):
         }
         if group is not None:
             report["group"] = group
+            report["separate_group"] = separate_group
         if restart_check:
             prior_code = alice.command("/code Bob")["connectionCode"]
             bob_stack.close()
