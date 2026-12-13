@@ -215,6 +215,29 @@ Reprovision using the independently trusted signed head and its original
 observation time. Trusted time, cross-Site rollout and receipt distribution
 beyond the retention window remain open.
 
+### Verify a checkpoint history restore
+
+Quiesce checkpoint writers and record the authenticated history fingerprint
+in custody independent of the database and backup. Record it again when the
+approved recovery point changes.
+
+```sh
+prudent-meshd checkpoint-history-fingerprint --config /etc/prudent/mesh.toml
+```
+
+With writers still stopped, point the approved configuration at the restored
+copy and compare against the independently recorded value before starting the
+daemon.
+
+```sh
+prudent-meshd checkpoint-history-fingerprint --config /etc/prudent/mesh.toml \
+  --expected "$CHECKPOINT_HISTORY_SHA256"
+```
+
+A mismatch exits with an error. The check covers the signed note, original
+observation time and every retained consistency link under the configured
+log pin. Checkpoint freshness is evaluated separately during operation.
+
 ## Operation and failure handling
 
 Normal startup only opens the existing store. Missing/empty/corrupt state,

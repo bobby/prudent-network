@@ -36,6 +36,15 @@ fn run(command: &str, config: &Path, note: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+fn fingerprint(config: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        .args(["checkpoint-history-fingerprint", "--config"])
+        .arg(config)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
 #[test]
 fn cli_pins_the_seed_and_commits_only_proven_growth() {
     let dir = tempfile::tempdir().unwrap();
@@ -105,7 +114,20 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!init().status.success());
-    let history = CheckpointHistory::open_existing(&store, pin).unwrap();
+    let saved = dir.path().join("saved.sqlite");
+    fs::copy(&store, &saved).unwrap();
+    let backup_config = dir.path().join("backup.toml");
+    fs::write(
+        &backup_config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace(store.to_str().unwrap(), saved.to_str().unwrap()),
+    )
+    .unwrap();
+    let seed_digest = fingerprint(&config, &[]);
+    assert!(seed_digest.status.success());
+    assert_eq!(seed_digest.stdout, fingerprint(&backup_config, &[]).stdout);
+    let history = CheckpointHistory::open_existing(&store, pin.clone()).unwrap();
     assert_eq!(history.current().unwrap().observed_at, observed_at);
     let wrong_scheme = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
         .args(["refresh-checkpoint-history", "--config"])
@@ -145,4 +167,46 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
     fs::write(&proof_path, []).unwrap();
     assert!(advance().status.success());
     assert_eq!(history.current().unwrap(), checkpoint);
+
+    let head_only = dir.path().join("head-only.sqlite");
+    CheckpointHistory::initialize(
+        &head_only,
+        &pin,
+        &checkpoint.note_bytes,
+        checkpoint.observed_at,
+    )
+    .unwrap();
+    let head_only_config = dir.path().join("head-only.toml");
+    fs::write(
+        &head_only_config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace(store.to_str().unwrap(), head_only.to_str().unwrap()),
+    )
+    .unwrap();
+
+    let mut preimage = b"prudent-checkpoint-history-fingerprint-v1\0".to_vec();
+    preimage.extend(snapshot.log_id);
+    preimage.extend(checkpoint.observed_at.to_be_bytes());
+    preimage.extend((checkpoint.note_bytes.len() as u32).to_be_bytes());
+    preimage.extend(checkpoint.note_bytes);
+    preimage.extend(1u64.to_be_bytes());
+    preimage.extend(seed);
+    preimage.extend(32u32.to_be_bytes());
+    preimage.extend(sibling);
+    let expected = hex::encode(Sha256::digest(preimage));
+
+    let current = fingerprint(&config, &["--expected", &expected]);
+    assert!(
+        current.status.success(),
+        "{}",
+        String::from_utf8_lossy(&current.stderr)
+    );
+    assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), expected);
+    let restored = fingerprint(&backup_config, &["--expected", &expected]);
+    assert!(!restored.status.success());
+    assert!(restored.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&restored.stderr).contains("independently retained fingerprint")
+    );
 }

@@ -112,6 +112,9 @@ pub enum DaemonError {
     #[error("status history differs from the independently retained fingerprint")]
     StatusHistoryFingerprintMismatch,
     #[cfg(feature = "admission-trust")]
+    #[error("checkpoint history differs from the independently retained fingerprint")]
+    CheckpointHistoryFingerprintMismatch,
+    #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
     #[cfg(feature = "admission-trust")]
