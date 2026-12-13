@@ -23,6 +23,11 @@ class ApplyError(ValueError):
     pass
 
 
+def validate_collection_id(value):
+    if not re.fullmatch(r"[0-9a-f]{64}", value or ""):
+        raise ApplyError("receipt collection ID must be 64 lowercase hex digits")
+
+
 def strict_map(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):

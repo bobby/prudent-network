@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 from nebula_withdrawal_io import (
     ApplyError, FINGERPRINT, MAX_SIGNED_SNAPSHOT_BYTES, RECEIVER_LABEL,
     atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load, publisher_identity,
-    validate_transition, verified_snapshot,
+    validate_collection_id, validate_transition, verified_snapshot,
 )
 
 VERSION = "1.12.0"
@@ -239,11 +239,21 @@ def main():
         operation.add_argument("--deployment", required=True)
     status = commands.add_parser("status")
     status.add_argument("--receipt", metavar="RECEIVER_LABEL")
+    status.add_argument("--collection-id")
     commands.add_parser("init-continuity")
     commands.add_parser("prepare-start")
     args = parser.parse_args()
     if args.operation in ("init-continuity", "prepare-start", "stage-signed") and args.continuity_dir is None:
         parser.error(f"{args.operation} requires --continuity-dir")
+    if args.operation == "status":
+        if args.receipt is not None:
+            if args.continuity_dir is None:
+                raise ApplyError("receiver receipts require independent withdrawal state")
+            if not RECEIVER_LABEL.fullmatch(args.receipt):
+                raise ApplyError("invalid receiver label")
+            validate_collection_id(args.collection_id)
+        elif args.collection_id is not None:
+            parser.error("--collection-id requires --receipt")
     state_dir = args.config_dir
     if args.continuity_dir is not None:
         state_dir = args.continuity_dir
@@ -295,11 +305,8 @@ def main():
             "withdrawn_subjects_without_records": missing,
         }
         if args.operation == "status" and args.receipt is not None:
-            if args.continuity_dir is None:
-                raise ApplyError("receiver receipts require independent withdrawal state")
-            if not RECEIVER_LABEL.fullmatch(args.receipt):
-                raise ApplyError("invalid receiver label")
             report["receiver"] = args.receipt
+            report["collection_id"] = args.collection_id
             report["inventory_sha256"] = inventory_digest(target) if target is not None else None
             report["publisher_deployment_sha256"] = source if source != "local" else None
         print(json.dumps(report))

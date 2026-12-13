@@ -41,6 +41,11 @@ The retry runs under the receiver locks and records an acknowledgement only
 after the control socket confirms reload. The sync still reports the failed
 transfer, and the retained generation changes only through a verified update.
 
+Each fleet check uses a new operator-generated collection ID. A receipt
+with an earlier ID cannot satisfy a subsequent check for the same generation.
+Receipts are gathered over an authenticated operator channel or at the
+receiver console. The collection ID associates each file with that request.
+
 The restore guarantee covers an older receiver configuration restored
 while the independent state remains current. Joint storage loss or
 rollback requires an independently authenticated copy of the latest
