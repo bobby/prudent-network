@@ -105,11 +105,10 @@ SDKROOT="$sdk_root" IPHONEOS_DEPLOYMENT_TARGET="$minimum_ios" \
 link_flags=$(awk '/^note: native-static-libs: / {sub(/^note: native-static-libs: /, ""); print; exit}' "$out/rust-link.log")
 [[ -n $link_flags ]] || { printf '%s\n' 'Rust did not report its native link libraries.' >&2; exit 1; }
 read -r -a libraries <<< "$link_flags"
-sign_simulator_app() {
-    local bundle=$1 bundle_id=$2
-    local entitlements="$out/$bundle_id.entitlements.plist"
-    # Xcode adds this for simulator targets. Each bundle gets its own
-    # default Keychain access group through its application identifier.
+write_simulator_entitlements() {
+    local entitlements=$1 bundle_id=$2
+    # The simulator reads its private Keychain identifier from the linked
+    # entitlement section. Device builds get their identity from provisioning.
     python3 - "$entitlements" "PRUDENTSIM.$bundle_id" <<'PYTHON'
 import plistlib
 import sys
@@ -117,18 +116,23 @@ import sys
 with open(sys.argv[1], "wb") as stream:
     plistlib.dump({"application-identifier": sys.argv[2]}, stream)
 PYTHON
-    /usr/bin/codesign --force --sign - --entitlements "$entitlements" "$bundle"
 }
 link_app() {
-    local output=$1
-    shift
+    local output=$1 bundle_id=$2
+    shift 2
+    local entitlements="$out/$bundle_id.entitlements.plist"
+    local simulator_link_args=()
+    if [[ $mode == simulator ]]; then
+        write_simulator_entitlements "$entitlements" "$bundle_id"
+        simulator_link_args=(-Xlinker -sectcreate -Xlinker __TEXT -Xlinker __entitlements -Xlinker "$entitlements")
+    fi
     xcrun --sdk "$sdk" swiftc -sdk "$sdk_root" -target "$swift_target" -O -swift-version 5 \
-        -I "$out/generated" -parse-as-library \
+        -I "$out/generated" -parse-as-library ${simulator_link_args[@]+"${simulator_link_args[@]}"} \
         "$out/generated/prudent_mobile.swift" "$source_dir/EnrollmentIdentityStore.swift" \
         "$@" "$CARGO_TARGET_DIR/$target/release/libprudent_mobile.a" "${libraries[@]}" \
         -o "$output"
 }
-link_app "$app/PrudentEnrollment" \
+link_app "$app/PrudentEnrollment" "$PRUDENT_IOS_BUNDLE_ID" \
     "$source_dir/witness-app/WalletProfile.swift" "$source_dir/witness-app/EnrollmentApp.swift"
 if [[ $build_only == true ]]; then
     printf '%s\n' 'Built the iPhone executable for inspection. Device installation requires an authorized signed build.' >&2
@@ -136,7 +140,7 @@ if [[ $build_only == true ]]; then
     exit 0
 fi
 if [[ $mode = simulator ]]; then
-    sign_simulator_app "$app" "$PRUDENT_IOS_BUNDLE_ID"
+    /usr/bin/codesign --force --sign - "$app"
 else
     /usr/bin/codesign --force --sign "$PRUDENT_IOS_SIGNING_IDENTITY" \
         --entitlements "$out/entitlements.plist" "$app"
@@ -150,8 +154,8 @@ if [[ $runtime_test == true ]]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string "$test_bundle_id" "$test_app/Info.plist"
     /usr/bin/plutil -replace CFBundleDisplayName -string 'Prudent Enrollment Runtime Test' "$test_app/Info.plist"
     /usr/bin/plutil -remove NSLocalNetworkUsageDescription "$test_app/Info.plist"
-    link_app "$test_app/PrudentEnrollment" "$source_dir/runtime-test/EnrollmentRuntimeTest.swift"
-    sign_simulator_app "$test_app" "$test_bundle_id"
+    link_app "$test_app/PrudentEnrollment" "$test_bundle_id" "$source_dir/runtime-test/EnrollmentRuntimeTest.swift"
+    /usr/bin/codesign --force --sign - "$test_app"
     /usr/bin/codesign --verify --strict "$test_app"
 fi
 printf '%s\n' "$app"
