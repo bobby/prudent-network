@@ -1,6 +1,6 @@
 # ADR-0085 — Trusted-community pilot scope
 
-**Status:** Proposed
+**Status:** Accepted for pilot planning
 **Date:** 2026-12-10
 **Deciders:** Project maintainer and participating Site operators
 **Related:** Milestone 1, issues #60–#81, ADR-0078, ADR-0084, ADR-0104, ADR-0141, ADR-0142, ADR-0146; L12, L15, L18, L23
@@ -14,7 +14,16 @@ conversation membership are separate decisions. Test both personal messaging
 and the existing field-network use case. Record a result for each before making
 a pilot readiness claim.
 
-## Proposed deployment
+## Scope decision
+
+The project maintainer approved the scope in #60 on 2026-12-12. Plan the
+first messaging trial around Prudent Admission, self-hosted SimpleX, and
+self-managed Nebula. Use the plain LAN as a control and native Prudent Mesh as
+a lab comparison. The separate synthetic ATAK/HaLow exercise informs the
+multicast decision. Participating Site operators still approve the actual
+deployment, versions, and operating bounds before any field trial.
+
+## Deployment plan
 
 Use two physical sites and 24 enrolled endpoints, with five iOS devices, five
 Android devices, and two Linux endpoints per site. The Linux endpoints provide
@@ -117,16 +126,16 @@ affected criterion. Freeze retained protocols only with Rust–Go byte equality
 and independent verification. A sensitive-data pilot requires independent review,
 retest, and completed field acceptance. [Delivery tracker](https://github.com/bobby/prudent-network/issues/81) · [Field acceptance](https://github.com/bobby/prudent-network/issues/78)
 
-## Proposed milestone disposition
+## Milestone disposition
 
-| Work | Proposed treatment |
+| Work | Treatment |
 | --- | --- |
 | Shared parsing, credential and trust semantics, status/log production sources, privacy, identity, bounded time, source isolation, enforcement and review (#14, #57, #61–#63, #66–#69, #72, #74–#80) | Required for the corresponding retained surfaces. Keep #59 as an identity comparison and settle it before choosing a migration. |
-| Nebula withdrawal (#71) | Required if the Nebula baseline goes to field use. Validate on the actual consumer and application traffic. |
+| Nebula withdrawal (#71) | Required on the selected Nebula pilot path. Validate on the actual consumer and application traffic. |
 | Native routing and authentication (#7, #64, #65, #70) | Keep the native implementation a reference and compare it in the lab. Make its routing and link-authentication gates pilot exit criteria only if it is selected. Endpoint application confidentiality is required on every path under #64. |
 | Hardware multicast and L2 enforcement (#30, #49, #50, #58) | Run the isolated bench comparison. Before selecting L2 for private field use, require the hardware gates, live admission feed and monotonic generation. Require the TT gate for client-behind-node unicast. |
 | Application trust and groups (#73) | Require endpoint identity, independent group membership and effective removal on the chosen app. Enable the Prudent MLS implementation gates if it is selected. Keep tree replication, additional transports and scale expansion behind measured needs. |
 
-This scope is proposed for review. Record the selected paths and approvals in
-#60 and update #81 with the exact conditional gates before making a closure
-claim. Lab evidence can narrow the options while the scope is under review.
+Record participating Site approvals and any subsequent changes to the selected
+paths in #60. Track acceptance of the selected paths in #81 and retain the
+two-Site field acceptance and independent review requirements.

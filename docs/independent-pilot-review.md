@@ -6,7 +6,7 @@ conversation privacy. The native Prudent Mesh comparison remains a separate
 candidate. The review mandate follows the approved scope in #60, including
 any conditional paths retained for that pilot. The lab uses synthetic
 identities and non-sensitive traffic.
-[Pilot proposal](../decisions/ADR-0085-trusted-community-pilot-scope.md)
+[Pilot scope](../decisions/ADR-0085-trusted-community-pilot-scope.md)
 · [Review gate #77](https://github.com/bobby/prudent-network/issues/77)
 
 ## Reviewer assignment and baseline
