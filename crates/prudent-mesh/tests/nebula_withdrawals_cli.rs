@@ -220,6 +220,10 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
                 >= receiver["decision_to_ack_ms"].as_u64().unwrap()
         );
     }
+    assert_eq!(
+        receivers["5"]["older_continuity_restore_offline"],
+        "approved_denies_restored_before_start"
+    );
     assert!(
         receivers["5"]["decision_to_ack_ms"].as_u64().unwrap()
             >= receivers["1"]["decision_to_established_denial_ms"]

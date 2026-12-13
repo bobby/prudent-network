@@ -148,6 +148,20 @@ def stage_snapshot(state_path, target, source):
                               "reload_pending": True, "source": source})
 
 
+def stage_recovery(config_dir, state_path, target, source):
+    previous, _, _, previous_source = read_state(state_path, required=True)
+    if previous is None:
+        raise ApplyError("stage an initial signed withdrawal snapshot before recovering receiver state")
+    if previous_source != source:
+        raise ApplyError("withdrawal source differs from the retained publisher and deployment")
+    validate_transition(previous, target)
+    fragment = retained_fragment(config_dir / FRAGMENT_NAME)
+    if fragment is not None and not set(fragment).issubset(target["pki"]["blocklist"]):
+        raise ApplyError("managed Nebula fragment conflicts with the approved recovery snapshot")
+    atomic_write(state_path, {"target": target, "last_acknowledged_generation": None,
+                              "reload_pending": True, "source": source})
+
+
 def prepare_start(config_dir, state_path):
     target, acknowledged, pending, source = read_state(state_path, required=True)
     if target is None:
@@ -224,8 +238,10 @@ def main():
     apply.add_argument("--snapshot", type=Path, required=True)
     signed = commands.add_parser("apply-signed")
     stage = commands.add_parser("stage-signed")
-    stage.add_argument("--expected-sha256", required=True)
-    for operation in (signed, stage):
+    recover = commands.add_parser("recover-signed", help="stage approved state before restarting a restored receiver")
+    for operation in (stage, recover):
+        operation.add_argument("--expected-sha256", required=True)
+    for operation in (signed, stage, recover):
         operation.add_argument("--snapshot", type=Path, required=True)
     sync = commands.add_parser("sync-signed")
     sync.add_argument("--url", required=True)
@@ -233,7 +249,7 @@ def main():
         sync.add_argument(f"--{name}", type=Path, required=True)
     for operation in (signed, sync):
         operation.add_argument("--nebula", type=Path, required=True)
-    for operation in (signed, sync, stage):
+    for operation in (signed, sync, stage, recover):
         for name in ("prudent-meshd", "publisher"):
             operation.add_argument(f"--{name}", type=Path, required=True)
         operation.add_argument("--deployment", required=True)
@@ -243,7 +259,7 @@ def main():
     commands.add_parser("init-continuity")
     commands.add_parser("prepare-start")
     args = parser.parse_args()
-    if args.operation in ("init-continuity", "prepare-start", "stage-signed") and args.continuity_dir is None:
+    if args.operation in ("init-continuity", "prepare-start", "stage-signed", "recover-signed") and args.continuity_dir is None:
         parser.error(f"{args.operation} requires --continuity-dir")
     if args.operation == "status":
         if args.receipt is not None:
@@ -269,7 +285,7 @@ def main():
                 transfer_failure = error
             else:
                 target, source = verify_snapshot(args)
-    elif args.operation in ("apply", "apply-signed", "stage-signed"):
+    elif args.operation in ("apply", "apply-signed", "stage-signed", "recover-signed"):
         target, source = verify_snapshot(args)
     with ExitStack() as locks:
         for path in sorted({state_dir, args.config_dir}, key=lambda path: path.resolve()):
@@ -292,8 +308,11 @@ def main():
             if target is not None and args.continuity_dir is not None:
                 fragment = retained_fragment(args.config_dir / FRAGMENT_NAME)
                 pending = pending or fragment != target["pki"]["blocklist"]
-        elif args.operation == "stage-signed":
-            stage_snapshot(state_path, target, source)
+        elif args.operation in ("stage-signed", "recover-signed"):
+            if args.operation == "stage-signed":
+                stage_snapshot(state_path, target, source)
+            else:
+                stage_recovery(args.config_dir, state_path, target, source)
             acknowledged, pending = None, True
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
