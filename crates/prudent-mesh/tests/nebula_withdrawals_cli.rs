@@ -163,6 +163,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["signed_authority_status_failure_isolated"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
+    assert_eq!(report["pending_reload_recovered_without_publisher"], true);
     assert_eq!(report["atomic_publication"], true);
     assert_eq!(report["inventory_recovery_checked"], true);
     assert_eq!(report["clock_regression_blocked_issuance"], true);

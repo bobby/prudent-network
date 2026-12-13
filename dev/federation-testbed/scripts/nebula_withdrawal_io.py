@@ -70,14 +70,18 @@ def inventory_digest(target):
     return hashlib.sha256(canonical).hexdigest()
 
 
-def verified_snapshot(executable, snapshot, deployment, publisher, *, expected_sha256=None):
+def publisher_identity(deployment, publisher):
     if not FINGERPRINT.fullmatch(deployment):
         raise ApplyError("invalid configured deployment ID")
     with publisher.open("rb") as source:
         pin = source.read(16 * 1024 + 1)
     if not pin or len(pin) > 16 * 1024:
         raise ApplyError("invalid configured publisher pin size")
-    source_hash = hashlib.sha256(bytes.fromhex(deployment) + pin).hexdigest()
+    return pin, hashlib.sha256(bytes.fromhex(deployment) + pin).hexdigest()
+
+
+def verified_snapshot(executable, snapshot, deployment, publisher, *, expected_sha256=None):
+    pin, source_hash = publisher_identity(deployment, publisher)
     with tempfile.TemporaryDirectory() as directory:
         pin_path = Path(directory) / "publisher.cbor"
         pin_path.write_bytes(pin)

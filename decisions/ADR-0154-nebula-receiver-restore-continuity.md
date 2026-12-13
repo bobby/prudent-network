@@ -33,7 +33,11 @@ Operator deny entries remain in the operator config files.
 Status reports the last live acknowledgement and indicates pending work
 when the current fragment differs from the retained target. Startup
 preparation leaves live acknowledgement to the running Nebula instance and
-the receiver sync operation.
+the receiver sync operation. A transfer failure can trigger a local retry of
+a pending target already retained under the same publisher pin and deployment.
+The retry runs under the receiver locks and records an acknowledgement only
+after the control socket confirms reload. The sync still reports the failed
+transfer, and the retained generation changes only through a verified update.
 
 The restore guarantee covers an older receiver configuration restored
 while the independent state remains current. Joint storage loss or
