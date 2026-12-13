@@ -49,6 +49,45 @@ record and compares observations before either Site signs off.
   on the enrolled devices.
   [SimpleX app settings](https://simplex.chat/docs/guide/app-settings.html) · [Notification settings](https://simplex.chat/docs/guide/notifications.html)
 
+## Qualify the phone enrollment path
+
+Mobile Nebula v0.12.0 can generate a Nebula host key in the manual Site
+setup and share the public PEM. Keep that setup open until the certificate
+is installed. Opening a new setup page generates another key. Install the
+returned certificate against the original key using paste, file import or
+QR where supported. The app checks that the certificate matches the
+private key. Transfer only the host public key and the returned certificate
+and CA material. Use the manual flow and the approved local endpoints.
+[Pinned key generation](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/site_config_screen.dart#L55-L61)
+· [Pinned certificate exchange](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L99-L143)
+· [Pinned key match check](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L259-L268)
+
+Prudent separately requires the witnessed device's member keys to authorize
+that exact Nebula public key for the approved deployment. The current
+authorization command below is a desktop/server CLI. The pinned Mobile
+Nebula flow only supplies the Nebula key and certificate exchange. Before
+counting a phone as enrolled, demonstrate a same-device Prudent signer that
+keeps the member keys on that phone. Only the public enrollment evidence
+and signed authorization go to the issuer. Keep a phone with an unproven
+signer in the plain-LAN control and mark its Nebula enrollment incomplete.
+A router's own enrollment covers its network path. Every endpoint behind it
+still needs its own witnessed identity and correspondent verification.
+[Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
+· [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+
+On each phone platform, record the installed app and embedded Nebula
+versions, witness and sign one synthetic enrollment, and verify the
+certificate import and reconnect after restart. Repeat with a replacement
+key and certificate, then measure effective denial for the retired device
+at every reachable ingress while its certificate remains valid. Approve
+the phone setup only after actual delivery and denial are observed. The
+Linux rehearsal exercised the pinned mobile backend's key generation and
+certificate match against a synthetic Nebula 1.12.0 certificate. The phone
+app, VPN integration and same-device Prudent authorization still require
+verification.
+[Pinned mobile backend](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/nebula/mobileNebula.go#L486-L521)
+· [Field acceptance](pilot-field-acceptance.md)
+
 ## Exercise issuance and publication
 
 Use a `prudent-meshd` build with `nebula-enrollment` and the approved
