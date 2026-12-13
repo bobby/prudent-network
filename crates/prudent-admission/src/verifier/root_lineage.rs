@@ -3,14 +3,19 @@
 use std::path::Path;
 
 use prudent_core::{
-    clock::DecisionTimeError,
+    clock::{DecisionTime, DecisionTimeError},
     credentials::{CredentialError, SiteRootTransition},
     identity::KeySetBytes,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
+use crate::transparency::STHCache;
+
 use super::{
+    root_transition::{
+        verify_site_root_transition, SiteRootTransitionError, SiteRootTransitionProofs,
+    },
     root_transition::{SiteRootTransitionState, VerifiedSiteRootTransition},
     status_history::{blob, durability, initialize_database, open_database, sync_new_database},
     StatusError,
@@ -45,6 +50,8 @@ pub enum SiteRootLineageError {
     Database(#[from] rusqlite::Error),
     #[error(transparent)]
     Claim(#[from] CredentialError),
+    #[error(transparent)]
+    Verify(#[from] SiteRootTransitionError),
     #[error(transparent)]
     Time(#[from] DecisionTimeError),
     #[error("invalid Site root lineage: {0}")]
@@ -179,6 +186,21 @@ impl SiteRootLineage {
             .find(|candidate| candidate.epoch == epoch && candidate.event_id == event_id)
             .ok_or(SiteRootLineageError::Predecessor)?;
         Ok(self.state_for(authority))
+    }
+
+    /// Verify delivered proof bytes against retained authority and commit the result.
+    pub fn verify_and_commit_bundle(
+        &mut self,
+        bundle: &[u8],
+        cache: &dyn STHCache,
+        time: DecisionTime,
+    ) -> Result<SiteRootLineageCommit, SiteRootLineageError> {
+        let proofs =
+            SiteRootTransitionProofs::decode(bundle).map_err(SiteRootTransitionError::from)?;
+        let claim = SiteRootTransition::decode_payload(&proofs.successor.envelope.payload)?;
+        let prior = self.transition_predecessor(claim.prior_epoch, claim.prior_event)?;
+        let verified = verify_site_root_transition(&prior, &proofs, cache, time)?;
+        self.commit(&verified)
     }
 
     /// Compare and commit under the database write lock, including against
