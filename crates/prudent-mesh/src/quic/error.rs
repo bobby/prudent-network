@@ -20,7 +20,7 @@ pub enum QuicError {
     ConnectionRetired,
     #[cfg(feature = "admission-trust")]
     #[error("connection admission authority ended: {0}")]
-    AdmissionAuthority(prudent_core::clock::DecisionTimeError),
+    AdmissionAuthority(#[source] Box<prudent_admission::verifier::VerifierError>),
     /// Building the prudent-mesh hybrid TLS config (`prudent_mesh::tls`)
     /// rejected the inputs.
     #[error("tls config error: {0}")]

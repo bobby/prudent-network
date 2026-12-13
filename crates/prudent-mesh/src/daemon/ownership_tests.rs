@@ -724,19 +724,41 @@ async fn closed_candidate_cannot_publish_or_install_an_owner() {
 #[tokio::test]
 async fn queued_control_send_cannot_start_under_expired_authority() {
     use crate::metrics::FrameKind;
-    use prudent_core::clock::{DecisionValidity, FixedClock};
+    use admission_fixtures::*;
+    use prudent_admission::verifier::VerifierInput;
+    use prudent_core::{
+        capability::{Scope, ScopeSet},
+        clock::FixedClock,
+    };
 
     let (server, client) = (endpoint(0x63), endpoint(0x73));
     let (outgoing, incoming) = pair(&server, &client).await;
-    let clock = FixedClock::new(100);
-    let outgoing =
-        outgoing.with_admission_validity(DecisionValidity::new(clock.decision(), 200).unwrap());
+    let issuer = Party::from_seed(0x82, "queued-issuer.example");
+    let peer = Party::from_seed(0x63, "queued-peer.example");
+    let mut vc = build_vc(
+        &[1; 16],
+        &peer,
+        &issuer,
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        1,
+    );
+    let checkpoint = content_log::checkpoint(&mut [&mut vc]);
+    let clock = FixedClock::new(NOW_MS);
+    let claim = build_verifier(&issuer, &checkpoint, &[])
+        .verify(VerifierInput::new(
+            vc,
+            Scope::admission("mesh.peer").unwrap(),
+            clock.decision(),
+        ))
+        .unwrap();
+    let deadline = claim.valid_until();
+    let outgoing = outgoing.with_admission_validity(claim.validity().clone());
     let metrics = client.metrics();
     outgoing
         .send_revocation_mutation(b"queued before expiry")
         .unwrap();
     // No yield on this runtime until the queued worker observes the deadline.
-    clock.set(200);
+    clock.set(deadline);
 
     let close = timeout(Duration::from_secs(3), incoming.quinn().closed())
         .await

@@ -90,8 +90,8 @@ pub use admission_snapshot::{
 };
 pub use chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 pub use engine::{
-    AuthenticatedMembership, MembershipEvidence, VerifiedClaim, VerifiedRac, Verifier,
-    VerifierInput, MAX_MEMBERSHIP_ARTIFACT_BYTES, MAX_MEMBERSHIP_EVIDENCE_BYTES,
+    AdmissionValidity, AuthenticatedMembership, MembershipEvidence, VerifiedClaim, VerifiedRac,
+    Verifier, VerifierInput, MAX_MEMBERSHIP_ARTIFACT_BYTES, MAX_MEMBERSHIP_EVIDENCE_BYTES,
 };
 pub use error::VerifierError;
 pub use federation::expand_groups;

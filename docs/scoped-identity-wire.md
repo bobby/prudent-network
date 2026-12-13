@@ -136,8 +136,12 @@ workers.
 After committing a transition and retaining its new floor, rebuild the
 verifier with the matching signed status provider. The cutover regression
 uses new member and federation credentials and confirms rejection of the
-previous root's evidence. Consumer provisioning, established-session
-handling and authorized recovery from quarantine remain implementation work.
+previous root's evidence. Native Mesh retains the admission authority checks on an
+established connection. Its connection monitor schedules local authority
+checks at intervals of up to one second, including when idle, and retires the
+connection when a check fails. Packet dispatch checks the deadline directly.
+Configuring deployed daemons to use the lineage-backed verifier, provisioning
+other consumers, and authorized recovery from quarantine remain open.
 
 ## Signed scope inventory
 

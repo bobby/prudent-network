@@ -568,8 +568,8 @@ mod admission_cutover {
         ))
     }
 
-    #[test]
-    fn committed_root_replaces_live_membership_and_federation_authority() {
+    #[tokio::test]
+    async fn committed_root_replaces_live_membership_and_federation_authority() {
         let mut fixture = fixture(SiteRootTransitionKind::Scheduled);
         let (old, old_secret) = derive_keyset_from_seed([1; 32]);
         let (new, new_secret) = derive_keyset_from_seed([2; 32]);
@@ -660,7 +660,7 @@ mod admission_cutover {
         );
         let verifier = Verifier::from_site_root_lineage(
             lineage.clone(),
-            before,
+            before.clone(),
             original_status.clone(),
             cache.clone(),
         )
@@ -677,7 +677,12 @@ mod admission_cutover {
             input.evidence.chain.push(ChainLink::new(link));
             input
         };
-        let earlier = verifier.verify(direct(old_member.clone())).unwrap();
+        let earlier = verifier
+            .verify(direct(old_member.clone()))
+            .unwrap()
+            .validity()
+            .clone();
+        assert_eq!(earlier.check_time_async().await.unwrap(), CUTOVER);
         let earlier_membership = verifier
             .authenticate_member(
                 &MembershipEvidence::new(old_member.clone()),
@@ -686,7 +691,8 @@ mod admission_cutover {
             .unwrap();
         assert!(verifier.verify(delegated(old_link.clone())).is_ok());
 
-        let mut store = lineage.lock().unwrap();
+        let mut store =
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap();
         assert_eq!(
             store
                 .verify_and_commit_bundle(
@@ -704,9 +710,10 @@ mod admission_cutover {
             Err(VerifierError::RootLineage(_))
         ));
         assert!(matches!(
-            earlier.check_time(),
+            earlier.check_time_async().await,
             Err(VerifierError::RootLineage(_))
         ));
+        assert!(earlier.check_deadline().is_ok());
         assert!(matches!(
             earlier_membership.check_time(),
             Err(VerifierError::RootLineage(_))
