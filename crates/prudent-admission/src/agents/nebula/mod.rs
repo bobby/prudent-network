@@ -38,15 +38,17 @@
 //! # Validity discipline
 //!
 //! `ADMISSION.md §10.1` mandates short-lived (1–7 day) Nebula host
-//! certs. The agent computes `duration_secs = min(7d, valid_until - now)`
-//! per member. Operators that want shorter (e.g. 24h cycle) lower
+//! certs. The agent rounds remaining validity down to whole seconds and
+//! applies the configured cap. Operators who want shorter cycles lower
 //! the cap via [`NebulaAgentConfig::max_duration_secs`].
 //!
 //! Members whose `valid_until <= now_ms` reach the agent only as a
 //! poller-contract violation — the poller is supposed to cull them
 //! before publishing the state. The agent surfaces this as
 //! [`NebulaError::ExpiredMember`] rather than silently emitting a
-//! `duration_secs: 0` manifest (L11).
+//! `duration_secs: 0` manifest (L11). A current member with less than
+//! one whole second left is skipped and any previous issuance manifest
+//! is removed. Existing certificates have their own signed expiry.
 //!
 //! # Concurrent-revocation race
 //!
@@ -71,7 +73,7 @@ pub mod error;
 pub mod manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use prudent_core::capability::Scope;
 use prudent_core::identity::PubkeyThumbprint;
@@ -88,8 +90,8 @@ pub const DEFAULT_MAX_DURATION_SECS: u64 = 7 * 86_400;
 /// and reused across every `apply_state` call.
 #[derive(Clone, Debug)]
 pub struct NebulaAgentConfig {
-    /// Maximum cert validity in seconds. Tightened per-member to
-    /// `min(this, valid_until - now)`.
+    /// Positive maximum cert validity in seconds, capped by the member's
+    /// remaining whole seconds of validity.
     pub max_duration_secs: u64,
     /// Output directory the agent writes per-member manifests + removal
     /// markers into. Operators point their deploy script at the same
@@ -139,6 +141,8 @@ pub struct SkipCounters {
     /// revocation race). Active manifest skipped; removal marker still
     /// emitted via the removals path.
     pub concurrent_revocation: u32,
+    /// The member is current but no whole second of validity remains.
+    pub insufficient_lifetime: u32,
 }
 
 /// The Nebula agent. Holds its configuration; otherwise stateless
@@ -162,6 +166,8 @@ impl NebulaAgent {
     /// now_ms`; the poller's contract is to cull expired members
     /// before publishing the state, so this is a contract-violation
     /// surface rather than a silent `duration_secs: 0` emission (L11).
+    /// Also rejects a current view that cannot support a whole second
+    /// or a configuration with a zero duration cap.
     pub fn manifest_for(
         &self,
         view: &MemberView,
@@ -189,9 +195,10 @@ impl NebulaAgent {
     /// removal marker the agent also unlinks `<thumb>.yaml` (the
     /// previous tick's active manifest, if any), so the operator's
     /// deploy script never sees both an active manifest and a
-    /// removal marker for the same thumbprint.
+    /// removal marker for the same thumbprint. Also unlinks any
+    /// prior issuance manifest for a member with subsecond validity.
     pub fn apply_to_dir(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
-        let output = self.project(state)?;
+        let (output, short_lived) = self.project_manifests(state)?;
         let dir = &self.config.output_dir;
         std::fs::create_dir_all(dir).map_err(|source| NebulaError::WriteFailed {
             path: dir.display().to_string(),
@@ -204,24 +211,12 @@ impl NebulaAgent {
         for r in &output.removals {
             let path = dir.join(r.filename());
             write_yaml_atomic(&path, r)?;
-            // Best-effort: unlink the stale active manifest. The
-            // operator's deploy script then sees only the removal
-            // intent. Effective revocation requires receiver-side certificate
-            // blocklists and acknowledged application (ADR-0104). If the
-            // active manifest doesn't exist (first-tick revocation
-            // before any active emit), `remove_file` returns NotFound
-            // which we swallow.
-            let active_path = dir.join(format!("{}.yaml", r.name));
-            match std::fs::remove_file(&active_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => {
-                    return Err(NebulaError::WriteFailed {
-                        path: active_path.display().to_string(),
-                        source,
-                    });
-                }
-            }
+            // Effective revocation still requires acknowledged receiver-side
+            // blocklists (ADR-0104).
+            remove_manifest(dir, &r.name)?;
+        }
+        for name in short_lived {
+            remove_manifest(dir, &name)?;
         }
         Ok(output)
     }
@@ -238,13 +233,23 @@ impl NebulaAgent {
     ///   `state.revoked_thumbprints` are skipped from the active
     ///   manifest set (L11 counter increments `concurrent_revocation`).
     ///   They still appear in the removals output.
+    /// - Current members with less than one whole second left are
+    ///   counted in `insufficient_lifetime`.
     ///
     /// Manifests are sorted by `name` (thumbprint hex) so byte-emission
     /// is deterministic at the agent boundary independent of upstream
     /// poller iteration order.
     pub fn project(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
+        self.project_manifests(state).map(|(output, _)| output)
+    }
+
+    fn project_manifests(
+        &self,
+        state: &AgentState,
+    ) -> Result<(NebulaAgentOutput, BTreeSet<String>), NebulaError> {
         let revoked: &std::collections::HashSet<PubkeyThumbprint> = &state.revoked_thumbprints;
         let mut skipped = SkipCounters::default();
+        let mut short_lived = BTreeSet::new();
         // Collect into a BTreeMap keyed by name so the emit order is
         // structurally deterministic, not dependent on upstream
         // iteration order.
@@ -254,7 +259,15 @@ impl NebulaAgent {
                 skipped.concurrent_revocation += 1;
                 continue;
             }
-            let manifest = self.manifest_for(view, state.now_ms)?;
+            let manifest = match self.manifest_for(view, state.now_ms) {
+                Ok(manifest) => manifest,
+                Err(NebulaError::InsufficientLifetime) => {
+                    skipped.insufficient_lifetime += 1;
+                    short_lived.insert(thumbprint_to_hex(&view.subject_pubkey_thumbprint));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if manifest.groups.is_empty() {
                 skipped.no_mappable_capabilities += 1;
                 continue;
@@ -267,11 +280,14 @@ impl NebulaAgent {
             .map(|t| NebulaRemovalMarker::for_thumbprint(t, state.now_ms))
             .collect();
         removals.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(NebulaAgentOutput {
-            manifests,
-            removals,
-            skipped,
-        })
+        Ok((
+            NebulaAgentOutput {
+                manifests,
+                removals,
+                skipped,
+            },
+            short_lived,
+        ))
     }
 }
 
@@ -290,6 +306,9 @@ impl Agent for NebulaAgent {
             NebulaError::ExpiredMember { thumbprint_hex } => AgentError::UpstreamRejected(format!(
                 "poller emitted expired member {thumbprint_hex}"
             )),
+            error @ (NebulaError::InsufficientLifetime | NebulaError::ZeroDurationCap) => {
+                AgentError::UpstreamRejected(error.to_string())
+            }
         })
     }
 }
@@ -340,9 +359,26 @@ fn compute_duration(view: &MemberView, now_ms: u64, max_secs: u64) -> Result<u64
             thumbprint_hex: thumbprint_to_hex(&view.subject_pubkey_thumbprint),
         });
     }
-    let remaining_ms = view.valid_until - now_ms;
-    let remaining_secs = remaining_ms / 1000;
+    if max_secs == 0 {
+        return Err(NebulaError::ZeroDurationCap);
+    }
+    let remaining_secs = (view.valid_until - now_ms) / 1000;
+    if remaining_secs == 0 {
+        return Err(NebulaError::InsufficientLifetime);
+    }
     Ok(remaining_secs.min(max_secs))
+}
+
+fn remove_manifest(dir: &Path, name: &str) -> Result<(), NebulaError> {
+    let path = dir.join(format!("{name}.yaml"));
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(NebulaError::WriteFailed {
+            path: path.display().to_string(),
+            source,
+        }),
+    }
 }
 
 fn write_yaml_atomic<T: serde::Serialize>(
