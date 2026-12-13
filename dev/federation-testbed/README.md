@@ -634,8 +634,12 @@ profile with the old display name. The correspondent sees it as distinct
 and unverified, rejects the old verification code, and verifies the new
 one before exchanging text. A queued message addressed to the old contact
 stays out of the new conversation during the eight-second observation.
-The field trial still covers witnessed human and device enrollment and
-the mobile app workflow.
+The probe reopens both clients from the original databases, checks that the
+verified contacts retain their separate identities, then exchanges fresh text
+both ways. The replacement receives neither the earlier test item queued for
+the old contact nor a fresh item addressed to that old contact during the
+post-restart observation. The field trial still covers witnessed human and
+device enrollment and the mobile app workflow.
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'

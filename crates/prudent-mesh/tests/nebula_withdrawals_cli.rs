@@ -293,6 +293,18 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             replacement["old_contact_delivery_to_replacement"],
             "not_observed_for_8_seconds"
         );
+        assert_eq!(
+            replacement["verification_preserved_after_client_restart"],
+            true
+        );
+        assert_eq!(
+            replacement["replacement_delivery_after_client_restart"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            replacement["old_contact_delivery_after_client_restart"],
+            "not_observed_for_8_seconds"
+        );
         assert_eq!(simplex["previously_verified_contact"], true);
         let online = &simplex["group_removal_online"];
         let routed_outage = &simplex["group_removal_during_routed_outage"];
