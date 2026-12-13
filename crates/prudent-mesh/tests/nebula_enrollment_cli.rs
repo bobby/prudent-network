@@ -718,6 +718,7 @@ fn verify_issuance(
     }
     assert_ne!(fingerprints[0], fingerprints[1]);
     assert_ne!(issuers[0], issuers[1]);
+    let retired_fingerprint = fingerprints[0].clone();
     fingerprints.sort_unstable();
 
     let snapshot = || -> serde_json::Value {
@@ -726,10 +727,21 @@ fn verify_issuance(
     assert_eq!(snapshot()["generation"], 2);
     let manifest_path = manifests[0].0;
     let retained_manifest = fs::read(manifest_path).unwrap();
-    publish_reconciled_inventory(root, &python, marker, &fingerprints, status_ca, || {
-        confirm();
-        fs::write(manifest_path, retained_manifest).unwrap();
-    });
+    publish_reconciled_inventory(
+        root,
+        &python,
+        marker,
+        &fingerprints,
+        &retired_fingerprint,
+        status_ca,
+        || {
+            let retired = sign(0, manifest_path, "10.252.0.9/24");
+            assert!(!retired.status.success() && retired.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&retired.stderr).contains("host key already retired"));
+            confirm();
+            fs::write(manifest_path, retained_manifest).unwrap();
+        },
+    );
     assert!(SystemClock.now_ms() < expiry);
     for (index, (manifest_path, _)) in manifests.into_iter().enumerate() {
         let network = format!("10.252.0.{}/24", index + 9);
@@ -738,7 +750,7 @@ fn verify_issuance(
         assert!(String::from_utf8_lossy(&denied.stderr).contains("subject already withdrawn"));
     }
     let after = snapshot();
-    assert_eq!(after["generation"], 3);
+    assert_eq!(after["generation"], 4);
     assert_eq!(after["pki"]["blocklist"], serde_json::json!(fingerprints));
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
 
@@ -769,6 +781,7 @@ fn publish_reconciled_inventory(
     python: &Path,
     marker: &Path,
     fingerprints: &[String],
+    retired_fingerprint: &str,
     status_ca: &Path,
     confirm: impl FnOnce(),
 ) {
@@ -824,6 +837,73 @@ fn publish_reconciled_inventory(
     assert_eq!(initial["marker_spool"]["invalid_markers"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
 
+    let inventory = |path: &Path| {
+        let mut command = Command::new(python);
+        command
+            .arg("-B")
+            .arg(script.with_file_name("nebula-issuance-inventory.py"))
+            .arg("--inventory")
+            .arg(path);
+        command
+    };
+    let inventory_path = root.join("inventory.sqlite");
+    let earlier = root.join("before-retirement.sqlite");
+    let latest = root.join("after-retirement.sqlite");
+    let backup = |path: &Path| {
+        checked(
+            inventory(&inventory_path)
+                .args(["backup", "--out"])
+                .arg(path)
+                .output()
+                .unwrap(),
+        )
+    };
+    backup(&earlier);
+    let retire = |fingerprint: &str| {
+        inventory(&inventory_path)
+            .args(["retire-host-key", "--fingerprint", fingerprint])
+            .output()
+            .unwrap()
+    };
+    assert!(!retire(&"a4".repeat(32)).status.success());
+    checked(retire(retired_fingerprint));
+    checked(retire(retired_fingerprint));
+    backup(&latest);
+    let recovery = |trial: &Path| {
+        inventory(trial)
+            .args(["check-recovery", "--reference"])
+            .arg(&latest)
+            .output()
+            .unwrap()
+    };
+    assert!(!recovery(&earlier).status.success());
+    let unrelated_marker = root.join("unrelated-marker.yaml");
+    fs::write(
+        &unrelated_marker,
+        serde_json::json!({
+            "name": "a6".repeat(32),
+            "revoked_at_ms": SystemClock.now_ms()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    checked(
+        inventory(&earlier)
+            .args(["withdraw", "--marker"])
+            .arg(unrelated_marker)
+            .output()
+            .unwrap(),
+    );
+    let same_generation = recovery(&earlier);
+    assert!(!same_generation.status.success());
+    assert!(String::from_utf8_lossy(&same_generation.stderr)
+        .contains("lost a recorded host key retirement"));
+    checked(recovery(&inventory_path));
+    let rotation: serde_json::Value =
+        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    assert_eq!(rotation["published_generation"], 3);
+    fs::copy(&publication, publications.join("rotation.cose")).unwrap();
+
     let catalogue = root.join("snapshot.cbor");
     let initial_catalogue = fs::read(&catalogue).unwrap();
     confirm();
@@ -852,7 +932,7 @@ fn publish_reconciled_inventory(
     // sibling records or marker files.
     fs::remove_file(marker).unwrap();
     let first = publish_degraded(&records, &publication);
-    assert_eq!(first["published_generation"], 3);
+    assert_eq!(first["published_generation"], 4);
     assert_eq!(first["changed"], true);
     assert_eq!(first["marker_spool"]["valid_markers"], 1);
     assert_eq!(first["marker_spool"]["invalid_markers"], 2);
@@ -878,7 +958,7 @@ fn publish_reconciled_inventory(
     let recovered = publications.join("recovered.cose");
     let second = publish_degraded(&root.join("missing-enrollments"), &recovered);
     assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");
-    assert_eq!(second["published_generation"], 3);
+    assert_eq!(second["published_generation"], 4);
     assert_eq!(second["changed"], true);
     assert_eq!(fs::read(&recovered).unwrap(), signed);
 

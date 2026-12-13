@@ -35,3 +35,18 @@ between deployments, presenting the same admission keyset, or observing
 the same network endpoints can still link activity. The authorization
 carries no human identity and leaves the operator's witnessed enrollment
 and participant-directed SimpleX verification in force.
+
+For a planned rotation, an operator verifies the replacement through
+the approved enrollment and then retires the old key using a verified
+issued certificate fingerprint. The inventory records retirement under
+the exact subject and host public key stored for that fingerprint. It
+adds all recorded certificates for that pair to the existing signed
+blocklist and refuses new issuance for the pair. Retirement is
+idempotent and survives restore checks against a separately retained
+inventory. A verified historical certificate import for the retired
+key enters the blocklist without authorizing new access. Only the
+separate device-wide withdrawal applies to all of the device's host keys.
+
+The inventory schema changes because earlier pre-release rows did not
+retain host keys. Reprovision the new schema after retiring the earlier
+deployment's CA trust. Receiver snapshots keep the same wire shape.

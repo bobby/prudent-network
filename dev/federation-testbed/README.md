@@ -50,8 +50,9 @@ retained positive status, and that a previously authenticated withdrawal
 still publishes during a status outage. Two isolated Linux receivers then
 apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
-independently authorized host keys and two trusted CAs. One device withdrawal
-then stops both old and new connections from both certificates.
+independently authorized host keys and two trusted CAs. The retirement
+publication stops the old key's traffic while the replacement stays
+connected. A subsequent device withdrawal also stops the replacement.
 
 ## Operate the local Nebula issuance inventory
 
@@ -69,11 +70,11 @@ The member already holds the corresponding device private key.
 
 Verify the signer's clock before initializing its inventory. The issuer
 blocks certificate release when its clock falls below the retained floor.
-Local withdrawal remains available. For a version 1 inventory, pause
-issuance, retain a consistent backup, verify the signer clock, then run
-`upgrade-clock-floor` against the live inventory and any version 1 copy
-chosen for the recovery comparison. Preserve the historical records and
-retain a current version 2 reference independently.
+Local withdrawal remains available. The revised inventory schema records
+each certificate's public host key. Earlier pre-release inventories lack
+that information and cannot be opened by the new signer. Retain them as
+restricted evidence and retire the earlier deployment's CA trust before
+reprovisioning a fresh inventory and receiver baseline.
 
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
@@ -108,6 +109,26 @@ records. Integrators must merge the fingerprint list with existing receiver
 configuration and preserve other denies. Publishing the snapshot gives no
 receiver apply acknowledgement. [ADR-0149](../../decisions/ADR-0149-nebula-issuance-inventory.md)
 
+### Retire a host key after rotation
+
+Verify the replacement certificate reaches the required receivers before
+retiring the old key. Verify the old certificate fingerprint separately
+against the approved rotation record.
+
+```sh
+python3 "$inventory" --inventory "$live_inventory" retire-host-key \
+  --fingerprint "$old_certificate_fingerprint"
+```
+
+The command finds the issued device and host key in the inventory and
+records a permanent retirement for that pair. Every recorded certificate
+for the pair enters the blocklist, and the issuer refuses new certificates
+under that key. An imported certificate for the retired key is recorded
+directly into the blocklist. Publish the updated generation, confirm both
+effective denial and retained access with the replacement, and retain the
+new inventory backup separately. Use full member withdrawal for a lost
+or untrusted membership device.
+
 ### Rehearse an issuance inventory restore
 
 Create a consistent SQLite backup in a private directory and retain a recent
@@ -123,9 +144,9 @@ python3 "$inventory" --inventory "$candidate_restore" check-recovery \
   --reference "$independently_retained_inventory"
 ```
 
-The check requires every certificate record and recorded withdrawal from the
-reference to survive unchanged and the signer time floor to be at least as
-recent. It reports only inventory generations. Reconcile
+The check requires every certificate record, recorded withdrawal and key
+retirement from the reference to survive unchanged. The signer time floor
+must be at least as recent. It reports only inventory generations. Reconcile
 issuance and withdrawal decisions recorded since the comparison copy, then
 verify the signed publication and each receiver's acknowledgement. Preserve
 its last applied blocks through the rehearsal and measure actual denial and

@@ -152,6 +152,15 @@ certificates during a renewal overlap. Enable the publisher and receiver timers
 only after the manual runs pass and the cadence satisfies the approved denial
 budget.
 
+## Retire the old Nebula host key
+
+Verify access with the replacement key and certificate before selecting the
+old certificate fingerprint for retirement. Record the decision and check
+that the next signed publication blocks the old key at every affected
+receiver. Check fresh and established traffic with both certificates.
+Retain the resulting inventory backup separately.
+[Host key retirement](../dev/federation-testbed/README.md#retire-a-host-key-after-rotation)
+
 ## Retire the old Nebula CA
 
 Stage the approved new CA alongside the active CA before replacing host

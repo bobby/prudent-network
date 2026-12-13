@@ -29,7 +29,7 @@ MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
 MAX_DURATION_SECONDS = 7 * 86400
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 APPLICATION_ID = 0x504E4231
 HEX32 = re.compile(r"[0-9a-f]{64}\Z")
 MARKER_NAME = re.compile(r"([0-9a-f]{64})\.revoked\.yaml\Z")
@@ -181,7 +181,7 @@ def verify_issuance(executable, certificate, ca_bundle, policy):
         raise InvalidInput("verified certificate does not match the Prudent manifest and endpoint networks")
     fingerprint = identifier(cert["fingerprint"], HEX32, "certificate fingerprint")
     issuer = identifier(details["issuer"], HEX32, "CA fingerprint")
-    return (fingerprint, policy.subject, issuer, policy.vc_id, expiry), start
+    return (fingerprint, policy.subject, policy.public_key, issuer, policy.vc_id, expiry), start
 
 
 def checked_signer_time(floor_ms):
@@ -212,10 +212,13 @@ def sign_certificate(executable, args, policy, now_ms):
 
 SCHEMA = """
 CREATE TABLE issued (
-    fingerprint TEXT PRIMARY KEY, subject TEXT NOT NULL, ca TEXT NOT NULL,
+    fingerprint TEXT PRIMARY KEY, subject TEXT NOT NULL, host_key TEXT NOT NULL, ca TEXT NOT NULL,
     vc_id TEXT NOT NULL, expiry_ms INTEGER NOT NULL
 ) STRICT;
-CREATE INDEX issued_subject ON issued (subject);
+CREATE INDEX issued_subject_host ON issued (subject, host_key);
+CREATE TABLE retired_host_keys (
+    subject TEXT NOT NULL, host_key TEXT NOT NULL, PRIMARY KEY (subject, host_key)
+) STRICT;
 CREATE TABLE withdrawn (subject TEXT PRIMARY KEY) STRICT;
 CREATE TABLE inventory (
     id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL,
@@ -256,22 +259,6 @@ def initialize(path):
     sync_inventory_directory(path.parent)
 
 
-def upgrade_clock_floor(database):
-    database.execute("PRAGMA synchronous = FULL")
-    database.execute("BEGIN IMMEDIATE")
-    if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-            or database.execute("PRAGMA user_version").fetchone()[0] != 1):
-        raise InvalidInput("clock floor upgrade requires a version 1 Nebula inventory")
-    floor_ms = checked_signer_time(0)
-    database.execute("ALTER TABLE inventory ADD COLUMN signer_time_floor_ms INTEGER NOT NULL "
-                     "DEFAULT 0 CHECK (signer_time_floor_ms >= 0)")
-    database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (floor_ms,))
-    if read_signer_floor(database) != floor_ms:
-        raise InvalidInput("could not retain the signer clock floor")
-    database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    database.commit()
-
-
 def read_signer_floor(database):
     floor_ms, = database.execute("SELECT signer_time_floor_ms FROM inventory WHERE id = 1").fetchone()
     if type(floor_ms) is not int or not 0 < floor_ms < 2**63:
@@ -293,18 +280,35 @@ def assert_space(database, table):
         raise InvalidInput("inventory capacity reached")
 
 
-def record_issuance(database, record):
-    fingerprint, member, ca, vc_id, expiry = record
+def record_issuance(database, record, *, issuing):
+    fingerprint, member, host_key, ca, vc_id, expiry = record
     if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
         raise InvalidInput("subject already withdrawn")
-    previous = database.execute("SELECT subject, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
+    if issuing and database.execute("SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?",
+                                    (member, host_key)).fetchone():
+        raise InvalidInput("host key already retired")
+    previous = database.execute("SELECT subject, host_key, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
                                 (fingerprint,)).fetchone()
     if previous is not None:
-        if previous != (member, ca, vc_id, expiry):
+        if previous != (member, host_key, ca, vc_id, expiry):
             raise InvalidInput("fingerprint already bound to a different issuance")
         return
     assert_space(database, "issued")
-    database.execute("INSERT INTO issued VALUES (?, ?, ?, ?, ?)", record)
+    database.execute("INSERT INTO issued VALUES (?, ?, ?, ?, ?, ?)", record)
+    database.execute("UPDATE inventory SET generation = generation + 1 WHERE id = 1")
+
+
+def retire_host_key(database, fingerprint):
+    identity = database.execute(
+        "SELECT subject, host_key FROM issued WHERE fingerprint = ?", (fingerprint,),
+    ).fetchone()
+    if identity is None:
+        raise InvalidInput("certificate fingerprint is absent from the issuance inventory")
+    if database.execute("SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?",
+                        identity).fetchone():
+        return
+    assert_space(database, "retired_host_keys")
+    database.execute("INSERT INTO retired_host_keys VALUES (?, ?)", identity)
     database.execute("UPDATE inventory SET generation = generation + 1 WHERE id = 1")
 
 
@@ -375,7 +379,11 @@ def record_withdrawals(database, subjects):
 def snapshot(database):
     generation, = database.execute("SELECT generation FROM inventory WHERE id = 1").fetchone()
     fingerprints = database.execute("""
-        SELECT issued.fingerprint FROM issued JOIN withdrawn USING (subject)
+        SELECT issued.fingerprint FROM issued
+        WHERE EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.subject = issued.subject)
+           OR EXISTS (SELECT 1 FROM retired_host_keys
+                      WHERE retired_host_keys.subject = issued.subject
+                        AND retired_host_keys.host_key = issued.host_key)
         ORDER BY issued.fingerprint LIMIT ?
         """, (MAX_RECORDS + 1,))
     blocklist = [identifier(fingerprint, HEX32, "stored fingerprint") for fingerprint, in fingerprints]
@@ -405,11 +413,12 @@ def recovery_state(database):
     floor_ms = read_signer_floor(database)
     issued = set()
     for record in database.execute(
-        "SELECT fingerprint, subject, ca, vc_id, expiry_ms FROM issued LIMIT ?", (MAX_RECORDS + 1,),
+        "SELECT fingerprint, subject, host_key, ca, vc_id, expiry_ms FROM issued LIMIT ?", (MAX_RECORDS + 1,),
     ):
-        fingerprint, subject, ca, vc_id, expiry = record
+        fingerprint, subject, host_key, ca, vc_id, expiry = record
         identifier(fingerprint, HEX32, "stored fingerprint")
         identifier(subject, HEX32, "stored subject")
+        identifier(host_key, HEX32, "stored host key")
         identifier(ca, HEX32, "stored CA fingerprint")
         identifier(vc_id, HEX16, "stored credential identifier")
         if type(expiry) is not int or not 0 < expiry < 2**63:
@@ -418,11 +427,15 @@ def recovery_state(database):
     withdrawn = set()
     for subject, in database.execute("SELECT subject FROM withdrawn LIMIT ?", (MAX_RECORDS + 1,)):
         withdrawn.add(identifier(subject, HEX32, "stored withdrawn subject"))
-    if (len(issued) > MAX_RECORDS or len(withdrawn) > MAX_RECORDS
-            or generation != len(issued) + len(withdrawn)):
-        raise InvalidInput("inventory generation does not match its issuance and withdrawal records")
+    retired = set(database.execute("SELECT subject, host_key FROM retired_host_keys LIMIT ?",
+                                   (MAX_RECORDS + 1,)))
+    issued_keys = {(record[1], record[2]) for record in issued}
+    if (len(issued) > MAX_RECORDS or len(withdrawn) > MAX_RECORDS or len(retired) > MAX_RECORDS
+            or not retired.issubset(issued_keys)
+            or generation != len(issued) + len(withdrawn) + len(retired)):
+        raise InvalidInput("inventory generation does not match issuance, withdrawal and retirement records")
     database.commit()
-    return generation, issued, withdrawn, floor_ms
+    return generation, issued, withdrawn, retired, floor_ms
 
 
 def backup_inventory(database, destination):
@@ -438,7 +451,7 @@ def backup_inventory(database, destination):
         try:
             with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
                 database.backup(copy, pages=256, progress=backup_progress)
-                generation, _, _, _ = recovery_state(copy)
+                generation, _, _, _, _ = recovery_state(copy)
             os.fsync(file.fileno())
             try:
                 os.link(temporary, destination)
@@ -452,14 +465,16 @@ def backup_inventory(database, destination):
 
 def check_recovery(database, reference_path):
     with closing(private_inventory(reference_path, read_only=True)) as reference:
-        reference_generation, reference_issued, reference_withdrawn, reference_floor = recovery_state(reference)
-    generation, issued, withdrawn, floor_ms = recovery_state(database)
+        reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference)
+    generation, issued, withdrawn, retired, floor_ms = recovery_state(database)
     if generation < reference_generation:
         raise InvalidInput("recovered inventory generation regressed")
     if not reference_issued.issubset(issued):
         raise InvalidInput("recovered inventory lost or changed a certificate record")
     if not reference_withdrawn.issubset(withdrawn):
         raise InvalidInput("recovered inventory lost a recorded withdrawal")
+    if not reference_retired.issubset(retired):
+        raise InvalidInput("recovered inventory lost a recorded host key retirement")
     if floor_ms < reference_floor:
         raise InvalidInput("recovered inventory signer time floor regressed")
     print(json.dumps({"generation": generation, "reference_generation": reference_generation}))
@@ -470,7 +485,6 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True)
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
-    operations.add_parser("upgrade-clock-floor")
     register = operations.add_parser("record")
     register.add_argument("--certificate", type=Path, required=True)
     issue = operations.add_parser("issue")
@@ -482,6 +496,8 @@ def main():
         for path in ("manifest", "ca", "nebula-cert"):
             operation.add_argument(f"--{path}", type=Path, required=True)
         operation.add_argument("--network", action="append", required=True)
+    retire = operations.add_parser("retire-host-key")
+    retire.add_argument("--fingerprint", required=True)
     withdraw = operations.add_parser("withdraw")
     withdraw.add_argument("--marker", type=Path, required=True)
     spool = operations.add_parser("withdraw-spool")
@@ -497,9 +513,6 @@ def main():
         return
     read_only = args.operation in {"backup", "check-recovery", "snapshot"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
-        if args.operation == "upgrade-clock-floor":
-            upgrade_clock_floor(database)
-            return
         check_schema(database)
         if args.operation == "backup":
             backup_inventory(database, args.out)
@@ -526,6 +539,8 @@ def main():
             else:
                 certificate = bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES)
             record, certificate_start_ms = verify_issuance(executable, certificate, ca_bundle, policy)
+        elif args.operation == "retire-host-key":
+            retiring = identifier(args.fingerprint, HEX32, "issued certificate fingerprint")
         elif args.operation == "withdraw":
             subjects = [read_marker(args.marker)]
         else:
@@ -541,7 +556,9 @@ def main():
                 if not signing_started_ms // 1000 * 1000 <= certificate_start_ms <= now_ms:
                     raise InvalidInput("certificate start time differs from the checked signing interval")
                 database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (now_ms,))
-            record_issuance(database, record)
+            record_issuance(database, record, issuing=args.operation == "issue")
+        elif args.operation == "retire-host-key":
+            retire_host_key(database, retiring)
         else:
             record_withdrawals(database, subjects)
         database.commit()
