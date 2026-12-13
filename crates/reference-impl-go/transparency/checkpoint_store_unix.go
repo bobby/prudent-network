@@ -20,12 +20,14 @@ const (
 	checkpointStateName     = "checkpoint.json"
 	checkpointLockName      = ".checkpoint.lock"
 	checkpointStateVersion  = 1
-	maxCheckpointStateBytes = 32 * 1024
+	maxCheckpointStateBytes = 128 * 1024
+	maxCheckpointAncestors  = 32
 )
 
 var (
 	ErrCheckpointStore      = errors.New("invalid protected checkpoint storage")
 	ErrCheckpointContinuity = errors.New("checkpoint differs from the independently retained floor")
+	ErrCheckpointReceipt    = errors.New("receipt checkpoint is absent from the authenticated lineage")
 )
 
 // CheckpointStore retains the current signed head in a protected directory.
@@ -37,9 +39,15 @@ type CheckpointStore struct {
 }
 
 type checkpointState struct {
-	Version int             `json:"v"`
-	Floor   CheckpointFloor `json:"floor"`
-	Note    []byte          `json:"note"`
+	Version   int                  `json:"v"`
+	Floor     CheckpointFloor      `json:"floor"`
+	Note      []byte               `json:"note"`
+	Ancestors []checkpointAncestor `json:"ancestors,omitempty"`
+}
+
+type checkpointAncestor struct {
+	Reference CheckpointReference `json:"reference"`
+	Proof     []byte              `json:"proof"`
 }
 
 // InitializeCheckpointStore provisions the first independently retained floor.
@@ -63,7 +71,7 @@ func InitializeCheckpointStore(directory string, pin CheckpointPin, note []byte,
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return writeCheckpointState(dir, descriptor, checkpointState{checkpointStateVersion, floor, note})
+		return writeCheckpointState(dir, descriptor, checkpointState{Version: checkpointStateVersion, Floor: floor, Note: note})
 	})
 }
 
@@ -97,10 +105,34 @@ func (s *CheckpointStore) Current(expected CheckpointFloor) (TrustedCheckpoint, 
 	var head TrustedCheckpoint
 	err := s.withLock(unix.LOCK_SH, false, func(descriptor int) error {
 		var err error
-		head, err = s.readHead(descriptor, expected)
+		_, head, err = s.readState(descriptor, expected)
 		return err
 	})
 	return head, err
+}
+
+// Receipt resolves a reference from the authenticated head or its retained
+// consistency chain. The resulting receipt has the current head's lifetime.
+func (s *CheckpointStore) Receipt(expected CheckpointFloor, requested CheckpointReference) (CheckpointReceipt, error) {
+	var receipt CheckpointReceipt
+	err := s.withLock(unix.LOCK_SH, false, func(descriptor int) error {
+		state, head, err := s.readState(descriptor, expected)
+		if err != nil {
+			return err
+		}
+		if head.floor.reference() == requested {
+			receipt = head.Receipt()
+			return nil
+		}
+		for _, edge := range state.Ancestors {
+			if edge.Reference == requested {
+				receipt = CheckpointReceipt{head, requested}
+				return nil
+			}
+		}
+		return ErrCheckpointReceipt
+	})
+	return receipt, err
 }
 
 // Advance verifies a signed append-only observation against the committed head,
@@ -109,7 +141,7 @@ func (s *CheckpointStore) Advance(expected CheckpointFloor, note []byte, proof [
 	observedAtSeconds uint64) (TrustedCheckpoint, error) {
 	var accepted TrustedCheckpoint
 	err := s.withLock(unix.LOCK_EX, false, func(descriptor int) error {
-		previous, err := s.readHead(descriptor, expected)
+		record, previous, err := s.readState(descriptor, expected)
 		if err != nil {
 			return err
 		}
@@ -118,7 +150,16 @@ func (s *CheckpointStore) Advance(expected CheckpointFloor, note []byte, proof [
 			return err
 		}
 		if next.floor != previous.floor {
-			record := checkpointState{checkpointStateVersion, next.floor, note}
+			if previous.floor.TreeSize > 0 {
+				flat := make([]byte, 0, len(proof)*32)
+				for _, sibling := range proof {
+					flat = append(flat, sibling[:]...)
+				}
+				ancestors := record.Ancestors[:min(len(record.Ancestors), maxCheckpointAncestors-1)]
+				record.Ancestors = append([]checkpointAncestor{{previous.floor.reference(), flat}}, ancestors...)
+			}
+			record.Floor = next.floor
+			record.Note = note
 			if err := writeCheckpointState(s.directory, descriptor, record); err != nil {
 				return err
 			}
@@ -201,29 +242,56 @@ func (s *CheckpointStore) withLock(mode int, initialize bool, operation func(int
 	return operation(descriptor)
 }
 
-func (s *CheckpointStore) readHead(directory int, expected CheckpointFloor) (TrustedCheckpoint, error) {
+func (s *CheckpointStore) readState(directory int, expected CheckpointFloor) (checkpointState, TrustedCheckpoint, error) {
 	file, err := openCheckpointFile(directory, checkpointStateName, unix.O_RDONLY)
 	if err != nil {
-		return TrustedCheckpoint{}, err
+		return checkpointState{}, TrustedCheckpoint{}, err
 	}
 	defer file.Close()
 	wire, err := io.ReadAll(io.LimitReader(file, maxCheckpointStateBytes+1))
 	if err != nil {
-		return TrustedCheckpoint{}, err
+		return checkpointState{}, TrustedCheckpoint{}, err
 	}
 	var record checkpointState
 	if len(wire) > maxCheckpointStateBytes || json.Unmarshal(wire, &record) != nil ||
-		record.Version != checkpointStateVersion {
-		return TrustedCheckpoint{}, ErrCheckpointStore
+		record.Version != checkpointStateVersion || len(record.Ancestors) > maxCheckpointAncestors {
+		return checkpointState{}, TrustedCheckpoint{}, ErrCheckpointStore
 	}
 	canonical, err := json.Marshal(record)
 	if err != nil || !bytes.Equal(wire, canonical) {
-		return TrustedCheckpoint{}, ErrCheckpointStore
+		return checkpointState{}, TrustedCheckpoint{}, ErrCheckpointStore
 	}
 	if record.Floor != expected {
-		return TrustedCheckpoint{}, ErrCheckpointContinuity
+		return checkpointState{}, TrustedCheckpoint{}, ErrCheckpointContinuity
 	}
-	return s.pin.Restore(record.Note, expected)
+	head, err := s.pin.Restore(record.Note, expected)
+	if err != nil {
+		return checkpointState{}, TrustedCheckpoint{}, err
+	}
+	if err := verifyCheckpointAncestors(head.floor, record.Ancestors); err != nil {
+		return checkpointState{}, TrustedCheckpoint{}, err
+	}
+	return record, head, nil
+}
+
+func verifyCheckpointAncestors(head CheckpointFloor, ancestors []checkpointAncestor) error {
+	next := head
+	for _, edge := range ancestors {
+		if edge.Reference.TreeSize == 0 || edge.Reference.TreeSize >= next.TreeSize ||
+			len(edge.Proof) == 0 || len(edge.Proof) > 32*maxCheckpointConsistencyHashes || len(edge.Proof)%32 != 0 {
+			return ErrCheckpointStore
+		}
+		var proof [][32]byte
+		for offset := 0; offset < len(edge.Proof); offset += 32 {
+			proof = append(proof, [32]byte(edge.Proof[offset:offset+32]))
+		}
+		old := CheckpointFloor{TreeSize: edge.Reference.TreeSize, RootHash: edge.Reference.RootHash}
+		if !verifyConsistency(old, next, proof) {
+			return ErrCheckpointStore
+		}
+		next = old
+	}
+	return nil
 }
 
 func writeCheckpointState(directory *os.File, descriptor int, record checkpointState) error {

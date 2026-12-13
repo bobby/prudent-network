@@ -30,5 +30,7 @@ log oracle and exercise replay and floor restoration. The HTTPS tile fixture
 uses the Go log oracle to construct the hash tiles for an append-only advance.
 The protected Go store exercises HTTPS refresh, restart, concurrent
 predecessor checks, and rejection of older restored state against an
-independently retained floor. Complete v1 conformance remains open (#74).
+independently retained floor. Go retains up to 32 historical checkpoints.
+It verifies their links to the retained head before using an old reference
+for a Site root proof. Complete v1 conformance remains open (#74).
 [C2SP tiled transparency logs](https://c2sp.org/tlog-tiles@v1.0.0)

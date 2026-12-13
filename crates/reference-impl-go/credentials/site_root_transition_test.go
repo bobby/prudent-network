@@ -275,8 +275,16 @@ func TestRootTransitionNonemptyInclusionPaths(t *testing.T) {
 	}
 }
 
-func signedRootTransitionCheckpoint(t *testing.T) ([]byte, SiteRootAuthority, transparency.CheckpointPin,
-	transparency.CheckpointFloor, []byte) {
+type rootCheckpointFixture struct {
+	bundle    []byte
+	authority SiteRootAuthority
+	pin       transparency.CheckpointPin
+	floor     transparency.CheckpointFloor
+	signed    []byte
+	signer    note.Signer
+}
+
+func signedRootTransitionCheckpoint(t *testing.T) rootCheckpointFixture {
 	t.Helper()
 	const origin = "community.example/root-log"
 	const name = "community.example/root-log-key"
@@ -308,12 +316,13 @@ func signedRootTransitionCheckpoint(t *testing.T) ([]byte, SiteRootAuthority, tr
 	if err != nil {
 		t.Fatal(err)
 	}
-	return wire, authority, pin, floor, signed
+	return rootCheckpointFixture{wire, authority, pin, floor, signed, signer}
 }
 
 func TestSiteRootProofsUseAnAuthenticatedLogObservation(t *testing.T) {
-	wire, authority, pin, floor, signed := signedRootTransitionCheckpoint(t)
-	trusted, err := pin.Restore(signed, floor)
+	fixture := signedRootTransitionCheckpoint(t)
+	wire, authority := fixture.bundle, fixture.authority
+	trusted, err := fixture.pin.Restore(fixture.signed, fixture.floor)
 	if err != nil {
 		t.Fatal(err)
 	}

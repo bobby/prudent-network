@@ -88,6 +88,17 @@ func TestCheckpointStoreRestartsAndRejectsARestoredOlderFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
+	receipt, err := restarted.Receipt(floor, oldFloor.reference())
+	atOldExpiry := (oldFloor.ObservedAtSeconds + checkpointLifetimeSeconds) * 1000
+	if err != nil || receipt.Reference() != oldFloor.reference() ||
+		!receipt.ValidAt(atOldExpiry) || receipt.ValidAt(atOldExpiry+1000) {
+		t.Fatalf("retained receipt did not inherit the current head's freshness: %v", err)
+	}
+	fork := oldFloor.reference()
+	fork.RootHash[0] ^= 1
+	if _, err := restarted.Receipt(floor, fork); !errors.Is(err, ErrCheckpointReceipt) {
+		t.Fatalf("a different root was accepted at the retained size: %v", err)
+	}
 	before, err := os.ReadFile(checkpointPath)
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +215,7 @@ func TestCheckpointStoreRejectsUnsafeAndMalformedRetainedFiles(t *testing.T) {
 				}
 				err = os.WriteFile(state, append(raw, '\n'), 0o600)
 			case "unsigned-state":
-				raw, marshalErr := json.Marshal(checkpointState{checkpointStateVersion, floor, []byte("unsigned note")})
+				raw, marshalErr := json.Marshal(checkpointState{Version: checkpointStateVersion, Floor: floor, Note: []byte("unsigned note")})
 				if marshalErr != nil {
 					t.Fatal(marshalErr)
 				}
@@ -270,4 +281,92 @@ func TestCheckpointStoreCommitsARefreshedHTTPSHead(t *testing.T) {
 		t.Fatalf("refresh could not be authenticated after restart: %v", err)
 	}
 	restarted.Close()
+}
+
+func TestCheckpointStorePrunesAndReauthenticatesItsRetainedChain(t *testing.T) {
+	signer, key := checkpointSigner(t, "store.example/log-key")
+	pin, err := NewCheckpointPin(storeFixtureOrigin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := privateCheckpointTestDir(t)
+	var stored []tlog.Hash
+	reader := tlog.HashReaderFunc(func(indices []int64) ([]tlog.Hash, error) {
+		out := make([]tlog.Hash, 0, len(indices))
+		for _, index := range indices {
+			out = append(out, stored[index])
+		}
+		return out, nil
+	})
+	count := int64(maxCheckpointAncestors + 3)
+	for i := range count {
+		hashes, err := tlog.StoredHashes(i, []byte{byte(i)}, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored = append(stored, hashes...)
+	}
+	roots := make([]CheckpointReference, count)
+	for i := range roots {
+		size := int64(i + 1)
+		root, err := tlog.TreeHash(size, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots[i] = CheckpointReference{uint64(size), [32]byte(root)}
+	}
+	floor := CheckpointFloor{storeFixtureOrigin, pin.LogID(), roots[0].RootHash, 1, 2000}
+	first := signedCheckpoint(t, signer, storeFixtureOrigin, 1, floor.RootHash)
+	if err := InitializeCheckpointStore(directory, pin, first, floor); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenCheckpointStore(directory, pin, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, target := range roots[1:] {
+		proof, err := tlog.ProveTree(int64(target.TreeSize), int64(floor.TreeSize), reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := make([][32]byte, len(proof))
+		for i, sibling := range proof {
+			path[i] = [32]byte(sibling)
+		}
+		next := signedCheckpoint(t, signer, storeFixtureOrigin, target.TreeSize, target.RootHash)
+		accepted, err := store.Advance(floor, next, path, floor.ObservedAtSeconds+1)
+		if err != nil {
+			t.Fatalf("advance to %d: %v", target.TreeSize, err)
+		}
+		floor = accepted.Floor()
+	}
+	earliest := len(roots) - 1 - maxCheckpointAncestors
+	for i, reference := range roots {
+		_, err := store.Receipt(floor, reference)
+		if (i >= earliest && err != nil) || (i < earliest && !errors.Is(err, ErrCheckpointReceipt)) {
+			t.Fatalf("unexpected retention result for size %d: %v", reference.TreeSize, err)
+		}
+	}
+
+	filename := filepath.Join(directory, checkpointStateName)
+	wire, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state checkpointState
+	if err := json.Unmarshal(wire, &state); err != nil {
+		t.Fatal(err)
+	}
+	state.Ancestors[len(state.Ancestors)-1].Proof[0] ^= 1
+	altered, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filename, altered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Current(floor); !errors.Is(err, ErrCheckpointStore) {
+		t.Fatalf("changed historical proof opened against an otherwise valid head: %v", err)
+	}
 }

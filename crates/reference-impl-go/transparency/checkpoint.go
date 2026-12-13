@@ -91,6 +91,40 @@ func (c TrustedCheckpoint) ValidAt(nowMS uint64) bool {
 		seconds-c.floor.ObservedAtSeconds < checkpointLifetimeSeconds
 }
 
+// CheckpointReference is the tree reference carried by an inclusion receipt.
+type CheckpointReference struct {
+	TreeSize uint64
+	RootHash [32]byte
+}
+
+// CheckpointReceipt authenticates a specific inclusion reference for the
+// freshness window of a verified head. It carries no authority to advance
+// the log from that historical reference.
+type CheckpointReceipt struct {
+	head      TrustedCheckpoint
+	reference CheckpointReference
+}
+
+func (c TrustedCheckpoint) Receipt() CheckpointReceipt {
+	return CheckpointReceipt{c, c.floor.reference()}
+}
+
+func (r CheckpointReceipt) Reference() CheckpointReference {
+	return r.reference
+}
+
+func (r CheckpointReceipt) HeadFloor() CheckpointFloor {
+	return r.head.floor
+}
+
+func (r CheckpointReceipt) ValidAt(nowMS uint64) bool {
+	return r.head.ValidAt(nowMS)
+}
+
+func (f CheckpointFloor) reference() CheckpointReference {
+	return CheckpointReference{f.TreeSize, f.RootHash}
+}
+
 // Restore checks the signed note against an independently retained log ID,
 // root, size and observation time. The operator supplies the initial floor.
 func (p CheckpointPin) Restore(wire []byte, floor CheckpointFloor) (TrustedCheckpoint, error) {

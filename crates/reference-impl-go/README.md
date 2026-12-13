@@ -102,5 +102,9 @@ caller must retain the returned floor separately before using the new head.
 A crash or restore that leaves the two floors out of agreement requires
 reconciliation with the independently held state.
 
-The store authenticates the current head. Retaining proofs for earlier
-checkpoints and durable Site root transition commits remain open.
+The store retains up to 32 previous checkpoints and verifies each retained
+consistency proof back to the authenticated head on open and use. A retained
+inclusion reference gets the current head's freshness window. It can verify
+a Site root receipt without becoming an accepted predecessor for a subsequent
+log advance. References outside that history require separate evidence.
+Durable Site root transition commits remain open.
