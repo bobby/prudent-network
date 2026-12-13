@@ -74,3 +74,35 @@ the storage lifecycle and signer checks for a disposable Android installation.
 The [Android witness app](platform/android/witness-app/README.md) provides
 the in-person thumbprint and Nebula public-key authorization workflow.
 Offer redemption, iOS app packaging and physical verification remain under [#263](https://github.com/bobby/prudent-network/issues/263).
+
+## Native offer redemption
+
+Enable `wallet-https` in both the host library used for binding generation and
+the target library. Use the generated `EnrollmentWallet` on a worker thread.
+Its `EnrollmentSite` configuration comes from the signed app build. It carries
+the approved issuer URL and TLS root, Site DID and root keys, required
+capability, signed status catalogue with its TLS root, and independent
+checkpoint log pin, HTTPS tiles prefix and TLS root. Credential offers select
+none of those inputs.
+
+Open the wallet with the path to protected app-local storage. The directory
+must hold the existing `status-history.sqlite` and `checkpoint.sqlite` stores
+initialized using the [history procedures](../../docs/status-history.md).
+The configuration carries the status history's full store ID. Provision the
+checkpoint database with the actual observation time of its signed note. A
+missing, damaged, or mismatched history fails closed. Keep the histories across
+updates and normal restarts. The app uses the device clock and checks it
+against retained observation times.
+
+Call `redeemOffer` with the opened device signer and the witnessed offer.
+Retain the opaque returned object while calling `verifyPending`. On a refresh
+failure, call `verifyPending` again using the same object. Successful
+verification returns a canonical logged member credential for the ordinary
+presentation path. Verification requires a current status observation and a
+checkpoint that matches the receipt or for which the wallet retains an
+authenticated path to its current head. A busy log may advance past an
+issuance checkpoint before the phone observes it.
+
+The Android and iOS applications still need to provision these histories and
+wire the native wallet to their enrollment flows. Physical acceptance is
+tracked in [#263](https://github.com/bobby/prudent-network/issues/263).

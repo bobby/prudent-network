@@ -3315,9 +3315,20 @@ dependencies = [
 name = "prudent-mobile"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "flate2",
+ "prudent-admission",
  "prudent-core",
+ "rcgen",
+ "reqwest",
+ "serde_json",
+ "signed_note",
+ "tempfile",
  "thiserror",
+ "tokio",
  "uniffi",
+ "url",
  "zeroize",
 ]
 
