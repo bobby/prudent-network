@@ -105,6 +105,20 @@ SDKROOT="$sdk_root" IPHONEOS_DEPLOYMENT_TARGET="$minimum_ios" \
 link_flags=$(awk '/^note: native-static-libs: / {sub(/^note: native-static-libs: /, ""); print; exit}' "$out/rust-link.log")
 [[ -n $link_flags ]] || { printf '%s\n' 'Rust did not report its native link libraries.' >&2; exit 1; }
 read -r -a libraries <<< "$link_flags"
+sign_simulator_app() {
+    local bundle=$1 bundle_id=$2
+    local entitlements="$out/$bundle_id.entitlements.plist"
+    # Xcode adds this for simulator targets. Each bundle gets its own
+    # default Keychain access group through its application identifier.
+    python3 - "$entitlements" "PRUDENTSIM.$bundle_id" <<'PYTHON'
+import plistlib
+import sys
+
+with open(sys.argv[1], "wb") as stream:
+    plistlib.dump({"application-identifier": sys.argv[2]}, stream)
+PYTHON
+    /usr/bin/codesign --force --sign - --entitlements "$entitlements" "$bundle"
+}
 link_app() {
     local output=$1
     shift
@@ -122,7 +136,7 @@ if [[ $build_only == true ]]; then
     exit 0
 fi
 if [[ $mode = simulator ]]; then
-    /usr/bin/codesign --force --sign - "$app"
+    sign_simulator_app "$app" "$PRUDENT_IOS_BUNDLE_ID"
 else
     /usr/bin/codesign --force --sign "$PRUDENT_IOS_SIGNING_IDENTITY" \
         --entitlements "$out/entitlements.plist" "$app"
@@ -132,11 +146,12 @@ if [[ $runtime_test == true ]]; then
     test_app="$out/PrudentEnrollmentRuntime.app"
     mkdir "$test_app"
     cp "$app/Info.plist" "$test_app/Info.plist"
-    /usr/bin/plutil -replace CFBundleIdentifier -string org.prudent.enrollment.runtimetest "$test_app/Info.plist"
+    test_bundle_id=org.prudent.enrollment.runtimetest
+    /usr/bin/plutil -replace CFBundleIdentifier -string "$test_bundle_id" "$test_app/Info.plist"
     /usr/bin/plutil -replace CFBundleDisplayName -string 'Prudent Enrollment Runtime Test' "$test_app/Info.plist"
     /usr/bin/plutil -remove NSLocalNetworkUsageDescription "$test_app/Info.plist"
     link_app "$test_app/PrudentEnrollment" "$source_dir/runtime-test/EnrollmentRuntimeTest.swift"
-    /usr/bin/codesign --force --sign - "$test_app"
+    sign_simulator_app "$test_app" "$test_bundle_id"
     /usr/bin/codesign --verify --strict "$test_app"
 fi
 printf '%s\n' "$app"
