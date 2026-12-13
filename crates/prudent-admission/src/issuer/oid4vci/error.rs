@@ -18,6 +18,10 @@ pub enum OID4VCIError {
     Clock(#[from] prudent_core::clock::DecisionTimeError),
     #[error("the witnessed credential validity window elapsed")]
     CredentialWindowElapsed,
+    #[error(transparent)]
+    Store(#[from] super::store::StoreError),
+    #[error("enrollment token exchange unavailable")]
+    TokenExchangeUnavailable,
     #[error("content-bound logging failed: {0}")]
     ContentLog(#[from] crate::transparency::ContentLogError),
     #[error("logged credential encoding failed: {0}")]
@@ -164,7 +168,7 @@ impl OID4VCIError {
             | AccessTokenNotFound
             | AccessTokenExpired
             | CredentialWindowElapsed => "invalid_token",
-            Clock(_) => "temporarily_unavailable",
+            Clock(_) | Store(_) | TokenExchangeUnavailable => "temporarily_unavailable",
             UnsupportedConfiguration(_) => "unsupported_credential_format",
             UnsupportedProofType(_) => "invalid_proof",
             ProofBase64(_)

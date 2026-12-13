@@ -76,6 +76,7 @@ async fn witnessed_offer_redeems_over_http_once() {
         Some("184475".into()),
         NOW,
     );
+    let offer = offer.expect("witnessed offer");
     let witness_code = offer.grants.pre_authorized_code.pre_authorized_code;
     let token_form = |pin| {
         url::form_urlencoded::Serializer::new(String::new())
@@ -357,6 +358,7 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         None,
         NOW,
     );
+    let offer = offer.expect("witnessed offer");
     let destination = issuer_url.join("/site/token").expect("token URL");
     let router = axum::Router::new()
         .nest(

@@ -1,7 +1,7 @@
 //! `OID4VCIIssuer` — sync state machine driving the three-step
 //! Pre-Authorized Code Flow.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
@@ -129,6 +129,7 @@ impl OID4VCIIssuerBuilder {
             rekor_submitter: self.rekor_submitter,
             pre_auth_code_ttl_ms: self.pre_auth_code_ttl_ms,
             access_token_ttl_ms: self.access_token_ttl_ms,
+            token_exchange: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -157,6 +158,7 @@ pub struct OID4VCIIssuer {
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
+    token_exchange: Arc<Mutex<()>>,
 }
 
 impl OID4VCIIssuer {
@@ -184,7 +186,12 @@ impl OID4VCIIssuer {
         vc_valid_until_ms: u64,
         tx_code_pin: Option<String>,
         now_ms: u64,
-    ) -> CredentialOffer {
+    ) -> Result<CredentialOffer, OID4VCIError> {
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
+        self.pre_auth_store.evict_expired(retention_cutoff(now_ms));
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
             subject_pubkey_thumbprint,
@@ -195,8 +202,8 @@ impl OID4VCIIssuer {
             vc_valid_from_ms,
             vc_valid_until_ms,
         };
-        self.pre_auth_store.insert(code.clone(), entry);
-        CredentialOffer {
+        self.pre_auth_store.insert(&code, entry)?;
+        Ok(CredentialOffer {
             credential_issuer: self.credential_issuer.clone(),
             credential_configuration_ids: vec![SUPPORTED_CREDENTIAL_CONFIGURATION_ID.to_string()],
             grants: GrantConfig {
@@ -213,7 +220,7 @@ impl OID4VCIIssuer {
                     }),
                 },
             },
-        }
+        })
     }
 
     /// Handle a /token request — wallet redeems the pre-authorized
@@ -233,6 +240,10 @@ impl OID4VCIIssuer {
         if req.grant_type != PRE_AUTHORIZED_CODE_GRANT {
             return Err(OID4VCIError::UnsupportedGrant(req.grant_type.clone()));
         }
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
         let pre_auth = self
             .pre_auth_store
             .get(&req.pre_authorized_code)
@@ -264,21 +275,25 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        self.pre_auth_store
-            .take(&req.pre_authorized_code)
-            .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
+        self.access_token_store
+            .evict_expired(retention_cutoff(now_ms));
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
-        self.access_token_store.insert(
-            access_token.clone(),
-            AccessTokenEntry {
-                pending: Default::default(),
-                c_nonce: c_nonce.clone(),
-                expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
-                issuer_did: self.issuer_did.clone(),
-                pre_auth,
-            },
-        );
+        let entry = AccessTokenEntry {
+            pending: Default::default(),
+            c_nonce: c_nonce.clone(),
+            expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
+            issuer_did: self.issuer_did.clone(),
+            pre_auth,
+        };
+        // Reserve capacity before taking the offer. A full store or collision
+        // must leave the witnessed offer redeemable.
+        self.access_token_store
+            .insert(&access_token, entry.clone())?;
+        if self.pre_auth_store.take(&req.pre_authorized_code).is_none() {
+            self.access_token_store.take_current(&access_token, &entry);
+            return Err(OID4VCIError::PreAuthCodeNotFound);
+        }
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer".into(),
@@ -378,7 +393,11 @@ impl OID4VCIIssuer {
         // retains the identical signed artifact/opening/anchor for the retry.
         // No lock or token is consumed before proof validation completes.
         let mut state = token_entry.pending.lock().await;
-        if self.access_token_store.get(access_token).is_none() {
+        if !self
+            .access_token_store
+            .get(access_token)
+            .is_some_and(|current| current.same_reservation(&token_entry))
+        {
             return Err(OID4VCIError::AccessTokenNotFound);
         }
         check_time()?;
@@ -425,7 +444,7 @@ impl OID4VCIIssuer {
         check_time()?;
         // Only a complete, logged response consumes the single-use allowance.
         self.access_token_store
-            .take(access_token)
+            .take_current(access_token, &token_entry)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         *state = None;
         Ok(IssuedCredential {
@@ -438,9 +457,15 @@ impl OID4VCIIssuer {
     /// Periodic eviction call — drives both stores' TTL cleanup.
     /// Correctness doesn't depend on it because `handle_*` methods
     /// check `now > expires_at` regardless; this is for memory hygiene.
-    pub fn tick_evict(&self, now_ms: u64) {
-        self.pre_auth_store.evict_expired(now_ms);
-        self.access_token_store.evict_expired(now_ms);
+    pub fn tick_evict(&self, now_ms: u64) -> Result<(), OID4VCIError> {
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
+        let cutoff = retention_cutoff(now_ms);
+        self.pre_auth_store.evict_expired(cutoff);
+        self.access_token_store.evict_expired(cutoff);
+        Ok(())
     }
 
     /// The issuer's DID — wallets see this in the credential's
@@ -448,6 +473,10 @@ impl OID4VCIIssuer {
     pub fn issuer_did(&self) -> &DidUri {
         &self.issuer_did
     }
+}
+
+fn retention_cutoff(now_ms: u64) -> u64 {
+    now_ms.saturating_sub(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
 }
 
 fn check_token_input(input: &str) -> Result<(), OID4VCIError> {
@@ -513,16 +542,18 @@ mod tests {
     #[test]
     fn generate_offer_stamps_pre_auth_code_into_store() {
         let (issuer, _) = build_issuer(0x10);
-        let offer = issuer.generate_offer(
-            [0x42; 32],
-            PubkeyThumbprint([0x11; 32]),
-            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
-            StatusListRef::new("https://x/0.cbor", 0, 0).unwrap(),
-            1_700_000_000_000,
-            1_800_000_000_000,
-            None,
-            1_700_000_000_000,
-        );
+        let offer = issuer
+            .generate_offer(
+                [0x42; 32],
+                PubkeyThumbprint([0x11; 32]),
+                ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+                StatusListRef::new("https://x/0.cbor", 0, 0).unwrap(),
+                1_700_000_000_000,
+                1_800_000_000_000,
+                None,
+                1_700_000_000_000,
+            )
+            .expect("witnessed offer");
         assert_eq!(offer.credential_configuration_ids.len(), 1);
         assert!(!offer
             .grants
