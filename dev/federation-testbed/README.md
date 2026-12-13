@@ -582,7 +582,14 @@ text and file delivery before cutting the link. A separate synthetic
 attachment exercises storage integrity. The probe checks relay files for
 plaintext markers, changes one fixture chunk in the relay's storage, and
 requires the receiving client to report a digest mismatch and publish
-no attachment bytes.
+no attachment bytes. Before cutting the link, the probe applies 90 ms of
+delay, 5% packet loss, and an immediate-send gap of six packets on each
+inter-Site interface with Linux netem. A numbered datagram control observes
+delay, loss, and reordered arrivals in each direction. With the same queues
+still in place, SimpleX delivers fresh text and byte-verified files both ways.
+Use a Linux kernel with `sch_netem` for the two-Site check.
+[Linux netem reference](https://man7.org/linux/man-pages/man8/tc-netem.8.html)
+
 While the link is down, both LANs still exchange text
 and verify a local file transfer. Both cross-site senders accept a synthetic
 message and attachment. Each recipient has an eight-second observation
