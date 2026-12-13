@@ -23,6 +23,8 @@ on:
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/parser/**"
+      - "dev/check-cbor-resource-vectors.py"
       - "spec/vectors/transparency/**"
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
@@ -72,6 +74,8 @@ on:
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
       - "spec/vectors/cose/**"
+      - "spec/vectors/parser/**"
+      - "dev/check-cbor-resource-vectors.py"
       - "spec/vectors/transparency/**"
       - "spec/vectors/checkpoint/**"
       - "spec/vectors/keyfile/**"
@@ -128,6 +132,10 @@ jobs:
           cache: false
       - name: Rust verifies reciprocal fixtures and strict profile
         run: cargo test -p prudent-core --all-features --test cose_standard_profile
+      - name: Verify the locked CBOR resource profile in Rust and independent fixture bytes
+        run: |
+          cargo test -p prudent-core --all-features --test cbor_resource_limits
+          python3 dev/check-cbor-resource-vectors.py
       - name: Rust verifies locked codec corpus
         run: cargo test -p prudent-conformance --test codec_vectors
       - name: Rust network-bound control fixtures
