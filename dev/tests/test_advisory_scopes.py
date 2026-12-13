@@ -32,7 +32,7 @@ class ScopeGateTests(unittest.TestCase):
         return next(n for n in self.metadata["resolve"]["nodes"] if n["id"].split(":")[1].split("@")[0] == package)
 
     def test_captured_real_report_and_graph_pass(self):
-        self.assertEqual(len(self.check()["reviewed_maintenance_notices"]), 4)
+        self.assertEqual(len(self.check()["reviewed_maintenance_notices"]), 5)
 
     def test_vulnerability_on_previously_allowed_package_is_rejected(self):
         finding = copy.deepcopy(self.notice("chrono"))
@@ -108,6 +108,12 @@ class ScopeGateTests(unittest.TestCase):
     def test_hax_parent_becoming_runtime_library_fails(self):
         next(p for p in self.metadata["packages"] if p["name"] == "hax-lib-macros")["targets"] = [{"kind": ["lib"]}]
         with self.assertRaisesRegex(gate.GateError, "procedural macro"): self.check()
+
+    def test_binding_generator_parent_becoming_runtime_library_fails(self):
+        parent = next(p for p in self.metadata["packages"] if p["name"] == "askama_derive")
+        parent["targets"] = [{"kind": ["lib"]}]
+        with self.assertRaisesRegex(gate.GateError, "parent is no longer a procedural macro"):
+            self.check()
 
     def test_expiration_and_future_review_fail(self):
         for today in [dt.date(2027, 1, 16), dt.date(2026, 12, 9)]:
