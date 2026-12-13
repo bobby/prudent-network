@@ -9,8 +9,8 @@ import re
 import sys
 
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, read_json,
-    text_pattern, version_one,
+    EVIDENCE, SHA256, InputError, approved_inputs, approved_plan, bounded_list, duration,
+    object_fields, observation_worksheet, read_json, text_pattern, version_one,
 )
 
 MAX_ENDPOINTS = 128
@@ -231,6 +231,14 @@ def summarize(approved, observed, approved_digest, approval_digest):
     }
 
 
+def worksheet(args):
+    plan = approved_plan(args.plan, args.approved_plan_sha256, args.approval_sha256)
+    _, _, routes = plan_from(plan)
+    rows = ({"mode": mode, "sender": sender, "receiver": receiver}
+            for mode, sender, receiver in sorted(routes))
+    return observation_worksheet(args.approved_plan_sha256, args.approval_sha256, rows)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -239,16 +247,24 @@ def main(argv=None):
     mode.add_argument("--plan", type=Path, help="check observations against this approved plan")
     parser.add_argument("--approved-plan-sha256")
     parser.add_argument("--approval-sha256")
-    parser.add_argument("--results", type=Path)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--results", type=Path)
+    output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     args = parser.parse_args(argv)
     evidence_options = (args.approved_plan_sha256, args.approval_sha256, args.results)
-    if args.draft_plan_from is not None and any(option is not None for option in evidence_options):
+    if args.draft_plan_from is not None and (args.worksheet or any(option is not None for option in evidence_options)):
         parser.error("--draft-plan-from uses only the draft input")
-    if args.plan is not None and any(option is None for option in evidence_options):
-        parser.error("--plan requires --approved-plan-sha256, --approval-sha256 and --results")
+    if args.plan is not None:
+        if args.approved_plan_sha256 is None or args.approval_sha256 is None:
+            parser.error("--plan requires --approved-plan-sha256 and --approval-sha256")
+        if not args.worksheet and args.results is None:
+            parser.error("--plan requires either --worksheet or --results")
     try:
         if args.draft_plan_from is not None:
             print(json.dumps(draft_plan(args.draft_plan_from), indent=2, sort_keys=True))
+            return 0
+        if args.worksheet:
+            print(json.dumps(worksheet(args), indent=2))
             return 0
         report = summarize(args.plan, args.results, args.approved_plan_sha256, args.approval_sha256)
     except InputError as error:

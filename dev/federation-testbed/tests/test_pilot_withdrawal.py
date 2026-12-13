@@ -175,6 +175,46 @@ print(Path(__file__).with_name("verified.json").read_text())
                         self.receipt("ordinary", "a-r01")["inventory_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
 
+    def test_worksheet_lists_all_probes_without_claiming_a_publication(self):
+        self.plan["receivers"][0]["paths"].append("ipv6-udp")
+        completed, _ = self.invoke()
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        digest = hashlib.sha256(self.plan_file.read_bytes()).hexdigest()
+        command = [
+            sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
+            "--approved-plan-sha256", digest, "--approval-sha256", APPROVAL_DIGEST,
+            "--issuance-roster", str(self.roster_file), "--worksheet",
+        ]
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sheet = json.loads(result.stdout)
+        self.assertEqual(sheet["plan_sha256"], digest)
+        self.assertEqual(sheet["approval_sha256"], APPROVAL_DIGEST)
+        self.assertIsNone(sheet["withdrawal_generation"])
+        self.assertIsNone(sheet["withdrawal_snapshot_sha256"])
+        self.assertCountEqual(sheet["observations"], [
+            {"receiver": receiver["id"], "credential": credential["id"], "case": case,
+             "path": path, "outcome": "missing", "evidence": None}
+            for receiver in self.plan["receivers"] for credential in self.plan["credentials"]
+            for case in receiver["cases"] for path in receiver["paths"]
+        ])
+        self.assertNotIn(self.roster["subject"], result.stdout)
+        for fingerprint in self.fingerprints:
+            self.assertNotIn(fingerprint, result.stdout)
+        self.assertEqual(self.invoke(result_fields=sheet)[0].returncode, 2)
+
+        sheet["withdrawal_generation"] = self.snapshot_generation
+        sheet["withdrawal_snapshot_sha256"] = hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
+        recorded, report = self.invoke(result_fields=sheet)
+        self.assertEqual(recorded.returncode, 1, recorded.stderr)
+        self.assertFalse(report["withdrawal_checks_pass"])
+        self.assertEqual(sum(case["missing"] for case in report["cases"].values()), len(sheet["observations"]))
+
+        self.roster_file.write_bytes(self.roster_file.read_bytes() + b"\n")
+        rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+
     def test_withdrawal_from_an_older_run_fails_with_the_same_plan_and_receipts(self):
         process, report = self.invoke(approved_run="b2" * 32)
         self.assertEqual(process.returncode, 2)
