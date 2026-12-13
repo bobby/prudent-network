@@ -119,6 +119,69 @@ Continue recording cross-site pending or failed delivery, correspondent
 verification, effective withdrawal, authority recovery, privacy and operator
 sign-off using the field cases above.
 
+## Check effective Nebula withdrawal
+
+Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
+with the two Site operators. Use restricted evidence storage for the plan,
+results, the mapping of synthetic labels to certificates and receivers, and
+the verified signed publication and receipt check. Preserve the actual
+observations for review. Use the
+[receiver acknowledgement checker](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
+to verify the signed withdrawal generation and reported receiver application.
+
+The withdrawal plan contains the following fields.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id` and the approved array of `cases`. Include `ordinary` for every receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
+| `credentials` | Synthetic labels such as `cred-01` for every still-valid certificate of the withdrawn device, including the original and overlapping renewal. Confirm coverage against the issuance inventory. |
+| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
+
+Record one result for every receiver, case and credential in the plan. Use
+a JSON object with `version: 1`, `plan_sha256`, the authenticated publication's
+`withdrawal_generation`, and an `observations` array. Each row has
+`receiver`, `case`, `credential`, `outcome`, and an opaque `evidence`
+reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
+A missing probe may be omitted or recorded with `"outcome":"missing"` and
+either an evidence reference or `null`.
+
+For `"outcome":"observed"`, include these additional fields.
+
+- Record `baseline_allowed` from the pre-withdrawal traffic check with that
+  certificate and `control_delivered` from the unaffected client's traffic
+  after denial. For live cases also observe the connection carrying traffic
+  before withdrawal. Check that the target certificate remains valid apart
+  from withdrawal during the observation.
+- Record `applied_generation` and monotonic `apply_ms` at the receiver's
+  acknowledgement or confirmed recovery of the already acknowledged
+  generation. Record `fresh_denial_ms` at the first observed sustained
+  rejection of fresh access. For `ordinary`, `delayed-apply` and
+  `failed-apply`, also record `established_denial_ms` for the connection
+  that was already carrying traffic.
+- Use the issuer decision as the elapsed-time origin for `ordinary`, restored
+  publisher reachability for `delayed-apply`, the retry for `failed-apply`,
+  and startup of the recovered receiver for `restart` and `older-restore`.
+  Keep the complete decision-to-denial timeline in restricted evidence. Test
+  fresh access against the running receiver after startup.
+- Record `sustained_ms` as the measured observation window after achieving
+  all required denial outcomes. Exercise both the denied path and retained
+  control during that window.
+
+```sh
+python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
+  --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+  --results "$private_withdrawal_observations" > withdrawal-summary.json
+```
+
+The checker returns 0 for complete passing observations, 1 for failed or
+incomplete coverage, and 2 for invalid records. Its summary contains counts
+and the maximum observed application and denial times for complete passing
+cases. Receiver and credential labels, raw receipts and evidence references
+stay in restricted storage. The checker evaluates recorded observations.
+The reviewer still checks field captures, publisher and receiver receipts,
+group removal and outage limits.
+
 ## Return to baseline and sign off
 
 Return each site to its approved baseline after testing. Verify the retained
