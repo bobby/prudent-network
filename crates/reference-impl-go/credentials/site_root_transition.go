@@ -260,9 +260,23 @@ func sharesRootSigningKey(left, right KeySet) bool {
 }
 
 func (state SiteRootAuthority) recoveryPolicyID(successor KeySet) ([32]byte, error) {
+	if sharesRootSigningKey(state.Root, successor) {
+		return [32]byte{}, errRootTransition
+	}
+	if len(state.RecoveryKeys) > maxRootApprovers {
+		return [32]byte{}, errRootTransition
+	}
+	for _, approver := range state.RecoveryKeys {
+		if sharesRootSigningKey(approver, successor) {
+			return [32]byte{}, errRootTransition
+		}
+	}
+	return state.pinnedRecoveryPolicyID()
+}
+
+func (state SiteRootAuthority) pinnedRecoveryPolicyID() ([32]byte, error) {
 	count := len(state.RecoveryKeys)
-	if state.Threshold <= 0 || state.Threshold > count || count > maxRootApprovers ||
-		sharesRootSigningKey(state.Root, successor) {
+	if state.Threshold <= 0 || state.Threshold > count || count > maxRootApprovers {
 		return [32]byte{}, errRootTransition
 	}
 	input := []byte("prudent-site-root-recovery-policy-v1\x00")
@@ -270,7 +284,7 @@ func (state SiteRootAuthority) recoveryPolicyID(successor KeySet) ([32]byte, err
 		input = append(binary.BigEndian.AppendUint64(input, 1), byte(value))
 	}
 	for i, approver := range state.RecoveryKeys {
-		if sharesRootSigningKey(approver, state.Root) || sharesRootSigningKey(approver, successor) {
+		if sharesRootSigningKey(approver, state.Root) {
 			return [32]byte{}, errRootTransition
 		}
 		for _, prior := range state.RecoveryKeys[:i] {
@@ -306,6 +320,15 @@ func SiteRootReceiptReference(wire []byte) (transparency.CheckpointReference, er
 // checkpoint or an ancestor authenticated against the current head.
 func VerifySiteRootProofsWithReceipt(wire []byte, state SiteRootAuthority,
 	receipt transparency.CheckpointReceipt, nowMS uint64) (SiteRootTransition, error) {
+	decoded, err := decodeSiteRootProofs(wire)
+	if err != nil {
+		return SiteRootTransition{}, err
+	}
+	return decoded.verifyReceipt(state, receipt, nowMS)
+}
+
+func (decoded decodedSiteRootProofs) verifyReceipt(state SiteRootAuthority,
+	receipt transparency.CheckpointReceipt, nowMS uint64) (SiteRootTransition, error) {
 	if !receipt.ValidAt(nowMS) {
 		return SiteRootTransition{}, ErrTime
 	}
@@ -314,7 +337,7 @@ func VerifySiteRootProofsWithReceipt(wire []byte, state SiteRootAuthority,
 		return SiteRootTransition{}, errRootTransition
 	}
 	reference := receipt.Reference()
-	return verifySiteRootProofs(wire, state, rootCheckpointReference{
+	return decoded.verify(state, rootCheckpointReference{
 		LogID: floor.LogID, RootHash: reference.RootHash, TreeSize: reference.TreeSize,
 	}, nowMS)
 }
@@ -324,6 +347,10 @@ func verifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint rootC
 	if err != nil {
 		return SiteRootTransition{}, err
 	}
+	return decoded.verify(state, checkpoint, nowMS)
+}
+
+func (decoded decodedSiteRootProofs) verify(state SiteRootAuthority, checkpoint rootCheckpointReference, nowMS uint64) (SiteRootTransition, error) {
 	proofs, logged, claim := decoded.proofs, decoded.successor, decoded.claim
 	policy, err := state.recoveryPolicyID(claim.Successor)
 	if err != nil || claim.Issuer != state.Issuer || claim.Scope != state.Scope ||
