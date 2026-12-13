@@ -91,6 +91,8 @@ pub mod nebula_host_key;
 #[cfg(feature = "crypto")]
 pub mod nebula_withdrawals;
 #[cfg(feature = "crypto")]
+pub mod oid4vci;
+#[cfg(feature = "crypto")]
 pub mod reaffirmation;
 #[cfg(feature = "crypto")]
 pub mod routing;
