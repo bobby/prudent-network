@@ -18,6 +18,14 @@ missing-issuance count as an incomplete outcome after publishing known denies.
 Protect the inventory and publisher keys separately from the public-key pin
 and the HTTPS artifact directory.
 
+Create a new deployment's first publication explicitly. If the output file
+is missing on an existing deployment, ordinary scheduling fails before
+consuming withdrawal markers. Recovery uses the independently retained
+signed publication and its approved digest as a minimum. It also checks any
+surviving publication so a recovery input cannot discard newer known denies.
+Operators separately check the restored private issuance history and signer
+time floor before resuming scheduled publication.
+
 The Linux scheduler example invokes the existing one-shot authenticated
 receiver pull. Operations retain the receiver generation and use unit results
 and local status for reporting failures. A receiver's acknowledged reload is
