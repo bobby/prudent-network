@@ -291,6 +291,19 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert_eq!(clear["withdrawal_confirmed"], false);
     assert!(!marker.exists());
 
+    let catalogue = root.join("snapshot.cbor");
+    if online {
+        let bytes = fs::read(&catalogue).unwrap();
+        fs::remove_file(&catalogue).unwrap();
+        let missing: serde_json::Value =
+            serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+        assert_eq!(missing["https_catalogue_unavailable"], true);
+        assert_eq!(missing["withdrawal_confirmed"], false);
+        assert_eq!(missing["unavailable_buckets"], 1);
+        assert!(!marker.exists());
+        fs::write(&catalogue, bytes).unwrap();
+    }
+
     let confirm = || {
         write_status(2, now + 1, 0x80);
         let withdrawn: serde_json::Value =
@@ -315,6 +328,21 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert_eq!(retained["unavailable_buckets"], usize::from(!online));
         assert_eq!(retained["unavailable_refreshes"], usize::from(online));
         assert!(marker.is_file());
+        if online {
+            assert_eq!(retained["https_catalogue_unavailable"], false);
+            fs::remove_file(&marker).unwrap();
+            fs::write(&catalogue, [0xff]).unwrap();
+            let malformed: serde_json::Value =
+                serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+            assert_eq!(malformed["https_catalogue_unavailable"], true);
+            assert_eq!(malformed["unavailable_refreshes"], 0);
+            assert_eq!(malformed["unavailable_buckets"], 1);
+            assert_eq!(malformed["withdrawal_confirmed"], true);
+            assert!(marker.is_file());
+            fs::remove_file(&catalogue).unwrap();
+            assert!(!invoke(member_keys.thumbprint().0).status.success());
+            assert!(!output.exists());
+        }
     };
     if let Some(source) = &https {
         let encoded = Zeroizing::new(STANDARD.encode(member_secrets.x25519.as_bytes()));
@@ -635,7 +663,7 @@ fn publish_reconciled_inventory(
         );
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    // The HTTPS status source is unavailable. Retained evidence
+    // The configured HTTPS catalogue is missing. Retained evidence
     // recreates the marker independently of any damaged sibling record.
     fs::remove_file(marker).unwrap();
     let first = publish_degraded(&records, &publication);
@@ -643,12 +671,23 @@ fn publish_reconciled_inventory(
     assert_eq!(first["changed"], true);
     assert_eq!(first["reconciliation"]["records_checked"], 2);
     assert_eq!(first["reconciliation"]["invalid_records"], 1);
-    assert_eq!(first["reconciliation"]["unavailable_buckets"], 0);
-    assert_eq!(first["reconciliation"]["unavailable_refreshes"], 1);
+    assert_eq!(first["reconciliation"]["https_catalogue_unavailable"], true);
+    assert_eq!(first["reconciliation"]["unavailable_buckets"], 1);
+    assert_eq!(first["reconciliation"]["unavailable_refreshes"], 0);
     assert_eq!(first["reconciliation"]["withdrawn_subjects"], 1);
     assert!(marker.is_file());
 
     let signed = fs::read(&publication).unwrap();
+    fs::remove_file(records.join("damaged.json")).unwrap();
+    let unchanged = publish_degraded(&records, &publication);
+    assert_eq!(unchanged["reconciliation"]["invalid_records"], 0);
+    assert_eq!(
+        unchanged["reconciliation"]["https_catalogue_unavailable"],
+        true
+    );
+    assert_eq!(unchanged["changed"], false);
+    assert_eq!(fs::read(&publication).unwrap(), signed);
+
     let recovered = publications.join("recovered.cose");
     let second = publish_degraded(&root.join("missing-enrollments"), &recovered);
     assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");

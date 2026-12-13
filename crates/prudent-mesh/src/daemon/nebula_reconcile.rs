@@ -7,10 +7,14 @@ use prudent_admission::{
         confirm_recorded_withdrawals,
         nebula::{NebulaAgent, NebulaAgentConfig},
     },
-    verifier::{HttpsStatusProvider, KnownStatusRef, KnownStatusReferences, StatusBucketProvider},
+    verifier::{
+        HttpsStatusProvider, KnownStatusRef, KnownStatusReferences, RawStatusBucketProvider,
+        SignedStatusProvider, StatusBucketProvider, StatusError,
+    },
 };
 use prudent_core::{
     clock::{Clock, DecisionTime},
+    codec::cose_sign1::Ed25519Envelope,
     credentials::{DidUri, StatusListRef},
     identity::PubkeyThumbprint,
 };
@@ -52,6 +56,7 @@ pub struct Reconciliation {
     pub unavailable_buckets: usize,
     pub invalid_references: usize,
     pub unavailable_refreshes: usize,
+    pub https_catalogue_unavailable: bool,
     pub records_checked: usize,
     pub invalid_records: usize,
     pub withdrawn_subjects: usize,
@@ -211,6 +216,18 @@ fn load_directory(
     Ok((targets, invalid))
 }
 
+// SignedStatusProvider can still read authenticated denials from history.
+// Its live fetch always fails while the HTTPS catalogue is unavailable.
+struct UnavailableCatalogue;
+
+impl RawStatusBucketProvider for UnavailableCatalogue {
+    fn fetch_envelope(&self, _url: &str) -> Result<Ed25519Envelope, StatusError> {
+        Err(StatusError::Transport(
+            "HTTPS status catalogue unavailable".into(),
+        ))
+    }
+}
+
 pub async fn reconcile(
     config: DaemonConfig,
     deployment: [u8; 32],
@@ -219,7 +236,7 @@ pub async fn reconcile(
     clock: Arc<dyn Clock>,
 ) -> Result<Reconciliation, DaemonError> {
     let source_clock = clock.clone();
-    let (targets, invalid_records, provider, refresh) = tokio::task::spawn_blocking(move || {
+    let inputs = tokio::task::spawn_blocking(move || {
         let (targets, invalid_records) = match records {
             RecordSource::File(path) => {
                 let bytes = read_private_record(&path).map_err(|_| {
@@ -245,17 +262,29 @@ pub async fn reconcile(
                 .ok_or(DaemonError::NebulaEnrollment(
                     "configure an admission source",
                 ))?;
-        let (provider, refresh): (Arc<dyn StatusBucketProvider>, _) = match config.status_source {
+        let (provider, refresh, https_catalogue_unavailable): (
+            Arc<dyn StatusBucketProvider>,
+            _,
+            _,
+        ) = match config.status_source {
             StatusSourceKind::Https => {
-                let snapshot = trust_anchors::load_admission_snapshot(snapshot_path)?;
-                let source = Arc::new(
-                    HttpsStatusProvider::new(&snapshot.buckets, history, source_clock).map_err(
-                        |source| DaemonError::HttpsStatus {
-                            source: Box::new(source),
-                        },
-                    )?,
-                );
-                (source.clone(), Some(source))
+                let source = trust_anchors::load_admission_snapshot(snapshot_path)
+                    .ok()
+                    .and_then(|snapshot| {
+                        HttpsStatusProvider::new(&snapshot.buckets, history.clone(), source_clock)
+                            .ok()
+                    });
+                match source {
+                    Some(source) => {
+                        let source = Arc::new(source);
+                        (source.clone(), Some(source), false)
+                    }
+                    None => (
+                        Arc::new(SignedStatusProvider::new(UnavailableCatalogue, history)),
+                        None,
+                        true,
+                    ),
+                }
             }
             StatusSourceKind::Snapshot => {
                 let provider = crate::trust::admission_snapshot::build_file_status_provider(
@@ -266,13 +295,20 @@ pub async fn reconcile(
                     path: snapshot_path.to_path_buf(),
                     source,
                 })?;
-                (provider, None)
+                (provider, None, false)
             }
         };
-        Ok::<_, DaemonError>((targets, invalid_records, provider, refresh))
+        Ok::<_, DaemonError>((
+            targets,
+            invalid_records,
+            provider,
+            refresh,
+            https_catalogue_unavailable,
+        ))
     })
     .await
     .map_err(|_| DaemonError::BlockingStartup("load Nebula withdrawal record"))??;
+    let (targets, invalid_records, provider, refresh, https_catalogue_unavailable) = inputs;
     let unavailable_refreshes = match refresh {
         Some(source) => source.refresh().await.unavailable,
         None => 0,
@@ -302,6 +338,7 @@ pub async fn reconcile(
             unavailable_buckets: outcome.unavailable_buckets,
             invalid_references: outcome.invalid_references,
             unavailable_refreshes,
+            https_catalogue_unavailable,
             records_checked: targets.len(),
             invalid_records,
             withdrawn_subjects: outcome.revoked.len(),
