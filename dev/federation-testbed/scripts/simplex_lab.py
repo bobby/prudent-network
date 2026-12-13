@@ -435,10 +435,7 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
     }
 
 
-def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
-    source = directory / "synthetic-transfer.bin"
-    destination = directory / "received-transfer.bin"
-    source.write_bytes(hashlib.shake_256(b"Prudent local synthetic file").digest(131072))
+def offer_transfer(sender, recipient, peer, source):
     sender.command(f"/f @{peer} {source}")
 
     def has_transfer(item):
@@ -448,7 +445,14 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
         has_transfer(item) for item in event["chatItems"]
     ))["chatItems"]
     file_item = next(item for item in items if has_transfer(item))
-    file_id = file_item["chatItem"]["file"]["fileId"]
+    return file_item["chatItem"]["file"]["fileId"]
+
+
+def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
+    source = directory / "synthetic-transfer.bin"
+    destination = directory / "received-transfer.bin"
+    source.write_bytes(hashlib.shake_256(b"Prudent local synthetic file").digest(131072))
+    file_id = offer_transfer(sender, recipient, peer, source)
     source_data = source.read_bytes()
     verified_relay_files = 0
     if relay_messages:
