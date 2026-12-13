@@ -126,6 +126,34 @@ class PilotDeliveryTests(unittest.TestCase):
         self.assertIsNone(result)
         self.assertIn("client-behind-router", process.stderr)
 
+    def test_behind_router_endpoint_requires_inbound_and_outbound_cross_site_routes(self):
+        online_routes = {
+            route["sender"]: index for index, route in enumerate(self.plan["routes"])
+            if route["mode"] == "nebula-online"
+        }
+
+        def swap_receivers(one, another):
+            first, second = online_routes[one], online_routes[another]
+            for records in (self.plan["routes"], self.observations):
+                records[first]["receiver"], records[second]["receiver"] = (
+                    records[second]["receiver"], records[first]["receiver"]
+                )
+
+        # Use distinct routed and non-routed cross-Site endpoints so each
+        # subtest removes only one required direction.
+        swap_receivers("a-linux-01", "a-linux-02")
+        swap_receivers("b-linux-01", "b-linux-02")
+        for first, second in (("a-linux-01", "b-ios-01"), ("b-linux-02", "a-ios-01")):
+            with self.subTest(replaced_route=first):
+                swap_receivers(first, second)
+                try:
+                    process, result = self.invoke()
+                    self.assertEqual(process.returncode, 2, process.stderr)
+                    self.assertIsNone(result)
+                    self.assertIn("client-behind-router", process.stderr)
+                finally:
+                    swap_receivers(first, second)
+
     def test_cross_site_lan_routes_are_rejected(self):
         route = next(route for route in self.plan["routes"] if route["mode"] == "plain-lan")
         route["receiver"] = "b-ios-01"
