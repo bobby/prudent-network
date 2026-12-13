@@ -184,6 +184,97 @@ def require(condition, label):
         raise RuntimeError(label)
 
 
+def reload_lab_receiver(nebula, directory, nodes, receiver):
+    result = json.loads(run(*namespace(nodes[receiver], nebula, "ctl", "-config",
+                                       config_path(directory, receiver), "reload", "-json")))
+    require(result.get("ok") is True, f"rotation reload was not acknowledged by receiver {receiver}")
+
+
+def renew_host_certificate(certificate, directory, index):
+    current = directory / f"node-{index}.crt"
+    original, = json.loads(run(certificate, "print", "-json", "-path", current))
+    details = original["details"]
+    public_file = directory / f"node-{index}.pub"
+    public_key = b64encode(bytes.fromhex(original["publicKey"])).decode("ascii")
+    public_file.write_text(
+        f"-----BEGIN NEBULA X25519 PUBLIC KEY-----\n{public_key}\n-----END NEBULA X25519 PUBLIC KEY-----\n"
+    )
+    renewed_path = directory / f"node-{index}-renewed.crt"
+    run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
+        "-ca-key", directory / "renewal.key", "-name", details["name"], "-duration", "15m",
+        "-networks", ",".join(details["networks"]), "-groups", ",".join(details["groups"]),
+        "-in-pub", public_file, "-out-crt", renewed_path)
+    renewed, = json.loads(run(certificate, "print", "-json", "-path", renewed_path))
+    require(renewed["publicKey"] == original["publicKey"]
+            and renewed["details"]["issuer"] != details["issuer"],
+            "host renewal did not preserve its key and change its issuing CA")
+    renewed_path.replace(current)
+
+
+def check_ca_retirement(stack, nebula, certificate, directory, nodes, receivers, start_daemon):
+    old_index = 8
+    old_node = network_node(stack, old_index)
+    nodes[old_index] = old_node
+    write_config(directory, old_index, tuple(receivers), False)
+    old_cert = directory / f"node-{old_index}.crt"
+    run(certificate, "sign", "-ca-crt", directory / "original.crt",
+        "-ca-key", directory / "original.key", "-name", "old-ca-control",
+        "-duration", "15m", "-networks", f"10.252.0.{old_index}/24", "-groups", "peers",
+        "-out-crt", old_cert, "-out-key", old_cert.with_suffix(".key"))
+    old, = json.loads(run(certificate, "print", "-json", "-path", old_cert))
+    expiry = datetime.fromisoformat(old["details"]["notAfter"]).timestamp()
+
+    old_daemon = start_daemon(old_index, "old-ca-control.log")
+    old_sessions = {}
+    retained_sessions = {}
+    for receiver in receivers:
+        eventually(lambda: echo_once(old_node, receiver),
+                   f"old-CA control could not connect before retirement at receiver {receiver}")
+        old_sessions[receiver] = open_client(stack, old_node, receiver)
+        retained_sessions[receiver] = open_client(stack, nodes[4], receiver)
+        for session in (old_sessions[receiver], retained_sessions[receiver]):
+            require(read_line(session) == "connected" and ping(session) == "echo",
+                    f"rotation control did not establish traffic at receiver {receiver}")
+
+    renew_host_certificate(certificate, directory, 1)
+    reload_lab_receiver(nebula, directory, nodes, 1)
+    require(ping(old_sessions[1]) == "echo" and ping(retained_sessions[1]) == "echo",
+            "renewing the receiver interrupted traffic during CA overlap")
+    outcomes = {}
+    for receiver in receivers:
+        receivers_config = config_path(directory, receiver)
+        rotation_config = receivers_config / "20-ca-rotation.yaml"
+        rotation_config.write_text(json.dumps({"pki": {"ca": str(directory / "renewal.crt")}}))
+        reload_lab_receiver(nebula, directory, nodes, receiver)
+        eventually(lambda: ping(old_sessions[receiver]) == "denied",
+                   f"retired CA kept established traffic at receiver {receiver}", seconds=12)
+        require(old_daemon.poll() is None and time.time() < expiry,
+                "old-CA control stopped or expired during the cutoff")
+        require(not echo_once(old_node, receiver),
+                f"retired CA could start new traffic at receiver {receiver}")
+        require(ping(retained_sessions[receiver]) == "echo" and echo_once(nodes[4], receiver),
+                f"renewed client lost access at receiver {receiver}")
+        require(not echo_once(nodes[3], receiver),
+                f"CA retirement reopened a blocklisted renewal certificate at receiver {receiver}")
+        outcomes[receiver] = {
+            "old_ca_established": "denied",
+            "old_ca_new_access": "denied",
+            "renewed_client": "allowed",
+        }
+    stop(old_daemon)
+    renew_host_certificate(certificate, directory, old_index)
+    control_config = config_path(directory, old_index)
+    config = json.loads(control_config.read_text())
+    config["pki"]["ca"] = str(directory / "renewal.crt")
+    control_config.write_text(json.dumps(config))
+    start_daemon(old_index, "renewal-only-control.log")
+    for receiver in receivers:
+        eventually(lambda: echo_once(old_node, receiver),
+                   f"renewal-only client could not establish a new tunnel at receiver {receiver}")
+        outcomes[receiver]["renewal_only_fresh_access"] = "allowed"
+    return outcomes
+
+
 def publisher_credentials(directory):
     credentials = directory / "transport"
     credentials.mkdir(mode=0o700)
@@ -797,6 +888,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "unexpired_control": "allowed",
                 }
             report["expiry_with_publisher_offline"] = expiry_outcomes
+            report["ca_retirement"] = check_ca_retirement(
+                stack, nebula, certificate, directory, nodes, receiver_indices, launch_daemon,
+            )
+            if simplex is not None:
+                alice, _, carol, _ = simplex
+                simplex_lab.exchange(carol, alice, "Alice", "synthetic-after-ca-retirement")
+                simplex_lab.exchange(alice, carol, "Carol", "synthetic-reply-after-ca-retirement")
+                report["simplex"]["retained_messages_after_ca_retirement"] = "delivered_both_directions"
         print(json.dumps(report))
 
 

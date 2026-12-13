@@ -150,6 +150,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(expiry[name]["new_access_after_restart"], "denied");
         assert_eq!(expiry[name]["unexpired_control"], "allowed");
     }
+    let rotation = report["ca_retirement"].as_object().unwrap();
+    assert_eq!(rotation.len(), 2);
+    for name in ["1", "5"] {
+        assert_eq!(rotation[name]["old_ca_established"], "denied");
+        assert_eq!(rotation[name]["old_ca_new_access"], "denied");
+        assert_eq!(rotation[name]["renewed_client"], "allowed");
+        assert_eq!(rotation[name]["renewal_only_fresh_access"], "allowed");
+    }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
         assert_eq!(simplex["previously_verified_contact"], true);
@@ -176,6 +184,10 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         );
         assert_eq!(simplex["observation_seconds_per_phase"], 8);
         assert_eq!(simplex["underlay_app_ports"], "denied");
+        assert_eq!(
+            simplex["retained_messages_after_ca_retirement"],
+            "delivered_both_directions"
+        );
     }
     println!("{report}");
 }

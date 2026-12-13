@@ -88,6 +88,22 @@ certificates during a renewal overlap. Enable the publisher and receiver timers
 only after the manual runs pass and the cadence satisfies the approved denial
 budget.
 
+## Retire the old Nebula CA
+
+Stage the approved new CA alongside the active CA before replacing host
+certificates. Record each renewal in the issuance inventory and verify
+reachability under the overlapping bundle. Rotate both receivers' own
+certificates before removing the old CA from their trust. Preserve their
+applied blocklists throughout the change.
+
+Use an unexpired, synthetic old-CA-only client to measure established and
+fresh access at each receiver after the cutoff. Check that the renewed
+control can still transfer traffic and that a previously withdrawn client
+with a current certificate remains denied. Confirm a fresh connection from
+a client that trusts only the new CA. Track the separate Prudent Site root
+and status authority changes in the field acceptance record.
+[Nebula CA rotation](https://nebula.defined.net/docs/guides/rotating-certificate-authority/)
+
 ## Exercise outage and return to service
 
 1. Record a successful baseline on both sites. Disconnect the approved
