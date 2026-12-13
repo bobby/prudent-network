@@ -1278,6 +1278,12 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
         require(set(receiver_outcomes) == set(receiver_indices), "receiver coverage incomplete")
         for receiver in receiver_indices:
+            if receiver in continuity:
+                restart_status = json.loads(run(*applier_for(receiver), "status"))
+                require(restart_status["target_generation"] == 3
+                        and restart_status["last_acknowledged_generation"] == 3
+                        and restart_status["reload_pending"],
+                        f"receiver {receiver} reported completion before its new process acknowledged the reload")
             for index in (2, 3):
                 require(not echo_once(nodes[index], receiver), f"node {index} gained access after receiver {receiver} restarted")
             eventually(lambda: echo_once(nodes[4], receiver), "retained member failed to reconnect after restart")
@@ -1287,12 +1293,20 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                                   if event.get("error") == "verify cert: certificate is in the block list"}
             require({f"{underlay_address(index)}:4242" for index in (2, 3)} <= rejected_addresses,
                     f"receiver {receiver} did not report both blocked handshakes")
+            if receiver in continuity:
+                publisher_route = ("unreachable", f"{publisher_address(receiver)}/32")
+                run(*namespace(nodes[receiver], "ip", "route", "add", *publisher_route))
+                try:
+                    require(not publisher_listening(receiver),
+                            f"receiver {receiver} still reached its publisher after restart")
+                    require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, receiver))
+                finally:
+                    run(*namespace(nodes[receiver], "ip", "route", "del", *publisher_route))
+                receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
             retained = json.loads(run(*applier_for(receiver), "status"))
             require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
-                    f"receiver {receiver} lost its generation acknowledgement across restart")
+                    f"receiver {receiver} did not acknowledge generation 3 after restart")
             receiver_outcomes[receiver].update(new_access_after_restart="denied", retained_control="allowed")
-            if receiver in continuity:
-                receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
         if signing_fixture is not None:
             fleet = check_fleet(

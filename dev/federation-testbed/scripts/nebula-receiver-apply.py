@@ -148,7 +148,8 @@ def stage_snapshot(state_path, target, source):
                               "reload_pending": True, "source": source})
 
 
-def prepare_start(config_dir, target):
+def prepare_start(config_dir, state_path):
+    target, acknowledged, pending, source = read_state(state_path, required=True)
     if target is None:
         raise ApplyError("stage an approved signed withdrawal snapshot before starting Nebula")
     fragment_path = config_dir / FRAGMENT_NAME
@@ -156,6 +157,10 @@ def prepare_start(config_dir, target):
     blocklist = target["pki"]["blocklist"]
     if current is not None and not set(current).issubset(blocklist):
         raise ApplyError("managed Nebula fragment conflicts with independent receiver state")
+    if not pending:
+        # The next process must acknowledge the retained target even if the fragment matches.
+        atomic_write(state_path, {"target": target, "last_acknowledged_generation": acknowledged,
+                                  "reload_pending": True, "source": source})
     if current != blocklist:
         atomic_write(fragment_path, {"pki": {"blocklist": blocklist, "disconnect_invalid": True}})
 
@@ -267,13 +272,13 @@ def main():
         if args.operation == "init-continuity":
             initialize_continuity(args.config_dir, state_path)
             return 0
-        if args.operation in ("status", "prepare-start"):
+        if args.operation == "prepare-start":
+            prepare_start(args.config_dir, state_path)
+            return 0
+        if args.operation == "status":
             target, acknowledged, pending, source = read_state(
                 state_path, required=args.continuity_dir is not None,
             )
-            if args.operation == "prepare-start":
-                prepare_start(args.config_dir, target)
-                return 0
             if target is not None and args.continuity_dir is not None:
                 fragment = retained_fragment(args.config_dir / FRAGMENT_NAME)
                 pending = pending or fragment != target["pki"]["blocklist"]
