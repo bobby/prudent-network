@@ -1,4 +1,4 @@
-/target/
+target/
 **/*.rs.bk
 
 # OS images for the hardware bench — large binaries, never commit (sourced
