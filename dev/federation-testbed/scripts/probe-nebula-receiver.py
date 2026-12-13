@@ -481,6 +481,7 @@ table inet prudent_lab {{
     retained = "synthetic-retained-before-withdrawal"
     simplex_lab.exchange(alice, bob, "Bob", alpha)
     simplex_lab.exchange(bob, alice, "Alice", beta)
+    direct_ratchet = simplex_lab.verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
     simplex_lab.exchange(carol, alice, "Alice", retained)
     transferred, relay_files = simplex_lab.verify_transfer(
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
@@ -513,6 +514,7 @@ table inet prudent_lab {{
         namesake.ready()
         sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
     return SimplexTrial(alice, bob, carol, smp, xftp, {
+        "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
         "group_sender_attribution": sender_attribution,
         "group_removal_online": group_online,
