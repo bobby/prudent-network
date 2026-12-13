@@ -92,6 +92,14 @@ enum Cmd {
         #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
         expected: Option<[u8; 32]>,
     },
+    /// Fingerprint the retained checkpoint and ancestry for recovery comparison.
+    #[cfg(feature = "admission-trust")]
+    CheckpointHistoryFingerprint {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+        expected: Option<[u8; 32]>,
+    },
     /// Initialize the configured history with a trusted checkpoint observation.
     #[cfg(feature = "admission-trust")]
     InitCheckpointHistory {
@@ -320,7 +328,7 @@ fn init_tracing() {
         .init();
 }
 
-#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+#[cfg(feature = "admission-trust")]
 fn parse_history_fingerprint(value: &str) -> Result<[u8; 32], &'static str> {
     let mut digest = [0; 32];
     hex::decode_to_slice(value, &mut digest)
@@ -388,6 +396,18 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 prudent_mesh::daemon::trust_anchors::status_history_fingerprint(&config, &time)?;
             if expected.is_some_and(|expected| expected != digest) {
                 return Err(DaemonError::StatusHistoryFingerprintMismatch);
+            }
+            println!("{}", hex::encode(digest));
+            Ok(())
+        }
+        #[cfg(feature = "admission-trust")]
+        Cmd::CheckpointHistoryFingerprint { config, expected } => {
+            use prudent_mesh::daemon::checkpoint;
+
+            let config = validate_config(&config)?;
+            let digest = checkpoint::fingerprint(checkpoint::configured_history(&config)?)?;
+            if expected.is_some_and(|expected| expected != digest) {
+                return Err(DaemonError::CheckpointHistoryFingerprintMismatch);
             }
             println!("{}", hex::encode(digest));
             Ok(())
