@@ -22,6 +22,18 @@ inventory and configuration in restricted operator storage. Use labels such as
 | Approved limits | Planned outage length, foreground delivery deadlines, actual access-denial deadline, signed status expiry and stale-authorization cutoff, and maximum clock uncertainty. Agree the observation window for missing delivery and the conditions for stopping the drill. |
 | Recovery baseline | Candidate and fallback binaries, backup references, restore verification steps, and access to the local consoles during an uplink outage. Document any signing-key operation independently from the application relay restore. |
 
+Keep the candidate record as a private JSON file with the following fields.
+All durations are in integer milliseconds.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the commit and separate app, device and relay artifact hashes in the private record. |
+| `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
+| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
+| `site_time_sources` | An object with strings `a` and `b`. Each operator records the approved time source and what they will check when the Site loses access to it. Use at most 512 characters per Site. |
+| `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
+
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
 and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
 in restricted storage. Generate a fresh run identifier for each drill,
@@ -37,8 +49,13 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
   --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster"
 ```
 
-Preflight checks the planned delivery routes, receiver coverage and exact issuance
-roster before producing an approval digest. Each Site operator reviews the
+Preflight checks the candidate record, planned delivery routes, receiver
+coverage and exact issuance roster before producing an approval digest. The
+candidate and withdrawal plan must name the same deployment. The isolation
+observation window and the delivery deadlines after an outage restart must
+fit within the planned outage. At the Site, verify that the declared time
+source, actual authority bounds and running source and release artifacts
+match the approved record. Each Site operator reviews the
 candidate record, plans and roster and retains the same
 `approval_sha256` with their confirmation through the agreed authenticated
 channel. Keep each operator's confirmation and its digest in the restricted

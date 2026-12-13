@@ -5,29 +5,70 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
-from pilot_evidence import SHA256, InputError, invalid_constant, read_bounded, text_pattern, unique_object
+from pilot_evidence import (
+    SHA256, InputError, duration, invalid_constant, object_fields, read_json,
+    text_pattern, unique_object, version_one,
+)
 
 MAX_CHECK_REPORT_BYTES = 64 * 1024
+MAX_PRIVATE_RECORD_CHARS = 64 * 1024
+MAX_TIME_SOURCE_CHARS = 512
+GIT_TREE = re.compile(r"[0-9a-f]{40}")
+
+
+def candidate_from(path):
+    raw, candidate = read_json(path)
+    object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
+                              "site_time_sources", "private_record"}, "candidate record")
+    if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
+        raise InputError("invalid candidate record version or Git tree")
+    if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
+        raise InputError("invalid candidate deployment")
+    private_record = candidate["private_record"]
+    if (not isinstance(private_record, str) or len(private_record) > MAX_PRIVATE_RECORD_CHARS
+            or not private_record.strip()):
+        raise InputError("missing or overlong private candidate record")
+    sources = candidate["site_time_sources"]
+    object_fields(sources, {"a", "b"}, "Site time sources")
+    if any(not isinstance(source, str) or len(source) > MAX_TIME_SOURCE_CHARS
+           or not source.strip() for source in sources.values()):
+        raise InputError("both Sites need a bounded time source description")
+    limits = candidate["operating_limits"]
+    object_fields(limits, {"planned_outage_ms", "signed_status_max_age_ms",
+                           "retained_authority_max_age_ms", "max_clock_uncertainty_ms"}, "operating limits")
+    if any(not duration(value, minimum=1) for key, value in limits.items()
+           if key != "max_clock_uncertainty_ms") or not duration(limits["max_clock_uncertainty_ms"]):
+        raise InputError("invalid candidate operating limit")
+    if limits["retained_authority_max_age_ms"] > limits["signed_status_max_age_ms"]:
+        raise InputError("retained authority bound exceeds the signed status age bound")
+    return raw, candidate
 
 
 def candidate_binding(args):
     if not text_pattern(args.run_id, SHA256) or args.run_id == "0" * 64:
         raise InputError("invalid pilot run identifier")
-    candidate = read_bounded(args.candidate_record)
-    if not candidate:
-        raise InputError("candidate record must be nonempty")
+    candidate_bytes, candidate = candidate_from(args.candidate_record)
+    delivery_digest, delivery = validated_plan("delivery", args.delivery_plan)
+    withdrawal_digest, withdrawal = validated_plan(
+        "withdrawal", args.withdrawal_plan, "--issuance-roster", args.issuance_roster,
+    )
+    if withdrawal["deployment"] != candidate["deployment"]:
+        raise InputError("candidate deployment does not match the withdrawal plan")
+    deadlines = delivery["deadlines_ms"]
+    if max(deadlines["outage-isolated"]["observation"],
+           *deadlines["outage-restarted"].values()) > candidate["operating_limits"]["planned_outage_ms"]:
+        raise InputError("delivery observation or restart deadline exceeds the planned outage")
     binding = {
         "version": 1,
         "purpose": "two-site-pilot-candidate-approval",
         "run_id": args.run_id,
-        "candidate_record_sha256": hashlib.sha256(candidate).hexdigest(),
-        "delivery_plan_sha256": validated_plan_digest("delivery", args.delivery_plan),
-        "withdrawal_plan_sha256": validated_plan_digest(
-            "withdrawal", args.withdrawal_plan, "--issuance-roster", args.issuance_roster,
-        ),
+        "candidate_record_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+        "delivery_plan_sha256": delivery_digest,
+        "withdrawal_plan_sha256": withdrawal_digest,
     }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
     binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
@@ -61,15 +102,16 @@ def check_report(kind, measurement, *arguments, description=None):
     return result.returncode == 0, report
 
 
-def validated_plan_digest(kind, path, *arguments):
+def validated_plan(kind, path, *arguments):
+    raw, plan = read_json(path)
     valid, report = check_report(
         kind, f"pilot-{kind}-plan", "--plan", path, "--validate-plan", *arguments,
         description=f"{kind} plan",
     )
     digest = report.get("plan_sha256")
-    if not valid or not text_pattern(digest, SHA256):
-        raise InputError(f"invalid {kind} plan validation result")
-    return digest
+    if not valid or digest != hashlib.sha256(raw).hexdigest():
+        raise InputError(f"invalid or changed {kind} plan")
+    return digest, plan
 
 
 def review_evidence(args, binding):
