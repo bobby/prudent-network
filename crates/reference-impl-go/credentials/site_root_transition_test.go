@@ -275,7 +275,9 @@ func TestRootTransitionNonemptyInclusionPaths(t *testing.T) {
 	}
 }
 
-func TestSiteRootProofsUseAnAuthenticatedLogObservation(t *testing.T) {
+func signedRootTransitionCheckpoint(t *testing.T) ([]byte, SiteRootAuthority, transparency.CheckpointPin,
+	transparency.CheckpointFloor, []byte) {
+	t.Helper()
 	const origin = "community.example/root-log"
 	const name = "community.example/root-log-key"
 	seed := bytes.Repeat([]byte{0x74}, ed25519.SeedSize)
@@ -302,11 +304,16 @@ func TestSiteRootProofsUseAnAuthenticatedLogObservation(t *testing.T) {
 	}
 	floor := transparency.CheckpointFloor{Origin: origin, LogID: pin.LogID(), RootHash: checkpoint.RootHash,
 		TreeSize: checkpoint.TreeSize, ObservedAtSeconds: rootCutoverMS / 1000}
-	trusted, err := pin.Restore(signed, floor)
+	wire, err := proofs.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := proofs.Encode()
+	return wire, authority, pin, floor, signed
+}
+
+func TestSiteRootProofsUseAnAuthenticatedLogObservation(t *testing.T) {
+	wire, authority, pin, floor, signed := signedRootTransitionCheckpoint(t)
+	trusted, err := pin.Restore(signed, floor)
 	if err != nil {
 		t.Fatal(err)
 	}
