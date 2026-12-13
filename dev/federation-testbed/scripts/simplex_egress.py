@@ -46,6 +46,10 @@ table inet {TABLE} {{
     run(*namespace(node, "ip", "-6", "addr", "add", f"2001:db8:1::{index}/64", "dev", "upstream", "nodad"))
     run(*namespace(node, "ip", "-4", "route", "add", "default", "dev", "upstream"))
     run(*namespace(node, "ip", "-6", "route", "add", "default", "dev", "upstream"))
+    return verify_guard_controls(node)
+
+
+def verify_guard_controls(node):
     run(*namespace(node, sys.executable, "-c", """
 import socket
 for family, destination in ((socket.AF_INET, '198.51.100.1'), (socket.AF_INET6, '2001:db8:2::1')):

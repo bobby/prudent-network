@@ -709,7 +709,12 @@ recipient does not observe delivery in five seconds, and verifies fresh
 traffic for a retained device. After healing, the pending message and a
 fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
-endpoint. Before withdrawing network access, the probe checks the same
+endpoint. The routed client's egress guard allows the provisioned Nebula
+peer addresses, the overlay relays, the local test API, and the isolated
+traffic probes. IPv4 and IPv6 test packets to unapproved destinations must
+hit its deny counter. The counter must then stay flat through link loss,
+withdrawal, and restart. Only aggregate TCP and UDP counts are retained.
+Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
 removal twice. The first member stays online. In the second case, the routed
 member's link is down when the owner removes it and the remaining members

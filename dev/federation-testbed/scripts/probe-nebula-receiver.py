@@ -22,6 +22,7 @@ import time
 
 from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab
+from simplex_egress import TABLE as EGRESS_TABLE, packet_count, verify_guard_controls
 
 VERSION = "1.12.0"
 DEPLOYMENT = "21" * 32
@@ -477,6 +478,47 @@ def issue_replacement_device(directory, authority, certificate, inventory, withd
             "replacement issuance did not preserve the earlier withdrawals")
 
 
+def install_routed_egress_guard(nodes):
+    node = nodes[ROUTED_MEMBER]
+    peers = ", ".join(underlay_address(index) for index in nodes if index != ROUTED_MEMBER)
+    echo_ipv4 = ", ".join(f"10.252.0.{index}" for index in (1, PARTITIONED_RECEIVER))
+    echo_ipv6 = ", ".join(overlay_ipv6(index) for index in (1, PARTITIONED_RECEIVER))
+    api = simplex_lab.CHAT_API_PORT
+    # Only the fixture's Nebula peers, application relays, loopback API
+    # and expected TCP/UDP lab probes need to leave the routed client.
+    rules = f"""
+table inet {EGRESS_TABLE} {{
+    counter denied {{}}
+    chain output {{
+        type filter hook output priority 0; policy accept;
+        meta l4proto != {{ tcp, udp }} return
+        oifname "lo" ip daddr 127.0.0.1 tcp dport {api} accept
+        oifname "lo" ip daddr 127.0.0.1 tcp sport {api} ct state established accept
+        oifname "upstream" ip daddr {{ {peers} }} udp sport 4242 udp dport 4242 accept
+        oifname "nebula0" ip daddr 10.252.0.1 tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} accept
+        oifname "nebula0" ip daddr {{ {echo_ipv4} }} meta l4proto {{ tcp, udp }} th dport {SERVICE_PORT} accept
+        oifname "nebula0" ip6 daddr {{ {echo_ipv6} }} meta l4proto {{ tcp, udp }} th dport {SERVICE_PORT} accept
+        counter name denied drop
+    }}
+}}
+"""
+    subprocess.run(namespace(node, "nft", "-f", "-"), input=rules, text=True, check=True, timeout=8)
+    # Only the isolated namespace gets fallback routes. Install them after
+    # the guard, to make attempted sends visible even for off-link addresses.
+    run(*namespace(node, "ip", "-4", "route", "add", "default", "via", ROUTER_LAN_ADDRESS))
+    run(*namespace(node, "ip", "-6", "addr", "add", "2001:db8:1::2/64", "dev", "upstream", "nodad"))
+    run(*namespace(node, "ip", "-6", "route", "add", "default", "dev", "upstream"))
+    return verify_guard_controls(node)
+
+
+def finish_routed_egress_guard(node, baseline):
+    denied = packet_count(node, "denied") - baseline
+    require(denied == 0, "routed client sent unapproved TCP or UDP traffic")
+    run(*namespace(node, "ip", "-4", "route", "del", "default", "via", ROUTER_LAN_ADDRESS))
+    run(*namespace(node, "ip", "-6", "route", "del", "default", "dev", "upstream"))
+    return {"guard_controls": "ipv4_and_ipv6_counted", "unapproved_tcp_or_udp_packets": denied}
+
+
 class SimplexTrial(NamedTuple):
     alice: simplex_lab.ChatClient
     bob: simplex_lab.ChatClient
@@ -484,6 +526,7 @@ class SimplexTrial(NamedTuple):
     alice_stack: ExitStack
     smp: str
     xftp: str
+    egress_baseline: int
     evidence: dict
 
 
@@ -492,6 +535,7 @@ def start_simplex(stack, directory, router, nodes, assets):
     application = directory / "simplex"
     application.mkdir(mode=0o700)
     simplex_lab.check_disconnected([router, *nodes.values()])
+    egress_baseline = install_routed_egress_guard(nodes)
     route = json.loads(run(*namespace(nodes[ROUTED_MEMBER], "ip", "-j", "route", "get", "192.0.2.1")))
     require(route[0].get("gateway") == ROUTER_LAN_ADDRESS
             and route[0].get("prefsrc") == ROUTED_ADDRESS,
@@ -566,7 +610,7 @@ table inet prudent_lab {{
         )
         namesake.ready()
         sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
-    return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, {
+    return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
         "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
         "group_sender_attribution": sender_attribution,
@@ -1560,6 +1604,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             restarted_file = check_simplex_withdrawal(
                 simplex, "after-restart", directory / "simplex", pending_attachments["after-restart"],
             )
+            routed_egress = finish_routed_egress_guard(nodes[ROUTED_MEMBER], simplex.egress_baseline)
             simplex_lab.check_disconnected(nodes.values())
             simplex_outcome = {
                 "previously_verified_contact": True,
@@ -1573,6 +1618,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 "queued_xftp_after_restart": restarted_file,
                 "observation_seconds_per_phase": 8,
                 "underlay_app_ports": "denied",
+                "routed_egress": routed_egress,
             }
         incomplete = directory / "incomplete-inventory.json"
         incomplete.write_text(json.dumps({**published, "generation": 4, "withdrawn_subjects_without_records": 1}))
