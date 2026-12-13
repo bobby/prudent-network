@@ -332,7 +332,7 @@ def create_private_group(owner, name, members):
     return group, member_group_ids, joined_members
 
 
-def verify_group_separation(alice, bob, carol):
+def verify_group_separation(alice, bob, carol, *, relay_directory):
     control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
     private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
     outbound = "synthetic-private-group-only-outbound"
@@ -358,7 +358,9 @@ def verify_group_separation(alice, bob, carol):
     require(bob.observe(
         "newChatItems", lambda event: has_message(event, outbound) or has_message(event, reply), seconds=8,
     ) is None, "a contact outside the private group received its content")
+    relay_files = verify_relay_storage(relay_directory, (outbound.encode(), reply.encode()))
     return {
+        "relay_files_without_group_fixture_plaintext": relay_files,
         "uninvited_join": "rejected",
         "private_delivery": "delivered_both_directions",
         "sampled_group_pair_reported_pq_ratchet": private_ratchet,
@@ -517,7 +519,13 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
     source_data = source.read_bytes()
     verified_relay_files = 0
     if relay_messages:
-        verified_relay_files = verify_relay_storage(directory, relay_messages, source_data)
+        queued_files = directory / "queued-files"
+        eventually(lambda: sum(file.stat().st_size for file in queued_files.rglob("*")
+                               if file.is_file()) >= len(source_data),
+                   "XFTP did not queue the transferred file for inspection")
+        markers = tuple(message.encode() for message in relay_messages)
+        markers += (source_data[:32], source_data[-32:])
+        verified_relay_files = verify_relay_storage(directory, markers)
     accepted = recipient.command(f"/fr {file_id} {destination}")
     require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
     recipient.event("rcvFileComplete")
@@ -525,16 +533,10 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
     return len(source_data), verified_relay_files
 
 
-def verify_relay_storage(directory, messages, file_sample):
+def verify_relay_storage(directory, markers):
     # Inspect only server-owned paths. The test user's client databases and
     # transfer files share a temporary parent with the servers.
-    markers = [message.encode("utf-8") for message in messages]
-    markers.extend((file_sample[:32], file_sample[-32:]))
     relay_directories = ("smp-config", "smp-state", "xftp-config", "xftp-state", "queued-files")
-    queued_files = directory / "queued-files"
-    eventually(lambda: sum(file.stat().st_size for file in queued_files.rglob("*")
-                           if file.is_file()) >= len(file_sample),
-               "XFTP did not queue the transferred file for inspection")
     files = [directory / "smp.log", directory / "xftp.log"]
     for relay_directory in relay_directories:
         files.extend(path for path in (directory / relay_directory).rglob("*") if path.is_file())

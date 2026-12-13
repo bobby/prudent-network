@@ -487,7 +487,7 @@ table inet prudent_lab {{
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
     check_routed_member_outage(router, alice, bob, carol)
-    separate_group = simplex_lab.verify_group_separation(alice, bob, carol)
+    separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol)
 
     def restart_bob():
