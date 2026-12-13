@@ -51,12 +51,26 @@ record and compares observations before either Site signs off.
 
 ## Exercise issuance and publication
 
-Use the operator's private inventory and the current admission-agent manifest
+Use a `prudent-meshd` build with `nebula-enrollment` and the approved
+normal-mode admission configuration. Build the presentation from the
+member's logged credential and any required trust and Group bundles.
+Witness the device and record its full thumbprint independently of the
+presentation. For HTTPS sources, the command verifies current refresh
+results. For an operator-managed file source, prepare the current signed
+status and checkpoint publications before executing it.
+
+```sh
+prudent-meshd project-nebula-enrollment --config "$issuer_config" \
+  --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --out "$new_private_manifest"
+```
+
+Use the operator's private inventory and the resulting issuance manifest
 for each witnessed device. Issue with the approved lifetime and address
 assignment and install the certificate only after the issuing command succeeds.
 Keep all original and renewal fingerprints in the inventory. Run the contact
 verification on the receiving device before recording a conversation as verified.
-[Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+[Verified enrollment](../decisions/ADR-0156-verified-nebula-enrollment.md) · [Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and

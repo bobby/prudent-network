@@ -134,6 +134,19 @@ enum Cmd {
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
+    /// Project a witnessed device's verified admission into a Nebula issuance manifest.
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    ProjectNebulaEnrollment {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "FILE")]
+        presentation: PathBuf,
+        /// Full device thumbprint obtained independently during enrollment.
+        #[arg(long, value_name = "HEX32")]
+        witnessed_device: String,
+        #[arg(long, value_name = "NEW_FILE")]
+        out: PathBuf,
+    },
     /// Sign a local inventory for a configured Nebula deployment.
     #[cfg(all(unix, not(madsim)))]
     SignNebulaWithdrawals {
@@ -394,6 +407,13 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             publish_new_file(&out, &bytes)
                 .map_err(|source| DaemonError::PublicBootstrapOutput { path: out, source })
         }
+        #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+        Cmd::ProjectNebulaEnrollment {
+            config,
+            presentation,
+            witnessed_device,
+            out,
+        } => cmd_project_nebula_enrollment(&config, presentation, &witnessed_device, &out),
         #[cfg(all(unix, not(madsim)))]
         Cmd::SignNebulaWithdrawals {
             snapshot,
@@ -442,6 +462,53 @@ fn cmd_build_credential_presentation(
         path: out.to_path_buf(),
         source,
     })
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+fn cmd_project_nebula_enrollment(
+    config: &std::path::Path,
+    presentation: PathBuf,
+    witnessed_device: &str,
+    out: &std::path::Path,
+) -> Result<(), DaemonError> {
+    use prudent_admission::agents::{
+        nebula::{NebulaAgent, NebulaAgentConfig},
+        MemberView,
+    };
+    use prudent_core::{
+        clock::{RegressionCheckedClock, SystemClock},
+        identity::PubkeyThumbprint,
+    };
+    use prudent_mesh::daemon::trust_anchors::verify_nebula_enrollment;
+    use std::sync::Arc;
+
+    let mut device = [0u8; 32];
+    hex::decode_to_slice(witnessed_device, &mut device).map_err(|_| {
+        DaemonError::NebulaEnrollment("expected a full hexadecimal device thumbprint")
+    })?;
+    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DaemonError::Runtime)?;
+    let verified = runtime.block_on(verify_nebula_enrollment(
+        validate_config(config)?,
+        presentation,
+        PubkeyThumbprint(device),
+        clock,
+    ))?;
+    let now = verified
+        .check_time()
+        .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;
+    let manifest = NebulaAgent::new(NebulaAgentConfig::new("."))
+        .manifest_for(&MemberView::from_verified(&verified), now)
+        .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
+    let bytes = serde_json::to_vec(&manifest)
+        .map_err(|_| DaemonError::NebulaEnrollment("cannot encode the issuance manifest"))?;
+    verified
+        .check_time()
+        .map_err(|_| DaemonError::NebulaEnrollment("admission expired before publication"))?;
+    publish_new_file(out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
 }
 
 #[cfg(all(unix, not(madsim)))]

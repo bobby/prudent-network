@@ -438,7 +438,7 @@ async fn negotiate_vc_inner(
 /// Verify `peer_vc` against the admission verifier and return the
 /// [`VerifiedClaim`] on success.
 #[cfg(feature = "admission-trust")]
-async fn verify_peer_vc(
+pub(crate) async fn verify_peer_vc(
     peer_vc: &VcPresentation,
     verifier: &Arc<Verifier>,
     required_scope: &Scope,

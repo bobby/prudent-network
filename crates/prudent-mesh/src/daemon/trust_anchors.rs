@@ -778,6 +778,83 @@ fn build_trust_mode(
     }
 }
 
+/// Verify witnessed enrollment using the configured Site and its normal
+/// status and checkpoint sources. The local operator supplies the witnessed
+/// device identity. The signed presentation supplies the authorization.
+#[cfg(feature = "nebula-enrollment")]
+pub async fn verify_nebula_enrollment(
+    config: super::DaemonConfig,
+    path: std::path::PathBuf,
+    witnessed: prudent_core::identity::PubkeyThumbprint,
+    clock: Arc<dyn Clock>,
+) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
+    use crate::trust::vc_present::{verify_peer_vc, MAX_VC_PRESENTATION_BYTES};
+
+    if config.admission_snapshot_path.is_none() {
+        return Err(DaemonError::NebulaEnrollment(
+            "configure an admission source",
+        ));
+    }
+    let time = DecisionTime::new(clock.clone());
+    let (config, authority, presentation) = tokio::task::spawn_blocking(move || {
+        let bytes = read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
+            DaemonError::NebulaEnrollment("could not read the bounded presentation")
+        })?;
+        let presentation = VcPresentation::decode(&bytes)
+            .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
+        let authority = load_site_authority(&config, &time)?;
+        Ok::<_, DaemonError>((config, authority, presentation))
+    })
+    .await
+    .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
+    let startup = build_trust_mode_async(
+        authority,
+        config.admission_snapshot_path,
+        config.status_history,
+        config.checkpoint_history,
+        config.status_source,
+        clock.clone(),
+    )
+    .await?;
+    if let Some((source, _)) = startup.checkpoint_refresh {
+        source
+            .refresh(DecisionTime::new(clock.clone()))
+            .await
+            .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
+    }
+    if let Some(source) = startup.status_refresh {
+        let result = source.refresh().await;
+        if result.observed == 0 || result.unavailable != 0 {
+            return Err(DaemonError::NebulaEnrollment(
+                "configured status refresh did not complete",
+            ));
+        }
+    }
+    let TrustMode::AdmissionGated {
+        verifier,
+        required_scope,
+    } = startup.mode
+    else {
+        return Err(DaemonError::NebulaEnrollment(
+            "admission verification is required",
+        ));
+    };
+    let claim = verify_peer_vc(
+        &presentation,
+        &verifier,
+        &required_scope,
+        DecisionTime::new(clock),
+    )
+    .await
+    .map_err(|_| DaemonError::NebulaEnrollment("membership was not authorized"))?;
+    if claim.claim.subject_pubkey_thumbprint != witnessed {
+        return Err(DaemonError::NebulaEnrollment(
+            "presentation does not match the witnessed device",
+        ));
+    }
+    Ok(claim)
+}
+
 /// Short label for a [`TrustMode`] suitable for the boot log line.
 /// Kept separate from `TrustMode`'s `Debug` impl because the boot
 /// log wants a single bare word, not the debug-struct shape the

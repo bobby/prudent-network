@@ -84,6 +84,12 @@ pub use keyfile::{keyset_from_secrets, load_keyset, write_keyset, KeyfileError};
 /// "io error" wrapper (L11).
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
+    #[cfg(feature = "nebula-enrollment")]
+    #[error("Nebula enrollment: {0}")]
+    NebulaEnrollment(&'static str),
+    #[cfg(feature = "nebula-enrollment")]
+    #[error("could not publish the Nebula issuance manifest: {0}")]
+    NebulaEnrollmentOutput(#[source] std::io::Error),
     #[error("TLS key/serial entropy failed: {0}")]
     TlsEntropy(getrandom::Error),
     #[error("startup I/O worker failed: {0}")]
