@@ -71,5 +71,6 @@ then verify enrollment and Nebula certificate installation using the
 The [Android runtime test](platform/android/runtime-test/README.md) packages
 the storage lifecycle and signer checks for a disposable Android installation.
 
-Application packaging, the enrollment UI, and physical verification remain
-under [#263](https://github.com/bobby/prudent-network/issues/263).
+The [Android witness app](platform/android/witness-app/README.md) provides
+the in-person thumbprint and Nebula public-key authorization workflow.
+Offer redemption, iOS app packaging and physical verification remain under [#263](https://github.com/bobby/prudent-network/issues/263).
