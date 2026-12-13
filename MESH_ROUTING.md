@@ -38,9 +38,19 @@ This binding gives ~2⁴⁰ birthday resistance against collision attacks at the
 
 ### 2.2 Optional: stronger collision resistance
 
-**For federations crossing organisational boundaries**, this protocol OPTIONALLY supports IANA Context Identifier-registered ORCHIDv2 addressing per **RFC 7343** (`2001:20::/28` with registered Context ID). ORCHIDv2 provides a 100-bit hash and a globally-coordinated prefix; recommended when collision resistance against a federation-scale adversary matters.
+The stock Mesh daemon uses the ULA derivation in §2.1. The library
+retains an experimental address helper that places the leading 100 bits
+of a SHA-1 digest after the 28-bit prefix. RFC 7343 instead defines a
+four-bit algorithm identifier and the middle 96 bits of a context-specific
+hash. Use the ULA profile for the pilot. An interoperable ORCHIDv2 profile
+requires a specified context and algorithm mapping, plus independent
+conformance evidence.
+[RFC 7343 §2](https://www.rfc-editor.org/rfc/rfc7343.html#section-2)
 
-**For deployments requiring brute-force resistance beyond birthday**, this protocol OPTIONALLY supports **RFC 3972 CGA-style** Sec parameter hash-extension. Sec≥3 is recommended (effective security ~2¹⁰⁷). The Sec parameter and PoW counter are carried in the node's announcement; verifiers check the PoW at admission time. The prior synthesis's k=40 (2⁷² effective security) is **not** acceptable per current hashrate sanity-check (Bitcoin's 2026 hashrate breaks 2⁷² in seconds); use Sec≥3 or accept that birthday is the only guarantee.
+The library also contains a CGA Sec verification helper. Deployment of
+CGA-style addressing requires an admission profile and end-to-end
+verification through the selected consumer.
+[RFC 3972](https://www.rfc-editor.org/rfc/rfc3972.html)
 
 ### 2.3 Addresses are stable
 

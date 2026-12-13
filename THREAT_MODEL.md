@@ -191,7 +191,7 @@ Each subsection names threats, the named mitigation, and the spec section that d
 
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
-| Address collision (birthday) | ~2⁴⁰ resistance acknowledged; ORCHIDv2 (~100-bit) and CGA Sec≥3 (~2¹⁰⁷) optional for federations | MESH_ROUTING §2.1, §2.2 |
+| Address collision (birthday) | ~2⁴⁰ resistance acknowledged; the pilot uses ULA and applies the corresponding collision bound | MESH_ROUTING §2.1, §2.2 |
 | Root grinding (low-thumbprint attacker) | v1 accepted risk; v2 admission-attested root election (`admin.federation` capability gate) | MESH_ROUTING §3.4 |
 | Snake-fallback path through hostile node | Cuckoo demerit on >5% drop rate over 60s; sustained demerit → disconnect | MESH_ROUTING §6.4 |
 | Source-routing amplification | **Source routing explicitly rejected**; each hop makes a local forwarding decision | MESH_ROUTING §3.5 |
@@ -307,7 +307,7 @@ These are not bugs to fix; they are bounds that have been weighed against the co
 - **Disaster-quorum operational, not cryptographic.** N-of-M officer signing is co-signature, not threshold cryptography. A compromised quorum issues valid credentials; defence is operational.
 - **`did:web` ties identity to HTTPS/DNS authority.** TLS-CA compromise or DNS hijack equals Site DID compromise. v2 `did:plc`-style rotation log narrows this.
 - **Truncated thumbprint in PinSketch is non-binding.** A 2³² birthday is reachable today; mitigated by always checking full pubkey at security gates (L9). The reconciliation outcome may be incomplete on collision; reconciliation re-runs on the next cycle.
-- **2⁴⁰ birthday on the bare IPv6 IID** (without ORCHIDv2 / CGA). Federations that need stronger collision resistance opt in to the optional addressing modes per `MESH_ROUTING §2.2`.
+- **2⁴⁰ birthday on the 80-bit IPv6 IID.** The pilot uses this addressing profile. A different derivation requires a verified deployment profile under `MESH_ROUTING §2.2`.
 
 ## 8. Threat-modelling discipline going forward
 

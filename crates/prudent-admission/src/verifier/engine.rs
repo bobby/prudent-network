@@ -359,6 +359,36 @@ impl Verifier {
         &self.trusted_roots
     }
 
+    /// Prepare a separate verification policy for one direct enrollment whose
+    /// receipt may predate the mirror's current checkpoint. Verify the receipt
+    /// against this policy's configured issuer and log before requesting tiles.
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    pub async fn prepare_direct_enrollment(
+        &self,
+        credential: &LoggedEnvelope44,
+        source: &crate::transparency::CheckpointTileSource,
+        time: DecisionTime,
+    ) -> Result<Self, crate::issuer::oid4vci::wallet::EnrollmentCheckpointError> {
+        use crate::issuer::oid4vci::wallet::{
+            refresh_direct_member_receipt, EnrollmentCheckpointError,
+        };
+
+        let claim = MemberVC::decode_from_envelope(&credential.envelope)
+            .map_err(|_| EnrollmentCheckpointError::Binding)?;
+        let issuer = self
+            .trusted_roots
+            .iter()
+            .find(|root| root.site == claim.issuer)
+            .ok_or(EnrollmentCheckpointError::Binding)?;
+        let sth_cache =
+            refresh_direct_member_receipt(credential, source, issuer, self.rekor_log_id, time)
+                .await?;
+        let mut verifier = self.clone();
+        verifier.sth_cache = sth_cache;
+        verifier.policy_context = Arc::new(());
+        Ok(verifier)
+    }
+
     /// Construct a verifier.
     ///
     /// - `trusted_roots`: the Sites whose root pubkeys the verifier

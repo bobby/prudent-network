@@ -499,34 +499,33 @@ Who can issue X-Site TCs within a Site, what review is required, how disputes re
 
 ### 6.1 OpenID4VCI Pre-Authorized Code Flow (primary)
 
-Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.0, Final per OIDF January 2025) in a Prudent-specific Pre-Authorized Code Flow with Prudent CBOR credentials:
+Member enrolment uses a Prudent-specific OpenID for Verifiable Credential
+Issuance pre-authorized code flow.
 
-```
-1. Site admin authorizes a new member (out of band — admin already knows them).
-2. Site generates a Credential Offer:
-   {
-     "credential_issuer": "https://site.example",
-     "credential_configuration_ids": ["MeshMembershipCredential"],
-     "grants": {
-       "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
-         "pre-authorized_code": <32-byte random>,
-         "tx_code": { "length": 6, "input_mode": "numeric" }  // optional PIN
-       }
-     }
-   }
-3. Site encodes the Credential Offer as a URL-safe QR code or short URL.
-4. Member's device opens the QR/URL, fetches issuer metadata from
-   https://site.example/.well-known/openid-credential-issuer
-5. Member generates the hybrid keypair locally on device (Ed25519 + ML-DSA-44 signing;
-   X25519 + ML-KEM-768 KEM). Private keys never leave the device.
-6. Member POSTs a Credential Request including:
-   - Pre-authorized code (from step 2)
-   - tx_code (PIN, if required)
-   - Proof of key possession: COSE_Sign1 over the credential request, signed with member's
-     hybrid signing key
-7. Site validates the proof, signs the VC per §3.2/§4.1, logs its private content
-   commitment per §3.4, and returns the detached logged bundle to the member.
-```
+1. The device creates its hybrid key set locally and retains its private keys.
+   A Site witness verifies the person's identity and the device's full four-key
+   thumbprint before authorizing the credential.
+2. The Site creates a credential offer bound to that thumbprint, the approved
+   scopes, status slot and credential window. The offer carries the approved
+   HTTPS issuer, the `MeshMembershipCredential` configuration, and a
+   single-use 32-byte random pre-authorized code. If the Site requires a PIN,
+   the offer carries its input format and the witness shares the PIN separately.
+3. The wallet presents the pre-authorized code and any required PIN to
+   `/token`. A valid exchange consumes the code and returns a single-use
+   bearer token and challenge.
+4. The wallet presents the token and its four public keys to `/credential`,
+   with an Ed25519 COSE_Sign1 proof over the issuer DID and token challenge.
+   The issuer compares the full thumbprint with the witnessed binding.
+5. The issuer signs the credential per §3.2 and §4.1, commits it to the
+   content-bound log per §3.4, and returns the detached logged bundle.
+
+One issuer clock sets and checks the offer, bearer token and challenge
+deadlines. Offers default to ten minutes and tokens and challenges to five
+minutes. The witnessed credential deadline can shorten either interval.
+Equality with the expiry denies use. The token response reports the
+remaining lifetime in whole seconds. The issuer rechecks time around
+reservation, consumption and logged credential release.
+[Enrollment deadlines](decisions/ADR-0160-enrollment-deadlines.md)
 
 **Interoperability scope.** The current enrollment API uses Prudent-specific credential and COSE proof formats. Standard COSE signature verification does not establish OID4VCI conformance or compatibility with existing wallets; those require separate profile mapping and independent integration evidence.
 

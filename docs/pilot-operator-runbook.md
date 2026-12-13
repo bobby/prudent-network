@@ -49,6 +49,47 @@ record and compares observations before either Site signs off.
   on the enrolled devices.
   [SimpleX app settings](https://simplex.chat/docs/guide/app-settings.html) · [Notification settings](https://simplex.chat/docs/guide/notifications.html)
 
+## Qualify the phone enrollment path
+
+Mobile Nebula v0.12.0 can generate a Nebula host key in the manual Site
+setup and share the public PEM. Keep that setup open until the certificate
+is installed. Opening a new setup page generates another key. Install the
+returned certificate against the original key using paste, file import or
+QR where supported. The app checks that the certificate matches the
+private key. Transfer only the host public key and the returned certificate
+and CA material. Use the manual flow and the approved local endpoints.
+[Pinned key generation](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/site_config_screen.dart#L55-L61)
+· [Pinned certificate exchange](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L99-L143)
+· [Pinned key match check](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L259-L268)
+
+Build and provision the enrollment app for the approved Site and deployment.
+Use the Site-signed Android package or the Site-provisioned iPhone build.
+Check the deployment ID displayed on the phone before creating or opening its
+Prudent identity. Keep both private key sets on the phone.
+[Android build and witness workflow](../crates/prudent-mobile/platform/android/witness-app/README.md)
+· [iOS build and witness workflow](../crates/prudent-mobile/platform/ios/witness-app/README.md)
+
+Start the [Site enrollment service](site-enrollment-service.md). Have the witness
+compare the full device thumbprint before creating the one-time offer. On that
+phone, redeem the offer and verify the credential using the approved Site
+sources. Import the public PEM from the still-open Mobile Nebula setup into
+the enrollment app. Export the verified member credential and signed host
+authorization and send them to the issuer over the approved private channel.
+The issuer uses the witnessed thumbprint, deployment ID and those artifacts
+for the projection and issuance procedure below.
+
+On each phone platform, record the installed app and embedded Nebula versions.
+Verify certificate import and delivery after restarting the enrolled phone.
+With synthetic data, repeat the procedure with a replacement key and certificate,
+then measure denial for the retired device at every reachable ingress while
+its certificate remains valid. Record the phone as qualified after observing
+both delivery and effective denial. Keep a phone awaiting qualification in the
+plain-LAN control. A router's enrollment covers its network path. Each endpoint
+behind it completes its own witnessed identity and correspondent verification.
+[Field acceptance](pilot-field-acceptance.md)
+· [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+· [Mobile acceptance #263](https://github.com/bobby/prudent-network/issues/263)
+
 ## Exercise issuance and publication
 
 Use a `prudent-meshd` build with `nebula-enrollment` and the approved
@@ -58,6 +99,10 @@ Witness the device and record its full thumbprint independently of the
 presentation. For HTTPS sources, the command verifies current refresh
 results. For an operator-managed file source, prepare the current signed
 status and checkpoint publications before executing it.
+
+For a desktop client, create the host authorization on the enrolled device
+using the following commands. For a phone, use the authorization exported
+from its enrollment app.
 
 ```sh
 nebula-cert keygen -out-key "$device_nebula_key" -out-pub "$device_nebula_public_key"

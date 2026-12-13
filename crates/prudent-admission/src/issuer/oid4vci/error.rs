@@ -12,6 +12,18 @@ use thiserror::Error;
 pub enum OID4VCIError {
     #[error("token/code input exceeds the bounded request profile")]
     TokenInputTooLarge,
+    #[error("invalid approved HTTPS issuer URL")]
+    IssuerUrl,
+    #[error(transparent)]
+    Clock(#[from] prudent_core::clock::DecisionTimeError),
+    #[error("the witnessed credential validity window elapsed")]
+    CredentialWindowElapsed,
+    #[error("invalid enrollment lifetime or elapsed approval")]
+    EnrollmentLifetime,
+    #[error(transparent)]
+    Store(#[from] super::store::StoreError),
+    #[error("enrollment token exchange unavailable")]
+    TokenExchangeUnavailable,
     #[error("content-bound logging failed: {0}")]
     ContentLog(#[from] crate::transparency::ContentLogError),
     #[error("logged credential encoding failed: {0}")]
@@ -45,8 +57,7 @@ pub enum OID4VCIError {
     #[error("tx_code does not match")]
     TxCodeMismatch,
 
-    /// The pre-auth entry expired past its 10-minute TTL (plus
-    /// clock-skew tolerance).
+    /// The pre-auth entry reached its local expiry deadline.
     #[error("pre-authorized_code expired")]
     PreAuthCodeExpired,
 
@@ -68,7 +79,7 @@ pub enum OID4VCIError {
     AccessTokenNotFound,
 
     /// The access token was cached but past its 5-minute TTL
-    /// (plus clock-skew tolerance). Distinct discriminator from
+    /// since issuance. Distinct discriminator from
     /// [`Self::AccessTokenNotFound`] so the wallet knows whether to
     /// re-run /token (expired) vs. give up (never existed / already
     /// redeemed).
@@ -154,7 +165,11 @@ impl OID4VCIError {
             PreAuthCodeNotFound | PreAuthCodeExpired => "invalid_grant",
             TxCodeRequired | TxCodeMismatch | TxCodeUnexpected => "invalid_grant",
             // Credential-endpoint failures.
-            MissingAccessToken | AccessTokenNotFound | AccessTokenExpired => "invalid_token",
+            MissingAccessToken
+            | AccessTokenNotFound
+            | AccessTokenExpired
+            | CredentialWindowElapsed => "invalid_token",
+            Clock(_) | Store(_) | TokenExchangeUnavailable => "temporarily_unavailable",
             UnsupportedConfiguration(_) => "unsupported_credential_format",
             UnsupportedProofType(_) => "invalid_proof",
             ProofBase64(_)
@@ -164,7 +179,9 @@ impl OID4VCIError {
             | ProofSignatureFailed => "invalid_proof",
             SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
             // Server-side issuance failures — not the client's fault.
-            ContentLog(_)
+            IssuerUrl
+            | EnrollmentLifetime
+            | ContentLog(_)
             | Bundle(_)
             | HybridSig(_)
             | CredentialBuild(_)

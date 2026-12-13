@@ -1,0 +1,66 @@
+# iOS enrollment app
+
+The app displays the phone's full device thumbprint, redeems an in-person
+witnessed offer, and verifies the returned credential against the Site's
+independently configured authority sources. The member seed stays in the
+phone's private Keychain. Histories and verified credential files use
+unlocked-only app storage excluded from backups.
+
+## Build on macOS
+
+Use Xcode with the iOS SDK, CMake, Python 3.10 or later, and the matching Rust target.
+Start with the same approved Site profile that the
+[Android build uses](../../android/witness-app/README.md#prepare-the-signed-app-profile).
+Use the served issuer URL and the approved TLS roots. The
+[Site issuer service](../../../../../docs/site-enrollment-service.md) supplies
+witnessed offers and the wallet endpoints.
+
+```sh
+export PRUDENT_IOS_DEPLOYMENT="$deployment_id"
+export PRUDENT_IOS_WALLET_PROFILE="$wallet_profile_directory"
+export PRUDENT_IOS_BUNDLE_ID="$app_bundle_identifier"
+crates/prudent-mobile/platform/ios/build-app.sh simulator "$new_output_directory"
+```
+
+Use `aarch64-apple-ios-sim` on Apple Silicon, `x86_64-apple-ios` on an Intel
+Mac, and `aarch64-apple-ios` for a physical phone. For physical devices add
+`PRUDENT_IOS_SIGNING_IDENTITY` and `PRUDENT_IOS_PROVISIONING_PROFILE` and
+select `device` instead of `simulator`. Use a provisioning profile for the
+exact bundle identifier that includes the test device. Provision physical
+devices and signing material through the Site's authorized Apple account.
+[Apple device provisioning](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
+
+Install `PrudentEnrollment.app` through the simulator tools or install the
+provisioned build on an iPhone through Xcode's Devices and Simulators window.
+Compare the app's displayed deployment ID with the operator record before
+enrollment.
+
+The hosted iOS workflow links a synthetic arm64 build against the iPhoneOS
+SDK and checks its Mach-O platform. To reproduce that check on macOS with a
+disposable profile, select `device` and append `--build-only`. Use the
+provisioned build for installation.
+
+## Witness and enroll the phone
+
+1. In Mobile Nebula, open the manual Site setup and save the public PEM to
+   local Files. Keep the original setup open until the operator returns the
+   certificate for that exact key.
+2. Open or create the Prudent identity with the witness present. The witness
+   compares and records the full device thumbprint.
+3. Save the witnessed offer JSON in a private local location. Choose **Redeem
+   witnessed offer**, select it, and enter the PIN if supplied. Choose **Verify
+   credential**. An unavailable authority source can be retried while the
+   pending credential remains in the app. If the process exits at this stage,
+   ask the witness for a fresh offer.
+4. Save the verified member credential. Then choose **Authorize Mobile Nebula
+   public key** and select the exact public PEM from the original setup. Send
+   the two exports to the operator through the approved private channel.
+5. The operator verifies current membership and uses the witnessed thumbprint
+   and host authorization to issue the Nebula certificate. Install it in the
+   original Mobile Nebula setup and complete the
+   [physical acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
+
+A restart preserves the identity, histories, and verified credential. Missing
+or damaged state requires the Site's witnessed recovery workflow. The initial
+bundled histories are installed only before the first creation of the device
+identity.

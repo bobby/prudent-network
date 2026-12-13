@@ -9,9 +9,9 @@
 //! - [`iid`] — RFC 4193 ULA per `MESH_ROUTING.md §2.1`; HKDF-SHA256
 //!   over the four-pubkey concat. The default mode for v1
 //!   deployments.
-//! - [`orchidv2`] — RFC 7343 ORCHIDv2 per `MESH_ROUTING.md §2.2`;
-//!   SHA-1 over `Context_ID ‖ ikm`, leftmost 100 bits, IANA
-//!   `2001:20::/28` prefix. The collision-resistance upgrade option.
+//! - [`orchidv2`] — experimental hash-address helper retained for its
+//!   existing fixtures. See `MESH_ROUTING.md §2.2` for the distinction
+//!   between this format and the ORCHIDv2 standard.
 //! - [`cga`] — RFC 3972 CGA Sec verification per
 //!   `MESH_ROUTING.md §2.2`. Brute-force-resistance hash extension
 //!   layered atop either addressing mode. Verify only in 2A;

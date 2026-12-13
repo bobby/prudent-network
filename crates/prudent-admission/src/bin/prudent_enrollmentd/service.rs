@@ -1,0 +1,459 @@
+//! The Unix Site enrollment service and witnessed offer command.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    future::IntoFuture,
+    io::{self, Read, Write},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    extract::{rejection::JsonRejection, DefaultBodyLimit, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use clap::{Parser, Subcommand};
+use futures_util::StreamExt as _;
+use prudent_admission::{
+    issuer::oid4vci::{
+        http::{wallet_routes, CredentialMaterial, RequestMaterial, TokenMaterial},
+        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuer,
+        OID4VCIIssuerBuilder,
+    },
+    transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
+};
+use prudent_core::{
+    capability::ScopeSet,
+    clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
+    credentials::{DidUri, StatusListRef},
+    identity::{keyfile::load_keyset, PubkeyThumbprint},
+    status_list::MAX_BUCKET_SIZE,
+    transparency::{AnchorEntropy, CommitmentOpening},
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::net::UnixListener;
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_CONFIG_BYTES: usize = 16 * 1024;
+const MAX_OPERATOR_BODY_BYTES: usize = 1024;
+const MAX_OFFER_BYTES: usize = 8 * 1024;
+const MAX_PIN_BYTES: usize = 64;
+const MAX_VALIDITY_HOURS: u64 = 366 * 24;
+const HOUR_MS: u64 = 3_600_000;
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Parser)]
+#[command(about = "Serve Prudent Site enrollment and create witnessed offers")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the public wallet and private operator Unix sockets.
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Create an offer for the full thumbprint checked by the witness.
+    Offer {
+        #[arg(long)]
+        admin_socket: PathBuf,
+        #[arg(long)]
+        witnessed_device: String,
+        #[arg(long)]
+        status_index: u32,
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    issuer_did: String,
+    issuer_url: String,
+    site_keys: PathBuf,
+    wallet_socket: PathBuf,
+    admin_socket: PathBuf,
+    slot_directory: PathBuf,
+    member_scope: String,
+    member_validity_hours: u64,
+    status_url: String,
+    status_bucket: u32,
+    status_capacity: u32,
+    log_submit_url: String,
+    log_tls_root_der: PathBuf,
+    log_origin: String,
+    log_verifier_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WitnessedOffer {
+    device: [u8; 32],
+    status_index: u32,
+    #[serde(default, deserialize_with = "read_pin")]
+    pin: Option<String>,
+}
+
+fn read_pin<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let pin = Option::<String>::deserialize(input)?;
+    if pin.as_deref().is_some_and(|pin| !valid_pin(pin)) {
+        return Err(serde::de::Error::custom("invalid enrollment PIN"));
+    }
+    Ok(pin)
+}
+
+fn valid_pin(pin: &str) -> bool {
+    (6..=MAX_PIN_BYTES).contains(&pin.len()) && pin.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+struct SystemMaterial;
+impl RequestMaterial for SystemMaterial {
+    fn token(&self) -> Option<TokenMaterial> {
+        let mut token = TokenMaterial {
+            access_token: [0; 32],
+            nonce: [0; 32],
+        };
+        getrandom::fill(&mut token.access_token).ok()?;
+        getrandom::fill(&mut token.nonce).ok()?;
+        Some(token)
+    }
+
+    fn credential(&self) -> Option<CredentialMaterial> {
+        Some(CredentialMaterial {
+            vc_id: {
+                let mut id = [0; 16];
+                getrandom::fill(&mut id).ok()?;
+                id
+            },
+            opening: CommitmentOpening::new(*entropy().ok()?),
+            anchor_entropy: AnchorEntropy::new(*entropy().ok()?),
+        })
+    }
+}
+
+fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| io::Error::other("system entropy unavailable"))?;
+    Ok(bytes)
+}
+
+struct OfferPolicy {
+    issuer: Arc<OID4VCIIssuer>,
+    clock: Arc<dyn Clock>,
+    slot_directory: PathBuf,
+    scope: ScopeSet,
+    lifetime_ms: u64,
+    status_url: String,
+    status_bucket: u32,
+    status_capacity: u32,
+}
+
+fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
+    Router::new()
+        .route(
+            "/offer",
+            post(create_offer).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
+        )
+        .with_state(policy)
+}
+
+async fn create_offer(
+    State(policy): State<Arc<OfferPolicy>>,
+    request: Result<Json<WitnessedOffer>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = request else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let outcome = tokio::task::spawn_blocking(move || policy.issue(request)).await;
+    match outcome {
+        Ok(Ok(offer)) => ([(header::CACHE_CONTROL, "no-store")], Json(offer)).into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+impl OfferPolicy {
+    fn issue(&self, mut request: WitnessedOffer) -> Result<CredentialOffer, StatusCode> {
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let invalid = StatusCode::BAD_REQUEST;
+        let pin = Zeroizing::new(request.pin.take());
+        if request.status_index >= self.status_capacity {
+            return Err(invalid);
+        }
+        let reference =
+            StatusListRef::new(&self.status_url, self.status_bucket, request.status_index)
+                .map_err(|_| invalid)?;
+        let now = self.clock.checked_now_ms().map_err(|_| unavailable)?;
+        let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
+        let code = entropy().map_err(|_| unavailable)?;
+        reserve_slot(&self.slot_directory, request.status_index).map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                StatusCode::CONFLICT
+            } else {
+                unavailable
+            }
+        })?;
+        self.issuer
+            .generate_offer(
+                *code,
+                PubkeyThumbprint(request.device),
+                self.scope.clone(),
+                reference,
+                now,
+                expires,
+                pin.as_ref().cloned(),
+                DecisionTime::new(self.clock.clone()),
+            )
+            .map_err(|_| unavailable)
+    }
+}
+
+fn reserve_slot(directory: &Path, index: u32) -> io::Result<()> {
+    let marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(directory.join(index.to_string()))?;
+    marker.sync_all()?;
+    File::open(directory)?.sync_all()
+}
+
+fn slot_namespace(
+    root: &Path,
+    issuer: &DidUri,
+    url: &str,
+    bucket: u32,
+) -> Result<PathBuf, Failure> {
+    require_directory(root, 0o077)?;
+    let scope = serde_json::to_vec(&(issuer.as_str(), url, bucket))?;
+    let directory = root.join(hex::encode(Sha256::digest(scope)));
+    match fs::create_dir(&directory) {
+        Ok(()) => {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            File::open(root)?.sync_all()?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    require_directory(&directory, 0o077)?;
+    Ok(directory)
+}
+
+fn require_directory(path: &Path, forbidden: u32) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !path.is_absolute() || !metadata.is_dir() || metadata.permissions().mode() & forbidden != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket and state paths require protected absolute directories",
+        ));
+    }
+    Ok(())
+}
+
+struct SocketPath(PathBuf);
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn bind_socket(
+    path: PathBuf,
+    mode: u32,
+    parent_forbidden: u32,
+) -> io::Result<(UnixListener, SocketPath)> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("socket path requires a parent directory"))?;
+    require_directory(parent, parent_forbidden)?;
+    let listener = UnixListener::bind(&path)?;
+    let guard = SocketPath(path);
+    fs::set_permissions(&guard.0, fs::Permissions::from_mode(mode))?;
+    Ok((listener, guard))
+}
+
+async fn serve(config: Config) -> Result<(), Failure> {
+    let issuer = DidUri::new(config.issuer_did)?;
+    let scope = ScopeSet::from_strings([&config.member_scope])?;
+    if !(1..=MAX_VALIDITY_HOURS).contains(&config.member_validity_hours)
+        || !(1..=MAX_BUCKET_SIZE).contains(&config.status_capacity)
+    {
+        return Err("invalid member lifetime or status capacity".into());
+    }
+    https_url(&config.status_url)?;
+    StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+    let slot_directory = slot_namespace(
+        &config.slot_directory,
+        &issuer,
+        &config.status_url,
+        config.status_bucket,
+    )?;
+    require_directory(&config.site_keys, 0o077)?;
+    let pins = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
+    let tls_root =
+        reqwest::Certificate::from_der(&read_bounded(&config.log_tls_root_der, MAX_CONFIG_BYTES)?)?;
+    let submitter = HttpContentLog::new_with_tls_root(
+        https_url(&config.log_submit_url)?,
+        pins,
+        Arc::new(MemorySTHCache::new()),
+        tls_root,
+    )?;
+    let issuer = Arc::new(
+        OID4VCIIssuerBuilder::new(
+            issuer,
+            load_keyset(&config.site_keys)?,
+            Arc::new(InMemoryPreAuthCodeStore::new()),
+            Arc::new(InMemoryAccessTokenStore::new()),
+            Arc::new(submitter),
+        )
+        .credential_issuer(https_url(&config.issuer_url)?)?
+        .build(),
+    );
+    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let wallet = wallet_routes(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
+    let admin = operator_routes(Arc::new(OfferPolicy {
+        issuer,
+        clock,
+        slot_directory,
+        scope,
+        lifetime_ms: config.member_validity_hours * HOUR_MS,
+        status_url: config.status_url,
+        status_bucket: config.status_bucket,
+        status_capacity: config.status_capacity,
+    }));
+    let (admin_socket, _admin_guard) = bind_socket(config.admin_socket, 0o600, 0o077)?;
+    let (wallet_socket, _wallet_guard) = bind_socket(config.wallet_socket, 0o660, 0o022)?;
+    tokio::try_join!(
+        axum::serve(wallet_socket, wallet).into_future(),
+        axum::serve(admin_socket, admin).into_future()
+    )?;
+    Ok(())
+}
+
+fn https_url(value: &str) -> Result<url::Url, Failure> {
+    let parsed = url::Url::parse(value)?;
+    if parsed.as_str() != value
+        || parsed.scheme() != "https"
+        || parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("configured endpoints require canonical HTTPS URLs".into());
+    }
+    Ok(parsed)
+}
+
+fn read_bounded(path: &Path, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    File::open(path)?
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other("input file exceeds its size limit"));
+    }
+    Ok(bytes)
+}
+
+async fn write_offer(
+    socket: PathBuf,
+    device: [u8; 32],
+    index: u32,
+    pin_file: Option<PathBuf>,
+    out: PathBuf,
+) -> Result<(), Failure> {
+    let pin = pin_file
+        .as_deref()
+        .map(|path| -> Result<String, Failure> {
+            let bytes = read_bounded(path, MAX_PIN_BYTES + 2)?;
+            let pin = std::str::from_utf8(&bytes)?.trim_end_matches(['\r', '\n']);
+            if !valid_pin(pin) {
+                return Err("invalid enrollment PIN file".into());
+            }
+            Ok(pin.to_owned())
+        })
+        .transpose()?;
+    let mut request = WitnessedOffer {
+        device,
+        status_index: index,
+        pin,
+    };
+    let body = Zeroizing::new(serde_json::to_vec(&request)?);
+    request.pin.zeroize();
+    let directory = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if out.exists() {
+        return Err("offer output already exists".into());
+    }
+    let mut output = tempfile::NamedTempFile::new_in(directory)?;
+    let client = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let response = client
+        .post("http://localhost/offer")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.to_vec())
+        .send()
+        .await?;
+    if response.status() != StatusCode::OK {
+        return Err(format!(
+            "operator request failed with HTTP {}",
+            response.status().as_u16()
+        )
+        .into());
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > MAX_OFFER_BYTES - bytes.len() {
+            return Err("offer response exceeds its size limit".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let _: CredentialOffer = serde_json::from_slice(&bytes)?;
+    output.write_all(&bytes)?;
+    output.as_file().sync_all()?;
+    output.persist_noclobber(&out)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+pub async fn run() -> Result<(), Failure> {
+    match Cli::parse().command {
+        Command::Serve { config } => {
+            let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
+            let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+            serve(config).await
+        }
+        Command::Offer {
+            admin_socket,
+            witnessed_device,
+            status_index,
+            pin_file,
+            out,
+        } => {
+            let mut device = [0; 32];
+            hex::decode_to_slice(witnessed_device, &mut device)?;
+            write_offer(admin_socket, device, status_index, pin_file, out).await
+        }
+    }
+}

@@ -10,12 +10,41 @@
 //! of pending signed artifacts/openings; implementing a token map alone does not
 //! provide that contract. Production persistence remains an explicit gate.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex};
 
 use prudent_core::capability::ScopeSet;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::PubkeyThumbprint;
+
+pub const MAX_PENDING_ENROLLMENT_ENTRIES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum StoreError {
+    #[error("enrollment store capacity is outside the supported range")]
+    Capacity,
+    #[error("enrollment store is full")]
+    Full,
+    #[error("enrollment secret already identifies an active entry")]
+    Duplicate,
+}
+
+fn insert_bounded<T>(
+    entries: &mut HashMap<TokenLookupKey, T>,
+    capacity: usize,
+    key: &str,
+    value: T,
+) -> Result<(), StoreError> {
+    let full = entries.len() >= capacity;
+    match entries.entry(TokenLookupKey::new(key)) {
+        Entry::Occupied(_) => Err(StoreError::Duplicate),
+        Entry::Vacant(_) if full => Err(StoreError::Full),
+        Entry::Vacant(slot) => {
+            slot.insert(value);
+            Ok(())
+        }
+    }
+}
 
 /// Opaque lookup keys keep raw bearer values out of map keys. Equality of
 /// stored and presented secret-derived values is fixed-length constant time.
@@ -77,12 +106,12 @@ pub struct PreAuthCodeEntry {
 /// attempt.
 pub trait PreAuthCodeStore: Send + Sync {
     /// Insert a fresh code.
-    fn insert(&self, code: String, entry: PreAuthCodeEntry);
+    fn insert(&self, code: &str, entry: PreAuthCodeEntry) -> Result<(), StoreError>;
     /// Non-consuming lookup used to validate before redemption.
     fn get(&self, code: &str) -> Option<PreAuthCodeEntry>;
     /// Atomically lookup + remove. `None` on miss / replay.
     fn take(&self, code: &str) -> Option<PreAuthCodeEntry>;
-    /// Evict entries past their TTL. Optional periodic call.
+    /// Evict entries at or past their expiry. Optional periodic call.
     fn evict_expired(&self, now_ms: u64);
     /// Count — operator visibility (L11).
     fn len(&self) -> usize;
@@ -93,15 +122,34 @@ pub trait PreAuthCodeStore: Send + Sync {
 }
 
 /// `HashMap`-backed [`PreAuthCodeStore`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct InMemoryPreAuthCodeStore {
     inner: Arc<Mutex<HashMap<TokenLookupKey, PreAuthCodeEntry>>>,
+    capacity: usize,
+}
+
+impl Default for InMemoryPreAuthCodeStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            capacity: MAX_PENDING_ENROLLMENT_ENTRIES,
+        }
+    }
 }
 
 impl InMemoryPreAuthCodeStore {
-    /// Construct empty.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Result<Self, StoreError> {
+        if !(1..=MAX_PENDING_ENROLLMENT_ENTRIES).contains(&capacity) {
+            return Err(StoreError::Capacity);
+        }
+        Ok(Self {
+            capacity,
+            ..Self::default()
+        })
     }
 }
 
@@ -113,11 +161,13 @@ impl PreAuthCodeStore for InMemoryPreAuthCodeStore {
             .get(&TokenLookupKey::new(code))
             .cloned()
     }
-    fn insert(&self, code: String, entry: PreAuthCodeEntry) {
-        self.inner
-            .lock()
-            .expect("pre-auth code store mutex poisoned")
-            .insert(TokenLookupKey::new(&code), entry);
+    fn insert(&self, code: &str, entry: PreAuthCodeEntry) -> Result<(), StoreError> {
+        insert_bounded(
+            &mut self.inner.lock().expect("enrollment store mutex poisoned"),
+            self.capacity,
+            code,
+            entry,
+        )
     }
 
     fn take(&self, code: &str) -> Option<PreAuthCodeEntry> {
@@ -131,7 +181,7 @@ impl PreAuthCodeStore for InMemoryPreAuthCodeStore {
         self.inner
             .lock()
             .expect("pre-auth code store mutex poisoned")
-            .retain(|_, e| e.expires_at_ms >= now_ms);
+            .retain(|_, e| e.expires_at_ms > now_ms);
     }
 
     fn len(&self) -> usize {
@@ -162,19 +212,24 @@ pub struct AccessTokenEntry {
     pub pre_auth: PreAuthCodeEntry,
 }
 
-/// Trait the issuer uses to cache access tokens. Same single-use
-/// semantics as [`PreAuthCodeStore`] for [`Self::take`]; a non-
-/// consuming [`Self::get`] is also exposed so the issuer can
-/// validate-before-take (see `handle_credential_request` —
-/// peek-then-take means a wallet whose proof is malformed gets to
-/// retry against the same token rather than have it burned).
+impl AccessTokenEntry {
+    /// Identity of a single reservation, including across non-consuming reads.
+    pub fn same_reservation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending)
+    }
+}
+
+/// Single-use access token reservations. The issuer reads with [`Self::get`],
+/// validates the wallet proof, and consumes the matching reservation with
+/// [`Self::take_current`]. A wallet with a malformed proof can retry against
+/// the same token.
 pub trait AccessTokenStore: Send + Sync {
     /// Insert a fresh token.
-    fn insert(&self, token: String, entry: AccessTokenEntry);
+    fn insert(&self, token: &str, entry: AccessTokenEntry) -> Result<(), StoreError>;
     /// Non-consuming lookup. Returns a clone of the entry if present.
     fn get(&self, token: &str) -> Option<AccessTokenEntry>;
-    /// Atomically lookup + remove.
-    fn take(&self, token: &str) -> Option<AccessTokenEntry>;
+    /// Atomically remove only the exact reservation expected by the caller.
+    fn take_current(&self, token: &str, expected: &AccessTokenEntry) -> Option<AccessTokenEntry>;
     /// Evict expired entries.
     fn evict_expired(&self, now_ms: u64);
     /// Count — operator visibility.
@@ -186,24 +241,45 @@ pub trait AccessTokenStore: Send + Sync {
 }
 
 /// `HashMap`-backed [`AccessTokenStore`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct InMemoryAccessTokenStore {
     inner: Arc<Mutex<HashMap<TokenLookupKey, AccessTokenEntry>>>,
+    capacity: usize,
+}
+
+impl Default for InMemoryAccessTokenStore {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+            capacity: MAX_PENDING_ENROLLMENT_ENTRIES,
+        }
+    }
 }
 
 impl InMemoryAccessTokenStore {
-    /// Construct empty.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Result<Self, StoreError> {
+        if !(1..=MAX_PENDING_ENROLLMENT_ENTRIES).contains(&capacity) {
+            return Err(StoreError::Capacity);
+        }
+        Ok(Self {
+            capacity,
+            ..Self::default()
+        })
     }
 }
 
 impl AccessTokenStore for InMemoryAccessTokenStore {
-    fn insert(&self, token: String, entry: AccessTokenEntry) {
-        self.inner
-            .lock()
-            .expect("access token store mutex poisoned")
-            .insert(TokenLookupKey::new(&token), entry);
+    fn insert(&self, token: &str, entry: AccessTokenEntry) -> Result<(), StoreError> {
+        insert_bounded(
+            &mut self.inner.lock().expect("enrollment store mutex poisoned"),
+            self.capacity,
+            token,
+            entry,
+        )
     }
 
     fn get(&self, token: &str) -> Option<AccessTokenEntry> {
@@ -214,18 +290,22 @@ impl AccessTokenStore for InMemoryAccessTokenStore {
             .cloned()
     }
 
-    fn take(&self, token: &str) -> Option<AccessTokenEntry> {
-        self.inner
+    fn take_current(&self, token: &str, expected: &AccessTokenEntry) -> Option<AccessTokenEntry> {
+        let mut entries = self
+            .inner
             .lock()
-            .expect("access token store mutex poisoned")
-            .remove(&TokenLookupKey::new(token))
+            .expect("access token store mutex poisoned");
+        match entries.entry(TokenLookupKey::new(token)) {
+            Entry::Occupied(slot) if slot.get().same_reservation(expected) => Some(slot.remove()),
+            _ => None,
+        }
     }
 
     fn evict_expired(&self, now_ms: u64) {
         self.inner
             .lock()
             .expect("access token store mutex poisoned")
-            .retain(|_, e| e.expires_at_ms >= now_ms);
+            .retain(|_, e| e.expires_at_ms > now_ms);
     }
 
     fn len(&self) -> usize {

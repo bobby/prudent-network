@@ -1,0 +1,46 @@
+# Android enrollment storage runtime test
+
+This package exercises the Android identity store and native signer inside a
+disposable app with no network permission. It generates a synthetic identity
+inside Android Keystore-backed storage. It checks that duplicate creation
+cannot replace it, that reopening it after an Android process restart
+preserves the full thumbprint, and that damaged storage fails explicitly.
+It also requests both issuer challenge proofs and Nebula host authorizations
+through the generated Kotlin binding.
+
+## Build on Linux
+
+Use Android SDK Platform 34, Build Tools 35.0.0, Android NDK r28 or later,
+Kotlin 2.3.0, and the JNA 5.18.1 Android AAR. Set `ANDROID_SDK_ROOT`,
+`ANDROID_NDK_HOME`, `KOTLIN_HOME`, and `JNA_ANDROID_AAR` to the installed
+tools and local archive. Add the Rust target for the device under test.
+Use `x86_64-linux-android` for an x86-64 emulator and
+`aarch64-linux-android` for an ARM64 emulator or test device.
+
+```sh
+crates/prudent-mobile/platform/android/runtime-test/build-apk.sh x86_64 "$new_output_directory"
+```
+
+The build creates a locally signed test APK and retains intermediate files
+in the new output directory.
+
+## Run on a disposable Android installation
+
+Download the matching ARM64 or x86-64 APK from a successful
+[Android enrollment build](https://github.com/bobby/prudent-network/actions/workflows/mobile-android.yml)
+or use the locally signed output. Only the isolated test APK is published.
+
+Use a disposable test phone or emulator and select its serial explicitly
+from `adb devices`. The runner expects a fresh fixture installation and
+refuses to replace a test package already on the selected device. Its final
+phase deliberately damages only this package's synthetic identity.
+
+```sh
+crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
+  "$test_device_serial" "$new_output_directory/prudent-enrollment-runtime-test.apk"
+```
+
+The runner checks the test result for each phase and reuses the exact device
+thumbprint after stopping the process. Record physical enrollment and VPN
+outcomes through the
+[field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).

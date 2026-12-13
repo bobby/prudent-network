@@ -291,19 +291,19 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
 #[cfg(not(madsim))]
 #[tokio::test]
 async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use prudent_admission::{
         issuer::oid4vci::{
-            self, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuerBuilder,
+            self,
+            wallet::{DeviceEnrollment, EnrollmentResponseError},
+            InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuerBuilder,
         },
         transparency::HttpContentLog,
-        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierInput},
+        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier},
     };
     use prudent_core::{
         capability::{Scope, ScopeSet},
         credentials::{DidUri, StatusListRef},
         status_list::StatusListBucket,
-        transparency::LoggedEnvelope44,
     };
     use sha2::{Digest as _, Sha256};
     use std::io::Write as _;
@@ -371,9 +371,9 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     );
     let (issuer_pk, issuer_sk) = derive_keyset_from_seed([0x69; 32]);
     let issuer_keys = KeySetBytes::from(&issuer_pk);
-    let (member_pk, member_sk) = derive_keyset_from_seed([0x55; 32]);
-    let member_keys = KeySetBytes::from(&member_pk);
+    let (_, member_sk) = derive_keyset_from_seed([0x55; 32]);
     let did = DidUri::new("did:web:issuer.example").expect("DID");
+    let device = DeviceEnrollment::new(&did, &member_sk);
     let issuer = OID4VCIIssuerBuilder::new(
         did.clone(),
         issuer_sk,
@@ -385,14 +385,15 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     let bucket_url = "https://issuer.example/status/0.cbor";
     let offer = issuer.generate_offer(
         [0x11; 32],
-        member_pk.thumbprint(),
+        device.thumbprint().expect("witnessed device thumbprint"),
         ScopeSet::from_strings(["mesh.peer"]).expect("caps"),
         StatusListRef::new(bucket_url, 0, 42).expect("status"),
         now - 1000,
         now + 100_000,
         None,
-        now,
+        prudent_core::clock::FixedClock::new(now).decision(),
     );
+    let offer = offer.expect("witnessed offer");
     let token = issuer
         .handle_token_request(
             &oid4vci::TokenRequest {
@@ -402,14 +403,14 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
             },
             [0x22; 32],
             [0x23; 32],
-            now,
+            prudent_core::clock::FixedClock::new(now).decision(),
         )
         .expect("token");
-    let request = oid4vci::CredentialRequest {
-        credential_configuration_id: oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
-        proof: oid4vci::issuer::build_proof(&token.c_nonce, &did, &member_sk.ed25519).expect("PoP"),
-        subject_keys: oid4vci::types::SubjectKeysWire::from_keyset_bytes(&member_keys),
-    };
+    let request = device
+        .credential_request(&token.c_nonce)
+        .expect("PoP request");
+    let request_json = serde_json::to_vec(&request).expect("wallet request JSON");
+    let request = serde_json::from_slice(&request_json).expect("issuer request JSON");
     let issued = issuer
         .handle_credential_request(
             &token.access_token,
@@ -417,15 +418,12 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
             [0xaa; 16],
             CommitmentOpening::new([0x31; 32]),
             AnchorEntropy::new([0x32; 32]),
-            now,
+            prudent_core::clock::FixedClock::new(now).decision(),
         )
         .await
         .expect("logged issuance");
-    let bytes = URL_SAFE_NO_PAD
-        .decode(&issued.response.credential)
-        .expect("credential response");
-    let presented = LoggedEnvelope44::decode(&bytes).expect("production bundle decode");
-    assert_eq!(presented, issued.envelope);
+    let response_json = serde_json::to_vec(&issued.response).expect("issuer response JSON");
+    let response = serde_json::from_slice(&response_json).expect("wallet response JSON");
     let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gzip.write_all(&[0; 16]).expect("bits");
     let status = Arc::new(InMemoryStatusProvider::new());
@@ -445,21 +443,47 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     );
     let verifier = Verifier::new(
         vec![TrustedRoot {
-            site: did,
+            site: did.clone(),
             root_pubkeys: issuer_keys,
         }],
         status,
         cache.clone(),
         log_id,
     );
-    let verified = verifier
-        .verify(VerifierInput::new(
-            presented,
-            Scope::admission("mesh.peer").expect("scope"),
-            prudent_core::clock::FixedClock::new(now).decision(),
-        ))
-        .expect("full verification");
+    let scope = || Scope::admission("mesh.peer").expect("scope");
+    let clock = prudent_core::clock::FixedClock::new(now);
+    let (logged, verified) = device
+        .verify_credential(&response, &verifier, scope(), clock.decision())
+        .await
+        .expect("wallet credential verification");
+    assert_eq!(logged, issued.envelope);
     assert_eq!(verified.claim, issued.vc);
+
+    let (_, other_member) = derive_keyset_from_seed([0x56; 32]);
+    let unexpected_did = DidUri::new("did:web:other-site.example").expect("other DID");
+    let wrong_device = DeviceEnrollment::new(&did, &other_member);
+    assert!(matches!(
+        wrong_device
+            .verify_credential(&response, &verifier, scope(), clock.decision())
+            .await,
+        Err(EnrollmentResponseError::Device),
+    ));
+    let wrong_site = DeviceEnrollment::new(&unexpected_did, &member_sk);
+    assert!(matches!(
+        wrong_site
+            .verify_credential(&response, &verifier, scope(), clock.decision())
+            .await,
+        Err(EnrollmentResponseError::Issuer),
+    ));
+    let mut over_limit = response.clone();
+    over_limit.credential = "a".repeat(oid4vci::types::MAX_OID4VCI_ENVELOPE_STRING_BYTES + 1);
+    assert!(matches!(
+        device
+            .verify_credential(&over_limit, &verifier, scope(), clock.decision())
+            .await,
+        Err(EnrollmentResponseError::Encoding),
+    ));
+
     assert!(matches!(
         cache.lookup(&log_id, now / 1000),
         STHLookup::Fresh(..)

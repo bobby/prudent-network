@@ -1,0 +1,117 @@
+# Run the Site enrollment service
+
+`prudent-enrollmentd` is the Site operator's issuer for witnessed mobile
+enrollment. It reads the configured Site signing keys, the operator selects a
+status-list slot for each witnessed device, and the service logs the issued
+credential through the configured Rekor endpoint. The phone independently
+verifies its credential, including the status and checkpoint evidence.
+
+## Configure one issuer
+
+Build and install the binary on the Site's issuer host.
+
+```sh
+cargo build --release --locked -p prudent-admission --features enrollment-service \
+  --bin prudent-enrollmentd
+```
+
+Use the Site's approved signing host and signing account. The account needs
+access to the active Site's four private key files. Use a protected absolute
+key directory, a persistent private slot directory, and a separate private
+runtime directory for the operator socket. The binary accepts those
+directories with mode `0700`. Give the HTTPS proxy group access only to the
+wallet socket directory. On Linux a setgid directory with mode `2750` can
+provide that access. The service creates the wallet socket with mode `0660`
+and the operator socket with mode `0600`.
+
+```toml
+issuer_did = "did:web:site.example"
+issuer_url = "https://site.example/enroll/"
+site_keys = "/etc/prudent/site-keys"
+wallet_socket = "/run/prudent-wallet/wallet.sock"
+admin_socket = "/run/prudent-operator/admin.sock"
+slot_directory = "/var/lib/prudent-enrollment/slots"
+member_scope = "mesh.peer"
+member_validity_hours = 24
+status_url = "https://site.example/status/0.cbor"
+status_bucket = 0
+status_capacity = 131072
+log_submit_url = "https://log.example/api/v2/log/entries"
+log_tls_root_der = "/etc/prudent/log-tls-root.der"
+log_origin = "log.example/site"
+log_verifier_key = "<approved C2SP verifier key>"
+```
+
+Configure the exact canonical URL, bucket number, and bit count from the
+Site's current signed status publication. Allocate an unused slot whose bit
+is clear. The issuer validates the configured range and remembers every slot
+it reserves for this Site, status URL, and bucket. Preserve the slot directory
+in the Site's protected backups. A reserved slot remains reserved after a
+failed offer or service restart. For a fresh offer, use another unused slot.
+
+Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
+the Site operator account. Have the service supervisor own the socket paths
+and clear stale sockets only after it has confirmed the process has exited.
+Outstanding offers and tokens live in process memory. A restart invalidates
+them and leaves the status-slot reservations intact.
+
+## Publish only the wallet routes over HTTPS
+
+Use the Site certificate and a dedicated HTTPS reverse proxy. Route the two
+wallet requests to the wallet socket after removing the issuer URL prefix.
+The operator socket stays local. Omit access logging of wallet requests and
+restrict the service to the approved enrollment network.
+
+```caddyfile
+site.example {
+    tls /etc/prudent/tls/issuer-chain.pem /etc/prudent/tls/issuer-key.pem
+    @wallet path /enroll/token /enroll/credential
+    handle @wallet {
+        uri strip_prefix /enroll
+        reverse_proxy unix//run/prudent-wallet/wallet.sock
+    }
+    respond 404
+}
+```
+
+The [Caddy reverse proxy reference](https://caddyserver.com/docs/caddyfile/directives/reverse_proxy)
+describes Unix socket upstreams. Configure the phone's issuer base URL with
+the same `/enroll/` prefix and the independently approved issuer TLS root.
+
+## Create a witnessed offer
+
+Verify the phone holder in person and compare the full device thumbprint. As
+the Site operator, write the offer to a fresh file in a private directory.
+The optional PIN file contains six to 64 decimal digits. Deliver the PIN
+through a separate private channel.
+
+```sh
+prudent-enrollmentd offer \
+  --admin-socket /run/prudent-operator/admin.sock \
+  --witnessed-device "$full_device_thumbprint" \
+  --status-index "$reserved_for_this_issue" \
+  --pin-file "$private_pin_file" \
+  --out "$new_private_offer_json"
+```
+
+The offer is a one-time secret with a ten-minute lifetime. Send it through
+the approved private channel and import it into the phone's enrollment app.
+After independent verification, the phone exports the logged member
+credential and the separate Nebula host authorization for the normal operator
+issuance flow. Convert the exported member bundle to the stock operator
+presentation before projecting it.
+
+```sh
+prudent-meshd build-credential-presentation --member "$phone_credential" \
+  --out "$new_private_presentation"
+prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
+  --presentation "$new_private_presentation" --witnessed-device "$full_device_thumbprint" \
+  --deployment "$deployment_id" --withdrawal-record "$private_withdrawal_record" \
+  --host-key-authorization "$phone_host_authorization" --out "$new_private_manifest"
+```
+
+For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
+the operator can prove an older issuance receipt against the current signed
+log head using public tiles from its configured mirror. The existing
+status, capability, and host authorization checks still apply. Record device replacement and actual network acceptance using
+the [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).

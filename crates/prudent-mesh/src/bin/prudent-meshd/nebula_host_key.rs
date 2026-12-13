@@ -1,16 +1,13 @@
 //! Device-side host key authorization and issuer-side bounded input.
 use std::{fs::File, io::Read, path::Path};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use prudent_core::{
     identity::KeySetBytes,
-    nebula_host_key::{self, MAX_NEBULA_HOST_AUTHORIZATION_BYTES},
+    nebula_host_key::{self, MAX_NEBULA_HOST_AUTHORIZATION_BYTES, MAX_NEBULA_PUBLIC_KEY_PEM_BYTES},
 };
 use prudent_mesh::daemon::{load_keyset, DaemonError};
 
 use super::{nebula_deployment, publish_new_file};
-
-const MAX_PUBLIC_KEY_FILE_BYTES: usize = 192;
 
 fn read(path: &Path, limit: usize) -> Result<Vec<u8>, DaemonError> {
     let invalid = || DaemonError::NebulaEnrollment("could not read bounded host key input");
@@ -29,25 +26,6 @@ fn read(path: &Path, limit: usize) -> Result<Vec<u8>, DaemonError> {
     Ok(bytes)
 }
 
-fn read_nebula_public_key(path: &Path) -> Result<[u8; 32], DaemonError> {
-    let invalid = || DaemonError::NebulaEnrollment("expected an upstream Nebula X25519 public key");
-    let bytes = read(path, MAX_PUBLIC_KEY_FILE_BYTES)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-    let mut lines = text.lines();
-    if lines.next() != Some("-----BEGIN NEBULA X25519 PUBLIC KEY-----") {
-        return Err(invalid());
-    }
-    let encoded = lines.next().ok_or_else(invalid)?;
-    if lines.next() != Some("-----END NEBULA X25519 PUBLIC KEY-----") || lines.next().is_some() {
-        return Err(invalid());
-    }
-    STANDARD
-        .decode(encoded)
-        .map_err(|_| invalid())?
-        .try_into()
-        .map_err(|_| invalid())
-}
-
 pub fn authorize(
     deployment: &str,
     keys_dir: &Path,
@@ -55,7 +33,10 @@ pub fn authorize(
     out: &Path,
 ) -> Result<(), DaemonError> {
     let deployment = nebula_deployment(deployment)?;
-    let public = read_nebula_public_key(public_key)?;
+    let pem = read(public_key, MAX_NEBULA_PUBLIC_KEY_PEM_BYTES)?;
+    let public = nebula_host_key::parse_public_key_pem(&pem).map_err(|_| {
+        DaemonError::NebulaEnrollment("expected an upstream Nebula X25519 public key")
+    })?;
     let member = load_keyset(keys_dir)?;
     let authorization = nebula_host_key::authorize(&deployment, &public, &member)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot authorize the Nebula host key"))?;
