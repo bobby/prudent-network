@@ -164,6 +164,8 @@ jobs:
       - name: Actual protected-store values and independent local CDDL
         run: |
           cargo run --locked -p prudent-admission --features durable-status --example gen-status-history-vectors
+          go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
+            -run '^TestStatusHistoryRustRecords$' -args -regenerate-status-history-snapshot
           python3 dev/check-status-history-cddl.py
       - name: Independent CDDL validates explicit status-reference identity
         run: python3 dev/check-status-reference-cddl.py
