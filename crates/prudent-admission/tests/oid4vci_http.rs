@@ -264,9 +264,12 @@ impl prudent_admission::transparency::ContentLogSubmitter for TestLog {
 async fn wallet_redeems_only_over_the_approved_https_endpoint() {
     use axum::{body::Body, response::Redirect, routing::post};
     use prudent_admission::{
-        issuer::oid4vci::wallet_https::{WalletHttps, WalletHttpsError},
-        transparency::MemorySTHCache,
-        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier},
+        issuer::oid4vci::{
+            wallet::EnrollmentResponseError,
+            wallet_https::{WalletHttps, WalletHttpsError},
+        },
+        transparency::{MemorySTHCache, RekorError, STHCache},
+        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierError},
     };
     use prudent_core::{capability::Scope, status_list::StatusListBucket};
     use std::io::Write as _;
@@ -339,13 +342,14 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
             bitstring: status_bytes.finish().expect("fixture bitstring"),
         },
     );
+    let wallet_cache = Arc::new(MemorySTHCache::new());
     let verifier = Verifier::new(
         vec![TrustedRoot {
             site: did.clone(),
             root_pubkeys: KeySetBytes::from(&issuer_public),
         }],
         status,
-        cache,
+        wallet_cache.clone(),
         log_id,
     );
     let offer = issuer.generate_offer(
@@ -429,17 +433,30 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         }
     }
     assert!(log.log.is_empty().expect("no issuance on rejected routes"));
-    let (_, verified) = client
-        .redeem(
-            &enrollment,
-            &offer,
-            None,
-            &verifier,
-            scope(),
-            clock.decision(),
-        )
+    let pending = client
+        .request_credential(&enrollment, &offer, None)
         .await
-        .expect("verified HTTPS enrollment");
+        .expect("one issued credential");
+    assert!(matches!(
+        pending.verify(&verifier, scope(), clock.decision()).await,
+        Err(EnrollmentResponseError::Verification(VerifierError::Rekor(
+            RekorError::NoCachedSTH
+        )))
+    ));
+    let checkpoint = cache
+        .latest(&log_id, NOW / 1_000)
+        .expect("synthetic checkpoint obtained independently of the response");
+    wallet_cache
+        .advance(&log_id, checkpoint)
+        .expect("install independently observed fixture checkpoint");
+    let (_, verified) = pending
+        .verify(&verifier, scope(), clock.decision())
+        .await
+        .expect("verified HTTPS enrollment after observing the checkpoint");
+    assert!(matches!(
+        client.request_credential(&enrollment, &offer, None).await,
+        Err(WalletHttpsError::Status(StatusCode::BAD_REQUEST))
+    ));
     assert_eq!(
         verified.claim.subject_pubkey_thumbprint,
         enrollment.thumbprint().expect("device")

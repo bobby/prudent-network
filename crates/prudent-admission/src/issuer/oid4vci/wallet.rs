@@ -38,6 +38,33 @@ pub enum EnrollmentResponseError {
     Device,
 }
 
+/// A response bound to the selected issuer and device that still needs the
+/// full admission decision. Keep it while refreshing the wallet's sources.
+/// This value exposes credential bytes only after successful verification.
+pub struct PendingEnrollment {
+    credential: LoggedEnvelope44,
+}
+
+impl PendingEnrollment {
+    /// Verify against the current status and checkpoint state. A failed
+    /// verification leaves the pending response available for another check.
+    pub async fn verify(
+        &self,
+        verifier: &Verifier,
+        required_capability: Scope,
+        time: DecisionTime,
+    ) -> Result<(LoggedEnvelope44, VerifiedClaim), EnrollmentResponseError> {
+        let verified = verifier
+            .verify_async(VerifierInput::new(
+                self.credential.clone(),
+                required_capability,
+                time,
+            ))
+            .await?;
+        Ok((self.credential.clone(), verified))
+    }
+}
+
 /// Client-side binding for an enrollment. The caller keeps the member keys on
 /// the device and selects the issuer using its trusted enrollment configuration.
 pub struct DeviceEnrollment<'a> {
@@ -80,6 +107,15 @@ impl<'a> DeviceEnrollment<'a> {
         required_capability: Scope,
         time: DecisionTime,
     ) -> Result<(LoggedEnvelope44, VerifiedClaim), EnrollmentResponseError> {
+        self.pending_credential(response)?
+            .verify(verifier, required_capability, time)
+            .await
+    }
+
+    pub(crate) fn pending_credential(
+        &self,
+        response: &CredentialResponse,
+    ) -> Result<PendingEnrollment, EnrollmentResponseError> {
         if response.format != super::types::MEMBER_CREDENTIAL_FORMAT {
             return Err(EnrollmentResponseError::Format);
         }
@@ -101,13 +137,6 @@ impl<'a> DeviceEnrollment<'a> {
         if claim.subject_keys != self.public {
             return Err(EnrollmentResponseError::Device);
         }
-        let verified = verifier
-            .verify_async(VerifierInput::new(
-                credential.clone(),
-                required_capability,
-                time,
-            ))
-            .await?;
-        Ok((credential, verified))
+        Ok(PendingEnrollment { credential })
     }
 }
