@@ -105,14 +105,21 @@ func (p CheckpointPin) Restore(wire []byte, floor CheckpointFloor) (TrustedCheck
 // head. An unchanged head retains its original observation. The caller owns
 // atomic replacement and independent retention of the returned floor.
 func (p CheckpointPin) Observe(previous TrustedCheckpoint, wire []byte, proof [][32]byte, observedAtSeconds uint64) (TrustedCheckpoint, error) {
-	if !previous.verified || previous.floor.LogID != p.logID || previous.floor.Origin != p.origin ||
-		len(proof) > maxCheckpointConsistencyHashes {
+	if !p.accepts(previous) || len(proof) > maxCheckpointConsistencyHashes {
 		return TrustedCheckpoint{}, ErrCheckpoint
 	}
 	next, err := p.verify(wire, observedAtSeconds)
 	if err != nil {
 		return TrustedCheckpoint{}, err
 	}
+	return advanceCheckpoint(previous, next, proof)
+}
+
+func (p CheckpointPin) accepts(previous TrustedCheckpoint) bool {
+	return previous.verified && previous.floor.LogID == p.logID && previous.floor.Origin == p.origin
+}
+
+func advanceCheckpoint(previous TrustedCheckpoint, next CheckpointFloor, proof [][32]byte) (TrustedCheckpoint, error) {
 	old := previous.floor
 	if next.TreeSize == old.TreeSize && next.RootHash == old.RootHash {
 		return previous, nil
