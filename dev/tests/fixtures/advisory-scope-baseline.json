@@ -1,5 +1,5 @@
 {
-  "provenance": "Reduced from cargo-audit 0.23.0 unfiltered report and cargo metadata at 88efcc1, RustSec b6bd079d7ce4e1ea314929f0f34728f9a4bef488; opaque workspace IDs normalized. No advisory descriptions or local paths.",
+  "provenance": "Reduced from cargo-audit 0.23.0 unfiltered report and cargo metadata at 88efcc1, RustSec b6bd079d7ce4e1ea314929f0f34728f9a4bef488; opaque workspace IDs normalized. No advisory descriptions or local paths. The basic-toml notice and Askama macro edge were captured with the UniFFI mobile generator at 6cbd77e, RustSec 9af89d8dc6de67777f9d58b78106c8add835ea2b.",
   "audit": {
     "settings": {
       "target_arch": [],
@@ -69,6 +69,19 @@
             "version": "2.0.1",
             "source": "registry+https://github.com/rust-lang/crates.io-index",
             "checksum": "11ec05c52be0a07b08061f7dd003e7d7092e0472bc731b4af7bb1ef876109802"
+          }
+        },
+        {
+          "advisory": {
+            "id": "RUSTSEC-2026-0374",
+            "package": "basic-toml",
+            "informational": "unmaintained"
+          },
+          "package": {
+            "name": "basic-toml",
+            "version": "0.1.10",
+            "source": "registry+https://github.com/rust-lang/crates.io-index",
+            "checksum": "ba62675e8242a4c4e806d12f11d136e626e6c8361d6b829310732241652a178a"
           }
         }
       ]
@@ -1044,6 +1057,92 @@
             ]
           }
         ]
+      },
+      {
+        "id": "registry:askama_derive@0.14.0",
+        "name": "askama_derive",
+        "version": "0.14.0",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "targets": [
+          {
+            "kind": [
+              "proc-macro"
+            ]
+          }
+        ]
+      },
+      {
+        "id": "registry:basic-toml@0.1.10",
+        "name": "basic-toml",
+        "version": "0.1.10",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "targets": [
+          {
+            "kind": [
+              "lib"
+            ]
+          },
+          {
+            "kind": [
+              "example"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          },
+          {
+            "kind": [
+              "test"
+            ]
+          }
+        ]
       }
     ],
     "resolve": {
@@ -1363,6 +1462,29 @@
             }
           ],
           "features": []
+        },
+        {
+          "id": "registry:askama_derive@0.14.0",
+          "deps": [
+            {
+              "pkg": "registry:basic-toml@0.1.10",
+              "dep_kinds": [
+                {
+                  "kind": null,
+                  "target": null
+                }
+              ]
+            }
+          ],
+          "features": [
+            "alloc",
+            "config"
+          ]
+        },
+        {
+          "id": "registry:basic-toml@0.1.10",
+          "deps": [],
+          "features": []
         }
       ]
     }
@@ -1371,6 +1493,7 @@
     "RUSTSEC-2025-0141": "a4afbe5559deb859865fc889a83f0dad78a89065d088e88ac97891c2c3691105",
     "RUSTSEC-2026-0543": "18424c6a155f754151a55ce9fb73376bf66f3709d81750d921f5293da91ccc59",
     "RUSTSEC-2024-0436": "77802b32a0f9067db63c0e50fbd51ee5d36efe3bdbd53ba1b3a814826c80ab14",
-    "RUSTSEC-2026-0173": "b5a24f00b97870cb5b5ae7717a908c5ae84ad1da80cb2d4a3ba98a07521cf237"
+    "RUSTSEC-2026-0173": "b5a24f00b97870cb5b5ae7717a908c5ae84ad1da80cb2d4a3ba98a07521cf237",
+    "RUSTSEC-2026-0374": "4817464e71fb0162eed7b2f931c4bcb813b8772c25c97bc2f63b4e0bd65d7766"
   }
 }
