@@ -455,7 +455,27 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             let blocked = invoke(member_keys.thumbprint().0);
             assert!(!blocked.status.success() && !output.exists());
             fs::rename(offered, &output).unwrap();
-            Some(bytes)
+            let mut seed = AdmissionSnapshot::decode(&bytes).unwrap();
+            let mut partial = AdmissionSnapshot::load_from_file(&catalogue).unwrap();
+            let envelope = Ed25519Envelope::decode(&seed.buckets[0].envelope_bytes).unwrap();
+            let mut sibling = StatusListBucket::decode_payload(&envelope.payload).unwrap();
+            sibling.bucket = 1;
+            sibling.bucket_url = url.replace("/0.cbor", "/1.cbor");
+            let sibling = SnapshotBucket {
+                url: sibling.bucket_url.clone(),
+                envelope_bytes: Ed25519Envelope::sign(
+                    sibling.encode_payload(),
+                    CosePurpose::StatusBucket,
+                    &issuer_secrets.ed25519,
+                )
+                .unwrap()
+                .encode()
+                .unwrap(),
+            };
+            partial.buckets.push(sibling.clone());
+            fs::write(&catalogue, partial.encode()).unwrap();
+            seed.buckets.push(sibling.clone());
+            Some((bytes, seed, sibling))
         } else {
             None
         };
@@ -466,8 +486,24 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert_eq!(withdrawn["unavailable_buckets"], 0);
         assert_eq!(withdrawn["https_catalogue_unavailable"], false);
         assert_eq!(withdrawn["invalid_catalogue_entries"], usize::from(online));
+        assert_eq!(withdrawn["unavailable_refreshes"], usize::from(online));
         assert!(marker.is_file());
-        if let Some(bytes) = original_catalogue {
+        if let (Some(source), Some((bytes, clean, sibling))) = (&https, original_catalogue) {
+            assert!(source.request_log().contains("/status/1.cbor 503"));
+            fs::write(
+                source.directory.join("sibling-status.cose"),
+                sibling.envelope_bytes,
+            )
+            .unwrap();
+            fs::write(&catalogue, clean.encode()).unwrap();
+            let recovered: serde_json::Value =
+                serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+            assert_eq!(recovered["invalid_catalogue_entries"], 0);
+            assert_eq!(recovered["unavailable_refreshes"], 0);
+            assert_eq!(recovered["unavailable_buckets"], 0);
+            assert_eq!(recovered["withdrawal_confirmed"], true);
+            assert!(source.request_log().contains("/status/1.cbor 200"));
+            assert!(marker.is_file());
             fs::write(&catalogue, bytes).unwrap();
         }
         fs::remove_file(&output).unwrap();

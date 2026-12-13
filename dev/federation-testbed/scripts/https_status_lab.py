@@ -11,6 +11,7 @@ from lab_network import eventually, namespace, network_node, run, start
 SOURCE_HOST = "192.0.2.4"
 SOURCE_PORT = 5444
 BUCKET_PATH = "/status/0.cbor"
+SIBLING_BUCKET_PATH = "/status/1.cbor"
 CHECKPOINT_PREFIX = f"https://{SOURCE_HOST}:{SOURCE_PORT}/log/"
 CHECKPOINT_PATH = "/log/checkpoint"
 TILE_PATH = "/log/tile/0/000.p/4"
@@ -81,11 +82,15 @@ def serve(directory, cert, key, address=(SOURCE_HOST, SOURCE_PORT), port_file=No
         def do_GET(self):
             data = b""
             status = 200
-            if self.path == BUCKET_PATH:
+            if self.path in (BUCKET_PATH, SIBLING_BUCKET_PATH):
+                name = "status.cose" if self.path == BUCKET_PATH else "sibling-status.cose"
                 if (directory / "status-offline").exists():
                     status = 503
                 else:
-                    data = (directory / "status.cose").read_bytes()
+                    try:
+                        data = (directory / name).read_bytes()
+                    except FileNotFoundError:
+                        status = 503
             elif self.path == CHECKPOINT_PATH:
                 name = "checkpoint-grown.note" if (directory / "serve-grown-checkpoint").exists() else "checkpoint.note"
                 if (directory / "checkpoint-offline").exists():
