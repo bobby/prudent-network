@@ -15,7 +15,9 @@ mod common;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use prudent_admission::agents::nebula::{NebulaAgent, NebulaAgentConfig, NebulaAgentOutput};
+use prudent_admission::agents::nebula::{
+    NebulaAgent, NebulaAgentConfig, NebulaAgentOutput, NebulaError,
+};
 use prudent_admission::agents::{Agent, FixedClock, PollerConfig, RevocationPoller};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 
@@ -52,6 +54,73 @@ fn poller_state_drives_nebula_manifests() {
         .collect();
     assert!(groups_set.contains("peers"));
     assert!(groups_set.contains("gateways"));
+}
+
+#[test]
+fn subsecond_member_does_not_interrupt_issuance_or_revocation_for_other_members() {
+    let now = 1_700_000_500_000;
+    let url = "https://site.example/status/0.cbor";
+    let provider = InMemoryStatusProvider::new();
+    provider.insert(url, bucket(url, &[]).1);
+    let clock = Arc::new(FixedClock::new(now));
+    let (poller, _rx) = RevocationPoller::new(
+        Arc::new(provider.clone()),
+        PollerConfig::default(),
+        clock.clone(),
+    );
+    let mut expiring = view(0xaa, &["mesh.peer"], 0);
+    expiring.valid_until = now + 1_000;
+    let expiring_name = "aa".repeat(32);
+    for member in [
+        expiring.clone(),
+        view(0xbb, &["mesh.peer"], 1),
+        view(0xcc, &["mesh.peer"], 2),
+    ] {
+        poller.register_member(member).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()));
+    let output = agent
+        .apply_state(&poller.tick(clock.decision()).unwrap())
+        .unwrap();
+    let expiring_manifest = &output.manifests[0];
+    assert_eq!(expiring_manifest.name, expiring_name);
+    assert_eq!(expiring_manifest.duration_secs, 1);
+    assert_eq!(expiring_manifest.not_after_ms, expiring.valid_until);
+    let expiring_path = dir.path().join(expiring_manifest.filename());
+    assert!(expiring_path.is_file());
+
+    clock.set(now + 1);
+    provider.insert(url, bucket(url, &[2]).1);
+    let output = agent
+        .apply_state(&poller.tick(clock.decision()).unwrap())
+        .unwrap();
+    assert_eq!(output.skipped.insufficient_lifetime, 1);
+    assert_eq!(output.manifests.len(), 1);
+    assert_eq!(output.manifests[0].name, "bb".repeat(32));
+    assert!(dir.path().join(output.manifests[0].filename()).is_file());
+    assert_eq!(output.removals.len(), 1);
+    assert_eq!(output.removals[0].name, "cc".repeat(32));
+    assert!(dir.path().join(output.removals[0].filename()).is_file());
+    assert!(!expiring_path.exists());
+
+    expiring.valid_until = now + 10_000;
+    poller.register_member(expiring).unwrap();
+    let output = agent
+        .apply_state(&poller.tick(clock.decision()).unwrap())
+        .unwrap();
+    assert_eq!(output.skipped.insufficient_lifetime, 0);
+    assert_eq!(output.manifests[0].name, expiring_name);
+    assert!(expiring_path.is_file());
+}
+
+#[test]
+fn zero_duration_cap_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = NebulaAgent::new(NebulaAgentConfig::new(dir.path()).with_max_duration_secs(0));
+    let output = agent.manifest_for(&view(0xaa, &["mesh.peer"], 0), 1_700_000_500_000);
+    assert!(matches!(output, Err(NebulaError::ZeroDurationCap)));
 }
 
 #[test]

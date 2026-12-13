@@ -37,4 +37,12 @@ pub enum NebulaError {
     /// manifest) makes the poller-contract violation visible (L11).
     #[error("nebula agent: member `{thumbprint_hex}` already expired at now_ms")]
     ExpiredMember { thumbprint_hex: String },
+
+    /// A current decision has less than one whole second remaining.
+    #[error("Nebula member has insufficient remaining validity for a host certificate")]
+    InsufficientLifetime,
+
+    /// The configured maximum must allow at least one whole second.
+    #[error("Nebula maximum certificate duration must be positive")]
+    ZeroDurationCap,
 }

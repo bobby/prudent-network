@@ -1007,6 +1007,12 @@ claims and bounded duration. It does not itself validate an incoming VC, invoke
 The admission verifier and authenticated enrollment path must establish those
 views before registration. Nebula remains the data-plane authority.
 
+The adapter rounds remaining authorization down to whole seconds and applies
+the configured lifetime cap. A member with less than one whole second left
+gets no new issuance manifest. The adapter removes any previous manifest and
+reports the skip while processing other members normally. Previously issued
+certificates retain their signed deadlines.
+
 Revocation requires mapping each member to **all** still-valid issued certificate
 fingerprints, including renewal and CA overlap, and activating receiver-side
 blocklists throughout the relevant network. Deleting a CA-side file or emitting
