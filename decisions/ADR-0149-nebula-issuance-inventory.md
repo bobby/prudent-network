@@ -31,3 +31,17 @@ operator's authenticated Prudent deployment. It also relies on the operator to
 withhold certificates until inventory commit succeeds. Signed distribution,
 verified receiver application, independent rollback protection and effective
 denial measurement at all receivers remain separate #71 gates.
+
+## Local issuance command
+
+The inventory's `issue` operation takes the local agent manifest, approved
+endpoint addresses, signing authority, receiver trust bundle, and withdrawal
+spool. It checks the resulting certificate against the same manifest and
+receiver trust as `record`. The certificate leaves the process only after its
+fingerprint is committed. A pending marker or a recorded withdrawal prevents
+release. Issuance and stored withdrawals serialize at the inventory, and a
+withdrawal recorded after issuance includes the issued fingerprint.
+
+The command consumes operator-provisioned manifests and a local signing key.
+The pilot must establish the provenance and freshness of those inputs, signer
+time, and the chosen lifetime and backup/restore policy.
