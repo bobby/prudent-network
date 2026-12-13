@@ -18,12 +18,15 @@ from pilot_evidence import (
 LIVE = ("ordinary", "delayed-apply", "failed-apply")
 RECOVERY = ("restart", "older-restore")
 CASES = LIVE + RECOVERY
+PATHS = ("ipv4-tcp", "ipv4-udp", "ipv6-tcp", "ipv6-udp")
 RECEIVER = re.compile(r"[ab]-r[0-9]{2}")
 CREDENTIAL = re.compile(r"cred-[0-9]{2}")
 MAX_RECEIVERS = 64
 MAX_CREDENTIALS = 16
 MAX_RECEIPT_BYTES = 4096
-ROW_FIELDS = {"receiver", "credential", "case", "outcome"}
+# At most 64 receivers × 16 credentials × 5 cases × 4 paths.
+MAX_RESULTS_BYTES = 16 * 1024 * 1024
+ROW_FIELDS = {"receiver", "credential", "case", "path", "outcome"}
 
 RECEIPT_FIELDS = {
     "receiver", "collection_id", "target_generation", "last_acknowledged_generation",
@@ -61,27 +64,36 @@ def expected_checks(plan):
             raise InputError("case limits must be positive milliseconds")
     receivers = {}
     for row in bounded_list(plan["receivers"], MAX_RECEIVERS, "receiver"):
-        object_fields(row, {"id", "cases"}, "receiver")
+        object_fields(row, {"id", "cases", "paths"}, "receiver")
         label = row["id"]
         cases = bounded_list(row["cases"], len(CASES), "receiver case")
         if (not text_pattern(label, RECEIVER) or label in receivers
                 or any(not isinstance(case, str) or case not in CASES for case in cases)
                 or len(set(cases)) != len(cases) or "ordinary" not in cases):
             raise InputError("invalid or duplicate receiver or receiver case")
-        receivers[label] = set(cases)
+        paths = bounded_list(row["paths"], len(PATHS), "receiver path")
+        if (not paths or any(not isinstance(path, str) or path not in PATHS for path in paths)
+                or len(set(paths)) != len(paths)):
+            raise InputError("invalid or duplicate receiver path")
+        receivers[label] = (set(cases), paths)
     if {label[0] for label in receivers} != {"a", "b"}:
         raise InputError("include the expected receivers at both Sites")
-    if not any(set(LIVE + ("restart",)) <= cases for cases in receivers.values()):
+    if not any(set(LIVE + ("restart",)) <= cases for cases, _ in receivers.values()):
         raise InputError("plan delayed apply, failed apply and restart for one receiver")
-    if not any("older-restore" in cases for cases in receivers.values()):
+    if not any("older-restore" in cases for cases, _ in receivers.values()):
         raise InputError("include restoration from older receiver state")
     checks = {
-        (receiver, credential, case)
-        for receiver, cases in receivers.items()
+        (receiver, credential, case, path)
+        for receiver, (cases, paths) in receivers.items()
         for credential in credentials
         for case in cases
+        for path in paths
     }
-    return checks, fingerprints, receivers
+    receipt_roster = {
+        case: [receiver for receiver, (cases, _) in receivers.items() if case in cases]
+        for case in CASES
+    }
+    return checks, fingerprints, receipt_roster
 
 
 def verify_publication(args, plan, results):
@@ -132,7 +144,7 @@ def receipt_outcome(path, receiver, collection, expected):
     return "acknowledged"
 
 
-def observation(row, case, limit, generation):
+def observation(row, limit, generation):
     outcome = row["outcome"]
     fields = ROW_FIELDS | {"evidence"}
     if outcome in ("failed", "missing"):
@@ -145,7 +157,7 @@ def observation(row, case, limit, generation):
     if outcome != "observed":
         raise InputError("unsupported withdrawal outcome")
     denial_times = {"fresh_denial_ms"}
-    if case in LIVE:
+    if row["case"] in LIVE and row["path"].endswith("-tcp"):
         denial_times.add("established_denial_ms")
     times = denial_times | {"watch_started_ms", "sustained_ms", "apply_ms", "credential_valid_for_ms"}
     checks = {"baseline_allowed", "control_delivered"}
@@ -180,8 +192,9 @@ def summarize(args):
     plan, results = approved_inputs(
         args.plan, args.results, args.approved_plan_sha256,
         {"withdrawal_generation", "withdrawal_snapshot_sha256"},
+        max_results_bytes=MAX_RESULTS_BYTES,
     )
-    expected, fingerprints, receivers = expected_checks(plan)
+    expected, fingerprints, receipt_roster = expected_checks(plan)
     target = verify_publication(args, plan, results)
     generation = target["generation"]
     missing_records = target["withdrawn_subjects_without_records"]
@@ -199,16 +212,18 @@ def summarize(args):
     for row in bounded_list(results["observations"], len(expected), "withdrawal observation"):
         if not isinstance(row, dict) or not ROW_FIELDS <= row.keys():
             raise InputError("invalid withdrawal observation")
-        key = row["receiver"], row["credential"], row["case"]
+        key = row["receiver"], row["credential"], row["case"], row["path"]
         if not all(isinstance(item, str) for item in key) or key not in expected or key in outcomes:
             raise InputError("unplanned or duplicate observation")
-        outcomes[key] = observation(row, key[2], plan["limits"][key[2]], generation)
+        outcomes[key] = observation(row, plan["limits"][row["case"]], generation)
 
     cases = {}
     for case in CASES:
-        findings = [outcomes.get(key, ("missing", None)) for key in expected if key[2] == case]
-        counts = Counter(outcome for outcome, _ in findings)
-        labels = [label for label, planned_cases in receivers.items() if case in planned_cases]
+        findings = [(key[3], *outcomes.get(key, ("missing", None))) for key in expected if key[2] == case]
+        counts = Counter(outcome for _, outcome, _ in findings)
+        path_expected = Counter(path for path, _, _ in findings)
+        path_passed = Counter(path for path, outcome, _ in findings if outcome == "pass")
+        labels = receipt_roster[case]
         receipts = Counter(
             receipt_outcome(args.receipt_directory / f"{case}-{label}.json", label,
                             plan["receipt_collections"][case], expected_receipt)
@@ -221,14 +236,18 @@ def summarize(args):
                 "pass", "missing", "failed", "wrong-generation", "baseline-failed", "control-failed",
                 "short-watch", "early-watch", "credential-expiry", "apply-after-watch", "late",
             )},
+            "paths": {
+                path: {"expected": path_expected[path], "pass": path_passed[path]}
+                for path in PATHS if path in path_expected
+            },
             "receipts": {
                 "expected": len(labels),
                 **{name: receipts[name] for name in (
                     "acknowledged", "missing", "wrong-collection", "mismatch", "invalid", "unconfirmed",
                 )},
             },
-            "max_denial_ms": max(times[0] for _, times in findings) if complete else None,
-            "max_apply_ms": max(times[1] for _, times in findings) if complete else None,
+            "max_denial_ms": max(times[0] for _, _, times in findings) if complete else None,
+            "max_apply_ms": max(times[1] for _, _, times in findings) if complete else None,
         }
     return {
         "version": 1,
