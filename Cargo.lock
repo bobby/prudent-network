@@ -3290,6 +3290,7 @@ dependencies = [
  "mls-rs-crypto-traits",
  "prudent-admission",
  "prudent-core",
+ "prudent-mobile",
  "prudent-sim",
  "quinn",
  "rand_chacha 0.10.0",
