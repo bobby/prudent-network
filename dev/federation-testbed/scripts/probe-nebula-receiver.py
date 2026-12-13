@@ -491,7 +491,7 @@ table inet prudent_lab {{
     )
     check_routed_member_outage(router, alice, bob, carol)
     separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
-    group_online = simplex_lab.verify_group_removal(alice, bob, carol)
+    group_online = simplex_lab.verify_group_removal(alice, bob, carol, directory=application)
 
     def restart_bob():
         nonlocal bob
@@ -499,7 +499,7 @@ table inet prudent_lab {{
         return bob
 
     group_during_outage = simplex_lab.verify_group_removal(
-        alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
+        alice, bob, carol, directory=application, name="PartitionGroup", member_outage=routed_link_outage(router),
         restart_removed_client=restart_bob,
     )
     profile = application / "same-name-group-sender"
