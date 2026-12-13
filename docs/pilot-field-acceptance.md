@@ -22,6 +22,34 @@ inventory and configuration in restricted operator storage. Use labels such as
 | Approved limits | Planned outage length, foreground delivery deadlines, actual access-denial deadline, signed status expiry and stale-authorization cutoff, and maximum clock uncertainty. Agree the observation window for missing delivery and the conditions for stopping the drill. |
 | Recovery baseline | Candidate and fallback binaries, backup references, restore verification steps, and access to the local consoles during an uplink outage. Document any signing-key operation independently from the application relay restore. |
 
+Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
+and the [withdrawal plan](#check-effective-nebula-withdrawal) in restricted
+storage. Compute a single approval digest for the three exact files.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
+  --candidate-record "$private_candidate_record" --delivery-plan "$private_delivery_plan" \
+  --withdrawal-plan "$private_withdrawal_plan"
+```
+
+Each Site operator reviews all three files and retains the same
+`approval_sha256` with their confirmation through the agreed authenticated
+channel. Keep each operator's confirmation and its digest in the restricted
+approval record. Before the drill, compare the independently retained approvals
+with the exact files the Sites intend to use.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify \
+  --candidate-record "$private_candidate_record" --delivery-plan "$private_delivery_plan" \
+  --withdrawal-plan "$private_withdrawal_plan" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
+```
+
+A successful verification supplies the delivery and withdrawal plan digests
+for the two evidence checkers. Keep the output with the restricted approval
+record. If any candidate details, roster, route or limit changes, have both
+operators review and approve the updated files before collecting evidence.
+
 First validate the existing [federation testbed](../dev/federation-testbed/README.md)
 on the pinned candidate. On each physical device, provision only the pilot
 queues and file relays. Check destination restrictions, public directory and
@@ -127,9 +155,9 @@ synthetic labels, field categories, outcomes, and opaque evidence references.
 
 The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)
 compares operator-recorded text and file results against the approved route
-plan. Before the drill, save the plan and retain its exact SHA-256 separately
-with the operators' approval. Keep the plan and observations in restricted
-storage. Use the same plan for all results from that run.
+plan. Use its digest from the [verified candidate approval](#before-the-drill).
+Keep the plan and observations in restricted storage. Use the same plan for
+all results from that run.
 
 To draft the route plan, save a private JSON file with the `version`,
 `endpoints` and `deadlines_ms` fields below. Supply the actual planned
@@ -202,9 +230,9 @@ privacy, and operator sign-off using the field cases above.
 
 ## Check effective Nebula withdrawal
 
-Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
-with the two Site operators. Use restricted evidence storage for the plan,
-results, certificate and receiver mappings, signed publication and receipts.
+Use the withdrawal plan digest from the [verified candidate approval](#before-the-drill).
+Keep the plan, results, certificate and receiver mappings, signed publication
+and receipts in restricted evidence storage.
 The evidence checker verifies the exact signed publication under the approved
 publisher and deployment, and checks a receiver acknowledgement for every
 approved receiver in each traffic run and recovery case.
