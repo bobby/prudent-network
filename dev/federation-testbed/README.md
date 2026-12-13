@@ -285,6 +285,24 @@ python3 -B "$publisher_program" --inventory "$issuance_inventory" \
   --keys-dir "$publisher_keys" --out "$https_publication_file"
 ```
 
+Use `--initialize` on the first publication of a new deployment. The
+scheduled command requires a retained publication. If the publication was
+lost or the publisher storage was restored, stop the publication timer
+and verify the restored private inventory against its independent reference
+as in the [issuance inventory restore](#rehearse-an-issuance-inventory-restore).
+Then use the regular publisher command with these two additional options.
+
+```sh
+--recover-from "$independently_retained_publication" --expected-sha256 "$approved_publication_digest"
+```
+
+The command verifies the exact recovery publication under the configured
+publisher and deployment. The new inventory must preserve the generation
+and denies from both the recovery publication and any existing publication.
+Keep the approved recovery copy and digest outside the publisher backup.
+Continue checking reconciliation and receiver acknowledgements before the
+Site resumes normal service.
+
 The [systemd examples](systemd/) use `/usr/local/lib/prudent-nebula` for the
 Python tools, including `nebula_withdrawal_io.py`, and `/usr/local/bin` for
 both Nebula and `prudent-meshd`. Set the publisher account and paths to match

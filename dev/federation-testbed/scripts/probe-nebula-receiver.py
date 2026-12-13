@@ -1035,7 +1035,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                    "--deployment", DEPLOYMENT)
         normal_publish = (*publish, "--inventory", directory / "issuance.sqlite",
                           "--withdrawal-dir", marker_dir)
-        require(json.loads(run(*normal_publish))["published_generation"] == 2,
+        require(json.loads(run(*normal_publish, "--initialize"))["published_generation"] == 2,
                 "could not publish the initial withdrawal generation")
         initial_artifact = publication_dir / "published-2.cose"
         shutil.copyfile(current, initial_artifact)
@@ -1205,6 +1205,27 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require_rejected("inventory generation regressed", *publish, "--inventory", archived,
                              "--withdrawal-dir", empty_spool)
             require(current.read_bytes() == prior_bytes, "restored inventory replaced the published artifact")
+            require_rejected("withdrawal publication already exists", *normal_publish, "--initialize")
+            approved_publication = directory / "approved-publication.cose"
+            approved_publication.write_bytes(prior_bytes)
+            digest = sha256(prior_bytes).hexdigest()
+            current.unlink()
+            archived_publish = (*publish, "--inventory", archived, "--withdrawal-dir", empty_spool)
+            require_rejected(
+                "withdrawal publication is missing; initialize the deployment or supply its approved recovery publication",
+                *archived_publish, empty_stdout=True,
+            )
+            require_rejected("withdrawal snapshot differs from the independently approved digest",
+                             *archived_publish, "--recover-from", initial_artifact, "--expected-sha256", digest)
+            require_rejected("inventory generation regressed",
+                             *archived_publish, "--recover-from", approved_publication, "--expected-sha256", digest)
+            require(not current.exists(), "rejected publisher recovery created an artifact")
+            recovered_publication = json.loads(run(
+                *normal_publish, "--recover-from", approved_publication, "--expected-sha256", digest,
+            ))
+            require(recovered_publication["changed"] and recovered_publication["published_generation"] == 3
+                    and current.read_bytes() == prior_bytes,
+                    "publisher recovery did not recreate the approved signed publication")
             reference_inventory = directory / "reference-issuance.sqlite"
             require(json.loads(run(*inventory, "backup", "--out", reference_inventory))["generation"] == 3,
                     "reference backup omitted the recorded withdrawal")
@@ -1546,6 +1567,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "pending_reload_recovered_without_publisher": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
             "inventory_recovery_checked": signing_fixture is not None,
+            "missing_publication_recovery_checked": signing_fixture is not None,
             "clock_regression_blocked_issuance": authority_fixture is not None,
             "clock_regression_permitted_withdrawal": authority_fixture is not None,
             "expired_certificate_suppressed_at_release": authority_fixture is not None,
