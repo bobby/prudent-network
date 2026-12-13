@@ -135,6 +135,50 @@ monotonic elapsed timer for measurements during clock-change exercises.
 | Authority and recovery | Exercise the single-root topology first, then the scoped two-root topology and refusal of an unapproved third authority. Rotate an issuer key, revoke a lost device, and have the second operator restore authority and relay state. Recheck the withdrawal and the current app key after recovery. |
 | Privacy and operability | Check logs, stored state and emitted destinations for unexpected content or identifiers. Use synthetic traffic to test whether issuers, relays, operators and unrelated enrolled devices can read conversations or change the verified correspondent. Inspect who can access restricted audit records. Have the second operator repeat deployment, rollback and restore using the pinned instructions. |
 
+## Record the measured two-Site outage
+
+Before cutting any links, generate a private worksheet against the recorded
+Site approvals.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py outage-worksheet \
+    --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+    --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+    --issuance-roster "$private_credential_roster" \
+    --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+    > "$private_outage_observations"
+)
+```
+
+Use a common observer with a monotonic timer to measure the interval when
+both Sites were isolated at the same time. In `window_ms`, record the elapsed
+milliseconds from the second Site's disconnection until either Site
+regains an uplink or cellular path. Link the restricted timer evidence in
+`window_evidence` using an opaque reference such as `ev-8001`. Leave both
+fields null if the shared interval could not be established.
+
+In the `sites` entries for `a` and `b`, record each Site's observation
+during that interval. Leave an unobserved Site at `"outcome":"missing"`.
+For a complete observation, use `"outcome":"observed"`, an opaque
+`evidence` reference, and these fields.
+
+| Field | Observation |
+| --- | --- |
+| `uplinks_disconnected` | Boolean. All approved internet uplinks were unavailable during the recorded interval. |
+| `cellular_disconnected` | Boolean. No participating endpoint could fall back to cellular data during the recorded interval. |
+| `local_service_reachable` | Boolean. The local messaging and file services remained reachable from the retained control. |
+| `clock_uncertainty_ms` | Integer. The upper bound established by the approved time-source checks during this interval. Leave the Site observation missing if the bound could not be established. |
+
+The joint review compares the shared outage interval with the approved
+minimum isolation observation and planned outage cap. It rejects isolation
+route observations longer than the shared interval and requires both Site
+observations to meet the approved clock uncertainty bound. Keep the source
+measurements private. The separate expiry, clock-change and recovery drills
+still require observations of authority and traffic outcomes.
+
 ## Record privacy and retention at each Site
 
 Before testing, have both Site operators approve the expected destinations,
@@ -415,24 +459,25 @@ removal and outage limits.
 
 ## Review both evidence sets
 
-Use the recorded Site approvals to check delivery and withdrawal together.
-The command verifies the candidate and both plans again and supplies the plan
-and run digests to the individual evidence checkers.
+Use the recorded Site approvals to check the measured outage, delivery and
+withdrawal together. The command verifies the candidate and both plans again
+and supplies the plan and run digests to the individual evidence checkers.
 
 ```sh
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --outage-results "$private_outage_observations" \
   --delivery-results "$private_observations" --withdrawal-results "$private_withdrawal_observations" \
   --issuance-roster "$private_credential_roster" --snapshot "$verified_signed_publication" \
   --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" \
   > pilot-evidence-summary.json
 ```
 
-The command returns 0 if both checks pass, 1 for incomplete or failed
+The command returns 0 if all three checks pass, 1 for incomplete or failed
 observations, and 2 for invalid approvals or inputs. For valid inputs the
-summary contains the two aggregate reports. Use the individual checkers to
+summary contains the three aggregate reports. Use the individual checkers to
 diagnose invalid evidence. The correspondent, privacy, recovery and
 independent review criteria still require their own records.
 

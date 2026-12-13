@@ -215,8 +215,26 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for evidence in (delivery, withdrawal):
             result = json.loads(evidence.results_file.read_bytes())
             evidence.results_file.write_text(json.dumps(result | {"approval_sha256": approval}))
+        approved = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval)
+        worksheet = self.invoke("outage-worksheet", *approved)
+        self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
+        self.outage = json.loads(worksheet.stdout)
+        self.assertEqual(self.outage["approval_sha256"], approval)
+        self.assertIsNone(self.outage["window_ms"])
+        self.assertEqual(self.outage["sites"], {
+            site: {"outcome": "missing", "evidence": None} for site in ("a", "b")
+        })
+        self.outage_file = self.directory / "outage-observations.json"
+        self.outage.update(window_ms=delivery_fixture.OBSERVATION_MS, window_evidence="ev-9800")
+        for site in ("a", "b"):
+            self.outage["sites"][site] = {
+                "outcome": "observed", "evidence": "ev-9801",
+                "uplinks_disconnected": True, "cellular_disconnected": True,
+                "local_service_reachable": True, "clock_uncertainty_ms": 100,
+            }
+        self.write_outage()
         options = (
-            "--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval,
+            *approved, "--outage-results", self.outage_file,
             "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
             "--snapshot", withdrawal.snapshot,
             "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
@@ -224,17 +242,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         )
         return options, delivery, withdrawal
 
-    def test_review_checks_both_artifacts_and_preserves_redaction(self):
+    def write_outage(self):
+        self.outage_file.write_text(json.dumps(self.outage))
+
+    def test_review_checks_all_evidence_and_preserves_redaction(self):
         options, delivery, withdrawal = self.prepare_review()
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertTrue(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertTrue(summary["review_checks_pass"])
+        self.assertTrue(summary["outage"]["outage_checks_pass"])
+        self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
         approval = self.prepare()["approval_sha256"]
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
+                        "ev-9800", "ev-9801", str(self.outage_file),
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
@@ -246,7 +270,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 1, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertFalse(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertFalse(summary["review_checks_pass"])
         self.assertFalse(summary["delivery"]["isolation_checks_pass"])
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
 
@@ -256,9 +280,64 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 1, result.stderr)
         summary = json.loads(result.stdout)
-        self.assertFalse(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertFalse(summary["review_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
         self.assertFalse(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_rejects_outage_window_outside_approved_bounds(self):
+        options, _, _ = self.prepare_review()
+        for window, outcome in ((delivery_fixture.OBSERVATION_MS - 1, "short-window"),
+                                (delivery_fixture.OBSERVATION_MS + 1, "outside-planned-window")):
+            with self.subTest(window=window):
+                self.outage["window_ms"] = window
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertFalse(summary["review_checks_pass"])
+                self.assertEqual(summary["outage"]["window_result"], outcome)
+
+    def test_review_requires_outage_coverage_and_clock_bound_at_both_sites(self):
+        options, _, _ = self.prepare_review()
+        for update, failure in (
+            ({"outcome": "missing", "evidence": None}, "missing"),
+            (self.outage["sites"]["b"] | {"cellular_disconnected": False}, "network-mismatch"),
+            (self.outage["sites"]["b"] | {"clock_uncertainty_ms": 101}, "clock-over-limit"),
+        ):
+            with self.subTest(failure=failure):
+                self.outage["sites"]["b"] = update
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertFalse(summary["review_checks_pass"])
+                self.assertEqual(summary["outage"]["sites"][failure], 1)
+                self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_rejects_route_observation_longer_than_measured_overlap(self):
+        options, delivery, _ = self.prepare_review()
+        observations = json.loads(delivery.results_file.read_bytes())
+        observations["observations"][-1]["observation_ms"] += 1
+        delivery.results_file.write_text(json.dumps(observations))
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["review_checks_pass"])
+        self.assertTrue(summary["outage"]["outage_checks_pass"])
+        self.assertEqual(summary["delivery"]["cross_site_isolation"]["outside-outage-window"], 1)
+
+    def test_review_rejects_mixed_outage_run_and_outage_worksheet_approval(self):
+        options, _, _ = self.prepare_review()
+        self.outage["approval_sha256"] = "99" * 32
+        self.write_outage()
+        rejected = self.invoke("review", *options)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn("outage results do not refer to the jointly approved pilot run", rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+        rejected = self.invoke("outage-worksheet", "--site-a-approved-sha256", "99" * 32,
+                               "--site-b-approved-sha256", "98" * 32)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
 
     def test_review_rejects_mixed_approvals_and_mixed_run_observations(self):
         options, _, withdrawal = self.prepare_review()

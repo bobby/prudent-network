@@ -142,7 +142,7 @@ def draft_plan(path):
     return plan
 
 
-def isolation_result(row, required_window):
+def isolation_result(row, required_window, maximum_window):
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "observation_ms",
         "text_received", "file_received", "text_sender_state", "file_sender_state",
@@ -158,10 +158,12 @@ def isolation_result(row, required_window):
         return "unexpected-delivery"
     if row["observation_ms"] < required_window:
         return "incomplete-window"
+    if maximum_window is not None and row["observation_ms"] > maximum_window:
+        return "outside-outage-window"
     return "pass"
 
 
-def delivery_result(row, deadlines):
+def delivery_result(row, deadlines, maximum_isolation_ms):
     outcome = row["outcome"]
     if outcome not in ("observed", "failed", "missing"):
         raise InputError("unsupported delivery outcome")
@@ -173,7 +175,7 @@ def delivery_result(row, deadlines):
             raise InputError("invalid restricted evidence reference")
         return outcome, None
     if row["mode"] == ISOLATION:
-        return isolation_result(row, deadlines["observation"]), None
+        return isolation_result(row, deadlines["observation"], maximum_isolation_ms), None
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "text_matches",
         "text_ms", "file_ms", "sent_sha256", "received_sha256",
@@ -191,7 +193,7 @@ def delivery_result(row, deadlines):
     return "pass", (row["text_ms"], row["file_ms"])
 
 
-def summarize(approved, observed, approved_digest, approval_digest):
+def summarize(approved, observed, approved_digest, approval_digest, maximum_isolation_ms):
     plan, results = approved_inputs(approved, observed, approved_digest, approval_digest)
     roster, deadlines, routes = plan_from(plan)
     outcomes = {}
@@ -201,7 +203,7 @@ def summarize(approved, observed, approved_digest, approval_digest):
         key = route_key(row, roster)
         if key not in routes or key in outcomes:
             raise InputError("unplanned or duplicate observation")
-        outcomes[key] = delivery_result(row, deadlines[key[0]])
+        outcomes[key] = delivery_result(row, deadlines[key[0]], maximum_isolation_ms)
 
     summary = {}
     for mode in MODES:
@@ -220,7 +222,7 @@ def summarize(approved, observed, approved_digest, approval_digest):
     isolation = {
         "expected": len(isolation_routes),
         **{name: isolation_counts[name] for name in (
-            "pass", "missing", "failed", "unexpected-delivery", "incomplete-window",
+            "pass", "missing", "failed", "unexpected-delivery", "incomplete-window", "outside-outage-window",
         )},
     }
     return {
@@ -250,11 +252,14 @@ def main(argv=None):
     mode.add_argument("--plan", type=Path, help="check observations against this approved plan")
     parser.add_argument("--approved-plan-sha256")
     parser.add_argument("--approval-sha256")
+    parser.add_argument("--maximum-isolation-ms", type=int, help="measured overlap of both Site outages")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--results", type=Path)
     output.add_argument("--validate-plan", action="store_true", help="validate a plan before approval")
     output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     args = parser.parse_args(argv)
+    if args.maximum_isolation_ms is not None and (args.results is None or not duration(args.maximum_isolation_ms)):
+        parser.error("--maximum-isolation-ms requires results and a bounded duration")
     approvals = (args.approved_plan_sha256, args.approval_sha256)
     if args.draft_plan_from is not None:
         if args.validate_plan or args.worksheet or args.results is not None or any(approval is not None for approval in approvals):
@@ -277,7 +282,8 @@ def main(argv=None):
         if args.worksheet:
             print(json.dumps(worksheet(args), indent=2))
             return 0
-        report = summarize(args.plan, args.results, args.approved_plan_sha256, args.approval_sha256)
+        report = summarize(args.plan, args.results, args.approved_plan_sha256, args.approval_sha256,
+                           args.maximum_isolation_ms)
     except InputError as error:
         print(f"invalid pilot delivery record: {error}", file=sys.stderr)
         return 2
