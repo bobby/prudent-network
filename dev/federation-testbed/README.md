@@ -42,6 +42,15 @@ including an unavailable control socket, a successful retry, and restart.
 Authenticated multi-receiver distribution and mobile apply behavior remain
 #71/#72 requirements.
 
+The consumer evidence workflow also runs the stock Nebula enrollment and
+withdrawal commands against a synthetic HTTPS authority on loopback. The
+test requires both the signed checkpoint and current signed status for new
+enrollment. It checks that a source outage prevents issuance even with
+retained positive status, and that a previously authenticated withdrawal
+still publishes during a status outage. Two isolated Linux receivers then
+apply those signed publications and check live traffic with the certificate
+issued by the upstream signer.
+
 ## Operate the local Nebula issuance inventory
 
 Use a private directory owned by the inventory operator, with mode `0700`.

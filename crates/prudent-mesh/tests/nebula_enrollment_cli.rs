@@ -9,7 +9,9 @@ use std::{
     io::Write,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -61,7 +63,19 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
     let (member_keys, member_secrets) = derive_keyset_from_seed([0x32; 32]);
     let issuer = DidUri::new("did:web:issuer.example").unwrap();
-    let url = "https://issuer.example/status/0";
+    let https = with_upstream_signer.then(|| HttpsAuthority::start(root.join("https")));
+    let online = https.is_some();
+    let url = match &https {
+        Some(source) => format!("{}/status/0.cbor", source.base_url),
+        None => "https://issuer.example/status/0".to_owned(),
+    };
+    let mesh_command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"));
+        if let Some(source) = &https {
+            command.env("SSL_CERT_FILE", source.directory.join("source-ca.crt"));
+        }
+        command
+    };
     let now = SystemClock.now_ms() - 1_000;
     let status_deadline = now + 180_000;
     fs::write(
@@ -77,7 +91,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
         valid_from: now,
         valid_until: now + 3_600_000,
-        status_list_ref: StatusListRef::new(url, 0, 0).unwrap(),
+        status_list_ref: StatusListRef::new(&url, 0, 0).unwrap(),
     };
     let name = signed_note::KeyName::new("log.example/prudent".into()).unwrap();
     let verifier_key = signed_note::new_encoded_ed25519_verifier_key(
@@ -106,6 +120,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     );
     let mut note = signed_note::Note::new(body.as_bytes(), &[]).unwrap();
     note.add_sigs(&[&signer]).unwrap();
+    if let Some(source) = &https {
+        fs::write(source.directory.join("checkpoint.note"), note.to_bytes()).unwrap();
+    }
     CheckpointHistory::initialize(
         &root.join("checkpoint.sqlite"),
         &pin,
@@ -126,8 +143,18 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .unwrap(),
     )
     .unwrap();
+    let (status_mode, refresh) = match &https {
+        Some(source) => (
+            "https",
+            format!(
+                "refresh_url='{}/log/'\nrefresh_interval_seconds=60\n",
+                source.base_url
+            ),
+        ),
+        None => ("snapshot", String::new()),
+    };
     fs::write(&config, format!(
-        "site_root_pubkey_path='{}'\nbootstrap_list_path='unused.cbor'\nmember_vc_paths=[]\n         admission_snapshot_path='{}'\n[status_history]\npath='{}'\nid='{status_id}'\n         [checkpoint_history]\npath='{}'\norigin='log.example/prudent'\nverifier_key='{verifier_key}'\n",
+        "status_source='{status_mode}'\nsite_root_pubkey_path='{}'\nbootstrap_list_path='unused.cbor'\nmember_vc_paths=[]\n         admission_snapshot_path='{}'\n[status_history]\npath='{}'\nid='{status_id}'\n         [checkpoint_history]\npath='{}'\norigin='log.example/prudent'\nverifier_key='{verifier_key}'\n{refresh}",
         root.join("root.cbor").display(), root.join("snapshot.cbor").display(),
         root.join("status.sqlite").display(), root.join("checkpoint.sqlite").display(),
     )).unwrap();
@@ -136,7 +163,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         gzip.write_all(&[bit]).unwrap();
         let bucket = StatusListBucket {
             bucket: 0,
-            bucket_url: url.into(),
+            bucket_url: url.clone(),
             issuer_did: issuer.clone(),
             size: 8,
             issued_at,
@@ -151,6 +178,13 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             &issuer_secrets.ed25519,
         )
         .unwrap();
+        let signed = signed.encode().unwrap();
+        if let Some(source) = &https {
+            fs::write(source.directory.join("status.cose"), &signed).unwrap();
+            if generation != 1 {
+                return;
+            }
+        }
         fs::write(
             root.join("snapshot.cbor"),
             AdmissionSnapshot {
@@ -158,8 +192,8 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 log_id: pin.id().0,
                 captured_at_ms: issued_at,
                 buckets: vec![SnapshotBucket {
-                    url: url.into(),
-                    envelope_bytes: signed.encode().unwrap(),
+                    url: url.clone(),
+                    envelope_bytes: signed,
                 }],
             }
             .encode(),
@@ -168,7 +202,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     };
     write_status(1, now, 0);
     let invoke = |device| {
-        Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        mesh_command()
             .args(["project-nebula-enrollment", "--config"])
             .arg(&config)
             .arg("--presentation")
@@ -190,6 +224,23 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(
         String::from_utf8_lossy(&mismatch.stderr).contains("does not match the witnessed device")
     );
+
+    if let Some(source) = &https {
+        for (flag, expected_request) in [
+            ("checkpoint-offline", "/log/checkpoint 503"),
+            ("status-offline", "/status/0.cbor 503"),
+        ] {
+            let path = source.directory.join(flag);
+            fs::write(&path, []).unwrap();
+            let unavailable = invoke(member_keys.thumbprint().0);
+            assert!(!unavailable.status.success() && !output.exists() && !record.exists());
+            assert!(source
+                .request_log()
+                .lines()
+                .any(|line| line == expected_request));
+            fs::remove_file(path).unwrap();
+        }
+    }
 
     let result = invoke(member_keys.thumbprint().0);
     assert!(
@@ -223,7 +274,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         manifest["name"].as_str().unwrap()
     ));
     let reconcile = |expected: &str| {
-        Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+        mesh_command()
             .args(["reconcile-nebula-withdrawal", "--config"])
             .arg(&config)
             .args(["--deployment", expected])
@@ -252,15 +303,20 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(!revoked.status.success() && !output.exists());
         assert!(String::from_utf8_lossy(&revoked.stderr).contains("membership was not authorized"));
 
-        fs::remove_file(root.join("snapshot.cbor")).unwrap();
+        if let Some(source) = &https {
+            fs::write(source.directory.join("status-offline"), []).unwrap();
+        } else {
+            fs::remove_file(root.join("snapshot.cbor")).unwrap();
+        }
         fs::remove_file(&marker).unwrap();
         let retained: serde_json::Value =
             serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
         assert_eq!(retained["withdrawal_confirmed"], true);
-        assert_eq!(retained["unavailable_buckets"], 1);
+        assert_eq!(retained["unavailable_buckets"], usize::from(!online));
+        assert_eq!(retained["unavailable_refreshes"], usize::from(online));
         assert!(marker.is_file());
     };
-    if with_upstream_signer {
+    if let Some(source) = &https {
         let encoded = Zeroizing::new(STANDARD.encode(member_secrets.x25519.as_bytes()));
         let mut key = fs::OpenOptions::new()
             .write(true)
@@ -274,9 +330,70 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             encoded.as_str()
         )
         .unwrap();
-        verify_issuance(root, &output, &manifest, &marker, confirm);
+        verify_issuance(
+            root,
+            &output,
+            &manifest,
+            &marker,
+            &source.directory.join("source-ca.crt"),
+            confirm,
+        );
     } else {
         confirm();
+    }
+}
+
+struct HttpsAuthority {
+    directory: PathBuf,
+    base_url: String,
+    process: Child,
+}
+
+impl HttpsAuthority {
+    fn start(directory: PathBuf) -> Self {
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let python = std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dev/federation-testbed/scripts/https_status_lab.py");
+        let process = Command::new(python)
+            .args(["-B"])
+            .arg(script)
+            .arg(&directory)
+            .arg("--loopback")
+            .stdout(fs::File::create(directory.join("requests.log")).unwrap())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut authority = Self {
+            directory,
+            base_url: String::new(),
+            process,
+        };
+        let ready = authority.directory.join("port");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                authority.process.try_wait().unwrap().is_none(),
+                "HTTPS authority exited"
+            );
+            assert!(Instant::now() < deadline, "HTTPS authority did not start");
+            sleep(Duration::from_millis(20));
+        }
+        let port: u16 = fs::read_to_string(ready).unwrap().parse().unwrap();
+        authority.base_url = format!("https://127.0.0.1:{port}");
+        authority
+    }
+
+    fn request_log(&self) -> String {
+        fs::read_to_string(self.directory.join("requests.log")).unwrap()
+    }
+}
+
+impl Drop for HttpsAuthority {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
@@ -294,6 +411,7 @@ fn verify_issuance(
     manifest_path: &Path,
     manifest: &serde_json::Value,
     marker: &Path,
+    status_ca: &Path,
     confirm: impl FnOnce(),
 ) {
     let bin_dir = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap());
@@ -403,6 +521,7 @@ fn verify_issuance(
         &python,
         marker,
         cert["fingerprint"].as_str().unwrap(),
+        status_ca,
         || {
             confirm();
             fs::write(manifest_path, retained_manifest).unwrap();
@@ -446,6 +565,7 @@ fn publish_reconciled_inventory(
     python: &Path,
     marker: &Path,
     fingerprint: &str,
+    status_ca: &Path,
     confirm: impl FnOnce(),
 ) {
     let deployment = "21".repeat(32);
@@ -473,6 +593,7 @@ fn publish_reconciled_inventory(
     let publish = |directory: &Path, destination: &Path| {
         let mut command = Command::new(python);
         command
+            .env("SSL_CERT_FILE", status_ca)
             .args(["-B"])
             .arg(&script)
             .arg("--inventory")
@@ -514,7 +635,7 @@ fn publish_reconciled_inventory(
         );
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    // The status source was removed by the fixture. Retained evidence
+    // The HTTPS status source is unavailable. Retained evidence
     // recreates the marker independently of any damaged sibling record.
     fs::remove_file(marker).unwrap();
     let first = publish_degraded(&records, &publication);
@@ -522,7 +643,8 @@ fn publish_reconciled_inventory(
     assert_eq!(first["changed"], true);
     assert_eq!(first["reconciliation"]["records_checked"], 2);
     assert_eq!(first["reconciliation"]["invalid_records"], 1);
-    assert_eq!(first["reconciliation"]["unavailable_buckets"], 1);
+    assert_eq!(first["reconciliation"]["unavailable_buckets"], 0);
+    assert_eq!(first["reconciliation"]["unavailable_refreshes"], 1);
     assert_eq!(first["reconciliation"]["withdrawn_subjects"], 1);
     assert!(marker.is_file());
 
