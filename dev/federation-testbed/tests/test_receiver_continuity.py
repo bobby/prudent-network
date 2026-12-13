@@ -1,0 +1,86 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+APPLIER = Path(__file__).resolve().parents[1] / "scripts" / "nebula-receiver-apply.py"
+STATE = ".prudent-withdrawals.json"
+FRAGMENT = "90-prudent-withdrawals.yaml"
+DENIED = "21" * 32
+UNEXPLAINED = "42" * 32
+
+
+class ReceiverContinuityTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        workspace = Path(temporary.name)
+        self.config = workspace / "receiver"
+        self.continuity = workspace / "retained"
+        for path in (self.config, self.continuity):
+            path.mkdir(mode=0o700)
+
+    def call(self, operation):
+        return subprocess.run(
+            (sys.executable, "-B", APPLIER, "--config-dir", self.config,
+             "--continuity-dir", self.continuity, operation),
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+
+    def fragment(self, blocklist):
+        return {"pki": {"blocklist": blocklist, "disconnect_invalid": True}}
+
+    def seed_legacy(self):
+        state = {
+            "target": {"generation": 3, "pki": {"blocklist": [DENIED]},
+                       "withdrawn_subjects_without_records": 0},
+            "last_acknowledged_generation": 3,
+            "reload_pending": False,
+            "source": "ab" * 32,
+        }
+        (self.config / STATE).write_text(json.dumps(state))
+        (self.config / FRAGMENT).write_text(json.dumps(self.fragment([DENIED])))
+        return state
+
+    def test_migration_repairs_older_fragment_before_start(self):
+        state = self.seed_legacy()
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        self.assertEqual(json.loads((self.continuity / STATE).read_text()), state)
+
+        (self.config / STATE).unlink()
+        (self.config / FRAGMENT).write_text(json.dumps(self.fragment([])))
+        status = json.loads(self.call("status").stdout)
+        self.assertTrue(status["reload_pending"])
+        self.assertEqual(status["last_acknowledged_generation"], 3)
+        self.assertEqual(self.call("prepare-start").returncode, 0)
+        self.assertEqual(json.loads((self.config / FRAGMENT).read_text()), self.fragment([DENIED]))
+        self.assertEqual(json.loads((self.continuity / STATE).read_text()), state)
+
+    def test_pending_target_survives_crash_before_fragment_write(self):
+        state = self.seed_legacy()
+        state["last_acknowledged_generation"] = 2
+        state["reload_pending"] = True
+        (self.continuity / STATE).write_text(json.dumps(state))
+        (self.config / FRAGMENT).unlink()
+
+        self.assertEqual(self.call("prepare-start").returncode, 0)
+        self.assertEqual(json.loads((self.config / FRAGMENT).read_text()), self.fragment([DENIED]))
+        status = json.loads(self.call("status").stdout)
+        self.assertTrue(status["reload_pending"])
+        self.assertEqual(status["last_acknowledged_generation"], 2)
+
+    def test_missing_floor_and_conflicting_denies_refuse_start(self):
+        self.seed_legacy()
+        self.assertEqual(self.call("prepare-start").returncode, 1)
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        self.assertEqual(self.call("init-continuity").returncode, 1)
+        conflicting = json.dumps(self.fragment([DENIED, UNEXPLAINED]))
+        (self.config / FRAGMENT).write_text(conflicting)
+        self.assertEqual(self.call("prepare-start").returncode, 1)
+        self.assertEqual((self.config / FRAGMENT).read_text(), conflicting)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -622,11 +622,33 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
     require(json.loads(run(*inventory, "snapshot"))["generation"] == 2,
             "re-recording the same certificate changed the inventory generation")
 
+    continuity = {}
+    if signing_fixture is not None:
+        for receiver in receiver_indices:
+            retained = directory / f"continuity-{receiver}"
+            retained.mkdir(mode=0o700)
+            continuity[receiver] = retained
+
+    def applier_for(receiver):
+        command = (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config_path(directory, receiver))
+        if receiver in continuity:
+            command += ("--continuity-dir", continuity[receiver])
+        return command
+
+    for receiver in continuity:
+        require_rejected("independent Nebula withdrawal state is missing",
+                         *applier_for(receiver), "prepare-start")
+        run(*applier_for(receiver), "init-continuity")
+        require_rejected("independent Nebula withdrawal state already exists",
+                         *applier_for(receiver), "init-continuity")
+
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
         router, nodes = attach_routed_member(stack, node_indices)
         def launch_daemon(index, log_name):
+            if index in continuity:
+                run(*applier_for(index), "prepare-start")
             log = stack.enter_context((directory / log_name).open("w"))
             node = nodes[index]
             process = start(stack, *namespace(node, nebula, "-config", config_path(directory, index)),
@@ -677,9 +699,6 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         receiver_dir = config_path(directory, 1)
         socket_path = receiver_dir / "ctl.sock"
         eventually(socket_path.is_socket, "receiver did not open its local control socket")
-        def applier_for(receiver):
-            return (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config_path(directory, receiver))
-
         applier = applier_for(1)
         unsigned_apply = (*applier, "apply", "--nebula", nebula)
         fixture_number = count()
@@ -726,9 +745,13 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                              "--client-cert", cert, "--client-key", key)
         previous = directory / "previous-inventory.json"
         previous.write_text(run(*inventory, "snapshot"), encoding="utf-8")
+        initial_fragments = {}
         for receiver in receiver_indices:
             initial = json.loads(run(*apply(previous, receiver)))
             require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
+            if receiver in continuity:
+                initial_fragments[receiver] = (config_path(directory, receiver)
+                                               / "90-prudent-withdrawals.yaml").read_bytes()
         if signing_fixture is not None:
             partitioned_node = nodes[PARTITIONED_RECEIVER]
             run(*namespace(partitioned_node, "ip", "link", "set", "publication", "down"))
@@ -908,6 +931,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         # handshakes rather than depending on the old tunnel's teardown.
         for index, daemon in daemons.items():
             stop(daemon)
+            if index in continuity:
+                # Restore only the older receiver configuration. The separately
+                # retained target must be reinstalled before the daemon starts.
+                fragment_path = config_path(directory, index) / "90-prudent-withdrawals.yaml"
+                fragment_path.write_bytes(initial_fragments[index])
+                restored = json.loads(run(*applier_for(index), "status"))
+                require(restored["target_generation"] == 3 and restored["reload_pending"],
+                        "status missed the older restored withdrawal fragment")
             daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
         require(set(receiver_outcomes) == set(receiver_indices), "receiver coverage incomplete")
         for receiver in receiver_indices:
@@ -924,6 +955,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
                     f"receiver {receiver} lost its generation acknowledgement across restart")
             receiver_outcomes[receiver].update(new_access_after_restart="denied", retained_control="allowed")
+            if receiver in continuity:
+                receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
         simplex_outcome = None
         if simplex is not None:

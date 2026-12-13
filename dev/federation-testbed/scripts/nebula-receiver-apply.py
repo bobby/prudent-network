@@ -2,7 +2,7 @@
 """Install a locally trusted Nebula inventory snapshot and acknowledge the reload."""
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import http.client
 import json
@@ -24,12 +24,18 @@ VERSION = "1.12.0"
 FRAGMENT_NAME = "90-prudent-withdrawals.yaml"
 STATE_NAME = ".prudent-withdrawals.json"
 FETCH_TIMEOUT_SECONDS = 15
+EMPTY_STATE = {"target": None, "last_acknowledged_generation": None,
+               "reload_pending": False, "source": None}
 
 
-def read_state(path):
+def read_state(path, *, required=False):
     try:
         value = load(path)
     except FileNotFoundError:
+        if required:
+            raise ApplyError("independent Nebula withdrawal state is missing") from None
+        return None, None, False, None
+    if value == EMPTY_STATE and value["reload_pending"] is False:
         return None, None, False, None
     if isinstance(value, dict) and set(value) == {"target", "last_acknowledged_generation", "reload_pending"}:
         value["source"] = "local"
@@ -124,6 +130,40 @@ def retained_fragment(path):
     return fingerprints(pki["blocklist"])
 
 
+def initialize_continuity(config_dir, state_path):
+    try:
+        state_path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise ApplyError("independent Nebula withdrawal state already exists")
+    target, acknowledged, pending, source = read_state(config_dir / STATE_NAME)
+    fragment = retained_fragment(config_dir / FRAGMENT_NAME)
+    if target is None:
+        if fragment is not None:
+            raise ApplyError("cannot initialize from a managed fragment without receiver state")
+        atomic_write(state_path, EMPTY_STATE)
+        return
+    if fragment != target["pki"]["blocklist"] or pending:
+        raise ApplyError("acknowledge the local withdrawal state before moving it")
+    atomic_write(state_path, {"target": target, "last_acknowledged_generation": acknowledged,
+                              "reload_pending": pending, "source": source})
+
+
+def prepare_start(config_dir, target):
+    fragment_path = config_dir / FRAGMENT_NAME
+    current = retained_fragment(fragment_path)
+    if target is None:
+        if current is not None:
+            raise ApplyError("managed Nebula fragment exists without independent receiver state")
+        return
+    blocklist = target["pki"]["blocklist"]
+    if current is not None and not set(current).issubset(blocklist):
+        raise ApplyError("managed Nebula fragment conflicts with independent receiver state")
+    if current != blocklist:
+        atomic_write(fragment_path, {"pki": {"blocklist": blocklist, "disconnect_invalid": True}})
+
+
 def reload_receiver(executable, config_dir):
     command = (executable, "ctl", "-config", config_dir, "reload", "-json")
     reply = subprocess.run(command, capture_output=True, timeout=8)
@@ -138,7 +178,9 @@ def apply_snapshot(args, state_path, target, source):
     version = subprocess.check_output((args.nebula, "-version"), timeout=8).strip()
     if version != f"Version: {VERSION}".encode():
         raise ApplyError(f"expected Nebula {VERSION}")
-    previous, acknowledged, _, previous_source = read_state(state_path)
+    previous, acknowledged, _, previous_source = read_state(
+        state_path, required=args.continuity_dir is not None,
+    )
     if previous_source not in (None, "local", source):
         raise ApplyError("withdrawal source differs from the retained publisher and deployment")
     validate_transition(previous, target)
@@ -162,6 +204,7 @@ def apply_snapshot(args, state_path, target, source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", type=Path, required=True)
+    parser.add_argument("--continuity-dir", type=Path)
     commands = parser.add_subparsers(dest="operation", required=True)
     apply = commands.add_parser("apply")
     apply.add_argument("--nebula", type=Path, required=True)
@@ -177,18 +220,40 @@ def main():
             operation.add_argument(f"--{name}", type=Path, required=True)
         operation.add_argument("--deployment", required=True)
     commands.add_parser("status")
+    commands.add_parser("init-continuity")
+    commands.add_parser("prepare-start")
     args = parser.parse_args()
+    if args.operation in ("init-continuity", "prepare-start") and args.continuity_dir is None:
+        parser.error(f"{args.operation} requires --continuity-dir")
+    state_dir = args.config_dir
+    if args.continuity_dir is not None:
+        state_dir = args.continuity_dir
+        if state_dir.resolve().is_relative_to(args.config_dir.resolve()):
+            raise ApplyError("independent withdrawal state must be outside the Nebula config directory")
     if args.operation == "sync-signed":
         with tempfile.TemporaryDirectory() as directory:
             args.snapshot = Path(directory) / "withdrawals.cose"
             fetch_snapshot(args, args.snapshot)
             target, source = verify_snapshot(args)
-    elif args.operation != "status":
+    elif args.operation in ("apply", "apply-signed"):
         target, source = verify_snapshot(args)
-    with exclusive(args.config_dir):
-        state_path = args.config_dir / STATE_NAME
-        if args.operation == "status":
-            target, acknowledged, pending, _ = read_state(state_path)
+    with ExitStack() as locks:
+        for path in sorted({state_dir, args.config_dir}, key=lambda path: path.resolve()):
+            locks.enter_context(exclusive(path))
+        state_path = state_dir / STATE_NAME
+        if args.operation == "init-continuity":
+            initialize_continuity(args.config_dir, state_path)
+            return 0
+        if args.operation in ("status", "prepare-start"):
+            target, acknowledged, pending, _ = read_state(
+                state_path, required=args.continuity_dir is not None,
+            )
+            if args.operation == "prepare-start":
+                prepare_start(args.config_dir, target)
+                return 0
+            if target is not None and args.continuity_dir is not None:
+                fragment = retained_fragment(args.config_dir / FRAGMENT_NAME)
+                pending = pending or fragment != target["pki"]["blocklist"]
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
         missing = target["withdrawn_subjects_without_records"] if target else 0

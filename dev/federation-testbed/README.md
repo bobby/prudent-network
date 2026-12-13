@@ -244,6 +244,25 @@ the HTTPS example above. Start each service manually on its assigned host to
 verify the setup before enabling the corresponding timer. Adjust the example
 cadence to the pilot's measured withdrawal budget.
 
+Provision `/var/lib/prudent-nebula/withdrawals` as a private directory
+owned by the receiver's operating-system account. Protect this directory
+from restores of `/etc/nebula`. Initialize a new receiver, or move the
+local floor of an existing receiver after its current reload is acknowledged:
+
+```sh
+sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals init-continuity
+```
+
+Before exposing a fresh receiver to members of an existing deployment,
+confirm it has applied the current signed withdrawal publication. Keep
+member ingress closed during its first sync. Use the same
+`--continuity-dir` in subsequent apply, sync, and status commands. Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
+before starting or restarting the receiver. It reconstructs the managed
+deny fragment from the retained target before Nebula begins listening. A
+missing independent state stops startup. Keep a trusted recovery copy of
+the latest independent state in separate custody.
+[Receiver restore design](../../decisions/ADR-0154-nebula-receiver-restore-continuity.md)
+
 Publisher and receiver failures are visible in their systemd service results.
 Use `systemctl status` to check execution and the receiver applier's `status`
 to compare its target generation and last acknowledgement. Use the actual
