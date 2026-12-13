@@ -950,7 +950,11 @@ Each Site publishes its DID Document at `https://site.example/.well-known/did.js
 
 **Field requirements:**
 
-- `verificationMethod`: MUST include at least one signing key (hybrid Ed25519 + ML-DSA-65) and one KEM key (hybrid X25519 + ML-KEM-768). MAY include multiple (e.g., during a rotation overlap window).
+- `verificationMethod`: For the long-lived root profile in §4.1, this field MUST include
+  a hybrid Ed25519 and ML-DSA-65 signing key and a hybrid X25519 and ML-KEM-768
+  KEM key. Multiple entries may support rotation. The deployed verifier uses
+  provisioned ML-DSA-44 and Ed25519 Site keys and authenticated Site root
+  transitions per ADR-0142.
 - `service`: MUST include `BitstringStatusList2025`, `XSiteTrustBundle`, `RekorV2`. SHOULD include `OID4VCIIssuer`. MAY include the others.
 - The `rotation-log` service entry is v1-optional / v2-required.
 - The `disaster-officers` service entry, when present, contains the current officer set as a signed CBOR document — see §8.4.
@@ -1079,7 +1083,9 @@ closes those gates (ADR-0104).
 
 ## 11. Capability scope registry
 
-Capabilities are strings; the v1 starter set is registered in `spec/registry/capabilities.cbor`. Scope strings follow URI-like syntax with admission-layer-namespaced and Site-namespaced variants.
+The starter scope registry is the table below. The implementation validates
+scope syntax and set operations in
+[`prudent_core::capability`](crates/prudent-core/src/capability.rs).
 
 **v1 admission-layer-namespaced scopes** (lowercase, dot-separated; the namespace is implicit when no `:` is present):
 

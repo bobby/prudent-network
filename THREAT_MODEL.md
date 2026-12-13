@@ -6,10 +6,14 @@
 ## 0. Trusted-community privacy requirements
 
 The pilot requires private, identity-attested communication over internet links
-and local networks during internet outages. Surveillance is an anti-goal. This
-section defines acceptance requirements; it does not assert that all mechanisms
-below are implemented. Issues #60–#81 track the gaps. The application and authority
-choices remain proposed in ADR-0085; these privacy requirements apply to either.
+and local networks during internet outages. Surveillance is an anti-goal.
+The approved scope selects Prudent Admission, self-managed Nebula and
+self-hosted SimpleX, with a plain-LAN control and a native Mesh lab
+comparison. Site approvals, field observations and independent review
+remain required. These requirements apply to the selected application and
+its infrastructure.
+[Pilot scope](decisions/ADR-0085-trusted-community-pilot-scope.md)
+· [Readiness and evidence](docs/readiness.md)
 
 ### 0.1 Assets, roles, and boundaries
 
@@ -230,11 +234,22 @@ Each subsection names threats, the named mitigation, and the spec section that d
 
 These are the genuinely new threats that arise when both protocols are deployed together. None are addressed by either spec in isolation; all are normative for Phase 3 integration tests.
 
-### 5.1 VC ↔ address mismatch at handshake
+### 5.1 Credential, link identity, and transit origin
 
-A peer presents a VC during the QUIC handshake whose `subject_keys` do **not** produce, via `MESH_ROUTING §2.1` IID derivation, the IPv6 source address the peer connected from. This is the canonical cross-protocol attack: a stolen-but-revoked-elsewhere VC re-used by an adversary whose only success path is the address never being checked.
+A peer can present a member credential issued to another device or claim an
+overlay address inconsistent with its authenticated keys. The QUIC certificate
+binds the link key, full identity, and derived overlay address within the
+configured network GID. Admission over that link requires the verified member
+credential's full subject thumbprint to match the TLS-authenticated identity.
+See [the Mesh link profile](MESH_ROUTING.md#41-quic-with-tls-13-hybrid-handshake-inter-peer-link)
+and [admission-integrated trust](MESH_ROUTING.md#72-admission-layer-integration-mode).
 
-**Mitigation.** Mesh-routing trust plane requires four independent checks before connection succeeds (`MESH_ROUTING §7.2`), and the Phase-3A integration test enumerates this attack with five negative vectors covering: (a) wrong KEM key, (b) wrong signing key, (c) swapped X25519 / ML-KEM ordering, (d) HKDF salt mismatch, (e) `network_GID` mismatch.
+For transit data, QUIC authenticates the adjacent peer that supplied the packet.
+The inner IPv6 source address is an assertion in the forwarded packet. Neither
+the adjacent peer's authenticated identity nor that source address proves the
+packet's original sender. The receiving application must verify its remote
+endpoint's key and the key's enrollment or continuity evidence before
+attributing sensitive content to a correspondent.
 
 ### 5.2 Revocation skew between anti-entropy and Rekor
 
