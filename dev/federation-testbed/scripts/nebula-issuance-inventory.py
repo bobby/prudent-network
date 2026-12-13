@@ -28,7 +28,7 @@ MAX_RECORDS = 65536
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
 MAX_DURATION_SECONDS = 7 * 86400
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 APPLICATION_ID = 0x504E4231
 HEX32 = re.compile(r"[0-9a-f]{64}\Z")
 MARKER_NAME = re.compile(r"([0-9a-f]{64})\.revoked\.yaml\Z")
@@ -180,11 +180,18 @@ def verify_issuance(executable, certificate, ca_bundle, policy):
         raise InvalidInput("verified certificate does not match the Prudent manifest and endpoint networks")
     fingerprint = identifier(cert["fingerprint"], HEX32, "certificate fingerprint")
     issuer = identifier(details["issuer"], HEX32, "CA fingerprint")
-    return fingerprint, policy.subject, issuer, policy.vc_id, expiry
+    return (fingerprint, policy.subject, issuer, policy.vc_id, expiry), start
 
 
-def sign_certificate(executable, args, policy):
-    seconds_left = (policy.deadline - time.time_ns() // 1_000_000) // 1000
+def checked_signer_time(floor_ms):
+    now_ms = time.time_ns() // 1_000_000
+    if not max(floor_ms, 1) <= now_ms < 2**63:
+        raise InvalidInput("signer clock is below the retained issuance time floor or invalid")
+    return now_ms
+
+
+def sign_certificate(executable, args, policy, now_ms):
+    seconds_left = (policy.deadline - now_ms) // 1000
     seconds = min(policy.seconds, seconds_left, args.max_duration_seconds)
     if not 0 < args.max_duration_seconds <= MAX_DURATION_SECONDS or seconds <= 0:
         raise InvalidInput("no permitted certificate lifetime remains")
@@ -209,8 +216,11 @@ CREATE TABLE issued (
 ) STRICT;
 CREATE INDEX issued_subject ON issued (subject);
 CREATE TABLE withdrawn (subject TEXT PRIMARY KEY) STRICT;
-CREATE TABLE inventory (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL) STRICT;
-INSERT INTO inventory VALUES (1, 0);
+CREATE TABLE inventory (
+    id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL,
+    signer_time_floor_ms INTEGER NOT NULL CHECK (signer_time_floor_ms >= 0)
+) STRICT;
+INSERT INTO inventory VALUES (1, 0, 0);
 """
 
 
@@ -235,11 +245,37 @@ def private_inventory(path, initialize=False, *, read_only=False):
 
 
 def initialize(path):
+    floor_ms = checked_signer_time(0)
     with closing(private_inventory(path, initialize=True)) as database:
         database.execute("PRAGMA synchronous = FULL")
         database.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; "
-                               f"PRAGMA application_id = {APPLICATION_ID}; COMMIT;")
+                               f"PRAGMA application_id = {APPLICATION_ID};")
+        database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (floor_ms,))
+        database.commit()
     sync_inventory_directory(path.parent)
+
+
+def upgrade_clock_floor(database):
+    database.execute("PRAGMA synchronous = FULL")
+    database.execute("BEGIN IMMEDIATE")
+    if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+            or database.execute("PRAGMA user_version").fetchone()[0] != 1):
+        raise InvalidInput("clock floor upgrade requires a version 1 Nebula inventory")
+    floor_ms = checked_signer_time(0)
+    database.execute("ALTER TABLE inventory ADD COLUMN signer_time_floor_ms INTEGER NOT NULL "
+                     "DEFAULT 0 CHECK (signer_time_floor_ms >= 0)")
+    database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (floor_ms,))
+    if read_signer_floor(database) != floor_ms:
+        raise InvalidInput("could not retain the signer clock floor")
+    database.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    database.commit()
+
+
+def read_signer_floor(database):
+    floor_ms, = database.execute("SELECT signer_time_floor_ms FROM inventory WHERE id = 1").fetchone()
+    if type(floor_ms) is not int or not 0 < floor_ms < 2**63:
+        raise InvalidInput("invalid retained signer time floor")
+    return floor_ms
 
 
 def sync_inventory_directory(path):
@@ -352,6 +388,7 @@ def recovery_state(database):
     if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
         raise InvalidInput("inventory integrity check failed")
     generation, = database.execute("SELECT generation FROM inventory WHERE id = 1").fetchone()
+    floor_ms = read_signer_floor(database)
     issued = set()
     for record in database.execute(
         "SELECT fingerprint, subject, ca, vc_id, expiry_ms FROM issued LIMIT ?", (MAX_RECORDS + 1,),
@@ -371,7 +408,7 @@ def recovery_state(database):
             or generation != len(issued) + len(withdrawn)):
         raise InvalidInput("inventory generation does not match its issuance and withdrawal records")
     database.commit()
-    return generation, issued, withdrawn
+    return generation, issued, withdrawn, floor_ms
 
 
 def backup_inventory(database, destination):
@@ -387,7 +424,7 @@ def backup_inventory(database, destination):
         try:
             with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
                 database.backup(copy, pages=256, progress=backup_progress)
-                generation, _, _ = recovery_state(copy)
+                generation, _, _, _ = recovery_state(copy)
             os.fsync(file.fileno())
             try:
                 os.link(temporary, destination)
@@ -401,14 +438,16 @@ def backup_inventory(database, destination):
 
 def check_recovery(database, reference_path):
     with closing(private_inventory(reference_path, read_only=True)) as reference:
-        reference_generation, reference_issued, reference_withdrawn = recovery_state(reference)
-    generation, issued, withdrawn = recovery_state(database)
+        reference_generation, reference_issued, reference_withdrawn, reference_floor = recovery_state(reference)
+    generation, issued, withdrawn, floor_ms = recovery_state(database)
     if generation < reference_generation:
         raise InvalidInput("recovered inventory generation regressed")
     if not reference_issued.issubset(issued):
         raise InvalidInput("recovered inventory lost or changed a certificate record")
     if not reference_withdrawn.issubset(withdrawn):
         raise InvalidInput("recovered inventory lost a recorded withdrawal")
+    if floor_ms < reference_floor:
+        raise InvalidInput("recovered inventory signer time floor regressed")
     print(json.dumps({"generation": generation, "reference_generation": reference_generation}))
 
 
@@ -417,6 +456,7 @@ def main():
     parser.add_argument("--inventory", type=Path, required=True)
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
+    operations.add_parser("upgrade-clock-floor")
     register = operations.add_parser("record")
     register.add_argument("--certificate", type=Path, required=True)
     issue = operations.add_parser("issue")
@@ -443,6 +483,9 @@ def main():
         return
     read_only = args.operation in {"backup", "check-recovery", "snapshot"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
+        if args.operation == "upgrade-clock-floor":
+            upgrade_clock_floor(database)
+            return
         check_schema(database)
         if args.operation == "backup":
             backup_inventory(database, args.out)
@@ -463,9 +506,12 @@ def main():
             policy = issuance_policy(args)
             executable = checked_cert_binary(args.nebula_cert)
             ca_bundle = bounded_bytes(args.ca, MAX_CA_BYTES)
-            certificate = (sign_certificate(executable, args, policy) if args.operation == "issue"
-                           else bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES))
-            record = verify_issuance(executable, certificate, ca_bundle, policy)
+            if args.operation == "issue":
+                signing_started_ms = checked_signer_time(read_signer_floor(database))
+                certificate = sign_certificate(executable, args, policy, signing_started_ms)
+            else:
+                certificate = bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES)
+            record, certificate_start_ms = verify_issuance(executable, certificate, ca_bundle, policy)
         elif args.operation == "withdraw":
             subjects = [read_marker(args.marker)]
         else:
@@ -475,8 +521,12 @@ def main():
         if certificates:
             if args.operation == "issue":
                 check_pending_withdrawal(args.withdrawal_dir, policy.subject)
-                if time.time_ns() // 1_000_000 >= record[-1]:
+                now_ms = checked_signer_time(max(signing_started_ms, read_signer_floor(database)))
+                if now_ms >= record[-1]:
                     raise InvalidInput("certificate expired before it could be recorded")
+                if not signing_started_ms // 1000 * 1000 <= certificate_start_ms <= now_ms:
+                    raise InvalidInput("certificate start time differs from the checked signing interval")
+                database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (now_ms,))
             record_issuance(database, record)
         else:
             record_withdrawals(database, subjects)

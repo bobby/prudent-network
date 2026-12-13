@@ -56,6 +56,14 @@ receiver CA bundle, and commit its fingerprint before emitting the certificate
 PEM. It checks both recorded withdrawals and the local marker for the member.
 The member already holds the corresponding device private key.
 
+Verify the signer's clock before initializing its inventory. The issuer
+blocks certificate release when its clock falls below the retained floor.
+Local withdrawal remains available. For a version 1 inventory, pause
+issuance, retain a consistent backup, verify the signer clock, then run
+`upgrade-clock-floor` against the live inventory and any version 1 copy
+chosen for the recovery comparison. Preserve the historical records and
+retain a current version 2 reference independently.
+
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
 python3 "$inventory" --inventory "$private_dir/nebula.sqlite" issue \
@@ -105,7 +113,8 @@ python3 "$inventory" --inventory "$candidate_restore" check-recovery \
 ```
 
 The check requires every certificate record and recorded withdrawal from the
-reference to survive unchanged. It reports only inventory generations. Reconcile
+reference to survive unchanged and the signer time floor to be at least as
+recent. It reports only inventory generations. Reconcile
 issuance and withdrawal decisions recorded since the comparison copy, then
 verify the signed publication and each receiver's acknowledgement. Preserve
 its last applied blocks through the rehearsal and measure actual denial and

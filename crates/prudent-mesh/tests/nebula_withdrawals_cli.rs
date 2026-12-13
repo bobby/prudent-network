@@ -121,6 +121,9 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["mutual_tls_delivery"], true);
     assert_eq!(report["atomic_publication"], true);
     assert_eq!(report["inventory_recovery_checked"], true);
+    assert_eq!(report["clock_regression_blocked_issuance"], true);
+    assert_eq!(report["clock_regression_permitted_withdrawal"], true);
+    assert_eq!(report["recovery_checked_signer_floor"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
     let receivers = report["receiver_outcomes"].as_object().unwrap();

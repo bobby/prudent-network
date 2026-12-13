@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import NamedTuple
 import selectors
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -586,6 +587,32 @@ def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, col
     return result
 
 
+def lower_copied_signer_floor(path):
+    with sqlite3.connect(path) as database:
+        database.execute("UPDATE inventory SET signer_time_floor_ms = signer_time_floor_ms - 1 WHERE id = 1")
+
+
+def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, subject):
+    database_path = directory / "clock-regression.sqlite"
+    run(*inventory, "backup", "--out", database_path)
+    candidate = (sys.executable, INVENTORY_SCRIPT, "--inventory", database_path)
+    with sqlite3.connect(database_path) as database:
+        database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1",
+                         (time.time_ns() // 1_000_000 + 60_000,))
+    require_rejected("signer clock is below the retained issuance time floor or invalid",
+                     *candidate, *issue[len(inventory):], "--ca", directory / "trust.crt",
+                     "--manifest", manifest, "--withdrawal-dir", marker_dir, empty_stdout=True)
+    require(json.loads(run(*candidate, "snapshot"))["generation"] == 0,
+            "a regressed signer advanced the issued-certificate inventory")
+    marker = directory / f"{subject}.revoked.yaml"
+    marker.write_text(json.dumps({"name": subject, "revoked_at_ms": 0}), encoding="utf-8")
+    run(*candidate, "withdraw", "--marker", marker)
+    snapshot = json.loads(run(*candidate, "snapshot"))
+    require(snapshot["generation"] == 1 and snapshot["withdrawn_subjects_without_records"] == 1,
+            "the signer clock floor blocked local withdrawal recording")
+    marker.unlink()
+
+
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
@@ -632,6 +659,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                      "--signing-ca", directory / f"{ca}.crt", "--signing-key", directory / f"{ca}.key",
                      "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900")
             if index == 2:
+                check_regressed_signer(directory, inventory, issue, manifest, marker_dir, name)
                 stale_manifest = directory / "expired-manifest.yaml"
                 stale_manifest.write_text(json.dumps(claims | {"not_after_ms": 1}))
                 require_rejected("no permitted certificate lifetime remains", *issue,
@@ -884,6 +912,12 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(recovery == {"generation": 3, "reference_generation": 3}
                     and json.loads(run(*restored, "snapshot")) == json.loads(run(*inventory, "snapshot")),
                     "restored issuance inventory did not retain both blocked certificates")
+            regressed_floor = directory / "restored-old-clock.sqlite"
+            run(*inventory, "backup", "--out", regressed_floor)
+            lower_copied_signer_floor(regressed_floor)
+            require_rejected("recovered inventory signer time floor regressed",
+                             sys.executable, INVENTORY_SCRIPT, "--inventory", regressed_floor,
+                             "check-recovery", "--reference", reference_inventory)
             restored_publish = json.loads(run(*publish, "--inventory", restored_inventory,
                                               "--withdrawal-dir", marker_dir))
             require(restored_publish["published_generation"] == 3 and not restored_publish["changed"]
@@ -1094,6 +1128,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "mutual_tls_delivery": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
             "inventory_recovery_checked": signing_fixture is not None,
+            "clock_regression_blocked_issuance": authority_fixture is not None,
+            "clock_regression_permitted_withdrawal": authority_fixture is not None,
+            "recovery_checked_signer_floor": signing_fixture is not None,
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,
             "new_access_after_restart": "denied",
