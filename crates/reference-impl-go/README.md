@@ -138,3 +138,12 @@ Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
 framing, and encoding. The Go proof check does not implement offer redemption
 or issuer token state.
 [OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
+
+The logged Member VC verifier checks the signed claim and binds the exact
+COSE bytes to the full issuer key set and the configured log. It validates
+the inclusion path using a fresh authenticated checkpoint or a retained
+reference authorized by that checkpoint. Tests verify the Rust six-leaf
+carrier and a Go-signed checkpoint. They reject reuse with a separately
+signed member claim, a different issuer key set, or an invalid proof.
+Deployment authorization also requires current status, proof of possession,
+and any applicable delegation policy.

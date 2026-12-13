@@ -379,24 +379,9 @@ func (decoded decodedSiteRootProofs) verify(state SiteRootAuthority, checkpoint 
 	if err := logged.envelope.Verify("site-root-successor", state.Scope[:], claim.Successor.Ed25519[:], claim.Successor.MLDSA[:]); err != nil {
 		return SiteRootTransition{}, err
 	}
-	if logged.log != state.LogID || checkpoint.LogID != state.LogID ||
-		logged.size != checkpoint.TreeSize || logged.root != checkpoint.RootHash {
-		return SiteRootTransition{}, errRootTransition
-	}
-	context, err := cose.ExternalAAD("site-root-successor", state.Scope[:])
-	if err != nil {
-		return SiteRootTransition{}, err
-	}
-	digest, err := transparency.Digest(context, claim.Successor.Thumbprint(), state.LogID, logged.opening, logged.wire)
-	if err != nil || logged.anchor.Verify(digest) != nil {
-		return SiteRootTransition{}, errRootTransition
-	}
-	entry, err := logged.anchor.Entry(digest)
-	if err != nil {
-		return SiteRootTransition{}, err
-	}
-	root, ok := inclusionRoot(transparency.Leaf(entry), logged.index, logged.size, logged.path)
-	if !ok || root != checkpoint.RootHash {
+	if checkpoint.LogID != state.LogID ||
+		logged.verifyReceipt("site-root-successor", state.Scope[:], claim.Successor, state.LogID,
+			transparency.CheckpointReference{TreeSize: checkpoint.TreeSize, RootHash: checkpoint.RootHash}) != nil {
 		return SiteRootTransition{}, errRootTransition
 	}
 	return claim, nil

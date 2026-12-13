@@ -92,6 +92,10 @@ func VerifyMember(wire []byte, issuer string, edPublic, mlPublic []byte, now uin
 	if err != nil {
 		return nil, err
 	}
+	return verifyMemberEnvelope(env, issuer, edPublic, mlPublic, now)
+}
+
+func verifyMemberEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, now uint64) (*MemberClaim, error) {
 	claim, err := DecodeMemberClaim(env.Payload)
 	if err != nil {
 		return nil, err
