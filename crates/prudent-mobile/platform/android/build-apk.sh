@@ -7,6 +7,10 @@ usage() {
 }
 [[ $# = 3 ]] || usage
 mode=$1
+kotlin_support=()
+phone_toolchain=()
+host_features=bindgen-cli
+phone_features=()
 case "$mode" in
     runtime-test)
         kotlin_source=EnrollmentRuntimeTest.kt
@@ -15,6 +19,9 @@ case "$mode" in
     witness-app)
         kotlin_source=WitnessActivity.kt
         apk=prudent-enrollment.apk
+        host_features=bindgen-cli,wallet-https
+        phone_features=(--features wallet-https)
+        : "${PRUDENT_ANDROID_WALLET_PROFILE:?Set PRUDENT_ANDROID_WALLET_PROFILE to the approved wallet profile directory}"
         : "${PRUDENT_ANDROID_DEPLOYMENT:?Set PRUDENT_ANDROID_DEPLOYMENT to the approved deployment ID}"
         : "${PRUDENT_ANDROID_KEYSTORE:?Set PRUDENT_ANDROID_KEYSTORE to the app signing keystore}"
         : "${PRUDENT_ANDROID_KEY_ALIAS:?Set PRUDENT_ANDROID_KEY_ALIAS to the app signing key alias}"
@@ -23,6 +30,7 @@ case "$mode" in
             exit 2
         }
         signing_keystore=$(realpath -e "$PRUDENT_ANDROID_KEYSTORE")
+        wallet_profile=$(realpath -e "$PRUDENT_ANDROID_WALLET_PROFILE")
         ;;
     *) usage ;;
 esac
@@ -54,7 +62,9 @@ repo=$(git -C "$source_dir" rev-parse --show-toplevel)
 package_dir="$source_dir/$mode"
 build_tools="$sdk/build-tools/35.0.0"
 android_jar="$sdk/platforms/android-34/android.jar"
-linker="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/${target}26-clang"
+toolchain_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+linker="$toolchain_bin/${target}26-clang"
+compiler_target=${target//-/_}
 
 for file in "$android_jar" "$linker" "$build_tools/aapt2" "$build_tools/d8" \
     "$build_tools/zipalign" "$build_tools/apksigner" "$kotlin/bin/kotlinc" "$jna"; do
@@ -67,10 +77,28 @@ stage="$out/stage"
 mkdir -p "$stage/generated" "$stage/dex/lib/$abi"
 export CARGO_TARGET_DIR="$out/cargo"
 cd "$repo"
-cargo build --locked -p prudent-mobile --features bindgen-cli
+asset_args=()
+if [[ $mode = witness-app ]]; then
+    mkdir "$stage/assets"
+    python3 "$package_dir/pack-profile.py" "$PRUDENT_ANDROID_DEPLOYMENT" "$wallet_profile" "$stage/assets"
+    asset_args=(-A "$stage/assets")
+    kotlin_support=("$package_dir/WalletProfile.kt")
+    cat > "$stage/android-wallet.cmake" <<'CMAKE'
+set(ANDROID_ABI "$ENV{PRUDENT_ANDROID_TARGET_ABI}" CACHE STRING "Android ABI")
+set(ANDROID_PLATFORM android-26 CACHE STRING "Minimum Android API")
+include("$ENV{ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake")
+CMAKE
+    phone_toolchain=(
+        "ANDROID_NDK_ROOT=$ndk"
+        "PRUDENT_ANDROID_TARGET_ABI=$abi"
+        "CMAKE_TOOLCHAIN_FILE_$compiler_target=$stage/android-wallet.cmake"
+    )
+fi
+cargo build --locked -p prudent-mobile --features "$host_features"
 "$CARGO_TARGET_DIR/debug/prudent-mobile-bindgen" generate --no-format --language kotlin \
     --out-dir "$stage/generated" "$CARGO_TARGET_DIR/debug/libprudent_mobile.so"
-env "$linker_var=$linker" cargo rustc --locked --release -p prudent-mobile --lib \
+env "$linker_var=$linker" "CC_$compiler_target=$linker" "AR_$compiler_target=$toolchain_bin/llvm-ar" \
+    "${phone_toolchain[@]}" cargo rustc --locked --release -p prudent-mobile --lib "${phone_features[@]}" \
     --crate-type cdylib --target "$target"
 cp "$CARGO_TARGET_DIR/$target/release/libprudent_mobile.so" "$stage/dex/lib/$abi/"
 unzip -p "$jna" classes.jar > "$stage/jna.jar"
@@ -78,21 +106,10 @@ unzip -p "$jna" "jni/$abi/libjnidispatch.so" > "$stage/dex/lib/$abi/libjnidispat
 
 "$kotlin/bin/kotlinc" -Werror -jvm-target 1.8 -classpath "$android_jar:$stage/jna.jar" \
     "$stage/generated/uniffi/prudent_mobile/prudent_mobile.kt" \
-    "$source_dir/EnrollmentIdentityStore.kt" "$package_dir/$kotlin_source" \
+    "$source_dir/EnrollmentIdentityStore.kt" "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
     -d "$stage/app.jar"
 "$build_tools/d8" --min-api 26 --lib "$android_jar" --output "$stage/dex" \
     "$stage/app.jar" "$stage/jna.jar" "$kotlin/lib/kotlin-stdlib.jar"
-asset_args=()
-if [[ $mode = witness-app ]]; then
-    mkdir "$stage/assets"
-    python3 - "$PRUDENT_ANDROID_DEPLOYMENT" "$stage/assets/deployment-id" <<'ASSETS'
-from pathlib import Path
-import sys
-
-Path(sys.argv[2]).write_bytes(bytes.fromhex(sys.argv[1]))
-ASSETS
-    asset_args=(-A "$stage/assets")
-fi
 "$build_tools/aapt2" link --manifest "$package_dir/AndroidManifest.xml" -I "$android_jar" \
     "${asset_args[@]}" -o "$stage/unsigned.apk"
 (
