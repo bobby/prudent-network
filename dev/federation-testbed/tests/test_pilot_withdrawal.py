@@ -21,6 +21,8 @@ class PilotWithdrawalTests(unittest.TestCase):
         self.directory = Path(directory.name)
         self.plan_file = self.directory / "approved.json"
         self.results_file = self.directory / "private.json"
+        self.receipt_dir = self.directory / "receipts"
+        self.receipt_dir.mkdir(mode=0o700)
         self.snapshot = self.directory / "withdrawals.cose"
         self.snapshot.write_bytes(b"synthetic signed artifact for the injected verifier")
         self.publisher = self.directory / "publisher.cbor"
@@ -59,6 +61,7 @@ print(Path(__file__).with_name("verified.json").read_text())
                 {"id": label, "fingerprint": fingerprint}
                 for label, fingerprint in zip(("cred-01", "cred-02"), self.fingerprints, strict=True)
             ],
+            "receipt_collections": {case: f"{index:064x}" for index, case in enumerate(CASES, 1)},
             "limits": {case: {"deadline_ms": 1500, "watch_ms": 8000} for case in CASES},
         }
         self.observations = []
@@ -83,7 +86,33 @@ print(Path(__file__).with_name("verified.json").read_text())
         return {"generation": self.snapshot_generation, "pki": {"blocklist": self.blocklist},
                 "withdrawn_subjects_without_records": self.unrecorded}
 
-    def invoke(self, *, plan_digest=None, publication=True, result_fields=None):
+    def receipt(self, case, receiver):
+        inventory = json.dumps(self.target(), sort_keys=True, separators=(",", ":")).encode("ascii")
+        return {
+            "receiver": receiver,
+            "collection_id": self.plan["receipt_collections"][case],
+            "target_generation": self.snapshot_generation,
+            "last_acknowledged_generation": self.snapshot_generation,
+            "reload_pending": False,
+            "withdrawn_subjects_without_records": self.unrecorded,
+            "inventory_sha256": hashlib.sha256(inventory).hexdigest(),
+            "publisher_deployment_sha256": self.plan["publisher_deployment_sha256"],
+        }
+
+    def invoke(self, *, plan_digest=None, publication=True, result_fields=None,
+               receipts=True, receipt_changes=None):
+        if receipts:
+            for row in self.plan["receivers"]:
+                for case in row["cases"]:
+                    receiver = row["id"]
+                    path = self.receipt_dir / f"{case}-{receiver}.json"
+                    change = (receipt_changes or {}).get((case, receiver), {})
+                    if change is None:
+                        path.unlink(missing_ok=True)
+                    elif isinstance(change, bytes):
+                        path.write_bytes(change)
+                    else:
+                        path.write_text(json.dumps(self.receipt(case, receiver) | change))
         raw = json.dumps(self.plan).encode()
         self.plan_file.write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
@@ -99,6 +128,8 @@ print(Path(__file__).with_name("verified.json").read_text())
             sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
             "--approved-plan-sha256", plan_digest or digest, "--results", str(self.results_file),
         ]
+        if receipts:
+            command.extend(("--receipt-directory", str(self.receipt_dir)))
         if publication:
             command.extend(("--snapshot", str(self.snapshot), "--publisher", str(self.publisher),
                             "--prudent-meshd", str(self.verifier)))
@@ -116,9 +147,55 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["publication"], {
             "missing_fingerprints": 0, "withdrawn_subjects_without_records": 0,
         })
+        self.assertEqual(report["cases"]["ordinary"]["receipts"]["acknowledged"], 2)
+        self.assertEqual(report["cases"]["restart"]["receipts"]["acknowledged"], 1)
         for private in ("a-r01", "b-r01", "cred-02", "ev-0608", str(self.plan_file), *self.fingerprints,
-                        self.plan["deployment"], self.plan["publisher_deployment_sha256"]):
+                        self.plan["deployment"], self.plan["publisher_deployment_sha256"],
+                        *self.plan["receipt_collections"].values(), str(self.receipt_dir),
+                        self.receipt("ordinary", "a-r01")["inventory_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
+
+    def test_evidence_requires_receiver_receipts(self):
+        process, _ = self.invoke(receipts=False)
+        self.assertEqual(process.returncode, 2, "a signed publication alone passed without receiver receipts")
+
+    def test_every_receiver_case_needs_a_matching_receipt_even_when_traffic_passes(self):
+        changes = {
+            ("ordinary", "b-r01"): None,
+            ("restart", "a-r01"): self.receipt("ordinary", "a-r01"),
+            ("delayed-apply", "a-r01"): {"inventory_sha256": "ab" * 32},
+            ("failed-apply", "a-r01"): {"reload_pending": True},
+            ("older-restore", "a-r01"): {"last_acknowledged_generation": None},
+        }
+        process, report = self.invoke(receipt_changes=changes)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        for case, reason in zip(CASES, ("missing", "mismatch", "unconfirmed",
+                                       "wrong-collection", "unconfirmed"), strict=True):
+            result = report["cases"][case]
+            self.assertEqual(result["pass"], result["expected"])
+            self.assertEqual(result["receipts"][reason], 1)
+            self.assertIsNone(result["max_apply_ms"])
+
+    def test_receipt_encoding_receiver_and_publisher_must_match(self):
+        changes = {
+            ("ordinary", "a-r01"): {"receiver": "b-r01"},
+            ("ordinary", "b-r01"): {"publisher_deployment_sha256": "ab" * 32},
+            ("delayed-apply", "a-r01"): {"reload_pending": 0},
+            ("failed-apply", "a-r01"): b'{"receiver":1,"receiver":2}',
+            ("restart", "a-r01"): b" " * 4097,
+        }
+        process, report = self.invoke(receipt_changes=changes)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["receipts"]["mismatch"], 2)
+        for case in ("delayed-apply", "failed-apply", "restart"):
+            self.assertEqual(report["cases"][case]["receipts"]["invalid"], 1)
+
+    def test_case_collection_ids_must_be_distinct(self):
+        collections = self.plan["receipt_collections"]
+        collections["restart"] = collections["ordinary"]
+        process, _ = self.invoke()
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("distinct receipt collection ID", process.stderr)
 
     def test_evidence_requires_the_signed_publication(self):
         process, _ = self.invoke(publication=False)
