@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -17,15 +18,47 @@ class PilotWithdrawalTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="pilot-withdrawal-")
         self.addCleanup(directory.cleanup)
-        self.plan_file = Path(directory.name) / "approved.json"
-        self.results_file = Path(directory.name) / "private.json"
+        self.directory = Path(directory.name)
+        self.plan_file = self.directory / "approved.json"
+        self.results_file = self.directory / "private.json"
+        self.snapshot = self.directory / "withdrawals.cose"
+        self.snapshot.write_bytes(b"synthetic signed artifact for the injected verifier")
+        self.publisher = self.directory / "publisher.cbor"
+        self.publisher.write_bytes(b"synthetic publisher pin")
+        self.verifier = self.directory / "verify-inventory"
+        self.verifier.write_text(f"#!{sys.executable}\n" + """
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if len(args) != 7 or args[0] != "verify-nebula-withdrawals":
+    sys.exit(1)
+options = dict(zip(args[1::2], args[2::2], strict=True))
+if options["--deployment"] != "21" * 32:
+    sys.exit(1)
+if Path(options["--snapshot"]).read_bytes() != b"synthetic signed artifact for the injected verifier":
+    sys.exit(1)
+print(Path(__file__).with_name("verified.json").read_text())
+""")
+        self.verifier.chmod(0o700)
+        self.mock_verifier = True
+        self.snapshot_generation = 3
+        self.fingerprints = ["31" * 32, "32" * 32]
+        self.blocklist = self.fingerprints.copy()
+        self.unrecorded = 0
         self.plan = {
             "version": 1,
+            "deployment": "21" * 32,
+            "publisher_deployment_sha256": self.publisher_binding(),
             "receivers": [
                 {"id": "a-r01", "cases": list(CASES)},
                 {"id": "b-r01", "cases": ["ordinary"]},
             ],
-            "credentials": ["cred-01", "cred-02"],
+            "credentials": [
+                {"id": label, "fingerprint": fingerprint}
+                for label, fingerprint in zip(("cred-01", "cred-02"), self.fingerprints, strict=True)
+            ],
             "limits": {case: {"deadline_ms": 1500, "watch_ms": 8000} for case in CASES},
         }
         self.observations = []
@@ -33,7 +66,7 @@ class PilotWithdrawalTests(unittest.TestCase):
             for credential in self.plan["credentials"]:
                 for case in row["cases"]:
                     observed = {
-                        "receiver": row["id"], "credential": credential, "case": case, "outcome": "observed",
+                        "receiver": row["id"], "credential": credential["id"], "case": case, "outcome": "observed",
                         "evidence": "ev-0608", "baseline_allowed": True, "control_delivered": True,
                         "apply_ms": 700, "fresh_denial_ms": 800, "sustained_ms": 8000, "applied_generation": 3,
                         "credential_valid_for_ms": 16000,
@@ -43,18 +76,33 @@ class PilotWithdrawalTests(unittest.TestCase):
                         observed["established_denial_ms"] = 1500
                     self.observations.append(observed)
 
-    def invoke(self, *, plan_digest=None):
+    def publisher_binding(self):
+        return hashlib.sha256(bytes.fromhex("21" * 32) + self.publisher.read_bytes()).hexdigest()
+
+    def target(self):
+        return {"generation": self.snapshot_generation, "pki": {"blocklist": self.blocklist},
+                "withdrawn_subjects_without_records": self.unrecorded}
+
+    def invoke(self, *, plan_digest=None, publication=True, result_fields=None):
         raw = json.dumps(self.plan).encode()
         self.plan_file.write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
-        self.results_file.write_text(json.dumps({
+        results = {
             "version": 1, "plan_sha256": digest, "withdrawal_generation": 3,
+            "withdrawal_snapshot_sha256": hashlib.sha256(self.snapshot.read_bytes()).hexdigest(),
             "observations": self.observations,
-        }))
-        process = subprocess.run([
+        }
+        self.results_file.write_text(json.dumps(results | (result_fields or {})))
+        if self.mock_verifier:
+            self.verifier.with_name("verified.json").write_text(json.dumps(self.target()))
+        command = [
             sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
             "--approved-plan-sha256", plan_digest or digest, "--results", str(self.results_file),
-        ], text=True, capture_output=True, timeout=10)
+        ]
+        if publication:
+            command.extend(("--snapshot", str(self.snapshot), "--publisher", str(self.publisher),
+                            "--prudent-meshd", str(self.verifier)))
+        process = subprocess.run(command, text=True, capture_output=True, timeout=20)
         return process, json.loads(process.stdout) if process.stdout else None
 
     def test_complete_evidence_is_aggregated_without_identifiers(self):
@@ -65,8 +113,16 @@ class PilotWithdrawalTests(unittest.TestCase):
         self.assertEqual(report["cases"]["ordinary"]["max_denial_ms"], 1500)
         self.assertEqual(report["cases"]["restart"]["max_denial_ms"], 800)
         self.assertEqual(report["cases"]["ordinary"]["max_apply_ms"], 700)
-        for private in ("a-r01", "b-r01", "cred-02", "ev-0608", str(self.plan_file)):
+        self.assertEqual(report["publication"], {
+            "missing_fingerprints": 0, "withdrawn_subjects_without_records": 0,
+        })
+        for private in ("a-r01", "b-r01", "cred-02", "ev-0608", str(self.plan_file), *self.fingerprints,
+                        self.plan["deployment"], self.plan["publisher_deployment_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
+
+    def test_evidence_requires_the_signed_publication(self):
+        process, _ = self.invoke(publication=False)
+        self.assertEqual(process.returncode, 2, "observations alone passed without a signed publication")
 
     def test_missing_recovery_row_and_failed_control_prevent_acceptance(self):
         self.observations = [
@@ -127,6 +183,81 @@ class PilotWithdrawalTests(unittest.TestCase):
         self.observations.pop()
         del self.observations[0]["established_denial_ms"]
         self.assertEqual(self.invoke()[0].returncode, 2)
+
+    def test_publication_must_cover_every_planned_fingerprint(self):
+        self.blocklist.pop()
+        self.unrecorded = 2
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertFalse(report["withdrawal_checks_pass"])
+        self.assertEqual(report["publication"], {
+            "missing_fingerprints": 1, "withdrawn_subjects_without_records": 2,
+        })
+        self.assertEqual(report["cases"]["ordinary"]["pass"], 4)
+
+    def test_publication_is_bound_to_the_exact_bytes_generation_and_publisher(self):
+        process, report = self.invoke(result_fields={"withdrawal_snapshot_sha256": "ab" * 32})
+        self.assertEqual(process.returncode, 2)
+        self.assertIsNone(report)
+        self.snapshot_generation = 4
+        self.assertEqual(self.invoke()[0].returncode, 2)
+        self.snapshot_generation = 3
+        self.publisher.write_bytes(b"a different publisher pin")
+        self.assertEqual(self.invoke()[0].returncode, 2)
+
+    def test_certificate_labels_cannot_share_the_same_fingerprint(self):
+        self.plan["credentials"][1]["fingerprint"] = self.fingerprints[0]
+        self.assertEqual(self.invoke()[0].returncode, 2)
+
+    def test_later_acknowledgement_does_not_cover_the_observation_window(self):
+        self.observations[0]["apply_ms"] = 9601
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["apply-after-watch"], 1)
+
+    @unittest.skipUnless(os.environ.get("PRUDENT_FIELD_TEST_MESHD"), "requires the production signer")
+    def test_production_snapshot(self):
+        self.mock_verifier = False
+        self.verifier = Path(os.environ["PRUDENT_FIELD_TEST_MESHD"])
+        self.publisher = Path(os.environ["PRUDENT_FIELD_TEST_PUBLISHER"])
+        self.plan["publisher_deployment_sha256"] = self.publisher_binding()
+
+        def sign():
+            inventory = self.directory / "inventory.json"
+            inventory.write_text(json.dumps(self.target()))
+            self.snapshot.unlink(missing_ok=True)
+            result = subprocess.run([
+                str(self.verifier), "sign-nebula-withdrawals", "--snapshot", str(inventory),
+                "--deployment", self.plan["deployment"], "--publisher", str(self.publisher),
+                "--keys-dir", os.environ["PRUDENT_FIELD_TEST_KEYS"], "--out", str(self.snapshot),
+            ], text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        sign()
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(report["withdrawal_checks_pass"])
+
+        self.blocklist.pop()
+        sign()
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["publication"]["missing_fingerprints"], 1)
+
+        self.blocklist = self.fingerprints.copy()
+        self.snapshot_generation = 4
+        sign()
+        self.assertEqual(self.invoke()[0].returncode, 2)
+
+        self.snapshot_generation = 3
+        sign()
+        tampered = bytearray(self.snapshot.read_bytes())
+        tampered[-1] ^= 1
+        self.snapshot.write_bytes(tampered)
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 2)
+        self.assertIsNone(report)
+        self.assertIn("unable to verify the retained signed withdrawal publication", process.stderr)
 
     def test_unapproved_plan_or_single_site_is_invalid(self):
         self.assertEqual(self.invoke(plan_digest="0" * 64)[0].returncode, 2)

@@ -6,10 +6,12 @@ from collections import Counter
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 
+from nebula_withdrawal_io import verified_snapshot
 from pilot_evidence import (
-    EVIDENCE, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
+    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
 )
 
 LIVE = ("ordinary", "delayed-apply", "failed-apply")
@@ -23,10 +25,20 @@ ROW_FIELDS = {"receiver", "credential", "case", "outcome"}
 
 
 def expected_checks(plan):
-    object_fields(plan, {"version", "receivers", "credentials", "limits"}, "withdrawal plan")
-    credentials = bounded_list(plan["credentials"], MAX_CREDENTIALS, "credential")
-    if (len(credentials) < 2 or not all(text_pattern(label, CREDENTIAL) for label in credentials)
-            or len(set(credentials)) != len(credentials)):
+    object_fields(plan, {"version", "receivers", "credentials", "limits", "deployment",
+                         "publisher_deployment_sha256"}, "withdrawal plan")
+    if (not all(text_pattern(plan[key], SHA256) for key in ("deployment", "publisher_deployment_sha256"))
+            or plan["deployment"] == "00" * 32):
+        raise InputError("invalid approved deployment or publisher binding")
+    credentials = {}
+    for row in bounded_list(plan["credentials"], MAX_CREDENTIALS, "credential"):
+        object_fields(row, {"id", "fingerprint"}, "credential")
+        if (not text_pattern(row["id"], CREDENTIAL) or row["id"] in credentials
+                or not text_pattern(row["fingerprint"], SHA256)):
+            raise InputError("invalid credential label or fingerprint")
+        credentials[row["id"]] = row["fingerprint"]
+    fingerprints = set(credentials.values())
+    if len(credentials) < 2 or len(fingerprints) != len(credentials):
         raise InputError("list each distinct issued credential, including original and renewal")
     limits = plan["limits"]
     object_fields(limits, set(CASES), "case limits")
@@ -50,11 +62,34 @@ def expected_checks(plan):
         raise InputError("plan delayed apply, failed apply and restart for one receiver")
     if not any("older-restore" in cases for cases in receivers.values()):
         raise InputError("include restoration from older receiver state")
-    return {
+    checks = {
         (receiver, credential, case)
         for receiver, cases in receivers.items()
         for credential in credentials
         for case in cases
+    }
+    return checks, fingerprints
+
+
+def verify_publication(args, plan, results, fingerprints):
+    digest = results["withdrawal_snapshot_sha256"]
+    generation = results["withdrawal_generation"]
+    if not text_pattern(digest, SHA256) or not duration(generation, minimum=1):
+        raise InputError("invalid withdrawal publication reference")
+    try:
+        target, binding = verified_snapshot(
+            args.prudent_meshd, args.snapshot, plan["deployment"], args.publisher,
+            expected_sha256=digest,
+        )
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        raise InputError("unable to verify the retained signed withdrawal publication") from error
+    if binding != plan["publisher_deployment_sha256"]:
+        raise InputError("withdrawal publication differs from the approved publisher binding")
+    if target["generation"] != generation:
+        raise InputError("observations refer to a different withdrawal generation")
+    return {
+        "missing_fingerprints": len(fingerprints.difference(target["pki"]["blocklist"])),
+        "withdrawn_subjects_without_records": target["withdrawn_subjects_without_records"],
     }
 
 
@@ -92,19 +127,24 @@ def observation(row, case, limit, generation):
     latest = max(row[key] for key in denial_times)
     if row["watch_started_ms"] < latest:
         return "early-watch", None
-    if row["watch_started_ms"] + row["sustained_ms"] >= row["credential_valid_for_ms"]:
+    watch_end = row["watch_started_ms"] + row["sustained_ms"]
+    if watch_end >= row["credential_valid_for_ms"]:
         return "credential-expiry", None
+    if row["apply_ms"] > watch_end:
+        return "apply-after-watch", None
     if latest > limit["deadline_ms"]:
         return "late", None
     return "pass", (latest, row["apply_ms"])
 
 
-def summarize(approved, observed, approved_digest):
-    plan, results = approved_inputs(approved, observed, approved_digest, {"withdrawal_generation"})
-    expected = expected_checks(plan)
+def summarize(args):
+    plan, results = approved_inputs(
+        args.plan, args.results, args.approved_plan_sha256,
+        {"withdrawal_generation", "withdrawal_snapshot_sha256"},
+    )
+    expected, fingerprints = expected_checks(plan)
+    publication = verify_publication(args, plan, results, fingerprints)
     generation = results["withdrawal_generation"]
-    if not duration(generation, minimum=1):
-        raise InputError("invalid signed withdrawal generation")
     outcomes = {}
     for row in bounded_list(results["observations"], len(expected), "withdrawal observation"):
         if not isinstance(row, dict) or not ROW_FIELDS <= row.keys():
@@ -123,7 +163,7 @@ def summarize(approved, observed, approved_digest):
             "expected": len(findings),
             **{name: counts[name] for name in (
                 "pass", "missing", "failed", "wrong-generation", "baseline-failed", "control-failed",
-                "short-watch", "early-watch", "credential-expiry", "late",
+                "short-watch", "early-watch", "credential-expiry", "apply-after-watch", "late",
             )},
             "max_denial_ms": max(times[0] for _, times in findings) if complete else None,
             "max_apply_ms": max(times[1] for _, times in findings) if complete else None,
@@ -131,8 +171,12 @@ def summarize(approved, observed, approved_digest):
     return {
         "version": 1,
         "measurement": "observed-pilot-withdrawal",
+        "publication": publication,
         "cases": cases,
-        "withdrawal_checks_pass": all(case["pass"] == case["expected"] for case in cases.values()),
+        "withdrawal_checks_pass": (
+            not any(publication.values())
+            and all(case["pass"] == case["expected"] for case in cases.values())
+        ),
     }
 
 
@@ -141,9 +185,12 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--approved-plan-sha256", required=True)
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--publisher", type=Path, required=True)
+    parser.add_argument("--prudent-meshd", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = summarize(args.plan, args.results, args.approved_plan_sha256)
+        report = summarize(args)
     except InputError as error:
         print(f"invalid pilot withdrawal record: {error}", file=sys.stderr)
         return 2

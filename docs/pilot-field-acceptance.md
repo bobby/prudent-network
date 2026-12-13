@@ -186,11 +186,26 @@ privacy, and operator sign-off using the field cases above.
 
 Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
 with the two Site operators. Use restricted evidence storage for the plan,
-results, the mapping of synthetic labels to certificates and receivers, and
-the verified signed publication and receipt check. Preserve the actual
-observations for review. Use the
-[receiver acknowledgement checker](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
-to verify the signed withdrawal generation and reported receiver application.
+results, certificate and receiver mappings, signed publication and receipts.
+The evidence checker verifies the exact signed publication under the approved
+publisher and deployment. Keep the separate
+[receiver acknowledgement check](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
+with the observations for each traffic run and recovery case.
+
+Use the publisher pin provisioned for the deployment when computing the
+binding recorded in the plan.
+
+```sh
+python3 - "$deployment_id" "$publisher_pin" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+deployment = bytes.fromhex(sys.argv[1])
+pin = Path(sys.argv[2]).read_bytes()
+print(hashlib.sha256(deployment + pin).hexdigest())
+PYTHON
+```
 
 The withdrawal plan contains the following fields.
 
@@ -198,12 +213,15 @@ The withdrawal plan contains the following fields.
 | --- | --- |
 | `version` | `1` |
 | `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id` and the approved array of `cases`. Include `ordinary` for every receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
-| `credentials` | Synthetic labels such as `cred-01` for every still-valid certificate of the withdrawn device, including the original and overlapping renewal. Confirm coverage against the issuance inventory. |
+| `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
+| `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
+| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
 | `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
 
 Record one result for every receiver, case and credential in the plan. Use
-a JSON object with `version: 1`, `plan_sha256`, the authenticated publication's
-`withdrawal_generation`, and an `observations` array. Each row has
+a JSON object with `version: 1`, `plan_sha256`, the publication's
+`withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
+and an `observations` array. Each row has
 `receiver`, `case`, `credential`, `outcome`, and an opaque `evidence`
 reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
 A missing probe may be omitted or recorded with `"outcome":"missing"` and
@@ -223,7 +241,8 @@ For `"outcome":"observed"`, include these additional fields.
   restricted record. The bound must extend beyond the end of the watch.
 - Record `applied_generation` and monotonic `apply_ms` at the receiver's
   acknowledgement or confirmed recovery of the already acknowledged
-  generation. Record `fresh_denial_ms` at the first observed sustained
+  generation. The acknowledgement must be recorded by the end of the watch.
+  Record `fresh_denial_ms` at the first observed sustained
   rejection of fresh access. For `ordinary`, `delayed-apply` and
   `failed-apply`, also record `established_denial_ms` for the connection
   that was already carrying traffic.
@@ -240,16 +259,19 @@ For `"outcome":"observed"`, include these additional fields.
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
   --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
-  --results "$private_withdrawal_observations" > withdrawal-summary.json
+  --results "$private_withdrawal_observations" \
+  --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
+  --prudent-meshd "$prudent_meshd" > withdrawal-summary.json
 ```
 
-The checker returns 0 for complete passing observations, 1 for failed or
-incomplete coverage, and 2 for invalid records. Its summary contains counts
+The checker returns 0 when the verified publication covers every approved
+fingerprint and all observations pass. It returns 1 for failed or incomplete
+coverage, including withdrawals with missing issuance records, and 2 for
+invalid records or a mismatched publication. Its summary contains counts
 and the maximum observed application and denial times for complete passing
-cases. Receiver and credential labels, raw receipts and evidence references
-stay in restricted storage. The checker evaluates recorded observations.
-The reviewer still checks field captures, publisher and receiver receipts,
-group removal and outage limits.
+cases. Receiver and credential labels, fingerprints, raw receipts and
+evidence references stay in restricted storage. The reviewer still checks
+field captures, receiver receipts, group removal and outage limits.
 
 ## Return to baseline and sign off
 
