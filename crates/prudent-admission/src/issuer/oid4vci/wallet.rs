@@ -11,6 +11,13 @@ use prudent_core::{
 use thiserror::Error;
 
 use crate::verifier::{VerifiedClaim, Verifier, VerifierError, VerifierInput};
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use crate::{
+    transparency::{
+        content::verify_content_math, CheckpointTileError, CheckpointTileSource, LogId, STHCache,
+    },
+    verifier::TrustedRoot,
+};
 
 use super::{
     issuer::build_proof,
@@ -38,6 +45,15 @@ pub enum EnrollmentResponseError {
     Device,
 }
 
+#[cfg(all(feature = "durable-status", not(madsim)))]
+#[derive(Debug, Error)]
+pub enum EnrollmentCheckpointError {
+    #[error("the pending credential does not authenticate under the configured Site and log")]
+    Binding,
+    #[error(transparent)]
+    Refresh(#[from] CheckpointTileError),
+}
+
 /// A response bound to the selected issuer and device that still needs the
 /// full admission decision. Keep it while refreshing the wallet's sources.
 /// This value exposes credential bytes only after successful verification.
@@ -46,6 +62,44 @@ pub struct PendingEnrollment {
 }
 
 impl PendingEnrollment {
+    /// Refresh the independently selected log and authenticate the receipt's
+    /// checkpoint, even if the log advanced before the wallet observed it.
+    /// Check the issuer signature and the receipt's local binding before any
+    /// tile requests. The full admission decision still runs in `verify`.
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    pub async fn refresh_checkpoint(
+        &self,
+        source: &CheckpointTileSource,
+        issuer: &TrustedRoot,
+        log: LogId,
+        time: DecisionTime,
+    ) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
+        use prudent_core::codec::CosePurpose;
+
+        let member = MemberVC::decode_from_envelope(&self.credential.envelope)
+            .map_err(|_| EnrollmentCheckpointError::Binding)?;
+        if member.issuer != issuer.site {
+            return Err(EnrollmentCheckpointError::Binding);
+        }
+        self.credential
+            .envelope
+            .verify_bytes(
+                CosePurpose::MemberVc,
+                &issuer.root_pubkeys.ed25519,
+                &issuer.root_pubkeys.mldsa,
+            )
+            .map_err(|_| EnrollmentCheckpointError::Binding)?;
+        let inclusion = &self.credential.receipt.inclusion;
+        let leaf = self
+            .credential
+            .expected_leaf(CosePurpose::MemberVc, &issuer.root_pubkeys, &log.0)
+            .map_err(|_| EnrollmentCheckpointError::Binding)?;
+        verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)?;
+        Ok(source
+            .refresh_for_receipt(log, &inclusion.checkpoint, time)
+            .await?)
+    }
+
     /// Verify against the current status and checkpoint state. A failed
     /// verification leaves the pending response available for another check.
     pub async fn verify(

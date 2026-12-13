@@ -3,7 +3,10 @@
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use prudent_core::clock::{DecisionTime, DecisionTimeError};
+use prudent_core::{
+    clock::{DecisionTime, DecisionTimeError},
+    transparency::CheckpointRef,
+};
 use reqwest::{Certificate, Client, ClientBuilder, StatusCode};
 use sigstore_merkle::tree::hash_children;
 use sigstore_types::Sha256Hash;
@@ -11,10 +14,11 @@ use url::Url;
 
 use super::{
     cache::observation_advances,
+    checkpoint_history::{reference, verify_edge},
     client::{bounded_body, checkpoint_client_builder, normalise_base_url, valid_checkpoint_url},
-    proof::MAX_CHECKPOINT_BYTES,
-    verify_signed_checkpoint, CheckpointHistory, CheckpointHistoryError, PinnedContentLog,
-    RekorError, SignedCheckpoint,
+    proof::{ProofError, MAX_CHECKPOINT_BYTES},
+    verify_signed_checkpoint, CacheStats, CheckpointHistory, CheckpointHistoryError, LogId,
+    PinnedContentLog, RekorError, STHCache, STHError, STHLookup, SignedCheckpoint,
 };
 
 const TILE_WIDTH: usize = 256;
@@ -119,6 +123,76 @@ impl CheckpointTileSource {
             .map_err(Into::into)
     }
 
+    /// Refresh the pinned log and obtain a cache that can authenticate this
+    /// exact receipt. If the history missed the receipt's checkpoint, use
+    /// public hash tiles to prove it is a prefix of the authenticated head.
+    /// The additional proof is scoped to this cache and never writes history.
+    pub async fn refresh_for_receipt(
+        &self,
+        log_id: LogId,
+        receipt: &CheckpointRef,
+        time: DecisionTime,
+    ) -> Result<Arc<dyn STHCache>, CheckpointTileError> {
+        if log_id != self.pin.id() {
+            return Err(RekorError::LogIdMismatch {
+                client: self.pin.id().0,
+                proof: log_id.0,
+            }
+            .into());
+        }
+        if receipt.tree_size == 0 {
+            return Err(CheckpointHistoryError::Consistency.into());
+        }
+        let head = reference(&self.refresh(time.clone()).await?);
+        let history = Arc::clone(&self.history);
+        let requested = receipt.clone();
+        let now = time.now_ms()? / 1_000;
+        let retained =
+            tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &requested, now))
+                .await
+                .map_err(|_| CheckpointTileError::Worker)?;
+        match retained {
+            Ok(_) => return Ok(self.history.clone()),
+            Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
+                if receipt.tree_size < head.tree_size => {}
+            Err(error) => return Err(error.into()),
+        }
+        let proof = tokio::time::timeout(
+            REFRESH_TIMEOUT,
+            self.fetch_consistency_path(receipt.tree_size, head.tree_size),
+        )
+        .await
+        .map_err(|_| CheckpointTileError::Timeout)??;
+        verify_edge(receipt, &head, &proof)?;
+        let history = self.history.clone();
+        let confirmed = head.clone();
+        let now = time.now_ms()? / 1_000;
+        let deadline =
+            tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &confirmed, now))
+                .await
+                .map_err(|_| CheckpointTileError::Worker)??;
+        Ok(Arc::new(ReceiptCheckpointCache {
+            history: self.history.clone(),
+            log_id,
+            receipt: receipt.clone(),
+            head,
+            deadline,
+        }))
+    }
+
+    async fn fetch_consistency_path(
+        &self,
+        older: u64,
+        newer: u64,
+    ) -> Result<Vec<Hash>, CheckpointTileError> {
+        let mut proof = Vec::new();
+        let mut tiles = HashMap::new();
+        for range in consistency_ranges(older, newer) {
+            proof.push(self.range_hash(range, newer, &mut tiles).await?);
+        }
+        Ok(proof)
+    }
+
     async fn fetch_observation(
         &self,
         time: &DecisionTime,
@@ -138,16 +212,12 @@ impl CheckpointTileSource {
         .map_err(CheckpointHistoryError::from)?;
         let advances =
             observation_advances(&retained, &candidate).map_err(CheckpointHistoryError::from)?;
-        let mut proof = Vec::new();
-        if advances && retained.tree_size != 0 {
-            let mut tiles = HashMap::new();
-            for range in consistency_ranges(retained.tree_size, candidate.tree_size) {
-                proof.push(
-                    self.range_hash(range, candidate.tree_size, &mut tiles)
-                        .await?,
-                );
-            }
-        }
+        let proof = if advances && retained.tree_size != 0 {
+            self.fetch_consistency_path(retained.tree_size, candidate.tree_size)
+                .await?
+        } else {
+            Vec::new()
+        };
         Ok((candidate, proof))
     }
 
@@ -229,6 +299,49 @@ impl CheckpointTileSource {
             return Err(CheckpointTileError::TileLength);
         }
         Ok(bytes.as_chunks::<HASH_BYTES>().0.to_vec())
+    }
+}
+
+/// An exact, proven prefix of a particular authenticated head. The durable
+/// cache remains responsible for deciding whether that head still has authority.
+struct ReceiptCheckpointCache {
+    history: Arc<CheckpointHistory>,
+    log_id: LogId,
+    receipt: CheckpointRef,
+    head: CheckpointRef,
+    deadline: u64,
+}
+
+impl STHCache for ReceiptCheckpointCache {
+    fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
+        STHCache::lookup(self.history.as_ref(), log, now_secs)
+    }
+
+    fn receipt_deadline(
+        &self,
+        log: &LogId,
+        receipt: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        if *log != self.log_id || *receipt != self.receipt {
+            return self.history.receipt_deadline(log, receipt, now_secs);
+        }
+        let now_ms = now_secs
+            .checked_mul(1_000)
+            .ok_or(RekorError::STHTimeInvalid)?;
+        if now_ms >= self.deadline {
+            return Err(RekorError::STHStale);
+        }
+        let deadline = self.history.receipt_deadline(log, &self.head, now_secs)?;
+        Ok(deadline.min(self.deadline))
+    }
+
+    fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
+        Err(STHError::ProofRequired)
+    }
+
+    fn cache_stats(&self) -> CacheStats {
+        self.history.cache_stats()
     }
 }
 
@@ -415,13 +528,21 @@ mod tests {
                 ("/log/checkpoint", "200 OK", next.clone()),
                 ("/log/tile/0/000", "200 OK", full_tile.clone()),
                 ("/log/tile/1/000.p/2", "200 OK", corrupt),
-                ("/log/tile/0/002.p/1", "200 OK", last_hash),
+                ("/log/tile/0/002.p/1", "200 OK", last_hash.clone()),
                 ("/log/checkpoint", "200 OK", next.clone()),
-                ("/log/tile/0/000", "200 OK", full_tile),
-                ("/log/tile/1/000.p/2", "200 OK", higher_tile),
+                ("/log/tile/0/000", "200 OK", full_tile.clone()),
+                ("/log/tile/1/000.p/2", "200 OK", higher_tile.clone()),
                 ("/log/tile/0/002.p/1", "404 Not Found", Vec::new()),
                 ("/log/tile/0/002", "200 OK", full_last_tile),
+                ("/log/checkpoint", "200 OK", next.clone()),
+                ("/log/checkpoint", "200 OK", next.clone()),
+                ("/log/tile/0/000", "200 OK", full_tile.clone()),
+                ("/log/tile/1/000.p/2", "200 OK", higher_tile.clone()),
+                ("/log/tile/0/002.p/1", "200 OK", last_hash.clone()),
                 ("/log/checkpoint", "200 OK", next),
+                ("/log/tile/0/000", "200 OK", full_tile),
+                ("/log/tile/1/000.p/2", "200 OK", higher_tile),
+                ("/log/tile/0/002.p/1", "200 OK", last_hash),
             ] {
                 let (io, _) = listener.accept().await.unwrap();
                 let mut io = acceptor.accept(io).await.unwrap();
@@ -462,6 +583,51 @@ mod tests {
         assert_eq!(accepted.observed_at, 2_000);
         let later = FixedClock::new(3_000_000);
         assert_eq!(source.refresh(later.decision()).await.unwrap(), accepted);
+
+        // This signed head was observed at sizes 1 and 513 only. Size 2 can
+        // be authenticated through tiles for this receipt without changing
+        // the retained chain or its original observation time.
+        let receipt = CheckpointRef {
+            tree_size: 2,
+            root_hash: *tree_root(&leaves[..2]).as_bytes(),
+        };
+        let log_id = history.log_id();
+        let now = 3_000;
+        assert!(history.receipt_deadline(&log_id, &receipt, now).is_err());
+        let view = source
+            .refresh_for_receipt(log_id, &receipt, later.decision())
+            .await
+            .unwrap();
+        let head_deadline = history
+            .receipt_deadline(&log_id, &reference(&accepted), now)
+            .unwrap();
+        assert_eq!(
+            view.receipt_deadline(&log_id, &receipt, now).unwrap(),
+            head_deadline
+        );
+        assert!(matches!(
+            view.receipt_deadline(&log_id, &receipt, head_deadline / 1_000),
+            Err(RekorError::STHStale)
+        ));
+        let mut wrong_root = receipt.clone();
+        wrong_root.root_hash[0] ^= 1;
+        assert!(view.receipt_deadline(&log_id, &wrong_root, now).is_err());
+        assert!(matches!(
+            source
+                .refresh_for_receipt(log_id, &wrong_root, later.decision())
+                .await,
+            Err(CheckpointTileError::History(
+                CheckpointHistoryError::Consistency
+            ))
+        ));
+        assert!(matches!(
+            source
+                .refresh_for_receipt(LogId([0; 32]), &receipt, later.decision())
+                .await,
+            Err(CheckpointTileError::Http(RekorError::LogIdMismatch { .. }))
+        ));
+        assert!(history.receipt_deadline(&log_id, &receipt, now).is_err());
+        assert_eq!(history.current().unwrap(), accepted);
         server.await.unwrap();
     }
 }

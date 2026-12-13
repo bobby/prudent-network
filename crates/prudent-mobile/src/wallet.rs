@@ -6,7 +6,7 @@ use ed25519_dalek::VerifyingKey;
 use prudent_admission::{
     issuer::oid4vci::{
         types::MAX_OID4VCI_SHORT_STRING_BYTES,
-        wallet::{DeviceEnrollment, PendingEnrollment},
+        wallet::{DeviceEnrollment, EnrollmentCheckpointError, PendingEnrollment},
         wallet_https::{WalletHttps, WalletHttpsError},
         CredentialOffer,
     },
@@ -80,7 +80,8 @@ pub struct EnrollmentWallet {
     wallet: WalletHttps,
     status: Arc<HttpsStatusProvider>,
     checkpoints: CheckpointTileSource,
-    verifier: Verifier,
+    trusted_root: TrustedRoot,
+    log_id: LogId,
     scope: Scope,
     clock: Arc<dyn Clock>,
     runtime: tokio::runtime::Runtime,
@@ -148,14 +149,29 @@ impl EnrollmentWallet {
             let time = DecisionTime::new(self.clock.clone());
             let (status, checkpoint) = tokio::join!(
                 self.status.refresh(),
-                self.checkpoints.refresh(time.clone())
+                pending.0.refresh_checkpoint(
+                    &self.checkpoints,
+                    &self.trusted_root,
+                    self.log_id,
+                    time.clone()
+                )
             );
-            if status.observed == 0 || status.unavailable != 0 || checkpoint.is_err() {
+            let checkpoint = checkpoint.map_err(|error| match error {
+                EnrollmentCheckpointError::Binding => EnrollmentWalletError::Verification,
+                EnrollmentCheckpointError::Refresh(_) => EnrollmentWalletError::AuthorityRefresh,
+            })?;
+            if status.observed == 0 || status.unavailable != 0 {
                 return Err(EnrollmentWalletError::AuthorityRefresh);
             }
+            let verifier = Verifier::new(
+                vec![self.trusted_root.clone()],
+                self.status.clone(),
+                checkpoint,
+                self.log_id,
+            );
             let (credential, _) = pending
                 .0
-                .verify(&self.verifier, self.scope.clone(), time)
+                .verify(&verifier, self.scope.clone(), time)
                 .await
                 .map_err(|_| EnrollmentWalletError::Verification)?;
             credential
@@ -259,19 +275,14 @@ impl EnrollmentWallet {
         let checkpoints = CheckpointTileSource::new_with_tls_root(
             &site.log_tiles_url,
             pin,
-            checkpoint_history.clone(),
+            checkpoint_history,
             tls_root(&site.log_tls_root_der)?,
         )
         .map_err(|_| EnrollmentWalletError::Configuration)?;
-        let verifier = Verifier::new(
-            vec![TrustedRoot {
-                site: issuer.clone(),
-                root_pubkeys: root_keys,
-            }],
-            status.clone(),
-            checkpoint_history,
-            log_id,
-        );
+        let trusted_root = TrustedRoot {
+            site: issuer.clone(),
+            root_pubkeys: root_keys,
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -281,7 +292,8 @@ impl EnrollmentWallet {
             wallet,
             status,
             checkpoints,
-            verifier,
+            trusted_root,
+            log_id,
             scope,
             clock,
             runtime,

@@ -98,10 +98,11 @@ Call `redeemOffer` with the opened device signer and the witnessed offer.
 Retain the opaque returned object while calling `verifyPending`. On a refresh
 failure, call `verifyPending` again using the same object. Successful
 verification returns a canonical logged member credential for the ordinary
-presentation path. Verification requires a current status observation and a
-checkpoint that matches the receipt or for which the wallet retains an
-authenticated path to its current head. A busy log may advance past an
-issuance checkpoint before the phone observes it.
+presentation path. Verification requires a current status observation and an authenticated
+checkpoint. If the log has advanced, the wallet reconstructs a consistency
+proof from public hash tiles at the configured log mirror. The mirror sees
+ordinary tile coordinates, which can reveal a range of log sizes. The wallet
+sends no credential bytes, receipt root, or entry index to the mirror.
 
 The Android and iOS applications still need to provision these histories and
 wire the native wallet to their enrollment flows. Physical acceptance is
