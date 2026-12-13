@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"math/bits"
 	"strconv"
 	"strings"
@@ -119,6 +120,19 @@ func (r CheckpointReceipt) HeadFloor() CheckpointFloor {
 
 func (r CheckpointReceipt) ValidAt(nowMS uint64) bool {
 	return r.head.ValidAt(nowMS)
+}
+
+// ExpiresAtMS returns the exclusive freshness deadline of the head that
+// authenticated the receipt. A zero receipt has no usable deadline.
+func (r CheckpointReceipt) ExpiresAtMS() uint64 {
+	if !r.head.verified {
+		return 0
+	}
+	const lastSecond = math.MaxUint64 / 1000
+	if r.head.floor.ObservedAtSeconds > lastSecond-checkpointLifetimeSeconds {
+		return math.MaxUint64
+	}
+	return (r.head.floor.ObservedAtSeconds + checkpointLifetimeSeconds) * 1000
 }
 
 func (f CheckpointFloor) reference() CheckpointReference {

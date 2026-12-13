@@ -84,9 +84,15 @@ the expected issuer keys and a receipt backed by an authenticated checkpoint.
 The receipt binds the exact envelope, all four issuer keys, the log identity,
 the role, and the indexed Merkle path. Tests cover the nested receipts in
 Rust's locked carrier and public verifier calls against an independently signed
-checkpoint. Full admission still requires status, member proof of possession,
-and federation policy.
-[Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
+checkpoint. [Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
+
+The membership verifier combines those checks with signed status for the
+member, each trust link, every presented group, and each capability delta.
+A multihop path requires one group signed by its anchor that covers every Site.
+Deltas apply in signed validity-start order, then the verifier reapplies the path
+ceiling and intersects all applicable groups. The result expires at the
+earliest credential, status or checkpoint deadline. The relying protocol still
+verifies proof of possession before using a membership result for a peer.
 
 
 The Site root transition witness implements the bounded claim and proof bundle

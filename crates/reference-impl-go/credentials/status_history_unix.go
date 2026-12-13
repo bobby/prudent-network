@@ -251,15 +251,45 @@ func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer
 	return accepted, err
 }
 
+// CurrentObservation resolves authenticated status at the exact retained floor.
+// It returns only a fresh observation, for use as a membership status source.
+func (s *StatusHistory) CurrentObservation(expected StatusHistoryFloor, issuer string,
+	ref StatusReference, nowMS uint64) (StatusObservation, error) {
+	observation, err := s.selected(expected, issuer, ref, nowMS)
+	if err != nil {
+		return StatusObservation{}, err
+	}
+	if _, err := observation.Revoked(issuer, ref, nowMS); err != nil {
+		return StatusObservation{}, err
+	}
+	return observation, nil
+}
+
 // RetainedCeiling denies a known revoked credential even after expiry. For
 // a clear bit it returns only the original signed expiry. The caller must
 // check current time against that ceiling before accepting a credential.
 func (s *StatusHistory) RetainedCeiling(expected StatusHistoryFloor, issuer string, ref StatusReference,
 	nowMS uint64) (uint64, error) {
-	if !validDID(issuer) || !validText(ref.URL, maxURLBytes) {
-		return 0, ErrStatusReference
+	observation, err := s.selected(expected, issuer, ref, nowMS)
+	if err != nil {
+		return 0, err
 	}
-	var deadline uint64
+	revoked, err := observation.Revoked(issuer, ref, observation.observedAtMS)
+	if err != nil {
+		return 0, err
+	}
+	if revoked {
+		return 0, ErrStatusKnownRevoked
+	}
+	return observation.claim.ValidUntilMS, nil
+}
+
+func (s *StatusHistory) selected(expected StatusHistoryFloor, issuer string, ref StatusReference,
+	nowMS uint64) (StatusObservation, error) {
+	if !validDID(issuer) || !validText(ref.URL, maxURLBytes) {
+		return StatusObservation{}, ErrStatusReference
+	}
+	var observation StatusObservation
 	err := s.file.WithLock(false, func(record *protectedfile.Record) error {
 		state, err := readStatusHistory(record, expected)
 		if err != nil {
@@ -272,19 +302,8 @@ func (s *StatusHistory) RetainedCeiling(expected StatusHistoryFloor, issuer stri
 		if !found {
 			return ErrStatusHistoryMissing
 		}
-		observation, err := s.authenticate(state.rows[i], issuer, ref, state.meta.timeFloor)
-		if err != nil {
-			return err
-		}
-		revoked, err := observation.Revoked(issuer, ref, observation.observedAtMS)
-		if err != nil {
-			return err
-		}
-		if revoked {
-			return ErrStatusKnownRevoked
-		}
-		deadline = observation.claim.ValidUntilMS
-		return nil
+		observation, err = s.authenticate(state.rows[i], issuer, ref, state.meta.timeFloor)
+		return err
 	})
-	return deadline, err
+	return observation, err
 }
