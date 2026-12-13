@@ -230,8 +230,33 @@ rotation retain their own evidence requirements. [ADR-0151](../../decisions/ADR-
 
 Serve the immutable artifact from a private HTTPS origin that requires client
 certificates. Give each receiver its own transport key and certificate, plus
-the operator's transport CA bundle. Configure the origin to accept only the
-deployment's authorized client certificates and disable request histories.
+the operator's transport CA bundle.
+
+The [dedicated Caddy configuration](caddy/withdrawals.Caddyfile), exercised
+with standard Caddy v2.11.9, serves `GET` and `HEAD` on `/withdrawals.cose`.
+It requires both a trusted client certificate chain and an explicitly approved
+receiver leaf certificate. The listener omits HTTP request logs, including
+request error records, and disables the admin API. Set these environment
+variables for the dedicated service.
+
+| Variable | Value |
+| --- | --- |
+| `PRUDENT_NEBULA_ORIGIN_HOST` | Private DNS name in the server certificate SAN, reachable by the receivers on both planned network paths. |
+| `PRUDENT_NEBULA_ORIGIN_PORT` | Private listener port, for example `8443`. |
+| `PRUDENT_NEBULA_ORIGIN_BIND` | Private interface address. Use an explicit address. |
+| `PRUDENT_NEBULA_ORIGIN_CERT`, `PRUDENT_NEBULA_ORIGIN_KEY` | Server certificate chain and private key files. |
+| `PRUDENT_NEBULA_ORIGIN_CLIENT_CA` | PEM bundle of trusted receiver transport CA certificates. |
+| `PRUDENT_NEBULA_ORIGIN_RECEIVERS` | PEM bundle of approved receiver leaf certificates. Include each approved receiver's public certificate. |
+| `PRUDENT_NEBULA_ORIGIN_DIRECTORY` | Read-only for the listener account. The publisher writes `withdrawals.cose` here. |
+
+Run `caddy validate --config /path/to/withdrawals.Caddyfile --adapter caddyfile`
+with the service's environment and permissions. Start the dedicated service
+with `caddy run` and the same options. Once validated, restart the dedicated
+service to apply changes to the approved leaf bundle. For routine rotation,
+approve both leaves during the handoff, then remove the old one. Check that
+removed transport certificates fail and approved receivers still fetch.
+The receiver URL is `https://<private-name>:<port>/withdrawals.cose`.
+
 The one-shot receiver command can run under the operator's usual scheduler.
 It verifies the HTTPS server identity and then verifies the signed artifact
 before updating the receiver. The endpoint must speak HTTP/1.1 over TLS 1.3
@@ -251,7 +276,11 @@ python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
 
 The opt-in integration test uses OpenSSL to create throwaway TLS credentials
 and starts a mutual TLS publisher in isolated network namespaces. Both Linux
-receivers fetch the same signed publication. The probe disconnects one
+receivers fetch the same signed publication. Set `PRUDENT_NEBULA_LAB_CADDY` to
+the Caddy binary to also exercise the deployment configuration. The live
+receiver stages the withdrawal from Caddy, and the probe checks that a
+same-CA unlisted certificate, a listed foreign certificate, and a client
+without a certificate cannot fetch it. The probe disconnects one
 receiver's dedicated publisher link before the issuer withdraws the member.
 The isolated receiver's pull fails while its prior acknowledgement and
 application access still hold. After the link returns, the probe measures
