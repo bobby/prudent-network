@@ -107,4 +107,14 @@ consistency proof back to the authenticated head on open and use. A retained
 inclusion reference gets the current head's freshness window. It can verify
 a Site root receipt without becoming an accepted predecessor for a subsequent
 log advance. References outside that history require separate evidence.
-Durable Site root transition commits remain open.
+
+The Linux and Darwin Site root lineage store initializes once from pinned
+authority and opens against an independently held lineage floor.
+`VerifyAndCommit` validates the transition against the protected checkpoint
+store and retained predecessor, checks trusted time before and after proof
+verification, and atomically records the successor and time floor. A valid
+competing transition durably quarantines the lineage. The caller retains each
+returned floor separately before exposing the successor or handling another
+transition. An old floor, including a pre-quarantine floor, fails closed. The
+local record keeps up to 1,024 accepted claims and authenticates its history
+against the retained event ID on every decision.
