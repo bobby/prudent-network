@@ -72,13 +72,16 @@
 pub mod error;
 pub mod manifest;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use prudent_core::capability::Scope;
 use prudent_core::identity::PubkeyThumbprint;
 
-use super::common::{hex_lower, write_atomic, Agent, AgentError, AgentState, MemberView};
+use super::common::{
+    hex_lower, write_atomic, Agent, AgentError, AgentState, ConfirmedWithdrawals, MemberView,
+    MAX_MEMBERS_PER_STATE,
+};
 
 pub use error::NebulaError;
 pub use manifest::{thumbprint_to_hex, NebulaCertManifest, NebulaRemovalMarker};
@@ -200,25 +203,39 @@ impl NebulaAgent {
     pub fn apply_to_dir(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
         let (output, short_lived) = self.project_manifests(state)?;
         let dir = &self.config.output_dir;
-        std::fs::create_dir_all(dir).map_err(|source| NebulaError::WriteFailed {
-            path: dir.display().to_string(),
-            source,
-        })?;
+        ensure_output_dir(dir)?;
         for m in &output.manifests {
             let path = dir.join(m.filename());
             write_yaml_atomic(&path, m)?;
         }
-        for r in &output.removals {
-            let path = dir.join(r.filename());
-            write_yaml_atomic(&path, r)?;
-            // Effective revocation still requires acknowledged receiver-side
-            // blocklists (ADR-0104).
-            remove_manifest(dir, &r.name)?;
-        }
+        write_removals(dir, &output.removals)?;
         for name in short_lived {
             remove_manifest(dir, &name)?;
         }
         Ok(output)
+    }
+
+    /// Emit only confirmed withdrawal markers when a full issuance
+    /// snapshot is unavailable. Prior manifests for other members keep
+    /// their original deadlines. The caller still publishes the inventory
+    /// and verifies receiver-side enforcement.
+    pub fn apply_confirmed_withdrawals(
+        &self,
+        withdrawals: &ConfirmedWithdrawals,
+    ) -> Result<Vec<NebulaRemovalMarker>, NebulaError> {
+        let count = withdrawals.revoked.len();
+        if count > MAX_MEMBERS_PER_STATE {
+            return Err(AgentError::TooManyMembers {
+                count,
+                max: MAX_MEMBERS_PER_STATE,
+            }
+            .into());
+        }
+        let removals = removal_markers(&withdrawals.revoked, withdrawals.observed_at_ms());
+        let dir = &self.config.output_dir;
+        ensure_output_dir(dir)?;
+        write_removals(dir, &removals)?;
+        Ok(removals)
     }
 
     /// Project state to in-memory output WITHOUT writing files.
@@ -247,7 +264,7 @@ impl NebulaAgent {
         &self,
         state: &AgentState,
     ) -> Result<(NebulaAgentOutput, BTreeSet<String>), NebulaError> {
-        let revoked: &std::collections::HashSet<PubkeyThumbprint> = &state.revoked_thumbprints;
+        let revoked = &state.revoked_thumbprints;
         let mut skipped = SkipCounters::default();
         let mut short_lived = BTreeSet::new();
         // Collect into a BTreeMap keyed by name so the emit order is
@@ -275,11 +292,7 @@ impl NebulaAgent {
             manifests_by_name.insert(manifest.name.clone(), manifest);
         }
         let manifests: Vec<NebulaCertManifest> = manifests_by_name.into_values().collect();
-        let mut removals: Vec<NebulaRemovalMarker> = revoked
-            .iter()
-            .map(|t| NebulaRemovalMarker::for_thumbprint(t, state.now_ms))
-            .collect();
-        removals.sort_by(|a, b| a.name.cmp(&b.name));
+        let removals = removal_markers(revoked, state.now_ms);
         Ok((
             NebulaAgentOutput {
                 manifests,
@@ -367,6 +380,30 @@ fn compute_duration(view: &MemberView, now_ms: u64, max_secs: u64) -> Result<u64
         return Err(NebulaError::InsufficientLifetime);
     }
     Ok(remaining_secs.min(max_secs))
+}
+
+fn removal_markers(revoked: &HashSet<PubkeyThumbprint>, now_ms: u64) -> Vec<NebulaRemovalMarker> {
+    let mut removals: Vec<_> = revoked
+        .iter()
+        .map(|thumbprint| NebulaRemovalMarker::for_thumbprint(thumbprint, now_ms))
+        .collect();
+    removals.sort_by(|a, b| a.name.cmp(&b.name));
+    removals
+}
+
+fn ensure_output_dir(dir: &Path) -> Result<(), NebulaError> {
+    std::fs::create_dir_all(dir).map_err(|source| NebulaError::WriteFailed {
+        path: dir.display().to_string(),
+        source,
+    })
+}
+
+fn write_removals(dir: &Path, removals: &[NebulaRemovalMarker]) -> Result<(), NebulaError> {
+    for removal in removals {
+        write_yaml_atomic(&dir.join(removal.filename()), removal)?;
+        remove_manifest(dir, &removal.name)?;
+    }
+    Ok(())
 }
 
 fn remove_manifest(dir: &Path, name: &str) -> Result<(), NebulaError> {

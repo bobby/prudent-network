@@ -13,7 +13,7 @@ use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
     agents::{
         nebula::{NebulaAgent, NebulaAgentConfig},
-        Agent, MemberView, PollerConfig, RevocationPoller,
+        Agent, PollerConfig, RevocationPoller,
     },
     transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint},
     verifier::{
@@ -173,6 +173,7 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
             .chain(links.iter_mut().map(|link| &mut link.envelope))
             .collect::<Vec<_>>(),
     );
+    let isolated_status_failure;
     let history = Arc::new(MemorySTHCache::new());
     history
         .advance(
@@ -233,18 +234,8 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
     };
     for index in 0..2 {
         let verified = verify(index).expect("fixture member admitted");
-        let valid_until = verified.valid_until();
-        let claim = verified.claim;
         poller
-            .register_member(MemberView {
-                vc_id: claim.vc_id,
-                issuer: verified.issuer,
-                subject_pubkey_thumbprint: claim.subject_pubkey_thumbprint,
-                subject_keys: claim.subject_keys,
-                capabilities: verified.effective_capabilities,
-                valid_until,
-                status_list_ref: claim.status_list_ref,
-            })
+            .register_verified_member(&verified)
             .expect("register verified fixture member");
     }
     let output_dir = directory.join("markers");
@@ -263,22 +254,31 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
         publish(&raw, &partner, updated, 2, 0x80);
         assert!(matches!(verify(0), Err(VerifierError::Revoked { .. })));
         verify(1).expect("retained member still admitted");
-        let output = agent
-            .apply_state(
-                &poller
-                    .tick(clock.decision())
-                    .expect("updated signed status"),
-            )
-            .expect("project withdrawal");
-        assert_eq!(output.manifests.len(), 1);
-        assert_eq!(output.removals.len(), 1);
+        let retained_name =
+            prudent_admission::agents::nebula::thumbprint_to_hex(&members[1].0.thumbprint());
+        let retained_manifest = output_dir.join(format!("{retained_name}.yaml"));
+        let last_good = fs::read(&retained_manifest).expect("prior issuance artifact");
+        assert!(raw.remove(&home.bucket_url).is_some());
+        assert!(poller.tick(clock.decision()).is_err());
+        let withdrawals = poller
+            .confirmed_withdrawals(clock.decision())
+            .expect("confirmed revocations remain available during partial source loss");
+        assert_eq!(withdrawals.unavailable_buckets, 1);
+        assert_eq!(withdrawals.invalid_references, 0);
+        let removals = agent
+            .apply_confirmed_withdrawals(&withdrawals)
+            .expect("project confirmed withdrawals");
+        assert_eq!(removals.len(), 1);
         assert_eq!(
-            output.removals[0].name,
+            removals[0].name,
             prudent_admission::agents::nebula::thumbprint_to_hex(&members[0].0.thumbprint())
         );
+        assert_eq!(fs::read(&retained_manifest).unwrap(), last_good);
+        isolated_status_failure = true;
     } else {
         write_host_key(&directory.join("removed.key"), &members[0].1);
         write_host_key(&directory.join("retained.key"), &members[1].1);
+        isolated_status_failure = false;
     }
     println!(
         "{}",
@@ -287,6 +287,7 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
             "retained": prudent_admission::agents::nebula::thumbprint_to_hex(&members[1].0.thumbprint()),
             "marker_dir": output_dir,
             "federated_admission": true,
+            "isolated_status_failure": isolated_status_failure,
         })
     );
 }

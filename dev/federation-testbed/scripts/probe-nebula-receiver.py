@@ -372,6 +372,8 @@ def authority_keys(program, directory):
     start_ms = str(round(time.time() * 1000))
     subjects = json.loads(run(program, "initial", authority_directory, start_ms))
     require(subjects.get("federated_admission") is True, "federated admission evidence is missing")
+    require(subjects.pop("isolated_status_failure", False) is False,
+            "the initial issuance round unexpectedly had an unavailable bucket")
     marker_dir = Path(subjects["marker_dir"])
     keys = {}
     for role in ("removed", "retained"):
@@ -872,6 +874,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             marker.write_text(json.dumps({"name": removed_subject, "revoked_at_ms": round(time.time() * 1000)}))
         else:
             updated = json.loads(run(*withdraw, str(round(time.time() * 1000))))
+            require(updated.pop("isolated_status_failure", False) is True,
+                    "the authority did not isolate the unrelated bucket failure")
             require(updated == subjects and marker.is_file(), "authority did not project the withdrawal")
             require(not (marker_dir / f"{removed_subject}.yaml").exists(),
                     "authority retained the withdrawn member's manifest")
@@ -1124,6 +1128,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "last_acknowledged_generation": applied["last_acknowledged_generation"],
             "signed_authority": authority_fixture is not None,
             "signed_authority_federation": authority_fixture is not None,
+            "signed_authority_status_failure_isolated": authority_fixture is not None,
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
