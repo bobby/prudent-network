@@ -287,15 +287,35 @@ func (state SiteRootAuthority) recoveryPolicyID(successor KeySet) ([32]byte, err
 // recovery policy and checkpoint. The caller owns the durable commit, clock
 // floor and compare-and-swap with other transitions.
 func VerifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint transparency.TrustedCheckpoint, nowMS uint64) (SiteRootTransition, error) {
-	if !checkpoint.ValidAt(nowMS) {
+	return VerifySiteRootProofsWithReceipt(wire, state, checkpoint.Receipt(), nowMS)
+}
+
+// SiteRootReceiptReference returns the untrusted lookup key carried by a
+// structurally valid bundle. Authentication still requires a trusted receipt.
+func SiteRootReceiptReference(wire []byte) (transparency.CheckpointReference, error) {
+	decoded, err := decodeSiteRootProofs(wire)
+	if err != nil {
+		return transparency.CheckpointReference{}, err
+	}
+	return transparency.CheckpointReference{
+		TreeSize: decoded.successor.size, RootHash: decoded.successor.root,
+	}, nil
+}
+
+// VerifySiteRootProofsWithReceipt accepts a receipt for either the current
+// checkpoint or an ancestor authenticated against the current head.
+func VerifySiteRootProofsWithReceipt(wire []byte, state SiteRootAuthority,
+	receipt transparency.CheckpointReceipt, nowMS uint64) (SiteRootTransition, error) {
+	if !receipt.ValidAt(nowMS) {
 		return SiteRootTransition{}, ErrTime
 	}
-	floor := checkpoint.Floor()
+	floor := receipt.HeadFloor()
 	if state.LogOrigin != floor.Origin {
 		return SiteRootTransition{}, errRootTransition
 	}
+	reference := receipt.Reference()
 	return verifySiteRootProofs(wire, state, rootCheckpointReference{
-		LogID: floor.LogID, RootHash: floor.RootHash, TreeSize: floor.TreeSize,
+		LogID: floor.LogID, RootHash: reference.RootHash, TreeSize: reference.TreeSize,
 	}, nowMS)
 }
 
