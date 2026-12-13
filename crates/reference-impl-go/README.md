@@ -198,8 +198,11 @@ environment. It currently uses Ubuntu 24.04, Rust 1.89.0, Go 1.27.5,
 Ruby 3.4.13, Bundler 4.1.2, and Rust CDDL 0.10.5. The
 [Ruby lockfile](../../dev/cddl-oracle/Gemfile.lock) pins its independent CDDL
 validator to 0.12.14. Run `BUNDLE_FROZEN=true bundle install` from `dev/cddl-oracle`
-before running the Ruby-backed CDDL checks. Use the checked-in Cargo and Go
-dependency files. The Go race detector requires a C toolchain.
+before running the Ruby-backed CDDL checks. Both CDDL implementations install
+a command named `cddl`. Follow CI's order when setting the path locally. Run the
+bare `cddl` steps with the Rust CLI first, then put the Ruby gem executables
+ahead of it for the `bundle exec cddl` checks. The Go race detector requires a
+C toolchain.
 
 From the repository root, with those tools on the path, run the core suites
 and independent format witnesses with:
