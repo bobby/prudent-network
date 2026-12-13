@@ -111,8 +111,10 @@ resulting inventory changes using the receiver workflow below.
 [Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
 
 The scheduled publisher uses the same deployment identifier to reconcile the
-whole enrollment directory before consuming the spool. Review its aggregate
-failure report and verify any published generation after a partial result.
+whole enrollment directory before consuming the spool. Check that it reports
+zero missing credentials and no unavailable coverage. If a record is missing,
+re-project it from verified enrollment evidence and repeat publication.
+Verify any known withdrawals that published during the incomplete run.
 [Publisher reconciliation](../decisions/ADR-0158-nebula-publisher-reconciliation.md)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their

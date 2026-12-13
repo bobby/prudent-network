@@ -20,6 +20,8 @@ import time
 
 import yaml
 
+from nebula_withdrawal_io import MAX_RECONCILIATION_CREDENTIALS
+
 VERSION = "1.12.0"
 MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
@@ -408,6 +410,24 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
+def reconciliation_roster(database):
+    now_ms = checked_signer_time(read_signer_floor(database))
+    rows = database.execute("""
+        SELECT DISTINCT issued.subject, issued.vc_id FROM issued
+        WHERE issued.expiry_ms > ?
+          AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.subject = issued.subject)
+          AND NOT EXISTS (SELECT 1 FROM retired_host_keys
+                          WHERE retired_host_keys.subject = issued.subject
+                            AND retired_host_keys.host_key = issued.host_key)
+        ORDER BY issued.subject, issued.vc_id LIMIT ?
+        """, (now_ms, MAX_RECONCILIATION_CREDENTIALS + 1))
+    roster = [(identifier(subject, HEX32, "stored subject"),
+               identifier(vc_id, HEX16, "stored credential identifier")) for subject, vc_id in rows]
+    if len(roster) > MAX_RECONCILIATION_CREDENTIALS:
+        raise InvalidInput("active issuance roster exceeds the reconciliation limit")
+    return roster
+
+
 def check_scope(database, deployment):
     if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
@@ -518,6 +538,7 @@ def main():
     spool = operations.add_parser("withdraw-spool")
     spool.add_argument("--directory", type=Path, required=True)
     operations.add_parser("snapshot")
+    operations.add_parser("reconciliation-roster")
     backup = operations.add_parser("backup")
     backup.add_argument("--out", type=Path, required=True)
     recovery = operations.add_parser("check-recovery")
@@ -529,7 +550,8 @@ def main():
     if args.operation == "init":
         initialize(args.inventory, deployment)
         return
-    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot"}
+    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot",
+                                   "reconciliation-roster"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
         check_scope(database, deployment)
         if args.operation == "check-deployment":
@@ -542,9 +564,12 @@ def main():
                 raise InvalidInput("use a separately retained reference inventory")
             check_recovery(database, args.reference, deployment)
             return
-        if args.operation == "snapshot":
+        if args.operation in {"snapshot", "reconciliation-roster"}:
             database.execute("BEGIN")
-            result = snapshot(database)
+            if args.operation == "snapshot":
+                result = snapshot(database)
+            else:
+                result = reconciliation_roster(database)
             database.commit()
             print(json.dumps(result))
             return

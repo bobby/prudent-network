@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import subprocess
@@ -11,30 +12,40 @@ import sys
 import tempfile
 
 from nebula_withdrawal_io import (
-    ApplyError, MAX_FILE_BYTES, MAX_SIGNED_SNAPSHOT_BYTES,
+    ApplyError, FINGERPRINT, MAX_FILE_BYTES, MAX_RECONCILIATION_CREDENTIALS, MAX_SIGNED_SNAPSHOT_BYTES,
     atomic_write_bytes, exclusive, fields, inventory, strict_map, validate_transition,
 )
 
 INVENTORY = Path(__file__).with_name("nebula-issuance-inventory.py")
 
 
-def call(command, error_message, *, timeout=20, expected=(0,)):
-    result = subprocess.run(command, capture_output=True, timeout=timeout)
+CREDENTIAL_ID = re.compile(r"[0-9a-f]{32}\Z")
+
+
+def call(command, error_message, *, timeout=20, expected=(0,), input_bytes=None):
+    result = subprocess.run(command, input=input_bytes, capture_output=True, timeout=timeout)
     if result.returncode not in expected or len(result.stdout) > MAX_FILE_BYTES:
         raise ApplyError(error_message)
     return result.stdout
 
 
-def reconcile(args):
+def reconcile(args, expected):
     if args.enrollment_config is None:
         return None, False
+    command = (args.prudent_meshd, "reconcile-nebula-withdrawal",
+               "--config", args.enrollment_config, "--deployment", args.deployment,
+               "--records-dir", args.enrollment_records_dir, "--spool", args.withdrawal_dir)
+    input_bytes = None
+    if expected is not None:
+        command += ("--check-inventory-roster",)
+        input_bytes = json.dumps(sorted(expected), separators=(",", ":")).encode("ascii")
     try:
-        raw = call((args.prudent_meshd, "reconcile-nebula-withdrawal",
-                    "--config", args.enrollment_config, "--deployment", args.deployment,
-                    "--records-dir", args.enrollment_records_dir, "--spool", args.withdrawal_dir),
-                   "could not reconcile the enrollment records", timeout=45)
+        raw = call(command, "could not reconcile the enrollment records", timeout=45,
+                   input_bytes=input_bytes)
         failures = {"invalid_records", "unavailable_buckets", "invalid_references",
                     "unavailable_refreshes", "invalid_catalogue_entries"}
+        if expected is not None:
+            failures.add("missing_credentials")
         counters = failures | {"records_checked", "withdrawn_subjects"}
         flags = {"withdrawal_confirmed", "https_catalogue_unavailable"}
         report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | flags)
@@ -51,6 +62,27 @@ def reconcile(args):
 def inventory_command(args):
     return (sys.executable, "-B", INVENTORY, "--inventory", args.inventory,
             "--deployment", args.deployment)
+
+
+def inventory_roster(command):
+    try:
+        raw = call((*command, "reconciliation-roster"), "could not read the issuance roster")
+        rows = json.loads(raw)
+        if not isinstance(rows, list) or len(rows) > MAX_RECONCILIATION_CREDENTIALS:
+            raise ApplyError("invalid reconciliation roster")
+        roster = set()
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != 2
+                    or any(not isinstance(item, str) for item in row)
+                    or not FINGERPRINT.fullmatch(row[0]) or not CREDENTIAL_ID.fullmatch(row[1])):
+                raise ApplyError("invalid reconciliation credential")
+            roster.add(tuple(row))
+        if len(roster) != len(rows):
+            raise ApplyError("duplicate reconciliation credential")
+        return roster
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        # A roster failure makes coverage unknown. Existing denies can still publish.
+        return None
 
 
 def take_inventory(command, withdrawal_dir):
@@ -70,8 +102,16 @@ def publish(args):
     with exclusive(args.out.parent, allow_group_read=True):
         command = inventory_command(args)
         call((*command, "check-deployment"), "inventory deployment could not be verified")
-        reconciliation, incomplete = reconcile(args)
+        expected = inventory_roster(command) if args.enrollment_config is not None else None
+        reconciliation, incomplete = reconcile(args, expected)
         target, raw, spool = take_inventory(command, args.withdrawal_dir)
+        coverage = None
+        if args.enrollment_config is not None:
+            current = inventory_roster(command)
+            unavailable = expected is None or current is None
+            new_credentials = None if unavailable else len(current - expected)
+            coverage = {"roster_unavailable": unavailable, "new_credentials": new_credentials}
+            incomplete = incomplete or unavailable or new_credentials != 0
         try:
             metadata = args.out.lstat()
         except FileNotFoundError:
@@ -104,6 +144,7 @@ def publish(args):
                   "withdrawn_subjects_without_records": missing, "marker_spool": spool}
         if reconciliation is not None:
             report["reconciliation"] = reconciliation
+            report["reconciliation_coverage"] = coverage
         print(json.dumps(report))
         return int(incomplete or missing > 0 or spool["invalid_markers"] > 0)
 

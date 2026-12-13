@@ -732,6 +732,7 @@ import time
 
 case = json.loads(sys.argv[1])
 sys.argv = sys.argv[2:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
 release_ns = None
 clock = time.time_ns
 connect = sqlite3.connect

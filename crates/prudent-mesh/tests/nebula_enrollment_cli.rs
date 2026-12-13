@@ -429,9 +429,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
     let mut old_record: serde_json::Value =
         serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    assert_eq!(old_record["version"], 2);
-    old_record["version"] = 1.into();
-    let old_path = root.join("unscoped-record.json");
+    assert_eq!(old_record["version"], 3);
+    old_record["version"] = 2.into();
+    old_record.as_object_mut().unwrap().remove("credential_id");
+    let old_path = root.join("unbound-record.json");
     fs::write(&old_path, serde_json::to_vec(&old_record).unwrap()).unwrap();
     fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!reconcile_record(&deployment, &old_path).status.success());
@@ -900,12 +901,62 @@ fn publish_reconciled_inventory(
     let publish = |directory: &Path, destination: &Path| {
         publish_in_scope(directory, destination, &deployment)
     };
-    let initial: serde_json::Value =
-        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    let initial_publication = publish(&records, &publication);
+    assert!(
+        initial_publication.status.success(),
+        "initial publication failed: {} {}",
+        String::from_utf8_lossy(&initial_publication.stdout),
+        String::from_utf8_lossy(&initial_publication.stderr),
+    );
+    let initial: serde_json::Value = serde_json::from_slice(&initial_publication.stdout).unwrap();
     assert_eq!(initial["published_generation"], 2);
     assert_eq!(initial["marker_spool"]["valid_markers"], 0);
     assert_eq!(initial["marker_spool"]["invalid_markers"], 0);
+    assert_eq!(initial["reconciliation"]["missing_credentials"], 0);
+    assert_eq!(
+        initial["reconciliation_coverage"]["roster_unavailable"],
+        false
+    );
+    assert_eq!(initial["reconciliation_coverage"]["new_credentials"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
+
+    // A missing record must be visible even though the rest of the
+    // configured directory is readable and its records check out.
+    let absent = records.join("withdrawal.saved");
+    let rotated = records.join("rotation.json");
+    let rotated_saved = records.join("rotation.saved");
+    fs::rename(records.join("withdrawal.json"), &absent).unwrap();
+    // Both certificates originally used the same device and Member VC.
+    let one_record = publish(&records, &publication);
+    let one_record: serde_json::Value = serde_json::from_slice(&checked(one_record)).unwrap();
+    assert_eq!(one_record["reconciliation"]["missing_credentials"], 0);
+    fs::rename(&rotated, &rotated_saved).unwrap();
+    let incomplete = publish(&records, &publication);
+    fs::rename(&absent, records.join("withdrawal.json")).unwrap();
+    assert_eq!(incomplete.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&incomplete.stdout).unwrap();
+    assert_eq!(report["reconciliation"]["missing_credentials"], 1);
+    assert_eq!(report["published_generation"], 2);
+    assert_eq!(report["changed"], false);
+
+    // A well-formed record for the same device but another credential
+    // leaves the issued credential uncovered.
+    let record = records.join("withdrawal.json");
+    let original = fs::read(&record).unwrap();
+    let mut unrelated: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    unrelated["credential_id"] = serde_json::to_value([0x35u8; 16]).unwrap();
+    fs::write(&record, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+    let wrong_credential = publish(&records, &publication);
+    fs::write(&record, original).unwrap();
+    fs::rename(rotated_saved, rotated).unwrap();
+    assert_eq!(wrong_credential.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&wrong_credential.stdout).unwrap();
+    assert_eq!(report["reconciliation"]["invalid_records"], 0);
+    assert_eq!(report["reconciliation"]["missing_credentials"], 1);
+    assert_eq!(report["changed"], false);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    assert_eq!(restored["reconciliation"]["missing_credentials"], 0);
 
     let inventory = |path: &Path| {
         let mut command = Command::new(python);
