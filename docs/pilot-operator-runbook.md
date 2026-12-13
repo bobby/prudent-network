@@ -217,8 +217,9 @@ procedure before first start. Retest a withdrawn device's fresh access and
 the retained device's delivery. Compare the restored
 inventory with the independently held reference and reconcile later
 issuances and withdrawals before returning it to service. If the publisher
-also lost its signed output, use its separately approved publication,
-digest and private inventory reference with the [publisher recovery options](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux).
+also lost its signed output, use the [publisher recovery options](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
+with the separately approved publication and private inventory backup.
+Supply an independently retained digest for each.
 [Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)
 
 Have the second operator restore the chosen application and relay release

@@ -6,6 +6,7 @@ import base64
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import file_digest, sha256
 import ipaddress
 import json
 import os
@@ -27,6 +28,8 @@ MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_RECORDS = 65536
+# Bounded copies of standalone backups for the fixed-width inventory tables.
+MAX_REFERENCE_BYTES = 128 * 1024 * 1024
 MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
@@ -238,15 +241,18 @@ def check_inventory_directory(path):
         raise InvalidInput("inventory directory must be private and owned by the operator")
 
 
+def check_inventory_file(metadata):
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
+        raise InvalidInput("inventory file must be private and owned by the operator")
+
+
 def private_inventory(path, initialize=False, *, read_only=False):
     check_inventory_directory(path.parent)
     if initialize:
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
-    metadata = path.lstat()
-    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-            or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
-        raise InvalidInput("inventory file must be private and owned by the operator")
+    check_inventory_file(path.lstat())
     mode = "ro" if read_only else "rw"
     return sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5,
                            isolation_level=None)
@@ -485,6 +491,9 @@ def backup_inventory(database, destination, deployment):
                 copy.execute("BEGIN")
                 generation, _, _, _, _ = recovery_state(copy, deployment)
             os.fsync(file.fileno())
+            if os.fstat(file.fileno()).st_size > MAX_REFERENCE_BYTES:
+                raise InvalidInput("inventory backup exceeds the recovery size limit")
+            digest = file_digest(file, "sha256").hexdigest()
             try:
                 os.link(temporary, destination)
             except FileExistsError:
@@ -492,15 +501,44 @@ def backup_inventory(database, destination, deployment):
         finally:
             temporary.unlink(missing_ok=True)
     sync_inventory_directory(destination.parent)
-    print(json.dumps({"generation": generation}))
+    print(json.dumps({"generation": generation, "sha256": digest}))
 
 
-def check_recovery(database, inventory_path, reference_path, deployment):
+def read_reference_state(path, deployment):
+    with closing(private_inventory(path, read_only=True)) as reference:
+        reference.execute("BEGIN")
+        return recovery_state(reference, deployment)
+
+
+def verified_reference_state(path, deployment, expected_sha256):
+    identifier(expected_sha256, HEX32, "expected reference inventory digest")
+    check_inventory_directory(path.parent)
+    with tempfile.TemporaryDirectory(prefix="prudent-nebula-reference-") as directory:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as copy:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as source:
+                check_inventory_file(os.fstat(source.fileno()))
+                digest = sha256()
+                remaining = MAX_REFERENCE_BYTES
+                while chunk := source.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise InvalidInput("reference inventory exceeds the recovery size limit")
+                    digest.update(chunk)
+                    copy.write(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise InvalidInput("reference inventory differs from the independently approved digest")
+        return read_reference_state(Path(copy.name), deployment)
+
+
+def check_recovery(database, inventory_path, reference_path, deployment, expected_sha256):
     if inventory_path.resolve() == reference_path.resolve():
         raise InvalidInput("use a separately retained reference inventory")
-    with closing(private_inventory(reference_path, read_only=True)) as reference:
-        reference.execute("BEGIN")
-        reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference, deployment)
+    if expected_sha256 is None:
+        reference = read_reference_state(reference_path, deployment)
+    else:
+        reference = verified_reference_state(reference_path, deployment, expected_sha256)
+    reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = reference
     generation, issued, withdrawn, retired, floor_ms = recovery_state(database, deployment)
     if generation < reference_generation:
         raise InvalidInput("recovered inventory generation regressed")
@@ -546,7 +584,11 @@ def main():
     backup.add_argument("--out", type=Path, required=True)
     recovery = operations.add_parser("check-recovery")
     recovery.add_argument("--reference", type=Path, required=True)
+    for operation in (snapshot_operation, recovery):
+        operation.add_argument("--reference-sha256", help="independently approved digest of the private reference backup")
     args = parser.parse_args()
+    if args.operation == "snapshot" and (args.reference is None) != (args.reference_sha256 is None):
+        parser.error("--reference and --reference-sha256 must be supplied together for a recovery snapshot")
     deployment = identifier(args.deployment, HEX32, "deployment identifier")
     if deployment == "00" * 32:
         raise InvalidInput("deployment identifier cannot be zero")
@@ -565,10 +607,10 @@ def main():
         if args.operation in {"check-recovery", "snapshot", "reconciliation-roster"}:
             database.execute("BEGIN")
             if args.operation == "check-recovery":
-                result = check_recovery(database, args.inventory, args.reference, deployment)
+                result = check_recovery(database, args.inventory, args.reference, deployment, args.reference_sha256)
             elif args.operation == "snapshot":
                 if args.reference is not None:
-                    check_recovery(database, args.inventory, args.reference, deployment)
+                    check_recovery(database, args.inventory, args.reference, deployment, args.reference_sha256)
                 result = snapshot(database)
             else:
                 result = reconciliation_roster(database)

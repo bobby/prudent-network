@@ -85,7 +85,7 @@ def inventory_roster(command):
         return None
 
 
-def take_inventory(command, withdrawal_dir, reference_inventory):
+def take_inventory(command, withdrawal_dir, reference_inventory, reference_sha256):
     spool_raw = call((*command, "withdraw-spool", "--directory", withdrawal_dir),
                      "could not retain the Prudent withdrawal marker spool", expected=(0, 2))
     spool = fields(json.loads(spool_raw, object_pairs_hook=strict_map),
@@ -96,7 +96,7 @@ def take_inventory(command, withdrawal_dir, reference_inventory):
     if reference_inventory is None:
         raw = call(snapshot, "could not read the withdrawal inventory")
     else:
-        raw = call((*snapshot, "--reference", reference_inventory),
+        raw = call((*snapshot, "--reference", reference_inventory, "--reference-sha256", reference_sha256),
                    "could not verify the restored issuance inventory")
     return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw, spool
 
@@ -137,7 +137,9 @@ def publish(args):
         call((*command, "check-deployment"), "inventory deployment could not be verified")
         expected = inventory_roster(command) if args.enrollment_config is not None else None
         reconciliation, incomplete = reconcile(args, expected)
-        target, raw, spool = take_inventory(command, args.withdrawal_dir, args.reference_inventory)
+        target, raw, spool = take_inventory(
+            command, args.withdrawal_dir, args.reference_inventory, args.reference_inventory_sha256,
+        )
         coverage = None
         if args.enrollment_config is not None:
             current = inventory_roster(command)
@@ -181,13 +183,16 @@ def main():
     mode.add_argument("--recover-from", type=Path, help="use the independently approved signed publication as a floor")
     parser.add_argument("--expected-sha256", help="approved digest of the recovery publication")
     parser.add_argument("--reference-inventory", type=Path, help="separately retained private issuance inventory")
+    parser.add_argument("--reference-inventory-sha256", help="approved digest of the private reference backup")
     parser.add_argument("--deployment", required=True)
     parser.add_argument("--enrollment-config", type=Path)
     parser.add_argument("--enrollment-records-dir", type=Path)
     args = parser.parse_args()
-    recovery_inputs = (args.recover_from, args.expected_sha256, args.reference_inventory)
+    recovery_inputs = (
+        args.recover_from, args.expected_sha256, args.reference_inventory, args.reference_inventory_sha256,
+    )
     if any(value is None for value in recovery_inputs) and any(value is not None for value in recovery_inputs):
-        parser.error("--recover-from, --expected-sha256 and --reference-inventory must be supplied together")
+        parser.error("supply both recovery references and their approved SHA-256 digests together")
     if (args.enrollment_config is None) != (args.enrollment_records_dir is None):
         parser.error("enrollment configuration and records directory must be supplied together")
     return publish(args)
