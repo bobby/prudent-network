@@ -43,5 +43,17 @@ release. Issuance and stored withdrawals serialize at the inventory, and a
 withdrawal recorded after issuance includes the issued fingerprint.
 
 The command consumes operator-provisioned manifests and a local signing key.
-The pilot must establish the provenance and freshness of those inputs, signer
-time, and the chosen lifetime and backup/restore policy.
+The inventory retains the latest clock sample from committed issuance.
+Before signing and again before committing, issuance checks the host clock
+against that floor. The certificate start and expiry must fit the checked
+issuance interval and manifest deadline. Regression blocks release. The
+floor and issuance record are committed together before the process emits
+the certificate. Local withdrawal and backup remain available through a
+clock regression. Restore validation compares the floor with the
+independently retained reference as well as the existing inventory records.
+
+Inventory initialization and the one-time version 1 migration use the
+operator-verified current signer time as their starting floor. This is a
+sampled host-clock regression guard. The pilot still establishes trusted
+current time, acceptable clock uncertainty, manifest provenance and
+freshness, and the chosen lifetime and restore policy.
