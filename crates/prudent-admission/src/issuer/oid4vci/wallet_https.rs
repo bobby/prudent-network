@@ -17,7 +17,7 @@ use super::{
         issuer_base, CredentialOffer, MAX_OID4VCI_CONFIG_IDS, MAX_OID4VCI_SHORT_STRING_BYTES,
         MAX_OID4VCI_TOKEN_STRING_BYTES, SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
     },
-    wallet::{DeviceEnrollment, EnrollmentResponseError},
+    wallet::{DeviceEnrollment, EnrollmentResponseError, PendingEnrollment},
     OID4VCIError, TokenResponse, PRE_AUTHORIZED_CODE_GRANT,
 };
 
@@ -94,6 +94,22 @@ impl WalletHttps {
         required_capability: Scope,
         time: DecisionTime,
     ) -> Result<(LoggedEnvelope44, VerifiedClaim), WalletHttpsError> {
+        Ok(self
+            .request_credential(enrollment, offer, pin)
+            .await?
+            .verify(verifier, required_capability, time)
+            .await?)
+    }
+
+    /// Consume the offer over the pinned HTTPS connection. The returned
+    /// response is bound to this device and Site and still needs the wallet's
+    /// independent status and checkpoint verification before it can be used.
+    pub async fn request_credential(
+        &self,
+        enrollment: &DeviceEnrollment<'_>,
+        offer: &CredentialOffer,
+        pin: Option<&str>,
+    ) -> Result<PendingEnrollment, WalletHttpsError> {
         let form = self.token_form(offer, pin)?;
         let token: TokenResponse = send_json(
             self.client
@@ -122,9 +138,7 @@ impl WalletHttps {
                 .body(json),
         )
         .await?;
-        Ok(enrollment
-            .verify_credential(&credential, verifier, required_capability, time)
-            .await?)
+        Ok(enrollment.pending_credential(&credential)?)
     }
 
     fn token_form(
