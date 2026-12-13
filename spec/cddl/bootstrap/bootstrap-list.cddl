@@ -12,13 +12,13 @@ bootstrap-list = {
     "network_gid" : bytes .size 5,    ; 40-bit RFC 4193 Global ID
     "valid_from"  : uint,             ; epoch ms, inclusive
     "valid_until" : uint,             ; epoch ms, exclusive (> valid_from)
-    "peers"       : [* bootstrap-peer],
+    "peers"       : [0*256 bootstrap-peer],
 }
 
 bootstrap-peer = {
     "thumbprint" : bytes .size 32,     ; PubkeyThumbprint
-    "addresses"  : [+ address-string], ; 1..8 socket addresses
+    "addresses"  : [1*8 address-string], ; 1..8 socket addresses
     ? "comment"  : tstr .size (1..256),
 }
 
-address-string = tstr
+address-string = tstr .size (1..64)

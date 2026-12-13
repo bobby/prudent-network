@@ -82,6 +82,11 @@ func (v *MembershipVerifier) Verify(wire []byte, deltas [][]byte, sources Member
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
+	return v.verifyPresentation(presentation, deltas, sources, nowMS)
+}
+
+func (v *MembershipVerifier) verifyPresentation(presentation Presentation, deltas [][]byte, sources MembershipSources,
+	nowMS uint64) (VerifiedMembership, error) {
 	if v == nil || len(v.roots) == 0 || sources.receipt == nil || sources.status == nil {
 		return VerifiedMembership{}, ErrMembershipPolicy
 	}

@@ -88,7 +88,10 @@ The admission carrier codec checks the versioned peer presentation, decision
 and signed bootstrap formats from ADR-0097. It reproduces all four positive
 carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
 decoder checks the nested COSE and detached receipt shapes. The signed
-bootstrap list itself still requires signer, network and freshness checks.
+bootstrap verifier checks the admitted signer's `mesh.bootstrap` scope,
+both list signatures, the expected network and the signed freshness window.
+Go reproduces the locked Rust bootstrap envelope byte for byte.
+[Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
 Go verifies a logged member, cross-Site trust link or Federation Group using
 the expected issuer keys and a receipt backed by an authenticated checkpoint.

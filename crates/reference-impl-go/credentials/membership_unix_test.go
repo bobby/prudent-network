@@ -286,6 +286,51 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrTime) {
 				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
 			}
+			bootstrap := SignedBootstrap{Signer: presentation.Member, Chain: presentation.Chain, Groups: presentation.Groups}
+			network := [5]byte{0x12, 0x34, 0x56, 0x78, 0x90}
+			list := BootstrapList{NetworkGID: network, ValidFromMS: now - 1, ValidUntilMS: now + 5_000}
+			bootEd, bootML, _ := fixtureKeys(t, 0x94)
+			payload, err := list.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := cose.Sign(cose.Hybrid44, payload, "bootstrap-list", nil, bootEd, bootML)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrap := func() []byte {
+				t.Helper()
+				bootstrap.Envelope, err = env.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				wire, err := bootstrap.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return wire
+			}
+			bootstrapWire := wrap()
+			verifiedList, err := verifier.VerifySignedBootstrap(bootstrapWire, network, sources, now)
+			if c.direct {
+				if err != nil || verifiedList.List.NetworkGID != network || verifiedList.ValidUntilMS != list.ValidUntilMS {
+					t.Fatalf("bootstrap result used the wrong authority: %+v, %v", verifiedList, err)
+				}
+				wrongNetwork := network
+				wrongNetwork[0] ^= 1
+				if _, err := verifier.VerifySignedBootstrap(bootstrapWire, wrongNetwork, sources, now); !errors.Is(err, ErrBootstrapNetwork) {
+					t.Fatalf("bootstrap accepted a different network: %v", err)
+				}
+				if _, err := verifier.VerifySignedBootstrap(bootstrapWire, network, sources, list.ValidUntilMS); !errors.Is(err, ErrTime) {
+					t.Fatalf("bootstrap accepted its exclusive expiry: %v", err)
+				}
+				env.MLSignature[0] ^= 1
+				if _, err := verifier.VerifySignedBootstrap(wrap(), network, sources, now); err == nil {
+					t.Fatal("bootstrap accepted a changed ML-DSA signature")
+				}
+			} else if !errors.Is(err, ErrBootstrapScope) {
+				t.Fatalf("federation group cap did not restrict bootstrap authorization: %v", err)
+			}
 			if c.direct {
 				return
 			}
