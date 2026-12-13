@@ -175,6 +175,21 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
         assert_eq!(simplex["previously_verified_contact"], true);
+        for case in ["group_removal_online", "group_removal_during_routed_outage"] {
+            let group = &simplex[case];
+            assert_eq!(group["all_members_received_before_removal"], true, "{case}");
+            assert_eq!(group["removed_member_group_send"], "rejected", "{case}");
+            assert_eq!(
+                group["new_group_delivery_to_removed_member"], "not_observed_for_8_seconds",
+                "{case}"
+            );
+            for field in [
+                "remaining_members_group_delivery",
+                "removed_member_direct_delivery",
+            ] {
+                assert_eq!(group[field], "delivered_both_directions", "{case}");
+            }
+        }
         assert_eq!(simplex["routed_member_verified_end_to_end"], true);
         assert_eq!(
             simplex["routed_member_pending_delivery_observed_during_cut"],

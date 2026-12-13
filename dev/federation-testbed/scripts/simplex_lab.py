@@ -1,6 +1,6 @@
 """Reusable SimpleX clients and relays for isolated synthetic drills."""
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import ipaddress
 import json
@@ -237,49 +237,49 @@ def exchange(sender, recipient, peer, message):
     recipient.event("newChatItems", lambda event: has_message(event, message))
 
 
-def verify_group_removal(alice, bob, carol):
-    group = "#PilotGroup"
+def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
+    group = f"#{name}"
     created = alice.command(f"/g {group}")
     require(created["type"] == "groupCreated", "SimpleX did not create the private group")
     member_group_ids = {}
-    for member, name in ((bob, "Bob"), (carol, "Carol")):
-        invited = alice.command(f"/a {group} @{name}")
-        require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {name}")
+    for member, contact in ((bob, "Bob"), (carol, "Carol")):
+        invited = alice.command(f"/a {group} @{contact}")
+        require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {contact}")
         member.event("receivedGroupInvitation")
         joined = member.command(f"/j {group}")
-        require(joined["type"] == "userAcceptedGroupSent", f"{name} could not join the group")
+        require(joined["type"] == "userAcceptedGroupSent", f"{contact} could not join the group")
         ack = member.event("userJoinedGroup")
-        member_group_ids[name] = ack["groupInfo"]["groupId"]
+        member_group_ids[contact] = ack["groupInfo"]["groupId"]
         alice.event("joinedGroupMember")
 
-    all_members = "synthetic-group-before-removal"
+    all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")
     for member in (bob, carol):
         member.event("newChatItems", lambda event: has_message(event, all_members))
 
     bob_send = f"/_send #{member_group_ids['Bob']} text"
-    before = "synthetic-bob-group-before-removal"
+    before = f"synthetic-{name}-bob-before-removal"
     sent = bob.command(f"{bob_send} {before}")
     require(sent["type"] == "newChatItems", "Bob could not send to the group before removal")
     alice.event("newChatItems", lambda event: has_message(event, before))
 
-    removed = alice.command(f"/rm {group} @Bob")
-    require(removed["type"] == "userDeletedMembers", "SimpleX did not remove Bob")
+    after = f"synthetic-{name}-after-removal"
+    reply = f"synthetic-{name}-retained-group-reply"
+    with member_outage if member_outage is not None else nullcontext():
+        removed = alice.command(f"/rm {group} @Bob")
+        require(removed["type"] == "userDeletedMembers", "SimpleX did not remove Bob")
+        carol.event("deletedMember")
+        alice.command(f"{group} {after}")
+        carol.event("newChatItems", lambda event: has_message(event, after))
+        carol.command(f"{group} {reply}")
+        alice.event("newChatItems", lambda event: has_message(event, reply))
+
     bob.event("deletedMemberUser")
-    carol.event("deletedMember")
-    bob.command(f"{bob_send} synthetic-removed-group-send", expect_rejection=True)
+    bob.command(f"{bob_send} synthetic-{name}-removed-group-send", expect_rejection=True)
 
-    after = "synthetic-group-after-removal"
-    alice.command(f"{group} {after}")
-    carol.event("newChatItems", lambda event: has_message(event, after))
-    reply = "synthetic-retained-group-reply"
-    carol.command(f"{group} {reply}")
-    alice.event("newChatItems", lambda event: has_message(event, reply))
-
-    # Check the removed device's direct contact as a live control on
-    # the same relay and transport, following the group removal.
-    exchange(alice, bob, "Bob", "synthetic-direct-still-online")
-    exchange(bob, alice, "Alice", "synthetic-direct-still-online-reply")
+    # Direct contact remains a live transport control after group removal.
+    exchange(alice, bob, "Bob", f"synthetic-{name}-direct-still-online")
+    exchange(bob, alice, "Alice", f"synthetic-{name}-direct-still-online-reply")
     arrival = bob.observe(
         "newChatItems", lambda event: has_message(event, after) or has_message(event, reply),
         seconds=8,
