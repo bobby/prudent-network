@@ -535,7 +535,11 @@ checks that verification is specific to the conversation. It also creates two
 private groups. The contact invited to only one group receives its messages
 and can use verified direct chat. The app rejects joining the other group by
 name, and no messages from that group reach the uninvited contact during the
-eight-second observation. The field drill
+eight-second observation. The same check uses two fresh contact identities
+with the same displayed profile name. Both are verified independently and
+send identical text to one group. The receiver matches each delivery's
+group member identity to the corresponding verified direct contact.
+The field drill
 still checks the binding to witnessed human/device enrollment and the
 operator and member workflow when a device or app key changes.
 
@@ -585,7 +589,8 @@ fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
 endpoint. Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
-removal twice. The first device stays online. In the second case its
+removal twice. It also verifies sender attribution for the same-named profiles.
+The additional profile runs on a retained Nebula endpoint. The first device stays online. In the second case its
 link is down when the owner removes it and the remaining participants
 exchange group messages. After healing, the device receives the removal
 notice and confirms the new group content is absent over the observation
