@@ -163,6 +163,22 @@ impl StatusHistory {
             backend: Backend::Sqlite(Mutex::new(store)),
         })))
     }
+    /// SHA-256 of the authenticated canonical durable snapshot, independent of
+    /// SQLite page layout. Compare against a fingerprint held outside the backup.
+    #[cfg(feature = "durable-status")]
+    pub fn durable_fingerprint(&self) -> Result<[u8; 32], StatusError> {
+        match &self.0.backend {
+            Backend::Sqlite(lock) => lock
+                .lock()
+                .map_err(|_| StatusError::HistoryUnavailable)?
+                .fingerprint(&self.0.pins),
+            Backend::Memory(_) => Err(StatusHistoryError::Format(
+                "fingerprint requires durable status history",
+            )
+            .into()),
+        }
+    }
+
     #[cfg(feature = "durable-status")]
     pub(super) fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
         self.0.pins.get(issuer).map(VerifyingKey::to_bytes)

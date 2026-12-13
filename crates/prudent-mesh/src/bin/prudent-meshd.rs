@@ -84,6 +84,14 @@ enum Cmd {
         #[arg(long, value_name = "ABSOLUTE_FILE")]
         out: PathBuf,
     },
+    /// Fingerprint authenticated retained status, optionally comparing it to an independent copy.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    StatusHistoryFingerprint {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+        expected: Option<[u8; 32]>,
+    },
     /// Initialize the configured history with a trusted checkpoint observation.
     #[cfg(feature = "admission-trust")]
     InitCheckpointHistory {
@@ -322,6 +330,14 @@ fn init_tracing() {
         .init();
 }
 
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+fn parse_history_fingerprint(value: &str) -> Result<[u8; 32], &'static str> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(value, &mut digest)
+        .map_err(|_| "expected a 64-character hexadecimal SHA-256 digest")?;
+    Ok(digest)
+}
+
 fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.cmd {
         #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
@@ -370,6 +386,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 "initialized status history at {}\nstore_id={id}",
                 out.display()
             );
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::StatusHistoryFingerprint { config, expected } => {
+            use prudent_core::clock::{DecisionTime, SystemClock};
+
+            let config = validate_config(&config)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let digest =
+                prudent_mesh::daemon::trust_anchors::status_history_fingerprint(&config, &time)?;
+            if expected.is_some_and(|expected| expected != digest) {
+                return Err(DaemonError::StatusHistoryFingerprintMismatch);
+            }
+            println!("{}", hex::encode(digest));
             Ok(())
         }
         #[cfg(feature = "admission-trust")]

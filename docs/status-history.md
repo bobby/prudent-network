@@ -249,14 +249,43 @@ is implemented yet. Call asynchronous `Verifier::verify_async` and
 and history I/O runs on the blocking pool. Their synchronous APIs remain for
 explicit blocking callers; memory policy executes directly under madsim.
 
+## Check status history during supervised recovery
+
+Quiesce writes before taking a consistent backup. On the trusted system,
+record this fingerprint through an authenticated channel and keep the
+approved value independently of the database and its configuration.
+
+```bash
+prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml
+```
+
+Check the restored copy with the independently retained value before
+bringing the affected issuer or verifier back into service.
+
+```bash
+prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
+  --expected "$approved_status_history_fingerprint"
+```
+
+The command authenticates all records against the configured status pins
+and hashes one consistent snapshot. The digest covers the namespace,
+accounting, time floor and exact retained publications. Rust and Go use
+the same canonical snapshot for this comparison. If the fingerprint
+differs or the approved value is missing, keep the affected authority
+closed until Site-approved reconciliation establishes current state.
+Keep writes stopped between the verification and activation. Verify
+checkpoint continuity, clock bounds and any later known withdrawals
+through their own procedures. The fingerprint supplies the exact local
+state against which the operators compare the restore.
+
 ## Remaining protection gaps
 
 Protect backups as trusted state. Do not copy just the live main database while
 WAL writers are active. A database-consistent backup alone still does not prove
 that a restored backup is the latest state. Restoring an entire older database
 and its matching configuration is not detectable from that same restored disk.
-External monotonic anchors, authorized restore/reconciliation, key epochs,
-trusted time/uncertainty and complete cold-start provenance remain #80/#63/#14.
+Automated external monotonic anchors, reconciliation after a mismatch, key
+epochs, trusted time and complete cold-start provenance remain #80/#63/#14.
 ADR-0106's `check_known` reads only retained local state in one memory/SQLite
 snapshot. It rejects missing or unauthenticated observations and known revoked
 bits, including expired retained revocations. Its returned `KnownStatusCeiling`

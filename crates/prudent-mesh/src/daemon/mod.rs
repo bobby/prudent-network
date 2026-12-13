@@ -109,6 +109,9 @@ pub enum DaemonError {
         source: Box<prudent_admission::verifier::StatusError>,
     },
     #[cfg(feature = "admission-trust")]
+    #[error("status history differs from the independently retained fingerprint")]
+    StatusHistoryFingerprintMismatch,
+    #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
     #[cfg(feature = "admission-trust")]
