@@ -147,3 +147,11 @@ carrier and a Go-signed checkpoint. They reject reuse with a separately
 signed member claim, a different issuer key set, or an invalid proof.
 Deployment authorization also requires current status, proof of possession,
 and any applicable delegation policy.
+
+The direct Nebula enrollment witness combines the logged Member VC with the
+Site's current signed status, the full witnessed device identity, the
+required exact scope, and the deployment-bound Nebula public key. The test
+uses the locked Rust credential and independently signs the checkpoint,
+status and host authorization. The witness makes a point-in-time decision.
+Certificate expiry projection, durable deployment state, federation and
+enforcement by the Nebula process require their own evidence.

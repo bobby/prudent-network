@@ -96,7 +96,8 @@ func TestLockedLoggedMember(t *testing.T) {
 	}
 }
 
-func TestLoggedMemberWithAuthenticatedCheckpoint(t *testing.T) {
+func memberWithAuthenticatedCheckpoint(t *testing.T) ([]byte, transparency.TrustedCheckpoint) {
+	t.Helper()
 	logged, err := decodeLoggedHybrid44(lockedMemberBundle(t), maxCarrierCredential)
 	if err != nil {
 		t.Fatal(err)
@@ -140,6 +141,13 @@ func TestLoggedMemberWithAuthenticatedCheckpoint(t *testing.T) {
 	wire = appendBytes(append(wire, 2), anchor.Signature[:])
 	wire = appendBytes(append(wire, 2, 0xa5, 0, 1, 1), logID[:])
 	wire = appendBytes(append(wire, 2, 0, 3, 0x80, 4, 0xa3, 0, 1, 1, 1, 2), root[:])
+	return wire, checkpoint
+}
+
+func TestLoggedMemberWithAuthenticatedCheckpoint(t *testing.T) {
+	wire, checkpoint := memberWithAuthenticatedCheckpoint(t)
+	_, _, issuer := fixtureKeys(t, 0x96)
+	logID := checkpoint.Floor().LogID
 	if _, err := VerifyLoggedMember(wire, loggedMemberIssuer, issuer, logID, checkpoint.Receipt(), loggedMemberTime); err != nil {
 		t.Fatalf("member with authenticated checkpoint failed: %v", err)
 	}
