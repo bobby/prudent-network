@@ -42,7 +42,8 @@ and when they run.
 
 The [two-Site pilot issue](https://github.com/bobby/prudent-network/issues/78)
 records the required application, device, outage, recovery and operator
-evidence. The [independent review issue](https://github.com/bobby/prudent-network/issues/77)
+evidence. Both Site operators can use the [field acceptance record](pilot-field-acceptance.md)
+to capture it for the approved deployment. The [independent review issue](https://github.com/bobby/prudent-network/issues/77)
 records the review and retest gate. The [review brief](independent-pilot-review.md) ties the selected scope to
 the implementation, lab commands and required independent evidence. Until those and the selected-path gates
 are satisfied, use synthetic identities and non-sensitive traffic.
