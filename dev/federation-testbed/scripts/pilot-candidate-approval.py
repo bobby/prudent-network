@@ -10,6 +10,7 @@ import subprocess
 import sys
 
 import pilot_outage
+import pilot_privacy
 from pilot_evidence import (
     SHA256, InputError, duration, invalid_constant, object_fields, read_json,
     text_pattern, unique_object, version_one,
@@ -24,7 +25,7 @@ GIT_TREE = re.compile(r"[0-9a-f]{40}")
 def candidate_from(path):
     raw, candidate = read_json(path)
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
-                              "site_time_sources", "private_record"}, "candidate record")
+                              "site_time_sources", "site_privacy", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
     if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
@@ -46,6 +47,7 @@ def candidate_from(path):
         raise InputError("invalid candidate operating limit")
     if limits["retained_authority_max_age_ms"] > limits["signed_status_max_age_ms"]:
         raise InputError("retained authority bound exceeds the signed status age bound")
+    pilot_privacy.validate_site_policies(candidate["site_privacy"])
     return raw, candidate
 
 
@@ -73,9 +75,10 @@ def candidate_binding(args):
     }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
     binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
-    return binding, candidate["operating_limits"] | {
+    limits = candidate["operating_limits"] | {
         "minimum_isolation_ms": deadlines["outage-isolated"]["observation"],
     }
+    return binding, limits, candidate["site_privacy"]
 
 
 def verify_site_digests(args, binding):
@@ -117,9 +120,10 @@ def validated_plan(kind, path, *arguments):
     return digest, plan
 
 
-def review_evidence(args, binding, limits):
+def review_evidence(args, binding, limits, policies):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(args.outage_results, approval, limits)
+    privacy = pilot_privacy.summarize(args.privacy_results, approval, policies)
     maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
     common = ("--approval-sha256", approval)
     delivery_pass, delivery = check_report(
@@ -135,12 +139,13 @@ def review_evidence(args, binding, limits):
         "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
         "--receipt-directory", args.receipt_directory,
     )
-    passed = delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
+    passed = delivery_pass and withdrawal_pass and outage["outage_checks_pass"] and privacy["privacy_checks_pass"]
     return (0 if passed else 1), {
         "version": 1,
         "measurement": "jointly-approved-pilot-evidence",
         "review_checks_pass": passed,
         "outage": outage,
+        "privacy": privacy,
         "delivery": delivery,
         "withdrawal": withdrawal,
     }
@@ -162,14 +167,17 @@ def main(argv=None):
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
     commands.add_parser("outage-worksheet", parents=[files, approvals],
                         help="list required outage observations for the approved run")
+    commands.add_parser("privacy-worksheet", parents=[files, approvals],
+                        help="list required privacy observations for the approved run")
     review = commands.add_parser("review", parents=[files, approvals],
-                                 help="check outage, delivery and withdrawal evidence for the approved run")
-    for name in ("outage-results", "delivery-results", "withdrawal-results", "snapshot", "publisher",
+                                 help="check privacy, outage, delivery and withdrawal for the approved run")
+    for name in ("privacy-results", "outage-results", "delivery-results", "withdrawal-results",
+                 "snapshot", "publisher",
                  "prudent-meshd", "receipt-directory"):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        binding, limits = candidate_binding(args)
+        binding, limits, policies = candidate_binding(args)
         if args.command == "prepare":
             status, report = 0, binding
         else:
@@ -178,8 +186,10 @@ def main(argv=None):
                 status, report = 0, binding | {"matching_site_digests": 2}
             elif args.command == "outage-worksheet":
                 status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
+            elif args.command == "privacy-worksheet":
+                status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], policies)
             else:
-                status, report = review_evidence(args, binding, limits)
+                status, report = review_evidence(args, binding, limits, policies)
     except InputError as error:
         print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
         return 2

@@ -32,6 +32,7 @@ All durations are in integer milliseconds.
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
 | `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | An object with strings `a` and `b`. Each operator records the approved time source and what they will check when the Site loses access to it. Use at most 512 characters per Site. |
+| `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
@@ -181,9 +182,13 @@ still require observations of authority and traffic outcomes.
 
 ## Record privacy and retention at each Site
 
-Before testing, have both Site operators approve the expected destinations,
-metadata fields, audit readers, and retention limits for the deployed
-configuration. Explain to participants which roles can observe the approved
+Before testing, each Site operator prepares a private policy record of the
+expected destinations, metadata fields, audit readers, and retention limits
+for the deployed configuration. Identify each retained store by its worksheet
+label and record its purpose and approved readers. Use the lowercase SHA-256
+of the exact policy record for that Site in the candidate. Both operators
+review those files and the candidate before approving the run. Explain to
+participants which roles can observe the approved
 fields. Include the limits of endpoint confidentiality when a participant
 shares content or loses control of a device, and the local traffic metadata
 an operator can observe. [Joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
@@ -207,11 +212,11 @@ absent. Use the approved observation windows for bounded tests.
 
 | Threat and required control | Reproducible lab evidence | Evidence to record at each Site |
 | --- | --- | --- |
-| An infrastructure role reads or changes private content. Endpoints encrypt and verify the content. | The LAN and routed drills inspect relay logs, configuration, state, and queued files for synthetic plaintext markers. The two-Site drill exercises recipient rejection of a storage fault while healthy file transfers still pass. | Deliver known text and files to the intended endpoints. Check the exact deployed relay stores and logs for the synthetic markers, record what metadata each operator role can access, and verify recipient-side attachment integrity using a disposable fixture. |
-| A different app key inherits the trust of an enrolled correspondent. Participants bind the current app key to witnessed enrollment. | The local probe rejects a different contact's verification code. The routed drill verifies an enrolled endpoint behind a router and a replacement device whose same-named profile requires fresh verification. | Run the witnessed verification above for both correspondents, including the client behind a separate router. Repeat with a fresh app key and record that the participant must verify it independently. |
-| An enrolled outsider or removed group member reads or sends new group content. Group authorization is enforced in the app. | An uninvited contact receives direct and permitted group traffic while the other group stays isolated. The routed drill checks removal while online and during a link outage, followed by restart and continued access for retained members. | Keep the removed test device online with working direct chat. Check that it cannot send to or receive fresh group traffic while the retained control still exchanges messages. Repeat after reconnect and restart. |
-| A client or relay exports data outside approved destinations. Network policy restricts egress and routine telemetry stays aggregate. | The isolated egress guard counts synthetic IPv4 and IPv6 controls and observes actual delivery, relay interruption, and recovery. | Verify DNS, push, and alternate-interface behavior on the actual device roster, including during loss of a relay. Inspect both the emitted fields and their destinations. |
-| An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | These checks depend on the deployed roles, stores, and backup settings. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
+| `relay-content`. An infrastructure role reads or changes private content. Endpoints encrypt and verify the content. | The LAN and routed drills inspect relay logs, configuration, state, and queued files for synthetic plaintext markers. The two-Site drill exercises recipient rejection of a storage fault while healthy file transfers still pass. | Deliver known text and files to the intended endpoints. Check the exact deployed relay stores and logs for the synthetic markers, record what metadata each operator role can access, and verify recipient-side attachment integrity using a disposable fixture. |
+| `correspondent`. A different app key inherits the trust of an enrolled correspondent. Participants bind the current app key to witnessed enrollment. | The local probe rejects a different contact's verification code. The routed drill verifies an enrolled endpoint behind a router and a replacement device whose same-named profile requires fresh verification. | Run the witnessed verification above for both correspondents, including the client behind a separate router. Repeat with a fresh app key and record that the participant must verify it independently. |
+| `group-access`. An enrolled outsider or removed group member reads or sends new group content. Group authorization is enforced in the app. | An uninvited contact receives direct and permitted group traffic while the other group stays isolated. The routed drill checks removal while online and during a link outage, followed by restart and continued access for retained members. | Keep the removed test device online with working direct chat. Check that it cannot send to or receive fresh group traffic while the retained control still exchanges messages. Repeat after reconnect and restart. |
+| `egress`. A client or relay exports data outside approved destinations. Network policy restricts egress and routine telemetry stays aggregate. | The isolated egress guard counts synthetic IPv4 and IPv6 controls and observes actual delivery, relay interruption, and recovery. | Verify DNS, push, and alternate-interface behavior on the actual device roster, including during loss of a relay. Inspect both the emitted fields and their destinations. |
+| `restricted-access`. An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | These checks depend on the deployed roles, stores, and backup settings. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
 
 [Local, restart, egress, and two-Site drills](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
 · [Routed Nebula drill](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
@@ -222,6 +227,45 @@ observed deletion. For each test, record the deployed settings, inspection
 time, outcome, and restricted evidence reference. Keep any authorized local
 captures under the same access and deletion limits. The shared result carries
 synthetic labels, field categories, outcomes, and opaque evidence references.
+
+### Prepare the private privacy worksheet
+
+Generate the worksheet after both Sites approve the run.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py privacy-worksheet \
+    --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+    --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+    --issuance-roster "$private_credential_roster" \
+    --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+    > "$private_privacy_observations"
+)
+```
+
+For each Site, compare the running configuration with the private policy
+record and enter that record's verified digest in `observed_policy_sha256`.
+Leave it null if the configuration could not be observed. If settings differ,
+record the observed settings privately and use their record's digest. A
+difference keeps the review incomplete until operators resolve it.
+
+Record both `control` and `boundary` for each check. The control shows that
+the observer could see the expected successful behavior. The boundary checks
+the corresponding prohibited action or exposure from the table. Use
+`{"outcome":"pass","evidence":"ev-9001"}` or `"outcome":"failed"` with a
+restricted evidence reference. Leave the row missing if the observation could
+not be made.
+
+For each retained store, first verify a synthetic record exists. Inspect
+the store at or before the approved retention deadline. To record the
+inspection, set `outcome` to `observed` and provide `presence_evidence`,
+`inspection_evidence`, the record's `age_ms` at inspection and the boolean
+`deleted`. Leave the row missing if either observation could not be made.
+A record still present at inspection cannot establish deletion. The joint
+summary shows coverage and failures without policy digests, store labels
+or evidence references.
 
 ## Check foreground delivery coverage
 
@@ -459,8 +503,8 @@ removal and outage limits.
 
 ## Review both evidence sets
 
-Use the recorded Site approvals to check the measured outage, delivery and
-withdrawal together. The command verifies the candidate and both plans again
+Use the recorded Site approvals to check privacy, the measured outage,
+delivery and withdrawal together. The command verifies the candidate and both plans again
 and supplies the plan and run digests to the individual evidence checkers.
 
 ```sh
@@ -468,18 +512,18 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
-  --outage-results "$private_outage_observations" \
+  --privacy-results "$private_privacy_observations" --outage-results "$private_outage_observations" \
   --delivery-results "$private_observations" --withdrawal-results "$private_withdrawal_observations" \
   --issuance-roster "$private_credential_roster" --snapshot "$verified_signed_publication" \
   --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" \
   > pilot-evidence-summary.json
 ```
 
-The command returns 0 if all three checks pass, 1 for incomplete or failed
+The command returns 0 if all four checks pass, 1 for incomplete or failed
 observations, and 2 for invalid approvals or inputs. For valid inputs the
-summary contains the three aggregate reports. Use the individual checkers to
-diagnose invalid evidence. The correspondent, privacy, recovery and
-independent review criteria still require their own records.
+summary contains four aggregate reports. Use the worksheets and individual
+checkers to diagnose invalid evidence. Recovery and independent review still
+require their own records.
 
 ## Return to baseline and sign off
 

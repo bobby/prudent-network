@@ -41,6 +41,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "max_clock_uncertainty_ms": 100,
             },
             "site_time_sources": {"a": "synthetic-local-a", "b": "synthetic-local-b"},
+            "site_privacy": {
+                "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
+                "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
+            },
             "private_record": "synthetic-private-topology",
         }
         self.write_candidate()
@@ -233,8 +237,31 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "local_service_reachable": True, "clock_uncertainty_ms": 100,
             }
         self.write_outage()
+        worksheet = self.invoke("privacy-worksheet", *approved)
+        self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
+        self.privacy = json.loads(worksheet.stdout)
+        self.assertEqual(self.privacy["approval_sha256"], approval)
+        self.privacy_file = self.directory / "privacy-observations.json"
+        expected = {"relay-content", "correspondent", "group-access", "egress", "restricted-access"}
+        for site, row in self.privacy["sites"].items():
+            self.assertIsNone(row["observed_policy_sha256"])
+            self.assertEqual(set(row["checks"]), expected)
+            policy = self.candidate["site_privacy"][site]
+            row["observed_policy_sha256"] = policy["policy_sha256"]
+            for check in row["checks"].values():
+                self.assertEqual(check, {name: {"outcome": "missing", "evidence": None}
+                                         for name in ("control", "boundary")})
+                check.update(control={"outcome": "pass", "evidence": "ev-9901"},
+                             boundary={"outcome": "pass", "evidence": "ev-9902"})
+            for store, limit in policy["retention_ms"].items():
+                self.assertEqual(row["retention"][store], {"outcome": "missing", "evidence": None})
+                row["retention"][store] = {
+                    "outcome": "observed", "presence_evidence": "ev-9903",
+                    "inspection_evidence": "ev-9904", "age_ms": limit, "deleted": True,
+                }
+        self.write_privacy()
         options = (
-            *approved, "--outage-results", self.outage_file,
+            *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
             "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
             "--snapshot", withdrawal.snapshot,
             "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
@@ -245,6 +272,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def write_outage(self):
         self.outage_file.write_text(json.dumps(self.outage))
 
+    def write_privacy(self):
+        self.privacy_file.write_text(json.dumps(self.privacy))
+
     def test_review_checks_all_evidence_and_preserves_redaction(self):
         options, delivery, withdrawal = self.prepare_review()
         result = self.invoke("review", *options)
@@ -253,12 +283,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["review_checks_pass"])
         self.assertTrue(summary["outage"]["outage_checks_pass"])
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
+        self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
+        self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
         approval = self.prepare()["approval_sha256"]
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
-                        "ev-9800", "ev-9801", str(self.outage_file),
+                        "ev-9800", "ev-9801", str(self.outage_file), "ev-9901", "ev-9904",
+                        str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
@@ -338,6 +371,65 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                                "--site-b-approved-sha256", "98" * 32)
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
         self.assertEqual(rejected.stdout, "")
+
+    def test_candidate_requires_privacy_policy_and_store_limits_for_both_sites(self):
+        del self.candidate["site_privacy"]["b"]
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Site privacy policies", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.candidate["site_privacy"]["b"] = {"policy_sha256": "87" * 32, "retention_ms": {}}
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("store retention limits", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_review_rejects_privacy_drift_and_missing_positive_control(self):
+        options, _, _ = self.prepare_review()
+        self.privacy["sites"]["b"]["observed_policy_sha256"] = "99" * 32
+        self.privacy["sites"]["a"]["checks"]["group-access"]["control"] = {
+            "outcome": "missing", "evidence": None,
+        }
+        result = self.review_privacy(options)
+        self.assertEqual(result["policies"]["changed"], 1)
+        self.assertEqual(result["checks"]["missing"], 1)
+
+    def test_review_rejects_deletion_past_approved_limits_and_retained_record(self):
+        options, _, _ = self.prepare_review()
+        self.privacy["sites"]["a"]["retention"]["store-01"]["age_ms"] += 1
+        self.privacy["sites"]["b"]["retention"]["store-01"]["deleted"] = False
+        result = self.review_privacy(options)
+        self.assertEqual(result["retention"]["past-limit"], 1)
+        self.assertEqual(result["retention"]["still-present"], 1)
+
+    def review_privacy(self, options):
+        self.write_privacy()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["review_checks_pass"])
+        self.assertFalse(summary["privacy"]["privacy_checks_pass"])
+        self.assertTrue(summary["delivery"]["delivery_checks_pass"])
+        return summary["privacy"]
+
+    def test_review_rejects_privacy_observations_from_other_run_or_incomplete_store_list(self):
+        options, _, _ = self.prepare_review()
+        old = self.privacy["approval_sha256"]
+        self.privacy["approval_sha256"] = "99" * 32
+        self.write_privacy()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("privacy results do not refer", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.privacy["approval_sha256"] = old
+        self.privacy["sites"]["a"]["retention"].pop("store-01")
+        self.write_privacy()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("retention observations", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_review_rejects_mixed_approvals_and_mixed_run_observations(self):
         options, _, withdrawal = self.prepare_review()
