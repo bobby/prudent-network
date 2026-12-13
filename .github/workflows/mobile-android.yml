@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   package:
-    name: Build the Android ${{ matrix.app }} APK
+    name: Build the Android ${{ matrix.app }} APK (${{ matrix.abi }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -27,6 +27,11 @@ jobs:
           - app: runtime-test
             abi: x86_64
             target: x86_64-linux-android
+            apk: prudent-enrollment-runtime-test.apk
+            manifest_package: org.prudent.mobile.runtimetest
+          - app: runtime-test
+            abi: arm64-v8a
+            target: aarch64-linux-android
             apk: prudent-enrollment-runtime-test.apk
             manifest_package: org.prudent.mobile.runtimetest
           - app: witness-app
@@ -97,3 +102,11 @@ jobs:
           '
           unzip -p "$apk" "lib/$ABI/libprudent_mobile.so" >/dev/null
           unzip -p "$apk" "lib/$ABI/libjnidispatch.so" >/dev/null
+      - name: Preserve the signed runtime test APK
+        if: matrix.app == 'runtime-test'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prudent-enrollment-runtime-test-${{ matrix.abi }}
+          path: ${{ runner.temp }}/android-apk/prudent-enrollment-runtime-test.apk
+          if-no-files-found: error
+          retention-days: 7
