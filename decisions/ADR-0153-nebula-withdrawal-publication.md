@@ -25,8 +25,10 @@ signed publication and its approved digest as a minimum. It also checks any
 surviving publication so a recovery input cannot discard newer known denies.
 Recovery checks the restored issuance history, withdrawals, host-key
 retirements and signer time floor against the independently retained private
-inventory. It runs that check in the read transaction that produces the
-snapshot to be signed. Operators retain the private inventory outside the
+inventory. Verify the exact backup bytes against their separately approved
+digest and use a private copy of those bytes for the check. The candidate
+inventory is checked in the read transaction that produces the snapshot to
+be signed. Operators retain the private inventory outside the
 served publication directory and keep the approved recovery references
 separate from the restored storage.
 
