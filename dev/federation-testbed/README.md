@@ -650,6 +650,17 @@ and physical connectivity and power remain field checks.
 
 ### SimpleX over Nebula with signed withdrawal
 
+The signed drill also checks ordinary IPv6 unicast independently of SimpleX.
+Its v2 Nebula host certificates carry approved IPv4 and IPv6 overlay addresses.
+The underlay remains IPv4. Linux endpoints send TCP echo traffic and UDP
+datagrams to a literal IPv6 address at each receiver. Both overlapping
+certificates and a retained control must work before withdrawal. After each
+receiver applies the signed withdrawal, an established IPv6 TCP connection
+must stop carrying traffic, and both withdrawn certificates must lose fresh
+IPv6 TCP and UDP access. The lab repeats fresh denial after restart and
+requires the retained control to deliver on both transports at each checkpoint.
+Physical dual-stack client and site configuration still need field evidence.
+
 Use the same staged SimpleX assets and virtual environment for the live
 Nebula drill. This adds nftables in the isolated Linux relay namespace.
 The SMP and XFTP ports accept ingress only through Nebula and loopback.
