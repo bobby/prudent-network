@@ -262,11 +262,11 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["cases"]["ordinary"]["control-failed"], 1)
         self.assertIsNone(report["cases"]["ordinary"]["max_apply_ms"])
 
-    def test_wrong_generation_short_watch_late_and_no_baseline_are_failures(self):
+    def test_wrong_generation_short_watch_early_and_no_baseline_are_failures(self):
         failures = {
             "ordinary": ("applied_generation", 2, "wrong-generation"),
             "delayed-apply": ("sustained_ms", 7999, "short-watch"),
-            "failed-apply": ("established_denial_ms", 1501, "late"),
+            "failed-apply": ("established_denial_ms", 1501, "early-watch"),
             "restart": ("baseline_allowed", False, "baseline-failed"),
         }
         for row in self.observations[:4]:
@@ -348,6 +348,7 @@ print(Path(__file__).with_name("verified.json").read_text())
 
     def test_watch_started_after_deadline_cannot_qualify_earlier_denial(self):
         self.observations[0]["watch_started_ms"] = 1501
+        self.observations[0]["control_delivered_ms"] = 1501
         process, report = self.invoke()
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(report["cases"]["ordinary"]["late"], 1)

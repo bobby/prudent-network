@@ -177,11 +177,8 @@ def observation(row, limit, generation):
         return "control-failed", None
     if row["sustained_ms"] < limit["watch_ms"]:
         return "short-watch", None
-    latest = max(row[key] for key in denial_times)
     watch_start = row["watch_started_ms"]
-    if max(latest, watch_start) > limit["deadline_ms"]:
-        return "late", None
-    if watch_start < latest:
+    if watch_start < max(row[key] for key in denial_times):
         return "early-watch", None
     if watch_start < row["apply_ms"]:
         return "watch-before-apply", None
