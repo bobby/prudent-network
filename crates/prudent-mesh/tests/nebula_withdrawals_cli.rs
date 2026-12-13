@@ -141,6 +141,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
                 .as_u64()
                 .unwrap()
     );
+    let expiry = report["expiry_with_publisher_offline"].as_object().unwrap();
+    assert_eq!(expiry.len(), 2);
+    for name in ["1", "5"] {
+        assert_eq!(expiry[name]["established_after_expiry"], "denied");
+        assert_eq!(expiry[name]["new_access_after_restart"], "denied");
+        assert_eq!(expiry[name]["unexpired_control"], "allowed");
+    }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
         assert_eq!(simplex["previously_verified_contact"], true);

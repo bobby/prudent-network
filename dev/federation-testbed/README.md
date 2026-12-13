@@ -403,6 +403,15 @@ overlapping certificates at both receivers. SimpleX contact state remains
 on the devices, so restore or re-enrolment policy must account for messages
 that a client has already queued.
 
+The signed receiver drill also uses a separate 20-second lab certificate.
+It verifies established traffic at both receivers before and after making the
+publisher unreachable. Once the certificate expires, the drill checks that
+those sessions lose traffic, that fresh connections still fail after receiver
+restart, and that an unexpired client still gets through. This measures
+Nebula's local certificate expiry behavior in the Linux lab. The pilot still
+needs to set its certificate lifetime and measure cutoff with the actual
+receivers and approved time policy.
+
 ### SimpleX over native Prudent Mesh
 
 The native comparison starts three stock `prudent-meshd` processes with real

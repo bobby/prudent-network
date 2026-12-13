@@ -481,10 +481,12 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         if signing_fixture is not None:
             publisher_node = network_node(stack, 6)
             ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
-            start(stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
-                                    "192.0.2.6", str(PUBLISHER_PORT), publication_dir,
-                                    server[0], server[1], ca),
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            publisher_process = start(
+                stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
+                                  "192.0.2.6", str(PUBLISHER_PORT), publication_dir,
+                                  server[0], server[1], ca),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
 
             def publisher_listening():
                 command = (sys.executable, "-c",
@@ -669,6 +671,55 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         }
         if simplex_outcome is not None:
             report["simplex"] = simplex_outcome
+        if signing_fixture is not None:
+            expiring_index = 7
+            nodes[expiring_index] = network_node(stack, expiring_index)
+            write_config(directory, expiring_index, node_indices, False)
+            expiry_cert = directory / f"node-{expiring_index}.crt"
+            run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
+                "-ca-key", directory / "renewal.key", "-name", "expiry-control",
+                "-duration", "20s", "-networks", f"10.252.0.{expiring_index}/24",
+                "-groups", "peers", "-out-crt", expiry_cert,
+                "-out-key", expiry_cert.with_suffix(".key"))
+            issued, = json.loads(run(certificate, "print", "-json", "-path", expiry_cert))
+            expires_at = datetime.fromisoformat(issued["details"]["notAfter"]).timestamp()
+            require(issued["fingerprint"] not in published["pki"]["blocklist"],
+                    "expiry control was already withdrawn")
+            expiring_daemon = launch_daemon(expiring_index, "expiry-control.log")
+            expiry_sessions = {}
+            for receiver in receiver_indices:
+                node = nodes[expiring_index]
+                eventually(lambda: echo_once(node, receiver), "short-lived client could not connect")
+                connection = open_client(stack, node, receiver)
+                require(read_line(connection) == "connected" and ping(connection) == "echo",
+                        f"short-lived client had no established traffic at receiver {receiver}")
+                expiry_sessions[receiver] = connection
+            stop(publisher_process)
+            require(not publisher_listening(), "publisher remained reachable during expiry check")
+            for receiver, connection in expiry_sessions.items():
+                require(ping(connection) == "echo",
+                        f"publisher loss interrupted valid traffic at receiver {receiver}")
+            remaining = expires_at - time.time()
+            require(remaining > 0, "short-lived client expired before measurements started")
+            time.sleep(remaining + 0.1)
+            expiry_outcomes = {}
+            for receiver, connection in expiry_sessions.items():
+                eventually(lambda: ping(connection) == "denied",
+                           f"expired certificate kept established traffic at receiver {receiver}",
+                           seconds=12)
+                require(expiring_daemon.poll() is None, "expiring client exited during the expiry test")
+                stop(daemons[receiver])
+                daemons[receiver] = launch_daemon(receiver, f"node-{receiver}-expiry-restart.log")
+                require(not echo_once(nodes[expiring_index], receiver),
+                        f"expired certificate reopened traffic at receiver {receiver}")
+                eventually(lambda: echo_once(nodes[4], receiver),
+                           f"unexpired client lost access at receiver {receiver}")
+                expiry_outcomes[receiver] = {
+                    "established_after_expiry": "denied",
+                    "new_access_after_restart": "denied",
+                    "unexpired_control": "allowed",
+                }
+            report["expiry_with_publisher_offline"] = expiry_outcomes
         print(json.dumps(report))
 
 
