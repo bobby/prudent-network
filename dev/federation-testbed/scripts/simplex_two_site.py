@@ -9,7 +9,7 @@ from simplex_lab import (
     check_disconnected, connect_contacts, exchange, has_message, open_chat, receive_transfer,
     offer_transfer, relay, require, transfer_file_id, verify_relay_storage, verify_transfer,
 )
-from simplex_link import impaired_link, link_counters, observe_impaired_link
+from simplex_link import impaired_link, link_counters, observe_impaired_link, prime_relay_path
 
 ISOLATION_OBSERVATION_SECONDS = 8
 RECOVERY_SECONDS = 90
@@ -107,10 +107,16 @@ def verify_attachment_integrity(directory, relay_directory, sender, receiver, pe
 
 
 def verify_impaired_delivery(directory, first_relay, second_relay, alice, carol):
+    directions = (
+        ("a_to_b", first_relay, second_relay, "192.0.2.24"),
+        ("b_to_a", second_relay, first_relay, "192.0.2.21"),
+    )
+    for _, source, _, target in directions:
+        prime_relay_path(source, target)
     with impaired_link():
         controls = {
-            "a_to_b": observe_impaired_link(first_relay, second_relay, "192.0.2.24"),
-            "b_to_a": observe_impaired_link(second_relay, first_relay, "192.0.2.21"),
+            label: observe_impaired_link(source, receiver, target)
+            for label, source, receiver, target in directions
         }
         before = link_counters()
         require(all(drops > 0 for _, drops in before), "the impairment queues did not record packet drops")
