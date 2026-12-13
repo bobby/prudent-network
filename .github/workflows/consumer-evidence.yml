@@ -66,24 +66,24 @@ jobs:
           "$RUNNER_TEMP/consumer-evidence-python/bin/python" -m pip install \
             'PyYAML==6.0.3' 'websocket-client==1.9.0'
       - name: Stage the pinned consumer releases
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          download_release() {
+            local repo="$1" version="$2" asset="$3" directory="$4"
+            curl --fail --silent --show-error --location --retry 4 --retry-all-errors --max-time 120 \
+              --output "$directory/$asset" "https://github.com/$repo/releases/download/$version/$asset"
+          }
           nebula_dir="$RUNNER_TEMP/nebula-v1.12.0"
           simplex_dir="$RUNNER_TEMP/simplex-pilot-assets"
           mkdir -p "$nebula_dir" "$simplex_dir"
-          gh release download v1.12.0 --repo slackhq/nebula \
-            --pattern nebula-linux-amd64.tar.gz --dir "$nebula_dir"
+          download_release slackhq/nebula v1.12.0 nebula-linux-amd64.tar.gz "$nebula_dir"
           (
             cd "$nebula_dir"
             echo '44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  nebula-linux-amd64.tar.gz' | sha256sum --check --strict
             tar -xzf nebula-linux-amd64.tar.gz nebula nebula-cert
           )
-          gh release download v7.1.7 --repo simplex-chat/simplex-chat \
-            --pattern simplex-chat-ubuntu-24_04-x86_64 --dir "$simplex_dir"
-          gh release download v6.5.0 --repo simplex-chat/simplexmq \
-            --pattern smp-server-ubuntu-24_04-x86-64 \
-            --pattern xftp-server-ubuntu-24_04-x86-64 --dir "$simplex_dir"
+          download_release simplex-chat/simplex-chat v7.1.7 simplex-chat-ubuntu-24_04-x86_64 "$simplex_dir"
+          download_release simplex-chat/simplexmq v6.5.0 smp-server-ubuntu-24_04-x86-64 "$simplex_dir"
+          download_release simplex-chat/simplexmq v6.5.0 xftp-server-ubuntu-24_04-x86-64 "$simplex_dir"
           chmod u+x "$simplex_dir/"*-ubuntu-24_04-x86*
       - name: Run the signed issuance and withdrawal drill
         run: |
