@@ -44,6 +44,29 @@ cargo rustc --locked -p prudent-mobile --lib --crate-type staticlib --target aar
 
 [UniFFI generation guide](https://mozilla.github.io/uniffi-rs/0.31/tutorial/foreign_language_bindings.html)
 
-The app still owns platform key custody, approved HTTPS configuration, and
-verification of the credential response before handoff. Track app packaging and
-physical enrollment in [#263](https://github.com/bobby/prudent-network/issues/263).
+## Open and create the device identity
+
+Include the platform storage helper beside the generated sources in the app
+target. Call `open()` for an already enrolled phone. Call `create()` only as
+an explicit witnessed first enrollment. A missing, corrupt, or incomplete
+identity leaves the phone unenrolled until the operator verifies a replacement.
+
+- [Android](platform/android/EnrollmentIdentityStore.kt) uses an Android
+  Keystore AES-GCM key to wrap the seed. The ciphertext is stored in the app's
+  credential-protected, backup-excluded directory. The helper uses API 26 or
+  later and serializes access across instances and processes.
+  [Android app storage](https://developer.android.com/reference/android/content/Context#getNoBackupFilesDir())
+- [iOS](platform/ios/EnrollmentIdentityStore.swift) uses the app's private
+  Keychain. The item is available while unlocked, and its accessibility class
+  prevents migration to another device.
+  [Apple Keychain accessibility](https://developer.apple.com/documentation/security/ksecattraccessiblewhenunlockedthisdeviceonly)
+
+On each physical platform, start with a fresh test identity. Verify that
+`open()` reports missing state, `create()` establishes a signer, and a second
+`create()` preserves it. Restart the app, reopen, and compare the full
+thumbprint and public keys. Repeat the locked-device and lost-storage cases,
+then verify enrollment and Nebula certificate installation using the
+[phone qualification procedure](../../docs/pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
+
+Application packaging, the enrollment UI, and physical verification remain
+under [#263](https://github.com/bobby/prudent-network/issues/263).
