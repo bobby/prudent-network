@@ -44,7 +44,7 @@ mkdir -- "$2"
 out=$(cd -- "$2" && pwd)
 app="$out/PrudentEnrollment.app"
 mkdir -p "$app" "$out/generated"
-python3 "$source_dir/../pack-profile.py" "$PRUDENT_IOS_DEPLOYMENT" "$profile" "$app"
+python3 "$source_dir/../pack_profile.py" "$PRUDENT_IOS_DEPLOYMENT" "$profile" "$app"
 python3 - "$app/Info.plist" "$PRUDENT_IOS_BUNDLE_ID" "$minimum_ios" "$platform" <<'PY'
 import plistlib
 import sys
