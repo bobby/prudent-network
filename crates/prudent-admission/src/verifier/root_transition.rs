@@ -17,6 +17,7 @@ use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, ST
 
 pub const MAX_RECOVERY_APPROVERS: usize = 16;
 
+#[derive(Clone)]
 pub struct SiteRootRecoveryPolicy {
     threshold: usize,
     approvers: Vec<KeySetBytes>,
@@ -65,6 +66,7 @@ impl SiteRootRecoveryPolicy {
 }
 
 /// State already authenticated and retained by the relying Site.
+#[derive(Clone)]
 pub struct SiteRootTransitionState {
     pub issuer: DidUri,
     pub scope: [u8; 32],
@@ -121,6 +123,10 @@ pub struct VerifiedSiteRootTransition {
     claim: SiteRootTransition,
     event_id: [u8; 32],
     validity: DecisionValidity,
+    #[cfg(feature = "durable-status")]
+    predecessor_root: KeySetBytes,
+    #[cfg(feature = "durable-status")]
+    log: LogId,
 }
 
 impl VerifiedSiteRootTransition {
@@ -130,6 +136,11 @@ impl VerifiedSiteRootTransition {
 
     pub fn event_id(&self) -> [u8; 32] {
         self.event_id
+    }
+
+    #[cfg(feature = "durable-status")]
+    pub(super) fn matches_predecessor(&self, root: &KeySetBytes, log: LogId) -> bool {
+        self.predecessor_root == *root && self.log == log
     }
 
     pub fn check_fresh(&self) -> Result<u64, DecisionTimeError> {
@@ -221,6 +232,10 @@ pub fn verify_site_root_transition(
         claim,
         event_id,
         validity,
+        #[cfg(feature = "durable-status")]
+        predecessor_root: state.root.clone(),
+        #[cfg(feature = "durable-status")]
+        log: state.log,
     })
 }
 

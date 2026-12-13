@@ -71,6 +71,8 @@ pub mod engine;
 pub mod error;
 pub mod federation;
 pub mod known_status;
+#[cfg(feature = "durable-status")]
+pub mod root_lineage;
 pub mod root_transition;
 pub mod status;
 pub mod status_history;
