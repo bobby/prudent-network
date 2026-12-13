@@ -245,8 +245,12 @@ and status authority changes in the field acceptance record.
 ## Restore or roll back
 
 Stop the issuing workflow and publication timer while evaluating a candidate
-restore. Preserve the existing signed publication, each receiver's deny
-state, and all current device and relay identity files. Keep the independent
+restore. When restoring Prudent Mesh authority state for the lab comparison,
+follow the [status history comparison](status-history.md#check-status-history-during-supervised-recovery)
+and [checkpoint history comparison](status-history.md#verify-a-checkpoint-history-restore)
+using the separately retained values. Preserve the existing signed
+publication, each receiver's deny state, and all current device and relay
+identity files. Keep the independent
 receiver state outside the receiver configuration restore. Before bringing
 Nebula up, its startup check must rebuild the managed fragment from that
 current state. Record the retained generation and retest a withdrawn

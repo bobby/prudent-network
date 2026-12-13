@@ -564,6 +564,40 @@ mod tests {
     }
 
     #[test]
+    fn durable_fingerprint_matches_go_history_witness() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint.sqlite");
+        let (signer, pin) = signer(0x71);
+        let a = hash_leaf(b"a");
+        let b = hash_leaf(b"b");
+        let c = hash_leaf(b"c");
+        let ab = hash_children(&a, &b);
+        let abc = hash_children(&ab, &c);
+        CheckpointHistory::initialize(&path, &pin, &note(&signer, 1, &a), NOW).unwrap();
+        let store = CheckpointHistory::open_existing(&path, pin).unwrap();
+        store
+            .observe(
+                &note(&signer, 2, &ab),
+                &[*b.as_bytes()],
+                FixedClock::new((NOW + 1) * 1000).decision(),
+            )
+            .unwrap();
+        store
+            .observe(
+                &note(&signer, 3, &abc),
+                &[*c.as_bytes()],
+                FixedClock::new((NOW + 2) * 1000).decision(),
+            )
+            .unwrap();
+        let expected =
+            include_str!("../../../../spec/vectors/checkpoint/history-fingerprint.sha256");
+        assert_eq!(
+            crate::agents::common::hex_lower(&store.durable_fingerprint().unwrap()),
+            expected.trim()
+        );
+    }
+
+    #[test]
     fn committed_growth_survives_an_abrupt_process_exit() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("checkpoint.sqlite");

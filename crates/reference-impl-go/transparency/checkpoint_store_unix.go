@@ -5,6 +5,8 @@ package transparency
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 
@@ -20,9 +22,10 @@ const (
 )
 
 var (
-	ErrCheckpointStore      = protectedfile.ErrProtection
-	ErrCheckpointContinuity = errors.New("checkpoint differs from the independently retained floor")
-	ErrCheckpointReceipt    = errors.New("receipt checkpoint is absent from the authenticated lineage")
+	ErrCheckpointStore       = protectedfile.ErrProtection
+	ErrCheckpointContinuity  = errors.New("checkpoint differs from the independently retained floor")
+	ErrCheckpointFingerprint = errors.New("checkpoint history differs from the independently retained fingerprint")
+	ErrCheckpointReceipt     = errors.New("receipt checkpoint is absent from the authenticated lineage")
 )
 
 // CheckpointStore retains the current signed head in a protected directory.
@@ -89,6 +92,53 @@ func (s *CheckpointStore) Current(expected CheckpointFloor) (TrustedCheckpoint, 
 		return err
 	})
 	return head, err
+}
+
+// DurableFingerprint returns the ADR-0165 digest of the authenticated head
+// and every retained consistency link. A caller must retain the result
+// outside the checkpoint backup to verify that backup after restoration.
+func (s *CheckpointStore) DurableFingerprint(expected CheckpointFloor) ([32]byte, error) {
+	var digest [32]byte
+	err := s.file.WithLock(false, func(file *protectedfile.Record) error {
+		state, head, err := s.readState(file, expected)
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		hash.Write([]byte("prudent-checkpoint-history-fingerprint-v1\x00"))
+		hash.Write(head.floor.LogID[:])
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], head.floor.ObservedAtSeconds)
+		hash.Write(size[:])
+		var length [4]byte
+		binary.BigEndian.PutUint32(length[:], uint32(len(state.Note)))
+		hash.Write(length[:])
+		hash.Write(state.Note)
+		for _, edge := range state.Ancestors {
+			binary.BigEndian.PutUint64(size[:], edge.Reference.TreeSize)
+			hash.Write(size[:])
+			hash.Write(edge.Reference.RootHash[:])
+			binary.BigEndian.PutUint32(length[:], uint32(len(edge.Proof)))
+			hash.Write(length[:])
+			hash.Write(edge.Proof)
+		}
+		digest = [32]byte(hash.Sum(nil))
+		return nil
+	})
+	return digest, err
+}
+
+// VerifyRecovery checks the restored store against the independently held
+// floor and digest. Call it with writes quiesced before returning to service.
+func (s *CheckpointStore) VerifyRecovery(expected CheckpointFloor, expectedFingerprint [32]byte) error {
+	fingerprint, err := s.DurableFingerprint(expected)
+	if err != nil {
+		return err
+	}
+	if fingerprint != expectedFingerprint {
+		return ErrCheckpointFingerprint
+	}
+	return nil
 }
 
 // Receipt resolves a reference from the authenticated head or its retained
