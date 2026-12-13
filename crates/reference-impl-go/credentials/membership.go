@@ -99,7 +99,7 @@ func VerifyMembership(wire []byte, deltas [][]byte, policy MembershipPolicy, now
 	}
 	slices.Sort(scopes)
 	binding := memberProofBinding{
-		memberID: claim.ID, digest: memberCredentialDigest(logged.wire), key: claim.Keys.Ed25519,
+		memberID: claim.ID, digest: memberCredentialDigest(logged.wire), thumbprint: claim.Thumbprint, key: claim.Keys.Ed25519,
 		from: nowMS, until: decision.deadline,
 	}
 	return VerifiedMembership{Member: *claim, Scopes: scopes, ValidUntilMS: decision.deadline, reaffirmation: binding}, nil

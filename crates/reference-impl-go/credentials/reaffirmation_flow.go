@@ -260,9 +260,9 @@ func SignReaffirmationProof(challengeWire, memberWire []byte, expectedSite strin
 }
 
 type memberProofBinding struct {
-	memberID    [16]byte
-	digest, key [32]byte
-	from, until uint64
+	memberID                [16]byte
+	digest, thumbprint, key [32]byte
+	from, until             uint64
 }
 
 // VerifyReaffirmationProof authenticates a response against the signed
