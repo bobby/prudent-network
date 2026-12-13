@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from nebula_withdrawal_io import (
-    ApplyError, RECEIVER_LABEL, fields, inventory_digest, load, verified_snapshot,
+    ApplyError, RECEIVER_LABEL, fields, inventory_digest, load, validate_collection_id, verified_snapshot,
 )
 
 MAX_RECEIVERS = 256
@@ -16,7 +16,7 @@ MAX_RECEIPT_BYTES = 4096
 RECEIPT_FIELDS = {
     "target_generation", "last_acknowledged_generation", "reload_pending",
     "withdrawn_subjects_without_records", "inventory_sha256",
-    "publisher_deployment_sha256", "receiver",
+    "publisher_deployment_sha256", "receiver", "collection_id",
 }
 
 
@@ -38,7 +38,7 @@ def receiver_paths(expected, receipt_args):
     return assigned
 
 
-def evaluate_receipt(label, path, target, digest, binding):
+def evaluate_receipt(label, path, target, digest, binding, collection_id):
     if path is None:
         return "missing"
     try:
@@ -56,6 +56,8 @@ def evaluate_receipt(label, path, target, digest, binding):
         return "invalid"
     if receipt["receiver"] != label:
         return "wrong_receiver"
+    if receipt["collection_id"] != collection_id:
+        return "wrong_collection"
     if receipt["publisher_deployment_sha256"] != binding:
         return "wrong_publisher_or_deployment"
     if target_generation != target["generation"] or receipt["inventory_sha256"] != digest:
@@ -72,16 +74,18 @@ def main():
     for name in ("snapshot", "publisher", "prudent-meshd"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--deployment", required=True)
+    parser.add_argument("--collection-id", required=True)
     parser.add_argument("--expect-receiver", action="append", required=True, metavar="LABEL")
     parser.add_argument("--receipt", action="append", default=[], metavar="LABEL=FILE")
     args = parser.parse_args()
 
+    validate_collection_id(args.collection_id)
     expected = sorted(args.expect_receiver)
     paths = receiver_paths(expected, args.receipt)
     target, binding = verified_snapshot(args.prudent_meshd, args.snapshot, args.deployment, args.publisher)
     digest = inventory_digest(target)
     outcomes = {
-        label: evaluate_receipt(label, paths.get(label), target, digest, binding)
+        label: evaluate_receipt(label, paths.get(label), target, digest, binding, args.collection_id)
         for label in expected
     }
     missing_records = target["withdrawn_subjects_without_records"]

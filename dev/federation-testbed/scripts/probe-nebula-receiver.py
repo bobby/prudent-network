@@ -11,6 +11,7 @@ from itertools import count
 import os
 from pathlib import Path
 from typing import NamedTuple
+from secrets import token_hex
 import selectors
 import shutil
 import sqlite3
@@ -657,18 +658,28 @@ def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
     }
 
 
-def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, collected):
+def collect_fleet_receipts(applier_for, directory, receivers, collection_id):
+    receipts = {}
+    for receiver in receivers:
+        label = f"receiver-{receiver}"
+        receipt = directory / f"{label}-{collection_id}.json"
+        receipt.write_text(run(*applier_for(receiver), "status", "--receipt", label,
+                               "--collection-id", collection_id), encoding="utf-8")
+        receipts[label] = receipt
+    return receipts
+
+
+def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, collected, *, saved_receipts=None):
     prudent_meshd, _, publisher = signing_fixture
+    collection_id = token_hex(32)
     command = (sys.executable, CHECK_ACKNOWLEDGEMENTS, "--snapshot", snapshot,
                "--prudent-meshd", prudent_meshd, "--publisher", publisher,
-               "--deployment", DEPLOYMENT)
+               "--deployment", DEPLOYMENT, "--collection-id", collection_id)
     for receiver in expected:
         command += ("--expect-receiver", f"receiver-{receiver}")
-    for receiver in collected:
-        label = f"receiver-{receiver}"
-        receipt = directory / f"{label}-acknowledgement.json"
-        receipt.write_text(run(*applier_for(receiver), "status", "--receipt", label),
-                           encoding="utf-8")
+    current_receipts = collect_fleet_receipts(applier_for, directory, collected, collection_id)
+    receipts = (saved_receipts or {}) | current_receipts
+    for label, receipt in receipts.items():
         command += ("--receipt", f"{label}={receipt}")
     process = subprocess.run(command, capture_output=True, text=True, timeout=12)
     result = json.loads(process.stdout)
@@ -1262,6 +1273,11 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         (receiver_dir / "90-prudent-withdrawals.yaml").unlink()
         repaired = json.loads(run(*apply(target)))
         require(repaired == applied, "retry did not reconstruct the missing managed fragment")
+        if signing_fixture is not None:
+            saved_receipts = collect_fleet_receipts(applier_for, directory, (1,), token_hex(32))
+            saved = json.loads(saved_receipts["receiver-1"].read_text())
+            require(saved["last_acknowledged_generation"] == 3 and not saved["reload_pending"],
+                    "pre-restart receipt did not independently acknowledge the current generation")
         # Discard tunnel state on both sides while retaining the exact certificates
         # and the applied receiver configuration. The next TCP probes require new
         # handshakes rather than depending on the old tunnel's teardown.
@@ -1276,6 +1292,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 require(restored["target_generation"] == 3 and restored["reload_pending"],
                         "status missed the older restored withdrawal fragment")
             daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
+        if signing_fixture is not None:
+            pending_fleet = check_fleet(
+                applier_for, directory, signing_fixture, current, receiver_indices, (PARTITIONED_RECEIVER,),
+                saved_receipts=saved_receipts,
+            )
+            require(not pending_fleet["complete"] and pending_fleet["receivers"] ==
+                    {"receiver-1": "wrong_collection", f"receiver-{PARTITIONED_RECEIVER}": "reload_unconfirmed"},
+                    "fleet gate accepted reused or pending receipts after restart")
         require(set(receiver_outcomes) == set(receiver_indices), "receiver coverage incomplete")
         for receiver in receiver_indices:
             if receiver in continuity:
@@ -1379,6 +1403,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             report["fleet_acknowledgements"] = {
                 "partitioned_receiver": partial["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
                 "missing_receiver": missing["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
+                "pending_after_restart": pending_fleet["receivers"],
                 "after_restart": fleet,
             }
         if signing_fixture is not None:

@@ -140,9 +140,10 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals status
 ```
 
-Collect one receipt from each expected receiver and compare the set against
-the signed publication. Keep the roster fixed through the drill, including
-receivers that are unavailable.
+Generate a fresh collection ID and use it when requesting one receipt from
+each expected receiver. Compare the set against the signed publication.
+Start a new collection after a restart or restore. Keep the roster fixed
+through the drill, including receivers that are unavailable.
 [Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
 
 Record one timed traffic result per expected receiver. Exercise both a fresh connection

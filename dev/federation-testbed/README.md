@@ -359,30 +359,34 @@ check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · 
 ## Check a complete set of Nebula receiver acknowledgements
 
 Assign each expected receiver a short synthetic label before the drill.
-Collect its receipt through an authenticated operator channel or directly
-at its local console. Keep the receipt files in the restricted operator
-record.
+Generate one new random collection ID at the start of each fleet check,
+including after any restart or restore. Use that same ID on every receiver
+through an authenticated operator channel or at the local console. Run the
+receiver command once on each receiver with its assigned label. Keep the
+receipt files in the restricted operator record.
 
 ```sh
+collection_id=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
 sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
-  status --receipt site-a > site-a.json
+  status --receipt site-a --collection-id "$collection_id" > site-a.json
 
 python3 -B ./scripts/nebula-check-acknowledgements.py \
   --snapshot "$approved_snapshot" --deployment "$deployment_id" \
   --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" \
+  --collection-id "$collection_id" \
   --expect-receiver site-a --expect-receiver site-b \
   --receipt site-a=site-a.json --receipt site-b=site-b.json
 ```
 
 The collector verifies the signed publication against the pinned deployment
 and compares each receipt to its exact inventory and publisher binding. It
-exits unsuccessfully if an expected receipt is missing, pending, bound to a
-different publication or receiver, or incomplete. Receipts describe the
-retained target and reload acknowledgement and include no certificate
-fingerprints or connection logs. Their origin depends on authenticated
-operator collection. Field operators measure actual denial and unaffected
-traffic separately.
+exits unsuccessfully for a missing, pending, mismatched, or incomplete
+receipt. A receipt from an earlier collection fails even when the inventory
+is unchanged. Receipts describe the retained target and reload
+acknowledgement. Keep using an authenticated operator channel to verify
+their origin and measure actual denial and unaffected traffic separately.
 [Receiver runbook](../../docs/pilot-operator-runbook.md)
 
 ## Run an observation smoke

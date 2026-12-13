@@ -225,6 +225,9 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     let fleet = &report["fleet_acknowledgements"];
     assert_eq!(fleet["partitioned_receiver"], "different_inventory");
     assert_eq!(fleet["missing_receiver"], "missing");
+    let pending = &fleet["pending_after_restart"];
+    assert_eq!(pending["receiver-1"], "wrong_collection");
+    assert_eq!(pending["receiver-5"], "reload_unconfirmed");
     let restarted = &fleet["after_restart"];
     assert_eq!(restarted["generation"], 3);
     assert_eq!(restarted["complete"], true);
