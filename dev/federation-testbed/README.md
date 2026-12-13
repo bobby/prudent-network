@@ -143,6 +143,30 @@ effective denial and retained access with the replacement, and retain the
 new inventory backup separately. Use full member withdrawal for a lost
 or untrusted membership device.
 
+### Export a pilot credential roster
+
+Before the withdrawal exercise, back up the issuance inventory after recording
+the test device's initial certificate and renewals. Retain the backup digest
+separately. Export that device's still-valid certificate fingerprints from
+the exact backup. Use the planned baseline time minus the approved clock
+uncertainty for the earliest baseline time, in Unix milliseconds.
+
+```sh
+(
+  umask 077
+  python3 "$inventory" --inventory "$pre_withdrawal_backup" --deployment "$deployment_id" \
+    pilot-credentials --reference-sha256 "$approved_backup_sha256" \
+    --subject "$withdrawn_device_thumbprint" --earliest-baseline-ms "$earliest_baseline_ms" \
+    > "$private_credential_roster"
+)
+```
+
+Keep the SQLite backup with the issuer and share only the selected device's
+roster through the restricted evidence channel. Record its exact SHA-256 in
+the field plan approval. Include every fingerprint in the roster when planning
+the traffic observations. The export checks the backup digest and deployment
+and rejects a backup that already records withdrawal for this device.
+
 ### Rehearse an issuance inventory restore
 
 Create a consistent SQLite backup in a private directory and retain a recent

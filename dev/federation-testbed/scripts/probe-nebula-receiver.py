@@ -1128,8 +1128,24 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         prudent_meshd, keys_dir, publisher = signing_fixture
         current = publication_dir / "withdrawals.cose"
         archived = directory / "old-issuance.sqlite"
-        require(json.loads(run(*inventory, "backup", "--out", archived))["generation"] == 2,
+        archived_snapshot = json.loads(run(*inventory, "backup", "--out", archived))
+        require(archived_snapshot["generation"] == 2,
                 "pre-withdrawal backup lost the recorded certificate generation")
+        credentials = (*inventory_at(archived), "pilot-credentials", "--subject", removed_subject)
+        cutoff = round(time.time() * 1000)
+        reference_digest = archived_snapshot["sha256"]
+        require(json.loads(run(*credentials, "--reference-sha256", reference_digest,
+                               "--earliest-baseline-ms", str(cutoff))) == {
+                    "version": 1, "deployment": DEPLOYMENT, "subject": removed_subject,
+                    "earliest_baseline_ms": cutoff, "inventory_sha256": reference_digest,
+                    "generation": 2, "fingerprints": sorted(fingerprints),
+                }, "pilot roster did not include both recorded certificates")
+        require(json.loads(run(*credentials, "--reference-sha256", reference_digest,
+                               "--earliest-baseline-ms", str(2**63 - 1)))["fingerprints"] == [],
+                "pilot roster included an expired certificate")
+        require_rejected("reference inventory differs from the independently approved digest",
+                         *credentials, "--reference-sha256", "00" * 32, "--earliest-baseline-ms", str(cutoff),
+                         empty_stdout=True)
         previous = json.loads(run(*inventory, "snapshot"))
         publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
                    "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
