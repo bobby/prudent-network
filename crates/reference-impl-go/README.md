@@ -35,9 +35,18 @@ against the previous accepted observation, rejecting an earlier observation
 or publication time, a generation rollback or conflict, a size change,
 unfreezing, and cleared revocation bits. The Go encoder independently signs
 and reproduces all three positive Rust envelopes using the locked gzip
-representations. The calling verifier owns durable retention and must supply
-the latest accepted observation. Full Go membership and federation
-authorization remain open under #74.
+representations. Full Go membership and federation authorization remain open
+under #74.
+
+The Linux and Darwin status history store atomically commits authenticated
+status observations in an operator-owned directory. The Go snapshot uses the
+same canonical local record bodies as Rust, with a whole-file digest and clock
+floor held independently by the operator. Reopening verifies the retained
+signatures and accounting using the configured issuer pins. A known revocation
+still applies after its status publication expires. A clear bit supplies only
+a ceiling at the original signed expiry. Each operation checks the whole
+snapshot digest. The local store is bounded to 1,024 buckets, 16 MiB of inflated
+status data, and a 64 MiB snapshot.
 
 ADR-0128 implements the bounded deterministic Member VC claim codec,
 the four-key thumbprint and claim verification with caller-pinned issuer

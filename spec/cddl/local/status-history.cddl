@@ -16,3 +16,13 @@ status_history_observation = {
   "observed_at": uint .size 8,
   "envelope": bstr .size (0..98304)
 }
+
+; Go's local snapshot holds the same canonical record bodies as Rust's SQL
+; rows. Entries are sorted by the encoded identity bytes, with no duplicates.
+status_history_go_snapshot = [
+    bstr .cbor status_history_metadata,
+    [*1024 [
+        bstr .cbor status_history_key,
+        bstr .cbor status_history_observation
+    ]]
+]
