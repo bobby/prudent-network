@@ -5,7 +5,7 @@ import argparse
 from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
-from hashlib import sha256
+from hashlib import sha256, shake_256
 import json
 from itertools import count
 import os
@@ -513,7 +513,26 @@ def check_routed_member_outage(router, alice, bob, carol):
             "the routed member's correspondent key changed after heal")
 
 
-def check_simplex_withdrawal(simplex, phase):
+def prepare_withdrawal_attachments(simplex, directory):
+    queued = directory / "queued-files"
+    offers = {}
+    for phase in ("after-withdrawal", "after-restart"):
+        before = set(queued.rglob("*"))
+        source = directory / f"synthetic-pending-{phase}.bin"
+        payload = shake_256(phase.encode("ascii")).digest(131072)
+        source.write_bytes(payload)
+        offers[phase] = simplex_lab.offer_transfer(simplex.alice, simplex.bob, "Bob", source)
+
+        def uploaded():
+            return sum(path.stat().st_size for path in queued.rglob("*")
+                       if path not in before and path.is_file()) >= len(payload)
+
+        eventually(uploaded, "new XFTP attachment was not stored before withdrawal")
+    require(len(set(offers.values())) == len(offers), "pending file IDs were reused")
+    return offers
+
+
+def check_simplex_withdrawal(simplex, phase, directory, pending_file):
     alice, bob, carol = simplex.alice, simplex.bob, simplex.carol
     message = f"synthetic-withdrawn-device-{phase}"
     result = bob.command(f"@Alice {message}")
@@ -525,6 +544,22 @@ def check_simplex_withdrawal(simplex, phase):
         "newChatItems", lambda event: simplex_lab.has_message(event, message), seconds=8,
     )
     require(delivered is None, f"withdrawn member's SimpleX message arrived {phase}")
+
+    downloads = directory / phase
+    downloads.mkdir(mode=0o700)
+    destination = downloads / "withdrawn-device-download.bin"
+    accepted = bob.command(f"/fr {pending_file} {destination}")
+    require(accepted["type"] == "rcvFileAccepted", "withdrawn client did not attempt the queued XFTP download")
+    control_bytes, _ = simplex_lab.verify_transfer(downloads, alice, carol, "Carol")
+    require(bob.observe("rcvFileComplete", lambda _: True, seconds=8) is None,
+            f"withdrawn member completed a queued XFTP download {phase}")
+    if destination.exists():
+        require(destination.stat().st_size == 0, f"withdrawn member received attachment bytes {phase}")
+    return {
+        "queued_download_requested": True,
+        "withdrawn_device_file_delivery": "not_observed_for_8_seconds",
+        "retained_device_file_bytes_verified": control_bytes,
+    }
 
 
 def stage_command(applier, signing_fixture, snapshot, expected_digest):
@@ -888,6 +923,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             run(*namespace(partitioned_node, "ip", "link", "set", "publication", "down"))
             require(not publisher_listening(PARTITIONED_RECEIVER) and publisher_listening(),
                     "publisher partition did not isolate exactly the second receiver")
+        pending_attachments = None
+        if simplex is not None:
+            pending_attachments = prepare_withdrawal_attachments(simplex, directory / "simplex")
         decision_at = time.monotonic()
         if authority_fixture is None:
             marker.write_text(json.dumps({"name": removed_subject, "deployment": DEPLOYMENT, "revoked_at_ms": round(time.time() * 1000)}))
@@ -1060,7 +1098,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
         if simplex is not None:
-            check_simplex_withdrawal(simplex, "after-withdrawal")
+            withdrawn_file = check_simplex_withdrawal(
+                simplex, "after-withdrawal", directory / "simplex", pending_attachments["after-withdrawal"],
+            )
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited during the probe")
 
         events = [json.loads(line) for line in receiver_log.read_text().splitlines()]
@@ -1117,7 +1157,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "fleet gate did not confirm the current withdrawal on both receivers")
         simplex_outcome = None
         if simplex is not None:
-            check_simplex_withdrawal(simplex, "after-restart")
+            restarted_file = check_simplex_withdrawal(
+                simplex, "after-restart", directory / "simplex", pending_attachments["after-restart"],
+            )
             simplex_lab.check_disconnected(nodes.values())
             simplex_outcome = {
                 "previously_verified_contact": True,
@@ -1127,6 +1169,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 "withdrawn_sends": "accepted_locally_delivery_not_observed",
                 "retained_messages_after_withdrawal": "delivered_both_directions",
                 "retained_messages_after_restart": "delivered_both_directions",
+                "queued_xftp_after_withdrawal": withdrawn_file,
+                "queued_xftp_after_restart": restarted_file,
                 "observation_seconds_per_phase": 8,
                 "underlay_app_ports": "denied",
             }

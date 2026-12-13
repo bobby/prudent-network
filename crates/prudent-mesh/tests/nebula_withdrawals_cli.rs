@@ -278,6 +278,18 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             simplex["retained_messages_after_restart"],
             "delivered_both_directions"
         );
+        for phase in ["queued_xftp_after_withdrawal", "queued_xftp_after_restart"] {
+            let xftp = &simplex[phase];
+            assert_eq!(xftp["queued_download_requested"], true, "{phase}");
+            assert_eq!(
+                xftp["withdrawn_device_file_delivery"], "not_observed_for_8_seconds",
+                "{phase}"
+            );
+            assert_eq!(
+                xftp["retained_device_file_bytes_verified"], 131_072,
+                "{phase}"
+            );
+        }
         assert_eq!(simplex["observation_seconds_per_phase"], 8);
         assert_eq!(simplex["underlay_app_ports"], "denied");
         assert_eq!(
