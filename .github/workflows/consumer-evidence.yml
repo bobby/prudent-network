@@ -61,7 +61,7 @@ jobs:
       - name: Prepare receiver test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y apparmor iproute2 nftables python3-venv
+          sudo apt-get install -y apparmor iproute2 nftables procps python3-venv
           python3 -m venv "$RUNNER_TEMP/consumer-evidence-python"
           "$RUNNER_TEMP/consumer-evidence-python/bin/python" -m pip install \
             'PyYAML==6.0.3' 'websocket-client==1.9.0'

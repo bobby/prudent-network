@@ -161,6 +161,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
         assert_eq!(simplex["previously_verified_contact"], true);
+        assert_eq!(simplex["routed_member_verified_end_to_end"], true);
+        assert_eq!(
+            simplex["routed_member_pending_delivery_observed_during_cut"],
+            false
+        );
+        assert_eq!(simplex["routed_member_pending_delivered_after_heal"], true);
+        assert_eq!(simplex["routed_member_cut_observation_seconds"], 5);
         assert_eq!(simplex["pre_withdrawal_direct_text"], "delivered");
         assert_eq!(simplex["pre_withdrawal_xftp_bytes_verified"], 131_072);
         assert!(
