@@ -80,6 +80,30 @@ fn signed_inventory_is_released_only_for_the_configured_deployment() {
 }
 
 #[test]
+#[ignore = "requires Python 3 for the field evidence CLI"]
+fn pilot_withdrawal_evidence_checks_the_production_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let (keys, pin) = publisher(directory.path());
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dev/federation-testbed/tests/test_pilot_withdrawal.py");
+    let python = std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap_or_else(|| "python3".into());
+    let result = Command::new(python)
+        .arg("-B")
+        .arg(script)
+        .arg("PilotWithdrawalTests.test_production_snapshot")
+        .env("PRUDENT_FIELD_TEST_MESHD", DAEMON)
+        .env("PRUDENT_FIELD_TEST_PUBLISHER", pin)
+        .env("PRUDENT_FIELD_TEST_KEYS", keys)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 #[ignore = "requires the Prudent lab authority, Nebula v1.12.0, OpenSSL, PyYAML and Linux network namespaces"]
 fn signed_snapshot_drives_the_live_nebula_receiver() {
     let directory = tempfile::tempdir().unwrap();
