@@ -208,7 +208,7 @@ The withdrawal plan contains the following fields.
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
 | `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
 | `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
-| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
+| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline to begin the watch after acknowledgement and observed denial. Set the minimum length of the sustained-denial watch. |
 
 Record one result for every receiver, case, credential and path in the plan.
 Use literal overlay addresses for the probes so each records the intended
@@ -226,8 +226,9 @@ either an evidence reference or `null`.
 For `"outcome":"observed"`, include these additional fields.
 
 - Record `baseline_allowed` from the pre-withdrawal traffic check with that
-  certificate and `control_delivered` from the unaffected client's traffic
-  after denial. For TCP in live cases also observe the connection carrying
+  certificate. Record `control_delivered_ms` from the unaffected client's
+  successful probe on the same path during the watch, or `null` if there was
+  no successful probe. For TCP in live cases also observe the connection carrying
   traffic before withdrawal. Record `credential_valid_for_ms`, a conservative
   lower bound in milliseconds from the case's elapsed-time origin to the
   earliest the tested certificate could expire at the receiver. Use the
@@ -237,7 +238,7 @@ For `"outcome":"observed"`, include these additional fields.
   restricted record. The bound must extend beyond the end of the watch.
 - Record `applied_generation` and monotonic `apply_ms` at the receiver's
   acknowledgement or confirmed recovery of the already acknowledged
-  generation. The acknowledgement must be recorded by the end of the watch.
+  generation. Record that acknowledgement before starting the watch.
   Record `fresh_denial_ms` at the first observed sustained rejection of fresh
   access on that path. For TCP in `ordinary`, `delayed-apply` and
   `failed-apply`, also record `established_denial_ms` for the connection
@@ -249,9 +250,11 @@ For `"outcome":"observed"`, include these additional fields.
   Keep the complete decision-to-denial timeline in restricted evidence. Test
   fresh access against the running receiver after startup.
 - Record `watch_started_ms` from the same elapsed-time origin. Start the
-  watch after all required denial outcomes and record its measured duration
-  as `sustained_ms`. Exercise both the denied path and retained control
-  throughout that window.
+  watch by the approved deadline, after acknowledgement and all required
+  denial outcomes. Record its measured duration as `sustained_ms`. Exercise
+  both the denied path and retained control throughout that window. The
+  aggregate `max_denial_ms` reports the latest successful watch start per
+  complete case.
 
 Capture one receipt for each receiver and case, shared by all its paths and
 credentials. Capture it after the receiver acknowledges the publication and

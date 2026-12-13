@@ -160,10 +160,12 @@ def observation(row, limit, generation):
     if row["case"] in LIVE and row["path"].endswith("-tcp"):
         denial_times.add("established_denial_ms")
     times = denial_times | {"watch_started_ms", "sustained_ms", "apply_ms", "credential_valid_for_ms"}
-    checks = {"baseline_allowed", "control_delivered"}
-    object_fields(row, fields | times | checks | {"applied_generation"}, "withdrawal observation")
+    object_fields(row, fields | times | {"baseline_allowed", "control_delivered_ms", "applied_generation"},
+                  "withdrawal observation")
+    control = row["control_delivered_ms"]
     if (not text_pattern(row["evidence"], EVIDENCE)
-            or not all(type(row[key]) is bool for key in checks)
+            or type(row["baseline_allowed"]) is not bool
+            or (control is not None and not duration(control))
             or not duration(row["applied_generation"], minimum=1)
             or not all(duration(row[key]) for key in times)):
         raise InputError("invalid timing, generation, control or restricted evidence reference")
@@ -171,21 +173,24 @@ def observation(row, limit, generation):
         return "wrong-generation", None
     if not row["baseline_allowed"]:
         return "baseline-failed", None
-    if not row["control_delivered"]:
+    if control is None:
         return "control-failed", None
     if row["sustained_ms"] < limit["watch_ms"]:
         return "short-watch", None
     latest = max(row[key] for key in denial_times)
-    if row["watch_started_ms"] < latest:
+    watch_start = row["watch_started_ms"]
+    if max(latest, watch_start) > limit["deadline_ms"]:
+        return "late", None
+    if watch_start < latest:
         return "early-watch", None
-    watch_end = row["watch_started_ms"] + row["sustained_ms"]
+    if watch_start < row["apply_ms"]:
+        return "watch-before-apply", None
+    watch_end = watch_start + row["sustained_ms"]
     if watch_end >= row["credential_valid_for_ms"]:
         return "credential-expiry", None
-    if row["apply_ms"] > watch_end:
-        return "apply-after-watch", None
-    if latest > limit["deadline_ms"]:
-        return "late", None
-    return "pass", (latest, row["apply_ms"])
+    if not watch_start <= control <= watch_end:
+        return "control-outside-watch", None
+    return "pass", (watch_start, row["apply_ms"])
 
 
 def summarize(args):
@@ -234,7 +239,8 @@ def summarize(args):
             "expected": len(findings),
             **{name: counts[name] for name in (
                 "pass", "missing", "failed", "wrong-generation", "baseline-failed", "control-failed",
-                "short-watch", "early-watch", "credential-expiry", "apply-after-watch", "late",
+                "short-watch", "early-watch", "credential-expiry", "watch-before-apply",
+                "control-outside-watch", "late",
             )},
             "paths": {
                 path: {"expected": path_expected[path], "pass": path_passed[path]}
