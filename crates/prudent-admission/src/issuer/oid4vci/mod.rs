@@ -30,12 +30,12 @@
 //!    Rekor via the injected content-log submitter, returns the
 //!    `LoggedEnvelope44` bytes wrapped in a `CredentialResponse`.
 //!
-//! # Out of scope for 1B.2 (deferred to 1B.5)
+//! The optional `issuer-http` feature provides the Prudent wallet token and
+//! credential routes. The deployment supplies an HTTPS listener, issuer
+//! and request material source, and provisions witnessed offers separately.
 //!
-//! - **axum HTTP route wrapper.** The state machine ships as
-//!   typed state-machine methods (async for content logging); the HTTP shim
-//!   lands with the walt.id interop gate where we'll see the exact
-//!   header / framing expectations a third-party wallet sends.
+//! # Deferred issuer features
+//!
 //! - **`/.well-known/openid-credential-issuer` discovery doc.** The
 //!   [`IssuerMetadata`] struct is defined here so 1B.5 only adds the
 //!   route handler.
@@ -53,6 +53,8 @@
 //!   `&[u8]`).
 
 pub mod error;
+#[cfg(all(feature = "issuer-http", not(madsim)))]
+pub mod http;
 pub mod issuer;
 pub mod store;
 pub mod types;
