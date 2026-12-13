@@ -59,9 +59,8 @@ before creating the first identity, then opens the app-private copies on later
 runs. Upgrades preserve those copies. If a history is missing or damaged, use
 the Site's recovery process. The APK has network access for offer redemption
 and configured authority refresh. All enrollment network destinations come
-from the signed profile. The Site must run an HTTPS issuer wired to the
-Prudent wallet routes and provision its witnessed offers. The repository
-currently supplies those routes as a Rust library.
+from the signed profile. Use the [Site issuer service](../../../../../docs/site-enrollment-service.md)
+to create witnessed offers and present the approved HTTPS wallet routes.
 
 ## Witness the phone and authorize its VPN key
 
