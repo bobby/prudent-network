@@ -43,8 +43,17 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl -fsSLo kotlin.zip https://github.com/JetBrains/kotlin/releases/download/v2.3.0/kotlin-compiler-2.3.0.zip
-          curl -fsSLo jna.aar https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar
+          echo 'Downloading the pinned Kotlin compiler'
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o kotlin.zip \
+            https://github.com/JetBrains/kotlin/releases/download/v2.3.0/kotlin-compiler-2.3.0.zip ||
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o kotlin.zip \
+            -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/JetBrains/kotlin/releases/assets/329300201
+          echo 'Downloading the pinned Android JNA library'
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o jna.aar \
+            https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar ||
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o jna.aar \
+            https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar
           sha256sum --check <<'SUMS'
           ea16ab1cab29d419bf41b60ecc0e305d449fa661d9c05fbcc5b2a6672505456a  kotlin.zip
           7f053e3ec99e14dd71259c82c1c8a02738d64a13c31226b2acc170f3060951e0  jna.aar
