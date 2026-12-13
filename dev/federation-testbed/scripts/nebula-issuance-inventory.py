@@ -25,6 +25,7 @@ MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_RECORDS = 65536
+MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
 MAX_DURATION_SECONDS = 7 * 86400
@@ -318,11 +319,15 @@ def read_marker(path):
     return subject
 
 
-def check_pending_withdrawal(directory, subject):
+def check_withdrawal_directory(directory):
     metadata = directory.lstat()
     if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
             or metadata.st_mode & 0o022):
         raise InvalidInput("withdrawal directory must be owned and writable only by the operator")
+
+
+def check_pending_withdrawal(directory, subject):
+    check_withdrawal_directory(directory)
     marker = directory / f"{subject}.revoked.yaml"
     try:
         metadata = marker.lstat()
@@ -335,15 +340,24 @@ def check_pending_withdrawal(directory, subject):
 
 
 def read_spool(path):
+    check_withdrawal_directory(path)
     subjects = set()
+    invalid = 0
     with os.scandir(path) as entries:
-        for entry in entries:
+        for index, entry in enumerate(entries):
+            if index >= MAX_SPOOL_ENTRIES:
+                raise InvalidInput("withdrawal marker directory exceeds scan limit")
             if not MARKER_NAME.fullmatch(entry.name):
                 continue
-            if not entry.is_file(follow_symlinks=False) or len(subjects) >= MAX_RECORDS:
-                raise InvalidInput("unsafe or oversized withdrawal marker spool")
-            subjects.add(read_marker(Path(entry.path)))
-    return subjects
+            if len(subjects) + invalid >= MAX_RECORDS:
+                raise InvalidInput("withdrawal marker spool exceeds marker limit")
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    raise InvalidInput("withdrawal marker must be a regular file")
+                subjects.add(read_marker(Path(entry.path)))
+            except (InvalidInput, OSError):
+                invalid += 1
+    return subjects, invalid
 
 
 def record_withdrawals(database, subjects):
@@ -515,7 +529,7 @@ def main():
         elif args.operation == "withdraw":
             subjects = [read_marker(args.marker)]
         else:
-            subjects = read_spool(args.directory)
+            subjects, invalid_markers = read_spool(args.directory)
         database.execute("PRAGMA synchronous = FULL")
         database.execute("BEGIN IMMEDIATE")
         if certificates:
@@ -533,11 +547,14 @@ def main():
         database.commit()
         if args.operation == "issue":
             sys.stdout.buffer.write(certificate)
+        if args.operation == "withdraw-spool":
+            print(json.dumps({"valid_markers": len(subjects), "invalid_markers": invalid_markers}))
+            return 2 if invalid_markers else 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except InvalidInput as error:
         sys.exit(str(error))
     except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError, TypeError, KeyError):

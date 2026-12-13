@@ -18,9 +18,9 @@ from nebula_withdrawal_io import (
 INVENTORY = Path(__file__).with_name("nebula-issuance-inventory.py")
 
 
-def call(command, error_message, *, timeout=20):
+def call(command, error_message, *, timeout=20, expected=(0,)):
     result = subprocess.run(command, capture_output=True, timeout=timeout)
-    if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
+    if result.returncode not in expected or len(result.stdout) > MAX_FILE_BYTES:
         raise ApplyError(error_message)
     return result.stdout
 
@@ -50,10 +50,14 @@ def reconcile(args):
 
 def take_inventory(args):
     inventory_command = (sys.executable, "-B", INVENTORY, "--inventory", args.inventory)
-    call((*inventory_command, "withdraw-spool", "--directory", args.withdrawal_dir),
-         "could not retain the Prudent withdrawal marker spool")
+    spool_raw = call((*inventory_command, "withdraw-spool", "--directory", args.withdrawal_dir),
+                     "could not retain the Prudent withdrawal marker spool", expected=(0, 2))
+    spool = fields(json.loads(spool_raw, object_pairs_hook=strict_map),
+                   {"valid_markers", "invalid_markers"})
+    if any(type(value) is not int or not 0 <= value < 2**32 for value in spool.values()):
+        raise ApplyError("invalid withdrawal marker scan result")
     raw = call((*inventory_command, "snapshot"), "could not read the withdrawal inventory")
-    return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw
+    return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw, spool
 
 
 def publish(args):
@@ -61,7 +65,7 @@ def publish(args):
         raise ApplyError("publisher keys belong outside the published directory")
     with exclusive(args.out.parent, allow_group_read=True):
         reconciliation, incomplete = reconcile(args)
-        target, raw = take_inventory(args)
+        target, raw, spool = take_inventory(args)
         try:
             metadata = args.out.lstat()
         except FileNotFoundError:
@@ -91,11 +95,11 @@ def publish(args):
                 atomic_write_bytes(args.out, payload, mode=0o640)
         missing = target["withdrawn_subjects_without_records"]
         report = {"published_generation": target["generation"], "changed": changed,
-                  "withdrawn_subjects_without_records": missing}
+                  "withdrawn_subjects_without_records": missing, "marker_spool": spool}
         if reconciliation is not None:
             report["reconciliation"] = reconciliation
         print(json.dumps(report))
-        return int(incomplete or missing > 0)
+        return int(incomplete or missing > 0 or spool["invalid_markers"] > 0)
 
 
 def main():

@@ -670,6 +670,8 @@ fn publish_reconciled_inventory(
     let initial: serde_json::Value =
         serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
     assert_eq!(initial["published_generation"], 1);
+    assert_eq!(initial["marker_spool"]["valid_markers"], 0);
+    assert_eq!(initial["marker_spool"]["invalid_markers"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
 
     let catalogue = root.join("snapshot.cbor");
@@ -691,12 +693,19 @@ fn publish_reconciled_inventory(
         );
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
-    // The configured HTTPS catalogue is missing. Retained evidence
-    // recreates the marker independently of any damaged sibling record.
+    let damaged_marker = root.join(format!("{}.revoked.yaml", "a4".repeat(32)));
+    let linked_marker = root.join(format!("{}.revoked.yaml", "a5".repeat(32)));
+    fs::write(&damaged_marker, b"{").unwrap();
+    std::os::unix::fs::symlink(marker, &linked_marker).unwrap();
+
+    // Retained evidence recreates the marker independently of damaged
+    // sibling records or marker files.
     fs::remove_file(marker).unwrap();
     let first = publish_degraded(&records, &publication);
     assert_eq!(first["published_generation"], 2);
     assert_eq!(first["changed"], true);
+    assert_eq!(first["marker_spool"]["valid_markers"], 1);
+    assert_eq!(first["marker_spool"]["invalid_markers"], 2);
     assert_eq!(first["reconciliation"]["records_checked"], 2);
     assert_eq!(first["reconciliation"]["invalid_records"], 1);
     assert_eq!(first["reconciliation"]["https_catalogue_unavailable"], true);
@@ -723,8 +732,21 @@ fn publish_reconciled_inventory(
     assert_eq!(second["changed"], true);
     assert_eq!(fs::read(&recovered).unwrap(), signed);
 
-    write_partial_catalogue(&catalogue, &initial_catalogue);
+    fs::write(&catalogue, &initial_catalogue).unwrap();
     fs::remove_file(root.join("https/status-offline")).unwrap();
+    let damaged_spool = publish_degraded(&records, &publication);
+    assert_eq!(damaged_spool["marker_spool"]["invalid_markers"], 2);
+    assert_eq!(
+        damaged_spool["reconciliation"]["invalid_catalogue_entries"],
+        0
+    );
+    assert_eq!(damaged_spool["reconciliation"]["unavailable_refreshes"], 0);
+    assert_eq!(damaged_spool["changed"], false);
+    assert_eq!(fs::read(&publication).unwrap(), signed);
+    fs::remove_file(damaged_marker).unwrap();
+    fs::remove_file(linked_marker).unwrap();
+
+    write_partial_catalogue(&catalogue, &initial_catalogue);
     let partial = publish_degraded(&records, &publication);
     assert_eq!(partial["reconciliation"]["invalid_catalogue_entries"], 1);
     assert_eq!(partial["reconciliation"]["invalid_records"], 0);
