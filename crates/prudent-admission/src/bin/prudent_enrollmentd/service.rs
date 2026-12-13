@@ -29,7 +29,7 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
-    clock::{Clock, RegressionCheckedClock, SystemClock},
+    clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
     credentials::{DidUri, StatusListRef},
     identity::{keyfile::load_keyset, PubkeyThumbprint},
     status_list::MAX_BUCKET_SIZE,
@@ -214,7 +214,7 @@ impl OfferPolicy {
                 now,
                 expires,
                 pin.as_ref().cloned(),
-                now,
+                DecisionTime::new(self.clock.clone()),
             )
             .map_err(|_| unavailable)
     }

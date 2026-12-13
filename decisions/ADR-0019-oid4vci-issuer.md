@@ -213,9 +213,10 @@ Applied in the immediate review-fix commit:
   load-bearing). Issuer's `handle_credential_request` now
   submits before building the envelope, removing the prior
   placeholder-then-replace dance.
-- **Clock-skew tolerance** (`DEFAULT_CLOCK_SKEW_TOLERANCE_MS =
-  60_000`) added to pre-auth-code and access-token expiry
-  checks. Matches the Roughtime ±60s convention used elsewhere.
+- **Historical clock-skew tolerance** (superseded by ADR-0160).
+  `DEFAULT_CLOCK_SKEW_TOLERANCE_MS =
+  60_000` originally extended the pre-auth-code and access-token expiry
+  checks by 60 seconds.
 - **`OID4VCIError::as_oauth_code()`** maps every variant to an
   OAuth 2.0 / OID4VCI standard error code (`invalid_grant`,
   `invalid_token`, `invalid_proof`, `unsupported_grant_type`,
