@@ -1,11 +1,13 @@
 //! Operator-held enrollment records and negative-only Nebula reconciliation.
 
-use std::{fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet, fs::File, io::Read, os::unix::fs::PermissionsExt, path::Path, sync::Arc,
+};
 
 use prudent_admission::{
     agents::{
         confirm_recorded_withdrawals,
-        nebula::{NebulaAgent, NebulaAgentConfig},
+        nebula::{deployment_certificate_name, NebulaAgent, NebulaAgentConfig},
     },
     verifier::{
         HttpsStatusProvider, KnownStatusRef, KnownStatusReferences, RawStatusBucketProvider,
@@ -22,10 +24,11 @@ use serde::{Deserialize, Serialize};
 
 use super::{config::StatusSourceKind, trust_anchors, DaemonConfig, DaemonError};
 
-const WITHDRAWAL_RECORD_VERSION: u8 = 2;
+const WITHDRAWAL_RECORD_VERSION: u8 = 3;
 const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 4_096;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ROSTER_BYTES: usize = 512 * 1024;
 
 pub enum RecordSource {
     File(std::path::PathBuf),
@@ -39,6 +42,7 @@ struct WithdrawalRecord {
     deployment: [u8; 32],
     status_history_id: String,
     subject: [u8; 32],
+    credential_id: [u8; 16],
     references: Vec<StatusReference>,
 }
 
@@ -61,6 +65,8 @@ pub struct Reconciliation {
     pub invalid_catalogue_entries: usize,
     pub records_checked: usize,
     pub invalid_records: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_credentials: Option<usize>,
     pub withdrawn_subjects: usize,
 }
 
@@ -84,6 +90,7 @@ pub fn encode_record(
         deployment,
         status_history_id: history_id(config)?.to_owned(),
         subject: verified.claim.subject_pubkey_thumbprint.0,
+        credential_id: verified.claim.vc_id,
         references: verified
             .status_references()
             .as_slice()
@@ -127,7 +134,60 @@ pub fn read_private_record(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-type Target = (PubkeyThumbprint, KnownStatusReferences);
+type IssuanceIdentity = ([u8; 32], [u8; 16]);
+
+struct Target {
+    subject: PubkeyThumbprint,
+    credential_id: [u8; 16],
+    references: KnownStatusReferences,
+}
+
+/// Private inventory roster used only for a single reconciliation run.
+pub struct EnrollmentRoster(BTreeSet<IssuanceIdentity>);
+
+impl EnrollmentRoster {
+    pub fn read(input: impl Read) -> Result<Self, DaemonError> {
+        let invalid = || {
+            DaemonError::NebulaEnrollment("invalid credential roster from the issuance inventory")
+        };
+        let mut bytes = Vec::new();
+        input
+            .take(MAX_ROSTER_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?;
+        if bytes.len() > MAX_ROSTER_BYTES {
+            return Err(invalid());
+        }
+        let rows: Vec<(String, String)> = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if rows.len() > MAX_DIRECTORY_ENTRIES {
+            return Err(invalid());
+        }
+        let mut roster = BTreeSet::new();
+        for (subject, credential) in rows {
+            let mut certificate_name = [0; 32];
+            let mut vc_id = [0; 16];
+            hex::decode_to_slice(subject, &mut certificate_name).map_err(|_| invalid())?;
+            hex::decode_to_slice(credential, &mut vc_id).map_err(|_| invalid())?;
+            if !roster.insert((certificate_name, vc_id)) {
+                return Err(invalid());
+            }
+        }
+        Ok(Self(roster))
+    }
+
+    fn missing_from(&self, deployment: [u8; 32], targets: &[Target]) -> usize {
+        let present: BTreeSet<_> = targets
+            .iter()
+            .map(|target| {
+                (
+                    deployment_certificate_name(deployment, target.subject),
+                    target.credential_id,
+                )
+            })
+            .collect();
+        self.0.difference(&present).count()
+    }
+}
 
 fn decode_record(
     bytes: &[u8],
@@ -165,7 +225,11 @@ fn decode_record(
             .collect::<Result<Vec<_>, DaemonError>>()?,
     )
     .map_err(|_| DaemonError::NebulaEnrollment("invalid withdrawal references"))?;
-    Ok((PubkeyThumbprint(record.subject), references))
+    Ok(Target {
+        subject: PubkeyThumbprint(record.subject),
+        credential_id: record.credential_id,
+        references,
+    })
 }
 
 fn load_directory(
@@ -234,6 +298,7 @@ pub async fn reconcile(
     config: DaemonConfig,
     deployment: [u8; 32],
     records: RecordSource,
+    roster: Option<EnrollmentRoster>,
     spool: std::path::PathBuf,
     clock: Arc<dyn Clock>,
 ) -> Result<Reconciliation, DaemonError> {
@@ -330,8 +395,14 @@ pub async fn reconcile(
         None => 0,
     };
     tokio::task::spawn_blocking(move || {
+        let missing_credentials =
+            roster.map(|expected| expected.missing_from(deployment, &targets));
+        let queries: Vec<_> = targets
+            .into_iter()
+            .map(|target| (target.subject, target.references))
+            .collect();
         let outcome =
-            confirm_recorded_withdrawals(provider.as_ref(), &targets, DecisionTime::new(clock))
+            confirm_recorded_withdrawals(provider.as_ref(), &queries, DecisionTime::new(clock))
                 .map_err(|_| DaemonError::NebulaEnrollment("could not verify withdrawal status"))?;
         let withdrawal_confirmed = !outcome.revoked.is_empty();
         if withdrawal_confirmed {
@@ -356,8 +427,9 @@ pub async fn reconcile(
             unavailable_refreshes,
             https_catalogue_unavailable,
             invalid_catalogue_entries,
-            records_checked: targets.len(),
+            records_checked: queries.len(),
             invalid_records,
+            missing_credentials,
             withdrawn_subjects: outcome.revoked.len(),
         })
     })

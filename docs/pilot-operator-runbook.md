@@ -156,8 +156,10 @@ resulting inventory changes using the receiver workflow below.
 [Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
 
 The scheduled publisher uses the same deployment identifier to reconcile the
-whole enrollment directory before consuming the spool. Review its aggregate
-failure report and verify any published generation after a partial result.
+whole enrollment directory before consuming the spool. Check that it reports
+zero missing credentials and no unavailable coverage. If a record is missing,
+re-project it from verified enrollment evidence and repeat publication.
+Verify any known withdrawals that published during the incomplete run.
 [Publisher reconciliation](../decisions/ADR-0158-nebula-publisher-reconciliation.md)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
@@ -185,9 +187,10 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals status
 ```
 
-Collect one receipt from each expected receiver and compare the set against
-the signed publication. Keep the roster fixed through the drill, including
-receivers that are unavailable.
+Generate a fresh collection ID and use it when requesting one receipt from
+each expected receiver. Compare the set against the signed publication.
+Start a new collection after a restart or restore. Keep the roster fixed
+through the drill, including receivers that are unavailable.
 [Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
 
 Record one timed traffic result per expected receiver. Exercise both a fresh connection
@@ -249,9 +252,11 @@ restore. Preserve the existing signed publication, each receiver's deny
 state, and all current device and relay identity files. Keep the independent
 receiver state outside the receiver configuration restore. Before bringing
 Nebula up, its startup check must rebuild the managed fragment from that
-current state. Record the retained generation and retest a withdrawn
-device's fresh access. Compare the restored inventory with the independently held reference and reconcile later issuances
-and withdrawals before returning it to service.
+current state. After restart, run the receiver sync and verify that the
+retained generation has a live reload acknowledgement with no reload
+pending. Retest a withdrawn device's fresh access. Compare the restored
+inventory with the independently held reference and reconcile later
+issuances and withdrawals before returning it to service.
 [Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)
 
 Have the second operator restore the chosen application and relay release

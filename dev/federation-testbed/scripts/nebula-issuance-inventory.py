@@ -20,6 +20,8 @@ import time
 
 import yaml
 
+from nebula_withdrawal_io import MAX_RECONCILIATION_CREDENTIALS
+
 VERSION = "1.12.0"
 MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
@@ -282,13 +284,20 @@ def assert_space(database, table):
         raise InvalidInput("inventory capacity reached")
 
 
+def check_inventory_denials(database, subject, host_key, *, issuing):
+    withdrawn, retired = database.execute("""
+        SELECT EXISTS(SELECT 1 FROM withdrawn WHERE subject = ?),
+               EXISTS(SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?)
+    """, (subject, subject, host_key)).fetchone()
+    if withdrawn:
+        raise InvalidInput("subject already withdrawn")
+    if issuing and retired:
+        raise InvalidInput("host key already retired")
+
+
 def record_issuance(database, record, *, issuing):
     fingerprint, member, host_key, ca, vc_id, expiry = record
-    if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
-        raise InvalidInput("subject already withdrawn")
-    if issuing and database.execute("SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?",
-                                    (member, host_key)).fetchone():
-        raise InvalidInput("host key already retired")
+    check_inventory_denials(database, member, host_key, issuing=issuing)
     previous = database.execute("SELECT subject, host_key, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
                                 (fingerprint,)).fetchone()
     if previous is not None:
@@ -401,6 +410,24 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
+def reconciliation_roster(database):
+    now_ms = checked_signer_time(read_signer_floor(database))
+    rows = database.execute("""
+        SELECT DISTINCT issued.subject, issued.vc_id FROM issued
+        WHERE issued.expiry_ms > ?
+          AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.subject = issued.subject)
+          AND NOT EXISTS (SELECT 1 FROM retired_host_keys
+                          WHERE retired_host_keys.subject = issued.subject
+                            AND retired_host_keys.host_key = issued.host_key)
+        ORDER BY issued.subject, issued.vc_id LIMIT ?
+        """, (now_ms, MAX_RECONCILIATION_CREDENTIALS + 1))
+    roster = [(identifier(subject, HEX32, "stored subject"),
+               identifier(vc_id, HEX16, "stored credential identifier")) for subject, vc_id in rows]
+    if len(roster) > MAX_RECONCILIATION_CREDENTIALS:
+        raise InvalidInput("active issuance roster exceeds the reconciliation limit")
+    return roster
+
+
 def check_scope(database, deployment):
     if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
@@ -511,6 +538,7 @@ def main():
     spool = operations.add_parser("withdraw-spool")
     spool.add_argument("--directory", type=Path, required=True)
     operations.add_parser("snapshot")
+    operations.add_parser("reconciliation-roster")
     backup = operations.add_parser("backup")
     backup.add_argument("--out", type=Path, required=True)
     recovery = operations.add_parser("check-recovery")
@@ -522,7 +550,8 @@ def main():
     if args.operation == "init":
         initialize(args.inventory, deployment)
         return
-    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot"}
+    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot",
+                                   "reconciliation-roster"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
         check_scope(database, deployment)
         if args.operation == "check-deployment":
@@ -535,9 +564,12 @@ def main():
                 raise InvalidInput("use a separately retained reference inventory")
             check_recovery(database, args.reference, deployment)
             return
-        if args.operation == "snapshot":
+        if args.operation in {"snapshot", "reconciliation-roster"}:
             database.execute("BEGIN")
-            result = snapshot(database)
+            if args.operation == "snapshot":
+                result = snapshot(database)
+            else:
+                result = reconciliation_roster(database)
             database.commit()
             print(json.dumps(result))
             return
@@ -576,6 +608,10 @@ def main():
             record_withdrawals(database, subjects)
         database.commit()
         if args.operation == "issue":
+            check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
+            check_inventory_denials(database, policy.subject, policy.public_key, issuing=True)
+            if checked_signer_time(now_ms) >= record[-1]:
+                raise InvalidInput("certificate expired before release")
             sys.stdout.buffer.write(certificate)
         if args.operation == "withdraw-spool":
             print(json.dumps({"valid_markers": len(subjects), "invalid_markers": invalid_markers}))

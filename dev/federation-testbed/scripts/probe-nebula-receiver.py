@@ -11,6 +11,7 @@ from itertools import count
 import os
 from pathlib import Path
 from typing import NamedTuple
+from secrets import token_hex
 import selectors
 import shutil
 import sqlite3
@@ -425,6 +426,7 @@ class SimplexTrial(NamedTuple):
     alice: simplex_lab.ChatClient
     bob: simplex_lab.ChatClient
     carol: simplex_lab.ChatClient
+    alice_stack: ExitStack
     smp: str
     xftp: str
     evidence: dict
@@ -466,7 +468,8 @@ table inet prudent_lab {{
             )
             require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
                     "SimpleX relay TCP port reachable through the underlay")
-    alice = simplex_lab.open_chat(stack, nodes[1], application, chat, "Alice", smp, xftp)
+    alice_stack = stack.enter_context(ExitStack())
+    alice = simplex_lab.open_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp)
     bob_stack = stack.enter_context(ExitStack())
     bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
     carol = simplex_lab.open_chat(stack, nodes[4], application, chat, "Carol", smp, xftp)
@@ -487,17 +490,12 @@ table inet prudent_lab {{
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
     check_routed_member_outage(router, alice, bob, carol)
-    separate_group = simplex_lab.verify_group_separation(alice, bob, carol)
+    separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol)
 
     def restart_bob():
         nonlocal bob
-        bob_stack.close()
-        listeners = run(*namespace(nodes[2], "ss", "-H", "-lnt"))
-        require(f":{simplex_lab.CHAT_API_PORT} " not in listeners,
-                "the removed member's original client is still listening")
-        bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
-        bob.ready()
+        bob = simplex_lab.restart_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
         return bob
 
     group_during_outage = simplex_lab.verify_group_removal(
@@ -513,7 +511,7 @@ table inet prudent_lab {{
         )
         namesake.ready()
         sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
-    return SimplexTrial(alice, bob, carol, smp, xftp, {
+    return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, {
         "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
         "group_sender_attribution": sender_attribution,
@@ -660,18 +658,28 @@ def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
     }
 
 
-def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, collected):
+def collect_fleet_receipts(applier_for, directory, receivers, collection_id):
+    receipts = {}
+    for receiver in receivers:
+        label = f"receiver-{receiver}"
+        receipt = directory / f"{label}-{collection_id}.json"
+        receipt.write_text(run(*applier_for(receiver), "status", "--receipt", label,
+                               "--collection-id", collection_id), encoding="utf-8")
+        receipts[label] = receipt
+    return receipts
+
+
+def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, collected, *, saved_receipts=None):
     prudent_meshd, _, publisher = signing_fixture
+    collection_id = token_hex(32)
     command = (sys.executable, CHECK_ACKNOWLEDGEMENTS, "--snapshot", snapshot,
                "--prudent-meshd", prudent_meshd, "--publisher", publisher,
-               "--deployment", DEPLOYMENT)
+               "--deployment", DEPLOYMENT, "--collection-id", collection_id)
     for receiver in expected:
         command += ("--expect-receiver", f"receiver-{receiver}")
-    for receiver in collected:
-        label = f"receiver-{receiver}"
-        receipt = directory / f"{label}-acknowledgement.json"
-        receipt.write_text(run(*applier_for(receiver), "status", "--receipt", label),
-                           encoding="utf-8")
+    current_receipts = collect_fleet_receipts(applier_for, directory, collected, collection_id)
+    receipts = (saved_receipts or {}) | current_receipts
+    for label, receipt in receipts.items():
         command += ("--receipt", f"{label}={receipt}")
     process = subprocess.run(command, capture_output=True, text=True, timeout=12)
     result = json.loads(process.stdout)
@@ -708,6 +716,88 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
     require(snapshot["generation"] == 1 and snapshot["withdrawn_subjects_without_records"] == 1,
             "the signer clock floor blocked local withdrawal recording")
     marker.unlink()
+
+
+def check_signer_release_boundary(directory, inventory, issue, manifest, claims):
+    # Run the real signer and SQLite commit. Change one fixture input after
+    # that commit, before the signer returns its certificate to the caller.
+    signer_with_commit_hook = """
+import json
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import time
+
+case = json.loads(sys.argv[1])
+sys.argv = sys.argv[2:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+release_ns = None
+clock = time.time_ns
+connect = sqlite3.connect
+inventory = (sys.executable, "-B", sys.argv[0], "--inventory", case["inventory"],
+             "--deployment", case["deployment"])
+
+class CommitHook(sqlite3.Connection):
+    def commit(self):
+        global release_ns
+        super().commit()
+        action = case["action"]
+        if action == "clock":
+            release_ns = case["time_ms"] * 1_000_000
+        elif action == "pending":
+            Path(case["spool_marker"]).write_text(json.dumps(case["marker"]))
+        elif action == "withdraw":
+            subprocess.run((*inventory, "withdraw", "--marker", case["record_marker"]),
+                           capture_output=True, check=True, timeout=5)
+        elif action == "retire":
+            fingerprint, = self.execute("SELECT fingerprint FROM issued").fetchone()
+            subprocess.run((*inventory, "retire-host-key", "--fingerprint", fingerprint),
+                           capture_output=True, check=True, timeout=5)
+
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=CommitHook, **kwargs)
+time.time_ns = lambda: clock() if release_ns is None else release_ns
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    for label, action, time_ms, reason in (
+        ("expired", "clock", claims["not_after_ms"], "certificate expired before release"),
+        ("regressed", "clock", 1, "signer clock is below the retained issuance time floor or invalid"),
+        ("pending-withdrawal", "pending", 0, "subject already withdrawn"),
+        ("recorded-withdrawal", "withdraw", 0, "subject already withdrawn"),
+        ("retired", "retire", 0, "host key already retired"),
+    ):
+        trial = directory / f"release-{label}"
+        trial.mkdir(mode=0o700)
+        spool = trial / "spool"
+        spool.mkdir(mode=0o700)
+        path = trial / "inventory.sqlite"
+        run(*inventory, "backup", "--out", path)
+        candidate = inventory_at(path)
+        subject = claims["name"]
+        marker = {"name": subject, "deployment": DEPLOYMENT, "revoked_at_ms": 0}
+        record_marker = trial / "record.yaml"
+        record_marker.write_text(json.dumps(marker))
+        case = {"action": action, "time_ms": time_ms, "inventory": str(path), "deployment": DEPLOYMENT,
+                "marker": marker, "record_marker": str(record_marker),
+                "spool_marker": str(spool / f"{subject}.revoked.yaml")}
+        result = subprocess.run(
+            (sys.executable, "-B", "-c", signer_with_commit_hook, json.dumps(case), *candidate[1:],
+             *issue[len(inventory):], "--ca", directory / "trust.crt", "--manifest", manifest,
+             "--withdrawal-dir", spool),
+            capture_output=True, timeout=20, check=False,
+        )
+        require(result.returncode != 0 and result.stderr.strip() == reason.encode() and not result.stdout,
+                f"issuer did not suppress output for {label} after commit (exit {result.returncode}, "
+                f"certificate bytes present: {bool(result.stdout)})")
+        if action == "pending":
+            run(*candidate, "withdraw-spool", "--directory", spool)
+        snapshot = json.loads(run(*candidate, "snapshot"))
+        expected_denies = 0 if action == "clock" else 1
+        require(snapshot["generation"] == 1 + expected_denies and
+                len(snapshot["pki"]["blocklist"]) == expected_denies and
+                snapshot["withdrawn_subjects_without_records"] == 0,
+                "release check lost the committed certificate record or deny")
 
 
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
@@ -758,6 +848,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                      "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900")
             if index == 2:
                 check_regressed_signer(directory, inventory, issue, manifest, marker_dir, name)
+                check_signer_release_boundary(directory, inventory, issue, manifest, claims)
                 stale_manifest = directory / "expired-manifest.yaml"
                 stale_manifest.write_text(json.dumps(claims | {"not_after_ms": 1}))
                 require_rejected("no permitted certificate lifetime remains", *issue,
@@ -933,7 +1024,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 eventually(lambda: publisher_listening(receiver),
                            f"isolated publisher not reachable from receiver {receiver}")
 
-        def apply(path, receiver=1, *, route=None, authority=None, credentials=None):
+        def apply(path, receiver=1, *, route=None, authority=None, credentials=None, pin=None):
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
@@ -950,7 +1041,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             cert, key = credentials or client_credentials[receiver]
             return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
                              "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
-                             "--publisher", publisher, "--transport-ca", authority or ca,
+                             "--publisher", pin or publisher, "--transport-ca", authority or ca,
                              "--client-cert", cert, "--client-key", key)
         previous = directory / "previous-inventory.json"
         previous.write_text(run(*inventory, "snapshot"), encoding="utf-8")
@@ -1071,13 +1162,6 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         require_rejected("inventory conflicts with the retained generation", *apply(conflict))
         receiver_log = directory / "node-1.log"
         reload_requested_at = time.monotonic()
-        applied = json.loads(run(*apply(target)))
-        require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
-                "target receiver acknowledgement missing")
-        if signing_fixture is not None:
-            require_rejected("withdrawal source differs from the retained publisher and deployment",
-                             *unsigned_apply, "--snapshot", target)
-        first_ack_ms = round((time.monotonic() - decision_at) * 1000)
         continued_after_reload = False
 
         def session_denied():
@@ -1087,9 +1171,40 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 continued_after_reload = True
             return outcome == "denied"
 
-        eventually(session_denied, "established TCP session still delivered after withdrawal", seconds=18)
-        observed_denial_ms = round((time.monotonic() - reload_requested_at) * 1000)
-        first_denial_ms = round((time.monotonic() - decision_at) * 1000)
+        if signing_fixture is not None:
+            publisher_route = ("ip", "route", "add", "unreachable", f"{publisher_address(1)}/32")
+            run(*namespace(nodes[1], *publisher_route))
+            try:
+                require(not publisher_listening(), "receiver still reached the withdrawal publisher")
+                wrong_pin = directory / "wrong-offline-publisher.cbor"
+                wrong_pin.write_bytes(signing_fixture[2].read_bytes() + b"\x00")
+                result = subprocess.run(apply(target, pin=wrong_pin), capture_output=True, timeout=12)
+                require(result.returncode != 0 and json.loads(run(*applier, "status")) == pending
+                        and ping(session) == "echo", "offline reload accepted a different publisher binding")
+                reload_requested_at = time.monotonic()
+                require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target))
+                applied = json.loads(run(*applier, "status"))
+                require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
+                        "the receiver did not acknowledge the retained target without its publisher")
+                acknowledged_at = time.monotonic()
+                eventually(session_denied, "the retained withdrawal did not end the live session offline", seconds=18)
+                denied_at = time.monotonic()
+                require(not echo_once(nodes[3]) and echo_once(nodes[4]),
+                        "offline reload failed to deny fresh withdrawn access or preserve the control")
+            finally:
+                run(*namespace(nodes[1], "ip", "route", "del", "unreachable", f"{publisher_address(1)}/32"))
+            require_rejected("withdrawal source differs from the retained publisher and deployment",
+                             *unsigned_apply, "--snapshot", target)
+        else:
+            applied = json.loads(run(*apply(target)))
+            require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
+                    "target receiver acknowledgement missing")
+            acknowledged_at = time.monotonic()
+            eventually(session_denied, "established TCP session still delivered after withdrawal", seconds=18)
+            denied_at = time.monotonic()
+        first_ack_ms = round((acknowledged_at - decision_at) * 1000)
+        observed_denial_ms = round((denied_at - reload_requested_at) * 1000)
+        first_denial_ms = round((denied_at - decision_at) * 1000)
         receiver_outcomes = {1: {"acknowledged_generation": 3, "decision_to_ack_ms": first_ack_ms,
                                  "decision_to_established_denial_ms": first_denial_ms}}
         if signing_fixture is not None:
@@ -1159,6 +1274,11 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         (receiver_dir / "90-prudent-withdrawals.yaml").unlink()
         repaired = json.loads(run(*apply(target)))
         require(repaired == applied, "retry did not reconstruct the missing managed fragment")
+        if signing_fixture is not None:
+            saved_receipts = collect_fleet_receipts(applier_for, directory, (1,), token_hex(32))
+            saved = json.loads(saved_receipts["receiver-1"].read_text())
+            require(saved["last_acknowledged_generation"] == 3 and not saved["reload_pending"],
+                    "pre-restart receipt did not independently acknowledge the current generation")
         # Discard tunnel state on both sides while retaining the exact certificates
         # and the applied receiver configuration. The next TCP probes require new
         # handshakes rather than depending on the old tunnel's teardown.
@@ -1173,8 +1293,22 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 require(restored["target_generation"] == 3 and restored["reload_pending"],
                         "status missed the older restored withdrawal fragment")
             daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
+        if signing_fixture is not None:
+            pending_fleet = check_fleet(
+                applier_for, directory, signing_fixture, current, receiver_indices, (PARTITIONED_RECEIVER,),
+                saved_receipts=saved_receipts,
+            )
+            require(not pending_fleet["complete"] and pending_fleet["receivers"] ==
+                    {"receiver-1": "wrong_collection", f"receiver-{PARTITIONED_RECEIVER}": "reload_unconfirmed"},
+                    "fleet gate accepted reused or pending receipts after restart")
         require(set(receiver_outcomes) == set(receiver_indices), "receiver coverage incomplete")
         for receiver in receiver_indices:
+            if receiver in continuity:
+                restart_status = json.loads(run(*applier_for(receiver), "status"))
+                require(restart_status["target_generation"] == 3
+                        and restart_status["last_acknowledged_generation"] == 3
+                        and restart_status["reload_pending"],
+                        f"receiver {receiver} reported completion before its new process acknowledged the reload")
             for index in (2, 3):
                 require(not echo_once(nodes[index], receiver), f"node {index} gained access after receiver {receiver} restarted")
             eventually(lambda: echo_once(nodes[4], receiver), "retained member failed to reconnect after restart")
@@ -1184,12 +1318,20 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                                   if event.get("error") == "verify cert: certificate is in the block list"}
             require({f"{underlay_address(index)}:4242" for index in (2, 3)} <= rejected_addresses,
                     f"receiver {receiver} did not report both blocked handshakes")
+            if receiver in continuity:
+                publisher_route = ("unreachable", f"{publisher_address(receiver)}/32")
+                run(*namespace(nodes[receiver], "ip", "route", "add", *publisher_route))
+                try:
+                    require(not publisher_listening(receiver),
+                            f"receiver {receiver} still reached its publisher after restart")
+                    require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, receiver))
+                finally:
+                    run(*namespace(nodes[receiver], "ip", "route", "del", *publisher_route))
+                receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
             retained = json.loads(run(*applier_for(receiver), "status"))
             require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
-                    f"receiver {receiver} lost its generation acknowledgement across restart")
+                    f"receiver {receiver} did not acknowledge generation 3 after restart")
             receiver_outcomes[receiver].update(new_access_after_restart="denied", retained_control="allowed")
-            if receiver in continuity:
-                receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
         if signing_fixture is not None:
             fleet = check_fleet(
@@ -1237,10 +1379,15 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "signed_authority_status_failure_isolated": authority_fixture is not None,
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
+            "pending_reload_recovered_without_publisher": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
             "inventory_recovery_checked": signing_fixture is not None,
             "clock_regression_blocked_issuance": authority_fixture is not None,
             "clock_regression_permitted_withdrawal": authority_fixture is not None,
+            "expired_certificate_suppressed_at_release": authority_fixture is not None,
+            "regressed_clock_suppressed_certificate_at_release": authority_fixture is not None,
+            "withdrawal_suppressed_certificate_at_release": authority_fixture is not None,
+            "retirement_suppressed_certificate_at_release": authority_fixture is not None,
             "recovery_checked_signer_floor": signing_fixture is not None,
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,
@@ -1257,6 +1404,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             report["fleet_acknowledgements"] = {
                 "partitioned_receiver": partial["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
                 "missing_receiver": missing["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
+                "pending_after_restart": pending_fleet["receivers"],
                 "after_restart": fleet,
             }
         if signing_fixture is not None:
@@ -1371,11 +1519,23 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                             f"replacement enrollment reopened the old device at receiver {receiver}")
                 profile = directory / "simplex" / "replacement"
                 profile.mkdir(mode=0o700)
-                replacement = simplex_lab.open_chat(
-                    stack, replacement_node, profile, simplex_assets[0], "Bob", simplex.smp, simplex.xftp,
-                )
-                replacement.ready()
-                verified = simplex_lab.verify_replacement_contact(alice, replacement)
+                with ExitStack() as replacement_stack:
+                    chat = simplex_assets[0]
+                    replacement = simplex_lab.open_chat(
+                        replacement_stack, replacement_node, profile, chat, "Bob", simplex.smp, simplex.xftp,
+                    )
+                    replacement.ready()
+
+                    def restart_correspondents():
+                        retained = simplex_lab.restart_chat(
+                            simplex.alice_stack, nodes[1], profile.parent, chat, "Alice", simplex.smp, simplex.xftp,
+                        )
+                        replacement = simplex_lab.restart_chat(
+                            replacement_stack, replacement_node, profile, chat, "Bob", simplex.smp, simplex.xftp,
+                        )
+                        return retained, replacement
+
+                    verified = simplex_lab.verify_replacement_contact(alice, replacement, restart_correspondents)
                 report["simplex"]["replacement_after_withdrawal"] = {
                     **verified,
                     "fresh_admission_at_both_receivers": True,

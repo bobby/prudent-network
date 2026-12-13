@@ -241,6 +241,15 @@ def open_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_
     return ChatClient(stack, node, command, api_port)
 
 
+def restart_chat(stack, node, directory, binary, name, smp, xftp):
+    stack.close()
+    listeners = run(*namespace(node, "ss", "-H", "-lnt"))
+    require(f":{CHAT_API_PORT} " not in listeners, "the original SimpleX client is still listening")
+    client = open_chat(stack, node, directory, binary, name, smp, xftp)
+    client.ready()
+    return client
+
+
 def invite_contact(inviting, joining):
     invitation = inviting.command("/c")
     require(invitation["type"] == "invitation", "SimpleX did not create an invitation")
@@ -266,7 +275,7 @@ def exchange(sender, recipient, peer, message):
     recipient.event("newChatItems", lambda event: has_message(event, message))
 
 
-def verify_replacement_contact(alice, replacement):
+def verify_replacement_contact(alice, replacement, restart_clients):
     old = alice.command("/code Bob")
     old_contact = old["contact"]
     require("connectionCode" in old_contact["activeConn"],
@@ -276,7 +285,7 @@ def verify_replacement_contact(alice, replacement):
     require(sent["type"] == "newChatItems" and has_message(sent, queued),
             "the old conversation did not accept the outgoing test item")
 
-    _, contact = invite_contact(replacement, alice)
+    owner_contact, contact = invite_contact(replacement, alice)
     alias = contact["localDisplayName"]
     require(contact["profile"]["displayName"] == old_contact["profile"]["displayName"]
             and contact["contactId"] != old_contact["contactId"] and alias != "Bob",
@@ -300,6 +309,27 @@ def verify_replacement_contact(alice, replacement):
     require(replacement.observe(
         "newChatItems", lambda event: has_message(event, queued), seconds=8,
     ) is None, "the old conversation's queued item reached the replacement profile")
+    alice, replacement = restart_clients()
+    for client, peer, expected_id, expected_code in (
+        (alice, "Bob", old_contact["contactId"], old["connectionCode"]),
+        (alice, alias, confirmed["contactId"], current["connectionCode"]),
+        (replacement, "Alice", owner_contact["contactId"], current["connectionCode"]),
+    ):
+        reopened = client.command(f"/code {peer}")
+        saved = reopened["contact"]
+        require(reopened["connectionCode"] == expected_code and "connectionCode" in saved["activeConn"]
+                and saved["contactId"] == expected_id,
+                "the verified correspondent changed or lost verification after restart")
+    queued_after_restart = "synthetic-message-addressed-to-retired-device-after-restart"
+    sent = alice.command(f"@Bob {queued_after_restart}")
+    require(sent["type"] == "newChatItems" and has_message(sent, queued_after_restart),
+            "the retired conversation did not accept the post-restart test item")
+    exchange(alice, replacement, alias, "synthetic-replacement-message-after-restart")
+    exchange(replacement, alice, "Alice", "synthetic-replacement-reply-after-restart")
+    require(replacement.observe(
+        "newChatItems", lambda event: any(has_message(event, text) for text in (queued, queued_after_restart)),
+        seconds=8,
+    ) is None, "a retired conversation item reached the reopened replacement profile")
     return {
         "same_display_name_separate_contact": True,
         "prior_verification_inherited": False,
@@ -307,6 +337,9 @@ def verify_replacement_contact(alice, replacement):
         "replacement_contact_code": "verified_on_both_endpoints",
         "replacement_direct_delivery": "delivered_both_directions",
         "old_contact_delivery_to_replacement": "not_observed_for_8_seconds",
+        "verification_preserved_after_client_restart": True,
+        "replacement_delivery_after_client_restart": "delivered_both_directions",
+        "old_contact_delivery_after_client_restart": "not_observed_for_8_seconds",
     }
 
 
@@ -332,7 +365,7 @@ def create_private_group(owner, name, members):
     return group, member_group_ids, joined_members
 
 
-def verify_group_separation(alice, bob, carol):
+def verify_group_separation(alice, bob, carol, *, relay_directory):
     control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
     private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
     outbound = "synthetic-private-group-only-outbound"
@@ -358,7 +391,9 @@ def verify_group_separation(alice, bob, carol):
     require(bob.observe(
         "newChatItems", lambda event: has_message(event, outbound) or has_message(event, reply), seconds=8,
     ) is None, "a contact outside the private group received its content")
+    relay_files = verify_relay_storage(relay_directory, (outbound.encode(), reply.encode()))
     return {
+        "relay_files_without_group_fixture_plaintext": relay_files,
         "uninvited_join": "rejected",
         "private_delivery": "delivered_both_directions",
         "sampled_group_pair_reported_pq_ratchet": private_ratchet,
@@ -496,17 +531,26 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
     return report
 
 
+def transfer_file_id(event, name):
+    for item in event["chatItems"]:
+        transfer = item["chatItem"].get("file", {})
+        if transfer.get("fileName") == name:
+            return transfer["fileId"]
+    return None
+
+
 def offer_transfer(sender, recipient, peer, source):
     sender.command(f"/f @{peer} {source}")
+    event = recipient.event("newChatItems", lambda update: transfer_file_id(update, source.name) is not None)
+    return transfer_file_id(event, source.name)
 
-    def has_transfer(item):
-        return item["chatItem"].get("file", {}).get("fileName") == source.name
 
-    items = recipient.event("newChatItems", lambda event: any(
-        has_transfer(item) for item in event["chatItems"]
-    ))["chatItems"]
-    file_item = next(item for item in items if has_transfer(item))
-    return file_item["chatItem"]["file"]["fileId"]
+def receive_transfer(recipient, file_id, destination, source_data, *, seconds=25):
+    accepted = recipient.command(f"/fr {file_id} {destination}")
+    require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
+    completed = recipient.observe("rcvFileComplete", lambda _: True, seconds=seconds)
+    require(completed is not None, f"attachment did not complete within {seconds}s")
+    require(destination.read_bytes() == source_data, "downloaded file differed")
 
 
 def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
@@ -517,24 +561,21 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
     source_data = source.read_bytes()
     verified_relay_files = 0
     if relay_messages:
-        verified_relay_files = verify_relay_storage(directory, relay_messages, source_data)
-    accepted = recipient.command(f"/fr {file_id} {destination}")
-    require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
-    recipient.event("rcvFileComplete")
-    require(destination.read_bytes() == source_data, "downloaded file differed")
+        queued_files = directory / "queued-files"
+        eventually(lambda: sum(file.stat().st_size for file in queued_files.rglob("*")
+                               if file.is_file()) >= len(source_data),
+                   "XFTP did not queue the transferred file for inspection")
+        markers = tuple(message.encode() for message in relay_messages)
+        markers += (source_data[:32], source_data[-32:])
+        verified_relay_files = verify_relay_storage(directory, markers)
+    receive_transfer(recipient, file_id, destination, source_data)
     return len(source_data), verified_relay_files
 
 
-def verify_relay_storage(directory, messages, file_sample):
+def verify_relay_storage(directory, markers):
     # Inspect only server-owned paths. The test user's client databases and
     # transfer files share a temporary parent with the servers.
-    markers = [message.encode("utf-8") for message in messages]
-    markers.extend((file_sample[:32], file_sample[-32:]))
     relay_directories = ("smp-config", "smp-state", "xftp-config", "xftp-state", "queued-files")
-    queued_files = directory / "queued-files"
-    eventually(lambda: sum(file.stat().st_size for file in queued_files.rglob("*")
-                           if file.is_file()) >= len(file_sample),
-               "XFTP did not queue the transferred file for inspection")
     files = [directory / "smp.log", directory / "xftp.log"]
     for relay_directory in relay_directories:
         files.extend(path for path in (directory / relay_directory).rglob("*") if path.is_file())

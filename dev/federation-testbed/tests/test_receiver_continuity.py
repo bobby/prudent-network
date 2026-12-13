@@ -10,6 +10,7 @@ STATE = ".prudent-withdrawals.json"
 FRAGMENT = "90-prudent-withdrawals.yaml"
 DENIED = "21" * 32
 UNEXPLAINED = "42" * 32
+COLLECTION_ID = "74" * 32
 
 
 class ReceiverContinuityTest(unittest.TestCase):
@@ -63,19 +64,48 @@ class ReceiverContinuityTest(unittest.TestCase):
         self.assertEqual(status["last_acknowledged_generation"], 3)
         self.assertEqual(self.call("prepare-start").returncode, 0)
         self.assertEqual(json.loads((self.config / FRAGMENT).read_text()), self.fragment([DENIED]))
-        self.assertEqual(json.loads((self.continuity / STATE).read_text()), state)
+        self.assertEqual(json.loads((self.continuity / STATE).read_text()),
+                         {**state, "reload_pending": True})
+
+    def test_matching_fragment_requires_fresh_acknowledgement_at_start(self):
+        state = self.seed_legacy()
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        fragment = (self.config / FRAGMENT).read_bytes()
+
+        for _ in range(2):
+            self.assertEqual(self.call("prepare-start").returncode, 0)
+            self.assertEqual((self.config / FRAGMENT).read_bytes(), fragment)
+            self.assertEqual(json.loads((self.continuity / STATE).read_text()),
+                             {**state, "reload_pending": True})
+            result = self.call("status", "--receipt", "site-a", "--collection-id", COLLECTION_ID)
+            self.assertEqual(result.returncode, 0)
+            receipt = json.loads(result.stdout)
+            self.assertEqual(receipt["target_generation"], 3)
+            self.assertEqual(receipt["last_acknowledged_generation"], 3)
+            self.assertTrue(receipt["reload_pending"])
 
     def test_receipt_binds_inventory_without_listing_fingerprints(self):
         self.seed_legacy()
         self.assertEqual(self.call("init-continuity").returncode, 0)
-        result = self.call("status", "--receipt", "site-a")
+        result = self.call("status", "--receipt", "site-a", "--collection-id", COLLECTION_ID)
         self.assertEqual(result.returncode, 0)
         receipt = json.loads(result.stdout)
         self.assertEqual(receipt["receiver"], "site-a")
+        self.assertEqual(receipt["collection_id"], COLLECTION_ID)
         self.assertEqual(receipt["last_acknowledged_generation"], 3)
         self.assertEqual(receipt["publisher_deployment_sha256"], "ab" * 32)
         self.assertRegex(receipt["inventory_sha256"], r"^[a-f0-9]{64}$")
         self.assertNotIn(DENIED, result.stdout)
+
+    def test_receipts_require_a_valid_collection_id(self):
+        self.seed_legacy()
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        for options in (("--receipt", "site-a"),
+                        ("--receipt", "site-a", "--collection-id", "too-short"),
+                        ("--collection-id", COLLECTION_ID)):
+            result = self.call("status", *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
 
     def test_pending_target_survives_crash_before_fragment_write(self):
         state = self.seed_legacy()

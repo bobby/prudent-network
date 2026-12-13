@@ -177,6 +177,16 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         root.join("root.cbor").display(), root.join("snapshot.cbor").display(),
         root.join("status.sqlite").display(), root.join("checkpoint.sqlite").display(),
     )).unwrap();
+    let encode_status = |bucket: &StatusListBucket| {
+        Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &issuer_secrets.ed25519,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
     let write_status = |generation, issued_at, bit| {
         let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
         gzip.write_all(&[bit]).unwrap();
@@ -191,13 +201,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             frozen: false,
             bitstring: gzip.finish().unwrap(),
         };
-        let signed = Ed25519Envelope::sign(
-            bucket.encode_payload(),
-            CosePurpose::StatusBucket,
-            &issuer_secrets.ed25519,
-        )
-        .unwrap();
-        let signed = signed.encode().unwrap();
+        let signed = encode_status(&bucket);
         if let Some(source) = &https {
             fs::write(source.directory.join("status.cose"), &signed).unwrap();
             if generation != 1 {
@@ -451,6 +455,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     ));
     let reconcile_record = |expected: &str, retained: &Path| {
         mesh_command()
+            .env(
+                "RUST_LOG",
+                "prudent_admission::verifier::status_https=debug",
+            )
             .args(["reconcile-nebula-withdrawal", "--config"])
             .arg(&config)
             .args(["--deployment", expected])
@@ -465,9 +473,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
     let mut old_record: serde_json::Value =
         serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    assert_eq!(old_record["version"], 2);
-    old_record["version"] = 1.into();
-    let old_path = root.join("unscoped-record.json");
+    assert_eq!(old_record["version"], 3);
+    old_record["version"] = 2.into();
+    old_record.as_object_mut().unwrap().remove("credential_id");
+    let old_path = root.join("unbound-record.json");
     fs::write(&old_path, serde_json::to_vec(&old_record).unwrap()).unwrap();
     fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!reconcile_record(&deployment, &old_path).status.success());
@@ -499,7 +508,20 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             let blocked = invoke(member_keys.thumbprint().0);
             assert!(!blocked.status.success() && !output.exists());
             fs::rename(offered, &output).unwrap();
-            Some(bytes)
+            let mut seed = AdmissionSnapshot::decode(&bytes).unwrap();
+            let mut partial = AdmissionSnapshot::load_from_file(&catalogue).unwrap();
+            let envelope = Ed25519Envelope::decode(&seed.buckets[0].envelope_bytes).unwrap();
+            let mut sibling = StatusListBucket::decode_payload(&envelope.payload).unwrap();
+            sibling.bucket = 1;
+            sibling.bucket_url = url.replace("/0.cbor", "/1.cbor");
+            let sibling = SnapshotBucket {
+                url: sibling.bucket_url.clone(),
+                envelope_bytes: encode_status(&sibling),
+            };
+            partial.buckets.push(sibling.clone());
+            fs::write(&catalogue, partial.encode()).unwrap();
+            seed.buckets.push(sibling.clone());
+            Some((bytes, seed, sibling))
         } else {
             None
         };
@@ -510,8 +532,38 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert_eq!(withdrawn["unavailable_buckets"], 0);
         assert_eq!(withdrawn["https_catalogue_unavailable"], false);
         assert_eq!(withdrawn["invalid_catalogue_entries"], usize::from(online));
+        assert_eq!(withdrawn["unavailable_refreshes"], usize::from(online));
         assert!(marker.is_file());
-        if let Some(bytes) = original_catalogue {
+        if let (Some(source), Some((bytes, clean, sibling))) = (&https, original_catalogue) {
+            assert!(source.request_log().contains("/status/1.cbor 503"));
+            let served = source.directory.join("sibling-status.cose");
+            let envelope = Ed25519Envelope::decode(&sibling.envelope_bytes).unwrap();
+            let mut mismatched = StatusListBucket::decode_payload(&envelope.payload).unwrap();
+            let private_url = "https://private-status.example/synthetic-operator-reference";
+            mismatched.bucket_url = private_url.into();
+            fs::write(&served, encode_status(&mismatched)).unwrap();
+            fs::write(&catalogue, clean.encode()).unwrap();
+            let rejected = reconcile(&deployment);
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                !stderr.contains(private_url) && !stderr.contains(&sibling.url),
+                "debug refresh diagnostics disclosed a bucket URL"
+            );
+            let summary: serde_json::Value = serde_json::from_slice(&checked(rejected)).unwrap();
+            assert_eq!(summary["invalid_catalogue_entries"], 0);
+            assert_eq!(summary["unavailable_refreshes"], 1);
+            assert_eq!(summary["withdrawal_confirmed"], true);
+            assert!(marker.is_file());
+
+            fs::write(&served, sibling.envelope_bytes).unwrap();
+            let recovered: serde_json::Value =
+                serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+            assert_eq!(recovered["invalid_catalogue_entries"], 0);
+            assert_eq!(recovered["unavailable_refreshes"], 0);
+            assert_eq!(recovered["unavailable_buckets"], 0);
+            assert_eq!(recovered["withdrawal_confirmed"], true);
+            assert!(source.request_log().contains("/status/1.cbor 200"));
+            assert!(marker.is_file());
             fs::write(&catalogue, bytes).unwrap();
         }
         fs::remove_file(&output).unwrap();
@@ -893,12 +945,62 @@ fn publish_reconciled_inventory(
     let publish = |directory: &Path, destination: &Path| {
         publish_in_scope(directory, destination, &deployment)
     };
-    let initial: serde_json::Value =
-        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    let initial_publication = publish(&records, &publication);
+    assert!(
+        initial_publication.status.success(),
+        "initial publication failed: {} {}",
+        String::from_utf8_lossy(&initial_publication.stdout),
+        String::from_utf8_lossy(&initial_publication.stderr),
+    );
+    let initial: serde_json::Value = serde_json::from_slice(&initial_publication.stdout).unwrap();
     assert_eq!(initial["published_generation"], 2);
     assert_eq!(initial["marker_spool"]["valid_markers"], 0);
     assert_eq!(initial["marker_spool"]["invalid_markers"], 0);
+    assert_eq!(initial["reconciliation"]["missing_credentials"], 0);
+    assert_eq!(
+        initial["reconciliation_coverage"]["roster_unavailable"],
+        false
+    );
+    assert_eq!(initial["reconciliation_coverage"]["new_credentials"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
+
+    // A missing record must be visible even though the rest of the
+    // configured directory is readable and its records check out.
+    let absent = records.join("withdrawal.saved");
+    let rotated = records.join("rotation.json");
+    let rotated_saved = records.join("rotation.saved");
+    fs::rename(records.join("withdrawal.json"), &absent).unwrap();
+    // Both certificates originally used the same device and Member VC.
+    let one_record = publish(&records, &publication);
+    let one_record: serde_json::Value = serde_json::from_slice(&checked(one_record)).unwrap();
+    assert_eq!(one_record["reconciliation"]["missing_credentials"], 0);
+    fs::rename(&rotated, &rotated_saved).unwrap();
+    let incomplete = publish(&records, &publication);
+    fs::rename(&absent, records.join("withdrawal.json")).unwrap();
+    assert_eq!(incomplete.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&incomplete.stdout).unwrap();
+    assert_eq!(report["reconciliation"]["missing_credentials"], 1);
+    assert_eq!(report["published_generation"], 2);
+    assert_eq!(report["changed"], false);
+
+    // A well-formed record for the same device but another credential
+    // leaves the issued credential uncovered.
+    let record = records.join("withdrawal.json");
+    let original = fs::read(&record).unwrap();
+    let mut unrelated: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    unrelated["credential_id"] = serde_json::to_value([0x35u8; 16]).unwrap();
+    fs::write(&record, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+    let wrong_credential = publish(&records, &publication);
+    fs::write(&record, original).unwrap();
+    fs::rename(rotated_saved, rotated).unwrap();
+    assert_eq!(wrong_credential.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&wrong_credential.stdout).unwrap();
+    assert_eq!(report["reconciliation"]["invalid_records"], 0);
+    assert_eq!(report["reconciliation"]["missing_credentials"], 1);
+    assert_eq!(report["changed"], false);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    assert_eq!(restored["reconciliation"]["missing_credentials"], 0);
 
     let inventory = |path: &Path| {
         let mut command = Command::new(python);

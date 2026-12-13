@@ -46,9 +46,13 @@ The consumer evidence workflow also runs the stock Nebula enrollment and
 withdrawal commands against a synthetic HTTPS authority on loopback. The
 test requires both the signed checkpoint and current signed status for new
 enrollment. It checks that a source outage prevents issuance even with
-retained positive status, and that a previously authenticated withdrawal
-still publishes during a status outage. Two isolated Linux receivers then
-apply those signed publications. Each receiver first accepts traffic from
+retained positive status. During withdrawal, a valid configured sibling
+bucket returns HTTP 503 while the affected bucket serves a fresh signed
+revocation. Reconciliation reports the failed refresh and emits the
+withdrawal marker. When the sibling recovers, the failure counts clear
+and the withdrawal remains in force. A previously authenticated withdrawal
+still publishes during a full status outage. Two isolated Linux receivers
+then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
 publication stops the old key's traffic while the replacement stays
@@ -65,18 +69,23 @@ agent. Supply every approved endpoint address including its prefix. Repeat
 Use `issue` to derive the certificate's public key and groups from the
 manifest, cap its duration, verify the resulting certificate against the
 receiver CA bundle, and commit its fingerprint before emitting the certificate
-PEM. It checks both recorded withdrawals and the local marker for the member.
-The member already holds the corresponding device private key.
+PEM. Before and after the commit, it checks recorded withdrawals, recorded
+host-key retirements, and the local withdrawal marker. A deny first observed
+after the commit suppresses certificate output and keeps the committed
+fingerprint available for the blocklist. The member already holds the
+corresponding device private key.
 
 Initialize one inventory per deployment with its nonzero deployment ID.
 The ID must match the value used when projecting manifests and markers and
 when signing publications. A mismatched inventory refuses the operation
 before the publisher reconciles records or signs a snapshot.
 
-Verify the signer's clock before initializing its inventory. The issuer
-blocks certificate release when its clock falls below the retained floor.
-Local withdrawal remains available. The revised inventory schema records
-each certificate's public host key. Earlier pre-release inventories lack
+Verify the signer's clock before initializing its inventory. The issuer checks
+time both before and after the inventory commit. If the clock regresses
+or the certificate expires across that commit, the issuer withholds the
+certificate bytes and keeps the committed fingerprint available for
+withdrawal. Local withdrawal remains available. The revised inventory schema
+records each certificate's public host key. Earlier pre-release inventories lack
 that information and cannot be opened by the new signer. Retain them as
 restricted evidence and retire the earlier deployment's CA trust before
 reprovisioning a fresh inventory and receiver baseline.
@@ -224,8 +233,11 @@ deployment's authorized client certificates and disable request histories.
 The one-shot receiver command can run under the operator's usual scheduler.
 It verifies the HTTPS server identity and then verifies the signed artifact
 before updating the receiver. The endpoint must speak HTTP/1.1 over TLS 1.3
-and provide a `Content-Length` for the binary artifact. A failed poll exits
-without changing the locally retained withdrawal state.
+and provide a `Content-Length` for the binary artifact. If the transfer fails
+and independent continuity storage contains a pending target for the
+configured publisher and deployment, the receiver retries that retained
+reload. The sync still exits unsuccessfully to report the failed transfer.
+Use `status` to check whether the retained generation is now acknowledged.
 
 ```sh
 python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
@@ -290,9 +302,16 @@ and the Site's issuer configuration at
 `.json` records, a private `markers` spool, and an `authority` directory
 for the configured protected status history. Keep these paths out of the
 served publications directory. Each activation scans enrollment records
-once before publishing. A failed source or invalid record appears in the
-aggregate reconciliation report. Confirmed withdrawals still publish, and
-the service reports a nonzero result when reconciliation is incomplete.
+once before publishing. It compares valid records with the device and
+credential pairs with unexpired certificates in the issuance inventory,
+excluding recorded device withdrawals and host-key retirements. Check the aggregate report for missing credentials, invalid
+records, unavailable sources, and new issuances that arrived during the
+scan. Confirmed withdrawals still publish. The service returns a nonzero
+result when reconciliation is incomplete, including when it cannot read the
+issuance roster. Previous records without a credential identifier must be
+recreated from verified enrollment evidence. Preserve the existing receiver
+blocklists while doing so.
+[Reconciliation coverage](../../decisions/ADR-0162-nebula-reconciliation-coverage.md)
 
 The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
 receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
@@ -327,8 +346,10 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
 Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
 before starting or restarting the receiver. It installs the retained denies
 before Nebula begins listening. A missing or unstaged independent state stops
-startup. The first online sync records a live reload acknowledgement. Use the
-same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
+startup. The drop-in marks the retained generation pending on every start.
+A previous acknowledgement remains visible as history. The next sync can
+confirm the new daemon's reload even when the publisher is unreachable. Use
+the same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
 recovery copy of the latest independent state in separate custody.
 [Receiver restore design](../../decisions/ADR-0154-nebula-receiver-restore-continuity.md)
 
@@ -345,30 +366,34 @@ check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · 
 ## Check a complete set of Nebula receiver acknowledgements
 
 Assign each expected receiver a short synthetic label before the drill.
-Collect its receipt through an authenticated operator channel or directly
-at its local console. Keep the receipt files in the restricted operator
-record.
+Generate one new random collection ID at the start of each fleet check,
+including after any restart or restore. Use that same ID on every receiver
+through an authenticated operator channel or at the local console. Run the
+receiver command once on each receiver with its assigned label. Keep the
+receipt files in the restricted operator record.
 
 ```sh
+collection_id=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
 sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
-  status --receipt site-a > site-a.json
+  status --receipt site-a --collection-id "$collection_id" > site-a.json
 
 python3 -B ./scripts/nebula-check-acknowledgements.py \
   --snapshot "$approved_snapshot" --deployment "$deployment_id" \
   --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" \
+  --collection-id "$collection_id" \
   --expect-receiver site-a --expect-receiver site-b \
   --receipt site-a=site-a.json --receipt site-b=site-b.json
 ```
 
 The collector verifies the signed publication against the pinned deployment
 and compares each receipt to its exact inventory and publisher binding. It
-exits unsuccessfully if an expected receipt is missing, pending, bound to a
-different publication or receiver, or incomplete. Receipts describe the
-retained target and reload acknowledgement and include no certificate
-fingerprints or connection logs. Their origin depends on authenticated
-operator collection. Field operators measure actual denial and unaffected
-traffic separately.
+exits unsuccessfully for a missing, pending, mismatched, or incomplete
+receipt. A receipt from an earlier collection fails even when the inventory
+is unchanged. Receipts describe the retained target and reload
+acknowledgement. Keep using an authenticated operator channel to verify
+their origin and measure actual denial and unaffected traffic separately.
 [Receiver runbook](../../docs/pilot-operator-runbook.md)
 
 ## Run an observation smoke
@@ -575,13 +600,27 @@ the synthetic guard controls. The field trial still checks real device
 and OS behavior, including mobile notifications and resolver paths.
 
 Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
-SimpleX clients and local SMP/XFTP services. There is one intersite link
-and no internet route. The probe checks cross-site messaging before
-cutting the link. While the link is down, both LANs still exchange text
-locally and verify a file transfer. The cross-site message is accepted by
-the sender without observed delivery while isolated. When the link
-returns, the recipient must receive that pending message and send a fresh
-reply using the same correspondent code. The hosted Consumer evidence job
+SimpleX clients and local SMP/XFTP services. Cross-site participants pin the
+partner XFTP relay for downloads while their local relay handles uploads.
+There is one intersite link and no internet route. The probe checks cross-site
+text and file delivery before cutting the link. A separate synthetic
+attachment exercises storage integrity. The probe checks relay files for
+plaintext markers, changes one fixture chunk in the relay's storage, and
+requires the receiving client to report a digest mismatch and publish
+no attachment bytes. Before cutting the link, the probe applies 90 ms of
+delay, 5% packet loss, and an immediate-send gap of six packets on each
+inter-Site interface with Linux netem. A numbered datagram control observes
+delay, loss, and reordered arrivals in each direction. With the same queues
+still in place, SimpleX delivers fresh text and byte-verified files both ways.
+Use a Linux kernel with `sch_netem` for the two-Site check.
+[Linux netem reference](https://man7.org/linux/man-pages/man8/tc-netem.8.html)
+
+While the link is down, both LANs still exchange text
+and verify a local file transfer. Both cross-site senders accept a synthetic
+message and attachment. Each recipient has an eight-second observation
+window for unexpected delivery. After reconnecting, both receivers must get
+the pending text and verify the downloaded attachment bytes. A fresh reply
+must use the existing correspondent code. The hosted Consumer evidence job
 runs this rehearsal. Real mobile clients, independent Site authorities,
 and physical connectivity and power remain field checks.
 
@@ -627,8 +666,12 @@ profile with the old display name. The correspondent sees it as distinct
 and unverified, rejects the old verification code, and verifies the new
 one before exchanging text. A queued message addressed to the old contact
 stays out of the new conversation during the eight-second observation.
-The field trial still covers witnessed human and device enrollment and
-the mobile app workflow.
+The probe reopens both clients from the original databases, checks that the
+verified contacts retain their separate identities, then exchanges fresh text
+both ways. The replacement receives neither the earlier test item queued for
+the old contact nor a fresh item addressed to that old contact during the
+post-restart observation. The field trial still covers witnessed human and
+device enrollment and the mobile app workflow.
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'

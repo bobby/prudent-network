@@ -187,10 +187,18 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["signed_authority_status_failure_isolated"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
+    assert_eq!(report["pending_reload_recovered_without_publisher"], true);
     assert_eq!(report["atomic_publication"], true);
     assert_eq!(report["inventory_recovery_checked"], true);
     assert_eq!(report["clock_regression_blocked_issuance"], true);
     assert_eq!(report["clock_regression_permitted_withdrawal"], true);
+    assert_eq!(report["expired_certificate_suppressed_at_release"], true);
+    assert_eq!(
+        report["regressed_clock_suppressed_certificate_at_release"],
+        true
+    );
+    assert_eq!(report["withdrawal_suppressed_certificate_at_release"], true);
+    assert_eq!(report["retirement_suppressed_certificate_at_release"], true);
     assert_eq!(report["recovery_checked_signer_floor"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
@@ -241,6 +249,9 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     let fleet = &report["fleet_acknowledgements"];
     assert_eq!(fleet["partitioned_receiver"], "different_inventory");
     assert_eq!(fleet["missing_receiver"], "missing");
+    let pending = &fleet["pending_after_restart"];
+    assert_eq!(pending["receiver-1"], "wrong_collection");
+    assert_eq!(pending["receiver-5"], "reload_unconfirmed");
     let restarted = &fleet["after_restart"];
     assert_eq!(restarted["generation"], 3);
     assert_eq!(restarted["complete"], true);
@@ -315,6 +326,18 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         );
         assert_eq!(
             replacement["old_contact_delivery_to_replacement"],
+            "not_observed_for_8_seconds"
+        );
+        assert_eq!(
+            replacement["verification_preserved_after_client_restart"],
+            true
+        );
+        assert_eq!(
+            replacement["replacement_delivery_after_client_restart"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            replacement["old_contact_delivery_after_client_restart"],
             "not_observed_for_8_seconds"
         );
         assert_eq!(simplex["previously_verified_contact"], true);
