@@ -214,10 +214,14 @@ INSERT INTO inventory VALUES (1, 0);
 """
 
 
-def private_inventory(path, initialize=False):
-    directory = path.parent.stat()
-    if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+def check_inventory_directory(path):
+    directory = path.stat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
         raise InvalidInput("inventory directory must be private and owned by the operator")
+
+
+def private_inventory(path, initialize=False, *, read_only=False):
+    check_inventory_directory(path.parent)
     if initialize:
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
@@ -225,7 +229,8 @@ def private_inventory(path, initialize=False):
     if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
             or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
         raise InvalidInput("inventory file must be private and owned by the operator")
-    return sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5,
+    mode = "ro" if read_only else "rw"
+    return sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5,
                            isolation_level=None)
 
 
@@ -234,7 +239,11 @@ def initialize(path):
         database.execute("PRAGMA synchronous = FULL")
         database.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; "
                                f"PRAGMA application_id = {APPLICATION_ID}; COMMIT;")
-    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    sync_inventory_directory(path.parent)
+
+
+def sync_inventory_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)
     finally:
@@ -330,6 +339,79 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
+def check_schema(database):
+    if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+            or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
+        raise InvalidInput("unexpected inventory schema")
+
+
+def recovery_state(database):
+    database.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
+    database.execute("BEGIN")
+    check_schema(database)
+    if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+        raise InvalidInput("inventory integrity check failed")
+    generation, = database.execute("SELECT generation FROM inventory WHERE id = 1").fetchone()
+    issued = set()
+    for record in database.execute(
+        "SELECT fingerprint, subject, ca, vc_id, expiry_ms FROM issued LIMIT ?", (MAX_RECORDS + 1,),
+    ):
+        fingerprint, subject, ca, vc_id, expiry = record
+        identifier(fingerprint, HEX32, "stored fingerprint")
+        identifier(subject, HEX32, "stored subject")
+        identifier(ca, HEX32, "stored CA fingerprint")
+        identifier(vc_id, HEX16, "stored credential identifier")
+        if type(expiry) is not int or not 0 < expiry < 2**63:
+            raise InvalidInput("invalid stored certificate expiry")
+        issued.add(record)
+    withdrawn = set()
+    for subject, in database.execute("SELECT subject FROM withdrawn LIMIT ?", (MAX_RECORDS + 1,)):
+        withdrawn.add(identifier(subject, HEX32, "stored withdrawn subject"))
+    if (len(issued) > MAX_RECORDS or len(withdrawn) > MAX_RECORDS
+            or generation != len(issued) + len(withdrawn)):
+        raise InvalidInput("inventory generation does not match its issuance and withdrawal records")
+    database.commit()
+    return generation, issued, withdrawn
+
+
+def backup_inventory(database, destination):
+    check_inventory_directory(destination.parent)
+    deadline = time.monotonic() + 30
+
+    def backup_progress(*_):
+        if time.monotonic() > deadline:
+            raise InvalidInput("inventory backup did not finish within its time budget")
+
+    with tempfile.NamedTemporaryFile(dir=destination.parent, mode="w+b", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
+                database.backup(copy, pages=256, progress=backup_progress)
+                generation, _, _ = recovery_state(copy)
+            os.fsync(file.fileno())
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                raise InvalidInput("inventory backup already exists") from None
+        finally:
+            temporary.unlink(missing_ok=True)
+    sync_inventory_directory(destination.parent)
+    print(json.dumps({"generation": generation}))
+
+
+def check_recovery(database, reference_path):
+    with closing(private_inventory(reference_path, read_only=True)) as reference:
+        reference_generation, reference_issued, reference_withdrawn = recovery_state(reference)
+    generation, issued, withdrawn = recovery_state(database)
+    if generation < reference_generation:
+        raise InvalidInput("recovered inventory generation regressed")
+    if not reference_issued.issubset(issued):
+        raise InvalidInput("recovered inventory lost or changed a certificate record")
+    if not reference_withdrawn.issubset(withdrawn):
+        raise InvalidInput("recovered inventory lost a recorded withdrawal")
+    print(json.dumps({"generation": generation, "reference_generation": reference_generation}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
@@ -351,14 +433,25 @@ def main():
     spool = operations.add_parser("withdraw-spool")
     spool.add_argument("--directory", type=Path, required=True)
     operations.add_parser("snapshot")
+    backup = operations.add_parser("backup")
+    backup.add_argument("--out", type=Path, required=True)
+    recovery = operations.add_parser("check-recovery")
+    recovery.add_argument("--reference", type=Path, required=True)
     args = parser.parse_args()
     if args.operation == "init":
         initialize(args.inventory)
         return
-    with closing(private_inventory(args.inventory)) as database:
-        if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
-                or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
-            raise InvalidInput("unexpected inventory schema")
+    read_only = args.operation in {"backup", "check-recovery", "snapshot"}
+    with closing(private_inventory(args.inventory, read_only=read_only)) as database:
+        check_schema(database)
+        if args.operation == "backup":
+            backup_inventory(database, args.out)
+            return
+        if args.operation == "check-recovery":
+            if args.inventory.resolve() == args.reference.resolve():
+                raise InvalidInput("use a separately retained reference inventory")
+            check_recovery(database, args.reference)
+            return
         if args.operation == "snapshot":
             database.execute("BEGIN")
             result = snapshot(database)

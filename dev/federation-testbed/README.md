@@ -87,8 +87,30 @@ cannot establish coverage. `snapshot` outputs a generation and a receiver
 `pki.blocklist` object, with the count of withdrawals that lack issuance
 records. Integrators must merge the fingerprint list with existing receiver
 configuration and preserve other denies. Publishing the snapshot gives no
-receiver apply acknowledgement. Whole-database restore and multi-operator
-coordination require separate continuity and recovery controls. [ADR-0149](../../decisions/ADR-0149-nebula-issuance-inventory.md)
+receiver apply acknowledgement. [ADR-0149](../../decisions/ADR-0149-nebula-issuance-inventory.md)
+
+### Rehearse an issuance inventory restore
+
+Create a consistent SQLite backup in a private directory and retain a recent
+copy independently of the live host. Use distinct backup names so an older
+restore cannot overwrite the comparison point. Pause issuance and publication
+while evaluating a candidate restore. Have the second operator check it against
+the latest independently retained copy before restoring service.
+
+```sh
+inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
+python3 "$inventory" --inventory "$live_inventory" backup --out "$new_backup"
+python3 "$inventory" --inventory "$candidate_restore" check-recovery \
+  --reference "$independently_retained_inventory"
+```
+
+The check requires every certificate record and recorded withdrawal from the
+reference to survive unchanged. It reports only inventory generations. Reconcile
+issuance and withdrawal decisions recorded since the comparison copy, then
+verify the signed publication and each receiver's acknowledgement. Preserve
+its last applied blocks through the rehearsal and measure actual denial and
+retained-client traffic before resuming. The reference and any later records
+require operator custody independently of the restored host.
 
 ## Apply a trusted snapshot on a Linux receiver
 
