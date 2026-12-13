@@ -28,6 +28,7 @@ MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_RECORDS = 65536
+MAX_PILOT_CREDENTIALS = 16
 # Bounded copies of standalone backups for the fixed-width inventory tables.
 MAX_REFERENCE_BYTES = 128 * 1024 * 1024
 MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
@@ -553,6 +554,29 @@ def check_recovery(database, inventory_path, reference_path, deployment, expecte
     return {"generation": generation, "reference_generation": reference_generation}
 
 
+def pilot_credentials(args, deployment):
+    subject = identifier(args.subject, HEX32, "pilot subject")
+    cutoff = args.earliest_baseline_ms
+    if not 0 < cutoff < 2**63:
+        raise InvalidInput("invalid pilot baseline time")
+    generation, issued, withdrawn, _, _ = verified_reference_state(args.inventory, deployment, args.reference_sha256)
+    if subject in withdrawn:
+        raise InvalidInput("pilot reference already records withdrawal for this subject")
+    fingerprints = sorted(fingerprint for fingerprint, member, _, _, _, expiry in issued
+                          if member == subject and expiry > cutoff)
+    if len(fingerprints) > MAX_PILOT_CREDENTIALS:
+        raise InvalidInput("pilot credential roster exceeds the limit")
+    return {
+        "version": 1,
+        "deployment": deployment,
+        "subject": subject,
+        "earliest_baseline_ms": cutoff,
+        "inventory_sha256": args.reference_sha256,
+        "generation": generation,
+        "fingerprints": fingerprints,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
@@ -584,6 +608,10 @@ def main():
     backup.add_argument("--out", type=Path, required=True)
     recovery = operations.add_parser("check-recovery")
     recovery.add_argument("--reference", type=Path, required=True)
+    pilot = operations.add_parser("pilot-credentials")
+    pilot.add_argument("--reference-sha256", required=True)
+    pilot.add_argument("--subject", required=True)
+    pilot.add_argument("--earliest-baseline-ms", type=int, required=True)
     for operation in (snapshot_operation, recovery):
         operation.add_argument("--reference-sha256", help="independently approved digest of the private reference backup")
     args = parser.parse_args()
@@ -594,6 +622,9 @@ def main():
         raise InvalidInput("deployment identifier cannot be zero")
     if args.operation == "init":
         initialize(args.inventory, deployment)
+        return
+    if args.operation == "pilot-credentials":
+        print(json.dumps(pilot_credentials(args, deployment)))
         return
     read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot",
                                    "reconciliation-roster"}
