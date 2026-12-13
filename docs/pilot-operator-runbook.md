@@ -117,6 +117,9 @@ and status authority changes in the field acceptance record.
    uplinks and cellular fallback while leaving local infrastructure powered.
    Test local delivery after a relay and endpoint restart. Record the status of
    messages for an unreachable site and check their fate after reconnection.
+   Use the [outage worksheet](pilot-field-acceptance.md#record-the-measured-two-site-outage)
+   to capture the shared disconnection interval, each Site's local connectivity
+   and both clock uncertainty bounds.
 2. Use an unexpired certificate as a control against a certificate that expires
    during publisher loss. Measure authorization and traffic outcomes against
    the approved time policy. Publish a withdrawal while one site is isolated.

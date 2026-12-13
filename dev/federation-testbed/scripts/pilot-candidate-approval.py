@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 
+import pilot_outage
 from pilot_evidence import (
     SHA256, InputError, duration, invalid_constant, object_fields, read_json,
     text_pattern, unique_object, version_one,
@@ -72,7 +73,9 @@ def candidate_binding(args):
     }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
     binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
-    return binding
+    return binding, candidate["operating_limits"] | {
+        "minimum_isolation_ms": deadlines["outage-isolated"]["observation"],
+    }
 
 
 def verify_site_digests(args, binding):
@@ -114,12 +117,15 @@ def validated_plan(kind, path, *arguments):
     return digest, plan
 
 
-def review_evidence(args, binding):
-    common = ("--approval-sha256", binding["approval_sha256"])
+def review_evidence(args, binding, limits):
+    approval = binding["approval_sha256"]
+    outage = pilot_outage.summarize(args.outage_results, approval, limits)
+    maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
+    common = ("--approval-sha256", approval)
     delivery_pass, delivery = check_report(
         "delivery", "foreground-pilot-delivery",
         "--plan", args.delivery_plan, "--approved-plan-sha256", binding["delivery_plan_sha256"],
-        "--results", args.delivery_results, *common,
+        "--results", args.delivery_results, "--maximum-isolation-ms", str(maximum_isolation), *common,
     )
     withdrawal_pass, withdrawal = check_report(
         "withdrawal", "observed-pilot-withdrawal",
@@ -129,11 +135,12 @@ def review_evidence(args, binding):
         "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
         "--receipt-directory", args.receipt_directory,
     )
-    passed = delivery_pass and withdrawal_pass
+    passed = delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
     return (0 if passed else 1), {
         "version": 1,
         "measurement": "jointly-approved-pilot-evidence",
-        "delivery_and_withdrawal_checks_pass": passed,
+        "review_checks_pass": passed,
+        "outage": outage,
         "delivery": delivery,
         "withdrawal": withdrawal,
     }
@@ -153,22 +160,26 @@ def main(argv=None):
     approvals.add_argument("--site-a-approved-sha256", required=True)
     approvals.add_argument("--site-b-approved-sha256", required=True)
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
+    commands.add_parser("outage-worksheet", parents=[files, approvals],
+                        help="list required outage observations for the approved run")
     review = commands.add_parser("review", parents=[files, approvals],
-                                 help="check delivery and withdrawal evidence for the approved run")
-    for name in ("delivery-results", "withdrawal-results", "snapshot", "publisher",
+                                 help="check outage, delivery and withdrawal evidence for the approved run")
+    for name in ("outage-results", "delivery-results", "withdrawal-results", "snapshot", "publisher",
                  "prudent-meshd", "receipt-directory"):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        binding = candidate_binding(args)
+        binding, limits = candidate_binding(args)
         if args.command == "prepare":
             status, report = 0, binding
         else:
             verify_site_digests(args, binding)
             if args.command == "verify":
                 status, report = 0, binding | {"matching_site_digests": 2}
+            elif args.command == "outage-worksheet":
+                status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
             else:
-                status, report = review_evidence(args, binding)
+                status, report = review_evidence(args, binding, limits)
     except InputError as error:
         print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
         return 2
