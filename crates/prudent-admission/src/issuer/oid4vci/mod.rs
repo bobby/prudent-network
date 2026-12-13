@@ -23,7 +23,7 @@
 //!    `tx_code` PIN, returns an `access_token` + `c_nonce`.
 //! 4. **Wallet posts a proof of possession** via
 //!    [`OID4VCIIssuer::handle_credential_request`]: the access token
-//!    plus an `Ed25519Envelope` over `SHA-256(c_nonce ‖ issuer_did)`
+//!    plus an `Ed25519Envelope` over the framed nonce and issuer DID
 //!    signed by the member's Ed25519 signing key, plus the member's
 //!    full four-key bundle. Server verifies the L15 thumbprint, the
 //!    proof signature, builds + signs the `MemberVC`, submits to

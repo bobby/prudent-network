@@ -35,7 +35,7 @@ pub const MAX_OID4VCI_SHORT_STRING_BYTES: usize = 1024;
 /// `c_nonce`) and individual pubkey base64 strings inside
 /// `SubjectKeysWire`. ML-DSA-44 pubkey base64 is ~1750 bytes; 4 KiB
 /// leaves headroom for any future PQ pubkey-size bump.
-pub const MAX_OID4VCI_TOKEN_STRING_BYTES: usize = 4 * 1024;
+pub use prudent_core::oid4vci::MAX_OID4VCI_TOKEN_STRING_BYTES;
 
 /// 16 KiB — the full credential envelope (`CredentialResponse.credential`)
 /// and the proof envelope (`ProofOfPossession.cose_sign1`).
