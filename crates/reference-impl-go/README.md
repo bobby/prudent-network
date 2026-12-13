@@ -27,13 +27,17 @@ regenerates byte-identical compact proofs with Go's standard Ed25519. Its public
 synthetic member seed is explicitly marked in the corpus. This is not the full
 Go membership/status/federation authorization implementation required by #74.
 
-The test-only ADR-0101 status oracle independently verifies all synthetic status
-COSE signatures, strict fields, signed lifetime/freshness boundaries and the
-revocation-preserving publication sequence. Go also encodes and signs all three
-positive bucket claims and compares the envelopes byte for byte against Rust.
-The equality check takes the locked gzip members as inputs. The reader
-independently checks the expanded revocation bits. Durable storage and full Go
-membership and federation authorization remain open under #74.
+The ADR-0101 status oracle and the reusable Go status verifier both check
+the locked signed status corpus. The verifier binds the exact issuer and bucket
+reference, checks the signature and half-open validity interval, bounds gzip
+inflation and exposes indexed revocation checks. Each successor verifies
+against the previous accepted observation, rejecting an earlier observation
+or publication time, a generation rollback or conflict, a size change,
+unfreezing, and cleared revocation bits. The Go encoder independently signs
+and reproduces all three positive Rust envelopes using the locked gzip
+representations. The calling verifier owns durable retention and must supply
+the latest accepted observation. Full Go membership and federation
+authorization remain open under #74.
 
 ADR-0128 implements the bounded deterministic Member VC claim codec,
 the four-key thumbprint and claim verification with caller-pinned issuer
