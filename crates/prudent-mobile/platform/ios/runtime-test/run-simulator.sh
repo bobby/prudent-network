@@ -45,8 +45,13 @@ report="$container/Documents/runtime-report.json"
 run_phase() {
     local phase=$1 thumbprint=${2:-}
     rm -f -- "$report"
-    SIMCTL_CHILD_PRUDENT_RUNTIME_PHASE="$phase" SIMCTL_CHILD_PRUDENT_RUNTIME_THUMBPRINT="$thumbprint" \
-        xcrun simctl launch "$device" "$bundle" >&2 || return 1
+    printf 'Starting iOS runtime phase %s\n' "$phase" >&2
+    if ! SIMCTL_CHILD_PRUDENT_RUNTIME_PHASE="$phase" SIMCTL_CHILD_PRUDENT_RUNTIME_THUMBPRINT="$thumbprint" \
+        xcrun simctl launch "$device" "$bundle" >&2; then
+        xcrun simctl spawn "$device" log show --last 1m --style compact \
+            --predicate "eventMessage CONTAINS '$bundle'" | tail -60 >&2 || true
+        return 1
+    fi
     if ! python3 - "$phase" "$report" <<'PY'
 import json
 from pathlib import Path
