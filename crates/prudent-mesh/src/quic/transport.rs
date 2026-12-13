@@ -124,7 +124,7 @@ pub struct PeerConnection {
     selection: ConnectionSelectionId,
     retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "admission-trust")]
-    admission_validity: Option<prudent_core::clock::DecisionValidity>,
+    admission_validity: Option<std::sync::Arc<prudent_admission::verifier::AdmissionValidity>>,
 }
 
 impl PeerConnection {
@@ -172,48 +172,44 @@ impl PeerConnection {
     }
 
     /// Attach before native registry publication, so every published clone
-    /// inherits the same decision clock and deadline.
+    /// inherits the same admission decision and retained Site authority.
     #[cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
     pub(crate) fn with_admission_validity(
         mut self,
-        validity: prudent_core::clock::DecisionValidity,
+        validity: prudent_admission::verifier::AdmissionValidity,
     ) -> Self {
-        self.admission_validity = Some(validity);
+        self.admission_validity = Some(std::sync::Arc::new(validity));
         self
     }
 
-    /// Monitor an idle native connection independently of status polling.
+    /// Recheck the local authority of an established connection, including when idle.
+    /// Packet dispatch separately checks the deadline without opening storage.
     #[cfg(all(unix, feature = "daemon", feature = "admission-trust", not(madsim)))]
     pub(crate) async fn wait_for_admission_end(&self) -> QuicError {
         let Some(validity) = &self.admission_validity else {
             return std::future::pending().await;
         };
         loop {
-            match self.check_admission(validity) {
+            match validity.check_time_async().await {
                 Ok(now) => {
                     let wait_ms = (validity.valid_until() - now).min(1_000);
                     tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
                 }
-                Err(error) => return error,
+                Err(error) => return self.end_admission(error),
             }
         }
     }
 
     #[cfg(feature = "admission-trust")]
-    fn check_admission(
-        &self,
-        validity: &prudent_core::clock::DecisionValidity,
-    ) -> Result<u64, QuicError> {
-        validity.check().map_err(|error| {
-            if !self.retired.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                self.endpoint
-                    .metrics()
-                    .inc_production_connection_authority_ended();
-                self.connection
-                    .close(1u32.into(), b"member authority ended");
-            }
-            QuicError::AdmissionAuthority(error)
-        })
+    fn end_admission(&self, error: prudent_admission::verifier::VerifierError) -> QuicError {
+        if !self.retired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.endpoint
+                .metrics()
+                .inc_production_connection_authority_ended();
+            self.connection
+                .close(1u32.into(), b"member authority ended");
+        }
+        QuicError::AdmissionAuthority(Box::new(error))
     }
 
     pub(crate) fn ensure_usable(&self) -> Result<(), QuicError> {
@@ -222,7 +218,9 @@ impl PeerConnection {
         }
         #[cfg(feature = "admission-trust")]
         if let Some(validity) = &self.admission_validity {
-            self.check_admission(validity)?;
+            validity
+                .check_deadline()
+                .map_err(|error| self.end_admission(error))?;
         }
         Ok(())
     }

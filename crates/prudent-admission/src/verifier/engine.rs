@@ -175,19 +175,46 @@ impl SiteRootGuard {
     }
 }
 
-struct VerifierValidity {
+/// The local authority of a verified admission decision.
+#[derive(Clone)]
+pub struct AdmissionValidity {
     time: DecisionValidity,
     #[cfg(feature = "durable-status")]
     root: Option<SiteRootGuard>,
 }
 
-impl core::fmt::Debug for VerifierValidity {
+impl core::fmt::Debug for AdmissionValidity {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.time.fmt(f)
     }
 }
 
-impl VerifierValidity {
+impl AdmissionValidity {
+    /// Check the claim's clock and local Site root without blocking an async
+    /// runtime worker on durable storage. Status and capabilities are unchanged.
+    pub async fn check_time_async(&self) -> Result<u64, VerifierError> {
+        #[cfg(all(feature = "durable-status", not(madsim)))]
+        if self.root.is_some() {
+            let validity = self.clone();
+            return tokio::task::spawn_blocking(move || validity.check())
+                .await
+                .map_err(|error| {
+                    if error.is_panic() {
+                        VerifierError::WorkerPanicked
+                    } else {
+                        VerifierError::WorkerCancelled
+                    }
+                })?;
+        }
+        self.check()
+    }
+
+    /// Fast deadline check for per-packet dispatch. Established sessions must
+    /// separately recheck retained authority with `check_time_async`.
+    pub fn check_deadline(&self) -> Result<u64, VerifierError> {
+        Ok(self.time.check()?)
+    }
+
     fn check(&self) -> Result<u64, VerifierError> {
         let now = self.time.check()?;
         #[cfg(feature = "durable-status")]
@@ -203,7 +230,8 @@ impl VerifierValidity {
         Ok(self)
     }
 
-    fn valid_until(&self) -> u64 {
+    /// The exclusive deadline of this authority.
+    pub fn valid_until(&self) -> u64 {
         self.time.valid_until()
     }
 }
@@ -217,7 +245,7 @@ pub struct AuthenticatedMembership {
     credential_digest: MemberCredentialDigest,
     authority_valid_until: u64,
     authenticated_at: u64,
-    validity: VerifierValidity,
+    validity: AdmissionValidity,
     context: Arc<()>,
     known_status: KnownStatusReferences,
 }
@@ -244,7 +272,7 @@ impl AuthenticatedMembership {
 /// Liveness evidence with a local authority ceiling, not a capability grant.
 pub struct VerifiedRac {
     claim: prudent_core::credentials::Rac,
-    validity: VerifierValidity,
+    validity: AdmissionValidity,
 }
 impl VerifiedRac {
     /// Check the captured deadline/clock floor; this does not refresh remote
@@ -288,7 +316,7 @@ pub struct VerifiedClaim {
     /// Issuer DID — equal to `claim.issuer`.
     pub issuer: DidUri,
     known_status: KnownStatusReferences,
-    validity: VerifierValidity,
+    validity: AdmissionValidity,
 }
 impl VerifiedClaim {
     /// Tighten authority for an outer policy (for example a cached snapshot).
@@ -301,9 +329,9 @@ impl VerifiedClaim {
     pub fn check_time(&self) -> Result<u64, VerifierError> {
         self.validity.check()
     }
-    /// Read the original clock validity. Use check_time to also check configured lineage.
-    pub fn validity(&self) -> &DecisionValidity {
-        &self.validity.time
+    /// Capture the local authority checks for an admitted connection.
+    pub fn validity(&self) -> &AdmissionValidity {
+        &self.validity
     }
     pub(crate) fn status_references(&self) -> &KnownStatusReferences {
         &self.known_status
@@ -424,8 +452,8 @@ impl Verifier {
         &self,
         time: DecisionTime,
         deadline: u64,
-    ) -> Result<VerifierValidity, VerifierError> {
-        let validity = VerifierValidity {
+    ) -> Result<AdmissionValidity, VerifierError> {
+        let validity = AdmissionValidity {
             time: DecisionValidity::new(time, deadline)?,
             #[cfg(feature = "durable-status")]
             root: self.root_lineage.clone(),

@@ -722,21 +722,49 @@ async fn closed_candidate_cannot_publish_or_install_an_owner() {
 
 #[cfg(feature = "admission-trust")]
 #[tokio::test]
-async fn queued_control_send_cannot_start_under_expired_authority() {
+async fn expired_authority_retires_idle_and_queued_control_connections() {
     use crate::metrics::FrameKind;
-    use prudent_core::clock::{DecisionValidity, FixedClock};
+    use admission_fixtures::*;
+    use prudent_admission::verifier::VerifierInput;
+    use prudent_core::{
+        capability::{Scope, ScopeSet},
+        clock::FixedClock,
+    };
 
     let (server, client) = (endpoint(0x63), endpoint(0x73));
     let (outgoing, incoming) = pair(&server, &client).await;
-    let clock = FixedClock::new(100);
-    let outgoing =
-        outgoing.with_admission_validity(DecisionValidity::new(clock.decision(), 200).unwrap());
+    let (idle_outgoing, idle_incoming) = pair(&server, &client).await;
+    let issuer = Party::from_seed(0x82, "queued-issuer.example");
+    let peer = Party::from_seed(0x63, "queued-peer.example");
+    let mut vc = build_vc(
+        &[1; 16],
+        &peer,
+        &issuer,
+        ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        1,
+    );
+    let checkpoint = content_log::checkpoint(&mut [&mut vc]);
+    let clock = FixedClock::new(NOW_MS);
+    let claim = build_verifier(&issuer, &checkpoint, &[])
+        .verify(VerifierInput::new(
+            vc,
+            Scope::admission("mesh.peer").unwrap(),
+            clock.decision(),
+        ))
+        .unwrap();
+    let deadline = claim.valid_until();
+    let outgoing = outgoing.with_admission_validity(claim.validity().clone());
+    let idle_outgoing = idle_outgoing.with_admission_validity(claim.validity().clone());
+    let mut idle_monitor = Box::pin(idle_outgoing.wait_for_admission_end());
+    assert!(timeout(Duration::from_millis(10), &mut idle_monitor)
+        .await
+        .is_err());
     let metrics = client.metrics();
     outgoing
         .send_revocation_mutation(b"queued before expiry")
         .unwrap();
     // No yield on this runtime until the queued worker observes the deadline.
-    clock.set(200);
+    clock.set(deadline);
 
     let close = timeout(Duration::from_secs(3), incoming.quinn().closed())
         .await
@@ -749,5 +777,19 @@ async fn queued_control_send_cannot_start_under_expired_authority() {
         metrics.inter_peer_frame_sent_total(FrameKind::RevocationMutation),
         0
     );
-    assert_eq!(metrics.production_connection_authority_ended_total(), 1);
+    let idle_error = timeout(Duration::from_secs(3), idle_monitor)
+        .await
+        .expect("the idle monitor must retire a connection after expiry");
+    assert!(matches!(
+        idle_error,
+        crate::quic::QuicError::AdmissionAuthority(_)
+    ));
+    let close = timeout(Duration::from_secs(3), idle_incoming.quinn().closed())
+        .await
+        .expect("the idle peer must observe the retirement");
+    assert!(
+        matches!(close, quinn::ConnectionError::ApplicationClosed(close)
+        if close.reason.as_ref() == b"member authority ended")
+    );
+    assert_eq!(metrics.production_connection_authority_ended_total(), 2);
 }
