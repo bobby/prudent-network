@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from lab_network import namespace, network_node, run
+from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
     check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
@@ -104,6 +105,7 @@ def main():
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
+    parser.add_argument("--two-site-check", action="store_true")
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_netns_fd is None:
@@ -117,6 +119,8 @@ def main():
             command += ("--group-check",)
         if args.restart_check:
             command += ("--restart-check",)
+        if args.two_site_check:
+            command += ("--two-site-check",)
         os.execvp("unshare", command)
     parent = os.readlink(f"/proc/self/fd/{args.parent_netns_fd}")
     require(parent.startswith("net:[") and parent != os.readlink("/proc/self/ns/net"),
@@ -124,7 +128,11 @@ def main():
     os.close(args.parent_netns_fd)
     assets = checked_assets(args.bin_dir)
     with tempfile.TemporaryDirectory(prefix="prudent-simplex-local-") as temporary:
-        print(json.dumps(conduct(Path(temporary), assets, args.group_check, args.restart_check), sort_keys=True))
+        directory = Path(temporary)
+        report = conduct(directory, assets, args.group_check, args.restart_check)
+        if args.two_site_check:
+            report["two_site_partition"] = verify_two_site_partition(directory, assets)
+        print(json.dumps(report, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -51,12 +51,12 @@ def isolated_node(stack):
     return node
 
 
-def network_node(stack, index):
+def network_node(stack, index, *, bridge="lab"):
     node = isolated_node(stack)
     attached = f"bench{index}"
     run("ip", "link", "add", attached, "type", "veth", "peer", "name", "upstream",
         "netns", str(node.pid))
-    run("ip", "link", "set", attached, "master", "lab")
+    run("ip", "link", "set", attached, "master", bridge)
     run("ip", "link", "set", attached, "up")
     run(*namespace(node, "ip", "addr", "add", f"192.0.2.{index}/24", "dev", "upstream"))
     run(*namespace(node, "ip", "link", "set", "upstream", "up"))
