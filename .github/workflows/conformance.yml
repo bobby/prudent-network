@@ -95,6 +95,8 @@ jobs:
       - name: Upstream Rekor verifies both independent anchor formats
         working-directory: dev/rekor-oracle
         run: go run -mod=readonly . ../../spec/vectors/transparency
+      - name: Rust reproduces the stateful enrollment fixtures
+        run: cargo test --locked -p prudent-admission --test oid4vci_e2e full_flow_round_trip_with_no_pin -- --exact
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race

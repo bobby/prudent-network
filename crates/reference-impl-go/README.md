@@ -178,9 +178,18 @@ against the retained event ID on every decision.
 The OID4VCI challenge witness verifies the expected issuer and nonce in the
 strict COSE_Sign1 profile using the independently witnessed device signing key.
 Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
-framing, and encoding. The Go proof check does not implement offer redemption
-or issuer token state.
+framing, and encoding.
 [OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
+
+The Go conformance issuer independently exchanges a witnessed offer for a
+single-use token, binds the challenge proof to the complete device key set,
+and signs and logs the Member VC. It uses a bounded local store and injected
+time, entropy and log submission. It checks exclusive local deadlines,
+preserves the prepared log request on failure, and serializes redemption for
+each token. Rust and Go reproduce the same token response and detached logged
+credential. HTTP transport, production log configuration, and physical
+mobile enrollment remain separate checks.
+[Stateful enrollment fixtures](../../spec/vectors/oid4vci-enrollment/README.md)
 
 The direct Nebula enrollment check uses the shared membership verifier to
 authenticate current Site authority, status, and the log receipt. It then
