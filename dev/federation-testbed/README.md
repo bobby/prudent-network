@@ -339,8 +339,10 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
 Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
 before starting or restarting the receiver. It installs the retained denies
 before Nebula begins listening. A missing or unstaged independent state stops
-startup. The first online sync records a live reload acknowledgement. Use the
-same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
+startup. The drop-in marks the retained generation pending on every start.
+A previous acknowledgement remains visible as history. The next sync can
+confirm the new daemon's reload even when the publisher is unreachable. Use
+the same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
 recovery copy of the latest independent state in separate custody.
 [Receiver restore design](../../decisions/ADR-0154-nebula-receiver-restore-continuity.md)
 

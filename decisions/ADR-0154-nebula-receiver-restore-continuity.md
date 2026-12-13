@@ -32,8 +32,10 @@ Operator deny entries remain in the operator config files.
 
 Status reports the last live acknowledgement and indicates pending work
 when the current fragment differs from the retained target. Startup
-preparation leaves live acknowledgement to the running Nebula instance and
-the receiver sync operation. A transfer failure can trigger a local retry of
+preparation marks the retained target pending before writing the fragment,
+even when that fragment already matches. The previous acknowledgement is
+historical until the new process acknowledges a reload. A transfer failure
+can trigger a local retry of
 a pending target already retained under the same publisher pin and deployment.
 The retry runs under the receiver locks and records an acknowledgement only
 after the control socket confirms reload. The sync still reports the failed
