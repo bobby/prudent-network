@@ -219,12 +219,10 @@ impl AccessTokenEntry {
     }
 }
 
-/// Trait the issuer uses to cache access tokens. Same single-use
-/// semantics as [`PreAuthCodeStore`] for [`Self::take`]; a non-
-/// consuming [`Self::get`] is also exposed so the issuer can
-/// validate-before-take (see `handle_credential_request` —
-/// peek-then-take means a wallet whose proof is malformed gets to
-/// retry against the same token rather than have it burned).
+/// Single-use access token reservations. The issuer reads with [`Self::get`],
+/// validates the wallet proof, and consumes the matching reservation with
+/// [`Self::take_current`]. A wallet with a malformed proof can retry against
+/// the same token.
 pub trait AccessTokenStore: Send + Sync {
     /// Insert a fresh token.
     fn insert(&self, token: &str, entry: AccessTokenEntry) -> Result<(), StoreError>;
