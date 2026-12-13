@@ -14,9 +14,8 @@ required peer scope as the daemon's admission path.
 
 The operator independently witnesses the device's possession of the
 enrollment key and passes the full device thumbprint. Require the verified
-credential's subject to match all 32 bytes of that thumbprint. Derive the
-X25519 key, scopes and absolute maximum certificate time from the verified
-decision. The command projects membership for the operator to use in the
+credential's subject to match all 32 bytes of that thumbprint. Derive scopes and the absolute maximum certificate time from the verified
+decision. Verify the separately authorized X25519 host key under ADR-0159. The command projects membership for the operator to use in the
 separate issuer and inventory workflow. The correspondent verification and
 device possession checks take place in the witnessed enrollment.
 

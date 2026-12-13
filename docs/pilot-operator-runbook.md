@@ -60,10 +60,24 @@ results. For an operator-managed file source, prepare the current signed
 status and checkpoint publications before executing it.
 
 ```sh
+nebula-cert keygen -out-key "$device_nebula_key" -out-pub "$device_nebula_public_key"
+prudent-meshd authorize-nebula-host-key --deployment "$deployment_id" \
+  --member-keys-dir "$enrolled_device_keys" --nebula-public-key "$device_nebula_public_key" \
+  --out "$host_key_authorization"
+```
+
+Generate and authorize the host key on the enrolled device and keep both
+sets of private keys there. Transfer only the authorization and enrollment
+presentation to the issuer. Use a separately generated host key for each
+deployment. The issuer verifies both member signatures and can use the
+authorization again for renewal with current membership.
+[Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
+
+```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
-  --out "$new_private_manifest"
+  --host-key-authorization "$host_key_authorization" --out "$new_private_manifest"
 ```
 
 Use the operator's private inventory and the resulting issuance manifest

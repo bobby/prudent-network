@@ -218,9 +218,19 @@ impl NebulaAgent {
         view: &MemberView,
         now_ms: u64,
     ) -> Result<NebulaCertManifest, NebulaError> {
+        self.manifest_for_host_key(view, now_ms, &view.subject_keys.x25519)
+    }
+
+    /// Project a verified member's separately authorized Nebula host key.
+    pub fn manifest_for_host_key(
+        &self,
+        view: &MemberView,
+        now_ms: u64,
+        host_key: &[u8; 32],
+    ) -> Result<NebulaCertManifest, NebulaError> {
         let duration_secs = compute_duration(view, now_ms, self.config.max_duration_secs)?;
         let groups = project_groups(&view.capabilities);
-        let host_pubkey_x25519_hex = hex_lower(&view.subject_keys.x25519);
+        let host_pubkey_x25519_hex = hex_lower(host_key);
         let name = self.certificate_name(&view.subject_pubkey_thumbprint);
         let vc_id = hex_lower(&view.vc_id);
         Ok(NebulaCertManifest {

@@ -46,6 +46,10 @@ use prudent_mesh::daemon::run_daemon;
 #[path = "prudent-meshd/nebula_withdrawals.rs"]
 mod nebula_withdrawals;
 
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+#[path = "prudent-meshd/nebula_host_key.rs"]
+mod nebula_host_key;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "prudent-meshd",
@@ -134,6 +138,18 @@ enum Cmd {
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
+    /// Authorize the deployment's separately generated Nebula public key.
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    AuthorizeNebulaHostKey {
+        #[arg(long, value_name = "HEX32")]
+        deployment: String,
+        #[arg(long, value_name = "DIR")]
+        member_keys_dir: PathBuf,
+        #[arg(long, value_name = "NEBULA_PUBLIC_KEY")]
+        nebula_public_key: PathBuf,
+        #[arg(long, value_name = "NEW_FILE")]
+        out: PathBuf,
+    },
     /// Project a witnessed device's verified admission into a Nebula issuance manifest.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
     ProjectNebulaEnrollment {
@@ -148,6 +164,8 @@ enum Cmd {
         deployment: String,
         #[arg(long, value_name = "PRIVATE_FILE")]
         withdrawal_record: PathBuf,
+        #[arg(long, value_name = "AUTHORIZATION")]
+        host_key_authorization: PathBuf,
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
@@ -430,12 +448,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 .map_err(|source| DaemonError::PublicBootstrapOutput { path: out, source })
         }
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+        Cmd::AuthorizeNebulaHostKey {
+            deployment,
+            member_keys_dir,
+            nebula_public_key,
+            out,
+        } => nebula_host_key::authorize(&deployment, &member_keys_dir, &nebula_public_key, &out),
+        #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
         Cmd::ProjectNebulaEnrollment {
             config,
             presentation,
             witnessed_device,
             deployment,
             withdrawal_record,
+            host_key_authorization,
             out,
         } => cmd_project_nebula_enrollment(
             &config,
@@ -443,6 +469,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             &witnessed_device,
             &deployment,
             &withdrawal_record,
+            &host_key_authorization,
             &out,
         ),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
@@ -522,6 +549,7 @@ fn cmd_project_nebula_enrollment(
     witnessed_device: &str,
     deployment: &str,
     withdrawal_record: &std::path::Path,
+    host_key_authorization: &std::path::Path,
     out: &std::path::Path,
 ) -> Result<(), DaemonError> {
     use prudent_admission::agents::{
@@ -557,11 +585,16 @@ fn cmd_project_nebula_enrollment(
         PubkeyThumbprint(device),
         clock,
     ))?;
+    let host_key = nebula_host_key::verify(
+        host_key_authorization,
+        &deployment,
+        &verified.claim.subject_keys,
+    )?;
     let now = verified
         .check_time()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;
     let manifest = NebulaAgent::for_deployment(NebulaAgentConfig::new("."), deployment)
-        .manifest_for(&MemberView::from_verified(&verified), now)
+        .manifest_for_host_key(&MemberView::from_verified(&verified), now, &host_key)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
     let bytes = serde_json::to_vec(&manifest)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot encode the issuance manifest"))?;
