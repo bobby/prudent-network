@@ -5,10 +5,22 @@ on:
     branches: [main]
     paths:
       - "dev/federation-testbed/**"
+      - "crates/prudent-admission/**"
+      - "crates/prudent-core/src/nebula_withdrawals.rs"
+      - "crates/prudent-mesh/src/bin/prudent-meshd/**"
+      - "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/consumer-evidence.yml"
   pull_request:
     paths:
       - "dev/federation-testbed/**"
+      - "crates/prudent-admission/**"
+      - "crates/prudent-core/src/nebula_withdrawals.rs"
+      - "crates/prudent-mesh/src/bin/prudent-meshd/**"
+      - "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
       - ".github/workflows/consumer-evidence.yml"
   workflow_dispatch:
 
@@ -33,3 +45,67 @@ jobs:
           done
       - name: Exercise the real measurement CLI and failure contracts
         run: python3 -m unittest discover -s dev/federation-testbed/tests -v
+
+  nebula-receiver:
+    name: Live Nebula and SimpleX receiver evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: consumer-evidence
+      - name: Prepare receiver test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apparmor iproute2 nftables python3-venv
+          python3 -m venv "$RUNNER_TEMP/consumer-evidence-python"
+          "$RUNNER_TEMP/consumer-evidence-python/bin/python" -m pip install \
+            'PyYAML==6.0.3' 'websocket-client==1.9.0'
+      - name: Stage the pinned consumer releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          nebula_dir="$RUNNER_TEMP/nebula-v1.12.0"
+          simplex_dir="$RUNNER_TEMP/simplex-pilot-assets"
+          mkdir -p "$nebula_dir" "$simplex_dir"
+          gh release download v1.12.0 --repo slackhq/nebula \
+            --pattern nebula-linux-amd64.tar.gz --dir "$nebula_dir"
+          (
+            cd "$nebula_dir"
+            echo '44bf6ae565cf7e5391ca49e8c5f9e3b825755c385eacf79a1f0d28a0b7d3fe51  nebula-linux-amd64.tar.gz' | sha256sum --check --strict
+            tar -xzf nebula-linux-amd64.tar.gz nebula nebula-cert
+          )
+          gh release download v7.1.7 --repo simplex-chat/simplex-chat \
+            --pattern simplex-chat-ubuntu-24_04-x86_64 --dir "$simplex_dir"
+          gh release download v6.5.0 --repo simplex-chat/simplexmq \
+            --pattern smp-server-ubuntu-24_04-x86-64 \
+            --pattern xftp-server-ubuntu-24_04-x86-64 --dir "$simplex_dir"
+          chmod u+x "$simplex_dir/"*-ubuntu-24_04-x86*
+      - name: Run the signed issuance and withdrawal drill
+        run: |
+          if [[ ! -c /dev/net/tun ]]; then
+            sudo modprobe tun
+          fi
+          # Grant the namespace permission to the drill process on this runner.
+          sudo apparmor_parser -r <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile prudent-consumer-lab flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          aa-exec -p prudent-consumer-lab -- unshare --user --map-root-user --net -- \
+            ip tuntap add dev test-tun mode tun
+          cargo build --locked --release -p prudent-admission --features agent-nebula \
+            --example prudent-nebula-lab-authority
+          export PRUDENT_NEBULA_LAB_BIN_DIR="$RUNNER_TEMP/nebula-v1.12.0"
+          export PRUDENT_SIMPLEX_LAB_BIN_DIR="$RUNNER_TEMP/simplex-pilot-assets"
+          export PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/release/examples/prudent-nebula-lab-authority"
+          export PRUDENT_NEBULA_LAB_PYTHON="$RUNNER_TEMP/consumer-evidence-python/bin/python"
+          # The signed probe checks the SimpleX asset hashes before running them.
+          aa-exec -p prudent-consumer-lab -- cargo test --locked --release -p prudent-mesh \
+            --features daemon --test nebula_withdrawals_cli -- --include-ignored --nocapture
