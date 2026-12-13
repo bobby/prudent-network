@@ -7,7 +7,10 @@ on:
       - "dev/federation-testbed/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-core/src/nebula_withdrawals.rs"
+      - "crates/prudent-mesh/src/bin/prudent-meshd.rs"
       - "crates/prudent-mesh/src/bin/prudent-meshd/**"
+      - "crates/prudent-mesh/src/daemon/**"
+      - "crates/prudent-mesh/tests/nebula_enrollment_cli.rs"
       - "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -17,7 +20,10 @@ on:
       - "dev/federation-testbed/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-core/src/nebula_withdrawals.rs"
+      - "crates/prudent-mesh/src/bin/prudent-meshd.rs"
       - "crates/prudent-mesh/src/bin/prudent-meshd/**"
+      - "crates/prudent-mesh/src/daemon/**"
+      - "crates/prudent-mesh/tests/nebula_enrollment_cli.rs"
       - "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -61,7 +67,7 @@ jobs:
       - name: Prepare receiver test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y apparmor iproute2 nftables procps python3-venv
+          sudo apt-get install -y apparmor iproute2 nftables openssl procps python3-venv
           python3 -m venv "$RUNNER_TEMP/consumer-evidence-python"
           "$RUNNER_TEMP/consumer-evidence-python/bin/python" -m pip install \
             'PyYAML==6.0.3' 'websocket-client==1.9.0'
