@@ -75,29 +75,45 @@ monotonic elapsed timer for measurements during clock-change exercises.
 
 Before testing, have both Site operators approve the expected destinations,
 metadata fields, audit readers, and retention limits for the deployed
-configuration. Use the [joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
-to agree which fields each role may observe. Capture one restricted result for
-each applicable row at each Site.
+configuration. Explain to participants which roles can observe the approved
+fields. Include the limits of endpoint confidentiality when a participant
+shares content or loses control of a device, and the local traffic metadata
+an operator can observe. [Joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
 
-| Boundary | Record and verify |
+Use the identifiers in the following inventory within their stated boundary.
+
+| Boundary | Permitted use and disclosure |
 | --- | --- |
-| Admission and audit | Identify the issuer, witness, and reviewer roles allowed to read enrollment and recovery records. Use a permitted reviewer and a separate ordinary account to verify that access follows the approved role policy. Check that routine authority diagnostics contain only approved operating fields. |
-| Nebula and local routing | Inspect normal operator diagnostics and observe destinations during a synthetic exchange. Record exposed endpoint, timing, and routing metadata. Check that deployed telemetry has the approved destinations and that centrally collected data excludes member communication histories. |
-| SimpleX SMP and XFTP | Confirm that intended endpoints receive synthetic direct and group messages and matching attachments. Inspect operator-visible relay logs, state, and queued-file paths for the plaintext markers. Record any visible timing, queue, or transfer metadata and compare it with the approved inventory. |
-| Clients and backups | Record enabled application diagnostics, backup destinations, and which roles can read the resulting data. Check the deployed settings after a restart and the documented rollback. |
+| Admission and audit | The Site's issuer and witness use the human-to-device binding for enrollment, renewal, and recovery. Authorized reviewers receive the minimum issuance or recovery evidence needed for their review. Disclose only the device and membership claims needed by the authorized admission verifier. Keep human names, contact keys, and communication records out of public transparency and routine authority diagnostics. |
+| Nebula and local routing | Operators use device certificates, addresses, and fingerprints for routing, authorization, and withdrawal. Treat these identifiers, along with visible sizes and timing, as correlatable. Keep the identity roster in restricted authority storage and use aggregate health counters for routine reporting. |
+| SimpleX SMP and XFTP | Participants verify correspondent codes on their endpoints. Relays handle queue and transfer state and can observe connection metadata. Keep application keys and contact mappings within the authorized endpoint workflow. Relay staff receive the service metadata needed to operate the selected configuration. |
+| Clients and backups | Participants control their conversation history. Inspect which backup destinations and readers the configured client permits, including platform-managed backups. Verify that ordinary issuer, network, and relay operator accounts cannot browse client histories through the approved backup configuration. |
+| Local incident diagnostics | If enabled, restrict access to the authorized incident role. Record the reason, field allowlist, storage location, byte and age limits, and deletion mechanism before enabling them. Central collection of member communications, contact graphs, and per-member communication histories stays disabled. |
 
-For each in-scope store, record its approved readers, maximum retention, and
-observed deletion behavior. When local incident diagnostics are enabled, include
-their configured byte and age limits and verify automatic deletion with an
-eligible synthetic record. Record the deployed setting, inspection time, outcome
-and restricted evidence reference. Mark unobserved deletion or uninspected
-surfaces as missing. Keep contact codes, credentials, contents and raw captures
-in authorized local storage. The shared result uses synthetic labels, field
-categories, outcomes, and opaque evidence references.
+### Map privacy requirements to evidence
 
-The [isolated SimpleX and Nebula drills](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
-provide a starting point for selecting plaintext markers. Run the privacy checks
-against the actual deployed configuration before recording a field pass.
+Record a restricted result for every row at each Site. Run the positive
+control and its corresponding negative case with the same deployed
+configuration. Mark a result missing when the control or observation is
+absent. Use the approved observation windows for bounded tests.
+
+| Threat and required control | Reproducible lab evidence | Evidence to record at each Site |
+| --- | --- | --- |
+| An infrastructure role reads or changes private content. Endpoints encrypt and verify the content. | The LAN and routed drills inspect relay logs, configuration, state, and queued files for synthetic plaintext markers. The two-Site drill exercises recipient rejection of a storage fault while healthy file transfers still pass. | Deliver known text and files to the intended endpoints. Check the exact deployed relay stores and logs for the synthetic markers, record what metadata each operator role can access, and verify recipient-side attachment integrity using a disposable fixture. |
+| A different app key inherits the trust of an enrolled correspondent. Participants bind the current app key to witnessed enrollment. | The local probe rejects a different contact's verification code. The routed drill verifies an enrolled endpoint behind a router and a replacement device whose same-named profile requires fresh verification. | Run the witnessed verification above for both correspondents, including the client behind a separate router. Repeat with a fresh app key and record that the participant must verify it independently. |
+| An enrolled outsider or removed group member reads or sends new group content. Group authorization is enforced in the app. | An uninvited contact receives direct and permitted group traffic while the other group stays isolated. The routed drill checks removal while online and during a link outage, followed by restart and continued access for retained members. | Keep the removed test device online with working direct chat. Check that it cannot send to or receive fresh group traffic while the retained control still exchanges messages. Repeat after reconnect and restart. |
+| A client or relay exports data outside approved destinations. Network policy restricts egress and routine telemetry stays aggregate. | The isolated egress guard counts synthetic IPv4 and IPv6 controls and observes actual delivery, relay interruption, and recovery. | Verify DNS, push, and alternate-interface behavior on the actual device roster, including during loss of a relay. Inspect both the emitted fields and their destinations. |
+| An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | These checks depend on the deployed roles, stores, and backup settings. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
+
+[Local, restart, egress, and two-Site drills](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
+· [Routed Nebula drill](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
+· [Hosted lab run](https://github.com/bobby/prudent-network/actions/runs/49099135895/job/151032980283)
+
+For each store, record its purpose, approved readers, maximum retention, and
+observed deletion. For each test, record the deployed settings, inspection
+time, outcome, and restricted evidence reference. Keep any authorized local
+captures under the same access and deletion limits. The shared result carries
+synthetic labels, field categories, outcomes, and opaque evidence references.
 
 ## Check foreground delivery coverage
 
