@@ -578,8 +578,12 @@ Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
 SimpleX clients and local SMP/XFTP services. Cross-site participants pin the
 partner XFTP relay for downloads while their local relay handles uploads.
 There is one intersite link and no internet route. The probe checks cross-site
-text and file delivery before
-cutting the link. While the link is down, both LANs still exchange text
+text and file delivery before cutting the link. A separate synthetic
+attachment exercises storage integrity. The probe checks relay files for
+plaintext markers, changes one fixture chunk in the relay's storage, and
+requires the receiving client to report a digest mismatch and publish
+no attachment bytes.
+While the link is down, both LANs still exchange text
 and verify a local file transfer. Both cross-site senders accept a synthetic
 message and attachment. Each recipient has an eight-second observation
 window for unexpected delivery. After reconnecting, both receivers must get
