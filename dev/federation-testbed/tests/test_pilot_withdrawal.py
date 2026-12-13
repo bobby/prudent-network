@@ -54,8 +54,8 @@ print(Path(__file__).with_name("verified.json").read_text())
             "deployment": "21" * 32,
             "publisher_deployment_sha256": self.publisher_binding(),
             "receivers": [
-                {"id": "a-r01", "cases": list(CASES)},
-                {"id": "b-r01", "cases": ["ordinary"]},
+                {"id": "a-r01", "cases": list(CASES), "paths": ["ipv4-tcp"]},
+                {"id": "b-r01", "cases": ["ordinary"], "paths": ["ipv4-tcp"]},
             ],
             "credentials": [
                 {"id": label, "fingerprint": fingerprint}
@@ -69,7 +69,8 @@ print(Path(__file__).with_name("verified.json").read_text())
             for credential in self.plan["credentials"]:
                 for case in row["cases"]:
                     observed = {
-                        "receiver": row["id"], "credential": credential["id"], "case": case, "outcome": "observed",
+                        "receiver": row["id"], "credential": credential["id"], "case": case,
+                        "path": "ipv4-tcp", "outcome": "observed",
                         "evidence": "ev-0608", "baseline_allowed": True, "control_delivered": True,
                         "apply_ms": 700, "fresh_denial_ms": 800, "sustained_ms": 8000, "applied_generation": 3,
                         "credential_valid_for_ms": 16000,
@@ -154,6 +155,52 @@ print(Path(__file__).with_name("verified.json").read_text())
                         *self.plan["receipt_collections"].values(), str(self.receipt_dir),
                         self.receipt("ordinary", "a-r01")["inventory_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
+
+    def test_ipv4_observations_cannot_satisfy_an_approved_ipv6_path(self):
+        self.plan["receivers"][0]["paths"].extend(("ipv6-tcp", "ipv6-udp"))
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        ordinary = report["cases"]["ordinary"]
+        self.assertEqual(ordinary["paths"]["ipv4-tcp"], {"expected": 4, "pass": 4})
+        self.assertEqual(ordinary["paths"]["ipv6-tcp"], {"expected": 2, "pass": 0})
+        self.assertEqual(ordinary["paths"]["ipv6-udp"], {"expected": 2, "pass": 0})
+        self.assertEqual(ordinary["receipts"]["acknowledged"], 2)
+        self.assertIsNone(ordinary["max_denial_ms"])
+        self.assertFalse(report["withdrawal_checks_pass"])
+
+        for row in list(self.observations):
+            if row["receiver"] == "a-r01":
+                self.observations.append(row | {"path": "ipv6-tcp"})
+                udp = row | {"path": "ipv6-udp"}
+                udp.pop("established_denial_ms", None)
+                self.observations.append(udp)
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(report["withdrawal_checks_pass"])
+
+        udp = next(row for row in self.observations
+                   if row["path"] == "ipv6-udp" and row["case"] == "ordinary")
+        udp["control_delivered"] = False
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv6-udp"], {"expected": 2, "pass": 1})
+        self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv4-tcp"], {"expected": 4, "pass": 4})
+        udp["control_delivered"] = True
+
+        # A fresh denial on TCP can't substitute for the established-flow result.
+        tcp = next(row for row in self.observations
+                   if row["path"] == "ipv6-tcp" and row["case"] == "ordinary")
+        del tcp["established_denial_ms"]
+        self.assertEqual(self.invoke()[0].returncode, 2)
+
+    def test_unapproved_and_duplicate_paths_are_invalid(self):
+        self.observations[0]["path"] = "ipv6-udp"
+        self.assertEqual(self.invoke()[0].returncode, 2)
+
+        self.observations[0]["path"] = "ipv4-tcp"
+        for paths in ([], ["ipv4-tcp", "ipv4-tcp"], ["ipv6"]):
+            self.plan["receivers"][0]["paths"] = paths
+            self.assertEqual(self.invoke()[0].returncode, 2)
 
     def test_evidence_requires_receiver_receipts(self):
         process, _ = self.invoke(receipts=False)
