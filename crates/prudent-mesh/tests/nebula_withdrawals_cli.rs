@@ -444,6 +444,11 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(simplex["observation_seconds_per_phase"], 8);
         assert_eq!(simplex["underlay_app_ports"], "denied");
         assert_eq!(
+            simplex["routed_egress"]["guard_controls"],
+            "ipv4_and_ipv6_counted"
+        );
+        assert_eq!(simplex["routed_egress"]["unapproved_tcp_or_udp_packets"], 0);
+        assert_eq!(
             simplex["retained_messages_after_ca_retirement"],
             "delivered_both_directions"
         );
