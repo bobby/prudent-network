@@ -22,6 +22,7 @@ class PilotWithdrawalTests(unittest.TestCase):
         self.directory = Path(directory.name)
         self.plan_file = self.directory / "approved.json"
         self.results_file = self.directory / "private.json"
+        self.roster_file = self.directory / "private-issuance-roster.json"
         self.receipt_dir = self.directory / "receipts"
         self.receipt_dir.mkdir(mode=0o700)
         self.snapshot = self.directory / "withdrawals.cose"
@@ -64,7 +65,15 @@ print(Path(__file__).with_name("verified.json").read_text())
             ],
             "receipt_collections": {case: f"{index:064x}" for index, case in enumerate(CASES, 1)},
             "limits": {case: {"deadline_ms": 1500, "watch_ms": 8000} for case in CASES},
+            "issuance_baseline": {"subject": "46" * 32, "earliest_baseline_ms": 1234567},
         }
+        self.roster = {
+            "version": 1, "generation": 2, "inventory_sha256": "55" * 32,
+            "deployment": self.plan["deployment"], "subject": self.plan["issuance_baseline"]["subject"],
+            "earliest_baseline_ms": self.plan["issuance_baseline"]["earliest_baseline_ms"],
+            "fingerprints": self.fingerprints.copy(),
+        }
+        self.approve_roster()
         self.observations = []
         for row in self.plan["receivers"]:
             for credential in self.plan["credentials"]:
@@ -84,6 +93,11 @@ print(Path(__file__).with_name("verified.json").read_text())
 
     def publisher_binding(self):
         return hashlib.sha256(bytes.fromhex("21" * 32) + self.publisher.read_bytes()).hexdigest()
+
+    def approve_roster(self):
+        raw = json.dumps(self.roster).encode()
+        self.roster_file.write_bytes(raw)
+        self.plan["issuance_baseline"]["roster_sha256"] = hashlib.sha256(raw).hexdigest()
 
     def target(self):
         return {"generation": self.snapshot_generation, "pki": {"blocklist": self.blocklist},
@@ -130,7 +144,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         command = [
             sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
             "--approved-plan-sha256", plan_digest or digest, "--results", str(self.results_file),
-            "--approval-sha256", approved_run,
+            "--approval-sha256", approved_run, "--issuance-roster", str(self.roster_file),
         ]
         if receipts:
             command.extend(("--receipt-directory", str(self.receipt_dir)))
@@ -155,6 +169,8 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["cases"]["restart"]["receipts"]["acknowledged"], 1)
         for private in ("a-r01", "b-r01", "cred-02", "ev-0608", str(self.plan_file), *self.fingerprints,
                         self.plan["deployment"], self.plan["publisher_deployment_sha256"], APPROVAL_DIGEST,
+                        self.roster["subject"], self.roster["inventory_sha256"],
+                        self.plan["issuance_baseline"]["roster_sha256"], str(self.roster_file),
                         *self.plan["receipt_collections"].values(), str(self.receipt_dir),
                         self.receipt("ordinary", "a-r01")["inventory_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
@@ -327,6 +343,43 @@ print(Path(__file__).with_name("verified.json").read_text())
             "missing_fingerprints": 1, "withdrawn_subjects_without_records": 2,
         })
         self.assertEqual(report["cases"]["ordinary"]["pass"], 4)
+
+    def test_signed_publication_cannot_substitute_for_the_third_credential_observations(self):
+        self.roster["fingerprints"].append("33" * 32)
+        self.blocklist.append("33" * 32)
+        self.approve_roster()
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("planned credentials differ from the approved issuance roster", process.stderr)
+        self.assertIsNone(report)
+
+    def test_roster_must_match_the_exact_approved_bytes(self):
+        with self.roster_file.open("ab") as file:
+            file.write(b"\n")
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("credential roster differs from the approved digest", process.stderr)
+        self.assertIsNone(report)
+
+    def test_roster_must_cover_the_approved_subject_and_cutoff(self):
+        for field, value in (("subject", "47" * 32), ("earliest_baseline_ms", 1234568)):
+            with self.subTest(field=field):
+                previous = self.roster[field]
+                self.roster[field] = value
+                self.approve_roster()
+                process, report = self.invoke()
+                self.assertEqual(process.returncode, 2, process.stderr)
+                self.assertIn("credential roster differs from the approved issuance scope", process.stderr)
+                self.assertIsNone(report)
+                self.roster[field] = previous
+
+    def test_publication_must_advance_the_pre_withdrawal_generation(self):
+        self.roster["generation"] = self.snapshot_generation
+        self.approve_roster()
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIn("publication does not advance the approved issuance baseline", process.stderr)
+        self.assertIsNone(report)
 
     def test_publication_is_bound_to_the_exact_bytes_generation_and_publisher(self):
         process, report = self.invoke(result_fields={"withdrawal_snapshot_sha256": "ab" * 32})

@@ -236,6 +236,14 @@ The evidence checker verifies the exact signed publication under the approved
 publisher and deployment, and checks a receiver acknowledgement for every
 approved receiver in each traffic run and recovery case.
 
+Before approving the plan, have the issuer export the selected device's
+credential roster from the verified pre-withdrawal backup. Use the planned
+baseline time minus the approved clock uncertainty as the export cutoff.
+Include every fingerprint in that export, including the initial certificate
+and overlapping renewals. Prevent new issuance for the test device between
+the baseline backup and its recorded withdrawal. The issuer retains the
+full backup and its digest for the reviewer. [Issuance inventory procedures](../dev/federation-testbed/README.md)
+
 Use the publisher pin provisioned for the deployment when computing the
 binding recorded in the plan.
 
@@ -259,7 +267,8 @@ The withdrawal plan contains the following fields.
 | `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id`, the approved array of `cases`, and a nonempty array of `paths`. Each path is one enabled IPv4/IPv6 and transport combination, using `ipv4-tcp`, `ipv4-udp`, `ipv6-tcp` or `ipv6-udp`. Include every combination that can reach the protected services being tested. Include `ordinary` for each receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
 | `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
-| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
+| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each certificate in the exported roster. |
+| `issuance_baseline` | An object with the roster export's exact `roster_sha256`, the test device's `subject` thumbprint, and the approved `earliest_baseline_ms` used for the export. |
 | `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
 | `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. By the deadline the watch must start after acknowledgement and observed denial, and the retained-client probe must succeed during the watch. Set the minimum length of the sustained-denial watch. |
 
@@ -333,14 +342,16 @@ restricted evidence for review.
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
   --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
   --approval-sha256 "$approved_run_digest" \
+  --issuance-roster "$private_credential_roster" \
   --results "$private_withdrawal_observations" \
   --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
   --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" > withdrawal-summary.json
 ```
 
-The checker returns 0 when the verified publication covers every approved
-fingerprint, all traffic observations pass, and all receipts acknowledge the
-verified inventory with no pending reload. It returns 1 for failed or
+The checker returns 0 when the planned certificates match the approved
+issuance roster, the verified publication advances that baseline and covers
+every approved fingerprint, all traffic observations pass, and all receipts
+acknowledge the verified inventory with no pending reload. It returns 1 for failed or
 incomplete evidence, including withdrawals with missing issuance records,
 and 2 for an invalid plan, observations document or publication. The summary
 counts receipts and expected and passing observations for each planned path.
