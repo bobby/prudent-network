@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"math/bits"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
@@ -311,9 +310,7 @@ func SiteRootReceiptReference(wire []byte) (transparency.CheckpointReference, er
 	if err != nil {
 		return transparency.CheckpointReference{}, err
 	}
-	return transparency.CheckpointReference{
-		TreeSize: decoded.successor.size, RootHash: decoded.successor.root,
-	}, nil
+	return decoded.successor.reference(), nil
 }
 
 // VerifySiteRootProofsWithReceipt accepts a receipt for either the current
@@ -379,25 +376,12 @@ func (decoded decodedSiteRootProofs) verify(state SiteRootAuthority, checkpoint 
 	if err := logged.envelope.Verify("site-root-successor", state.Scope[:], claim.Successor.Ed25519[:], claim.Successor.MLDSA[:]); err != nil {
 		return SiteRootTransition{}, err
 	}
-	if logged.log != state.LogID || checkpoint.LogID != state.LogID ||
-		logged.size != checkpoint.TreeSize || logged.root != checkpoint.RootHash {
+	if checkpoint.LogID != state.LogID {
 		return SiteRootTransition{}, errRootTransition
 	}
-	context, err := cose.ExternalAAD("site-root-successor", state.Scope[:])
-	if err != nil {
+	reference := transparency.CheckpointReference{TreeSize: checkpoint.TreeSize, RootHash: checkpoint.RootHash}
+	if err := logged.verifyInclusion("site-root-successor", state.Scope[:], claim.Successor, state.LogID, reference); err != nil {
 		return SiteRootTransition{}, err
-	}
-	digest, err := transparency.Digest(context, claim.Successor.Thumbprint(), state.LogID, logged.opening, logged.wire)
-	if err != nil || logged.anchor.Verify(digest) != nil {
-		return SiteRootTransition{}, errRootTransition
-	}
-	entry, err := logged.anchor.Entry(digest)
-	if err != nil {
-		return SiteRootTransition{}, err
-	}
-	root, ok := inclusionRoot(transparency.Leaf(entry), logged.index, logged.size, logged.path)
-	if !ok || root != checkpoint.RootHash {
-		return SiteRootTransition{}, errRootTransition
 	}
 	return claim, nil
 }
@@ -407,32 +391,4 @@ func verifyRootApproval(envelope *cose.Envelope, event, scope [32]byte, purpose 
 		return errRootTransition
 	}
 	return envelope.Verify(purpose, scope[:], keys.Ed25519[:], keys.MLDSA[:])
-}
-
-// Paths run leaf to root and are capped by the fixed receipt decoder.
-func inclusionRoot(leaf [32]byte, index, size uint64, path [][32]byte) ([32]byte, bool) {
-	if index >= size {
-		return [32]byte{}, false
-	}
-	if size == 1 {
-		return leaf, len(path) == 0
-	}
-	if len(path) == 0 {
-		return [32]byte{}, false
-	}
-	var left, right [32]byte
-	last := len(path) - 1
-	split := uint64(1) << (bits.Len64(size-1) - 1)
-	var ok bool
-	if index < split {
-		left, ok = inclusionRoot(leaf, index, split, path[:last])
-		right = path[last]
-	} else {
-		left = path[last]
-		right, ok = inclusionRoot(leaf, index-split, size-split, path[:last])
-	}
-	buffer := [65]byte{1}
-	copy(buffer[1:33], left[:])
-	copy(buffer[33:], right[:])
-	return sha256.Sum256(buffer[:]), ok
 }
