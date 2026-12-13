@@ -11,10 +11,19 @@ struct EnrollmentIdentityStore {
         case keychain(OSStatus)
     }
 
+    private static let creationLock = NSLock()
     private let seedLength = 32
 
     /// Create a fresh identity as an explicit enrollment operation.
-    func create() throws -> EnrollmentSigner {
+    func create(prepareEnrollment: () throws -> Void = {}) throws -> EnrollmentSigner {
+        Self.creationLock.lock()
+        defer { Self.creationLock.unlock() }
+        var lookup = itemQuery()
+        lookup[kSecMatchLimit as String] = kSecMatchLimitOne
+        let existing = SecItemCopyMatching(lookup as CFDictionary, nil)
+        if existing == errSecSuccess { throw Failure.identityExists }
+        guard existing == errSecItemNotFound else { throw Failure.keychain(existing) }
+        try prepareEnrollment()
         var seed = Data(count: seedLength)
         defer { seed.resetBytes(in: seed.startIndex..<seed.endIndex) }
 

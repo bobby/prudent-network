@@ -80,7 +80,7 @@ cd "$repo"
 asset_args=()
 if [[ $mode = witness-app ]]; then
     mkdir "$stage/assets"
-    python3 "$package_dir/pack-profile.py" "$PRUDENT_ANDROID_DEPLOYMENT" "$wallet_profile" "$stage/assets"
+    python3 "$source_dir/../pack-profile.py" "$PRUDENT_ANDROID_DEPLOYMENT" "$wallet_profile" "$stage/assets"
     asset_args=(-A "$stage/assets")
     kotlin_support=("$package_dir/WalletProfile.kt")
     cat > "$stage/android-wallet.cmake" <<'CMAKE'
