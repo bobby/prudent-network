@@ -190,7 +190,9 @@ def observation(row, limit, generation):
         return "credential-expiry", None
     if not watch_start <= control <= watch_end:
         return "control-outside-watch", None
-    return "pass", (watch_start, row["apply_ms"])
+    if control > limit["deadline_ms"]:
+        return "late", None
+    return "pass", (control, row["apply_ms"])
 
 
 def summarize(args):

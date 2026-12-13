@@ -208,7 +208,7 @@ The withdrawal plan contains the following fields.
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
 | `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
 | `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
-| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline to begin the watch after acknowledgement and observed denial. Set the minimum length of the sustained-denial watch. |
+| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. By the deadline the watch must start after acknowledgement and observed denial, and the retained-client probe must succeed during the watch. Set the minimum length of the sustained-denial watch. |
 
 Record one result for every receiver, case, credential and path in the plan.
 Use literal overlay addresses for the probes so each records the intended
@@ -252,8 +252,10 @@ For `"outcome":"observed"`, include these additional fields.
 - Record `watch_started_ms` from the same elapsed-time origin. Start the
   watch by the approved deadline, after acknowledgement and all required
   denial outcomes. Record its measured duration as `sustained_ms`. Exercise
-  both the denied path and retained control throughout that window. The
-  aggregate `max_denial_ms` reports the latest successful watch start per
+  both the denied path and retained control throughout that window. Record
+  the first successful retained-client probe during the watch. It must
+  succeed by the deadline. The aggregate `max_denial_ms` reports the latest
+  time at which a successful control qualified the observed denial per
   complete case.
 
 Capture one receipt for each receiver and case, shared by all its paths and

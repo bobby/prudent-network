@@ -71,7 +71,8 @@ print(Path(__file__).with_name("verified.json").read_text())
                     observed = {
                         "receiver": row["id"], "credential": credential["id"], "case": case,
                         "path": "ipv4-tcp", "outcome": "observed",
-                        "evidence": "ev-0608", "baseline_allowed": True, "control_delivered_ms": 5000,
+                        "evidence": "ev-0608", "baseline_allowed": True,
+                        "control_delivered_ms": 1500 if case in LIVE else 1000,
                         "apply_ms": 700, "fresh_denial_ms": 800, "sustained_ms": 8000, "applied_generation": 3,
                         "credential_valid_for_ms": 16000,
                         "watch_started_ms": 1500 if case in LIVE else 900,
@@ -143,7 +144,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertTrue(report["withdrawal_checks_pass"])
         self.assertEqual(report["cases"]["ordinary"]["pass"], 4)
         self.assertEqual(report["cases"]["ordinary"]["max_denial_ms"], 1500)
-        self.assertEqual(report["cases"]["restart"]["max_denial_ms"], 900)
+        self.assertEqual(report["cases"]["restart"]["max_denial_ms"], 1000)
         self.assertEqual(report["cases"]["ordinary"]["max_apply_ms"], 700)
         self.assertEqual(report["publication"], {
             "missing_fingerprints": 0, "withdrawn_subjects_without_records": 0,
@@ -185,7 +186,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv6-udp"], {"expected": 2, "pass": 1})
         self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv4-tcp"], {"expected": 4, "pass": 4})
-        udp["control_delivered_ms"] = 5000
+        udp["control_delivered_ms"] = 1500
 
         # A fresh denial on TCP can't substitute for the established-flow result.
         tcp = next(row for row in self.observations
@@ -358,6 +359,12 @@ print(Path(__file__).with_name("verified.json").read_text())
                 process, report = self.invoke()
                 self.assertEqual(process.returncode, 1, process.stderr)
                 self.assertEqual(report["cases"]["ordinary"]["control-outside-watch"], 1)
+
+    def test_control_after_the_deadline_cannot_qualify_earlier_denial(self):
+        self.observations[0]["control_delivered_ms"] = 1501
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["late"], 1)
 
     @unittest.skipUnless(os.environ.get("PRUDENT_FIELD_TEST_MESHD"), "requires the production signer")
     def test_production_snapshot(self):
