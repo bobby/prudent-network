@@ -67,6 +67,13 @@ pub(super) fn tile_source_with_history(
         .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))
 }
 
+/// Fingerprint the authenticated history for an operator's recovery comparison.
+pub fn fingerprint(config: &CheckpointHistoryConfig) -> Result<[u8; 32], DaemonError> {
+    open(config)?
+        .durable_fingerprint()
+        .map_err(|source| store_error(config, source))
+}
+
 pub(super) fn open(config: &CheckpointHistoryConfig) -> Result<CheckpointHistory, DaemonError> {
     CheckpointHistory::open_existing(&config.path, config.pin()?)
         .map_err(|source| store_error(config, source))
