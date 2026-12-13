@@ -82,6 +82,76 @@ class PilotDeliveryTests(unittest.TestCase):
         ], check=False, capture_output=True, text=True, timeout=10)
         return process, json.loads(process.stdout) if process.stdout else None
 
+    def draft_inputs(self):
+        return {key: self.plan[key] for key in ("version", "endpoints", "deadlines_ms")}
+
+    def draft(self, inputs):
+        source = self.directory / "draft-inputs.json"
+        source.write_text(json.dumps(inputs))
+        return subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--draft-plan-from", str(source)],
+            check=False, capture_output=True, text=True, timeout=10,
+        )
+
+    def test_minimum_draft_covers_all_routes_with_routed_isolation_pair(self):
+        generated = self.draft(self.draft_inputs())
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        draft = json.loads(generated.stdout)
+        self.assertEqual(len(draft["routes"]), 74)
+        isolation = [row for row in draft["routes"] if row["mode"] == ISO_MODE]
+        self.assertEqual(isolation, [
+            {"mode": ISO_MODE, "sender": "a-linux-01", "receiver": "b-linux-01"},
+            {"mode": ISO_MODE, "sender": "b-linux-01", "receiver": "a-linux-01"},
+        ])
+
+    def test_uneven_roster_draft_is_stable_and_works_with_the_approved_plan_check(self):
+        inputs = self.draft_inputs()
+        inputs["endpoints"].append({"id": "a-linux-03", "behind_router": True})
+        generated = self.draft(inputs)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        inputs["endpoints"].reverse()
+        reordered = self.draft(inputs)
+        self.assertEqual(reordered.returncode, 0, reordered.stderr)
+        self.assertEqual(generated.stdout, reordered.stdout)
+
+        plan_bytes = generated.stdout.encode()
+        draft = json.loads(plan_bytes)
+        self.assertEqual(draft["deadlines_ms"], inputs["deadlines_ms"])
+        online = [row for row in draft["routes"] if row["mode"] == "nebula-online"]
+        self.assertTrue(all(row["sender"][0] != row["receiver"][0] for row in online))
+        digest = hashlib.sha256(plan_bytes).hexdigest()
+        self.plan_file.write_bytes(plan_bytes)
+        self.results_file.write_text(json.dumps({
+            "version": 1, "plan_sha256": digest,
+            "observations": [
+                (self.isolation_observations[0] if route["mode"] == ISO_MODE else self.observations[0]) | route
+                for route in draft["routes"]
+            ],
+        }))
+        result = subprocess.run([
+            sys.executable, "-B", str(SCRIPT),
+            "--plan", str(self.plan_file), "--approved-plan-sha256", digest,
+            "--results", str(self.results_file),
+        ], check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["endpoint_count"], 25)
+        self.assertEqual(summary["modes"]["nebula-online"]["pass"], 26)
+        self.assertEqual(summary["modes"]["plain-lan"]["pass"], 25)
+        self.assertEqual(summary["modes"]["outage-restarted"]["pass"], 25)
+        self.assertEqual(summary["cross_site_isolation"]["pass"], 2)
+        self.assertNotIn("a-linux-03", result.stdout + result.stderr)
+
+    def test_invalid_draft_has_no_output(self):
+        inputs = self.draft_inputs()
+        roster = inputs["endpoints"][:-1]
+        deadlines = inputs["deadlines_ms"] | {ISO_MODE: {"observation": 0}}
+        for invalid in (inputs | {"endpoints": roster}, inputs | {"deadlines_ms": deadlines}):
+            with self.subTest(invalid=invalid):
+                result = self.draft(invalid)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_complete_results_are_aggregated_and_redacted(self):
         process, result = self.invoke()
         self.assertEqual(process.returncode, 0, process.stderr)

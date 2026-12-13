@@ -131,6 +131,24 @@ plan. Before the drill, save the plan and retain its exact SHA-256 separately
 with the operators' approval. Keep the plan and observations in restricted
 storage. Use the same plan for all results from that run.
 
+To draft the route plan, save a private JSON file with the `version`,
+`endpoints` and `deadlines_ms` fields below. Supply the actual planned
+device roster and the timing limits the two Sites will review.
+
+```sh
+(
+  umask 077
+  python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+    --draft-plan-from "$private_delivery_inputs" > "$draft_delivery_plan"
+)
+```
+
+The draft exercises every device in both cross-Site directions over Nebula
+and as a sender and receiver in both local delivery modes. It uses one
+client behind a router at each Site for the two isolation directions. Both
+operators review the proposed pairs against the actual topology and adjust
+the routes before approval.
+
 The plan is a JSON object with these four fields.
 
 | Field | Content |
