@@ -17,8 +17,10 @@ challenge, token store exhaustion, replay, a bad log receipt, timeout,
 clock regression, and concurrent issuance. Both implementations preserve
 the prepared log request on retry.
 
-The authenticated Site log, wallet transport and witnessed field-device
-checks have their own acceptance evidence. This fixture uses a synthetic
-log and covers the local issuer's policy and wire outputs.
+The Go HTTP tests compare the response bytes with the same corpus. The
+Rust wallet also redeems over HTTPS against the Go fixture and reproduces the
+logged member bytes after verification against the pre-provisioned synthetic
+checkpoint and status. Live Site log and witnessed field-device checks have
+their own acceptance evidence.
 
 [ADR-0161](../../decisions/ADR-0161-go-enrollment-issuer-conformance.md)
