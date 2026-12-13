@@ -7,6 +7,9 @@
 //! test (replayed code, wrong PIN, wrong proof, L15 mismatch,
 //! expired tokens, etc.).
 
+use prudent_admission::issuer::oid4vci::issuer::{
+    DEFAULT_ACCESS_TOKEN_TTL_MS, DEFAULT_PRE_AUTH_CODE_TTL_MS,
+};
 use prudent_admission::transparency::MemoryContentLog;
 use std::sync::Arc;
 
@@ -21,6 +24,7 @@ use prudent_admission::verifier::{
     InMemoryStatusProvider, StatusBucketProvider, TrustedRoot, Verifier,
 };
 use prudent_core::capability::{Scope, ScopeSet};
+use prudent_core::clock::FixedClock;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, PubkeyThumbprint};
 use prudent_core::status_list::StatusListBucket;
@@ -33,6 +37,10 @@ const NOW_MS: u64 = 1_700_500_000_000;
 const VC_VALID_FROM: u64 = 1_700_000_000_000;
 const VC_VALID_UNTIL: u64 = 1_800_000_000_000;
 const LOG_BYTE: u8 = 0xAB;
+
+fn decision_at(now_ms: u64) -> prudent_core::clock::DecisionTime {
+    FixedClock::new(now_ms).decision()
+}
 
 fn gzip_bitstring(size: u32, revoked: &[u32]) -> Vec<u8> {
     let bytes_needed = (size as usize).div_ceil(8);
@@ -103,7 +111,7 @@ async fn full_flow_round_trip_with_no_pin() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let code = offer.grants.pre_authorized_code.pre_authorized_code.clone();
@@ -116,7 +124,12 @@ async fn full_flow_round_trip_with_no_pin() {
     };
     let token_resp = fx
         .issuer
-        .handle_token_request(&token_req, [0x55; 32], [0x66; 32], NOW_MS + 100)
+        .handle_token_request(
+            &token_req,
+            [0x55; 32],
+            [0x66; 32],
+            decision_at(NOW_MS + 100),
+        )
         .expect("/token");
     assert_eq!(token_resp.token_type, "Bearer");
     assert_eq!(token_resp.expires_in, 300);
@@ -133,7 +146,7 @@ async fn full_flow_round_trip_with_no_pin() {
             [0xAA; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 200).decision(),
+            decision_at(NOW_MS + 200),
         )
         .await
         .expect("/credential");
@@ -193,7 +206,7 @@ async fn full_flow_round_trip_with_no_pin() {
             &issued.response,
             &verifier,
             req.clone(),
-            prudent_core::clock::FixedClock::new(NOW_MS + 1000).decision(),
+            decision_at(NOW_MS + 1000),
         )
         .await
         .expect("wallet accepts the issued credential");
@@ -212,7 +225,7 @@ fn full_flow_with_pin_succeeds_when_pin_matches() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         Some("123456".into()),
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     // Offer advertises a 6-digit numeric tx_code.
@@ -226,7 +239,7 @@ fn full_flow_with_pin_succeeds_when_pin_matches() {
     };
     let token_resp = fx
         .issuer
-        .handle_token_request(&token_req, [0x88; 32], [0x99; 32], NOW_MS + 10)
+        .handle_token_request(&token_req, [0x88; 32], [0x99; 32], decision_at(NOW_MS + 10))
         .expect("PIN accepted");
     assert!(!token_resp.access_token.is_empty());
 }
@@ -243,7 +256,7 @@ fn rejects_unsupported_grant_type() {
     };
     let err = fx
         .issuer
-        .handle_token_request(&bad_req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&bad_req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::UnsupportedGrant(_)));
 }
@@ -258,7 +271,7 @@ fn rejects_unknown_pre_auth_code() {
     };
     let err = fx
         .issuer
-        .handle_token_request(&bad_req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&bad_req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::PreAuthCodeNotFound));
 }
@@ -274,7 +287,7 @@ fn rejects_replayed_pre_auth_code() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let req = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -284,12 +297,12 @@ fn rejects_replayed_pre_auth_code() {
     };
     // First redemption succeeds.
     fx.issuer
-        .handle_token_request(&req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap();
     // Second redemption of the same code fires PreAuthCodeNotFound.
     let err = fx
         .issuer
-        .handle_token_request(&req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::PreAuthCodeNotFound));
 }
@@ -305,7 +318,7 @@ fn rejects_expired_pre_auth_code() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let req = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -313,11 +326,10 @@ fn rejects_expired_pre_auth_code() {
         pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
         tx_code: None,
     };
-    // 30 minutes later — past the 10-minute TTL.
-    let too_late = NOW_MS + 30 * 60 * 1000;
+    let deadline = NOW_MS + DEFAULT_PRE_AUTH_CODE_TTL_MS;
     let err = fx
         .issuer
-        .handle_token_request(&req, [0; 32], [0; 32], too_late)
+        .handle_token_request(&req, [0; 32], [0; 32], decision_at(deadline))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::PreAuthCodeExpired));
 }
@@ -333,7 +345,7 @@ fn rejects_missing_tx_code_when_required() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         Some("987654".into()),
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let req = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -343,7 +355,7 @@ fn rejects_missing_tx_code_when_required() {
     };
     let err = fx
         .issuer
-        .handle_token_request(&req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::TxCodeRequired));
 }
@@ -359,7 +371,7 @@ fn rejects_wrong_tx_code() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         Some("987654".into()),
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let req = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -369,7 +381,7 @@ fn rejects_wrong_tx_code() {
     };
     let err = fx
         .issuer
-        .handle_token_request(&req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::TxCodeMismatch));
 }
@@ -397,7 +409,7 @@ async fn rejects_unknown_access_token() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -417,7 +429,7 @@ async fn rejects_wrong_credential_configuration_id() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -430,7 +442,7 @@ async fn rejects_wrong_credential_configuration_id() {
             },
             [0x55; 32],
             [0x66; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
@@ -453,7 +465,7 @@ async fn rejects_wrong_credential_configuration_id() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -476,7 +488,7 @@ async fn rejects_l15_thumbprint_mismatch() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -489,7 +501,7 @@ async fn rejects_l15_thumbprint_mismatch() {
             },
             [0x88; 32],
             [0x99; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
@@ -513,7 +525,7 @@ async fn rejects_l15_thumbprint_mismatch() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -532,7 +544,7 @@ async fn rejects_wrong_c_nonce_in_proof() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -545,7 +557,7 @@ async fn rejects_wrong_c_nonce_in_proof() {
             },
             [0x88; 32],
             [0x99; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     // Build proof with a different c_nonce than the server cached.
@@ -571,7 +583,7 @@ async fn rejects_wrong_c_nonce_in_proof() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -590,7 +602,7 @@ async fn rejects_bad_proof_signature() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -603,7 +615,7 @@ async fn rejects_bad_proof_signature() {
             },
             [0x88; 32],
             [0x99; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     // Build proof with the correct c_nonce + DID but signed by a
@@ -631,7 +643,7 @@ async fn rejects_bad_proof_signature() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -650,7 +662,7 @@ async fn rejects_unsupported_proof_type() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -663,7 +675,7 @@ async fn rejects_unsupported_proof_type() {
             },
             [0x88; 32],
             [0x99; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
@@ -685,7 +697,7 @@ async fn rejects_unsupported_proof_type() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await
         .unwrap_err();
@@ -715,7 +727,7 @@ async fn access_token_survives_failed_validation_for_retry() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -728,7 +740,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             },
             [0x55; 32],
             [0x66; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     // Attempt 1: malformed proof (unsupported proof_type). Should
@@ -753,7 +765,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 10).decision(),
+            decision_at(NOW_MS + 10),
         )
         .await
         .unwrap_err();
@@ -781,7 +793,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0xAA; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 20).decision(),
+            decision_at(NOW_MS + 20),
         )
         .await
         .expect("retry against same token succeeds");
@@ -795,7 +807,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0xBB; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 30).decision(),
+            decision_at(NOW_MS + 30),
         )
         .await
         .unwrap_err();
@@ -822,7 +834,7 @@ async fn rejects_cross_issuer_proof_transplant() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer_a = offer_a.expect("witnessed offer");
     let offer_b = fx_b.issuer.generate_offer(
@@ -833,7 +845,7 @@ async fn rejects_cross_issuer_proof_transplant() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer_b = offer_b.expect("witnessed offer");
     let token_a = fx_a
@@ -846,7 +858,7 @@ async fn rejects_cross_issuer_proof_transplant() {
             },
             [0x55; 32],
             [0x66; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let token_b = fx_b
@@ -859,7 +871,7 @@ async fn rejects_cross_issuer_proof_transplant() {
             },
             [0x77; 32],
             [0x88; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     // Build proof targeted at issuer A.
@@ -886,7 +898,7 @@ async fn rejects_cross_issuer_proof_transplant() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 5).decision(),
+            decision_at(NOW_MS + 5),
         )
         .await
         .unwrap_err();
@@ -911,7 +923,7 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_resp = fx
@@ -924,7 +936,7 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
             },
             [0xAA; 32],
             [0xBB; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
@@ -941,9 +953,7 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
             &fx.member_bytes,
         ),
     };
-    // 10 minutes later — well past the 5-minute token TTL plus 60s
-    // clock-skew tolerance.
-    let well_past = NOW_MS + 10 * 60 * 1000;
+    let deadline = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS;
     let err = fx
         .issuer
         .handle_credential_request(
@@ -952,7 +962,7 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(well_past).decision(),
+            decision_at(deadline),
         )
         .await
         .unwrap_err();
@@ -973,7 +983,7 @@ fn tx_code_unexpected_surfaces_l11_discriminator() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None, // NO PIN required
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token_req = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -983,7 +993,7 @@ fn tx_code_unexpected_surfaces_l11_discriminator() {
     };
     let err = fx
         .issuer
-        .handle_token_request(&token_req, [0; 32], [0; 32], NOW_MS)
+        .handle_token_request(&token_req, [0; 32], [0; 32], decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, OID4VCIError::TxCodeUnexpected));
     assert_eq!(err.as_oauth_code(), "invalid_grant");
@@ -1087,7 +1097,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         None,
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let token = fx
@@ -1100,7 +1110,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             },
             [0x55; 32],
             [0x66; 32],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .expect("token");
     let request = prudent_admission::issuer::oid4vci::CredentialRequest {
@@ -1124,7 +1134,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xaa; 16],
             CommitmentOpening::new([0x31; 32]),
             AnchorEntropy::new([0x32; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
+            decision_at(NOW_MS),
         )
         .await;
     assert!(matches!(
@@ -1140,7 +1150,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xbb; 16],
             CommitmentOpening::new([0x41; 32]),
             AnchorEntropy::new([0x42; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 1).decision(),
+            decision_at(NOW_MS + 1),
         )
         .await
         .expect("retry");
@@ -1160,7 +1170,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xcc; 16],
             CommitmentOpening::new([0x51; 32]),
             AnchorEntropy::new([0x52; 32]),
-            prudent_core::clock::FixedClock::new(NOW_MS + 2).decision(),
+            decision_at(NOW_MS + 2),
         )
         .await;
     assert!(matches!(replay, Err(OID4VCIError::AccessTokenNotFound)));
@@ -1178,7 +1188,7 @@ fn invalid_pin_does_not_consume_offer_and_oversize_codes_are_explicit_errors() {
         VC_VALID_FROM,
         VC_VALID_UNTIL,
         Some("123456".into()),
-        NOW_MS,
+        decision_at(NOW_MS),
     );
     let offer = offer.expect("witnessed offer");
     let mut request = prudent_admission::issuer::oid4vci::TokenRequest {
@@ -1188,23 +1198,23 @@ fn invalid_pin_does_not_consume_offer_and_oversize_codes_are_explicit_errors() {
     };
     assert!(matches!(
         fx.issuer
-            .handle_token_request(&request, [0x51; 32], [0x52; 32], NOW_MS),
+            .handle_token_request(&request, [0x51; 32], [0x52; 32], decision_at(NOW_MS)),
         Err(OID4VCIError::TxCodeMismatch)
     ));
     request.tx_code = Some("123456".into());
     fx.issuer
-        .handle_token_request(&request, [0x61; 32], [0x62; 32], NOW_MS)
+        .handle_token_request(&request, [0x61; 32], [0x62; 32], decision_at(NOW_MS))
         .expect("valid request still redeems original allowance");
     assert!(matches!(
         fx.issuer
-            .handle_token_request(&request, [0x71; 32], [0x72; 32], NOW_MS),
+            .handle_token_request(&request, [0x71; 32], [0x72; 32], decision_at(NOW_MS)),
         Err(OID4VCIError::PreAuthCodeNotFound)
     ));
     request.pre_authorized_code =
         "x".repeat(prudent_admission::issuer::oid4vci::types::MAX_OID4VCI_TOKEN_STRING_BYTES + 1);
     assert!(matches!(
         fx.issuer
-            .handle_token_request(&request, [0x81; 32], [0x82; 32], NOW_MS),
+            .handle_token_request(&request, [0x81; 32], [0x82; 32], decision_at(NOW_MS)),
         Err(OID4VCIError::TokenInputTooLarge)
     ));
 }
@@ -1241,7 +1251,7 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
         }
     }
 
-    let token_deadline = NOW_MS + 360_001;
+    let token_deadline = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS;
     let vc_deadline = NOW_MS + 1_000;
     for (credential_expiry, completed_at_ms) in [
         (VC_VALID_UNTIL, token_deadline),
@@ -1274,7 +1284,7 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
             NOW_MS,
             credential_expiry,
             None,
-            NOW_MS,
+            decision_at(NOW_MS),
         );
         let offer = offer.expect("witnessed offer");
         let token = issuer
@@ -1286,7 +1296,7 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
                 },
                 [0x64; 32],
                 [0x65; 32],
-                NOW_MS,
+                decision_at(NOW_MS),
             )
             .expect("token");
         let request = enrollment
@@ -1318,7 +1328,6 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
 #[test]
 fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations() {
     use prudent_admission::issuer::oid4vci::{
-        issuer::{DEFAULT_ACCESS_TOKEN_TTL_MS, DEFAULT_CLOCK_SKEW_TOLERANCE_MS},
         store::{AccessTokenStore, PreAuthCodeStore, StoreError},
         TokenRequest, PRE_AUTHORIZED_CODE_GRANT,
     };
@@ -1346,7 +1355,7 @@ fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations()
             VC_VALID_FROM,
             VC_VALID_UNTIL,
             None,
-            NOW_MS,
+            decision_at(NOW_MS),
         )
     };
     let first = make_offer(0x74, member.thumbprint()).expect("first offer");
@@ -1365,7 +1374,7 @@ fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations()
         tx_code: None,
     };
     let first_token = issuer
-        .handle_token_request(&request(first), [0x77; 32], [0x78; 32], NOW_MS)
+        .handle_token_request(&request(first), [0x77; 32], [0x78; 32], decision_at(NOW_MS))
         .expect("first token");
     assert_eq!(
         tokens
@@ -1377,21 +1386,21 @@ fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations()
     );
     let second = request(second);
     assert!(matches!(
-        issuer.handle_token_request(&second, [0x77; 32], [0x79; 32], NOW_MS),
+        issuer.handle_token_request(&second, [0x77; 32], [0x79; 32], decision_at(NOW_MS)),
         Err(OID4VCIError::Store(StoreError::Duplicate)),
     ));
     assert!(matches!(
-        issuer.handle_token_request(&second, [0x7a; 32], [0x79; 32], NOW_MS),
+        issuer.handle_token_request(&second, [0x7a; 32], [0x79; 32], decision_at(NOW_MS)),
         Err(OID4VCIError::Store(StoreError::Full)),
     ));
     assert_eq!(offers.len(), 1);
     assert_eq!(tokens.len(), 1);
 
-    let usable_through = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS + DEFAULT_CLOCK_SKEW_TOLERANCE_MS;
-    issuer.tick_evict(usable_through).expect("retention check");
+    let deadline = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS;
+    issuer.tick_evict(deadline - 1).expect("retention check");
     assert_eq!(tokens.len(), 1);
     let second_token = issuer
-        .handle_token_request(&second, [0x7a; 32], [0x79; 32], usable_through + 1)
+        .handle_token_request(&second, [0x7a; 32], [0x79; 32], decision_at(deadline))
         .expect("same offer after the old token expires");
     assert!(offers.is_empty());
     assert!(tokens.get(&first_token.access_token).is_none());
@@ -1403,4 +1412,94 @@ fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations()
             .subject_pubkey_thumbprint,
         other.thumbprint(),
     );
+}
+
+#[test]
+fn token_reservation_cannot_outlive_or_consume_the_expiring_offer() {
+    use prudent_admission::issuer::oid4vci::{
+        store::{AccessTokenEntry, AccessTokenStore, PreAuthCodeStore, StoreError},
+        TokenRequest, PRE_AUTHORIZED_CODE_GRANT,
+    };
+
+    struct TokenStoreWithDelayedInsert {
+        inner: InMemoryAccessTokenStore,
+        clock: Arc<FixedClock>,
+        completed_at: u64,
+    }
+
+    impl AccessTokenStore for TokenStoreWithDelayedInsert {
+        fn insert(&self, token: &str, entry: AccessTokenEntry) -> Result<(), StoreError> {
+            self.inner.insert(token, entry)?;
+            self.clock.set(self.completed_at);
+            Ok(())
+        }
+
+        fn get(&self, token: &str) -> Option<AccessTokenEntry> {
+            self.inner.get(token)
+        }
+
+        fn take_current(
+            &self,
+            token: &str,
+            expected: &AccessTokenEntry,
+        ) -> Option<AccessTokenEntry> {
+            self.inner.take_current(token, expected)
+        }
+
+        fn evict_expired(&self, now_ms: u64) {
+            self.inner.evict_expired(now_ms)
+        }
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    let deadline = NOW_MS + 1_000;
+    for completed_at in [deadline, NOW_MS - 1] {
+        let clock = Arc::new(FixedClock::new(NOW_MS));
+        let offers = Arc::new(InMemoryPreAuthCodeStore::new());
+        let tokens = Arc::new(TokenStoreWithDelayedInsert {
+            inner: InMemoryAccessTokenStore::new(),
+            clock: clock.clone(),
+            completed_at,
+        });
+        let (_, site_keys) = derive_keyset_from_seed([0x82; 32]);
+        let (member, _) = derive_keyset_from_seed([0x83; 32]);
+        let issuer = OID4VCIIssuerBuilder::new(
+            DidUri::new("did:web:test-issuer.example").unwrap(),
+            site_keys,
+            offers.clone(),
+            tokens.clone(),
+            Arc::new(MemoryContentLog::new(LogId([LOG_BYTE; 32]))),
+        )
+        .build();
+        let offer = issuer
+            .generate_offer(
+                [0x84; 32],
+                member.thumbprint(),
+                ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+                StatusListRef::new("https://test-issuer.example/status/0.cbor", 0, 5).unwrap(),
+                NOW_MS,
+                deadline,
+                None,
+                clock.decision(),
+            )
+            .expect("witnessed offer with a short credential window");
+        let request = TokenRequest {
+            grant_type: PRE_AUTHORIZED_CODE_GRANT.into(),
+            pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+            tx_code: None,
+        };
+        let error = issuer
+            .handle_token_request(&request, [0x85; 32], [0x86; 32], clock.decision())
+            .expect_err("the delayed token cannot cross the approval deadline or clock regression");
+        if completed_at == deadline {
+            assert!(matches!(error, OID4VCIError::PreAuthCodeExpired));
+        } else {
+            assert!(matches!(error, OID4VCIError::Clock(_)));
+        }
+        assert!(offers.get(&request.pre_authorized_code).is_some());
+        assert!(tokens.is_empty());
+    }
 }

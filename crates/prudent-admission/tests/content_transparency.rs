@@ -391,7 +391,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         now - 1000,
         now + 100_000,
         None,
-        now,
+        prudent_core::clock::FixedClock::new(now).decision(),
     );
     let offer = offer.expect("witnessed offer");
     let token = issuer
@@ -403,7 +403,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
             },
             [0x22; 32],
             [0x23; 32],
-            now,
+            prudent_core::clock::FixedClock::new(now).decision(),
         )
         .expect("token");
     let request = device

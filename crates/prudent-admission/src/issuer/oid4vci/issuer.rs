@@ -34,11 +34,6 @@ pub const DEFAULT_ACCESS_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 /// Default issued-VC validity: 1 year per `ADMISSION.md §3.2`.
 pub const DEFAULT_VC_VALIDITY_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
-/// Default clock-skew tolerance (ms) applied to pre-auth code +
-/// access-token expiry checks. Matches the Roughtime ±60s
-/// convention used elsewhere in the crate.
-pub const DEFAULT_CLOCK_SKEW_TOLERANCE_MS: u64 = 60_000;
-
 /// The result of a successful credential-request redemption: the
 /// freshly-built [`MemberVC`] plus the `HybridEnvelope44` wrapping
 /// it. The HTTP wrapper (1B.5) base64url-encodes the envelope bytes
@@ -185,24 +180,33 @@ impl OID4VCIIssuer {
         vc_valid_from_ms: u64,
         vc_valid_until_ms: u64,
         tx_code_pin: Option<String>,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<CredentialOffer, OID4VCIError> {
         let _transaction = self
             .token_exchange
             .lock()
             .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
-        self.pre_auth_store.evict_expired(retention_cutoff(now_ms));
+        if vc_valid_from_ms >= vc_valid_until_ms {
+            return Err(OID4VCIError::CredentialWindowElapsed);
+        }
+        self.pre_auth_store.evict_expired(time.now_ms()?);
+        let deadline =
+            enrollment_deadline(time.now_ms()?, self.pre_auth_code_ttl_ms, vc_valid_until_ms)?;
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
             subject_pubkey_thumbprint,
             capabilities,
             tx_code: tx_code_pin.clone(),
-            expires_at_ms: now_ms.saturating_add(self.pre_auth_code_ttl_ms),
+            expires_at_ms: deadline,
             status_list_ref,
             vc_valid_from_ms,
             vc_valid_until_ms,
         };
         self.pre_auth_store.insert(&code, entry)?;
+        if let Err(error) = time.check_until(deadline) {
+            self.pre_auth_store.take(&code);
+            return Err(error.into());
+        }
         Ok(CredentialOffer {
             credential_issuer: self.credential_issuer.clone(),
             credential_configuration_ids: vec![SUPPORTED_CREDENTIAL_CONFIGURATION_ID.to_string()],
@@ -234,7 +238,7 @@ impl OID4VCIIssuer {
         req: &TokenRequest,
         access_token_bytes: [u8; 32],
         c_nonce_bytes: [u8; 32],
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<TokenResponse, OID4VCIError> {
         check_token_input(&req.pre_authorized_code)?;
         if req.grant_type != PRE_AUTHORIZED_CODE_GRANT {
@@ -248,15 +252,15 @@ impl OID4VCIIssuer {
             .pre_auth_store
             .get(&req.pre_authorized_code)
             .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
-        // Allow a small clock-skew window so a wallet running on a
-        // slightly fast clock isn't denied at the boundary.
-        if now_ms
-            > pre_auth
-                .expires_at_ms
-                .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
-        {
-            return Err(OID4VCIError::PreAuthCodeExpired);
-        }
+        let offer_deadline = pre_auth.expires_at_ms;
+        let check_offer = || {
+            let now_ms = time.now_ms()?;
+            if now_ms >= offer_deadline {
+                return Err(OID4VCIError::PreAuthCodeExpired);
+            }
+            Ok(now_ms)
+        };
+        check_offer()?;
         match (&pre_auth.tx_code, &req.tx_code) {
             (Some(expected), Some(presented)) => {
                 // Constant-time PIN compare. Length must match first
@@ -275,31 +279,50 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        self.access_token_store
-            .evict_expired(retention_cutoff(now_ms));
+        self.access_token_store.evict_expired(check_offer()?);
+        let now_ms = check_offer()?;
+        let expires_at_ms =
+            enrollment_deadline(now_ms, self.access_token_ttl_ms, pre_auth.vc_valid_until_ms)?;
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
         let entry = AccessTokenEntry {
             pending: Default::default(),
             c_nonce: c_nonce.clone(),
-            expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
+            expires_at_ms,
             issuer_did: self.issuer_did.clone(),
             pre_auth,
         };
-        // Reserve capacity before taking the offer. A full store or collision
-        // must leave the witnessed offer redeemable.
+        // Reserve capacity before taking the offer. A failed reservation or
+        // validation must leave the witnessed offer unconsumed.
         self.access_token_store
             .insert(&access_token, entry.clone())?;
-        if self.pre_auth_store.take(&req.pre_authorized_code).is_none() {
-            self.access_token_store.take_current(&access_token, &entry);
-            return Err(OID4VCIError::PreAuthCodeNotFound);
-        }
+        let release = (|| {
+            let check_exchange = || {
+                let now_ms = check_offer()?;
+                if now_ms >= expires_at_ms {
+                    return Err(OID4VCIError::TokenExchangeUnavailable);
+                }
+                Ok(now_ms)
+            };
+            check_exchange()?;
+            if self.pre_auth_store.take(&req.pre_authorized_code).is_none() {
+                return Err(OID4VCIError::PreAuthCodeNotFound);
+            }
+            check_exchange()
+        })();
+        let expires_in = match release {
+            Ok(now_ms) => (expires_at_ms - now_ms) / 1000,
+            Err(error) => {
+                self.access_token_store.take_current(&access_token, &entry);
+                return Err(error);
+            }
+        };
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer".into(),
-            expires_in: self.access_token_ttl_ms / 1000,
+            expires_in,
             c_nonce,
-            c_nonce_expires_in: self.access_token_ttl_ms / 1000,
+            c_nonce_expires_in: expires_in,
         })
     }
 
@@ -336,15 +359,11 @@ impl OID4VCIIssuer {
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         let check_time = || {
             let now = time.now_ms()?;
-            if now
-                > token_entry
-                    .expires_at_ms
-                    .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
-            {
-                return Err(OID4VCIError::AccessTokenExpired);
-            }
             if now >= token_entry.pre_auth.vc_valid_until_ms {
                 return Err(OID4VCIError::CredentialWindowElapsed);
+            }
+            if now >= token_entry.expires_at_ms {
+                return Err(OID4VCIError::AccessTokenExpired);
             }
             Ok::<u64, OID4VCIError>(now)
         };
@@ -447,6 +466,7 @@ impl OID4VCIIssuer {
             .take_current(access_token, &token_entry)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         *state = None;
+        check_time()?;
         Ok(IssuedCredential {
             vc: final_vc,
             envelope,
@@ -456,15 +476,14 @@ impl OID4VCIIssuer {
 
     /// Periodic eviction call — drives both stores' TTL cleanup.
     /// Correctness doesn't depend on it because `handle_*` methods
-    /// check `now > expires_at` regardless; this is for memory hygiene.
+    /// check `now >= expires_at` regardless; this is for memory hygiene.
     pub fn tick_evict(&self, now_ms: u64) -> Result<(), OID4VCIError> {
         let _transaction = self
             .token_exchange
             .lock()
             .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
-        let cutoff = retention_cutoff(now_ms);
-        self.pre_auth_store.evict_expired(cutoff);
-        self.access_token_store.evict_expired(cutoff);
+        self.pre_auth_store.evict_expired(now_ms);
+        self.access_token_store.evict_expired(now_ms);
         Ok(())
     }
 
@@ -475,8 +494,19 @@ impl OID4VCIIssuer {
     }
 }
 
-fn retention_cutoff(now_ms: u64) -> u64 {
-    now_ms.saturating_sub(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+fn enrollment_deadline(
+    now_ms: u64,
+    ttl_ms: u64,
+    approval_until_ms: u64,
+) -> Result<u64, OID4VCIError> {
+    let nominal = now_ms
+        .checked_add(ttl_ms)
+        .ok_or(OID4VCIError::EnrollmentLifetime)?;
+    let deadline = nominal.min(approval_until_ms);
+    if deadline <= now_ms {
+        return Err(OID4VCIError::EnrollmentLifetime);
+    }
+    Ok(deadline)
 }
 
 fn check_token_input(input: &str) -> Result<(), OID4VCIError> {
@@ -551,7 +581,7 @@ mod tests {
                 1_700_000_000_000,
                 1_800_000_000_000,
                 None,
-                1_700_000_000_000,
+                prudent_core::clock::FixedClock::new(1_700_000_000_000).decision(),
             )
             .expect("witnessed offer");
         assert_eq!(offer.credential_configuration_ids.len(), 1);
