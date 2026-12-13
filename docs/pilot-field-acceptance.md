@@ -8,7 +8,8 @@ on the pilot for sensitive communications.
 
 ## Before the drill
 
-Have both Site operators complete and approve this record. Keep the full
+Have both Site operators complete and approve this record. Follow the
+[operator runbook](pilot-operator-runbook.md) for setup and recovery. Keep the full
 inventory and configuration in restricted operator storage. Use labels such as
 `site-a` and `a-ios-01` in shared results.
 

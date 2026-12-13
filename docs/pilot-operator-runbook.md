@@ -1,0 +1,123 @@
+# Operator runbook for the two-site pilot
+
+Use this procedure with the [field acceptance record](pilot-field-acceptance.md)
+and synthetic profiles and files. Each Site operator completes the deployment
+on their own equipment. The second operator repeats recovery from the written
+record and compares observations before either Site signs off.
+[Approved scope](../decisions/ADR-0085-trusted-community-pilot-scope.md)
+
+## Stage and check the deployment
+
+1. Record the pinned commit, release digests, installed versions and fallback
+   versions. Run the [Consumer evidence workflow](../.github/workflows/consumer-evidence.yml)
+   on the candidate commit. Keep binaries, configuration and recovery tools
+   available on each local network before disconnecting any uplink.
+2. Assign the LAN, the local DNS and the Nebula endpoint addresses. Record the
+   expected SMP and XFTP endpoints on both sites, their allowed ingress paths,
+   and the powered router, access point and relay at each site. Use local
+   console access for the recovery operator.
+3. Record who can issue admission credentials, operate the Nebula CA, sign the
+   withdrawal publication, deploy a receiver and administer each relay. Give
+   each service access to the keys and private state it needs. Keep member
+   device and conversation keys on the devices. Record the issuer,
+   log, status source and time policy per Site. Confirm that the issuing tool
+   receives current manifests from the Site's approved admission agent.
+4. Start with the single-authority control. For the federation run, establish
+   the two independent Site roots out of band and approve the exact reciprocal
+   peer scope. Record the local trust anchors, grants, expected issuer status
+   and checkpoint sources. Confirm the application path for an approved
+   partner and the expected denial for an unapproved authority before exposing
+   pilot services to member devices.
+   [Authority acceptance cases](pilot-field-acceptance.md#record-one-result-per-expected-receiver)
+
+## Bring up the local services
+
+- Set up the upstream SMP and XFTP relays under their dedicated service
+  accounts. Save their identities, configurations and state using the
+  approved backup procedure. Configure the site-local names and ports, and
+  test reachability with public DNS unavailable.
+  [SMP guide](https://simplex.chat/docs/server.html) · [XFTP guide](https://simplex.chat/docs/xftp-server.html)
+- Configure Nebula with approved CA files, the enrolled device certificate,
+  and the device-held key. Pre-provision the addresses required for local
+  discovery. Apply relay port rules at every reachable ingress. Keep local
+  console access while testing receiver changes.
+  [Nebula PKI](https://nebula.defined.net/docs/config/pki/) · [Static host map](https://nebula.defined.net/docs/config/static-host-map/)
+- Use a fresh SimpleX test profile per device. Set the approved SMP and XFTP
+  endpoints, verify the queues and file relays actually used by the test
+  contacts, disable public presets and push notifications, and check attempts
+  to reach external destinations. Test foreground messages and file transfers
+  on the enrolled devices.
+  [SimpleX app settings](https://simplex.chat/docs/guide/app-settings.html) · [Notification settings](https://simplex.chat/docs/guide/notifications.html)
+
+## Exercise issuance and publication
+
+Use the operator's private inventory and the current admission-agent manifest
+for each witnessed device. Issue with the approved lifetime and address
+assignment and install the certificate only after the issuing command succeeds.
+Keep all original and renewal fingerprints in the inventory. Run the contact
+verification on the receiving device before recording a conversation as verified.
+[Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+
+Install the [unit templates](../dev/federation-testbed/systemd/) on their
+assigned hosts and set their documented pins, environment files, paths and
+service accounts. The publisher HTTPS endpoint serves the signed artifact
+to authorized receivers. The receiver uses the same Nebula directory and
+account as its running daemon.
+[Publisher and receiver setup](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
+
+Start the services manually before enabling timers. Before trusting a
+receiver acknowledgement, check its target generation, its last
+acknowledged generation, and whether a reload remains pending.
+
+```sh
+# Publisher host
+sudo systemctl start prudent-nebula-withdrawals-publish.service
+sudo systemctl show prudent-nebula-withdrawals-publish.service -p Result -p ExecMainStatus
+
+# Each Linux receiver host, with nebula_account set to the daemon's account
+sudo systemctl start prudent-nebula-withdrawals-sync.service
+sudo systemctl show prudent-nebula-withdrawals-sync.service -p Result -p ExecMainStatus
+sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula status
+```
+
+Record one timed result per expected receiver. Exercise both a fresh connection
+and an established session using the withdrawn device, with an unaffected
+device as a control. Repeat after receiver restart and with both valid
+certificates during a renewal overlap. Enable the publisher and receiver timers
+only after the manual runs pass and the cadence satisfies the approved denial
+budget.
+
+## Exercise outage and return to service
+
+1. Record a successful baseline on both sites. Disconnect the approved
+   uplinks and cellular fallback while leaving local infrastructure powered.
+   Test local delivery after a relay and endpoint restart. Record the status of
+   messages for an unreachable site and check their fate after reconnection.
+2. Use an unexpired certificate as a control against a certificate that expires
+   during publisher loss. Measure authorization and traffic outcomes against
+   the approved time policy. Publish a withdrawal while one site is isolated.
+   On reconnect, measure when the receiver applies it and when live access
+   actually stops.
+3. If delivery, effective denial, or correspondent verification fails, stop
+   expanding the trial and preserve the last applied receiver blocklists.
+   Keep observations for the second operator and reviewer in restricted
+   storage. The [field record](pilot-field-acceptance.md) defines what to share.
+
+## Restore or roll back
+
+Stop the issuing workflow and publication timer while evaluating a candidate
+restore. Preserve the existing signed publication, each receiver's deny
+state, and all current device and relay identity files. Compare the restored
+inventory with the independently held reference and reconcile later issuances
+and withdrawals before returning it to service.
+[Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)
+
+Have the second operator restore the chosen application and relay release
+using the pinned versions and reviewed, compatible state. Recheck relay
+identity and correspondent codes, effective denial for the withdrawn device,
+and local messaging and file transfer for retained devices. Verify the signed
+publication and each receiver's acknowledgement again before re-enabling
+normal publication. Record any steps that required the original operator or
+access to the internet and resolve those gaps before sign-off.
+[Independent review and retest](independent-pilot-review.md)
