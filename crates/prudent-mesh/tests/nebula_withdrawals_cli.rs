@@ -159,6 +159,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/probe-nebula-receiver.py");
     let simplex_dir = std::env::var_os("PRUDENT_SIMPLEX_LAB_BIN_DIR");
+    let caddy = std::env::var_os("PRUDENT_NEBULA_LAB_CADDY");
     let python = std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap_or_else(|| "python3".into());
     let mut command = Command::new(python);
     command
@@ -175,6 +176,9 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     if let Some(dir) = &simplex_dir {
         command.arg("--simplex-bin-dir").arg(dir);
     }
+    if let Some(binary) = &caddy {
+        command.arg("--caddy").arg(binary);
+    }
     let result = command.output().unwrap();
     assert!(
         result.status.success(),
@@ -187,6 +191,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["signed_authority_status_failure_isolated"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
+    assert_eq!(report["approved_origin_staged_withdrawal"], caddy.is_some());
     assert_eq!(report["pending_reload_recovered_without_publisher"], true);
     assert_eq!(report["atomic_publication"], true);
     assert_eq!(report["inventory_recovery_checked"], true);
