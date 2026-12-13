@@ -54,8 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
+      - name: Install the iPhone target for the repository toolchain
+        run: rustup target add aarch64-apple-ios
       - name: Link and inspect the iPhone executable
         shell: bash
         run: |
