@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -65,6 +66,8 @@ def route_key(row, roster):
 
 def plan_from(plan):
     object_fields(plan, {"version", "endpoints", "deadlines_ms", "routes"}, "plan")
+    if not version_one(plan["version"]):
+        raise InputError("unsupported delivery plan version")
     roster, routed_endpoints = roster_from(plan["endpoints"])
     deadlines = plan["deadlines_ms"]
     object_fields(deadlines, set(ALL_MODES), "deadline")
@@ -249,19 +252,27 @@ def main(argv=None):
     parser.add_argument("--approval-sha256")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--results", type=Path)
+    output.add_argument("--validate-plan", action="store_true", help="validate a plan before approval")
     output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     args = parser.parse_args(argv)
-    evidence_options = (args.approved_plan_sha256, args.approval_sha256, args.results)
-    if args.draft_plan_from is not None and (args.worksheet or any(option is not None for option in evidence_options)):
-        parser.error("--draft-plan-from uses only the draft input")
-    if args.plan is not None:
-        if args.approved_plan_sha256 is None or args.approval_sha256 is None:
-            parser.error("--plan requires --approved-plan-sha256 and --approval-sha256")
-        if not args.worksheet and args.results is None:
-            parser.error("--plan requires either --worksheet or --results")
+    approvals = (args.approved_plan_sha256, args.approval_sha256)
+    if args.draft_plan_from is not None:
+        if args.validate_plan or args.worksheet or args.results is not None or any(approval is not None for approval in approvals):
+            parser.error("--draft-plan-from uses only the draft input")
+    elif args.validate_plan:
+        if any(option is not None for option in approvals):
+            parser.error("--validate-plan uses the plan alone")
+    elif any(option is None for option in approvals) or (not args.worksheet and args.results is None):
+        parser.error("--plan needs both approval digests and either --worksheet or --results")
     try:
         if args.draft_plan_from is not None:
             print(json.dumps(draft_plan(args.draft_plan_from), indent=2, sort_keys=True))
+            return 0
+        if args.validate_plan:
+            raw, plan = read_json(args.plan)
+            plan_from(plan)
+            print(json.dumps({"measurement": "pilot-delivery-plan",
+                              "plan_sha256": hashlib.sha256(raw).hexdigest()}))
             return 0
         if args.worksheet:
             print(json.dumps(worksheet(args), indent=2))
