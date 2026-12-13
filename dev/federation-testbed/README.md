@@ -440,6 +440,16 @@ PRUDENT_SIMPLEX_LAB_BIN_DIR=/path/to/simplex-pilot-assets \
     -- --include-ignored --nocapture
 ```
 
+The signed authority fixture uses three independent synthetic Site roots.
+The two participating Sites sign reciprocal grants limited to `mesh.peer`.
+The home verifier admits the partner member with its grant, denies a scope
+outside the grant, and denies the third-Site member even though its credential
+is valid at its own Site. The approved partner's certificates carry actual
+application traffic before its issuer publishes a signed withdrawal. The
+reverse grant is exercised by the second Site's verifier. Separate field
+operators, production sources and a second issuing deployment still need
+physical pilot evidence.
+
 The withdrawn device and one retained device establish contacts before
 withdrawal. The withdrawn device exchanges text and receives a verified file.
 Before withdrawal, SimpleX rejects the retained contact's verification code

@@ -226,6 +226,7 @@ def authority_keys(program, directory):
     authority_directory.mkdir(mode=0o700)
     start_ms = str(round(time.time() * 1000))
     subjects = json.loads(run(program, "initial", authority_directory, start_ms))
+    require(subjects.get("federated_admission") is True, "federated admission evidence is missing")
     marker_dir = Path(subjects["marker_dir"])
     keys = {}
     for role in ("removed", "retained"):
@@ -706,6 +707,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "continued_after_reload": continued_after_reload,
             "last_acknowledged_generation": applied["last_acknowledged_generation"],
             "signed_authority": authority_fixture is not None,
+            "signed_authority_federation": authority_fixture is not None,
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
