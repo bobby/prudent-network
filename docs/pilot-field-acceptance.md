@@ -113,14 +113,17 @@ The plan is a JSON object with these four fields.
 | --- | --- |
 | `version` | `1` |
 | `endpoints` | Objects such as `{"id":"a-ios-01","behind_router":false}`. Use `a` or `b` for Site, `ios`, `android` or `linux` for platform, and two digits for the synthetic endpoint number. |
-| `deadlines_ms` | One object for each mode, with approved positive integer `text` and `file` limits in milliseconds. |
-| `routes` | Objects such as `{"mode":"nebula-online","sender":"a-ios-01","receiver":"b-ios-01"}`. Include every device as a sender and receiver in every mode. |
+| `deadlines_ms` | Positive integer `text` and `file` deadlines for each delivery mode. For `outage-isolated`, provide the minimum `observation` window. Use milliseconds. |
+| `routes` | Objects such as `{"mode":"nebula-online","sender":"a-ios-01","receiver":"b-ios-01"}`. Include every device as a sender and receiver in each delivery mode. Include both directions across Sites in `outage-isolated`. |
 
 Use `nebula-online` for online Nebula, `plain-lan` for the same-Site LAN
 control, and `outage-restarted` for same-Site delivery after both uplinks and
 cellular fallback are disconnected and the client and relay have restarted.
 Include an online Nebula route to and from the other Site for each endpoint
-marked as behind a router.
+marked as behind a router. Use `outage-isolated` for expected cross-Site
+non-delivery during complete isolation. Use the planned window to observe both
+the sender and receiver before restoring connectivity or enabling an alternate
+path. Record the alternate path and recovery separately.
 
 Save observations in a JSON object with `version: 1`, the approved digest in
 `plan_sha256`, and an `observations` array. Each observation includes the exact
@@ -130,6 +133,13 @@ planned `mode`, `sender`, and `receiver`, plus the following fields.
   `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
   elapsed `text_ms` and `file_ms`. Record `sent_sha256` and `received_sha256` as
   lowercase SHA-256 hex strings of the synthetic file.
+- For `outage-isolated`, a completed observation uses `"outcome":"observed"`
+  and a restricted `evidence` reference. Record the monotonic `observation_ms`,
+  both sender states as `text_sender_state` and `file_sender_state` using
+  `pending`, `failed`, or `delivered`, and both receiver observations as
+  booleans `text_received` and `file_received`. A pass requires the full
+  approved window, no received content, and both sender states pending or
+  failed.
 - For an observed failure use `"outcome":"failed"` and the evidence reference.
   For a missing observation use `"outcome":"missing"` and an evidence reference
   or `null`. Omitted planned routes also count as missing.
@@ -140,13 +150,13 @@ python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
   --results "$private_observations" > delivery-summary.json
 ```
 
-The command returns 0 when every planned delivery passes, 1 for incomplete
-or failing delivery, and 2 for invalid input. The summary contains counts
-and, for complete passing modes, the maximum text and file delivery times.
-It omits endpoint labels, file hashes and restricted evidence references.
-Continue recording cross-site pending or failed delivery, correspondent
-verification, effective withdrawal, authority recovery, privacy and operator
-sign-off using the field cases above.
+The command returns 0 when every planned delivery and isolation observation
+passes, 1 for incomplete or failing results, and 2 for invalid input. The
+summary reports delivery counts and maximum times for complete delivery modes.
+It counts isolation outcomes separately, including unexpected delivery and
+short observation windows. Shared output contains aggregate results. Continue
+recording correspondent verification, effective withdrawal, authority recovery,
+privacy, and operator sign-off using the field cases above.
 
 ## Check effective Nebula withdrawal
 

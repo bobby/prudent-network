@@ -16,6 +16,8 @@ MAX_ENDPOINTS = 128
 MAX_ROUTES = 4096
 PLATFORMS = {"ios": 5, "android": 5, "linux": 2}
 MODES = ("nebula-online", "plain-lan", "outage-restarted")
+ISOLATION = "outage-isolated"
+ALL_MODES = (*MODES, ISOLATION)
 ENDPOINT = re.compile(r"([ab])-(ios|android|linux)-[0-9]{2}")
 
 
@@ -46,14 +48,17 @@ def roster_from(value):
 
 def route_key(row, roster):
     mode, sender, receiver = row["mode"], row["sender"], row["receiver"]
-    if not isinstance(mode, str) or mode not in MODES:
+    if not isinstance(mode, str) or mode not in ALL_MODES:
         raise InputError("invalid delivery mode")
     if not all(isinstance(label, str) and label in roster for label in (sender, receiver)):
         raise InputError("route uses an endpoint outside the approved roster")
     if sender == receiver:
         raise InputError("delivery requires two endpoints")
-    if mode != "nebula-online" and roster[sender] != roster[receiver]:
+    same_site = roster[sender] == roster[receiver]
+    if mode in ("plain-lan", "outage-restarted") and not same_site:
         raise InputError("LAN and local-outage routes must stay within one Site")
+    if mode == ISOLATION and same_site:
+        raise InputError("isolation routes must cross Sites")
     return mode, sender, receiver
 
 
@@ -61,12 +66,16 @@ def plan_from(plan):
     object_fields(plan, {"version", "endpoints", "deadlines_ms", "routes"}, "plan")
     roster, routed_endpoints = roster_from(plan["endpoints"])
     deadlines = plan["deadlines_ms"]
-    object_fields(deadlines, set(MODES), "deadline")
+    object_fields(deadlines, set(ALL_MODES), "deadline")
     for mode in MODES:
         object_fields(deadlines[mode], {"text", "file"}, "delivery deadline")
         if not all(duration(limit, minimum=1) for limit in deadlines[mode].values()):
             raise InputError("delivery deadlines must be positive milliseconds")
+    object_fields(deadlines[ISOLATION], {"observation"}, "isolation window")
+    if not duration(deadlines[ISOLATION]["observation"], minimum=1):
+        raise InputError("isolation window must be positive milliseconds")
     routes = set()
+    isolated_sender_sites = set()
     senders = {mode: set() for mode in MODES}
     receivers = {mode: set() for mode in MODES}
     cross_site_senders = set()
@@ -78,6 +87,9 @@ def plan_from(plan):
             raise InputError("duplicate approved route")
         routes.add(key)
         mode, sender, receiver = key
+        if mode == ISOLATION:
+            isolated_sender_sites.add(roster[sender])
+            continue
         senders[mode].add(sender)
         receivers[mode].add(receiver)
         if mode == "nebula-online" and roster[sender] != roster[receiver]:
@@ -91,7 +103,28 @@ def plan_from(plan):
             "approved online Nebula routes must cover both cross-Site directions "
             "for each client-behind-router endpoint"
         )
+    if isolated_sender_sites != {"a", "b"}:
+        raise InputError("the approved isolation plan must cover both cross-Site directions")
     return roster, deadlines, routes
+
+
+def isolation_result(row, required_window):
+    object_fields(row, {
+        "mode", "sender", "receiver", "outcome", "evidence", "observation_ms",
+        "text_received", "file_received", "text_sender_state", "file_sender_state",
+    }, "isolation observation")
+    if not text_pattern(row["evidence"], EVIDENCE) or not duration(row["observation_ms"]):
+        raise InputError("invalid isolation observation window or evidence reference")
+    if any(type(row[field]) is not bool for field in ("text_received", "file_received")):
+        raise InputError("invalid isolation receiver result")
+    sender_states = (row["text_sender_state"], row["file_sender_state"])
+    if any(state not in ("pending", "failed", "delivered") for state in sender_states):
+        raise InputError("invalid isolation sender state")
+    if row["text_received"] or row["file_received"] or "delivered" in sender_states:
+        return "unexpected-delivery"
+    if row["observation_ms"] < required_window:
+        return "incomplete-window"
+    return "pass"
 
 
 def delivery_result(row, deadlines):
@@ -105,6 +138,8 @@ def delivery_result(row, deadlines):
         if not text_pattern(row["evidence"], EVIDENCE):
             raise InputError("invalid restricted evidence reference")
         return outcome, None
+    if row["mode"] == ISOLATION:
+        return isolation_result(row, deadlines["observation"]), None
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "text_matches",
         "text_ms", "file_ms", "sent_sha256", "received_sha256",
@@ -146,11 +181,21 @@ def summarize(approved, observed, approved_digest):
             "max_text_ms": max(times[0] for _, times in results) if complete else None,
             "max_file_ms": max(times[1] for _, times in results) if complete else None,
         }
+    isolation_routes = [route for route in routes if route[0] == ISOLATION]
+    isolation_counts = Counter(outcomes.get(route, ("missing", None))[0] for route in isolation_routes)
+    isolation = {
+        "expected": len(isolation_routes),
+        **{name: isolation_counts[name] for name in (
+            "pass", "missing", "failed", "unexpected-delivery", "incomplete-window",
+        )},
+    }
     return {
         "version": 1,
         "measurement": "foreground-pilot-delivery",
         "endpoint_count": len(roster),
         "modes": summary,
+        "cross_site_isolation": isolation,
+        "isolation_checks_pass": isolation["pass"] == isolation["expected"],
         "delivery_checks_pass": all(mode["pass"] == mode["expected"] for mode in summary.values()),
     }
 
@@ -167,7 +212,7 @@ def main(argv=None):
         print(f"invalid pilot delivery record: {error}", file=sys.stderr)
         return 2
     print(json.dumps(report, indent=2))
-    return 0 if report["delivery_checks_pass"] else 1
+    return 0 if report["delivery_checks_pass"] and report["isolation_checks_pass"] else 1
 
 
 if __name__ == "__main__":

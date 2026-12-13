@@ -10,6 +10,8 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-pilot-delivery.py"
 MODES = ("nebula-online", "plain-lan", "outage-restarted")
+ISO_MODE = "outage-isolated"
+OBSERVATION_MS = 15_000
 FILE_HASH = "a" * 64
 
 
@@ -48,6 +50,19 @@ class PilotDeliveryTests(unittest.TestCase):
             for i, route in enumerate(self.plan["routes"], start=1)
         ]
 
+        self.plan["deadlines_ms"][ISO_MODE] = {"observation": OBSERVATION_MS}
+        isolation_routes = [
+            {"mode": ISO_MODE, "sender": "a-ios-01", "receiver": "b-ios-01"},
+            {"mode": ISO_MODE, "sender": "b-ios-01", "receiver": "a-ios-01"},
+        ]
+        self.plan["routes"].extend(isolation_routes)
+        self.isolation_observations = [
+            {**route, "outcome": "observed", "evidence": "ev-7001", "observation_ms": OBSERVATION_MS,
+             "text_received": False, "file_received": False,
+             "text_sender_state": "pending", "file_sender_state": "failed"}
+            for route in isolation_routes
+        ]
+
     def invoke(self, *, digest_override=None, result_digest_override=None, results_override=None):
         encoded = json.dumps(self.plan).encode()
         self.plan_file.write_bytes(encoded)
@@ -55,7 +70,7 @@ class PilotDeliveryTests(unittest.TestCase):
         if results_override is None:
             results = {
                 "version": 1, "plan_sha256": result_digest_override or digest,
-                "observations": self.observations,
+                "observations": self.observations + self.isolation_observations,
             }
             self.results_file.write_text(json.dumps(results))
         else:
@@ -71,12 +86,14 @@ class PilotDeliveryTests(unittest.TestCase):
         process, result = self.invoke()
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertTrue(result["delivery_checks_pass"])
+        self.assertTrue(result["isolation_checks_pass"])
+        self.assertEqual(result["cross_site_isolation"]["pass"], 2)
         self.assertEqual(result["endpoint_count"], 24)
         for entry in result["modes"].values():
             self.assertEqual(entry["pass"], 24)
             self.assertEqual(entry["max_text_ms"], 500)
             self.assertEqual(entry["max_file_ms"], 1000)
-        for restricted in ("a-ios-01", "b-android-05", "ev-0001", FILE_HASH, str(self.directory)):
+        for restricted in ("a-ios-01", "b-android-05", "ev-0001", "ev-7001", FILE_HASH, str(self.directory)):
             self.assertNotIn(restricted, process.stdout + process.stderr)
 
     def test_missing_receiver_cannot_disappear_from_denominator(self):
@@ -104,7 +121,7 @@ class PilotDeliveryTests(unittest.TestCase):
         self.assertIsNone(mode["max_text_ms"])
 
     def test_plan_cannot_shrink_to_a_passing_sample(self):
-        self.plan["routes"].pop()
+        self.plan["routes"].pop(len(self.observations) - 1)
         self.observations.pop()
         process, result = self.invoke()
         self.assertEqual(process.returncode, 2, process.stderr)
@@ -192,6 +209,50 @@ class PilotDeliveryTests(unittest.TestCase):
         process, result = self.invoke(results_override='{"version": 1, "version": 1}')
         self.assertEqual(process.returncode, 2, process.stderr)
         self.assertIsNone(result)
+
+    def test_missing_isolation_observation_fails_with_complete_positive_delivery(self):
+        self.isolation_observations.pop()
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertTrue(result["delivery_checks_pass"])
+        self.assertFalse(result["isolation_checks_pass"])
+        self.assertEqual(result["cross_site_isolation"]["missing"], 1)
+
+    def test_short_isolation_window_and_unexpected_delivery_fail(self):
+        self.isolation_observations[0]["observation_ms"] -= 1
+        for delivered in ({"file_received": True}, {"text_sender_state": "delivered"}):
+            with self.subTest(delivered=delivered):
+                self.isolation_observations[1].update(delivered)
+                process, result = self.invoke()
+                self.assertEqual(process.returncode, 1, process.stderr)
+                self.assertTrue(result["delivery_checks_pass"])
+                self.assertFalse(result["isolation_checks_pass"])
+                counts = result["cross_site_isolation"]
+                self.assertEqual((counts["incomplete-window"], counts["unexpected-delivery"]), (1, 1))
+                self.isolation_observations[1].update(
+                    file_received=False, text_sender_state="pending",
+                )
+
+    def test_isolation_plan_requires_cross_site_routes_in_both_directions(self):
+        removed = self.plan["routes"].pop()
+        self.isolation_observations.pop()
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("both cross-Site directions", process.stderr)
+
+        self.plan["routes"].append({**removed, "receiver": "b-ios-02"})
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("isolation routes must cross Sites", process.stderr)
+
+    def test_isolation_requires_valid_independent_receiver_observation(self):
+        del self.isolation_observations[0]["text_received"]
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("invalid isolation observation fields", process.stderr)
 
     def test_boolean_durations_are_not_integers(self):
         self.observations[0]["text_ms"] = True
