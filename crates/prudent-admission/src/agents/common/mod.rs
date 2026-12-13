@@ -36,7 +36,7 @@ pub mod poller;
 
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use poller::{
-    confirm_subject_withdrawal, ConfirmedWithdrawals, PollerConfig, RevocationPoller,
+    confirm_recorded_withdrawals, ConfirmedWithdrawals, PollerConfig, RevocationPoller,
 };
 
 /// Atomic file write: write `bytes` to a sibling `.tmp` file, then

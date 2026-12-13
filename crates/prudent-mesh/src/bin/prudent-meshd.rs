@@ -158,8 +158,14 @@ enum Cmd {
         config: PathBuf,
         #[arg(long)]
         deployment: String,
+        #[arg(
+            long,
+            required_unless_present = "records_dir",
+            conflicts_with = "records_dir"
+        )]
+        withdrawal_record: Option<PathBuf>,
         #[arg(long)]
-        withdrawal_record: PathBuf,
+        records_dir: Option<PathBuf>,
         #[arg(long)]
         spool: PathBuf,
     },
@@ -444,8 +450,21 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             config,
             deployment,
             withdrawal_record,
+            records_dir,
             spool,
-        } => cmd_reconcile_nebula_withdrawal(&config, &deployment, withdrawal_record, spool),
+        } => {
+            use prudent_mesh::daemon::nebula_reconcile::RecordSource;
+            let records = match (withdrawal_record, records_dir) {
+                (Some(path), None) => RecordSource::File(path),
+                (None, Some(path)) => RecordSource::Directory(path),
+                _ => {
+                    return Err(DaemonError::NebulaEnrollment(
+                        "select one withdrawal record source",
+                    ))
+                }
+            };
+            cmd_reconcile_nebula_withdrawal(&config, &deployment, records, spool)
+        }
         #[cfg(all(unix, not(madsim)))]
         Cmd::SignNebulaWithdrawals {
             snapshot,
@@ -591,7 +610,7 @@ fn nebula_deployment(value: &str) -> Result<[u8; 32], DaemonError> {
 fn cmd_reconcile_nebula_withdrawal(
     config: &std::path::Path,
     deployment: &str,
-    withdrawal_record: PathBuf,
+    records: prudent_mesh::daemon::nebula_reconcile::RecordSource,
     spool: PathBuf,
 ) -> Result<(), DaemonError> {
     use prudent_core::clock::{RegressionCheckedClock, SystemClock};
@@ -604,7 +623,7 @@ fn cmd_reconcile_nebula_withdrawal(
     let report = runtime.block_on(prudent_mesh::daemon::nebula_reconcile::reconcile(
         validate_config(config)?,
         nebula_deployment(deployment)?,
-        withdrawal_record,
+        records,
         spool,
         Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))),
     ))?;

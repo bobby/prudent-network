@@ -12,17 +12,38 @@ import tempfile
 
 from nebula_withdrawal_io import (
     ApplyError, MAX_FILE_BYTES, MAX_SIGNED_SNAPSHOT_BYTES,
-    atomic_write_bytes, exclusive, inventory, strict_map, validate_transition,
+    atomic_write_bytes, exclusive, fields, inventory, strict_map, validate_transition,
 )
 
 INVENTORY = Path(__file__).with_name("nebula-issuance-inventory.py")
 
 
-def call(command, error_message):
-    result = subprocess.run(command, capture_output=True, timeout=20)
+def call(command, error_message, *, timeout=20):
+    result = subprocess.run(command, capture_output=True, timeout=timeout)
     if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
         raise ApplyError(error_message)
     return result.stdout
+
+
+def reconcile(args):
+    if args.enrollment_config is None:
+        return None, False
+    try:
+        raw = call((args.prudent_meshd, "reconcile-nebula-withdrawal",
+                    "--config", args.enrollment_config, "--deployment", args.deployment,
+                    "--records-dir", args.enrollment_records_dir, "--spool", args.withdrawal_dir),
+                   "could not reconcile the enrollment records", timeout=45)
+        failures = {"invalid_records", "unavailable_buckets", "invalid_references", "unavailable_refreshes"}
+        counters = failures | {"records_checked", "withdrawn_subjects"}
+        report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | {"withdrawal_confirmed"})
+        if type(report["withdrawal_confirmed"]) is not bool or any(
+            type(report[key]) is not int or not 0 <= report[key] < 2**32 for key in counters
+        ):
+            raise ApplyError("invalid reconciliation result")
+        return report, any(report[field] > 0 for field in failures)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+        # A source failure does not invalidate markers already confirmed.
+        return {"error": "reconciliation_failed"}, True
 
 
 def take_inventory(args):
@@ -37,6 +58,7 @@ def publish(args):
     if args.keys_dir.resolve().is_relative_to(args.out.parent.resolve()):
         raise ApplyError("publisher keys belong outside the published directory")
     with exclusive(args.out.parent, allow_group_read=True):
+        reconciliation, incomplete = reconcile(args)
         target, raw = take_inventory(args)
         try:
             metadata = args.out.lstat()
@@ -66,9 +88,12 @@ def publish(args):
                     raise ApplyError("signed publication exceeds size limit or is empty")
                 atomic_write_bytes(args.out, payload, mode=0o640)
         missing = target["withdrawn_subjects_without_records"]
-        print(json.dumps({"published_generation": target["generation"], "changed": changed,
-                          "withdrawn_subjects_without_records": missing}))
-        return int(missing > 0)
+        report = {"published_generation": target["generation"], "changed": changed,
+                  "withdrawn_subjects_without_records": missing}
+        if reconciliation is not None:
+            report["reconciliation"] = reconciliation
+        print(json.dumps(report))
+        return int(incomplete or missing > 0)
 
 
 def main():
@@ -76,7 +101,12 @@ def main():
     for name in ("inventory", "withdrawal-dir", "prudent-meshd", "publisher", "keys-dir", "out"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--deployment", required=True)
-    return publish(parser.parse_args())
+    parser.add_argument("--enrollment-config", type=Path)
+    parser.add_argument("--enrollment-records-dir", type=Path)
+    args = parser.parse_args()
+    if (args.enrollment_config is None) != (args.enrollment_records_dir is None):
+        parser.error("enrollment configuration and records directory must be supplied together")
+    return publish(args)
 
 
 if __name__ == "__main__":

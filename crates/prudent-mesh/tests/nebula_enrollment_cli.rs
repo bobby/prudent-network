@@ -49,7 +49,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let config = root.join("issuer.toml");
     let presentation = root.join("presentation.cbor");
     let output = root.join("manifest.yaml");
-    let record = root.join("withdrawal.json");
+    let records = root.join("enrollments");
+    fs::create_dir(&records).unwrap();
+    fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
+    let record = records.join("withdrawal.json");
     let deployment = "21".repeat(32);
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
     let (member_keys, _) = derive_keyset_from_seed([0x32; 32]);
@@ -380,13 +383,7 @@ fn verify_issuance(
     let retained_manifest = fs::read(manifest_path).unwrap();
     confirm();
     fs::write(manifest_path, retained_manifest).unwrap();
-    checked(
-        inventory()
-            .args(["withdraw", "--marker"])
-            .arg(marker)
-            .output()
-            .unwrap(),
-    );
+    publish_reconciled_inventory(root, &python, marker, cert["fingerprint"].as_str().unwrap());
     let denied = sign();
     assert!(SystemClock.now_ms() < expiry);
     assert!(!denied.status.success() && denied.stdout.is_empty());
@@ -398,4 +395,102 @@ fn verify_issuance(
         serde_json::json!([cert["fingerprint"]])
     );
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
+}
+
+fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, fingerprint: &str) {
+    use prudent_mesh::daemon::write_keyset;
+
+    let deployment = "21".repeat(32);
+    let records = root.join("enrollments");
+    fs::copy(
+        records.join("withdrawal.json"),
+        records.join("overlap.json"),
+    )
+    .unwrap();
+    fs::write(records.join("damaged.json"), b"{").unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dev/federation-testbed/scripts/nebula-publish-withdrawals.py");
+    let (public, secrets) = derive_keyset_from_seed([0x87; 32]);
+    let publisher = root.join("publisher.cbor");
+    fs::write(
+        &publisher,
+        SiteRootPubkey::new(
+            DidUri::new("did:web:publisher.example").unwrap(),
+            (&public).into(),
+        )
+        .encode(),
+    )
+    .unwrap();
+    let keys = root.join("publisher-keys");
+    write_keyset(&keys, &secrets).unwrap();
+    let publications = root.join("publications");
+    fs::create_dir(&publications).unwrap();
+    fs::set_permissions(&publications, fs::Permissions::from_mode(0o700)).unwrap();
+    let publication = publications.join("withdrawals.cose");
+    let daemon = env!("CARGO_BIN_EXE_prudent-meshd");
+    let publish = |directory: &Path, destination: &Path| {
+        let output = Command::new(python)
+            .args(["-B"])
+            .arg(&script)
+            .arg("--inventory")
+            .arg(root.join("inventory.sqlite"))
+            .arg("--withdrawal-dir")
+            .arg(root)
+            .args(["--prudent-meshd", daemon, "--deployment", &deployment])
+            .arg("--publisher")
+            .arg(&publisher)
+            .arg("--keys-dir")
+            .arg(&keys)
+            .arg("--out")
+            .arg(destination)
+            .arg("--enrollment-config")
+            .arg(root.join("issuer.toml"))
+            .arg("--enrollment-records-dir")
+            .arg(directory)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    // The status source was removed by the fixture. Retained evidence
+    // recreates the marker independently of any damaged sibling record.
+    fs::remove_file(marker).unwrap();
+    let first = publish(&records, &publication);
+    assert_eq!(first["published_generation"], 2);
+    assert_eq!(first["changed"], true);
+    assert_eq!(first["reconciliation"]["records_checked"], 2);
+    assert_eq!(first["reconciliation"]["invalid_records"], 1);
+    assert_eq!(first["reconciliation"]["unavailable_buckets"], 1);
+    assert_eq!(first["reconciliation"]["withdrawn_subjects"], 1);
+    assert!(marker.is_file());
+
+    let signed = fs::read(&publication).unwrap();
+    let recovered = publications.join("recovered.cose");
+    let second = publish(&root.join("missing-enrollments"), &recovered);
+    assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");
+    assert_eq!(second["published_generation"], 2);
+    assert_eq!(second["changed"], true);
+    assert_eq!(fs::read(&recovered).unwrap(), signed);
+
+    let verified = checked(
+        Command::new(daemon)
+            .arg("verify-nebula-withdrawals")
+            .arg("--snapshot")
+            .arg(publication)
+            .args(["--deployment", &deployment])
+            .arg("--publisher")
+            .arg(publisher)
+            .output()
+            .unwrap(),
+    );
+    let snapshot: serde_json::Value = serde_json::from_slice(&verified).unwrap();
+    assert_eq!(
+        snapshot["pki"]["blocklist"],
+        serde_json::json!([fingerprint])
+    );
 }
