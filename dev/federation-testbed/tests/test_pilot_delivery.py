@@ -13,6 +13,7 @@ MODES = ("nebula-online", "plain-lan", "outage-restarted")
 ISO_MODE = "outage-isolated"
 OBSERVATION_MS = 15_000
 FILE_HASH = "a" * 64
+APPROVAL_DIGEST = "b1" * 32
 
 
 class PilotDeliveryTests(unittest.TestCase):
@@ -63,13 +64,14 @@ class PilotDeliveryTests(unittest.TestCase):
             for route in isolation_routes
         ]
 
-    def invoke(self, *, digest_override=None, result_digest_override=None, results_override=None):
+    def invoke(self, *, digest_override=None, result_digest_override=None, results_override=None,
+               approved_run=APPROVAL_DIGEST):
         encoded = json.dumps(self.plan).encode()
         self.plan_file.write_bytes(encoded)
         digest = hashlib.sha256(encoded).hexdigest()
         if results_override is None:
             results = {
-                "version": 1, "plan_sha256": result_digest_override or digest,
+                "version": 1, "plan_sha256": result_digest_override or digest, "approval_sha256": APPROVAL_DIGEST,
                 "observations": self.observations + self.isolation_observations,
             }
             self.results_file.write_text(json.dumps(results))
@@ -78,6 +80,7 @@ class PilotDeliveryTests(unittest.TestCase):
         process = subprocess.run([
             sys.executable, "-B", str(SCRIPT),
             "--plan", str(self.plan_file), "--approved-plan-sha256", digest_override or digest,
+            "--approval-sha256", approved_run,
             "--results", str(self.results_file),
         ], check=False, capture_output=True, text=True, timeout=10)
         return process, json.loads(process.stdout) if process.stdout else None
@@ -122,7 +125,7 @@ class PilotDeliveryTests(unittest.TestCase):
         digest = hashlib.sha256(plan_bytes).hexdigest()
         self.plan_file.write_bytes(plan_bytes)
         self.results_file.write_text(json.dumps({
-            "version": 1, "plan_sha256": digest,
+            "version": 1, "plan_sha256": digest, "approval_sha256": APPROVAL_DIGEST,
             "observations": [
                 (self.isolation_observations[0] if route["mode"] == ISO_MODE else self.observations[0]) | route
                 for route in draft["routes"]
@@ -131,6 +134,7 @@ class PilotDeliveryTests(unittest.TestCase):
         result = subprocess.run([
             sys.executable, "-B", str(SCRIPT),
             "--plan", str(self.plan_file), "--approved-plan-sha256", digest,
+            "--approval-sha256", APPROVAL_DIGEST,
             "--results", str(self.results_file),
         ], check=False, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -163,8 +167,15 @@ class PilotDeliveryTests(unittest.TestCase):
             self.assertEqual(entry["pass"], 24)
             self.assertEqual(entry["max_text_ms"], 500)
             self.assertEqual(entry["max_file_ms"], 1000)
-        for restricted in ("a-ios-01", "b-android-05", "ev-0001", "ev-7001", FILE_HASH, str(self.directory)):
+        for restricted in ("a-ios-01", "b-android-05", "ev-0001", "ev-7001", FILE_HASH,
+                           APPROVAL_DIGEST, str(self.directory)):
             self.assertNotIn(restricted, process.stdout + process.stderr)
+
+    def test_delivery_from_an_older_run_fails_with_the_same_plan(self):
+        process, report = self.invoke(approved_run="b2" * 32)
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("jointly approved pilot run", process.stderr)
+        self.assertIsNone(report)
 
     def test_missing_receiver_cannot_disappear_from_denominator(self):
         dropped = self.observations.pop(0)
