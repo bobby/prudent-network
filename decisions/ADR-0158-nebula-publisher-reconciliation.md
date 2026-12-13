@@ -40,3 +40,12 @@ previously verified enrollment record, retained denial is still available
 through the exact protected history even when its reference is absent
 from the refresh catalogue. Admission continues to require a complete
 valid catalogue.
+
+A damaged individual marker in the private spool is reported and skipped
+while valid markers are committed together. The inventory command reports
+valid and invalid marker counts and returns a degraded status when it skipped
+a marker. The publisher preserves and signs the valid withdrawals and also
+reports failure in that case. An unreadable, unsafe or oversized directory
+fails the scan before any markers are committed. Operators retain the
+damaged input in restricted custody for investigation or reconstruction
+from authenticated status history.
