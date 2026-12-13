@@ -88,7 +88,7 @@ func (claim *ReaffirmationClaim) Encode() ([]byte, error) {
 // VerifyReaffirmation authenticates the token's signed claim. Using it as
 // liveness evidence also requires a prior authenticated membership decision.
 func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
-	env, err := cose.Decode(wire, cose.Sign1, maxClaimBytes)
+	env, err := cose.Decode(wire, cose.Sign1, maxReaffirmationMessage)
 	if err != nil {
 		return nil, err
 	}
@@ -108,14 +108,19 @@ func (claim *ReaffirmationClaim) CheckMemberBinding(memberID [16]byte, memberWir
 	if len(memberWire) > maxClaimBytes || memberID != claim.MemberID {
 		return ErrCredentialReference
 	}
-	hash := sha256.New()
-	hash.Write([]byte(memberCredentialDomain))
-	hash.Write(binary.BigEndian.AppendUint32(nil, uint32(len(memberWire))))
-	hash.Write(memberWire)
-	if [32]byte(hash.Sum(nil)) != claim.CredentialDigest {
+	if memberCredentialDigest(memberWire) != claim.CredentialDigest {
 		return ErrCredentialReference
 	}
 	return nil
+}
+
+// All callers bound the inner COSE envelope before computing the digest.
+func memberCredentialDigest(wire []byte) [32]byte {
+	hash := sha256.New()
+	hash.Write([]byte(memberCredentialDomain))
+	hash.Write(binary.BigEndian.AppendUint32(nil, uint32(len(wire))))
+	hash.Write(wire)
+	return [32]byte(hash.Sum(nil))
 }
 
 type OfflineOfferClaim struct {

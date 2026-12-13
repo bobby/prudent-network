@@ -34,9 +34,11 @@ def main():
         schema = Path(temporary) / "withdrawals.cddl"
         schema.write_text("root = signed-nebula-withdrawals\n" + definitions)
         counts = helper.check_cases(command, root, schema, cases)
-    if counts != (10, 1):
-        raise SystemExit(f"Unexpected CDDL acceptance counts: {counts}")
-    print("Nebula withdrawal CDDL: 10 shape-valid accepted, one unknown-key shape rejected")
+        publisher = root / "spec/cddl/admission/site-root-pubkey.cddl"
+        pin_counts = helper.check_cases(command, root, publisher, [(corpus / "publisher.cbor", True)])
+    if counts != (10, 1) or pin_counts != (1, 0):
+        raise SystemExit(f"Unexpected CDDL acceptance counts: {counts}, publisher {pin_counts}")
+    print("Nebula withdrawal CDDL: publisher pin and 10 shape-valid envelopes accepted, one unknown-key shape rejected")
 
 
 if __name__ == "__main__":

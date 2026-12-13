@@ -20,12 +20,23 @@ fixtures; it does not provide a deployment key store or key-erasure contract.
 Full admission authorization and parity on every retained protocol remain
 part of #74 and the v1-freeze gate.
 
-ADR-0100 adds a test-only RAC wire/crypto witness in `cose/reaffirmation_test.go`.
-It parses the bounded flat message shapes, checks mandatory credential digests,
-verifies the hybrid member and signed challenge, recomputes tagged digests and
-regenerates byte-identical compact proofs with Go's standard Ed25519. Its public
-synthetic member seed is explicitly marked in the corpus. This is not the full
-Go membership/status/federation authorization implementation required by #74.
+The RAC wire and cryptographic witness in `cose/reaffirmation_test.go`
+independently checks the locked ADR-0100 and ADR-0144 corpus. The reusable
+credential implementation authenticates the expected Site and exact member
+envelope before signing a compact Ed25519 proof. It verifies received proofs
+against an authenticated membership decision and the signed challenge.
+The Go issuer checks fresh membership at challenge issuance and redemption.
+It retains IDs and nonces until expiry, consumes an exact challenge revision
+once, and suppresses responses that expire before release. It uses a bounded
+in-memory store scoped to one issuer process. Restarts discard outstanding
+challenges. The caller supplies trusted time, fresh nonce material, and the
+Site signing key per operation. The proof checks Ed25519 possession for this
+challenge. The Linux and Darwin liveness verifier checks a RAC against
+the same membership verifier and status namespace, using the current retained
+snapshot without a remote source. It rechecks every authority dependency and
+can only shorten the original membership deadline. A liveness result carries
+a deadline and the signed claim. Hybrid transport proof and the full outage
+policy are separate protocol requirements.
 
 The ADR-0101 status oracle and the reusable Go status verifier both check
 the locked signed status corpus. The verifier binds the exact issuer and bucket
@@ -73,13 +84,45 @@ context binding, strict payload encoding, both signature legs, and ordered
 fingerprints. This witness says nothing about deployment-time delivery or
 receiver acknowledgements. [Witness corpus](../../spec/vectors/nebula-withdrawals/README.md)
 
+The Go receiver model checks the exact configured publisher pin, the
+approved first snapshot digest and the retained generation and deny-list
+floor. It reproduces the Python receiver's inventory digests and leaves
+known denies intact when issuance coverage is incomplete. The Rust daemon
+round-trips the locked Go publisher pin and uses it to verify the same signed
+inventory. Persistence, reload and live traffic remain receiver operations.
+
 The admission carrier codec checks the versioned peer presentation, decision
 and signed bootstrap formats from ADR-0097. It reproduces all four positive
 carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
-decoder checks the nested COSE and detached receipt shapes. Full verification
-still requires the signer, expected network and authenticated log checkpoint.
-[Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
+decoder checks the nested COSE and detached receipt shapes. The signed
+bootstrap verifier checks the admitted signer's `mesh.bootstrap` scope,
+both list signatures, the expected network and the signed freshness window.
+Go reproduces the locked Rust bootstrap envelope byte for byte.
+[Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
+Go verifies a logged member, cross-Site trust link or Federation Group using
+the expected issuer keys and a receipt backed by an authenticated checkpoint.
+The receipt binds the exact envelope, all four issuer keys, the log identity,
+the role, and the indexed Merkle path. Tests cover the nested receipts in
+Rust's locked carrier and public verifier calls against an independently signed
+checkpoint. [Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
+
+The membership verifier combines those checks with signed status for the
+member, each trust link, every presented group, and each capability delta.
+A multihop path requires one group signed by its anchor that covers every Site.
+Deltas apply in signed validity-start order, then the verifier reapplies the path
+ceiling and intersects all applicable groups. The result expires at the
+earliest credential, status or checkpoint deadline. The relying protocol still
+verifies proof of possession before using a membership result for a peer.
+
+
+The logged status-mutation witness independently regenerates the complete
+COSE Sign1 and private inclusion bundle. It verifies the expected Site
+binding even when two Sites share signing keys, the 24-hour event window,
+the monotonic revocation value, and inclusion against a pinned signed
+checkpoint. The feed consumer still owns per-Site sequencing, gap handling
+and bucket applicability.
+[Mutation fixture](../../spec/vectors/status-mutation/README.md)
 
 The Site root transition witness implements the bounded claim and proof bundle
 from ADR-0142. Go independently regenerates the scheduled and recovery bundles
@@ -139,19 +182,9 @@ framing, and encoding. The Go proof check does not implement offer redemption
 or issuer token state.
 [OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
 
-The logged Member VC verifier checks the signed claim and binds the exact
-COSE bytes to the full issuer key set and the configured log. It validates
-the inclusion path using a fresh authenticated checkpoint or a retained
-reference authorized by that checkpoint. Tests verify the Rust six-leaf
-carrier and a Go-signed checkpoint. They reject reuse with a separately
-signed member claim, a different issuer key set, or an invalid proof.
-Deployment authorization also requires current status, proof of possession,
-and any applicable delegation policy.
-
-The direct Nebula enrollment witness combines the logged Member VC with the
-Site's current signed status, the full witnessed device identity, the
-required exact scope, and the deployment-bound Nebula public key. The test
-uses the locked Rust credential and independently signs the checkpoint,
-status and host authorization. The witness makes a point-in-time decision.
-Certificate expiry projection, durable deployment state, federation and
-enforcement by the Nebula process require their own evidence.
+The direct Nebula enrollment check uses the shared membership verifier to
+authenticate current Site authority, status, and the log receipt. It then
+checks the full witnessed device identifier, the required scope, and the
+host-key authorization for the intended deployment. Tests verify the exact
+host key under a C2SP checkpoint and reject revoked or stale status, a
+different witness or deployment, and missing scope.

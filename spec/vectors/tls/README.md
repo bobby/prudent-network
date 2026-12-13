@@ -33,3 +33,19 @@ verifies both identity COSE legs, derives the full L15 hash/address and produces
 byte-identical embedded delegation envelopes. Full certificate DER writer parity
 and the complete Go admission peer remain separate work. There is no runtime
 legacy decoder or compatibility generator.
+
+The live interoperability check uses TLS 1.3 over loopback TCP. Go authenticates
+the Prudent identity of the Rust server, and Rust uses its production server
+configuration and verifier to authenticate the Go client. Both sides negotiate
+X25519MLKEM768 and agree on the TLS exporter with either dedicated ML-DSA-44
+client key. The test also checks rejection of a mismatched signing key, a
+different network, a classical-only key exchange offer and a missing client
+certificate. QUIC interoperability and post-handshake admission are separate.
+
+Run from the repository root:
+
+```sh
+cargo build --locked -p prudent-mesh --example check-go-tls-peer
+PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
+  go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
+```

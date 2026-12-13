@@ -3,49 +3,33 @@ package credentials
 import (
 	"errors"
 	"slices"
-
-	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
-var (
-	ErrDirectNebulaPolicy  = errors.New("credential does not satisfy the witnessed direct enrollment policy")
-	ErrDirectNebulaRevoked = errors.New("member is revoked")
-)
+var ErrDirectNebulaWitness = errors.New("credential does not satisfy the witnessed direct enrollment policy")
 
-// DirectNebulaPolicy is independently configured by the Site operator.
-// This conformance verifier checks authorization at one decision time.
-type DirectNebulaPolicy struct {
+// DirectNebulaWitness binds the Site's enrollment decision to the device,
+// the required capability and the intended Nebula deployment.
+type DirectNebulaWitness struct {
 	Issuer          string
-	IssuerKeys      KeySet
-	LogID           [32]byte
 	RequiredScope   string
 	WitnessedDevice [32]byte
 	Deployment      [32]byte
 }
 
-// Verify checks a direct Site-issued enrollment and returns the authorized
-// Nebula host key. The caller supplies the latest authenticated status
-// observation from its retained history and a receipt for the configured
-// log. Certificate lifetime and installation are handled by the consumer.
-func (p DirectNebulaPolicy) Verify(member, hostAuthorization []byte, status StatusObservation,
-	checkpoint transparency.CheckpointReceipt, nowMS uint64) ([32]byte, error) {
-	var empty [32]byte
-	claim, err := VerifyLoggedMember(member, p.Issuer, p.IssuerKeys, p.LogID, checkpoint, nowMS)
+// VerifyDirectNebulaEnrollment verifies a direct Site-issued credential
+// through the shared membership verifier, then authenticates the witnessed
+// device's deployment-bound host key. Certificate installation and renewal
+// still need the consumer's normal operational checks.
+func (v *MembershipVerifier) VerifyDirectNebulaEnrollment(member, hostAuthorization []byte,
+	witness DirectNebulaWitness, sources MembershipSources, nowMS uint64) ([32]byte, error) {
+	verified, err := v.verifyPresentation(Presentation{Member: member}, nil, sources, nowMS)
 	if err != nil {
-		return empty, err
+		return [32]byte{}, err
 	}
-	if claim.Thumbprint != p.WitnessedDevice || !slices.Contains(claim.Capabilities, p.RequiredScope) {
-		return empty, ErrDirectNebulaPolicy
+	claim := verified.Member
+	if claim.Issuer != witness.Issuer || claim.Thumbprint != witness.WitnessedDevice ||
+		!slices.Contains(verified.Scopes, witness.RequiredScope) {
+		return [32]byte{}, ErrDirectNebulaWitness
 	}
-	if status.key != p.IssuerKeys.Ed25519 {
-		return empty, ErrStatusReference
-	}
-	revoked, err := status.Revoked(p.Issuer, claim.Status, nowMS)
-	if err != nil {
-		return empty, err
-	}
-	if revoked {
-		return empty, ErrDirectNebulaRevoked
-	}
-	return VerifyNebulaHostKey(hostAuthorization, p.Deployment, claim.Keys)
+	return VerifyNebulaHostKey(hostAuthorization, witness.Deployment, claim.Keys)
 }

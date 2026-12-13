@@ -55,6 +55,7 @@
 //! detection, operators can run their own external integrity check
 //! (sha256sum + a config-management-system audit).
 
+use std::io::Read;
 use std::path::Path;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
@@ -168,6 +169,7 @@ impl SiteRootPubkey {
     /// Decode from dCBOR bytes. Enforces:
     /// - body cap ([`MAX_SITE_ROOT_PUBKEY_BYTES`])
     /// - version is [`SITE_ROOT_PUBKEY_VERSION`]
+    /// - exactly the six declared map fields are present
     /// - every pubkey field's exact byte length
     /// - `site_did` is a valid [`DidUri`]
     pub fn decode(bytes: &[u8]) -> Result<Self, SiteRootError> {
@@ -195,6 +197,12 @@ impl SiteRootPubkey {
         let x = extract_bytes_exact(&map, "x25519", X25519_PUBKEY_LEN)?;
         let mlkem = extract_bytes_exact(&map, "mlkem", MLKEM768_PUBKEY_LEN)?;
 
+        if map.len() != 6 {
+            return Err(SiteRootError::Structural(
+                "expected six publisher pin fields".into(),
+            ));
+        }
+
         let mut ed_arr = [0u8; ED25519_PUBKEY_LEN];
         ed_arr.copy_from_slice(&ed);
         let mut x_arr = [0u8; X25519_PUBKEY_LEN];
@@ -215,12 +223,15 @@ impl SiteRootPubkey {
 
     /// Read + decode from disk. Bounded I/O (≤
     /// [`MAX_SITE_ROOT_PUBKEY_BYTES`]); the daemon calls this at
-    /// startup. Synchronous — the file is bounded at < 4 KiB so the
-    /// blocking window is negligible. Wrap in
+    /// startup. The synchronous read stops after the first excess byte.
+    /// Wrap in
     /// `tokio::task::spawn_blocking` if calling from inside an async
     /// runtime.
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, SiteRootError> {
-        let bytes = std::fs::read(path.as_ref())?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path.as_ref())?
+            .take((MAX_SITE_ROOT_PUBKEY_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
         Self::decode(&bytes)
     }
 

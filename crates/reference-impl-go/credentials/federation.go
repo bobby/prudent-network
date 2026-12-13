@@ -92,6 +92,10 @@ func VerifyXSite(wire []byte, issuer string, edPublic, mlPublic []byte, now uint
 	if err != nil {
 		return nil, err
 	}
+	return verifyXSiteEnvelope(env, issuer, edPublic, mlPublic, now)
+}
+
+func verifyXSiteEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, now uint64) (*XSiteClaim, error) {
 	claim, err := DecodeXSiteClaim(env.Payload)
 	if err != nil {
 		return nil, err
@@ -195,6 +199,10 @@ func VerifyFederationGroup(wire []byte, issuer string, edPublic, mlPublic []byte
 	if err != nil {
 		return nil, err
 	}
+	return verifyFederationGroupEnvelope(env, issuer, edPublic, mlPublic, now)
+}
+
+func verifyFederationGroupEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, now uint64) (*FederationGroupClaim, error) {
 	claim, err := DecodeFederationGroupClaim(env.Payload)
 	if err != nil {
 		return nil, err
