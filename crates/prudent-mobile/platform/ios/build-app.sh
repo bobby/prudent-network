@@ -2,15 +2,18 @@
 set -euo pipefail
 
 usage() {
-    printf '%s\n' 'Usage: build-app.sh <simulator|device> <new-output-directory> [--runtime-test]' >&2
+    printf '%s\n' 'Usage: build-app.sh <simulator|device> <new-output-directory> [--runtime-test|--build-only]' >&2
     exit 2
 }
+[[ $# = 2 || $# = 3 ]] || usage
 runtime_test=false
-if [[ $# = 3 && $1 == simulator && $3 == --runtime-test ]]; then
-    runtime_test=true
-elif [[ $# != 2 ]]; then
-    usage
-fi
+build_only=false
+case "$1:${3:-}" in
+    simulator:|device:) ;;
+    simulator:--runtime-test) runtime_test=true ;;
+    device:--build-only) build_only=true ;;
+    *) usage ;;
+esac
 [[ $(uname -s) == Darwin ]] || { printf '%s\n' 'Build the iOS app on macOS with Xcode.' >&2; exit 1; }
 mode=$1
 minimum_ios=17.0
@@ -30,8 +33,10 @@ case "$mode" in
         platform=iPhoneOS
         target=aarch64-apple-ios
         swift_target="arm64-apple-ios$minimum_ios"
-        : "${PRUDENT_IOS_SIGNING_IDENTITY:?Set PRUDENT_IOS_SIGNING_IDENTITY to the authorized Apple signing identity}"
-        : "${PRUDENT_IOS_PROVISIONING_PROFILE:?Set PRUDENT_IOS_PROVISIONING_PROFILE to the explicit app profile}"
+        if [[ $build_only == false ]]; then
+            : "${PRUDENT_IOS_SIGNING_IDENTITY:?Set PRUDENT_IOS_SIGNING_IDENTITY to the authorized Apple signing identity}"
+            : "${PRUDENT_IOS_PROVISIONING_PROFILE:?Set PRUDENT_IOS_PROVISIONING_PROFILE to the explicit app profile}"
+        fi
         ;;
     *) usage ;;
 esac
@@ -72,7 +77,7 @@ with open(path, 'wb') as plist:
     }, plist)
 PY
 
-if [[ $mode = device ]]; then
+if [[ $mode = device && $build_only == false ]]; then
     /usr/bin/security cms -D -i "$PRUDENT_IOS_PROVISIONING_PROFILE" -o "$out/profile.plist"
     /usr/bin/plutil -extract Entitlements xml1 -o "$out/entitlements.plist" "$out/profile.plist"
     /usr/bin/python3 - "$out/profile.plist" "$PRUDENT_IOS_BUNDLE_ID" <<'PY'
@@ -129,6 +134,11 @@ link_app() {
 }
 link_app "$app/PrudentEnrollment" "$PRUDENT_IOS_BUNDLE_ID" \
     "$source_dir/witness-app/WalletProfile.swift" "$source_dir/witness-app/EnrollmentApp.swift"
+if [[ $build_only == true ]]; then
+    printf '%s\n' 'Built the iPhone executable for inspection. Device installation requires an authorized signed build.' >&2
+    printf '%s\n' "$app"
+    exit 0
+fi
 if [[ $mode = simulator ]]; then
     /usr/bin/codesign --force --sign - "$app"
 else
