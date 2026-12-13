@@ -6,10 +6,14 @@
 ## 0. Trusted-community privacy requirements
 
 The pilot requires private, identity-attested communication over internet links
-and local networks during internet outages. Surveillance is an anti-goal. This
-section defines acceptance requirements; it does not assert that all mechanisms
-below are implemented. Issues #60–#81 track the gaps. The application and authority
-choices remain proposed in ADR-0085; these privacy requirements apply to either.
+and local networks during internet outages. Surveillance is an anti-goal.
+The approved scope selects Prudent Admission, self-managed Nebula and
+self-hosted SimpleX, with a plain-LAN control and a native Mesh lab
+comparison. Site approvals, field observations and independent review
+remain required. These requirements apply to the selected application and
+its infrastructure.
+[Pilot scope](decisions/ADR-0085-trusted-community-pilot-scope.md)
+· [Readiness and evidence](docs/readiness.md)
 
 ### 0.1 Assets, roles, and boundaries
 
