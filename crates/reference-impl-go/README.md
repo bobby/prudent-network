@@ -181,3 +181,10 @@ Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
 framing, and encoding. The Go proof check does not implement offer redemption
 or issuer token state.
 [OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
+
+The direct Nebula enrollment check uses the shared membership verifier to
+authenticate current Site authority, status, and the log receipt. It then
+checks the full witnessed device identifier, the required scope, and the
+host-key authorization for the intended deployment. Tests verify the exact
+host key under a C2SP checkpoint and reject revoked or stale status, a
+different witness or deployment, and missing scope.

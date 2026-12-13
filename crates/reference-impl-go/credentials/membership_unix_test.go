@@ -102,6 +102,27 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	signedDelta := func(claim CapabilityDeltaClaim) loggedTestArtifact {
+		t.Helper()
+		payload, err := claim.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelope, err := cose.Sign(cose.Hybrid44, payload, "capability-delta", nil, dEd, dML)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return loggedTestArtifact{newArtifact(envelope), "capability-delta", dKeys}
+	}
+	earlierRemoval, laterAddition := deltaClaim, deltaClaim
+	earlierRemoval.ID, laterAddition.ID = [16]byte{1}, [16]byte{2}
+	earlierRemoval.Added = nil
+	earlierRemoval.Removed = []string{"mesh.peer"}
+	laterAddition.ValidFrom = now - 500
+	laterAddition.Added = []string{"mesh.peer", "mesh.bootstrap", "audit.read"}
+	laterAddition.Status.Index = 4
+	reverseChronology := []loggedTestArtifact{signedDelta(laterAddition), signedDelta(earlierRemoval)}
+
 	narrow := group([]string{"mesh.peer"}, []string{anchor, siteB, siteC, issuer})
 	partialA := group([]string{"mesh.peer"}, []string{anchor, siteB, issuer})
 	partialB := group([]string{"mesh.peer"}, []string{anchor, siteC, issuer})
@@ -125,10 +146,11 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 		revokedIssuer                                       string
 		revokedIndex                                        int
 		replaceLink, disconnect, omitStatus, wrongStatusKey bool
-		direct, directWithChain                             bool
+		direct, directWithChain, reorderDeltas              bool
 		want                                                error
 	}{
 		{name: "complete multihop", groups: []loggedTestArtifact{narrow}},
+		{name: "signed delta order and both scope ceilings", groups: []loggedTestArtifact{narrow}, reorderDeltas: true},
 		{name: "direct trust", direct: true},
 		{name: "direct trust rejects an unused chain", direct: true, directWithChain: true, want: ErrMembershipChain},
 		{name: "partial groups cannot be combined", groups: []loggedTestArtifact{partialA, partialB}, want: ErrMembershipGroup},
@@ -158,6 +180,10 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if c.direct {
 				entries[0] = direct
 			}
+			if c.reorderDeltas {
+				entries = append(entries[:4], reverseChronology...)
+			}
+			groupStart := len(entries)
 			entries = append(entries, c.groups...)
 			logged, log, receipt := signedLoggedTestArtifacts(t, now, entries)
 			presentation := Presentation{Member: loggedFixtureBytes(logged[0])}
@@ -166,7 +192,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 					presentation.Chain = append(presentation.Chain, loggedFixtureBytes(link))
 				}
 			}
-			for _, group := range logged[5:] {
+			for _, group := range logged[groupStart:] {
 				presentation.Groups = append(presentation.Groups, loggedFixtureBytes(group))
 			}
 			wire, err := presentation.Encode()
@@ -230,7 +256,10 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 					}
 					return receipt, nil
 				})
-			deltas := [][]byte{loggedFixtureBytes(logged[4])}
+			deltas := make([][]byte, 0, groupStart-4)
+			for _, item := range logged[4:groupStart] {
+				deltas = append(deltas, loggedFixtureBytes(item))
+			}
 			wantScopes := []string{"mesh.peer"}
 			if c.direct {
 				deltas = nil
