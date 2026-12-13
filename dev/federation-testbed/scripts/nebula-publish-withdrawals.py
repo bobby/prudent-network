@@ -85,14 +85,19 @@ def inventory_roster(command):
         return None
 
 
-def take_inventory(command, withdrawal_dir):
+def take_inventory(command, withdrawal_dir, reference_inventory):
     spool_raw = call((*command, "withdraw-spool", "--directory", withdrawal_dir),
                      "could not retain the Prudent withdrawal marker spool", expected=(0, 2))
     spool = fields(json.loads(spool_raw, object_pairs_hook=strict_map),
                    {"valid_markers", "invalid_markers"})
     if any(type(value) is not int or not 0 <= value < 2**32 for value in spool.values()):
         raise ApplyError("invalid withdrawal marker scan result")
-    raw = call((*command, "snapshot"), "could not read the withdrawal inventory")
+    snapshot = (*command, "snapshot")
+    if reference_inventory is None:
+        raw = call(snapshot, "could not read the withdrawal inventory")
+    else:
+        raw = call((*snapshot, "--reference", reference_inventory),
+                   "could not verify the restored issuance inventory")
     return inventory(json.loads(raw, object_pairs_hook=strict_map)), raw, spool
 
 
@@ -122,6 +127,8 @@ def publish(args):
         previous = current_publication(args)
         recovery = None
         if args.recover_from is not None:
+            if args.reference_inventory.resolve().is_relative_to(args.out.parent.resolve()):
+                raise ApplyError("reference inventory belongs outside the published directory")
             recovery, _ = verified_snapshot(
                 args.prudent_meshd, args.recover_from, args.deployment, args.publisher,
                 expected_sha256=args.expected_sha256,
@@ -130,7 +137,7 @@ def publish(args):
         call((*command, "check-deployment"), "inventory deployment could not be verified")
         expected = inventory_roster(command) if args.enrollment_config is not None else None
         reconciliation, incomplete = reconcile(args, expected)
-        target, raw, spool = take_inventory(command, args.withdrawal_dir)
+        target, raw, spool = take_inventory(command, args.withdrawal_dir, args.reference_inventory)
         coverage = None
         if args.enrollment_config is not None:
             current = inventory_roster(command)
@@ -173,12 +180,14 @@ def main():
     mode.add_argument("--initialize", action="store_true", help="create the first publication for a new deployment")
     mode.add_argument("--recover-from", type=Path, help="use the independently approved signed publication as a floor")
     parser.add_argument("--expected-sha256", help="approved digest of the recovery publication")
+    parser.add_argument("--reference-inventory", type=Path, help="separately retained private issuance inventory")
     parser.add_argument("--deployment", required=True)
     parser.add_argument("--enrollment-config", type=Path)
     parser.add_argument("--enrollment-records-dir", type=Path)
     args = parser.parse_args()
-    if (args.recover_from is None) != (args.expected_sha256 is None):
-        parser.error("--recover-from and --expected-sha256 must be supplied together")
+    recovery_inputs = (args.recover_from, args.expected_sha256, args.reference_inventory)
+    if any(value is None for value in recovery_inputs) and any(value is not None for value in recovery_inputs):
+        parser.error("--recover-from, --expected-sha256 and --reference-inventory must be supplied together")
     if (args.enrollment_config is None) != (args.enrollment_records_dir is None):
         parser.error("enrollment configuration and records directory must be supplied together")
     return publish(args)

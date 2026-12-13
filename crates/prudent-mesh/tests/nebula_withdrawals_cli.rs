@@ -176,6 +176,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["withdrawal_suppressed_certificate_at_release"], true);
     assert_eq!(report["retirement_suppressed_certificate_at_release"], true);
     assert_eq!(report["missing_publication_recovery_checked"], true);
+    assert_eq!(report["missing_publication_signer_floor_checked"], true);
     assert_eq!(report["recovery_checked_signer_floor"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
