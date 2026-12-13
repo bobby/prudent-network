@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Bind both Sites' recorded approvals to one pilot candidate and its plans."""
+"""Check both Sites' candidate approvals and review the field observations."""
 
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 
-from pilot_evidence import SHA256, InputError, read_bounded, text_pattern
+from pilot_evidence import SHA256, InputError, invalid_constant, read_bounded, text_pattern, unique_object
+
+MAX_CHECK_REPORT_BYTES = 64 * 1024
 
 
 def candidate_binding(args):
@@ -38,6 +41,47 @@ def verify_site_digests(args, binding):
         raise InputError("run, candidate record or plan differs from the jointly approved version")
 
 
+def check_report(kind, measurement, *arguments):
+    script = Path(__file__).with_name(f"check-pilot-{kind}.py")
+    try:
+        result = subprocess.run(
+            (sys.executable, "-B", script, *arguments), capture_output=True, timeout=30,
+        )
+        if result.returncode not in (0, 1) or len(result.stdout) > MAX_CHECK_REPORT_BYTES:
+            raise InputError("invalid checker result")
+        report = json.loads(result.stdout, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        if not isinstance(report, dict) or report.get("measurement") != measurement:
+            raise InputError("unexpected checker report")
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        raise InputError(f"unable to check {kind} evidence with the approved files") from error
+    return result.returncode == 0, report
+
+
+def review_evidence(args, binding):
+    common = ("--approval-sha256", binding["approval_sha256"])
+    delivery_pass, delivery = check_report(
+        "delivery", "foreground-pilot-delivery",
+        "--plan", args.delivery_plan, "--approved-plan-sha256", binding["delivery_plan_sha256"],
+        "--results", args.delivery_results, *common,
+    )
+    withdrawal_pass, withdrawal = check_report(
+        "withdrawal", "observed-pilot-withdrawal",
+        "--plan", args.withdrawal_plan, "--approved-plan-sha256", binding["withdrawal_plan_sha256"],
+        "--results", args.withdrawal_results, *common,
+        "--issuance-roster", args.issuance_roster, "--snapshot", args.snapshot,
+        "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
+        "--receipt-directory", args.receipt_directory,
+    )
+    passed = delivery_pass and withdrawal_pass
+    return (0 if passed else 1), {
+        "version": 1,
+        "measurement": "jointly-approved-pilot-evidence",
+        "delivery_and_withdrawal_checks_pass": passed,
+        "delivery": delivery,
+        "withdrawal": withdrawal,
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -47,20 +91,31 @@ def main(argv=None):
     files.add_argument("--delivery-plan", type=Path, required=True)
     files.add_argument("--withdrawal-plan", type=Path, required=True)
     commands.add_parser("prepare", parents=[files], help="compute the digest to review at both Sites")
-    verify = commands.add_parser("verify", parents=[files], help="check independently recorded approvals")
-    verify.add_argument("--site-a-approved-sha256", required=True)
-    verify.add_argument("--site-b-approved-sha256", required=True)
+    approvals = argparse.ArgumentParser(add_help=False)
+    approvals.add_argument("--site-a-approved-sha256", required=True)
+    approvals.add_argument("--site-b-approved-sha256", required=True)
+    commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
+    review = commands.add_parser("review", parents=[files, approvals],
+                                 help="check delivery and withdrawal evidence for the approved run")
+    for name in ("delivery-results", "withdrawal-results", "issuance-roster", "snapshot", "publisher",
+                 "prudent-meshd", "receipt-directory"):
+        review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
         binding = candidate_binding(args)
-        if args.command == "verify":
+        if args.command == "prepare":
+            status, report = 0, binding
+        else:
             verify_site_digests(args, binding)
-            binding["matching_site_digests"] = 2
+            if args.command == "verify":
+                status, report = 0, binding | {"matching_site_digests": 2}
+            else:
+                status, report = review_evidence(args, binding)
     except InputError as error:
         print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(binding, indent=2, sort_keys=True))
-    return 0
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return status
 
 
 if __name__ == "__main__":

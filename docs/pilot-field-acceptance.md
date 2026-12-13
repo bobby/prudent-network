@@ -360,6 +360,29 @@ collection IDs, raw receipts and evidence references stay in restricted
 storage. The reviewer checks receipt provenance, field captures, group
 removal and outage limits.
 
+## Review both evidence sets
+
+Use the recorded Site approvals to check delivery and withdrawal together.
+The command verifies the candidate and both plans again and supplies the plan
+and run digests to the individual evidence checkers.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --delivery-results "$private_observations" --withdrawal-results "$private_withdrawal_observations" \
+  --issuance-roster "$private_credential_roster" --snapshot "$verified_signed_publication" \
+  --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" \
+  > pilot-evidence-summary.json
+```
+
+The command returns 0 if both checks pass, 1 for incomplete or failed
+observations, and 2 for invalid approvals or inputs. For valid inputs the
+summary contains the two aggregate reports. Use the individual checkers to
+diagnose invalid evidence. The correspondent, privacy, recovery and
+independent review criteria still require their own records.
+
 ## Return to baseline and sign off
 
 Return each site to its approved baseline after testing. Verify the retained
