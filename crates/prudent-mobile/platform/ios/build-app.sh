@@ -90,7 +90,7 @@ cargo build --locked -p prudent-mobile --features bindgen-cli,wallet-https
     --out-dir "$out/generated" "$CARGO_TARGET_DIR/debug/libprudent_mobile.dylib"
 cp "$out/generated/prudent_mobileFFI.modulemap" "$out/generated/module.modulemap"
 SDKROOT="$sdk_root" IPHONEOS_DEPLOYMENT_TARGET="$minimum_ios" \
-    cargo rustc --locked --release -p prudent-mobile --lib --features wallet-https \
+    cargo rustc --color never --locked --release -p prudent-mobile --lib --features wallet-https \
     --crate-type staticlib --target "$target" -- --print native-static-libs 2>&1 | tee "$out/rust-link.log"
 link_flags=$(awk '/^note: native-static-libs: / {sub(/^note: native-static-libs: /, ""); print; exit}' "$out/rust-link.log")
 [[ -n $link_flags ]] || { printf '%s\n' 'Rust did not report its native link libraries.' >&2; exit 1; }
