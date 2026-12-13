@@ -168,6 +168,8 @@ jobs:
           for claim in ../../spec/vectors/site-root-transition/*.cbor; do
             bundle exec cddl ../../spec/cddl/credentials/site-root-transition.cddl validate "$claim"
           done
+      - name: Rust verifies and reproduces signed Site root transition bundles
+        run: cargo test --locked -p prudent-admission --test site_root_transition
       - name: Independent CDDL validates signed Site root transition bundles
         working-directory: dev/cddl-oracle
         run: |

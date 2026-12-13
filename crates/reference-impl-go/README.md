@@ -66,3 +66,13 @@ carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
 decoder checks the nested COSE and detached receipt shapes. Full verification
 still requires the signer, expected network and authenticated log checkpoint.
 [Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
+
+
+The Site root transition witness implements the bounded claim and proof bundle
+from ADR-0142. Go independently regenerates the scheduled and recovery bundles
+and verifies both signature legs of each approval, quorum and lineage
+bindings, and receipt inclusion against a separately supplied checkpoint.
+Negative tests cover changed context and opening, bad signature legs,
+noncanonical encoding, expiry, and malformed proof paths. Go checkpoint
+acquisition, persistence, and durable root transition commit remain open.
+[Site root fixture corpus](../../spec/vectors/site-root-transition/README.md)
