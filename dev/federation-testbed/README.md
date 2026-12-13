@@ -69,8 +69,11 @@ agent. Supply every approved endpoint address including its prefix. Repeat
 Use `issue` to derive the certificate's public key and groups from the
 manifest, cap its duration, verify the resulting certificate against the
 receiver CA bundle, and commit its fingerprint before emitting the certificate
-PEM. It checks both recorded withdrawals and the local marker for the member.
-The member already holds the corresponding device private key.
+PEM. Before and after the commit, it checks recorded withdrawals, recorded
+host-key retirements, and the local withdrawal marker. A deny first observed
+after the commit suppresses certificate output and keeps the committed
+fingerprint available for the blocklist. The member already holds the
+corresponding device private key.
 
 Initialize one inventory per deployment with its nonzero deployment ID.
 The ID must match the value used when projecting manifests and markers and
