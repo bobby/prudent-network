@@ -68,7 +68,7 @@ func EnrollmentRoutes(issuer *EnrollmentIssuer,
 		switch {
 		case err == nil:
 			enrollmentJSON(w, http.StatusOK, result)
-		case errors.Is(err, ErrEnrollmentOffer), errors.Is(err, ErrEnrollmentPIN):
+		case errors.Is(err, ErrEnrollmentOffer), errors.Is(err, ErrEnrollmentPIN), errors.Is(err, ErrEnrollmentRevoked):
 			enrollmentHTTPError(w, http.StatusBadRequest, "invalid_grant")
 		default:
 			enrollmentHTTPError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
@@ -113,7 +113,9 @@ func EnrollmentRoutes(issuer *EnrollmentIssuer,
 			}{enrollmentCredentialType, base64.RawURLEncoding.EncodeToString(wire)})
 		case errors.Is(err, ErrEnrollmentToken):
 			enrollmentHTTPError(w, http.StatusUnauthorized, "invalid_token")
-		case errors.Is(err, ErrEnrollmentClock):
+		case errors.Is(err, ErrEnrollmentRevoked):
+			enrollmentHTTPError(w, http.StatusBadRequest, "invalid_grant")
+		case errors.Is(err, ErrEnrollmentClock), errors.Is(err, ErrEnrollmentStatus):
 			enrollmentHTTPError(w, http.StatusServiceUnavailable, "temporarily_unavailable")
 		case errors.Is(err, ErrThumbprint), errors.Is(err, errEnrollmentProof):
 			enrollmentHTTPError(w, http.StatusBadRequest, "invalid_proof")

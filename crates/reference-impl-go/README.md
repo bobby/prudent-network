@@ -184,10 +184,15 @@ framing, and encoding.
 The Go conformance issuer independently exchanges a witnessed offer for a
 single-use token, binds the challenge proof to the complete device key set,
 and signs and logs the Member VC. It uses a bounded local store and injected
-time, entropy and log submission. It checks exclusive local deadlines,
-preserves the prepared log request on failure, and serializes redemption for
-each token. Rust and Go reproduce the same token response and detached logged
-credential. The production Rust wallet additionally redeems a witnessed
+time, entropy and log submission. It requires an authenticated observation
+of current status for the selected slot at offer creation, token exchange,
+and before and after logging. It pins the observation to the issuer key
+and exact reference. A frozen bucket prevents new allocations. Within
+a request, a refresh cannot extend the earlier signed deadline. The
+independent history supplies current status against its separately retained
+floor. The tests reject missing or restored history and preserve the
+same prepared log commitment on retry. Rust and Go reproduce the same
+token response and detached logged credential. The production Rust wallet additionally redeems a witnessed
 offer through the independent Go issuer over pinned loopback HTTPS. It
 rejects a wrong PIN, checks the received credential against provisioned
 synthetic status and checkpoint state, and rejects replay of the offer.

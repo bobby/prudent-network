@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ type enrollmentFixture struct {
 	signer   ed25519.PrivateKey
 	clock    *atomic.Uint64
 	log      *EnrollmentLog
+	status   *EnrollmentStatus
 }
 
 func enrollmentFixtureFor(t *testing.T, capacity int) enrollmentFixture {
@@ -37,8 +39,18 @@ func enrollmentFixtureFor(t *testing.T, capacity int) enrollmentFixture {
 	clock := new(atomic.Uint64)
 	clock.Store(enrollmentNow)
 	submit := EnrollmentLog(singleEnrollmentLeaf)
+	approval := EnrollmentApproval{Thumbprint: device.Thumbprint(), Capabilities: []string{"mesh.peer", "audit.read"},
+		Status:    StatusReference{URL: "https://test-issuer.example/status/0.cbor", Index: 5},
+		ValidFrom: 1_700_000_000_000, ValidUntil: 1_800_000_000_000}
+	wire := signedEnrollmentStatus(t, siteEd, enrollmentSite, approval.Status, 1, enrollmentNow+3_600_000, 0, false)
+	status := EnrollmentStatus(func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+		return VerifyStatusBucket(wire, issuer, ref, site.Ed25519, now, nil)
+	})
 	s, err := NewEnrollmentIssuer(enrollmentSite, site, repeatedBytes32(0xab), capacity,
 		func() (uint64, error) { return clock.Load(), nil },
+		func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+			return status(issuer, ref, now)
+		},
 		func(id [32]byte, digest [64]byte, anchor transparency.Anchor, now uint64) (EnrollmentInclusion, error) {
 			return submit(id, digest, anchor, now)
 		})
@@ -46,14 +58,49 @@ func enrollmentFixtureFor(t *testing.T, capacity int) enrollmentFixture {
 		t.Fatal(err)
 	}
 	return enrollmentFixture{
-		issuer: s,
-		approval: EnrollmentApproval{Thumbprint: device.Thumbprint(), Capabilities: []string{"mesh.peer", "audit.read"},
-			Status:    StatusReference{URL: "https://test-issuer.example/status/0.cbor", Index: 5},
-			ValidFrom: 1_700_000_000_000, ValidUntil: 1_800_000_000_000},
+		issuer:   s,
+		approval: approval,
 		material: EnrollmentIssuance{ID: [16]byte(bytes.Repeat([]byte{0xaa}, 16)),
 			Opening: repeatedBytes32(0x31), AnchorSeed: repeatedBytes32(0x32),
 			Ed25519: siteEd, MLDSA: siteML},
-		device: device, signer: deviceEd, clock: clock, log: &submit,
+		device: device, signer: deviceEd, clock: clock, log: &submit, status: &status,
+	}
+}
+
+func signedEnrollmentStatus(t *testing.T, signer ed25519.PrivateKey, issuer string,
+	ref StatusReference, generation, expires uint64, bits byte, frozen bool) []byte {
+	t.Helper()
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	if _, err := writer.Write([]byte{bits}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bucket := StatusBucketClaim{Issuer: issuer, URL: ref.URL, Bucket: ref.Bucket, Size: 8, Frozen: frozen,
+		IssuedAtMS: enrollmentNow - 1, ValidUntilMS: expires, Generation: generation, Compressed: compressed.Bytes()}
+	payload, err := bucket.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, signer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := signed.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func (f enrollmentFixture) fixtureStatus(t *testing.T, generation, expires uint64, bits byte, frozen bool) EnrollmentStatus {
+	t.Helper()
+	wire := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, f.approval.Status, generation, expires, bits, frozen)
+	key := [32]byte(f.material.Ed25519.Public().(ed25519.PublicKey))
+	return func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+		return VerifyStatusBucket(wire, issuer, ref, key, now, nil)
 	}
 }
 
@@ -268,5 +315,102 @@ func TestEnrollmentConcurrentRedemptionConsumesOnce(t *testing.T) {
 	}
 	if success != 1 || calls.Load() != 1 {
 		t.Fatalf("got %d successful releases and %d log submissions", success, calls.Load())
+	}
+}
+
+func TestEnrollmentStatusRejectsInvalidOfferWithoutConsumingCode(t *testing.T) {
+	f := enrollmentFixtureFor(t, 1)
+	clearStatus := *f.status
+	codeSeed := repeatedBytes32(0x42)
+	unavailable := func(string, StatusReference, uint64) (StatusObservation, error) {
+		return StatusObservation{}, errors.New("test publication unavailable")
+	}
+	wrongKey, _, site := fixtureKeys(t, 0x55)
+	foreignPin := signedEnrollmentStatus(t, wrongKey, enrollmentSite, f.approval.Status, 1, enrollmentNow+2000, 0, false)
+	wrongIssuer := "did:web:another-site.example"
+	foreignIssuer := signedEnrollmentStatus(t, f.material.Ed25519, wrongIssuer, f.approval.Status, 1, enrollmentNow+2000, 0, false)
+	for _, tc := range []struct {
+		name   string
+		source EnrollmentStatus
+		want   error
+	}{
+		{"unavailable", unavailable, ErrEnrollmentStatus},
+		{"expired", f.fixtureStatus(t, 1, enrollmentNow, 0, false), ErrEnrollmentStatus},
+		{"revoked", f.fixtureStatus(t, 1, enrollmentNow+2000, 0x04, false), ErrEnrollmentRevoked},
+		{"frozen", f.fixtureStatus(t, 1, enrollmentNow+2000, 0, true), ErrEnrollmentFrozen},
+		{"foreign-pin", func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+			return VerifyStatusBucket(foreignPin, issuer, ref, site.Ed25519, now, nil)
+		}, ErrEnrollmentStatus},
+		{"foreign-issuer", func(_ string, ref StatusReference, now uint64) (StatusObservation, error) {
+			return VerifyStatusBucket(foreignIssuer, wrongIssuer, ref,
+				[32]byte(f.material.Ed25519.Public().(ed25519.PublicKey)), now, nil)
+		}, ErrEnrollmentStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			*f.status = tc.source
+			if code, err := f.issuer.Offer(codeSeed, f.approval, nil); code != "" || !errors.Is(err, tc.want) {
+				t.Fatalf("invalid status returned an offer or wrong error: %v", err)
+			}
+		})
+	}
+	*f.status = clearStatus
+	code := f.offer(t, 0x42, nil)
+	*f.status = unavailable
+	result, err := f.issuer.Exchange(enrollmentGrant, code, nil, repeatedBytes32(0x55), repeatedBytes32(0x66))
+	if result.AccessToken != "" || !errors.Is(err, ErrEnrollmentStatus) {
+		t.Fatalf("unavailable status returned a token or wrong error: %v", err)
+	}
+	// A freeze prevents new allocations. An earlier allocation still uses its signed bit.
+	*f.status = f.fixtureStatus(t, 2, enrollmentNow+2000, 0, true)
+	f.exchange(t, code, nil)
+}
+
+func TestEnrollmentStatusRechecksAfterLoggingAndPreservesCommitment(t *testing.T) {
+	for _, condition := range []string{"unavailable", "earlier deadline"} {
+		t.Run(condition, func(t *testing.T) {
+			f := enrollmentFixtureFor(t, 1)
+			clearStatus := *f.status
+			if condition == "earlier deadline" {
+				*f.status = f.fixtureStatus(t, 1, enrollmentNow+100, 0, false)
+				clearStatus = f.fixtureStatus(t, 2, enrollmentNow+1000, 0, false)
+			}
+			token := f.exchange(t, f.offer(t, 0x42, nil), nil)
+			request := f.proof(t, token.Nonce)
+			var digest [64]byte
+			var anchor transparency.Anchor
+			*f.log = func(logID [32]byte, candidate [64]byte, signed transparency.Anchor, now uint64) (EnrollmentInclusion, error) {
+				digest, anchor = candidate, signed
+				switch condition {
+				case "unavailable":
+					*f.status = func(string, StatusReference, uint64) (StatusObservation, error) {
+						return StatusObservation{}, errors.New("test status lost during logging")
+					}
+				case "earlier deadline":
+					f.clock.Store(enrollmentNow + 100)
+					*f.status = clearStatus
+				}
+				return singleEnrollmentLeaf(logID, candidate, signed, now)
+			}
+			wire, err := f.issuer.Redeem(token.AccessToken, request, f.material)
+			if wire != nil || !errors.Is(err, ErrEnrollmentStatus) {
+				t.Fatalf("released credential across lost status: %v", err)
+			}
+			*f.status = clearStatus
+			changed := f.material
+			changed.ID[0]++
+			changed.Opening[0]++
+			changed.AnchorSeed[0]++
+			*f.log = func(logID [32]byte, candidate [64]byte, signed transparency.Anchor, now uint64) (EnrollmentInclusion, error) {
+				if candidate != digest || signed != anchor {
+					t.Fatal("changed commitment on retry")
+				}
+				return singleEnrollmentLeaf(logID, candidate, signed, now)
+			}
+			wire, err = f.issuer.Redeem(token.AccessToken, request, changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertEnrollmentFixture(t, "logged-member.cbor", wire)
+		})
 	}
 }
