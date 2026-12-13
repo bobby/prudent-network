@@ -1,8 +1,7 @@
 //! Unified address-mode entry point.
 //!
-//! Networks operating under different addressing options
-//! (`MESH_ROUTING.md §2.1` RFC 4193 vs §2.2 ORCHIDv2) call into
-//! [`expected_address`] which dispatches by [`AddressMode`].
+//! [`expected_address`] dispatches by [`AddressMode`]. The Mesh daemon
+//! uses the ULA profile in `MESH_ROUTING.md §2.1`.
 //! CGA Sec is a verify-side **modifier** (see [`super::cga`]); the
 //! address itself is always one of the two modes.
 
@@ -18,9 +17,8 @@ pub enum AddressMode {
     /// ID identifies the network; the 80-bit IID derives from the
     /// member's four-pubkey identity via HKDF-SHA256.
     Rfc4193(NetworkGid),
-    /// ORCHIDv2 per RFC 7343, `MESH_ROUTING.md §2.2`. The 128-bit
-    /// Context Identifier identifies the federation; the 100-bit
-    /// hash derives from the four-pubkey identity via SHA-1.
+    /// Experimental hash address. The 128-bit context and the member's
+    /// four public keys feed SHA-1. The stock Mesh daemon selects ULA.
     Orchidv2(OrchidContextId),
 }
 
