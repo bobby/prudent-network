@@ -317,7 +317,7 @@ table inet prudent_lab {{
         simplex.exchange(alice, bob, "Bob", "synthetic-native-before-alpha")
         simplex.exchange(bob, alice, "Alice", "synthetic-native-before-beta")
         simplex.exchange(carol, alice, "Alice", "synthetic-native-retained-before")
-        size = simplex.verify_transfer(directory, alice, bob, "Bob")
+        size, _ = simplex.verify_transfer(directory, alice, bob, "Bob")
         group = simplex.verify_group_removal(alice, bob, carol) if group_check else None
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
         checkpoint = check_checkpoint_growth(source, daemon, nodes, slots, start_ms) if checkpoint_check else None

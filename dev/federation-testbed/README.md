@@ -392,6 +392,16 @@ checks that verification is specific to the conversation. The field drill
 still checks the binding to witnessed human/device enrollment and the
 operator and member workflow when a device or app key changes.
 
+The LAN control and signed Nebula drill also inspect the relay files before
+the recipient retrieves the attachment. They first require an actual queued
+XFTP payload. They then check the SMP and XFTP logs, configuration and
+on-disk state for the exact synthetic messages and byte samples from the
+attachment. The receiver still verifies the complete file after retrieval.
+The report counts inspected relay files and omits the messages and file
+samples. This checks on-disk exposure in the selected configuration. It
+leaves in-memory behavior, network metadata and field retention to the
+independent review and field trial.
+
 ### SimpleX over Nebula with signed withdrawal
 
 Use the same staged SimpleX assets and virtual environment for the live
