@@ -21,7 +21,10 @@ use super::types::{
     ProofOfPossession, TokenRequest, TokenResponse, TxCodeConfig, PRE_AUTHORIZED_CODE_GRANT,
     SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
 };
-use crate::transparency::{ContentLogSubmitter, PendingLogged44};
+use crate::{
+    transparency::{ContentLogSubmitter, PendingLogged44},
+    verifier::status::{CheckedStatusBucket, StatusBucketProvider, StatusCheckError},
+};
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44};
 
@@ -62,6 +65,7 @@ pub struct OID4VCIIssuerBuilder {
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
+    status_provider: Option<Arc<dyn StatusBucketProvider>>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -89,6 +93,7 @@ impl OID4VCIIssuerBuilder {
             pre_auth_store,
             access_token_store,
             rekor_submitter,
+            status_provider: None,
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
@@ -99,6 +104,12 @@ impl OID4VCIIssuerBuilder {
         let url = super::types::issuer_base(url).ok_or(OID4VCIError::IssuerUrl)?;
         self.credential_issuer = url.into();
         Ok(self)
+    }
+
+    /// Require an authenticated current status observation for each issuance decision.
+    pub fn status_provider(mut self, provider: Arc<dyn StatusBucketProvider>) -> Self {
+        self.status_provider = Some(provider);
+        self
     }
 
     /// Override the pre-authorized-code TTL (default 10 min).
@@ -122,6 +133,7 @@ impl OID4VCIIssuerBuilder {
             pre_auth_store: self.pre_auth_store,
             access_token_store: self.access_token_store,
             rekor_submitter: self.rekor_submitter,
+            status_provider: self.status_provider,
             pre_auth_code_ttl_ms: self.pre_auth_code_ttl_ms,
             access_token_ttl_ms: self.access_token_ttl_ms,
             token_exchange: Arc::new(Mutex::new(())),
@@ -151,12 +163,83 @@ pub struct OID4VCIIssuer {
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
+    status_provider: Option<Arc<dyn StatusBucketProvider>>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
     token_exchange: Arc<Mutex<()>>,
 }
 
+fn check_enrollment_status(
+    provider: &dyn StatusBucketProvider,
+    issuer: &DidUri,
+    reference: &StatusListRef,
+    time: &DecisionTime,
+    allocating: bool,
+) -> Result<u64, OID4VCIError> {
+    let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, time.now_ms()?)
+        .map_err(|error| match error {
+            StatusCheckError::Time(error) => OID4VCIError::Clock(error),
+            _ => OID4VCIError::StatusUnavailable,
+        })?;
+    if allocating && bucket.frozen {
+        return Err(OID4VCIError::StatusBucketFrozen);
+    }
+    let deadline = bucket.valid_until;
+    if bucket
+        .into_withdrawals()
+        .has_revocation(reference.bucket_index)
+        .map_err(|_| OID4VCIError::StatusUnavailable)?
+    {
+        return Err(OID4VCIError::StatusSlotRevoked);
+    }
+    Ok(deadline)
+}
+
 impl OID4VCIIssuer {
+    /// Check eligibility before the stock operator path reserves a status slot.
+    pub fn check_offer_status(
+        &self,
+        reference: &StatusListRef,
+        time: &DecisionTime,
+    ) -> Result<(), OID4VCIError> {
+        self.status_deadline(reference, time, true)?;
+        Ok(())
+    }
+
+    fn status_deadline(
+        &self,
+        reference: &StatusListRef,
+        time: &DecisionTime,
+        allocating: bool,
+    ) -> Result<u64, OID4VCIError> {
+        match &self.status_provider {
+            Some(provider) => check_enrollment_status(
+                provider.as_ref(),
+                &self.issuer_did,
+                reference,
+                time,
+                allocating,
+            ),
+            None => Ok(u64::MAX),
+        }
+    }
+
+    async fn credential_status_deadline(
+        &self,
+        reference: &StatusListRef,
+        time: &DecisionTime,
+    ) -> Result<u64, OID4VCIError> {
+        let Some(provider) = self.status_provider.clone() else {
+            return Ok(u64::MAX);
+        };
+        let (issuer, reference, time) = (self.issuer_did.clone(), reference.clone(), time.clone());
+        tokio::task::spawn_blocking(move || {
+            check_enrollment_status(provider.as_ref(), &issuer, &reference, &time, false)
+        })
+        .await
+        .map_err(|_| OID4VCIError::StatusUnavailable)?
+    }
+
     /// Generate a fresh `CredentialOffer` bound to the supplied
     /// member identity.
     ///
@@ -189,9 +272,11 @@ impl OID4VCIIssuer {
         if vc_valid_from_ms >= vc_valid_until_ms {
             return Err(OID4VCIError::CredentialWindowElapsed);
         }
+        let status_deadline = self.status_deadline(&status_list_ref, &time, true)?;
         self.pre_auth_store.evict_expired(time.now_ms()?);
         let deadline =
             enrollment_deadline(time.now_ms()?, self.pre_auth_code_ttl_ms, vc_valid_until_ms)?;
+        let release_deadline = deadline.min(status_deadline);
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
             subject_pubkey_thumbprint,
@@ -203,7 +288,7 @@ impl OID4VCIIssuer {
             vc_valid_until_ms,
         };
         self.pre_auth_store.insert(&code, entry)?;
-        if let Err(error) = time.check_until(deadline) {
+        if let Err(error) = time.check_until(release_deadline) {
             self.pre_auth_store.take(&code);
             return Err(error.into());
         }
@@ -253,14 +338,14 @@ impl OID4VCIIssuer {
             .get(&req.pre_authorized_code)
             .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
         let offer_deadline = pre_auth.expires_at_ms;
-        let check_offer = || {
-            let now_ms = time.now_ms()?;
+        let check_offer = |status_deadline| {
+            let now_ms = time.check_until(status_deadline)?;
             if now_ms >= offer_deadline {
                 return Err(OID4VCIError::PreAuthCodeExpired);
             }
             Ok(now_ms)
         };
-        check_offer()?;
+        check_offer(u64::MAX)?;
         match (&pre_auth.tx_code, &req.tx_code) {
             (Some(expected), Some(presented)) => {
                 // Constant-time PIN compare. Length must match first
@@ -279,8 +364,10 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        self.access_token_store.evict_expired(check_offer()?);
-        let now_ms = check_offer()?;
+        let status_deadline = self.status_deadline(&pre_auth.status_list_ref, &time, false)?;
+        self.access_token_store
+            .evict_expired(check_offer(status_deadline)?);
+        let now_ms = check_offer(status_deadline)?;
         let expires_at_ms =
             enrollment_deadline(now_ms, self.access_token_ttl_ms, pre_auth.vc_valid_until_ms)?;
         let access_token = B64URL.encode(access_token_bytes);
@@ -298,7 +385,7 @@ impl OID4VCIIssuer {
             .insert(&access_token, entry.clone())?;
         let release = (|| {
             let check_exchange = || {
-                let now_ms = check_offer()?;
+                let now_ms = check_offer(status_deadline)?;
                 if now_ms >= expires_at_ms {
                     return Err(OID4VCIError::TokenExchangeUnavailable);
                 }
@@ -357,8 +444,8 @@ impl OID4VCIIssuer {
             .access_token_store
             .get(access_token)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
-        let check_time = || {
-            let now = time.now_ms()?;
+        let check_time = |status_deadline| {
+            let now = time.check_until(status_deadline)?;
             if now >= token_entry.pre_auth.vc_valid_until_ms {
                 return Err(OID4VCIError::CredentialWindowElapsed);
             }
@@ -367,7 +454,7 @@ impl OID4VCIIssuer {
             }
             Ok::<u64, OID4VCIError>(now)
         };
-        check_time()?;
+        check_time(u64::MAX)?;
         if req.credential_configuration_id != SUPPORTED_CREDENTIAL_CONFIGURATION_ID {
             return Err(OID4VCIError::UnsupportedConfiguration(
                 req.credential_configuration_id.clone(),
@@ -419,7 +506,10 @@ impl OID4VCIIssuer {
         {
             return Err(OID4VCIError::AccessTokenNotFound);
         }
-        check_time()?;
+        check_time(u64::MAX)?;
+        let reference = &token_entry.pre_auth.status_list_ref;
+        let initial_status_deadline = self.credential_status_deadline(reference, &time).await?;
+        check_time(initial_status_deadline)?;
         if state.is_none() {
             let vc = MemberVC {
                 vc_id,
@@ -451,8 +541,14 @@ impl OID4VCIIssuer {
         let prepared = state.as_ref().ok_or(OID4VCIError::PendingIssuanceMissing)?;
         let envelope = prepared
             .pending
-            .submit(self.rekor_submitter.as_ref(), check_time()? / 1000)
+            .submit(
+                self.rekor_submitter.as_ref(),
+                check_time(initial_status_deadline)? / 1000,
+            )
             .await?;
+        check_time(initial_status_deadline)?;
+        let final_status_deadline = self.credential_status_deadline(reference, &time).await?;
+        let status_deadline = initial_status_deadline.min(final_status_deadline);
         let final_vc = prepared.vc.clone();
         // Build response.
         let envelope_bytes = envelope.encode()?;
@@ -460,13 +556,13 @@ impl OID4VCIIssuer {
             format: super::types::MEMBER_CREDENTIAL_FORMAT.into(),
             credential: B64URL.encode(&envelope_bytes),
         };
-        check_time()?;
+        check_time(status_deadline)?;
         // Only a complete, logged response consumes the single-use allowance.
         self.access_token_store
             .take_current(access_token, &token_entry)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         *state = None;
-        check_time()?;
+        check_time(status_deadline)?;
         Ok(IssuedCredential {
             vc: final_vc,
             envelope,

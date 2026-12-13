@@ -198,7 +198,8 @@ pub(crate) enum StatusCheckError {
 pub(crate) struct CheckedStatusBucket {
     issuer: DidUri,
     number: u32,
-    valid_until: u64,
+    pub(crate) valid_until: u64,
+    pub(crate) frozen: bool,
     bits: DecompressedBucket,
 }
 
@@ -227,6 +228,7 @@ impl CheckedStatusBucket {
             issuer: bucket.issuer_did,
             number: bucket.bucket,
             valid_until: bucket.valid_until,
+            frozen: bucket.frozen,
             bits,
         })
     }
