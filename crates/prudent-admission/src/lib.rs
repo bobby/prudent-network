@@ -3,7 +3,10 @@
 //!
 //! The [`verifier`] checks signed membership and federation paths,
 //! capability ceilings, status evidence and transparency receipts.
-//! [`did_resolver`] and [`transparency`] supply source integrations.
+//! [`did_resolver`] and [`transparency`] supply source integrations. The
+//! native daemon can use configured HTTPS status and pinned checkpoint
+//! refresh with authenticated durable history. See `docs/readiness.md`
+//! for the source, recovery and deployment gates.
 //! [`issuer`] includes Prudent-profile enrollment and Re-Affirmation.
 //! [`disaster`] provides local-quorum issuance and log reconciliation.
 //!

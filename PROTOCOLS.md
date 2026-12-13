@@ -209,7 +209,9 @@ transient exporter bytes; do not persist or log the digest. See *Prudent Mesh*
 
 The normative shapes live in `spec/cddl/core/cose.cddl`. Prudent-specific
 claims are carried in standard COSE. CWT is specified in RFC 8392,
-and RFC 9596 defines the COSE `typ` header. See [RFC 8392](https://www.rfc-editor.org/rfc/rfc8392.html)
+and RFC 9596 defines the COSE `typ` header. Prudent defines its own credential
+claims and receiving operations. The Prudent profile provides no generic
+CWT-VC wallet interoperability guarantee. See [RFC 8392](https://www.rfc-editor.org/rfc/rfc8392.html)
 and [RFC 9596](https://www.rfc-editor.org/rfc/rfc9596.html). Replace pre-release
 test and provisioned artifacts with the current profile.
 

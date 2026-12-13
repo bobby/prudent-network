@@ -169,12 +169,12 @@ Each subsection names threats, the named mitigation, and the spec section that d
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
 | Stripping attack (single-sig acceptance) | `COSE_Sign` two-entry envelope, rejected at type level (L4) | PROTOCOLS §3.1, ADMISSION §4.1 |
-| Hybrid envelope confusion (e.g., `COSE_Sign1` accepted where `COSE_Sign` required) | Distinct outer `alg` codepoints (`-65010`, `-65011`); verifier rejects mismatch | PROTOCOLS §3.1 |
+| Hybrid envelope confusion (e.g., `COSE_Sign1` accepted where `COSE_Sign` required) | The receiving operation requires the exact RFC 9052 envelope shape, protected algorithm headers and authenticated Prudent purpose/context. A hybrid envelope has no outer algorithm. | PROTOCOLS §3.1 |
 | Replayed Re-Affirmation Credential | 5-minute challenge window + nonce uniqueness bloom + challenge-ID single-use | ADMISSION §7.2 |
-| Status-list staleness causing accepted-revoked VC | Required: bounded nominal/disaster freshness and rollback protection; full provider/verifier enforcement remains #80/#63 work | ADMISSION §3.5 |
+| Status-list staleness causing accepted-revoked VC | The configured nominal providers authenticate signed freshness and retain accepted observations across restart. Trusted time, coordinated recovery and separate disaster limits remain #80/#63 gates. | ADMISSION §3.5 |
 | Capability-scope overreach by issuing Site | Authority chain ⊆ parent capability at each link (L8); capability scopes are literal, not hierarchically expanded by default | ADMISSION §11 |
 | Forged inclusion proof | Verifier validates proof against cached STH; consistency proof required when advancing STH (L11 — make miss visible) | ADMISSION §3.4 |
-| Status-bucket index confusion | `(bucket, index)` tuple is bound to the VC at issuance; verifier checks bit in named bucket only | ADMISSION §3.3 |
+| Status-bucket index confusion | Verification binds the authenticated issuer, canonical status-list URL, bucket number and bit index before reading the bit. | ADMISSION §3.3 |
 | Adversary-decoded oversized credential | Decode-time size caps on every `Vec<u8>` / `Vec<T>` / `String` (L7) | ADMISSION §12 |
 | Bounded-size CBOR causing stack overflow or allocation amplification | Iterative preflight: 32 container/tag levels, 65,536 items, 16,384 entries per container; validate embedded COSE protected headers before dependency parsing (L7, ADR-0086) | PROTOCOLS §2.1 |
 
@@ -182,8 +182,8 @@ Each subsection names threats, the named mitigation, and the spec section that d
 
 | Threat | Mitigation | Spec |
 |--------|-----------|------|
-| X-Site TC chain forgery | Every link's signature, continuity, authority, validity, status and receipt are checked; trusted publication/pull freshness remains #14/#67 work | ADMISSION §5.2 |
-| Credential disclosure to a rejected link peer | The symmetric VC exchange sends evidence before mutual admission; a rejected peer may have received Site/path/Group metadata. ADR-0097 records this exposure; confidential pre-admission disclosure remains #61's gate | MESH_ROUTING §7.2 |
+| X-Site TC chain forgery | Every link's signature, continuity, authority, validity, status and receipt are checked. Remote updates still depend on publication, distribution and bounded source recovery (#14/#67). | ADMISSION §5.2 |
+| Credential disclosure to a rejected link peer | The stock daemon provisions recipients by their full TLS-authenticated identity and selects their configured presentation before disclosure (ADR-0133/0134). A listed recipient can inspect that presentation before final mutual admission. ADR-0097 records the pre-admission risk. The standalone SDK and deployed disclosure policy remain #61 gates. | MESH_ROUTING §7.2 |
 | Transitive trust abuse (A → B → C interpreted as A → C) | One current, unrevoked anchor-issued Group must cover the entire multi-hop path; partial declarations cannot be unioned (ADR-0096) | ADMISSION §5.2.1 |
 | Evidence expires during source/storage I/O, worker queueing or peer exchange; clocks regress mid-decision | ADR-0103 shares an injected decision clock and observed floor across the operation, captures the earliest authority/status/checkpoint deadline, and rechecks before authorization publication or atomic challenge consumption. Result time leases cannot be extended by later refresh. Clock authenticity/uncertainty, whole-store rollback and session withdrawal remain #63/#80/#72 | ADMISSION §3.3, §7.2 |
 | Signed status evidence substituted across lists or bucket numbers | Credential issuer, signed canonical list URL and explicit bucket number must match; common checks rebind every cached use and abort poller updates atomically (ADR-0098). ADR-0101 adds signed half-open <=24-hour freshness and bounded in-process generation/revocation history. ADR-0102 adds authenticated transactional history across ordinary restart/crash recovery. Whole-store restore anchors, key migration and trusted-time/outage policy remain #80/#63 | ADMISSION §3.3 |

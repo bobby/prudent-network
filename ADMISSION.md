@@ -299,12 +299,14 @@ half-open freshness deadline. Future observations and overflowing deadlines
 fail closed (ADR-0103); an unsigned observation field is not a time attestation.
 Use the verifier's configured local observation source, never a presenter's
 claimed observation time. Authenticity/uncertainty of that clock remains #63. A receipt for another checkpoint
-must be refreshed to the selected authenticated checkpoint, or verified using
-an authenticated append-only consistency path. Complete historical consistency,
-tile/mirror reconstruction and witness policy remain required by #14; monotonic
-size plus one signed checkpoint does not prove append-only history. Until that
-path is implemented, the runtime rejects a receipt whose size/root differs from
-its selected cached checkpoint.
+must be refreshed to the selected authenticated checkpoint or verified using
+an authenticated append-only consistency path. The stock daemon's durable mode
+verifies proofs for checkpoint advances and retains a bounded chain of up to
+32 prior checkpoints (ADR-0123/0124). It can verify a receipt against that
+retained chain. An older reference outside the retained chain needs updated
+proof material. The process-local cache accepts receipts against its selected
+checkpoint. Independent continuity across whole-store recovery, deployment
+witness policy and distribution beyond the retained history remain #14/#63 gates.
 
 **Checkpoint input profile (ADR-0093).** The current log pin uses the C2SP
 Ed25519 signature type `0x01`. The complete note is at most 16 KiB, with at most

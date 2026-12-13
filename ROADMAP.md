@@ -538,7 +538,7 @@ Pulling these locally so we can cite paragraph-level when ADRs reference them, a
 | 10k-node sims overflow M1 working set | Adopt sylvan's EC2 c8g.4xlarge workflow from day one (L21) | 2F gate |
 | Per-fixture parallel-index trap in sims | Audit sim-side complexity before scale runs (L19) | Every scale-run PR |
 | Rekor v2 federation operations are not turnkey | Treat federation Rekor governance as v1.5 scope; v1 uses split-trust per-Site logs | 1D exit |
-| Cutover when IANA COSE PQ codepoints land | `PROTOCOLS.md §8` is the migration playbook; hybrid algorithm advertisement at hello-time (L16) gives an evolution path | v1.1 release |
+| Future COSE suite migration | The current profile uses the IANA ML-DSA allocations from RFC 9964. Preserve the strict required pair during future migration and verify any new negotiation against the selected consumer profile. See `PROTOCOLS.md §3.1` and §8. | Before any suite change |
 | Two-implementation byte-equality slows velocity | Conformance harness from Phase 0; vectors authored alongside CDDL, not after | Phase 0 exit |
 | Madsim semantic divergence from tokio | CI runs both lanes per PR; semantic-divergence failures are blockers | Continuous |
 

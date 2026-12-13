@@ -1,4 +1,8 @@
-//! Vector loader + byte-equality harness for Prudent.
+//! Vector loader and byte-equality harness for Prudent.
+//!
+//! The Go peer's README inventories the independently implemented profiles.
+//! Full retained-protocol byte equality remains a v1 freeze gate. See
+//! `docs/readiness.md` for deployment evidence and independent review status.
 //!
 //! Phase 0.G per ADR-0006. The conformance crate's role:
 //!

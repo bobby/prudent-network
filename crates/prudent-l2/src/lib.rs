@@ -21,7 +21,8 @@
 //!   Gate V2.
 //! - [`resolver`]: the destination-MAC → originator
 //!   [`SubstrateResolver`](resolver::SubstrateResolver) boundary. The
-//!   batman-adv genl adapter is Gate V4.
+//!   batman-adv adapter parses `batctl` output. Gate V4 still requires
+//!   verification on the real substrate.
 //! - [`counters`]: L28 per-reason operator counters.
 //! - `daemon` (feature-gated): the `prudent-l2d` host-I/O half.
 //!
