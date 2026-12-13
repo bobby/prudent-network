@@ -73,6 +73,15 @@ from ADR-0142. Go independently regenerates the scheduled and recovery bundles
 and verifies both signature legs of each approval, quorum and lineage
 bindings, and receipt inclusion against a separately supplied checkpoint.
 Negative tests cover changed context and opening, bad signature legs,
-noncanonical encoding, expiry, and malformed proof paths. Go checkpoint
-acquisition, persistence, and durable root transition commit remain open.
+noncanonical encoding, expiry, and malformed proof paths.
 [Site root fixture corpus](../../spec/vectors/site-root-transition/README.md)
+
+The Go checkpoint verifier uses the pinned C2SP note oracle from
+`golang.org/x/mod` for signatures and independently enforces the bounded
+checkpoint profile. Site root verification accepts a checkpoint restored
+against the Site's independently retained floor or advanced through an
+append-only proof. Replaying an unchanged head preserves its observation
+time. The reciprocal corpus covers origin and full-key binding, duplicate
+signers, noncanonical fields, and parser budgets. Go still needs online
+acquisition, a protected store and durable root commits.
+[Checkpoint fixtures](../../spec/vectors/checkpoint/README.md)

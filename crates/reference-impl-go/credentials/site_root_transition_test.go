@@ -5,7 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
+	"golang.org/x/mod/sumdb/note"
 )
 
 const rootTransitionFixture = "../../../spec/vectors/site-root-transition"
@@ -79,7 +82,7 @@ func signRootFixture(t *testing.T, payload []byte, purpose string, scope [32]byt
 // Produce the signed artifact, detached commitment and checkpoint from the
 // same public inputs as Rust. The checkpoint is supplied to the verifier
 // from this independent calculation, never read from the test bundle.
-func produceRootTransition(t *testing.T, kind uint64) (SiteRootProofs, SiteRootAuthority, TrustedRootCheckpoint) {
+func produceRootTransition(t *testing.T, kind uint64, logID [32]byte) (SiteRootProofs, SiteRootAuthority, rootCheckpointReference) {
 	t.Helper()
 	priorEd, priorML, prior := fixtureKeys(t, 1)
 	successorEd, successorML, successor := fixtureKeys(t, 2)
@@ -87,7 +90,7 @@ func produceRootTransition(t *testing.T, kind uint64) (SiteRootProofs, SiteRootA
 	secondEd, secondML, second := fixtureKeys(t, 4)
 	state := SiteRootAuthority{
 		Issuer: "did:web:site.example", Scope: repeatedBytes32(17),
-		PriorEvent: repeatedBytes32(18), Epoch: 4, LogID: repeatedBytes32(19),
+		PriorEvent: repeatedBytes32(18), Epoch: 4, LogID: logID,
 		Root: prior, RecoveryKeys: []KeySet{first, second}, Threshold: 2,
 	}
 	policy, err := state.recoveryPolicyID(successor)
@@ -129,9 +132,8 @@ func produceRootTransition(t *testing.T, kind uint64) (SiteRootProofs, SiteRootA
 	receipt = appendBytes(append(receipt, 2), anchor.Signature[:])
 	receipt = appendBytes(append(receipt, 2, 0xa5, 0, 1, 1), state.LogID[:])
 	receipt = appendBytes(append(receipt, 2, 0, 3, 0x80, 4, 0xa3, 0, 1, 1, 1, 2), root[:])
-	checkpoint := TrustedRootCheckpoint{
+	checkpoint := rootCheckpointReference{
 		LogID: state.LogID, RootHash: root, TreeSize: 1,
-		ObservedAtMS: rootCutoverMS, ValidUntilMS: rootCutoverMS + 86_400_000,
 	}
 	event := rootEvent(payload)
 	approval := appendBytes(nil, event[:])
@@ -151,13 +153,13 @@ func produceRootTransition(t *testing.T, kind uint64) (SiteRootProofs, SiteRootA
 func TestSiteRootTransitionProofBundleByteEquality(t *testing.T) {
 	for index, name := range []string{"scheduled", "recovery"} {
 		t.Run(name, func(t *testing.T) {
-			proofs, authority, checkpoint := produceRootTransition(t, uint64(index+1))
+			proofs, authority, checkpoint := produceRootTransition(t, uint64(index+1), repeatedBytes32(19))
 			expected := readRootTransitionFixture(t, "proofs/"+name+".cbor")
 			encoded, err := proofs.Encode()
 			if err != nil || !bytes.Equal(encoded, expected) {
 				t.Fatalf("Go bundle differs from Rust fixture: produced %d bytes, wanted %d (%v)", len(encoded), len(expected), err)
 			}
-			claim, err := VerifySiteRootProofs(expected, authority, checkpoint, rootCutoverMS)
+			claim, err := verifySiteRootProofs(expected, authority, checkpoint, rootCutoverMS)
 			if err != nil || claim.SuccessorEpoch != 5 {
 				t.Fatalf("Go did not verify the Rust proof bundle: %v", err)
 			}
@@ -166,7 +168,7 @@ func TestSiteRootTransitionProofBundleByteEquality(t *testing.T) {
 }
 
 func TestSiteRootTransitionProofBundleRejectsPolicyAndWireSubstitution(t *testing.T) {
-	proofs, authority, checkpoint := produceRootTransition(t, scheduledRootTransition)
+	proofs, authority, checkpoint := produceRootTransition(t, scheduledRootTransition, repeatedBytes32(19))
 	expected := readRootTransitionFixture(t, "proofs/scheduled.cbor")
 	badScope := authority
 	badScope.Scope[0] ^= 1
@@ -176,7 +178,7 @@ func TestSiteRootTransitionProofBundleRejectsPolicyAndWireSubstitution(t *testin
 		name       string
 		wire       []byte
 		authority  SiteRootAuthority
-		checkpoint TrustedRootCheckpoint
+		checkpoint rootCheckpointReference
 		now        uint64
 	}{
 		{"scope", expected, badScope, checkpoint, rootCutoverMS},
@@ -189,7 +191,7 @@ func TestSiteRootTransitionProofBundleRejectsPolicyAndWireSubstitution(t *testin
 	}
 	for _, test := range mutations {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := VerifySiteRootProofs(test.wire, test.authority, test.checkpoint, test.now); err == nil {
+			if _, err := verifySiteRootProofs(test.wire, test.authority, test.checkpoint, test.now); err == nil {
 				t.Fatal("invalid transition was authorized")
 			}
 		})
@@ -219,7 +221,7 @@ func TestSiteRootTransitionProofBundleRejectsPolicyAndWireSubstitution(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := VerifySiteRootProofs(encoded, authority, checkpoint, rootCutoverMS); err == nil {
+			if _, err := verifySiteRootProofs(encoded, authority, checkpoint, rootCutoverMS); err == nil {
 				t.Fatal("invalid recovery signature was authorized")
 			}
 		})
@@ -237,7 +239,7 @@ func TestSiteRootTransitionProofBundleRejectsPolicyAndWireSubstitution(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifySiteRootProofs(encoded, authority, checkpoint, rootCutoverMS); err == nil {
+	if _, err := verifySiteRootProofs(encoded, authority, checkpoint, rootCutoverMS); err == nil {
 		t.Fatal("a changed private opening authenticated against an old checkpoint")
 	}
 
@@ -270,5 +272,52 @@ func TestRootTransitionNonemptyInclusionPaths(t *testing.T) {
 		if verified := shaped && root == trusted; verified != test.valid {
 			t.Fatalf("wrong proof result for leaf %d and %d siblings", test.index, len(test.path))
 		}
+	}
+}
+
+func TestSiteRootProofsUseAnAuthenticatedLogObservation(t *testing.T) {
+	const origin = "community.example/root-log"
+	const name = "community.example/root-log-key"
+	seed := bytes.Repeat([]byte{0x74}, ed25519.SeedSize)
+	verifier, err := note.NewEd25519VerifierKey(name, ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := transparency.NewCheckpointPin(origin, verifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs, authority, checkpoint := produceRootTransition(t, recoveryRootTransition, pin.LogID())
+	authority.LogOrigin = origin
+	parts := strings.SplitN(verifier, "+", 3)
+	signer, err := note.NewSigner(fmt.Sprintf("PRIVATE+KEY+%s+%s+%s", name, parts[1],
+		base64.StdEncoding.EncodeToString(append([]byte{1}, seed...))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := fmt.Sprintf("%s\n%d\n%s\n", origin, checkpoint.TreeSize, base64.StdEncoding.EncodeToString(checkpoint.RootHash[:]))
+	signed, err := note.Sign(&note.Note{Text: text}, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := transparency.CheckpointFloor{Origin: origin, LogID: pin.LogID(), RootHash: checkpoint.RootHash,
+		TreeSize: checkpoint.TreeSize, ObservedAtSeconds: rootCutoverMS / 1000}
+	trusted, err := pin.Restore(signed, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := proofs.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifySiteRootProofs(wire, authority, trusted, rootCutoverMS); err != nil {
+		t.Fatalf("a transition anchored to a signed checkpoint failed: %v", err)
+	}
+	if _, err := VerifySiteRootProofs(wire, authority, transparency.TrustedCheckpoint{}, rootCutoverMS); err == nil {
+		t.Fatal("a transition without a trusted checkpoint was accepted")
+	}
+	authority.LogOrigin = "other.example/log"
+	if _, err := VerifySiteRootProofs(wire, authority, trusted, rootCutoverMS); err == nil {
+		t.Fatal("a transition anchored to a different log origin was accepted")
 	}
 }
