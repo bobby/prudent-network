@@ -196,6 +196,21 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        let separate_group = &simplex["separate_group"];
+        assert_eq!(separate_group["uninvited_join"], "rejected");
+        assert_eq!(
+            separate_group["private_delivery"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            separate_group["private_delivery_to_uninvited_contact"],
+            "not_observed_for_8_seconds"
+        );
+        assert_eq!(
+            separate_group["other_group_delivery_to_contact"],
+            "delivered"
+        );
+        assert_eq!(separate_group["direct_contact_delivery"], "delivered");
         let replacement = &simplex["replacement_after_withdrawal"];
         assert_eq!(replacement["same_display_name_separate_contact"], true);
         assert_eq!(replacement["prior_verification_inherited"], false);

@@ -287,20 +287,54 @@ def verify_replacement_contact(alice, replacement):
     }
 
 
-def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
+def create_private_group(owner, name, members):
     group = f"#{name}"
-    created = alice.command(f"/g {group}")
+    created = owner.command(f"/g {group}")
     require(created["type"] == "groupCreated", "SimpleX did not create the private group")
     member_group_ids = {}
-    for member, contact in ((bob, "Bob"), (carol, "Carol")):
-        invited = alice.command(f"/a {group} @{contact}")
+    for member, contact in members:
+        invited = owner.command(f"/a {group} @{contact}")
         require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {contact}")
         member.event("receivedGroupInvitation")
         joined = member.command(f"/j {group}")
         require(joined["type"] == "userAcceptedGroupSent", f"{contact} could not join the group")
         ack = member.event("userJoinedGroup")
         member_group_ids[contact] = ack["groupInfo"]["groupId"]
-        alice.event("joinedGroupMember")
+        owner.event("joinedGroupMember")
+    return group, member_group_ids
+
+
+def verify_group_separation(alice, bob, carol):
+    control, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
+    private, private_ids = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
+    outbound = "synthetic-private-group-only-outbound"
+    reply = "synthetic-private-group-only-reply"
+    alice.command(f"{private} {outbound}")
+    carol.event("newChatItems", lambda event: has_message(event, outbound))
+    carol.command(f"/_send #{private_ids['Carol']} text {reply}")
+    alice.event("newChatItems", lambda event: has_message(event, reply))
+
+    # The direct connection and a different private group both remain live.
+    bob.command(f"/j {private}", expect_rejection=True)
+    control_message = "synthetic-separate-group-control"
+    alice.command(f"{control} {control_message}")
+    bob.event("newChatItems", lambda event: has_message(event, control_message))
+    exchange(bob, alice, "Alice", "synthetic-separate-group-direct-control")
+
+    require(bob.observe(
+        "newChatItems", lambda event: has_message(event, outbound) or has_message(event, reply), seconds=8,
+    ) is None, "a contact outside the private group received its content")
+    return {
+        "uninvited_join": "rejected",
+        "private_delivery": "delivered_both_directions",
+        "private_delivery_to_uninvited_contact": "not_observed_for_8_seconds",
+        "other_group_delivery_to_contact": "delivered",
+        "direct_contact_delivery": "delivered",
+    }
+
+
+def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
+    group, member_group_ids = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
 
     all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")

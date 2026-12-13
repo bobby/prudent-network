@@ -531,7 +531,11 @@ python3 -m venv /path/to/simplex-pilot-venv
 With `--group-check`, the receiving client also checks that a second
 contact's real verification code cannot verify the first contact. The
 correct code must still verify before the group trial continues. This
-checks that verification is specific to the conversation. The field drill
+checks that verification is specific to the conversation. It also creates two
+private groups. The contact invited to only one group receives its messages
+and can use verified direct chat. The app rejects joining the other group by
+name, and no messages from that group reach the uninvited contact during the
+eight-second observation. The field drill
 still checks the binding to witnessed human/device enrollment and the
 operator and member workflow when a device or app key changes.
 
@@ -579,8 +583,9 @@ recipient does not observe delivery in five seconds, and verifies fresh
 traffic for a retained device. After healing, the pending message and a
 fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
-endpoint. Before withdrawing network access, the probe exercises SimpleX
-group removal twice. The first device stays online. In the second case its
+endpoint. Before withdrawing network access, the probe checks the same
+separation with an enrolled Nebula client and then exercises SimpleX group
+removal twice. The first device stays online. In the second case its
 link is down when the owner removes it and the remaining participants
 exchange group messages. After healing, the device receives the removal
 notice and confirms the new group content is absent over the observation
