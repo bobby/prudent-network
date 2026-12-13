@@ -575,13 +575,16 @@ the synthetic guard controls. The field trial still checks real device
 and OS behavior, including mobile notifications and resolver paths.
 
 Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
-SimpleX clients and local SMP/XFTP services. There is one intersite link
-and no internet route. The probe checks cross-site messaging before
+SimpleX clients and local SMP/XFTP services. Cross-site participants pin the
+partner XFTP relay for downloads while their local relay handles uploads.
+There is one intersite link and no internet route. The probe checks cross-site
+text and file delivery before
 cutting the link. While the link is down, both LANs still exchange text
-locally and verify a file transfer. The cross-site message is accepted by
-the sender without observed delivery while isolated. When the link
-returns, the recipient must receive that pending message and send a fresh
-reply using the same correspondent code. The hosted Consumer evidence job
+and verify a local file transfer. Both cross-site senders accept a synthetic
+message and attachment. Each recipient has an eight-second observation
+window for unexpected delivery. After reconnecting, both receivers must get
+the pending text and verify the downloaded attachment bytes. A fresh reply
+must use the existing correspondent code. The hosted Consumer evidence job
 runs this rehearsal. Real mobile clients, independent Site authorities,
 and physical connectivity and power remain field checks.
 
