@@ -79,8 +79,12 @@ jobs:
         run: |
           cargo test --locked -p prudent-core --test cbor_resource_limits --test site_root_transition_vectors
           python3 dev/check-cbor-resource-vectors.py
-      - name: Verify the mobile Nebula host authorization witness
-        run: cargo test --locked -p prudent-mobile --test native_enrollment
+      - name: Verify the mobile and reciprocal Nebula host authorization witnesses
+        run: |
+          cargo test --locked -p prudent-mobile --test native_enrollment
+          cargo test --locked -p prudent-core --test nebula_host_key_vectors
+          go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
+            -run '^TestLockedNebulaHostAuthorizationNegatives$' -args -regenerate-nebula-host-key-negatives
       - name: Rust verifies content commitments and detached bundle corpus
         run: cargo test --locked -p prudent-core --all-features --test transparency_commitment
       - name: Production checkpoint profile and logged status mutations
