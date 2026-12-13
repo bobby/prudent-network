@@ -186,6 +186,17 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(expiry[name]["new_access_after_restart"], "denied");
         assert_eq!(expiry[name]["unexpired_control"], "allowed");
     }
+    let expiry_projection = &report["expiry_projected_from_signed_status"];
+    assert!(
+        expiry_projection["certificate_cutoff_lead_ms"]
+            .as_u64()
+            .unwrap()
+            < 2000
+    );
+    assert_eq!(
+        expiry_projection["same_manifest_after_cutoff"],
+        "issuance_denied"
+    );
     let rotation = report["ca_retirement"].as_object().unwrap();
     assert_eq!(rotation.len(), 2);
     for name in ["1", "5"] {
@@ -196,7 +207,34 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        let separate_group = &simplex["separate_group"];
+        assert_eq!(separate_group["uninvited_join"], "rejected");
+        assert_eq!(
+            separate_group["private_delivery"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            separate_group["private_delivery_to_uninvited_contact"],
+            "not_observed_for_8_seconds"
+        );
+        assert_eq!(
+            separate_group["other_group_delivery_to_contact"],
+            "delivered"
+        );
+        assert_eq!(separate_group["direct_contact_delivery"], "delivered");
+        let sender = &simplex["group_sender_attribution"];
+        assert_eq!(sender["same_display_name"], true);
+        assert_eq!(sender["separately_verified_contacts"], 2);
+        assert_eq!(
+            sender["identical_messages_attributed_to_distinct_group_members"],
+            2
+        );
         let replacement = &simplex["replacement_after_withdrawal"];
+        assert_eq!(replacement["fresh_admission_at_both_receivers"], true);
+        assert_eq!(
+            replacement["withdrawn_device_still_denied_at_both_receivers"],
+            true
+        );
         assert_eq!(replacement["same_display_name_separate_contact"], true);
         assert_eq!(replacement["prior_verification_inherited"], false);
         assert_eq!(replacement["prior_contact_code"], "rejected");
@@ -213,9 +251,17 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             "not_observed_for_8_seconds"
         );
         assert_eq!(simplex["previously_verified_contact"], true);
-        for case in ["group_removal_online", "group_removal_during_routed_outage"] {
-            let group = &simplex[case];
-            assert_eq!(group["all_members_received_before_removal"], true, "{case}");
+        let online = &simplex["group_removal_online"];
+        let routed_outage = &simplex["group_removal_during_routed_outage"];
+        let restarted_client = &routed_outage["removed_client_restart"];
+        assert_eq!(online["all_members_received_before_removal"], true);
+        assert_eq!(routed_outage["all_members_received_before_removal"], true);
+        assert_eq!(restarted_client["direct_contact_code_preserved"], true);
+        for (case, group) in [
+            ("online", online),
+            ("routed_outage", routed_outage),
+            ("restarted_client", restarted_client),
+        ] {
             assert_eq!(group["removed_member_group_send"], "rejected", "{case}");
             assert_eq!(
                 group["new_group_delivery_to_removed_member"], "not_observed_for_8_seconds",
@@ -256,6 +302,18 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             simplex["retained_messages_after_restart"],
             "delivered_both_directions"
         );
+        for phase in ["queued_xftp_after_withdrawal", "queued_xftp_after_restart"] {
+            let xftp = &simplex[phase];
+            assert_eq!(xftp["queued_download_requested"], true, "{phase}");
+            assert_eq!(
+                xftp["withdrawn_device_file_delivery"], "not_observed_for_8_seconds",
+                "{phase}"
+            );
+            assert_eq!(
+                xftp["retained_device_file_bytes_verified"], 131_072,
+                "{phase}"
+            );
+        }
         assert_eq!(simplex["observation_seconds_per_phase"], 8);
         assert_eq!(simplex["underlay_app_ports"], "denied");
         assert_eq!(

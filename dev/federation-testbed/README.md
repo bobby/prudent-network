@@ -531,7 +531,15 @@ python3 -m venv /path/to/simplex-pilot-venv
 With `--group-check`, the receiving client also checks that a second
 contact's real verification code cannot verify the first contact. The
 correct code must still verify before the group trial continues. This
-checks that verification is specific to the conversation. The field drill
+checks that verification is specific to the conversation. It also creates two
+private groups. The contact invited to only one group receives its messages
+and can use verified direct chat. The app rejects joining the other group by
+name, and no messages from that group reach the uninvited contact during the
+eight-second observation. The same check uses two fresh contact identities
+with the same displayed profile name. Both are verified independently and
+send identical text to one group. The receiver matches each delivery's
+group member identity to the corresponding verified direct contact.
+The field drill
 still checks the binding to witnessed human/device enrollment and the
 operator and member workflow when a device or app key changes.
 
@@ -553,6 +561,18 @@ fresh file transfer. The namespace never has an internet route. The hosted
 Consumer evidence job runs the restart and group checks together. This
 exercise covers orderly local process restarts. The two-site drill also
 needs powered physical links and recovery from unexpected interruption.
+
+Use `--egress-check` on Linux with nftables to check where the pinned
+clients and local relays attempt to send traffic. A separate isolated bridge
+routes IPv4 and IPv6 through a local output guard with no uplink. The guard
+allows the lab's SMP/XFTP traffic and local automation sockets. It blocks
+other TCP and UDP traffic and records only packet counts. Synthetic IPv4
+and IPv6 probes verify the counter on every node before the apps start.
+The check observes initial connection, text and file delivery, an
+eight-second relay outage with a retry to the configured relay, and
+delivery of the queued message once the relay resumes. The count excludes
+the synthetic guard controls. The field trial still checks real device
+and OS behavior, including mobile notifications and resolver paths.
 
 Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
 SimpleX clients and local SMP/XFTP services. There is one intersite link
@@ -579,20 +599,36 @@ recipient does not observe delivery in five seconds, and verifies fresh
 traffic for a retained device. After healing, the pending message and a
 fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
-endpoint. Before withdrawing network access, the probe exercises SimpleX
-group removal twice. The first device stays online. In the second case its
-link is down when the owner removes it and the remaining participants
-exchange group messages. After healing, the device receives the removal
-notice and confirms the new group content is absent over the observation
-window. Its group send is rejected and its direct conversation still works.
+endpoint. Before withdrawing network access, the probe checks the same
+separation with an enrolled Nebula client and then exercises SimpleX group
+removal twice. The first member stays online. In the second case, the routed
+member's link is down when the owner removes it and the remaining members
+exchange messages. After the link returns, the client receives the removal
+notice. The probe stops that client, reopens its original database, and checks
+that fresh group sends are still rejected and that no post-removal messages
+arrive during the eight-second observation. The original direct contact code
+and delivery are preserved, and the remaining members still exchange group
+messages. The drill also verifies sender attribution for the same-named
+profiles. The additional profile runs on a retained Nebula endpoint.
 
-After network withdrawal and CA retirement, a fresh app profile on a retained
-Linux endpoint uses the withdrawn profile's display name. The recipient sees
-a distinct, unverified contact. The old verification code is rejected for
-the new profile, and direct delivery works after a fresh comparison.
-A message addressed to the old contact stays out of the replacement
-conversation during the eight-second observation. The field trial still
-covers witnessed identity, device enrollment and the mobile app experience.
+The signed Nebula drill queues two attachments on the XFTP relay while the
+departing client is still admitted. It attempts one download after withdrawal
+and the other after receiver restart. Each phase requires the retained client
+to download a fresh, byte-verified control file. The lab observes no completed
+download or destination payload bytes on the withdrawn client during each
+eight-second window. This exercise covers files still on the relay at
+withdrawal time.
+
+After network withdrawal and CA retirement, a newly enrolled Linux device
+joins with a fresh Prudent key set and a certificate issued by the current
+Nebula CA. Both receivers grant it access while the retired device's
+renewal certificate stays blocked. The new device uses a fresh SimpleX
+profile with the old display name. The correspondent sees it as distinct
+and unverified, rejects the old verification code, and verifies the new
+one before exchanging text. A queued message addressed to the old contact
+stays out of the new conversation during the eight-second observation.
+The field trial still covers witnessed human and device enrollment and
+the mobile app workflow.
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'
@@ -637,14 +673,16 @@ overlapping certificates at both receivers. SimpleX contact state remains
 on the devices, so restore or re-enrolment policy must account for messages
 that a client has already queued.
 
-The signed receiver drill also uses a separate 20-second lab certificate.
-It verifies established traffic at both receivers before and after making the
-publisher unreachable. Once the certificate expires, the drill checks that
-those sessions lose traffic, that fresh connections still fail after receiver
-restart, and that an unexpired client still gets through. This measures
-Nebula's local certificate expiry behavior in the Linux lab. The pilot still
-needs to set its certificate lifetime and measure cutoff with the actual
-receivers and approved time policy.
+The signed receiver drill verifies a federated member whose signed status
+bucket expires after 25 seconds. The member credential and trust grant have
+longer deadlines. Prudent projects the shorter status deadline into the
+Nebula manifest. The inventory signer issues a certificate that expires
+within two seconds before that deadline. Both receivers sustain established
+traffic while the publisher is offline and the certificate is current. After
+expiry, established traffic stops, fresh connections fail after receiver
+restart, and the unexpired control still connects. The signer also refuses
+to issue from the same manifest after the deadline. The pilot still needs to
+approve the time policy and measure cutoff using the actual receivers.
 
 A final CA rotation rehearsal renews a receiver certificate during the
 overlap. Both receivers then remove the old CA while the old test client

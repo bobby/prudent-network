@@ -5,7 +5,7 @@ import argparse
 from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
-from hashlib import sha256
+from hashlib import sha256, shake_256
 import json
 from itertools import count
 import os
@@ -393,6 +393,34 @@ def authority_keys(program, directory):
     return subjects, keys, (program, "withdraw", authority_directory, start_ms)
 
 
+def issue_replacement_device(directory, authority, certificate, inventory, withdrawn, marker_dir, index):
+    import yaml
+
+    enrollment = directory / "replacement-authority"
+    enrollment.mkdir(mode=0o700)
+    decision = json.loads(run(authority, "replacement", enrollment, str(time.time_ns() // 1_000_000)))
+    subject = decision["subject"]
+    require(decision["revoked_subject"] == withdrawn and subject != withdrawn,
+            "replacement enrollment changed or reused the revoked subject")
+    manifest = enrollment / "markers" / f"{subject}.yaml"
+    claims = yaml.safe_load(manifest.read_text())
+    require(claims["name"] == subject and claims["groups"] == ["peers"],
+            "replacement manifest has the wrong member or group")
+    destination = directory / f"node-{index}.crt"
+    destination.with_suffix(".key").symlink_to(enrollment / "replacement.key")
+    before = json.loads(run(*inventory, "snapshot"))
+    destination.write_bytes(subprocess.check_output((
+        *inventory, "issue", "--nebula-cert", certificate,
+        "--manifest", manifest, "--withdrawal-dir", marker_dir,
+        "--ca", directory / "renewal.crt", "--signing-ca", directory / "renewal.crt",
+        "--signing-key", directory / "renewal.key",
+        "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900",
+    ), timeout=12))
+    after = json.loads(run(*inventory, "snapshot"))
+    require(after["generation"] == before["generation"] + 1 and after["pki"] == before["pki"],
+            "replacement issuance did not preserve the earlier withdrawals")
+
+
 class SimplexTrial(NamedTuple):
     alice: simplex_lab.ChatClient
     bob: simplex_lab.ChatClient
@@ -439,7 +467,8 @@ table inet prudent_lab {{
             require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
                     "SimpleX relay TCP port reachable through the underlay")
     alice = simplex_lab.open_chat(stack, nodes[1], application, chat, "Alice", smp, xftp)
-    bob = simplex_lab.open_chat(stack, nodes[2], application, chat, "Bob", smp, xftp)
+    bob_stack = stack.enter_context(ExitStack())
+    bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
     carol = simplex_lab.open_chat(stack, nodes[4], application, chat, "Carol", smp, xftp)
     for client in (alice, bob, carol):
         client.ready()
@@ -452,16 +481,42 @@ table inet prudent_lab {{
     retained = "synthetic-retained-before-withdrawal"
     simplex_lab.exchange(alice, bob, "Bob", alpha)
     simplex_lab.exchange(bob, alice, "Alice", beta)
+    direct_ratchet = simplex_lab.verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
     simplex_lab.exchange(carol, alice, "Alice", retained)
     transferred, relay_files = simplex_lab.verify_transfer(
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
     check_routed_member_outage(router, alice, bob, carol)
+    separate_group = simplex_lab.verify_group_separation(alice, bob, carol)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol)
+
+    def restart_bob():
+        nonlocal bob
+        bob_stack.close()
+        listeners = run(*namespace(nodes[2], "ss", "-H", "-lnt"))
+        require(f":{simplex_lab.CHAT_API_PORT} " not in listeners,
+                "the removed member's original client is still listening")
+        bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
+        bob.ready()
+        return bob
+
     group_during_outage = simplex_lab.verify_group_removal(
         alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
+        restart_removed_client=restart_bob,
     )
+    profile = application / "same-name-group-sender"
+    profile.mkdir(mode=0o700)
+    with ExitStack() as namesake_stack:
+        namesake = simplex_lab.open_chat(
+            namesake_stack, nodes[4], profile, chat, "Bob", smp, xftp,
+            api_port=simplex_lab.CHAT_API_PORT + 1,
+        )
+        namesake.ready()
+        sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
     return SimplexTrial(alice, bob, carol, smp, xftp, {
+        "direct_reported_pq_ratchet": direct_ratchet,
+        "separate_group": separate_group,
+        "group_sender_attribution": sender_attribution,
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,
@@ -501,7 +556,26 @@ def check_routed_member_outage(router, alice, bob, carol):
             "the routed member's correspondent key changed after heal")
 
 
-def check_simplex_withdrawal(simplex, phase):
+def prepare_withdrawal_attachments(simplex, directory):
+    queued = directory / "queued-files"
+    offers = {}
+    for phase in ("after-withdrawal", "after-restart"):
+        before = set(queued.rglob("*"))
+        source = directory / f"synthetic-pending-{phase}.bin"
+        payload = shake_256(phase.encode("ascii")).digest(131072)
+        source.write_bytes(payload)
+        offers[phase] = simplex_lab.offer_transfer(simplex.alice, simplex.bob, "Bob", source)
+
+        def uploaded():
+            return sum(path.stat().st_size for path in queued.rglob("*")
+                       if path not in before and path.is_file()) >= len(payload)
+
+        eventually(uploaded, "new XFTP attachment was not stored before withdrawal")
+    require(len(set(offers.values())) == len(offers), "pending file IDs were reused")
+    return offers
+
+
+def check_simplex_withdrawal(simplex, phase, directory, pending_file):
     alice, bob, carol = simplex.alice, simplex.bob, simplex.carol
     message = f"synthetic-withdrawn-device-{phase}"
     result = bob.command(f"@Alice {message}")
@@ -513,6 +587,22 @@ def check_simplex_withdrawal(simplex, phase):
         "newChatItems", lambda event: simplex_lab.has_message(event, message), seconds=8,
     )
     require(delivered is None, f"withdrawn member's SimpleX message arrived {phase}")
+
+    downloads = directory / phase
+    downloads.mkdir(mode=0o700)
+    destination = downloads / "withdrawn-device-download.bin"
+    accepted = bob.command(f"/fr {pending_file} {destination}")
+    require(accepted["type"] == "rcvFileAccepted", "withdrawn client did not attempt the queued XFTP download")
+    control_bytes, _ = simplex_lab.verify_transfer(downloads, alice, carol, "Carol")
+    require(bob.observe("rcvFileComplete", lambda _: True, seconds=8) is None,
+            f"withdrawn member completed a queued XFTP download {phase}")
+    if destination.exists():
+        require(destination.stat().st_size == 0, f"withdrawn member received attachment bytes {phase}")
+    return {
+        "queued_download_requested": True,
+        "withdrawn_device_file_delivery": "not_observed_for_8_seconds",
+        "retained_device_file_bytes_verified": control_bytes,
+    }
 
 
 def stage_command(applier, signing_fixture, snapshot, expected_digest):
@@ -876,6 +966,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             run(*namespace(partitioned_node, "ip", "link", "set", "publication", "down"))
             require(not publisher_listening(PARTITIONED_RECEIVER) and publisher_listening(),
                     "publisher partition did not isolate exactly the second receiver")
+        pending_attachments = None
+        if simplex is not None:
+            pending_attachments = prepare_withdrawal_attachments(simplex, directory / "simplex")
         decision_at = time.monotonic()
         if authority_fixture is None:
             marker.write_text(json.dumps({"name": removed_subject, "deployment": DEPLOYMENT, "revoked_at_ms": round(time.time() * 1000)}))
@@ -1048,7 +1141,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
         if simplex is not None:
-            check_simplex_withdrawal(simplex, "after-withdrawal")
+            withdrawn_file = check_simplex_withdrawal(
+                simplex, "after-withdrawal", directory / "simplex", pending_attachments["after-withdrawal"],
+            )
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited during the probe")
 
         events = [json.loads(line) for line in receiver_log.read_text().splitlines()]
@@ -1105,7 +1200,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "fleet gate did not confirm the current withdrawal on both receivers")
         simplex_outcome = None
         if simplex is not None:
-            check_simplex_withdrawal(simplex, "after-restart")
+            restarted_file = check_simplex_withdrawal(
+                simplex, "after-restart", directory / "simplex", pending_attachments["after-restart"],
+            )
             simplex_lab.check_disconnected(nodes.values())
             simplex_outcome = {
                 "previously_verified_contact": True,
@@ -1115,6 +1212,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 "withdrawn_sends": "accepted_locally_delivery_not_observed",
                 "retained_messages_after_withdrawal": "delivered_both_directions",
                 "retained_messages_after_restart": "delivered_both_directions",
+                "queued_xftp_after_withdrawal": withdrawn_file,
+                "queued_xftp_after_restart": restarted_file,
                 "observation_seconds_per_phase": 8,
                 "underlay_app_ports": "denied",
             }
@@ -1165,13 +1264,42 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             nodes[expiring_index] = network_node(stack, expiring_index)
             write_config(directory, expiring_index, node_indices, False)
             expiry_cert = directory / f"node-{expiring_index}.crt"
-            run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
-                "-ca-key", directory / "renewal.key", "-name", "expiry-control",
-                "-duration", "20s", "-networks", f"10.252.0.{expiring_index}/24",
-                "-groups", "peers", "-out-crt", expiry_cert,
-                "-out-key", expiry_cert.with_suffix(".key"))
+            if authority_fixture is not None:
+                import yaml
+
+                expiry_authority = directory / "expiry-authority"
+                expiry_authority.mkdir(mode=0o700)
+                limits = json.loads(run(authority_fixture, "status-expiry", expiry_authority,
+                                        str(time.time_ns() // 1_000_000)))
+                expiry_manifest = expiry_authority / "markers" / f"{limits['subject']}.yaml"
+                projected = yaml.safe_load(expiry_manifest.read_text())
+                require(projected["not_after_ms"] == limits["status_deadline_ms"]
+                        < limits["credential_deadline_ms"],
+                        "the manifest is not limited by the signed status deadline")
+                expiry_cert.with_suffix(".key").symlink_to(expiry_authority / "expiry.key")
+                expiry_inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory",
+                                    expiry_authority / "issuance.sqlite")
+                run(*expiry_inventory, "init")
+                issue_expiring = (
+                    *expiry_inventory, "issue", "--nebula-cert", certificate,
+                    "--manifest", expiry_manifest, "--withdrawal-dir", expiry_manifest.parent,
+                    "--ca", directory / "trust.crt", "--signing-ca", directory / "renewal.crt",
+                    "--signing-key", directory / "renewal.key",
+                    "--network", f"10.252.0.{expiring_index}/24", "--max-duration-seconds", "900",
+                )
+                expiry_cert.write_bytes(subprocess.check_output(issue_expiring, timeout=12))
+            else:
+                run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
+                    "-ca-key", directory / "renewal.key", "-name", "expiry-control",
+                    "-duration", "20s", "-networks", f"10.252.0.{expiring_index}/24",
+                    "-groups", "peers", "-out-crt", expiry_cert,
+                    "-out-key", expiry_cert.with_suffix(".key"))
             issued, = json.loads(run(certificate, "print", "-json", "-path", expiry_cert))
             expires_at = datetime.fromisoformat(issued["details"]["notAfter"]).timestamp()
+            if authority_fixture is not None:
+                lead_ms = limits["status_deadline_ms"] - round(expires_at * 1000)
+                require(0 <= lead_ms < 2000,
+                        "Nebula certificate expiry did not follow the verified status deadline")
             require(issued["fingerprint"] not in published["pki"]["blocklist"],
                     "expiry control was already withdrawn")
             expiring_daemon = launch_daemon(expiring_index, "expiry-control.log")
@@ -1210,6 +1338,16 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "unexpired_control": "allowed",
                 }
             report["expiry_with_publisher_offline"] = expiry_outcomes
+            if authority_fixture is not None:
+                eventually(lambda: time.time_ns() // 1_000_000 >= limits["status_deadline_ms"],
+                           "signed status deadline was not reached", seconds=4)
+                require_rejected("no permitted certificate lifetime remains", *issue_expiring, empty_stdout=True)
+                require(json.loads(run(*expiry_inventory, "snapshot"))["generation"] == 1,
+                        "rejected stale issuance advanced the inventory")
+                report["expiry_projected_from_signed_status"] = {
+                    "certificate_cutoff_lead_ms": lead_ms,
+                    "same_manifest_after_cutoff": "issuance_denied",
+                }
             report["ca_retirement"] = check_ca_retirement(
                 stack, nebula, certificate, directory, nodes, receiver_indices, launch_daemon,
             )
@@ -1218,18 +1356,31 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 simplex_lab.exchange(carol, alice, "Alice", "synthetic-after-ca-retirement")
                 simplex_lab.exchange(alice, carol, "Carol", "synthetic-reply-after-ca-retirement")
                 report["simplex"]["retained_messages_after_ca_retirement"] = "delivered_both_directions"
-                # The replacement profile lives on another admitted device. It
-                # starts with a fresh chat database and its own automation port.
+                replacement_index = 9
+                issue_replacement_device(directory, authority_fixture, certificate, inventory,
+                                         removed_subject, marker_dir, replacement_index)
+                replacement_node = network_node(stack, replacement_index)
+                nodes[replacement_index] = replacement_node
+                write_config(directory, replacement_index, receiver_indices, False)
+                launch_daemon(replacement_index, "replacement-device.log")
+                simplex_lab.check_disconnected([replacement_node])
+                for receiver in receiver_indices:
+                    eventually(lambda: echo_once(replacement_node, receiver),
+                               f"newly enrolled device could not reach receiver {receiver}")
+                    require(not echo_once(nodes[3], receiver),
+                            f"replacement enrollment reopened the old device at receiver {receiver}")
                 profile = directory / "simplex" / "replacement"
                 profile.mkdir(mode=0o700)
                 replacement = simplex_lab.open_chat(
-                    stack, nodes[4], profile, simplex_assets[0], "Bob",
-                    simplex.smp, simplex.xftp, api_port=simplex_lab.CHAT_API_PORT + 1,
+                    stack, replacement_node, profile, simplex_assets[0], "Bob", simplex.smp, simplex.xftp,
                 )
                 replacement.ready()
-                report["simplex"]["replacement_after_withdrawal"] = (
-                    simplex_lab.verify_replacement_contact(alice, replacement)
-                )
+                verified = simplex_lab.verify_replacement_contact(alice, replacement)
+                report["simplex"]["replacement_after_withdrawal"] = {
+                    **verified,
+                    "fresh_admission_at_both_receivers": True,
+                    "withdrawn_device_still_denied_at_both_receivers": True,
+                }
             report["cold_receiver_provisioning"] = verify_cold_receiver(
                 stack, directory, nebula, nodes, daemons, signing_fixture, initial_artifact, current,
             )

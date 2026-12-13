@@ -201,6 +201,28 @@ def verify_contact(first, second, first_name, second_name):
                 "SimpleX did not confirm contact verification")
 
 
+def reported_pq_ratchet(first_connection, second_connection):
+    # In the pinned client, these are the active send and receive states.
+    # The separate pqSupport field only indicates capability.
+    states = [connection.get(direction)
+              for connection in (first_connection, second_connection)
+              for direction in ("pqSndEnabled", "pqRcvEnabled")]
+    if all(state is True for state in states):
+        return "enabled_in_both_directions_at_both_endpoints"
+    if all(state is False for state in states):
+        return "disabled_in_both_directions_at_both_endpoints"
+    return "mixed_or_unreported"
+
+
+def verify_direct_pq_ratchet(first, second, first_name, second_name):
+    first_connection = first.command(f"/code {second_name}")["contact"]["activeConn"]
+    second_connection = second.command(f"/code {first_name}")["contact"]["activeConn"]
+    observed = reported_pq_ratchet(first_connection, second_connection)
+    require(observed == "enabled_in_both_directions_at_both_endpoints",
+            f"pinned direct chat did not report bidirectional PQ ratcheting: {observed}")
+    return observed
+
+
 def reject_other_contact_code(client, expected_contact, other_contact):
     expected_code = client.command(f"/code {expected_contact}")["connectionCode"]
     other_code = client.command(f"/code {other_contact}")["connectionCode"]
@@ -287,20 +309,119 @@ def verify_replacement_contact(alice, replacement):
     }
 
 
-def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
+def create_private_group(owner, name, members):
     group = f"#{name}"
-    created = alice.command(f"/g {group}")
+    created = owner.command(f"/g {group}")
     require(created["type"] == "groupCreated", "SimpleX did not create the private group")
+    group_id = created["groupInfo"]["groupId"]
     member_group_ids = {}
-    for member, contact in ((bob, "Bob"), (carol, "Carol")):
-        invited = alice.command(f"/a {group} @{contact}")
+    joined_members = {}
+    for member, contact in members:
+        invited = owner.command(f"/a {group} @{contact}")
         require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {contact}")
         member.event("receivedGroupInvitation")
         joined = member.command(f"/j {group}")
         require(joined["type"] == "userAcceptedGroupSent", f"{contact} could not join the group")
         ack = member.event("userJoinedGroup")
         member_group_ids[contact] = ack["groupInfo"]["groupId"]
-        alice.event("joinedGroupMember")
+        joined_event = owner.event(
+            "joinedGroupMember", lambda event: event["groupInfo"]["groupId"] == group_id,
+        )
+        joined_members[contact] = joined_event["member"]
+    return group, member_group_ids, joined_members
+
+
+def verify_group_separation(alice, bob, carol):
+    control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
+    private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
+    outbound = "synthetic-private-group-only-outbound"
+    reply = "synthetic-private-group-only-reply"
+    alice.command(f"{private} {outbound}")
+    carol.event("newChatItems", lambda event: has_message(event, outbound))
+    carol.command(f"/_send #{private_ids['Carol']} text {reply}")
+    alice.event("newChatItems", lambda event: has_message(event, reply))
+
+    private_connections = (
+        alice.command(f"/info {private} @Carol")["member"]["activeConn"],
+        carol.command(f"/info {private} @Alice")["member"]["activeConn"],
+    )
+    private_ratchet = reported_pq_ratchet(*private_connections)
+
+    # The direct connection and a different private group both remain live.
+    bob.command(f"/j {private}", expect_rejection=True)
+    control_message = "synthetic-separate-group-control"
+    alice.command(f"{control} {control_message}")
+    bob.event("newChatItems", lambda event: has_message(event, control_message))
+    exchange(bob, alice, "Alice", "synthetic-separate-group-direct-control")
+
+    require(bob.observe(
+        "newChatItems", lambda event: has_message(event, outbound) or has_message(event, reply), seconds=8,
+    ) is None, "a contact outside the private group received its content")
+    return {
+        "uninvited_join": "rejected",
+        "private_delivery": "delivered_both_directions",
+        "sampled_group_pair_reported_pq_ratchet": private_ratchet,
+        "private_delivery_to_uninvited_contact": "not_observed_for_8_seconds",
+        "other_group_delivery_to_contact": "delivered",
+        "direct_contact_delivery": "delivered",
+    }
+
+
+
+def verify_group_sender_attribution(owner, first, second):
+    original = owner.command("/code Bob")["contact"]
+    newcomer, _ = invite_contact(owner, second)
+    alias = newcomer["localDisplayName"]
+    require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
+            and newcomer["contactId"] != original["contactId"] and alias != "Bob",
+            "the same-named profile did not receive a distinct contact identity")
+    reject_other_contact_code(owner, alias, "Bob")
+    verify_contact(owner, second, "Alice", alias)
+
+    _, group_ids, joined = create_private_group(
+        owner, "SenderAttributionGroup", ((first, "Bob"), (second, alias)),
+    )
+    expected = {}
+    for contact, joined_member in ((original, joined["Bob"]), (newcomer, joined[alias])):
+        require(joined_member["memberContactId"] == contact["contactId"],
+                "group membership does not link to the verified direct contact")
+        expected[joined_member["groupMemberId"]] = (
+            joined_member["groupId"], joined_member["memberId"],
+            joined_member["memberContactId"], joined_member["localDisplayName"],
+        )
+    require(len(expected) == 2 and joined["Bob"]["localDisplayName"] != joined[alias]["localDisplayName"],
+            "same-named senders did not receive distinct group identities")
+
+    # Identical text makes the receiving event's sender identity the only
+    # way to distinguish the two messages. Arrival order is irrelevant.
+    marker = "synthetic-identical-content-from-two-group-senders"
+    for client, name in ((first, "Bob"), (second, alias)):
+        client.command(f"/_send #{group_ids[name]} text {marker}")
+    items = []
+    while len(items) < len(expected):
+        event = owner.event("newChatItems", lambda update: has_message(update, marker))
+        items.extend(item for item in event["chatItems"] if item["chatItem"]["meta"]["itemText"] == marker)
+    require(len(items) == len(expected), "unexpected number of attributed group messages")
+    seen = set()
+    for item in items:
+        direction = item["chatItem"]["chatDir"]
+        require(direction["type"] == "groupRcv", "the item did not arrive as a group message")
+        member = direction["groupMember"]
+        group_id = item["chatInfo"]["groupInfo"]["groupId"]
+        member_id = member["groupMemberId"]
+        identity = (group_id, member["memberId"], member["memberContactId"], member["localDisplayName"])
+        require(identity == expected.get(member_id) and member_id not in seen,
+                "a group message was attributed to the wrong verified contact")
+        seen.add(member_id)
+    return {
+        "same_display_name": True,
+        "separately_verified_contacts": len(expected),
+        "identical_messages_attributed_to_distinct_group_members": len(seen),
+    }
+
+def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None,
+                         restart_removed_client=None):
+    group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
 
     all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")
@@ -335,19 +456,46 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
         seconds=8,
     )
     require(arrival is None, "removed contact received a new group message")
-    return {
+    report = {
         "all_members_received_before_removal": True,
         "removed_member_group_send": "rejected",
         "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
         "remaining_members_group_delivery": "delivered_both_directions",
         "removed_member_direct_delivery": "delivered_both_directions",
     }
+    if restart_removed_client is not None:
+        prior_code = bob.command("/code Alice")["connectionCode"]
+        bob = restart_removed_client()
+        require(bob.command("/code Alice")["connectionCode"] == prior_code
+                and alice.command("/code Bob")["connectionCode"] == prior_code,
+                "the removed member's direct contact changed on restart")
+        bob.command(f"{bob_send} synthetic-{name}-removed-after-restart", expect_rejection=True)
+
+        restarted = f"synthetic-{name}-retained-after-restart"
+        alice.command(f"{group} {restarted}")
+        carol.event("newChatItems", lambda event: has_message(event, restarted))
+        restarted_reply = f"synthetic-{name}-retained-after-restart-reply"
+        carol.command(f"{group} {restarted_reply}")
+        alice.event("newChatItems", lambda event: has_message(event, restarted_reply))
+        exchange(alice, bob, "Bob", f"synthetic-{name}-direct-after-restart")
+        exchange(bob, alice, "Alice", f"synthetic-{name}-direct-after-restart-reply")
+        require(bob.observe(
+            "newChatItems",
+            lambda event: any(has_message(event, marker)
+                              for marker in (after, reply, restarted, restarted_reply)),
+            seconds=8,
+        ) is None, "the removed member received protected group content after restart")
+        report["removed_client_restart"] = {
+            "direct_contact_code_preserved": True,
+            "removed_member_group_send": "rejected",
+            "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
+            "remaining_members_group_delivery": "delivered_both_directions",
+            "removed_member_direct_delivery": "delivered_both_directions",
+        }
+    return report
 
 
-def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
-    source = directory / "synthetic-transfer.bin"
-    destination = directory / "received-transfer.bin"
-    source.write_bytes(hashlib.shake_256(b"Prudent local synthetic file").digest(131072))
+def offer_transfer(sender, recipient, peer, source):
     sender.command(f"/f @{peer} {source}")
 
     def has_transfer(item):
@@ -357,7 +505,14 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
         has_transfer(item) for item in event["chatItems"]
     ))["chatItems"]
     file_item = next(item for item in items if has_transfer(item))
-    file_id = file_item["chatItem"]["file"]["fileId"]
+    return file_item["chatItem"]["file"]["fileId"]
+
+
+def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
+    source = directory / "synthetic-transfer.bin"
+    destination = directory / "received-transfer.bin"
+    source.write_bytes(hashlib.shake_256(b"Prudent local synthetic file").digest(131072))
+    file_id = offer_transfer(sender, recipient, peer, source)
     source_data = source.read_bytes()
     verified_relay_files = 0
     if relay_messages:

@@ -117,8 +117,8 @@ jobs:
             --features nebula-enrollment --test nebula_withdrawals_cli --test nebula_enrollment_cli \
             -- --include-ignored --nocapture
 
-      - name: Verify SimpleX restart recovery on an isolated LAN
+      - name: Verify SimpleX delivery, recovery and egress on isolated LANs
         run: |
           aa-exec -p prudent-consumer-lab -- "$RUNNER_TEMP/consumer-evidence-python/bin/python" -B \
             dev/federation-testbed/scripts/probe-simplex-local.py \
-            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check
+            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check --egress-check

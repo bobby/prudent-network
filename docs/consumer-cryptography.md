@@ -31,6 +31,40 @@ withdrawal and session outcomes.
 | MeshCore group adapter | The issuer signs each ML-KEM-768 PSK delivery envelope with Ed25519. The radio's group mode owns payload and shared-secret behavior. Prudent does not demonstrate activation on radio firmware. | ML-KEM protects only the delivery wrapper against passive classical breaks. The issuer signature is classical. A shared group key establishes neither PQ session protection nor individual sender authenticity. | A recorded wrapper can be opened after recipient decapsulation-key compromise. Recovery needs a fresh PSK, confirmed installation and a demonstrated old-key cutoff. [Adapter crypto](../crates/prudent-admission/src/agents/meshcore/crypto.rs) · [MeshCore packet format](https://github.com/meshcore-dev/MeshCore/blob/main/docs/packet_format.md) |
 | Reticulum | The shared-PSK tooling is adjacent to this deployment option. There is no separately demonstrated Prudent Reticulum session or apply profile. | No Prudent claim for this path until the protocol, configuration and consumers are selected and verified. | Pin the firmware/client profile and verify key lifecycle and real withdrawal before recording these properties. [Consumer enforcement contract](consumer-enforcement.md) |
 
+## SimpleX on the selected pilot path
+
+The pilot uses direct chats and private groups on self-hosted SMP and XFTP.
+The Linux drill pins the Chat asset from release v7.1.7 and the relay
+assets from SimpleXMQ v6.5.0 by SHA-256. The pinned Chat executable reports
+`v7.1.6.0`, and both relay binaries report `v6.5.0.17 / ba6af65`.
+Record the release tag, artifact hash and executable version separately on
+each device. The release tag and this Linux run establish no mobile result.
+[Scope decision](../decisions/ADR-0085-trusted-community-pilot-scope.md)
+· [Client release](https://github.com/simplex-chat/simplex-chat/releases/tag/v7.1.7)
+· [Relay release](https://github.com/simplex-chat/simplexmq/releases/tag/v6.5.0)
+· [Lab pins](../dev/federation-testbed/scripts/simplex_lab.py)
+
+| Application surface | Confidentiality and authentication | Forward secrecy, recovery and evidence |
+| --- | --- | --- |
+| Direct chat | The SimpleX agents establish endpoint encryption. The pinned client's ratchet supports a Streamlined NTRU Prime KEM contribution. The test sends text in both directions and reads the active send and receive state on both clients. A capability flag alone cannot establish the profile in use. Participants bind the application connection to the witnessed device by comparing its code through an independent channel. The reported ratchet state establishes no active-PQ identity or admission claim. | Ratchet guarantees depend on the active exchange, which secrets were compromised and which old state the clients erased. The test observes post-exchange connection state and does not use it to classify earlier traffic or prove post-compromise recovery. Reverify a new device's contact through the witnessed procedure. [Pinned state interpretation](https://github.com/simplex-chat/simplex-chat/blob/v7.1.7/src/Simplex/Chat/Types.hs) · [Client agent pin](https://github.com/simplex-chat/simplex-chat/blob/v7.1.7/cabal.project) · [Pinned ratchet implementation](https://github.com/simplex-chat/simplexmq/blob/30d3edf0e272c2da0af64f83dce9b7d53a5f1eb2/src/Simplex/Messaging/Crypto/Ratchet.hs) |
+| Private group | The selected mode uses private groups with member connections. Group membership and introducing/forwarding members affect the trust boundary. Verify each intended group correspondent on the endpoint. The lab samples the active ratchet state on both sides of one private-group pair after two-way delivery. Group-wide PQ operation and active-PQ sender authentication have no field evidence. Channels fall outside this profile because their relay role can read messages. | Test group role enforcement, removal, queued delivery and re-verification after device recovery separately from network access. An endpoint that received content may keep it. Group recovery depends on removing the old member and verifying the fresh member connections. [Pinned group protocol](https://github.com/simplex-chat/simplex-chat/blob/v7.1.7/docs/protocol/simplex-chat.md#group-sub-protocol) · [Pinned privacy guide](https://github.com/simplex-chat/simplex-chat/blob/v7.1.7/docs/guide/privacy-security.md#end-to-end-encryption) |
+| Files over XFTP | The sender encrypts file content with a separate random symmetric key and sends the description containing that key inside the application conversation. XFTP uses its own transport and command authentication. A Nebula certificate or a relay transport setting supplies no guarantee about protection of the file description. | A party retaining the file key or previously downloaded plaintext can keep access to that content. Treat later disclosure of the description or local file state as exposure of the file. The lab compares the recovered bytes and checks synthetic relay storage. It does not infer confidentiality of prior files from the current chat ratchet state. [Pinned XFTP protocol](https://github.com/simplex-chat/simplexmq/blob/v6.5.0/protocol/xftp.md) · [Pinned file-description transport](https://github.com/simplex-chat/simplex-chat/blob/v7.1.7/docs/protocol/simplex-chat.md) |
+
+In the pinned Linux run, both direct-chat endpoints reported the PQ
+ratchet active for send and receive. The sampled private-group pair did
+not report that same complete state (`mixed_or_unreported`). Treat the
+direct-chat and group observations as separate fields in each device's
+field evidence.
+
+For a client, relay or suite update, record which supported versions
+actually connect, what the endpoints report after both directions deliver,
+what profile is visible after restart, and how mixed versions fail. The
+selected scope permits a synthetic test of this app profile. Independent
+review and both Site approvals determine which guarantees a deployment can
+claim.
+[Scope decision](../decisions/ADR-0085-trusted-community-pilot-scope.md)
+· [Independent review](independent-pilot-review.md)
+
 ## Authorization, time and update dependencies
 
 | Authority path | Current evidence and assumptions | Required proof for the proposed active-PQ pilot |

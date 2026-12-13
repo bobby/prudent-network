@@ -10,11 +10,13 @@ import sys
 import tempfile
 
 from lab_network import namespace, network_node, run
+from simplex_egress import verify_approved_egress
 from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
-    check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
-    reject_other_contact_code, verify_contact, verify_group_removal, verify_transfer,
+    CHAT_API_PORT, check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
+    reject_other_contact_code, verify_contact, verify_direct_pq_ratchet, verify_group_removal, verify_group_separation,
+    verify_group_sender_attribution, verify_transfer,
 )
 
 
@@ -44,15 +46,26 @@ def conduct(directory, assets, group_check, restart_check):
         alpha, beta = "synthetic-local-text-alpha", "synthetic-local-text-beta"
         exchange(alice, bob, "Bob", alpha)
         exchange(bob, alice, "Alice", beta)
+        direct_ratchet = verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
         size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
         group = None
+        separate_group = None
+        sender_attribution = None
         if group_check:
             connect_contacts(alice, carol, "Alice", "Carol")
             reject_other_contact_code(alice, "Bob", "Carol")
             verify_contact(alice, bob, "Alice", "Bob")
+            separate_group = verify_group_separation(alice, bob, carol)
             group = verify_group_removal(alice, bob, carol)
             group["other_contact_code"] = "rejected_before_group_trial"
+            profile = directory / "same-name-group-sender"
+            profile.mkdir(mode=0o700)
+            with ExitStack() as namesake_stack:
+                namesake = open_chat(namesake_stack, carol_node, profile, chat, "Bob", smp, xftp,
+                                     api_port=CHAT_API_PORT + 1)
+                namesake.ready()
+                sender_attribution = verify_group_sender_attribution(alice, bob, namesake)
         check_disconnected(nodes)
         report = {
             "client": run(chat, "--version").splitlines()[0],
@@ -61,12 +74,15 @@ def conduct(directory, assets, group_check, restart_check):
             "internet_route": "absent_ipv4_and_ipv6",
             "direct_chat_code": "matched_and_verified_on_both_clients",
             "direct_messages_received": 2,
+            "direct_reported_pq_ratchet": direct_ratchet,
             "xftp_bytes_verified": size,
             "relay_files_without_fixture_plaintext": relay_files,
             "application_path": "SMP_and_XFTP_on_isolated_LAN",
         }
         if group is not None:
             report["group"] = group
+            report["separate_group"] = separate_group
+            report["group_sender_attribution"] = sender_attribution
         if restart_check:
             prior_code = alice.command("/code Bob")["connectionCode"]
             bob_stack.close()
@@ -106,6 +122,7 @@ def main():
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
     parser.add_argument("--two-site-check", action="store_true")
+    parser.add_argument("--egress-check", action="store_true")
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_netns_fd is None:
@@ -121,6 +138,8 @@ def main():
             command += ("--restart-check",)
         if args.two_site_check:
             command += ("--two-site-check",)
+        if args.egress_check:
+            command += ("--egress-check",)
         os.execvp("unshare", command)
     parent = os.readlink(f"/proc/self/fd/{args.parent_netns_fd}")
     require(parent.startswith("net:[") and parent != os.readlink("/proc/self/ns/net"),
@@ -132,6 +151,8 @@ def main():
         report = conduct(directory, assets, args.group_check, args.restart_check)
         if args.two_site_check:
             report["two_site_partition"] = verify_two_site_partition(directory, assets)
+        if args.egress_check:
+            report["approved_egress"] = verify_approved_egress(directory, assets)
         print(json.dumps(report, sort_keys=True))
 
 
