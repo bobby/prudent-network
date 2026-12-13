@@ -21,3 +21,13 @@ The directory holds private enrollment records, with JSON filenames selected
 for processing. Atomically written temporary files are ignored. Keep it
 separate from the served publications. The managed Linux publisher uses the
 same deployment identifier for reconciliation and publication.
+
+If the configured HTTPS catalogue is missing, malformed or cannot establish
+a live provider, reconcile the previously verified enrollment records against
+the protected status history. Read only authenticated denials bound to each
+record's issuer, URL, bucket and index. A clear or unavailable history entry
+emits no marker. Signal catalogue failure separately from per-bucket
+refresh failures, and publish any confirmed withdrawal before returning the
+degraded result. New enrollment still requires the configured live sources.
+The Site authority, history identity and stored signing pins must still open
+and validate before reconciliation can produce a withdrawal.

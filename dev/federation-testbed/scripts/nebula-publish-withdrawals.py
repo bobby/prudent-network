@@ -35,12 +35,13 @@ def reconcile(args):
                    "could not reconcile the enrollment records", timeout=45)
         failures = {"invalid_records", "unavailable_buckets", "invalid_references", "unavailable_refreshes"}
         counters = failures | {"records_checked", "withdrawn_subjects"}
-        report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | {"withdrawal_confirmed"})
-        if type(report["withdrawal_confirmed"]) is not bool or any(
+        flags = {"withdrawal_confirmed", "https_catalogue_unavailable"}
+        report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | flags)
+        if any(type(report[key]) is not bool for key in flags) or any(
             type(report[key]) is not int or not 0 <= report[key] < 2**32 for key in counters
         ):
             raise ApplyError("invalid reconciliation result")
-        return report, any(report[field] > 0 for field in failures)
+        return report, report["https_catalogue_unavailable"] or any(report[key] > 0 for key in failures)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         # A source failure does not invalidate markers already confirmed.
         return {"error": "reconciliation_failed"}, True
