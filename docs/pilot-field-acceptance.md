@@ -79,12 +79,208 @@ monotonic elapsed timer for measurements during clock-change exercises.
 | Authority and recovery | Exercise the single-root topology first, then the scoped two-root topology and refusal of an unapproved third authority. Rotate an issuer key, revoke a lost device, and have the second operator restore authority and relay state. Recheck the withdrawal and the current app key after recovery. |
 | Privacy and operability | Check logs, stored state and emitted destinations for unexpected content or identifiers. Use synthetic traffic to test whether issuers, relays, operators and unrelated enrolled devices can read conversations or change the verified correspondent. Inspect who can access restricted audit records. Have the second operator repeat deployment, rollback and restore using the pinned instructions. |
 
+## Record privacy and retention at each Site
+
+Before testing, have both Site operators approve the expected destinations,
+metadata fields, audit readers, and retention limits for the deployed
+configuration. Explain to participants which roles can observe the approved
+fields. Include the limits of endpoint confidentiality when a participant
+shares content or loses control of a device, and the local traffic metadata
+an operator can observe. [Joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
+
+Use the identifiers in the following inventory within their stated boundary.
+
+| Boundary | Permitted use and disclosure |
+| --- | --- |
+| Admission and audit | The Site's issuer and witness use the human-to-device binding for enrollment, renewal, and recovery. Authorized reviewers receive the minimum issuance or recovery evidence needed for their review. Disclose only the device and membership claims needed by the authorized admission verifier. Keep human names, contact keys, and communication records out of public transparency and routine authority diagnostics. |
+| Nebula and local routing | Operators use device certificates, addresses, and fingerprints for routing, authorization, and withdrawal. Treat these identifiers, along with visible sizes and timing, as correlatable. Keep the identity roster in restricted authority storage and use aggregate health counters for routine reporting. |
+| SimpleX SMP and XFTP | Participants verify correspondent codes on their endpoints. Relays handle queue and transfer state and can observe connection metadata. Keep application keys and contact mappings within the authorized endpoint workflow. Relay staff receive the service metadata needed to operate the selected configuration. |
+| Clients and backups | Participants control their conversation history. Inspect which backup destinations and readers the configured client permits, including platform-managed backups. Verify that ordinary issuer, network, and relay operator accounts cannot browse client histories through the approved backup configuration. |
+| Local incident diagnostics | If enabled, restrict access to the authorized incident role. Record the reason, field allowlist, storage location, byte and age limits, and deletion mechanism before enabling them. Central collection of member communications, contact graphs, and per-member communication histories stays disabled. |
+
+### Map privacy requirements to evidence
+
+Record a restricted result for every row at each Site. Run the positive
+control and its corresponding negative case with the same deployed
+configuration. Mark a result missing when the control or observation is
+absent. Use the approved observation windows for bounded tests.
+
+| Threat and required control | Reproducible lab evidence | Evidence to record at each Site |
+| --- | --- | --- |
+| An infrastructure role reads or changes private content. Endpoints encrypt and verify the content. | The LAN and routed drills inspect relay logs, configuration, state, and queued files for synthetic plaintext markers. The two-Site drill exercises recipient rejection of a storage fault while healthy file transfers still pass. | Deliver known text and files to the intended endpoints. Check the exact deployed relay stores and logs for the synthetic markers, record what metadata each operator role can access, and verify recipient-side attachment integrity using a disposable fixture. |
+| A different app key inherits the trust of an enrolled correspondent. Participants bind the current app key to witnessed enrollment. | The local probe rejects a different contact's verification code. The routed drill verifies an enrolled endpoint behind a router and a replacement device whose same-named profile requires fresh verification. | Run the witnessed verification above for both correspondents, including the client behind a separate router. Repeat with a fresh app key and record that the participant must verify it independently. |
+| An enrolled outsider or removed group member reads or sends new group content. Group authorization is enforced in the app. | An uninvited contact receives direct and permitted group traffic while the other group stays isolated. The routed drill checks removal while online and during a link outage, followed by restart and continued access for retained members. | Keep the removed test device online with working direct chat. Check that it cannot send to or receive fresh group traffic while the retained control still exchanges messages. Repeat after reconnect and restart. |
+| A client or relay exports data outside approved destinations. Network policy restricts egress and routine telemetry stays aggregate. | The isolated egress guard counts synthetic IPv4 and IPv6 controls and observes actual delivery, relay interruption, and recovery. | Verify DNS, push, and alternate-interface behavior on the actual device roster, including during loss of a relay. Inspect both the emitted fields and their destinations. |
+| An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | These checks depend on the deployed roles, stores, and backup settings. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
+
+[Local, restart, egress, and two-Site drills](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
+· [Routed Nebula drill](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
+· [Hosted lab run](https://github.com/bobby/prudent-network/actions/runs/49099135895/job/151032980283)
+
+For each store, record its purpose, approved readers, maximum retention, and
+observed deletion. For each test, record the deployed settings, inspection
+time, outcome, and restricted evidence reference. Keep any authorized local
+captures under the same access and deletion limits. The shared result carries
+synthetic labels, field categories, outcomes, and opaque evidence references.
+
+## Check foreground delivery coverage
+
+The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)
+compares operator-recorded text and file results against the approved route
+plan. Before the drill, save the plan and retain its exact SHA-256 separately
+with the operators' approval. Keep the plan and observations in restricted
+storage. Use the same plan for all results from that run.
+
+The plan is a JSON object with these four fields.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `endpoints` | Objects such as `{"id":"a-ios-01","behind_router":false}`. Use `a` or `b` for Site, `ios`, `android` or `linux` for platform, and two digits for the synthetic endpoint number. |
+| `deadlines_ms` | Positive integer `text` and `file` deadlines for each delivery mode. For `outage-isolated`, provide the minimum `observation` window. Use milliseconds. |
+| `routes` | Objects such as `{"mode":"nebula-online","sender":"a-ios-01","receiver":"b-ios-01"}`. Include every device as a sender and receiver in each delivery mode. Include both directions across Sites in `outage-isolated`. |
+
+Use `nebula-online` for online Nebula, `plain-lan` for the same-Site LAN
+control, and `outage-restarted` for same-Site delivery after both uplinks and
+cellular fallback are disconnected and the client and relay have restarted.
+Include an online Nebula route to and from the other Site for each endpoint
+marked as behind a router. Use `outage-isolated` for expected cross-Site
+non-delivery during complete isolation. Use the planned window to observe both
+the sender and receiver before restoring connectivity or enabling an alternate
+path. Record the alternate path and recovery separately.
+
+Save observations in a JSON object with `version: 1`, the approved digest in
+`plan_sha256`, and an `observations` array. Each observation includes the exact
+planned `mode`, `sender`, and `receiver`, plus the following fields.
+
+- For a completed observation use `"outcome":"observed"`, an opaque
+  `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
+  elapsed `text_ms` and `file_ms`. Record `sent_sha256` and `received_sha256` as
+  lowercase SHA-256 hex strings of the synthetic file.
+- For `outage-isolated`, a completed observation uses `"outcome":"observed"`
+  and a restricted `evidence` reference. Record the monotonic `observation_ms`,
+  both sender states as `text_sender_state` and `file_sender_state` using
+  `pending`, `failed`, or `delivered`, and both receiver observations as
+  booleans `text_received` and `file_received`. A pass requires the full
+  approved window, no received content, and both sender states pending or
+  failed.
+- For an observed failure use `"outcome":"failed"` and the evidence reference.
+  For a missing observation use `"outcome":"missing"` and an evidence reference
+  or `null`. Omitted planned routes also count as missing.
+
+```sh
+python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+  --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+  --results "$private_observations" > delivery-summary.json
+```
+
+The command returns 0 when every planned delivery and isolation observation
+passes, 1 for incomplete or failing results, and 2 for invalid input. The
+summary reports delivery counts and maximum times for complete delivery modes.
+It counts isolation outcomes separately, including unexpected delivery and
+short observation windows. Shared output contains aggregate results. Continue
+recording correspondent verification, effective withdrawal, authority recovery,
+privacy, and operator sign-off using the field cases above.
+
+## Check effective Nebula withdrawal
+
+Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
+with the two Site operators. Use restricted evidence storage for the plan,
+results, certificate and receiver mappings, signed publication and receipts.
+The evidence checker verifies the exact signed publication under the approved
+publisher and deployment. Keep the separate
+[receiver acknowledgement check](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
+with the observations for each traffic run and recovery case.
+
+Use the publisher pin provisioned for the deployment when computing the
+binding recorded in the plan.
+
+```sh
+python3 - "$deployment_id" "$publisher_pin" <<'PYTHON'
+import hashlib
+from pathlib import Path
+import sys
+
+deployment = bytes.fromhex(sys.argv[1])
+pin = Path(sys.argv[2]).read_bytes()
+print(hashlib.sha256(deployment + pin).hexdigest())
+PYTHON
+```
+
+The withdrawal plan contains the following fields.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id` and the approved array of `cases`. Include `ordinary` for every receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
+| `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
+| `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
+| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
+| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
+
+Record one result for every receiver, case and credential in the plan. Use
+a JSON object with `version: 1`, `plan_sha256`, the publication's
+`withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
+and an `observations` array. Each row has
+`receiver`, `case`, `credential`, `outcome`, and an opaque `evidence`
+reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
+A missing probe may be omitted or recorded with `"outcome":"missing"` and
+either an evidence reference or `null`.
+
+For `"outcome":"observed"`, include these additional fields.
+
+- Record `baseline_allowed` from the pre-withdrawal traffic check with that
+  certificate and `control_delivered` from the unaffected client's traffic
+  after denial. For live cases also observe the connection carrying traffic
+  before withdrawal. Record `credential_valid_for_ms`, a conservative
+  lower bound in milliseconds from the case's elapsed-time origin to the
+  earliest the tested certificate could expire at the receiver. Use the
+  certificate's expiry, the receiver's time at that origin, and the
+  approved clock uncertainty. Record zero if the certificate may already
+  have expired. Keep the underlying clock and certificate evidence in the
+  restricted record. The bound must extend beyond the end of the watch.
+- Record `applied_generation` and monotonic `apply_ms` at the receiver's
+  acknowledgement or confirmed recovery of the already acknowledged
+  generation. The acknowledgement must be recorded by the end of the watch.
+  Record `fresh_denial_ms` at the first observed sustained
+  rejection of fresh access. For `ordinary`, `delayed-apply` and
+  `failed-apply`, also record `established_denial_ms` for the connection
+  that was already carrying traffic.
+- Use the issuer decision as the elapsed-time origin for `ordinary`, restored
+  publisher reachability for `delayed-apply`, the retry for `failed-apply`,
+  and startup of the recovered receiver for `restart` and `older-restore`.
+  Keep the complete decision-to-denial timeline in restricted evidence. Test
+  fresh access against the running receiver after startup.
+- Record `watch_started_ms` from the same elapsed-time origin. Start the
+  watch after all required denial outcomes and record its measured duration
+  as `sustained_ms`. Exercise both the denied path and retained control
+  throughout that window.
+
+```sh
+python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
+  --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+  --results "$private_withdrawal_observations" \
+  --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
+  --prudent-meshd "$prudent_meshd" > withdrawal-summary.json
+```
+
+The checker returns 0 when the verified publication covers every approved
+fingerprint and all observations pass. It returns 1 for failed or incomplete
+coverage, including withdrawals with missing issuance records, and 2 for
+invalid records or a mismatched publication. Its summary contains counts
+and the maximum observed application and denial times for complete passing
+cases. Receiver and credential labels, fingerprints, raw receipts and
+evidence references stay in restricted storage. The reviewer still checks
+field captures, receiver receipts, group removal and outage limits.
+
+## Return to baseline and sign off
+
 Return each site to its approved baseline after testing. Verify the retained
 device can still communicate, the withdrawn device remains denied, and the
 restored relay configuration uses only the approved destinations. Record any
 exceptions and rehearse incident escalation with the Site operators.
 
-Use a separate result record for the synthetic ATAK/HaLow hardware comparison.
+Use the separate [ATAK/HaLow hardware comparison record](halow-field-comparison.md).
 Missing receiver observations fail the affected criterion. Record failed or
 missing cases against [the field acceptance issue](https://github.com/bobby/prudent-network/issues/78)
 with a restricted evidence reference. Obtain independent review and retest under
