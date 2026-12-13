@@ -174,6 +174,22 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        let replacement = &simplex["replacement_after_withdrawal"];
+        assert_eq!(replacement["same_display_name_separate_contact"], true);
+        assert_eq!(replacement["prior_verification_inherited"], false);
+        assert_eq!(replacement["prior_contact_code"], "rejected");
+        assert_eq!(
+            replacement["replacement_contact_code"],
+            "verified_on_both_endpoints"
+        );
+        assert_eq!(
+            replacement["replacement_direct_delivery"],
+            "delivered_both_directions"
+        );
+        assert_eq!(
+            replacement["old_contact_delivery_to_replacement"],
+            "not_observed_for_8_seconds"
+        );
         assert_eq!(simplex["previously_verified_contact"], true);
         for case in ["group_removal_online", "group_removal_during_routed_outage"] {
             let group = &simplex[case];

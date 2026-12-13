@@ -468,9 +468,14 @@ link is down when the owner removes it and the remaining participants
 exchange group messages. After healing, the device receives the removal
 notice and confirms the new group content is absent over the observation
 window. Its group send is rejected and its direct conversation still works.
-This is an isolated Linux rehearsal. The physical two-site and mobile cases
-remain part of the field acceptance.
 
+After network withdrawal and CA retirement, a fresh app profile on a retained
+Linux endpoint uses the withdrawn profile's display name. The recipient sees
+a distinct, unverified contact. The old verification code is rejected for
+the new profile, and direct delivery works after a fresh comparison.
+A message addressed to the old contact stays out of the replacement
+conversation during the eight-second observation. The field trial still
+covers witnessed identity, device enrollment and the mobile app experience.
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'
