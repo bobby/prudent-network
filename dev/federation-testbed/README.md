@@ -402,6 +402,15 @@ samples. This checks on-disk exposure in the selected configuration. It
 leaves in-memory behavior, network metadata and field retention to the
 independent review and field trial.
 
+Use `--restart-check` to stop both local relays and one client. The
+probe restarts from the same relay configuration and client database, checks
+that the listeners actually stopped and that the relay identities and
+correspondent code stay the same, then exchanges fresh text and verifies a
+fresh file transfer. The namespace never has an internet route. The hosted
+Consumer evidence job runs the restart and group checks together. This
+exercise covers orderly local process restarts. The two-site drill also
+needs powered physical links and recovery from unexpected interruption.
+
 ### SimpleX over Nebula with signed withdrawal
 
 Use the same staged SimpleX assets and virtual environment for the live
