@@ -30,6 +30,14 @@ can resolve and reach local services with public discovery unavailable. Confirm
 the initial retained device can send and receive before beginning removal or
 failure drills.
 
+Use `--egress-check` in the
+[SimpleX lab](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
+as a rehearsal for watching TCP and UDP destinations when local relays fail.
+At each Site, verify the allowed destinations on the actual clients and relays
+during ordinary use, loss of the configured relays, and recovery. Check DNS,
+OS notification services and alternate interfaces on mobile devices. Keep
+destination evidence restricted and retain aggregate counts for reporting.
+
 ## Verify the correspondent at the device
 
 1. Have an enrollment witness identify the member and confirm possession of the
