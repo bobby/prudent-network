@@ -67,13 +67,14 @@ that exact Nebula public key for the approved deployment. The current
 authorization command below is a desktop/server CLI. The pinned Mobile
 Nebula flow only supplies the Nebula key and certificate exchange. Before
 counting a phone as enrolled, demonstrate a same-device Prudent signer that
-keeps the member keys on that phone. Only the public enrollment evidence
-and signed authorization go to the issuer. Keep a phone with an unproven
+keeps the member keys on that phone. Send the signed enrollment evidence and host authorization to the issuer
+through the approved private channel. Keep a phone with an unproven
 signer in the plain-LAN control and mark its Nebula enrollment incomplete.
 A router's own enrollment covers its network path. Every endpoint behind it
 still needs its own witnessed identity and correspondent verification.
 [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
 · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+· [Mobile signer delivery #263](https://github.com/bobby/prudent-network/issues/263)
 
 On each phone platform, record the installed app and embedded Nebula
 versions, witness and sign one synthetic enrollment, and verify the
