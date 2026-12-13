@@ -194,7 +194,7 @@ def observation(row, limit, generation):
 
 def summarize(args):
     plan, results = approved_inputs(
-        args.plan, args.results, args.approved_plan_sha256,
+        args.plan, args.results, args.approved_plan_sha256, args.approval_sha256,
         {"withdrawal_generation", "withdrawal_snapshot_sha256"},
         max_results_bytes=MAX_RESULTS_BYTES,
     )
@@ -274,6 +274,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--approved-plan-sha256", required=True)
+    parser.add_argument("--approval-sha256", required=True)
     parser.add_argument("--results", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--publisher", type=Path, required=True)

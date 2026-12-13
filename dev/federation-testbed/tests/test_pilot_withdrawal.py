@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-pilot-withdrawal.py"
+APPROVAL_DIGEST = "b1" * 32
 LIVE = ("ordinary", "delayed-apply", "failed-apply")
 CASES = LIVE + ("restart", "older-restore")
 
@@ -102,7 +103,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         }
 
     def invoke(self, *, plan_digest=None, publication=True, result_fields=None,
-               receipts=True, receipt_changes=None):
+               receipts=True, receipt_changes=None, approved_run=APPROVAL_DIGEST):
         if receipts:
             for row in self.plan["receivers"]:
                 for case in row["cases"]:
@@ -119,7 +120,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.plan_file.write_bytes(raw)
         digest = hashlib.sha256(raw).hexdigest()
         results = {
-            "version": 1, "plan_sha256": digest, "withdrawal_generation": 3,
+            "version": 1, "plan_sha256": digest, "approval_sha256": APPROVAL_DIGEST, "withdrawal_generation": 3,
             "withdrawal_snapshot_sha256": hashlib.sha256(self.snapshot.read_bytes()).hexdigest(),
             "observations": self.observations,
         }
@@ -129,6 +130,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         command = [
             sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
             "--approved-plan-sha256", plan_digest or digest, "--results", str(self.results_file),
+            "--approval-sha256", approved_run,
         ]
         if receipts:
             command.extend(("--receipt-directory", str(self.receipt_dir)))
@@ -152,10 +154,16 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["cases"]["ordinary"]["receipts"]["acknowledged"], 2)
         self.assertEqual(report["cases"]["restart"]["receipts"]["acknowledged"], 1)
         for private in ("a-r01", "b-r01", "cred-02", "ev-0608", str(self.plan_file), *self.fingerprints,
-                        self.plan["deployment"], self.plan["publisher_deployment_sha256"],
+                        self.plan["deployment"], self.plan["publisher_deployment_sha256"], APPROVAL_DIGEST,
                         *self.plan["receipt_collections"].values(), str(self.receipt_dir),
                         self.receipt("ordinary", "a-r01")["inventory_sha256"]):
             self.assertNotIn(private, process.stdout + process.stderr)
+
+    def test_withdrawal_from_an_older_run_fails_with_the_same_plan_and_receipts(self):
+        process, report = self.invoke(approved_run="b2" * 32)
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("jointly approved pilot run", process.stderr)
+        self.assertIsNone(report)
 
     def test_ipv4_observations_cannot_satisfy_an_approved_ipv6_path(self):
         self.plan["receivers"][0]["paths"].extend(("ipv6-tcp", "ipv6-udp"))

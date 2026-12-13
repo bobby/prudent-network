@@ -188,8 +188,8 @@ def delivery_result(row, deadlines):
     return "pass", (row["text_ms"], row["file_ms"])
 
 
-def summarize(approved, observed, approved_digest):
-    plan, results = approved_inputs(approved, observed, approved_digest)
+def summarize(approved, observed, approved_digest, approval_digest):
+    plan, results = approved_inputs(approved, observed, approved_digest, approval_digest)
     roster, deadlines, routes = plan_from(plan)
     outcomes = {}
     for row in bounded_list(results["observations"], MAX_ROUTES, "observed route"):
@@ -238,17 +238,19 @@ def main(argv=None):
                       help="write a draft from a roster and delivery limits")
     mode.add_argument("--plan", type=Path, help="check observations against this approved plan")
     parser.add_argument("--approved-plan-sha256")
+    parser.add_argument("--approval-sha256")
     parser.add_argument("--results", type=Path)
     args = parser.parse_args(argv)
-    if args.draft_plan_from is not None and (args.approved_plan_sha256 is not None or args.results is not None):
+    evidence_options = (args.approved_plan_sha256, args.approval_sha256, args.results)
+    if args.draft_plan_from is not None and any(option is not None for option in evidence_options):
         parser.error("--draft-plan-from uses only the draft input")
-    if args.plan is not None and (args.approved_plan_sha256 is None or args.results is None):
-        parser.error("--plan requires --approved-plan-sha256 and --results")
+    if args.plan is not None and any(option is None for option in evidence_options):
+        parser.error("--plan requires --approved-plan-sha256, --approval-sha256 and --results")
     try:
         if args.draft_plan_from is not None:
             print(json.dumps(draft_plan(args.draft_plan_from), indent=2, sort_keys=True))
             return 0
-        report = summarize(args.plan, args.results, args.approved_plan_sha256)
+        report = summarize(args.plan, args.results, args.approved_plan_sha256, args.approval_sha256)
     except InputError as error:
         print(f"invalid pilot delivery record: {error}", file=sys.stderr)
         return 2

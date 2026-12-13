@@ -24,11 +24,15 @@ inventory and configuration in restricted operator storage. Use labels such as
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
 and the [withdrawal plan](#check-effective-nebula-withdrawal) in restricted
-storage. Compute a single approval digest for the three exact files.
+storage. Generate a fresh run identifier for each drill, including reruns with
+identical files. Keep it with the restricted approval record and compute a
+single approval digest for that run and the three exact files.
 
 ```sh
+pilot_run_id=$(openssl rand -hex 32)
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
-  --candidate-record "$private_candidate_record" --delivery-plan "$private_delivery_plan" \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" \
   --withdrawal-plan "$private_withdrawal_plan"
 ```
 
@@ -40,15 +44,16 @@ with the exact files the Sites intend to use.
 
 ```sh
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify \
-  --candidate-record "$private_candidate_record" --delivery-plan "$private_delivery_plan" \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" \
   --withdrawal-plan "$private_withdrawal_plan" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
 ```
 
-A successful verification supplies the delivery and withdrawal plan digests
-for the two evidence checkers. Keep the output with the restricted approval
-record. If any candidate details, roster, route or limit changes, have both
-operators review and approve the updated files before collecting evidence.
+A successful verification supplies the approval digest and both plan digests
+for the evidence checkers. Keep the output with the restricted approval record.
+If any candidate details, roster, route or limit changes, have both operators
+review and approve the updated files before collecting evidence for the new run.
 
 First validate the existing [federation testbed](../dev/federation-testbed/README.md)
 on the pinned candidate. On each physical device, provision only the pilot
@@ -195,9 +200,10 @@ non-delivery during complete isolation. Use the planned window to observe both
 the sender and receiver before restoring connectivity or enabling an alternate
 path. Record the alternate path and recovery separately.
 
-Save observations in a JSON object with `version: 1`, the approved digest in
-`plan_sha256`, and an `observations` array. Each observation includes the exact
-planned `mode`, `sender`, and `receiver`, plus the following fields.
+Save observations in a JSON object with `version: 1`, the verified digests in
+`plan_sha256` and `approval_sha256`, and an `observations` array. Each
+observation includes the exact planned `mode`, `sender`, and `receiver`,
+plus the following fields.
 
 - For a completed observation use `"outcome":"observed"`, an opaque
   `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
@@ -217,6 +223,7 @@ planned `mode`, `sender`, and `receiver`, plus the following fields.
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
   --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+  --approval-sha256 "$approved_run_digest" \
   --results "$private_observations" > delivery-summary.json
 ```
 
@@ -269,7 +276,8 @@ Use literal overlay addresses for the probes so each records the intended
 address family. Record the observed transport and family in restricted
 evidence. Repeat the baseline and retained-device control on that same path.
 Use
-a JSON object with `version: 1`, `plan_sha256`, the publication's
+a JSON object with `version: 1`, the verified `plan_sha256` and
+`approval_sha256`, the publication's
 `withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
 and an `observations` array. Each row has
 `receiver`, `case`, `credential`, `path`, `outcome`, and an opaque `evidence`
@@ -332,6 +340,7 @@ restricted evidence for review.
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
   --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+  --approval-sha256 "$approved_run_digest" \
   --results "$private_withdrawal_observations" \
   --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
   --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" > withdrawal-summary.json

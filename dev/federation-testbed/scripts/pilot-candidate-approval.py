@@ -11,7 +11,9 @@ from pilot_evidence import SHA256, InputError, read_bounded, text_pattern
 
 
 def candidate_binding(args):
-    binding = {"version": 1, "purpose": "two-site-pilot-candidate-approval"}
+    if not text_pattern(args.run_id, SHA256) or args.run_id == "0" * 64:
+        raise InputError("invalid pilot run identifier")
+    binding = {"version": 1, "purpose": "two-site-pilot-candidate-approval", "run_id": args.run_id}
     for name, path in (
         ("candidate_record", args.candidate_record),
         ("delivery_plan", args.delivery_plan),
@@ -33,13 +35,14 @@ def verify_site_digests(args, binding):
     if approvals[0] != approvals[1]:
         raise InputError("the two recorded Site approvals differ")
     if approvals[0] != binding["approval_sha256"]:
-        raise InputError("candidate record or plan differs from the jointly approved version")
+        raise InputError("run, candidate record or plan differs from the jointly approved version")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     files = argparse.ArgumentParser(add_help=False)
+    files.add_argument("--run-id", required=True)
     files.add_argument("--candidate-record", type=Path, required=True)
     files.add_argument("--delivery-plan", type=Path, required=True)
     files.add_argument("--withdrawal-plan", type=Path, required=True)

@@ -16,6 +16,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="private-candidate-approval-")
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
+        self.run_id = "52" * 32
         self.files = {
             "candidate-record": self.directory / "candidate-private.txt",
             "delivery-plan": self.directory / "delivery-plan.json",
@@ -28,7 +29,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def invoke(self, command, *options):
         files = [argument for name, path in self.files.items() for argument in (f"--{name}", str(path))]
         return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), command, *files, *options],
+            [sys.executable, "-B", str(SCRIPT), command, "--run-id", self.run_id, *files, *options],
             check=False, capture_output=True, text=True, timeout=10,
         )
 
@@ -42,7 +43,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
 
     def test_matching_approvals_release_exact_private_plan_digests(self):
         prepared = self.prepare()
-        expected = {"purpose": "two-site-pilot-candidate-approval", "version": 1}
+        expected = {"purpose": "two-site-pilot-candidate-approval", "version": 1, "run_id": self.run_id}
         for role, path in self.files.items():
             expected[f"{role.replace('-', '_')}_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         canonical = json.dumps(expected, separators=(",", ":"), sort_keys=True).encode("ascii")
@@ -80,6 +81,25 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(self.invoke("verify", "--site-a-approved-sha256", approval).returncode, 2)
         result = self.verify(approval, approval.upper())
         self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+
+    def test_unchanged_files_need_a_new_approval_for_a_new_run(self):
+        first = self.prepare()
+        self.run_id = "53" * 32
+        second = self.prepare()
+        self.assertEqual(first["delivery_plan_sha256"], second["delivery_plan_sha256"])
+        self.assertEqual(first["withdrawal_plan_sha256"], second["withdrawal_plan_sha256"])
+        self.assertNotEqual(first["approval_sha256"], second["approval_sha256"])
+        old = self.verify(first["approval_sha256"], first["approval_sha256"])
+        self.assertEqual(old.returncode, 2, old.stderr)
+        self.assertEqual(old.stdout, "")
+        new = self.verify(second["approval_sha256"], second["approval_sha256"])
+        self.assertEqual(new.returncode, 0, new.stderr)
+
+    def test_zero_run_id_is_invalid(self):
+        self.run_id = "00" * 32
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_empty_and_oversized_artifacts_fail_without_output(self):
