@@ -46,9 +46,13 @@ The consumer evidence workflow also runs the stock Nebula enrollment and
 withdrawal commands against a synthetic HTTPS authority on loopback. The
 test requires both the signed checkpoint and current signed status for new
 enrollment. It checks that a source outage prevents issuance even with
-retained positive status, and that a previously authenticated withdrawal
-still publishes during a status outage. Two isolated Linux receivers then
-apply those signed publications. Each receiver first accepts traffic from
+retained positive status. During withdrawal, a valid configured sibling
+bucket returns HTTP 503 while the affected bucket serves a fresh signed
+revocation. Reconciliation reports the failed refresh and emits the
+withdrawal marker. When the sibling recovers, the failure counts clear
+and the withdrawal remains in force. A previously authenticated withdrawal
+still publishes during a full status outage. Two isolated Linux receivers
+then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
 publication stops the old key's traffic while the replacement stays
