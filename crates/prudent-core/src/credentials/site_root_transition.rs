@@ -126,6 +126,11 @@ impl SiteRootTransition {
         hash.update(payload);
         Ok(hash.finalize().into())
     }
+
+    /// Canonical payload shared by predecessor and recovery signers and verifiers.
+    pub fn approval_payload(event_id: &[u8; 32]) -> Vec<u8> {
+        CBOR::from(ByteString::from(event_id.as_slice())).to_cbor_data()
+    }
 }
 
 fn wrong(field: &'static str, reason: &'static str) -> CredentialError {
