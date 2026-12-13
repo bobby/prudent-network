@@ -16,7 +16,7 @@ def main():
     root = Path(__file__).resolve().parent.parent
     command = [args.cddl_bin] if args.cddl_bin else ["bundle", "exec", "cddl"]
     corpus = root / "spec/vectors/status-history"
-    for folder, expected, count in [("positive", True, 3), ("negative", False, 6)]:
+    for folder, expected, count in [("positive", True, 4), ("negative", False, 6)]:
         cases = sorted((corpus / folder).glob("*.cbor"))
         if len(cases) != count:
             raise SystemExit(f"Unexpected {folder} corpus size: {len(cases)}")
@@ -27,7 +27,7 @@ def main():
                 check=False, timeout=60)
             if result.returncode not in (0, 1) or (result.returncode == 0) != expected:
                 raise SystemExit(f"Unexpected local CDDL result: {fixture.name}\n{result.stdout[-2000:]}\n{result.stderr[-2000:]}")
-    print("Local status history CDDL: 3 actual-store shapes accepted; 6 invalid shapes rejected")
+    print("Local status history CDDL: 4 actual-store shapes accepted; 6 invalid shapes rejected")
 
 
 if __name__ == "__main__":

@@ -545,6 +545,26 @@ pub fn open_status_history(
     )
 }
 
+/// Fingerprint the exact authenticated status state with the configured issuer pins.
+#[cfg(feature = "admission-trust")]
+pub fn status_history_fingerprint(
+    cfg: &super::DaemonConfig,
+    time: &DecisionTime,
+) -> Result<[u8; 32], DaemonError> {
+    let config = cfg
+        .status_history
+        .as_ref()
+        .ok_or(super::config::ConfigError::MissingStatusHistory)?;
+    let authority = load_site_authority(cfg, time)?;
+    let history = open_status_history(&authority.root, Some(config))?;
+    history
+        .durable_fingerprint()
+        .map_err(|source| DaemonError::StatusHistory {
+            path: config.path.clone(),
+            source: Box::new(source),
+        })
+}
+
 /// Build and validate one status provider for admission and session polling.
 #[cfg(feature = "admission-trust")]
 fn build_admission(

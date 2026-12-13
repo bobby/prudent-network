@@ -1,5 +1,6 @@
 ; ADR-0102: protected node-local state, not an inter-node protocol.
-status_history_artifact = status_history_metadata / status_history_observation / status_history_key
+status_history_artifact = status_history_metadata / status_history_observation /
+    status_history_key / status_history_go_snapshot
 status_history_key = [tstr .size (1..256), tstr .size (0..512), uint .size 4]
 status_history_metadata = {
   "v": 1,
@@ -17,8 +18,9 @@ status_history_observation = {
   "envelope": bstr .size (0..98304)
 }
 
-; Go's local snapshot holds the same canonical record bodies as Rust's SQL
+; The local snapshot holds the same canonical record bodies as the SQL
 ; rows. Entries are sorted by the encoded identity bytes, with no duplicates.
+; The independently retained fingerprint is SHA-256 of this snapshot.
 status_history_go_snapshot = [
     bstr .cbor status_history_metadata,
     [*1024 [

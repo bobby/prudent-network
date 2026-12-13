@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,6 +23,10 @@ func readStatusFixture(t *testing.T, dir, name string) []byte {
 	}
 	return wire
 }
+
+var regenerateStatusHistorySnapshot = flag.Bool(
+	"regenerate-status-history-snapshot", false, "write the canonical status history recovery snapshot",
+)
 
 func TestStatusHistoryRustRecords(t *testing.T) {
 	const dir = "status-history"
@@ -47,6 +52,20 @@ func TestStatusHistoryRustRecords(t *testing.T) {
 	if got, err := decodeStatusHistoryRecord(record); err != nil || got.key != keys.Ed25519 ||
 		got.observedAt != meta.timeFloor || !bytes.Equal(got.envelope, envelope) {
 		t.Fatalf("observation = %v", err)
+	}
+	snapshot := statusHistorySnapshot{meta: meta, rows: []statusHistoryRow{{identity, record}}}
+	wire, err := snapshot.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *regenerateStatusHistorySnapshot {
+		path := filepath.Join("../../../spec/vectors", dir, "positive/snapshot.cbor")
+		if err := os.WriteFile(path, wire, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(wire, readStatusFixture(t, dir, "positive/snapshot")) {
+		t.Fatal("status history snapshot differs from the locked recovery witness")
 	}
 	for _, name := range []string{"count-width", "id-length", "unknown", "version"} {
 		if _, err := decodeStatusHistoryMetadata(readStatusFixture(t, dir, "negative/metadata-"+name)); err == nil {
