@@ -535,7 +535,6 @@ def start_simplex(stack, directory, router, nodes, assets):
     application = directory / "simplex"
     application.mkdir(mode=0o700)
     simplex_lab.check_disconnected([router, *nodes.values()])
-    egress_baseline = install_routed_egress_guard(nodes)
     route = json.loads(run(*namespace(nodes[ROUTED_MEMBER], "ip", "-j", "route", "get", "192.0.2.1")))
     require(route[0].get("gateway") == ROUTER_LAN_ADDRESS
             and route[0].get("prefsrc") == ROUTED_ADDRESS,
@@ -567,6 +566,9 @@ table inet prudent_lab {{
             )
             require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
                     "SimpleX relay TCP port reachable through the underlay")
+    # Exercise the relay's ingress filter before the client guard can
+    # intercept those probes. The guard starts before any app client.
+    egress_baseline = install_routed_egress_guard(nodes)
     alice_stack = stack.enter_context(ExitStack())
     alice = simplex_lab.open_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp)
     bob_stack = stack.enter_context(ExitStack())
