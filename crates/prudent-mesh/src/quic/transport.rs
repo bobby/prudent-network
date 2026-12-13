@@ -124,7 +124,7 @@ pub struct PeerConnection {
     selection: ConnectionSelectionId,
     retired: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "admission-trust")]
-    admission_validity: Option<prudent_admission::verifier::AdmissionValidity>,
+    admission_validity: Option<std::sync::Arc<prudent_admission::verifier::AdmissionValidity>>,
 }
 
 impl PeerConnection {
@@ -178,7 +178,7 @@ impl PeerConnection {
         mut self,
         validity: prudent_admission::verifier::AdmissionValidity,
     ) -> Self {
-        self.admission_validity = Some(validity);
+        self.admission_validity = Some(std::sync::Arc::new(validity));
         self
     }
 
