@@ -156,6 +156,31 @@ class PilotDeliveryTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_worksheet_lists_every_route_as_missing_under_the_approved_run(self):
+        completed, _ = self.invoke()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        digest = hashlib.sha256(self.plan_file.read_bytes()).hexdigest()
+        command = [
+            sys.executable, "-B", str(SCRIPT), "--plan", str(self.plan_file),
+            "--approved-plan-sha256", digest, "--approval-sha256", APPROVAL_DIGEST, "--worksheet",
+        ]
+        result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sheet = json.loads(result.stdout)
+        self.assertEqual(sheet["plan_sha256"], digest)
+        self.assertEqual(sheet["approval_sha256"], APPROVAL_DIGEST)
+        self.assertCountEqual(sheet["observations"], [
+            route | {"outcome": "missing", "evidence": None} for route in self.plan["routes"]
+        ])
+        recorded, report = self.invoke(results_override=result.stdout)
+        self.assertEqual(recorded.returncode, 1, recorded.stderr)
+        self.assertFalse(report["delivery_checks_pass"])
+        self.assertFalse(report["isolation_checks_pass"])
+        self.plan_file.write_bytes(self.plan_file.read_bytes() + b"\n")
+        rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=10)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertEqual(rejected.stdout, "")
+
     def test_complete_results_are_aggregated_and_redacted(self):
         process, result = self.invoke()
         self.assertEqual(process.returncode, 0, process.stderr)
