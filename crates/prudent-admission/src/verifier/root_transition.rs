@@ -7,15 +7,20 @@ use prudent_core::{
         cose_context::CoseContextError,
         CoseContext, CosePurpose,
     },
-    credentials::{CredentialError, DidUri, SiteRootTransition, SiteRootTransitionKind},
+    credentials::{
+        CredentialError, DidUri, SiteRootProofBundleError, SiteRootTransition,
+        SiteRootTransitionKind,
+    },
     identity::KeySetBytes,
-    transparency::{BundleError, LoggedEnvelope44},
+    transparency::BundleError,
 };
 use sha2::{Digest, Sha256};
 
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 
-pub const MAX_RECOVERY_APPROVERS: usize = 16;
+pub use prudent_core::credentials::{
+    SiteRootRecoveryApproval, SiteRootTransitionProofs, MAX_RECOVERY_APPROVERS,
+};
 
 #[derive(Clone)]
 pub struct SiteRootRecoveryPolicy {
@@ -77,22 +82,12 @@ pub struct SiteRootTransitionState {
     pub log: LogId,
 }
 
-pub struct SiteRootRecoveryApproval {
-    pub approver_index: u8,
-    pub envelope: HybridEnvelope44,
-}
-
-/// The successor signs the canonical claim. The other roles sign its event ID.
-pub struct SiteRootTransitionProofs {
-    pub successor: LoggedEnvelope44,
-    pub predecessor: Option<HybridEnvelope44>,
-    pub recovery: Vec<SiteRootRecoveryApproval>,
-}
-
 #[derive(thiserror::Error, Debug)]
 pub enum SiteRootTransitionError {
     #[error(transparent)]
     Claim(#[from] CredentialError),
+    #[error(transparent)]
+    ProofBundle(#[from] SiteRootProofBundleError),
     #[error(transparent)]
     Envelope(#[from] EnvelopeError),
     #[error(transparent)]

@@ -141,6 +141,64 @@ fn fixture_observed_at(kind: SiteRootTransitionKind, observed_at: u64) -> Fixtur
 }
 
 #[test]
+fn delivered_bundles_preserve_the_verified_proofs() {
+    let cases: [(SiteRootTransitionKind, &[u8]); 2] = [
+        (
+            SiteRootTransitionKind::Scheduled,
+            include_bytes!("../../../spec/vectors/site-root-transition/proofs/scheduled.cbor"),
+        ),
+        (
+            SiteRootTransitionKind::Recovery,
+            include_bytes!("../../../spec/vectors/site-root-transition/proofs/recovery.cbor"),
+        ),
+    ];
+    for (kind, wire) in cases {
+        let fixture = fixture(kind);
+        assert_eq!(fixture.proofs.encode().unwrap(), wire);
+        let decoded = SiteRootTransitionProofs::decode(wire).unwrap();
+        assert_eq!(decoded.encode().unwrap(), wire);
+        let verified = verify_site_root_transition(
+            &fixture.state,
+            &decoded,
+            &fixture.cache,
+            fixture.clock.decision(),
+        )
+        .unwrap();
+        assert_eq!(verified.claim().kind, kind);
+        assert_eq!(verified.event_id(), fixture.verify().unwrap().event_id());
+    }
+}
+
+#[test]
+fn delivered_bundles_reject_duplicate_recovery_proofs_and_unregistered_fields() {
+    use dcbor::{CBORCase, CBOR};
+    use prudent_core::credentials::MAX_SITE_ROOT_TRANSITION_BUNDLE_BYTES;
+
+    let fixture = fixture(SiteRootTransitionKind::Scheduled);
+    let wire = fixture.proofs.encode().unwrap();
+    let CBORCase::Map(mut outer) = CBOR::try_from_data(&wire).unwrap().into_case() else {
+        panic!("expected a proof bundle map");
+    };
+    let approvals = outer.get::<u64, CBOR>(3).unwrap();
+    let CBORCase::Array(approvals) = approvals.into_case() else {
+        panic!("expected recovery approval array");
+    };
+    let mut unexpected = outer.clone();
+    unexpected.insert(4u64, 1u64);
+    assert!(SiteRootTransitionProofs::decode(&CBOR::from(unexpected).to_cbor_data()).is_err());
+    outer.insert(
+        3u64,
+        CBOR::from(vec![approvals[0].clone(), approvals[0].clone()]),
+    );
+    assert!(SiteRootTransitionProofs::decode(&CBOR::from(outer).to_cbor_data()).is_err());
+    assert!(SiteRootTransitionProofs::decode(&wire[..wire.len() - 1]).is_err());
+    assert!(
+        SiteRootTransitionProofs::decode(&vec![0; MAX_SITE_ROOT_TRANSITION_BUNDLE_BYTES + 1])
+            .is_err()
+    );
+}
+
+#[test]
 fn scheduled_and_recovery_proofs_verify_only_in_the_cutover_window() {
     for kind in [
         SiteRootTransitionKind::Scheduled,
@@ -312,8 +370,20 @@ mod durable {
 
         let mut store =
             SiteRootLineage::open_existing(&path, fixture.state.clone(), &baseline).unwrap();
+        let wire = fixture.proofs.encode().unwrap();
+        assert!(matches!(
+            store.verify_and_commit_bundle(
+                &wire[..wire.len() - 1],
+                &fixture.cache,
+                fixture.clock.decision(),
+            ),
+            Err(SiteRootLineageError::Verify(_))
+        ));
+        assert_eq!(store.floor().unwrap(), baseline);
         assert_eq!(
-            store.commit(&verified).unwrap(),
+            store
+                .verify_and_commit_bundle(&wire, &fixture.cache, fixture.clock.decision())
+                .unwrap(),
             SiteRootLineageCommit::Accepted
         );
         assert_eq!(
@@ -383,7 +453,13 @@ mod durable {
         ));
         competing.clock.set(CUTOVER + 5);
         assert_eq!(
-            second.commit(&different).unwrap(),
+            second
+                .verify_and_commit_bundle(
+                    &competing.proofs.encode().unwrap(),
+                    &competing.cache,
+                    competing.clock.decision(),
+                )
+                .unwrap(),
             SiteRootLineageCommit::Quarantined
         );
         assert!(matches!(

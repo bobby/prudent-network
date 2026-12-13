@@ -117,9 +117,17 @@ with the lineage disabled. A restored database at an earlier epoch cannot
 reactivate its keys. The operator restores databases while all writers are
 stopped.
 
-Loading serialized approval bundles, integrating cutover into member and
-federation verification and consumer enforcement, and authorized recovery
-from quarantine remain implementation work.
+The [proof bundle](../spec/cddl/credentials/site-root-transition-bundle.cddl)
+carries the logged successor, the scheduled predecessor approval, and ordered
+recovery approvals. Rust bounds the whole bundle at 64 KiB, the logged
+successor at 12 KiB and each approval at 4 KiB. A receiver can submit those
+bytes to the lineage store. It selects the retained predecessor, authenticates
+the proofs, and commits or quarantines under the same predecessor checks.
+The independently retained floor still gates activation.
+
+Integrating cutover into member and federation verification and consumer
+enforcement, and authorized recovery from quarantine remain implementation
+work.
 
 ## Signed scope inventory
 

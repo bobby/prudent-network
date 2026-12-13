@@ -55,6 +55,7 @@ pub mod meshcore_psk;
 pub mod offline_offer;
 pub mod rac;
 pub mod site_root_transition;
+mod site_root_transition_proofs;
 mod x_site_tc;
 pub mod x_site_trust_bundle;
 
@@ -68,6 +69,10 @@ pub use meshcore_psk::{
 pub use offline_offer::OfflineCredentialOffer;
 pub use rac::Rac;
 pub use site_root_transition::{SiteRootTransition, SiteRootTransitionKind};
+pub use site_root_transition_proofs::{
+    SiteRootProofBundleError, SiteRootRecoveryApproval, SiteRootTransitionProofs,
+    MAX_RECOVERY_APPROVERS, MAX_SITE_ROOT_TRANSITION_BUNDLE_BYTES,
+};
 pub use x_site_tc::XSiteTC;
 pub use x_site_trust_bundle::XSiteTrustBundle;
 

@@ -168,6 +168,16 @@ jobs:
           for claim in ../../spec/vectors/site-root-transition/*.cbor; do
             bundle exec cddl ../../spec/cddl/credentials/site-root-transition.cddl validate "$claim"
           done
+      - name: Independent CDDL validates signed Site root transition bundles
+        working-directory: dev/cddl-oracle
+        run: |
+          schema="$(mktemp)"
+          cat ../../spec/cddl/credentials/site-root-transition-bundle.cddl \
+            ../../spec/cddl/credentials/transparency-bundle.cddl \
+            ../../spec/cddl/core/cose.cddl ../../spec/cddl/core/types.cddl > "$schema"
+          for bundle in ../../spec/vectors/site-root-transition/proofs/*.cbor; do
+            bundle exec cddl "$schema" validate "$bundle"
+          done
       - name: Reciprocal Nebula withdrawal witnesses and independent CDDL
         run: |
           cargo test -p prudent-core --test nebula_withdrawal_vectors
