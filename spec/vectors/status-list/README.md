@@ -13,7 +13,9 @@ The last case is structurally valid and requires comparison with accepted state.
 Time is injected: accept at issuance and the final millisecond, reject before
 issuance and at exclusive expiry. CDDL checks structure, not time/transition
 semantics. Rust production tests and the independent Go test oracle check those
-semantics and verify every fixture signature.
+semantics and verify every fixture signature. The Go encoder independently
+constructs and signs each positive claim from the published field values and
+locked gzip representation, and compares the result with the Rust envelope.
 
 `dev/check-status-reference-cddl.py` also validates member/TC/Group references:
 32 shape-valid signed claims/buckets accepted, nine invalid shapes rejected.
