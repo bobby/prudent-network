@@ -45,6 +45,7 @@ on:
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
+      - "spec/vectors/oid4vci-proof/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -93,6 +94,7 @@ on:
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
+      - "spec/vectors/oid4vci-proof/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -207,7 +209,7 @@ jobs:
       - name: Credential-bound RAC witnesses and independent CDDL
         run: |
           python3 dev/check-reaffirmation-cddl.py
-          cargo test -p prudent-conformance --test reaffirmation_vectors
+          cargo test -p prudent-conformance --test reaffirmation_vectors --test oid4vci_proof_vectors
       - name: Signed status-bucket witnesses and regeneration
         run: |
           cargo test -p prudent-conformance --test status_bucket_vectors --test credential_vectors
