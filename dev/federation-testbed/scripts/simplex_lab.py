@@ -498,17 +498,26 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
     return report
 
 
+def transfer_file_id(event, name):
+    for item in event["chatItems"]:
+        transfer = item["chatItem"].get("file", {})
+        if transfer.get("fileName") == name:
+            return transfer["fileId"]
+    return None
+
+
 def offer_transfer(sender, recipient, peer, source):
     sender.command(f"/f @{peer} {source}")
+    event = recipient.event("newChatItems", lambda update: transfer_file_id(update, source.name) is not None)
+    return transfer_file_id(event, source.name)
 
-    def has_transfer(item):
-        return item["chatItem"].get("file", {}).get("fileName") == source.name
 
-    items = recipient.event("newChatItems", lambda event: any(
-        has_transfer(item) for item in event["chatItems"]
-    ))["chatItems"]
-    file_item = next(item for item in items if has_transfer(item))
-    return file_item["chatItem"]["file"]["fileId"]
+def receive_transfer(recipient, file_id, destination, source_data, *, seconds=25):
+    accepted = recipient.command(f"/fr {file_id} {destination}")
+    require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
+    completed = recipient.observe("rcvFileComplete", lambda _: True, seconds=seconds)
+    require(completed is not None, f"attachment did not complete within {seconds}s")
+    require(destination.read_bytes() == source_data, "downloaded file differed")
 
 
 def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
@@ -526,10 +535,7 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
         markers = tuple(message.encode() for message in relay_messages)
         markers += (source_data[:32], source_data[-32:])
         verified_relay_files = verify_relay_storage(directory, markers)
-    accepted = recipient.command(f"/fr {file_id} {destination}")
-    require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
-    recipient.event("rcvFileComplete")
-    require(destination.read_bytes() == source_data, "downloaded file differed")
+    receive_transfer(recipient, file_id, destination, source_data)
     return len(source_data), verified_relay_files
 
 

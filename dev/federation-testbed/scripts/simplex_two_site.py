@@ -1,12 +1,58 @@
 """Exercise local delivery and cross-site recovery on two isolated LANs."""
 
 from contextlib import ExitStack
+from hashlib import shake_256
+import json
 
 from lab_network import network_node, run
 from simplex_lab import (
-    check_disconnected, connect_contacts, exchange, has_message, open_chat, relay,
-    require, verify_transfer,
+    check_disconnected, connect_contacts, exchange, has_message, open_chat, receive_transfer,
+    relay, require, transfer_file_id, verify_transfer,
 )
+
+ISOLATION_OBSERVATION_SECONDS = 8
+RECOVERY_SECONDS = 90
+
+
+def receive_pending_exchange(recipient, text, source):
+    text_seen = False
+    file_id = None
+
+    def outstanding(event):
+        return ((not text_seen and has_message(event, text))
+                or (file_id is None and transfer_file_id(event, source.name) is not None))
+
+    # The client may report the text and attachment in a single event.
+    for _ in range(2):
+        update = recipient.event("newChatItems", outstanding)
+        text_seen = text_seen or has_message(update, text)
+        if file_id is None:
+            file_id = transfer_file_id(update, source.name)
+        if text_seen and file_id is not None:
+            break
+    require(text_seen and file_id is not None, "pending text or attachment was missing after heal")
+    source_data = source.read_bytes()
+    destination = source.with_name(f"received-{source.name}")
+    receive_transfer(recipient, file_id, destination, source_data, seconds=RECOVERY_SECONDS)
+    return len(source_data)
+
+
+def install_partner_xftp_pin(client, smp, local_xftp, partner_xftp):
+    # The partner pin allows downloads from the approved source. Only the
+    # local XFTP relay is enabled for placing newly sent attachments.
+    user_id = client.command("/u")["user"]["userId"]
+    servers = client.command(f"/_servers {user_id}")["userServers"]
+    require(len(servers) == 1 and not servers[0].get("operator"),
+            "unexpected SimpleX relay operator configuration")
+    profile = servers[0]
+    require([server["server"] for server in profile["smpServers"]] == [smp]
+            and [server["server"] for server in profile["xftpServers"]] == [local_xftp],
+            "unexpected SimpleX relay pins in the initial profile")
+    profile["xftpServers"].append({
+        "server": partner_xftp, "preset": False, "enabled": False, "roles": {}, "deleted": False,
+    })
+    result = client.command(f"/_servers {user_id} {json.dumps(servers)}")
+    require(result["type"] == "cmdOk", "SimpleX did not install the partner XFTP pin")
 
 
 def open_site(stack, directory, assets, bridge, relay_index, names):
@@ -22,7 +68,7 @@ def open_site(stack, directory, assets, bridge, relay_index, names):
     for client in clients:
         client.ready()
     connect_contacts(*clients, *names)
-    return nodes, clients
+    return nodes, clients, smp, xftp
 
 
 def verify_two_site_partition(directory, assets):
@@ -37,31 +83,63 @@ def verify_two_site_partition(directory, assets):
     first_site = directory / "site-a"
     second_site = directory / "site-b"
     with ExitStack() as stack:
-        first_nodes, (alice, bob) = open_site(stack, first_site, assets, "site-a", 21, ("Alice", "Bob"))
-        second_nodes, (carol, dave) = open_site(stack, second_site, assets, "site-b", 24, ("Carol", "Dave"))
+        first_nodes, (alice, bob), smp_a, xftp_a = open_site(
+            stack, first_site, assets, "site-a", 21, ("Alice", "Bob"),
+        )
+        second_nodes, (carol, dave), smp_b, xftp_b = open_site(
+            stack, second_site, assets, "site-b", 24, ("Carol", "Dave"),
+        )
+        install_partner_xftp_pin(alice, smp_a, xftp_a, xftp_b)
+        install_partner_xftp_pin(carol, smp_b, xftp_b, xftp_a)
         check_disconnected(first_nodes + second_nodes)
         connect_contacts(alice, carol, "Alice", "Carol")
         exchange(alice, carol, "Carol", "synthetic-cross-site-before-cut")
         exchange(carol, alice, "Alice", "synthetic-cross-site-reply-before-cut")
         verified_code = alice.command("/code Carol")["connectionCode"]
+        connected = directory / "connected-delivery"
+        for name, sender, receiver, peer in (
+            ("a_to_b", alice, carol, "Carol"), ("b_to_a", carol, alice, "Alice"),
+        ):
+            path = connected / name
+            path.mkdir(parents=True)
+            verify_transfer(path, sender, receiver, peer)
 
         run("ip", "link", "set", "site-link-a", "down")
-        pending = "synthetic-cross-site-pending"
-        sent = alice.command(f"@Carol {pending}")
-        require(sent["type"] == "newChatItems" and has_message(sent, pending),
-                "cross-site message was not accepted by the local client")
+        pending = {}
+        for direction, sender, receiver, peer, site in (
+            ("a_to_b", alice, carol, "Carol", first_site),
+            ("b_to_a", carol, alice, "Alice", second_site),
+        ):
+            message = f"synthetic-cross-site-pending-{direction}"
+            source = site / f"synthetic-cross-site-{direction}.bin"
+            source.write_bytes(shake_256(direction.encode()).digest(131072))
+            sent = sender.command(f"@{peer} {message}")
+            require(sent["type"] == "newChatItems" and has_message(sent, message),
+                    "cross-site message was not accepted by the local client")
+            offered = sender.command(f"/f @{peer} {source}")
+            require(offered["type"] == "newChatItems" and transfer_file_id(offered, source.name) is not None,
+                    "cross-site attachment was not accepted by the local client")
+            pending[direction] = (receiver, message, source)
         exchange(alice, bob, "Bob", "synthetic-site-a-during-cut")
         exchange(bob, alice, "Alice", "synthetic-site-a-reply-during-cut")
         exchange(carol, dave, "Dave", "synthetic-site-b-during-cut")
         exchange(dave, carol, "Carol", "synthetic-site-b-reply-during-cut")
         bytes_a, _ = verify_transfer(first_site, alice, bob, "Bob")
         bytes_b, _ = verify_transfer(second_site, carol, dave, "Dave")
-        early = carol.observe("newChatItems", lambda event: has_message(event, pending), seconds=8)
-        require(early is None, "cross-site message was delivered with the link down")
+        for receiver, message, source in pending.values():
+            early = receiver.observe(
+                "newChatItems",
+                lambda event: has_message(event, message) or transfer_file_id(event, source.name) is not None,
+                seconds=ISOLATION_OBSERVATION_SECONDS,
+            )
+            require(early is None, "cross-site text or attachment was delivered with the link down")
         check_disconnected(first_nodes + second_nodes)
 
         run("ip", "link", "set", "site-link-a", "up")
-        carol.event("newChatItems", lambda event: has_message(event, pending))
+        recovered_bytes = {
+            direction: receive_pending_exchange(*delivery)
+            for direction, delivery in pending.items()
+        }
         exchange(carol, alice, "Alice", "synthetic-cross-site-reply-after-heal")
         require(alice.command("/code Carol")["connectionCode"] == verified_code
                 and carol.command("/code Alice")["connectionCode"] == verified_code,
@@ -71,6 +149,8 @@ def verify_two_site_partition(directory, assets):
             "local_text_both_directions_during_cut": True,
             "xftp_bytes_verified_during_cut": {"site_a": bytes_a, "site_b": bytes_b},
             "cross_site_delivery_during_cut": "not_observed",
-            "pending_message_delivered_after_heal": True,
+            "observation_seconds_per_direction": ISOLATION_OBSERVATION_SECONDS,
+            "pending_text_delivered_both_directions_after_heal": True,
+            "pending_xftp_bytes_verified_after_heal": recovered_bytes,
             "cross_site_contact_code_preserved": True,
         }
