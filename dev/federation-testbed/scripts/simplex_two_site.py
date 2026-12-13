@@ -7,7 +7,7 @@ import json
 from lab_network import network_node, run
 from simplex_lab import (
     check_disconnected, connect_contacts, exchange, has_message, open_chat, receive_transfer,
-    relay, require, transfer_file_id, verify_transfer,
+    offer_transfer, relay, require, transfer_file_id, verify_relay_storage, verify_transfer,
 )
 
 ISOLATION_OBSERVATION_SECONDS = 8
@@ -71,6 +71,40 @@ def open_site(stack, directory, assets, bridge, relay_index, names):
     return nodes, clients, smp, xftp
 
 
+def verify_attachment_integrity(directory, relay_directory, sender, receiver, peer):
+    queued = relay_directory / "queued-files"
+    earlier = {path for path in queued.rglob("*") if path.is_file()}
+    directory.mkdir()
+    source = directory / "synthetic-integrity.bin"
+    data = shake_256(b"Prudent attachment integrity fixture").digest(131072)
+    source.write_bytes(data)
+    file_id = offer_transfer(sender, receiver, peer, source)
+    receiver.event("rcvFileDescrReady", lambda event: event["rcvFileTransfer"]["fileId"] == file_id)
+    chunks = [path for path in queued.rglob("*") if path.is_file() and path not in earlier]
+    require(chunks and sum(chunk.stat().st_size for chunk in chunks) >= len(data),
+            "the fixture did not stage the XFTP attachment")
+    files = verify_relay_storage(relay_directory, (data[:32], data[-32:]))
+
+    # Inject a storage fault into a new chunk from the disposable fixture.
+    chunk = max(chunks, key=lambda path: path.stat().st_size)
+    with chunk.open("r+b") as stream:
+        original = stream.read(1)
+        require(len(original) == 1, "missing staged attachment bytes")
+        stream.seek(0)
+        stream.write(bytes([original[0] ^ 1]))
+
+    destination = directory / "received-corruption.bin"
+    response = receiver.command(f"/fr {file_id} {destination}")
+    require(response["type"] == "rcvFileAccepted", "SimpleX did not attempt the fixture download")
+    event = receiver.event("rcvFileError", lambda update: update["rcvFileTransfer"]["fileId"] == file_id)
+    error = event["agentError"]
+    require(error["type"] == "BROKER" and error["brokerErr"] == {"type": "RESPONSE", "respErr": "DIGEST"},
+            "the receiving client did not report an attachment digest mismatch")
+    require(not destination.exists() or destination.stat().st_size == 0,
+            "the client published bytes for the corrupted attachment")
+    return files
+
+
 def verify_two_site_partition(directory, assets):
     for bridge in ("site-a", "site-b"):
         run("ip", "link", "add", bridge, "type", "bridge")
@@ -103,6 +137,10 @@ def verify_two_site_partition(directory, assets):
             path = connected / name
             path.mkdir(parents=True)
             verify_transfer(path, sender, receiver, peer)
+
+        integrity_files = verify_attachment_integrity(
+            directory / "attachment-integrity", first_site, alice, carol, "Carol",
+        )
 
         run("ip", "link", "set", "site-link-a", "down")
         pending = {}
@@ -153,4 +191,6 @@ def verify_two_site_partition(directory, assets):
             "pending_text_delivered_both_directions_after_heal": True,
             "pending_xftp_bytes_verified_after_heal": recovered_bytes,
             "cross_site_contact_code_preserved": True,
+            "relay_files_without_attachment_fixture_plaintext": integrity_files,
+            "corrupted_relay_attachment_rejected": True,
         }
