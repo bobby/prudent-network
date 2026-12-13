@@ -22,10 +22,10 @@ class ReceiverContinuityTest(unittest.TestCase):
         for path in (self.config, self.continuity):
             path.mkdir(mode=0o700)
 
-    def call(self, operation):
+    def call(self, *operation):
         return subprocess.run(
             (sys.executable, "-B", APPLIER, "--config-dir", self.config,
-             "--continuity-dir", self.continuity, operation),
+             "--continuity-dir", self.continuity, *operation),
             capture_output=True, text=True, timeout=5, check=False,
         )
 
@@ -64,6 +64,18 @@ class ReceiverContinuityTest(unittest.TestCase):
         self.assertEqual(self.call("prepare-start").returncode, 0)
         self.assertEqual(json.loads((self.config / FRAGMENT).read_text()), self.fragment([DENIED]))
         self.assertEqual(json.loads((self.continuity / STATE).read_text()), state)
+
+    def test_receipt_binds_inventory_without_listing_fingerprints(self):
+        self.seed_legacy()
+        self.assertEqual(self.call("init-continuity").returncode, 0)
+        result = self.call("status", "--receipt", "site-a")
+        self.assertEqual(result.returncode, 0)
+        receipt = json.loads(result.stdout)
+        self.assertEqual(receipt["receiver"], "site-a")
+        self.assertEqual(receipt["last_acknowledged_generation"], 3)
+        self.assertEqual(receipt["publisher_deployment_sha256"], "ab" * 32)
+        self.assertRegex(receipt["inventory_sha256"], r"^[a-f0-9]{64}$")
+        self.assertNotIn(DENIED, result.stdout)
 
     def test_pending_target_survives_crash_before_fragment_write(self):
         state = self.seed_legacy()

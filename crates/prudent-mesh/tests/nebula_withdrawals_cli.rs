@@ -167,6 +167,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(cold["withdrawn_client_at_first_start"], "denied");
     assert_eq!(cold["retained_client_at_first_start"], "allowed");
     assert_eq!(cold["live_reload_acknowledged"], false);
+    let fleet = &report["fleet_acknowledgements"];
+    assert_eq!(fleet["partitioned_receiver"], "different_inventory");
+    assert_eq!(fleet["missing_receiver"], "missing");
+    let restarted = &fleet["after_restart"];
+    assert_eq!(restarted["generation"], 3);
+    assert_eq!(restarted["complete"], true);
+    assert_eq!(restarted["receivers"]["receiver-1"], "acknowledged");
+    assert_eq!(restarted["receivers"]["receiver-5"], "acknowledged");
     let expiry = report["expiry_with_publisher_offline"].as_object().unwrap();
     assert_eq!(expiry.len(), 2);
     for name in ["1", "5"] {

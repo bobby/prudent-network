@@ -83,7 +83,12 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals status
 ```
 
-Record one timed result per expected receiver. Exercise both a fresh connection
+Collect one receipt from each expected receiver and compare the set against
+the signed publication. Keep the roster fixed through the drill, including
+receivers that are unavailable.
+[Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
+
+Record one timed traffic result per expected receiver. Exercise both a fresh connection
 and an established session using the withdrawn device, with an unaffected
 device as a control. Repeat after receiver restart and with both valid
 certificates during a renewal overlap. Enable the publisher and receiver timers

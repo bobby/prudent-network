@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack, closing
-import hashlib
 import http.client
 import json
 from pathlib import Path
@@ -16,8 +15,9 @@ import tempfile
 from urllib.parse import urlsplit
 
 from nebula_withdrawal_io import (
-    ApplyError, FINGERPRINT, MAX_FILE_BYTES, MAX_SIGNED_SNAPSHOT_BYTES,
-    atomic_write, exclusive, fields, fingerprints, inventory, load, strict_map, validate_transition,
+    ApplyError, FINGERPRINT, MAX_SIGNED_SNAPSHOT_BYTES, RECEIVER_LABEL,
+    atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load,
+    validate_transition, verified_snapshot,
 )
 
 VERSION = "1.12.0"
@@ -57,34 +57,10 @@ def read_state(path, *, required=False):
 def verify_snapshot(args):
     if args.operation == "apply":
         return inventory(load(args.snapshot)), "local"
-    if not FINGERPRINT.fullmatch(args.deployment):
-        raise ApplyError("invalid configured deployment ID")
-    with args.publisher.open("rb") as source:
-        pin = source.read(16 * 1024 + 1)
-    if not pin or len(pin) > 16 * 1024:
-        raise ApplyError("invalid configured publisher pin size")
-    source_hash = hashlib.sha256(bytes.fromhex(args.deployment) + pin).hexdigest()
-    with tempfile.TemporaryDirectory() as directory:
-        pin_path = Path(directory) / "publisher.cbor"
-        pin_path.write_bytes(pin)
-        snapshot = args.snapshot
-        if args.operation == "stage-signed":
-            if not FINGERPRINT.fullmatch(args.expected_sha256):
-                raise ApplyError("invalid expected withdrawal snapshot digest")
-            with snapshot.open("rb") as artifact:
-                data = artifact.read(MAX_SIGNED_SNAPSHOT_BYTES + 1)
-            if not 0 < len(data) <= MAX_SIGNED_SNAPSHOT_BYTES:
-                raise ApplyError("withdrawal snapshot exceeds size limit or is empty")
-            if hashlib.sha256(data).hexdigest() != args.expected_sha256:
-                raise ApplyError("withdrawal snapshot differs from the independently approved digest")
-            snapshot = Path(directory) / "withdrawals.cose"
-            snapshot.write_bytes(data)
-        result = subprocess.run((args.prudent_meshd, "verify-nebula-withdrawals", "--snapshot",
-                                 snapshot, "--deployment", args.deployment, "--publisher", pin_path),
-                                capture_output=True, timeout=12)
-    if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
-        raise ApplyError("Nebula withdrawal signature or publisher binding failed")
-    return inventory(json.loads(result.stdout, object_pairs_hook=strict_map)), source_hash
+    return verified_snapshot(
+        args.prudent_meshd, args.snapshot, args.deployment, args.publisher,
+        expected_sha256=getattr(args, "expected_sha256", None),
+    )
 
 
 def fetch_snapshot(args, destination):
@@ -246,7 +222,8 @@ def main():
         for name in ("prudent-meshd", "publisher"):
             operation.add_argument(f"--{name}", type=Path, required=True)
         operation.add_argument("--deployment", required=True)
-    commands.add_parser("status")
+    status = commands.add_parser("status")
+    status.add_argument("--receipt", metavar="RECEIVER_LABEL")
     commands.add_parser("init-continuity")
     commands.add_parser("prepare-start")
     args = parser.parse_args()
@@ -272,7 +249,7 @@ def main():
             initialize_continuity(args.config_dir, state_path)
             return 0
         if args.operation in ("status", "prepare-start"):
-            target, acknowledged, pending, _ = read_state(
+            target, acknowledged, pending, source = read_state(
                 state_path, required=args.continuity_dir is not None,
             )
             if args.operation == "prepare-start":
@@ -287,10 +264,21 @@ def main():
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
         missing = target["withdrawn_subjects_without_records"] if target else 0
-        print(json.dumps({"target_generation": target["generation"] if target else None,
-                          "last_acknowledged_generation": acknowledged,
-                          "reload_pending": pending,
-                          "withdrawn_subjects_without_records": missing}))
+        report = {
+            "target_generation": target["generation"] if target else None,
+            "last_acknowledged_generation": acknowledged,
+            "reload_pending": pending,
+            "withdrawn_subjects_without_records": missing,
+        }
+        if args.operation == "status" and args.receipt is not None:
+            if args.continuity_dir is None:
+                raise ApplyError("receiver receipts require independent withdrawal state")
+            if not RECEIVER_LABEL.fullmatch(args.receipt):
+                raise ApplyError("invalid receiver label")
+            report["receiver"] = args.receipt
+            report["inventory_sha256"] = inventory_digest(target) if target is not None else None
+            report["publisher_deployment_sha256"] = source if source != "local" else None
+        print(json.dumps(report))
         return int(args.operation != "status" and missing > 0)
 
 

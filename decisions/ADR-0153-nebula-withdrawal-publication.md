@@ -25,3 +25,13 @@ separate from observed application denial. Do not restore an older signed
 publication as an operational rollback. Leave the last applied deny list in
 place while repairing publication or scheduling. Whole-store rollback anchors,
 field authority provisioning, and mobile receiver operation remain gates.
+
+
+Receivers can export a labelled operational receipt from protected state.
+The operator collects receipts over an authenticated channel. The
+collector requires an explicit roster and an authenticated reference
+snapshot. It compares the canonical inventory digest, publisher and
+deployment binding, target generation, and last acknowledgement. A
+pending or missing acknowledgement fails completeness. Receipts exclude
+certificate fingerprints, member identifiers, and connection histories.
+Measure actual traffic denial in the field separately.

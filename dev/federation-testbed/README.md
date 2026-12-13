@@ -284,6 +284,35 @@ and publication after checking each receiver's floor. A signer and inventory
 recovered from backup still need the deployment's independent continuity
 check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
 
+## Check a complete set of Nebula receiver acknowledgements
+
+Assign each expected receiver a short synthetic label before the drill.
+Collect its receipt through an authenticated operator channel or directly
+at its local console. Keep the receipt files in the restricted operator
+record.
+
+```sh
+sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
+  status --receipt site-a > site-a.json
+
+python3 -B ./scripts/nebula-check-acknowledgements.py \
+  --snapshot "$approved_snapshot" --deployment "$deployment_id" \
+  --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" \
+  --expect-receiver site-a --expect-receiver site-b \
+  --receipt site-a=site-a.json --receipt site-b=site-b.json
+```
+
+The collector verifies the signed publication against the pinned deployment
+and compares each receipt to its exact inventory and publisher binding. It
+exits unsuccessfully if an expected receipt is missing, pending, bound to a
+different publication or receiver, or incomplete. Receipts describe the
+retained target and reload acknowledgement and include no certificate
+fingerprints or connection logs. Their origin depends on authenticated
+operator collection. Field operators measure actual denial and unaffected
+traffic separately.
+[Receiver runbook](../../docs/pilot-operator-runbook.md)
+
 ## Run an observation smoke
 
 Prerequisites: Docker Compose, Python 3.10+, Bash and jq. From the repository root:
