@@ -7,7 +7,7 @@
 ; `derive_keyset_from_seed`, and re-derives the address under the
 ; named mode.
 
-mode = "rfc4193" / "orchidv2"
+address-vector = rfc4193-vector / orchidv2-vector / negative-rfc4193 / negative-orchidv2
 ipv6-addr = bstr .size 16
 seed-bytes = bstr .size 32
 gid-bytes = bstr .size 5
@@ -29,13 +29,13 @@ orchidv2-vector = {
   "expected_address": ipv6-addr
 }
 
-; Negative fixtures additionally carry a "scenario" label and SHOULD
-; NOT match the harness's freshly-derived address — see
-; `tests/address_vectors.rs::negative_*_does_not_match_derived`.
+; Negative fixtures carry a scenario. Their claimed address must differ
+; from the address derived by the harness from the primary inputs.
 negative-rfc4193 = {
   "v":                1,
   "mode":             "rfc4193",
-  "scenario":         tstr,
+  ( "scenario": "wrong-keyset", "wrong_seed": seed-bytes //
+    "scenario": "wrong-gid" ),
   "seed":             seed-bytes,
   "gid":              gid-bytes,
   "expected_address": ipv6-addr
@@ -44,7 +44,7 @@ negative-rfc4193 = {
 negative-orchidv2 = {
   "v":                1,
   "mode":             "orchidv2",
-  "scenario":         tstr,
+  "scenario":         "wrong-context-id",
   "seed":             seed-bytes,
   "context_id":       context-id-bytes,
   "expected_address": ipv6-addr

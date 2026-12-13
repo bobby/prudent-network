@@ -101,6 +101,11 @@ jobs:
         run: cargo install cddl --version 0.10.5 --locked
       - name: CDDL validates the actual COSE shape corpus
         run: python3 dev/check-cose-cddl.py
+      - name: Validate address fixture shapes with CDDL
+        run: |
+          for fixture in spec/vectors/address/{positive,negative}/*.cbor; do
+            cddl validate --cddl spec/cddl/address/derivation-vectors.cddl --cbor "$fixture"
+          done
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
