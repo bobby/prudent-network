@@ -7,22 +7,22 @@ use prudent_admission::transparency::{
     ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache, STHCache, SignedCheckpoint,
 };
 use prudent_core::{
-    codec::{cose::HybridEnvelope44, CosePurpose},
+    codec::{cose::HybridEnvelope44, CoseContext},
     identity::KeySetBytes,
     transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening, LogBinding, LoggedEnvelope44},
 };
 use std::cell::RefCell;
 thread_local! { static REQUESTS: RefCell<Vec<AnchorRequest>> = const {RefCell::new(Vec::new())}; }
 
-pub fn logged(
+pub fn logged<'a>(
     envelope: HybridEnvelope44,
-    purpose: CosePurpose,
+    context: impl Into<CoseContext<'a>>,
     issuer: &KeySetBytes,
     log: LogId,
 ) -> LoggedEnvelope44 {
     let opening = CommitmentOpening::new([0x71; 32]);
     let bytes = envelope.encode().expect("fixture artifact");
-    let binding = LogBinding::new(&bytes, purpose, issuer, &log.0, &opening).expect("binding");
+    let binding = LogBinding::new(&bytes, context, issuer, &log.0, &opening).expect("binding");
     // Public synthetic seed/opening; never use these in a deployment.
     let request = AnchorRequest::prepare(&binding, AnchorEntropy::new([0x72; 32])).expect("anchor");
     let model = MemoryContentLog::new(log);

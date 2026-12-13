@@ -71,6 +71,7 @@ pub mod engine;
 pub mod error;
 pub mod federation;
 pub mod known_status;
+pub mod root_transition;
 pub mod status;
 pub mod status_history;
 #[cfg(not(madsim))]

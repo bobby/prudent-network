@@ -34,6 +34,9 @@ pub enum CosePurpose {
     L2PairwiseResponse,
     TlsKeyDelegation,
     NebulaWithdrawals,
+    SiteRootSuccessor,
+    SiteRootPredecessor,
+    SiteRootRecovery,
 }
 impl CosePurpose {
     pub const fn label(self) -> &'static [u8] {
@@ -63,6 +66,9 @@ impl CosePurpose {
             Self::L2PairwiseResponse => b"l2-pairwise-response",
             Self::TlsKeyDelegation => b"tls-key-delegation",
             Self::NebulaWithdrawals => b"nebula-withdrawals",
+            Self::SiteRootSuccessor => b"site-root-successor",
+            Self::SiteRootPredecessor => b"site-root-predecessor",
+            Self::SiteRootRecovery => b"site-root-recovery",
         }
     }
 }

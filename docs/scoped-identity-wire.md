@@ -75,9 +75,32 @@ Before accepting an event, a relying party must compare the issuer, scope,
 prior event and recovery policy with its trusted state. The successor must
 prove possession. A scheduled transition also requires the still-trusted
 predecessor's approval. Both kinds require the independently pinned recovery
-authority and the content-bound log receipt specified in ADR-0142. Proof
-validation, persistent conflict and rollback handling, and applying the
-cutover to issuer, federation and consumer state remain implementation work.
+authority and the content-bound log receipt specified in ADR-0142.
+
+The successor signs the full canonical claim. The predecessor and recovery
+authorities sign a [canonical 32-byte event ID](../spec/cddl/credentials/site-root-transition-approval.cddl).
+The three signing purposes are `site-root-successor`, `site-root-predecessor`,
+and `site-root-recovery`. Their standard COSE external AAD uses the relying
+Site's configured scope as its binding. The receipt commits to the successor
+envelope under that same context and the configured log. Recovery transitions
+carry no predecessor approval.
+
+A locally pinned recovery policy specifies a threshold and an ordered list of
+up to 16 approver key sets. Its identifier is SHA-256 over the literal
+`prudent-site-root-recovery-policy-v1\0`, followed by length-prefixed fields
+for the one-byte threshold, one-byte approver count, and each approver's full
+canonical key concatenation in configured order. Lengths are eight-byte
+big-endian integers. Approval indices are one-based and strictly increasing.
+Reject shared Ed25519 or ML-DSA signing keys between recovery approvers
+or between an approver and either root.
+
+The verifier authenticates the evidence against the retained issuer, scope,
+prior event, epoch and recovery policy. It accepts within the cutover window
+and caps the verified result by the authenticated checkpoint deadline. The
+[verifier tests](../crates/prudent-admission/tests/site_root_transition.rs)
+check both modes, wrong scope and role, duplicate recovery proof indices, and
+an unauthenticated checkpoint. Persistent conflict and rollback handling,
+transactional cutover and consumer enforcement remain implementation work.
 
 ## Signed scope inventory
 
@@ -111,6 +134,9 @@ isolation.
 | `status-snapshot` | Bind the pinned publisher and catalogue, and use a configured audience where the snapshot carries authorization policy. An issuer's shared snapshot may serve several authorized domains without authorizing admission to any of them. |
 | `status-mutation` | Retain the expected issuer binding. Route the mutation only through the correct authenticated publisher, reference and stream policy. Denial evidence can affect every authorized reference to that issuer object. |
 | `did-document` | Bind the configured Site DID/origin and applicable authority epoch. A document establishes issuer keys. Audience-specific admission remains a separate verifier decision. |
+| `site-root-successor` | Bind the relying Site scope and sign the full canonical transition claim with the replacement keys. |
+| `site-root-predecessor` | Bind the relying Site scope and exact transition event under the still-pinned predecessor keys. |
+| `site-root-recovery` | Bind the relying Site scope and exact transition event under the independently pinned recovery quorum. |
 | `disaster-officer-set` | Bind Site and officer generation. Keep sets issuer-scoped only where every actual round additionally binds its authorized deployment and network. |
 | `disaster-log-entry` | Bind Site, deployment/network, round, authority epoch and predecessor. Verify before interpreting issuance or round changes. |
 | `disaster-batch` | Bind the same Site, deployment and round when checking the original entries and private log commitment. The batch supplies audit evidence. Authority continues to depend on the policy for each issuance. |
