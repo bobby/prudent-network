@@ -26,6 +26,7 @@ SERVICE_PORT = 24567
 REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
+CHECK_ACKNOWLEDGEMENTS = Path(__file__).with_name("nebula-check-acknowledgements.py")
 PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
 PUBLISHER_PORT = 24568
 PUBLISHER_ADDRESS = "192.0.2.6"
@@ -565,6 +566,26 @@ def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
     }
 
 
+def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, collected):
+    prudent_meshd, _, publisher = signing_fixture
+    command = (sys.executable, CHECK_ACKNOWLEDGEMENTS, "--snapshot", snapshot,
+               "--prudent-meshd", prudent_meshd, "--publisher", publisher,
+               "--deployment", "21" * 32)
+    for receiver in expected:
+        command += ("--expect-receiver", f"receiver-{receiver}")
+    for receiver in collected:
+        label = f"receiver-{receiver}"
+        receipt = directory / f"{label}-acknowledgement.json"
+        receipt.write_text(run(*applier_for(receiver), "status", "--receipt", label),
+                           encoding="utf-8")
+        command += ("--receipt", f"{label}={receipt}")
+    process = subprocess.run(command, capture_output=True, text=True, timeout=12)
+    result = json.loads(process.stdout)
+    require(process.returncode == (0 if result["complete"] else 1),
+            "fleet acknowledgement command did not report incomplete coverage via its exit code")
+    return result
+
+
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
@@ -935,6 +956,17 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                                  "decision_to_established_denial_ms": first_denial_ms}}
         if signing_fixture is not None:
             receiver = PARTITIONED_RECEIVER
+            partial = check_fleet(
+                applier_for, directory, signing_fixture, current, receiver_indices, receiver_indices,
+            )
+            require(not partial["complete"] and partial["receivers"] ==
+                    {"receiver-1": "acknowledged", f"receiver-{receiver}": "different_inventory"},
+                    "fleet gate accepted a receiver whose publisher link was still down")
+            missing = check_fleet(
+                applier_for, directory, signing_fixture, current, receiver_indices, (1,),
+            )
+            require(not missing["complete"] and missing["receivers"][f"receiver-{receiver}"] == "missing",
+                    "fleet gate accepted a missing receiver receipt")
             isolated_state = json.loads(run(*applier_for(receiver), "status"))
             require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, receiver))
             require(json.loads(run(*applier_for(receiver), "status")) == isolated_state
@@ -1019,6 +1051,13 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             if receiver in continuity:
                 receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
         require(all(process.poll() is None for process in daemons.values()), "a Nebula process exited after restart")
+        if signing_fixture is not None:
+            fleet = check_fleet(
+                applier_for, directory, signing_fixture, current, receiver_indices, receiver_indices,
+            )
+            require(fleet["complete"] and fleet["generation"] == 3
+                    and all(result == "acknowledged" for result in fleet["receivers"].values()),
+                    "fleet gate did not confirm the current withdrawal on both receivers")
         simplex_outcome = None
         if simplex is not None:
             check_simplex_withdrawal(simplex, "after-restart")
@@ -1066,6 +1105,12 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         }
         if simplex_outcome is not None:
             report["simplex"] = simplex_outcome
+        if signing_fixture is not None:
+            report["fleet_acknowledgements"] = {
+                "partitioned_receiver": partial["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
+                "missing_receiver": missing["receivers"][f"receiver-{PARTITIONED_RECEIVER}"],
+                "after_restart": fleet,
+            }
         if signing_fixture is not None:
             expiring_index = 7
             nodes[expiring_index] = network_node(stack, expiring_index)

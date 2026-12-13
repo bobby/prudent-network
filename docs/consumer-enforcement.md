@@ -56,8 +56,12 @@ exercises upstream Linux traffic with a blocklist built by the local issuance
 inventory. The local applier preserves operator denies and records a reload
 acknowledgement or a pending target. A completed reload can precede the end
 of established traffic. Measure actual application denial and retain separate
-apply and teardown timestamps. Protected input provisioning, certified issuance
-coverage and verified distribution to all receivers remain #71 work.
+apply and teardown timestamps. A fleet acknowledgement check compares each
+expected receiver with the authenticated publication and reports incomplete
+coverage. The Linux drill exercises protected startup, restart after restoring
+older managed configuration, and publisher-link loss. Production fleet
+distribution and representative mobile enforcement remain #71 work.
+[Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
 
 | Consumer | New-access denial that must be demonstrated | Existing-session behavior that must be demonstrated | Current gap and failure/restart posture |
 |---|---|---|---|

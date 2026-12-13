@@ -2,17 +2,20 @@
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import tempfile
 
 MAX_FINGERPRINTS = 65536
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_SIGNED_SNAPSHOT_BYTES = MAX_FINGERPRINTS * 32 + 128 + 4096
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
+RECEIVER_LABEL = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 LOCK_NAME = ".prudent-withdrawals.lock"
 
 
@@ -27,10 +30,10 @@ def strict_map(pairs):
     return result
 
 
-def load(path):
+def load(path, limit=MAX_FILE_BYTES):
     with path.open("rb") as source:
-        data = source.read(MAX_FILE_BYTES + 1)
-    if len(data) > MAX_FILE_BYTES:
+        data = source.read(limit + 1)
+    if len(data) > limit:
         raise ApplyError("withdrawal data exceeds size limit")
     return json.loads(data, object_pairs_hook=strict_map)
 
@@ -60,6 +63,41 @@ def inventory(value):
         raise ApplyError("invalid missing issuance count")
     fingerprints(fields(value["pki"], {"blocklist"})["blocklist"])
     return value
+
+
+def inventory_digest(target):
+    canonical = json.dumps(target, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def verified_snapshot(executable, snapshot, deployment, publisher, *, expected_sha256=None):
+    if not FINGERPRINT.fullmatch(deployment):
+        raise ApplyError("invalid configured deployment ID")
+    with publisher.open("rb") as source:
+        pin = source.read(16 * 1024 + 1)
+    if not pin or len(pin) > 16 * 1024:
+        raise ApplyError("invalid configured publisher pin size")
+    source_hash = hashlib.sha256(bytes.fromhex(deployment) + pin).hexdigest()
+    with tempfile.TemporaryDirectory() as directory:
+        pin_path = Path(directory) / "publisher.cbor"
+        pin_path.write_bytes(pin)
+        if expected_sha256 is not None:
+            if not FINGERPRINT.fullmatch(expected_sha256):
+                raise ApplyError("invalid expected withdrawal snapshot digest")
+            with snapshot.open("rb") as artifact:
+                data = artifact.read(MAX_SIGNED_SNAPSHOT_BYTES + 1)
+            if not 0 < len(data) <= MAX_SIGNED_SNAPSHOT_BYTES:
+                raise ApplyError("withdrawal snapshot exceeds size limit or is empty")
+            if hashlib.sha256(data).hexdigest() != expected_sha256:
+                raise ApplyError("withdrawal snapshot differs from the independently approved digest")
+            snapshot = Path(directory) / "withdrawals.cose"
+            snapshot.write_bytes(data)
+        result = subprocess.run((executable, "verify-nebula-withdrawals", "--snapshot",
+                                 snapshot, "--deployment", deployment, "--publisher", pin_path),
+                                capture_output=True, timeout=12)
+    if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
+        raise ApplyError("Nebula withdrawal signature or publisher binding failed")
+    return inventory(json.loads(result.stdout, object_pairs_hook=strict_map)), source_hash
 
 
 def atomic_write_bytes(path, data, mode=0o600):
