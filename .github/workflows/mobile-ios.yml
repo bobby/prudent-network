@@ -46,3 +46,26 @@ jobs:
         run: |
           crates/prudent-mobile/platform/ios/runtime-test/run-simulator.sh \
             "$RUNNER_TEMP/ios-enrollment/PrudentEnrollmentRuntime.app"
+
+  device-build:
+    name: Build the ARM64 iPhone enrollment executable
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Link and inspect the iPhone executable
+        shell: bash
+        run: |
+          python3 -B crates/prudent-mobile/platform/packaging-fixture.py "$RUNNER_TEMP/iphone-build-fixture"
+          export PRUDENT_IOS_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222
+          export PRUDENT_IOS_WALLET_PROFILE="$RUNNER_TEMP/iphone-build-fixture"
+          export PRUDENT_IOS_BUNDLE_ID=org.prudent.enrollment.buildfixture
+          crates/prudent-mobile/platform/ios/build-app.sh device "$RUNNER_TEMP/iphone-enrollment" --build-only
+          app="$RUNNER_TEMP/iphone-enrollment/PrudentEnrollment.app"
+          /usr/bin/plutil -lint "$app/Info.plist"
+          test "$(/usr/bin/lipo -archs "$app/PrudentEnrollment")" = arm64
+          xcrun vtool -show-build "$app/PrudentEnrollment" |
+            awk '$1 == "platform" && $2 == "IOS" { found = 1 } END { exit !found }'
