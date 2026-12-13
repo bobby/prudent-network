@@ -162,6 +162,12 @@ jobs:
         run: python3 dev/check-transparency-cddl.py
       - name: Independent CDDL validates bounded admission carriers
         run: python3 dev/check-admission-carrier-cddl.py
+      - name: Independent CDDL validates Site root transition claims
+        working-directory: dev/cddl-oracle
+        run: |
+          for claim in ../../spec/vectors/site-root-transition/*.cbor; do
+            bundle exec cddl ../../spec/cddl/credentials/site-root-transition.cddl validate "$claim"
+          done
       - name: Reciprocal Nebula withdrawal witnesses and independent CDDL
         run: |
           cargo test -p prudent-core --test nebula_withdrawal_vectors
