@@ -74,7 +74,7 @@ func TestLockedLoggedCredentialReceipts(t *testing.T) {
 	}
 }
 
-func loggedFixtureBytes(l loggedHybrid44) []byte {
+func loggedFixtureBytes(l loggedEnvelope) []byte {
 	wire := appendBytes([]byte{0xa4, 0, 1, 1}, l.wire)
 	wire = appendBytes(append(wire, 2), l.opening[:])
 	wire = appendBytes(append(wire, 3, 0xa3, 0, 1, 1, 0xa3, 0, 1, 1), l.anchor.Public[:])
@@ -95,7 +95,7 @@ type loggedTestArtifact struct {
 	issuer  KeySet
 }
 
-func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedHybrid44, CredentialLogPin, transparency.CheckpointReceipt) {
+func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedEnvelope, CredentialLogPin, transparency.CheckpointReceipt) {
 	t.Helper()
 	const origin = "conformance.example/credential-log"
 	const name = "conformance.example/credential-log-key"
@@ -128,7 +128,7 @@ func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArt
 		}
 		return result, nil
 	})
-	var logged []loggedHybrid44
+	var logged []loggedEnvelope
 	for i, e := range entries {
 		item, err := decodeLoggedHybrid44(e.wire, maxCarrierCredential)
 		if err != nil {
@@ -235,15 +235,15 @@ func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name   string
-		change func(*loggedHybrid44)
+		change func(*loggedEnvelope)
 	}{
-		{"same ID with different signed scopes", func(l *loggedHybrid44) { l.wire = changed.wire }},
-		{"opening", func(l *loggedHybrid44) { l.opening[0] ^= 1 }},
-		{"index", func(l *loggedHybrid44) { l.index++ }},
-		{"path", func(l *loggedHybrid44) { l.path = slices.Clone(l.path); l.path[0][0] ^= 1 }},
-		{"anchor", func(l *loggedHybrid44) { l.anchor.Signature[0] ^= 1 }},
-		{"root", func(l *loggedHybrid44) { l.root[0] ^= 1 }},
-		{"embedded log identity", func(l *loggedHybrid44) { l.log[0] ^= 1 }},
+		{"same ID with different signed scopes", func(l *loggedEnvelope) { l.wire = changed.wire }},
+		{"opening", func(l *loggedEnvelope) { l.opening[0] ^= 1 }},
+		{"index", func(l *loggedEnvelope) { l.index++ }},
+		{"path", func(l *loggedEnvelope) { l.path = slices.Clone(l.path); l.path[0][0] ^= 1 }},
+		{"anchor", func(l *loggedEnvelope) { l.anchor.Signature[0] ^= 1 }},
+		{"root", func(l *loggedEnvelope) { l.root[0] ^= 1 }},
+		{"embedded log identity", func(l *loggedEnvelope) { l.log[0] ^= 1 }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			item := logged[0]

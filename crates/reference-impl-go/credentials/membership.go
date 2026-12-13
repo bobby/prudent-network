@@ -161,13 +161,13 @@ type membershipDecision struct {
 	haveHead      bool
 }
 
-func (d *membershipDecision) check(logged loggedHybrid44, purpose, issuer string, keys KeySet,
+func (d *membershipDecision) check(logged loggedEnvelope, purpose, issuer string, keys KeySet,
 	ref StatusReference, expires uint64) error {
 	receipt, err := d.sources.receipt(logged.reference())
 	if err != nil {
 		return err
 	}
-	if err := logged.verifyReceipt(purpose, keys, d.verifier.log, receipt, d.now); err != nil {
+	if err := logged.verifyReceipt(purpose, nil, keys, d.verifier.log, receipt, d.now); err != nil {
 		return err
 	}
 	if head := receipt.HeadFloor(); d.haveHead && head != d.head {

@@ -159,7 +159,7 @@ func checkLoggedHybrid44(wire []byte) error {
 	return err
 }
 
-type loggedHybrid44 struct {
+type loggedEnvelope struct {
 	envelope           *cose.Envelope
 	wire               []byte
 	opening, log, root [32]byte
@@ -168,11 +168,15 @@ type loggedHybrid44 struct {
 	path               [][32]byte
 }
 
-func decodeLoggedHybrid44(wire []byte, limit int) (loggedHybrid44, error) {
+func decodeLoggedHybrid44(wire []byte, limit int) (loggedEnvelope, error) {
+	return decodeLoggedEnvelope(wire, cose.Hybrid44, limit)
+}
+
+func decodeLoggedEnvelope(wire []byte, scheme cose.Scheme, limit int) (loggedEnvelope, error) {
 	if len(wire) > limit {
-		return loggedHybrid44{}, errCarrierBounds
+		return loggedEnvelope{}, errCarrierBounds
 	}
-	var out loggedHybrid44
+	var out loggedEnvelope
 	r := claimReader{wire: wire}
 	r.versionedMap(4, "logged envelope")
 	r.exact(0, 1, "COSE")
@@ -212,9 +216,9 @@ func decodeLoggedHybrid44(wire []byte, limit int) (loggedHybrid44, error) {
 		r.fail("log index outside tree")
 	}
 	if err := r.finish(); err != nil {
-		return loggedHybrid44{}, err
+		return loggedEnvelope{}, err
 	}
-	envelope, err := cose.Decode(out.wire, cose.Hybrid44, limit)
+	envelope, err := cose.Decode(out.wire, scheme, limit)
 	out.envelope = envelope
 	return out, err
 }

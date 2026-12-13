@@ -40,7 +40,7 @@ func newReaffirmationFixture(t *testing.T, statusDeadline uint64) reaffirmationF
 	}
 	siteEd, _, siteKeys := fixtureKeys(t, 0x50)
 	memberEd, _, _ := fixtureKeys(t, 0x40)
-	artifact := loggedFixtureBytes(loggedHybrid44{wire: wire, size: 1})
+	artifact := loggedFixtureBytes(loggedEnvelope{wire: wire, size: 1})
 	logged, pin, receipt := signedLoggedTestArtifacts(t, issuerTestTime, []loggedTestArtifact{{artifact, "member-vc", siteKeys}})
 	presentation, err := (Presentation{Member: loggedFixtureBytes(logged[0])}).Encode()
 	if err != nil {

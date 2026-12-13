@@ -158,7 +158,7 @@ func DecodeSiteRootProofs(wire []byte) (SiteRootProofs, error) {
 
 type decodedSiteRootProofs struct {
 	proofs      SiteRootProofs
-	successor   loggedHybrid44
+	successor   loggedEnvelope
 	claim       SiteRootTransition
 	predecessor *cose.Envelope
 	approvals   []*cose.Envelope

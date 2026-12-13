@@ -136,8 +136,8 @@ jobs:
         run: cargo test -p prudent-conformance --test kat_oracle
       - name: Rust verifies content commitments and detached bundle corpus
         run: cargo test -p prudent-core --all-features --test transparency_commitment
-      - name: Production checkpoint pinning and strict C2SP profile
-        run: cargo test -p prudent-admission --test checkpoint_standard_profile
+      - name: Production checkpoint profile and logged status mutations
+        run: cargo test -p prudent-admission --test checkpoint_standard_profile --test content_transparency
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
