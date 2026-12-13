@@ -117,6 +117,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["signed_authority"], true);
     assert_eq!(report["signed_authority_federation"], true);
+    assert_eq!(report["signed_authority_status_failure_isolated"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
     assert_eq!(report["atomic_publication"], true);

@@ -118,13 +118,20 @@ struct RegisteredMember {
     references: KnownStatusReferences,
 }
 
-/// Results from a native poll that can withdraw existing sessions without
-/// publishing an active member list.
+/// Confirmed withdrawals from a poll that publishes no active member list.
 #[derive(Debug, Default)]
 pub struct ConfirmedWithdrawals {
     pub revoked: HashSet<PubkeyThumbprint>,
     pub unavailable_buckets: usize,
     pub invalid_references: usize,
+    observed_at_ms: u64,
+}
+
+impl ConfirmedWithdrawals {
+    /// Time at completion of the withdrawal poll, after the clock checks.
+    pub fn observed_at_ms(&self) -> u64 {
+        self.observed_at_ms
+    }
 }
 
 struct Publication {
@@ -451,6 +458,7 @@ impl RevocationPoller {
             .into());
         }
         publication.now_ms = end;
+        outcome.observed_at_ms = end;
         Ok(outcome)
     }
 
