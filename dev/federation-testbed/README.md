@@ -450,6 +450,17 @@ Use the same staged SimpleX assets and virtual environment for the live
 Nebula drill. This adds nftables in the isolated Linux relay namespace.
 The SMP and XFTP ports accept ingress only through Nebula and loopback.
 The drill checks that the raw underlay cannot be used to reach those ports.
+One enrolled Linux endpoint runs on a separate LAN behind a router. Nebula
+and the SimpleX profile run on the enrolled endpoint, and the probe checks
+the routed underlay path and the correspondent code on the endpoint. It cuts
+the routed LAN link while the sender queues a message, checks that the
+recipient does not observe delivery in five seconds, and verifies fresh
+traffic for a retained device. After healing, the pending message and a
+fresh reply must arrive using the same correspondent code. The signed
+withdrawal and receiver restart checks then run against the same routed
+endpoint. This is an isolated Linux rehearsal. The physical two-site and
+mobile cases remain part of the field acceptance.
+
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'

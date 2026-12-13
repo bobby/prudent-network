@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-from lab_network import eventually, namespace, network_node, run, start, stop
+from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
 import simplex_lab
 
 VERSION = "1.12.0"
@@ -28,6 +28,10 @@ PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
 PUBLISHER_PORT = 24568
 SMP_PORT = 5223
 XFTP_PORT = 5443
+ROUTED_MEMBER = 2
+ROUTED_ADDRESS = "198.51.100.2"
+ROUTER_LAN_ADDRESS = "198.51.100.1"
+ROUTED_OUTAGE_OBSERVATION_SECONDS = 5
 PUBLISHER = """
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +119,32 @@ def config_path(directory, node):
     return directory / f"nebula-{node}.json"
 
 
+def underlay_address(index):
+    return ROUTED_ADDRESS if index == ROUTED_MEMBER else f"192.0.2.{index}"
+
+
+def attach_routed_member(stack, node_indices):
+    router = network_node(stack, ROUTED_MEMBER)
+    member = isolated_node(stack)
+    run(*namespace(router, "ip", "link", "add", "downstream", "type", "veth",
+                   "peer", "name", "upstream", "netns", str(member.pid)))
+    run(*namespace(router, "ip", "addr", "add", f"{ROUTER_LAN_ADDRESS}/30", "dev", "downstream"))
+    run(*namespace(router, "ip", "link", "set", "downstream", "up"))
+    run(*namespace(router, "sysctl", "-qw", "net.ipv4.ip_forward=1"))
+    run(*namespace(member, "ip", "addr", "add", f"{ROUTED_ADDRESS}/30", "dev", "upstream"))
+    run(*namespace(member, "ip", "link", "set", "upstream", "up"))
+    run(*namespace(member, "ip", "route", "add", "192.0.2.0/24", "via", ROUTER_LAN_ADDRESS))
+    nodes = {ROUTED_MEMBER: member}
+    for index in node_indices:
+        if index == ROUTED_MEMBER:
+            continue
+        node = network_node(stack, index)
+        run(*namespace(node, "ip", "route", "add", f"{ROUTED_ADDRESS}/32",
+                       "via", f"192.0.2.{ROUTED_MEMBER}"))
+        nodes[index] = node
+    return router, nodes
+
+
 def write_config(directory, node, node_indices, simplex_enabled):
     config = {
         "pki": {
@@ -124,8 +154,8 @@ def write_config(directory, node, node_indices, simplex_enabled):
             "blocklist": [OPERATOR_BLOCK] if node in (1, 5) else [],
             "disconnect_invalid": True,
         },
-        "listen": {"host": f"192.0.2.{node}", "port": 4242},
-        "static_host_map": {f"10.252.0.{peer}": [f"192.0.2.{peer}:4242"]
+        "listen": {"host": underlay_address(node), "port": 4242},
+        "static_host_map": {f"10.252.0.{peer}": [f"{underlay_address(peer)}:4242"]
                             for peer in node_indices if peer != node},
         "tun": {"dev": "nebula0"},
         "logging": {"format": "json", "level": "debug" if node in (1, 5) else "info"},
@@ -336,11 +366,18 @@ def authority_keys(program, directory):
     return subjects, keys, (program, "withdraw", authority_directory, start_ms)
 
 
-def start_simplex(stack, directory, nodes, assets):
+def start_simplex(stack, directory, router, nodes, assets):
     chat, smp_binary, xftp_binary = assets
     application = directory / "simplex"
     application.mkdir(mode=0o700)
-    simplex_lab.check_disconnected(nodes.values())
+    simplex_lab.check_disconnected([router, *nodes.values()])
+    route = json.loads(run(*namespace(nodes[ROUTED_MEMBER], "ip", "-j", "route", "get", "192.0.2.1")))
+    require(route[0].get("gateway") == ROUTER_LAN_ADDRESS
+            and route[0].get("prefsrc") == ROUTED_ADDRESS,
+            "enrolled device does not reach the receiver through the separate router")
+    interfaces = json.loads(run(*namespace(router, "ip", "-j", "link", "show")))
+    require(all(link["ifname"] != "nebula0" for link in interfaces),
+            "the separate router terminates Nebula")
     # The upstream relays may listen on all local addresses. Constrain
     # incoming app traffic to the receiver's Nebula interface and loopback.
     subprocess.run(namespace(nodes[1], "nft", "-f", "-"), input=f"""
@@ -383,10 +420,37 @@ table inet prudent_lab {{
     transferred, relay_files = simplex_lab.verify_transfer(
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
+    check_routed_member_outage(router, alice, bob, carol)
     return alice, bob, carol, {
+        "routed_member_verified_end_to_end": True,
+        "routed_member_pending_delivery_observed_during_cut": False,
+        "routed_member_pending_delivered_after_heal": True,
+        "routed_member_cut_observation_seconds": ROUTED_OUTAGE_OBSERVATION_SECONDS,
         "pre_withdrawal_xftp_bytes_verified": transferred,
         "relay_files_without_fixture_plaintext": relay_files,
     }
+
+
+def check_routed_member_outage(router, alice, bob, carol):
+    code = bob.command("/code Alice")["connectionCode"]
+    pending = "synthetic-routed-member-during-cut"
+    run(*namespace(router, "ip", "link", "set", "downstream", "down"))
+    try:
+        sent = bob.command(f"@Alice {pending}")
+        require(sent["type"] == "newChatItems" and simplex_lab.has_message(sent, pending),
+                "routed member's outgoing item was not queued locally")
+        simplex_lab.exchange(carol, alice, "Alice", "synthetic-retained-through-routed-cut")
+        simplex_lab.exchange(alice, carol, "Carol", "synthetic-retained-reply-through-routed-cut")
+        early = alice.observe("newChatItems", lambda event: simplex_lab.has_message(event, pending),
+                              seconds=ROUTED_OUTAGE_OBSERVATION_SECONDS)
+        require(early is None, "routed member's message crossed the disconnected link")
+    finally:
+        run(*namespace(router, "ip", "link", "set", "downstream", "up"))
+    alice.event("newChatItems", lambda event: simplex_lab.has_message(event, pending))
+    simplex_lab.exchange(alice, bob, "Bob", "synthetic-routed-member-reply-after-heal")
+    require(bob.command("/code Alice")["connectionCode"] == code
+            and alice.command("/code Bob")["connectionCode"] == code,
+            "the routed member's correspondent key changed after heal")
 
 
 def check_simplex_withdrawal(simplex, phase):
@@ -519,7 +583,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
-        nodes = {index: network_node(stack, index) for index in node_indices}
+        router, nodes = attach_routed_member(stack, node_indices)
         def launch_daemon(index, log_name):
             log = stack.enter_context((directory / log_name).open("w"))
             node = nodes[index]
@@ -545,7 +609,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         session = sessions[1]
         simplex = None
         if simplex_assets is not None:
-            simplex = start_simplex(stack, directory, nodes, simplex_assets)
+            simplex = start_simplex(stack, directory, router, nodes, simplex_assets)
 
         marker = marker_dir / f"{removed_subject}.revoked.yaml"
         publication_dir = directory / "publications"
@@ -785,7 +849,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                       (directory / f"node-{receiver}-restart.log").read_text().splitlines()]
             rejected_addresses = {event["from"]["direct"] for event in events
                                   if event.get("error") == "verify cert: certificate is in the block list"}
-            require({"192.0.2.2:4242", "192.0.2.3:4242"} <= rejected_addresses,
+            require({f"{underlay_address(index)}:4242" for index in (2, 3)} <= rejected_addresses,
                     f"receiver {receiver} did not report both blocked handshakes")
             retained = json.loads(run(*applier_for(receiver), "status"))
             require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
@@ -915,7 +979,7 @@ def main():
         expected = f"Version: {VERSION}"
         for binary in (nebula, certificate):
             require(run(binary, "-version") == expected, f"{binary} must be Nebula {VERSION}")
-        required_tools = ("ip", "unshare", "nsenter")
+        required_tools = ("ip", "unshare", "nsenter", "sysctl")
         if args.simplex_bin_dir is not None:
             required_tools += ("nft",)
         for name in required_tools:
