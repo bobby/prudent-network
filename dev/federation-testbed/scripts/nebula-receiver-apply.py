@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from nebula_withdrawal_io import (
     ApplyError, FINGERPRINT, MAX_SIGNED_SNAPSHOT_BYTES, RECEIVER_LABEL,
-    atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load,
+    atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load, publisher_identity,
     validate_transition, verified_snapshot,
 )
 
@@ -199,6 +199,16 @@ def apply_snapshot(args, state_path, target, source):
     return target, target["generation"], False
 
 
+def retry_retained_reload(args, state_path):
+    target, _, pending, source = read_state(state_path, required=True)
+    if not pending:
+        return
+    _, expected_source = publisher_identity(args.deployment, args.publisher)
+    if source != expected_source:
+        raise ApplyError("withdrawal source differs from the retained publisher and deployment")
+    apply_snapshot(args, state_path, target, source)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", type=Path, required=True)
@@ -234,17 +244,26 @@ def main():
         state_dir = args.continuity_dir
         if state_dir.resolve().is_relative_to(args.config_dir.resolve()):
             raise ApplyError("independent withdrawal state must be outside the Nebula config directory")
+    transfer_failure = None
     if args.operation == "sync-signed":
         with tempfile.TemporaryDirectory() as directory:
             args.snapshot = Path(directory) / "withdrawals.cose"
-            fetch_snapshot(args, args.snapshot)
-            target, source = verify_snapshot(args)
+            try:
+                fetch_snapshot(args, args.snapshot)
+            except ApplyError as error:
+                transfer_failure = error
+            else:
+                target, source = verify_snapshot(args)
     elif args.operation in ("apply", "apply-signed", "stage-signed"):
         target, source = verify_snapshot(args)
     with ExitStack() as locks:
         for path in sorted({state_dir, args.config_dir}, key=lambda path: path.resolve()):
             locks.enter_context(exclusive(path))
         state_path = state_dir / STATE_NAME
+        if transfer_failure is not None:
+            if args.continuity_dir is not None:
+                retry_retained_reload(args, state_path)
+            raise transfer_failure
         if args.operation == "init-continuity":
             initialize_continuity(args.config_dir, state_path)
             return 0

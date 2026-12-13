@@ -233,8 +233,11 @@ deployment's authorized client certificates and disable request histories.
 The one-shot receiver command can run under the operator's usual scheduler.
 It verifies the HTTPS server identity and then verifies the signed artifact
 before updating the receiver. The endpoint must speak HTTP/1.1 over TLS 1.3
-and provide a `Content-Length` for the binary artifact. A failed poll exits
-without changing the locally retained withdrawal state.
+and provide a `Content-Length` for the binary artifact. If the transfer fails
+and independent continuity storage contains a pending target for the
+configured publisher and deployment, the receiver retries that retained
+reload. The sync still exits unsuccessfully to report the failed transfer.
+Use `status` to check whether the retained generation is now acknowledged.
 
 ```sh
 python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \

@@ -1012,7 +1012,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 eventually(lambda: publisher_listening(receiver),
                            f"isolated publisher not reachable from receiver {receiver}")
 
-        def apply(path, receiver=1, *, route=None, authority=None, credentials=None):
+        def apply(path, receiver=1, *, route=None, authority=None, credentials=None, pin=None):
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
@@ -1029,7 +1029,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             cert, key = credentials or client_credentials[receiver]
             return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
                              "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
-                             "--publisher", publisher, "--transport-ca", authority or ca,
+                             "--publisher", pin or publisher, "--transport-ca", authority or ca,
                              "--client-cert", cert, "--client-key", key)
         previous = directory / "previous-inventory.json"
         previous.write_text(run(*inventory, "snapshot"), encoding="utf-8")
@@ -1150,13 +1150,6 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         require_rejected("inventory conflicts with the retained generation", *apply(conflict))
         receiver_log = directory / "node-1.log"
         reload_requested_at = time.monotonic()
-        applied = json.loads(run(*apply(target)))
-        require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
-                "target receiver acknowledgement missing")
-        if signing_fixture is not None:
-            require_rejected("withdrawal source differs from the retained publisher and deployment",
-                             *unsigned_apply, "--snapshot", target)
-        first_ack_ms = round((time.monotonic() - decision_at) * 1000)
         continued_after_reload = False
 
         def session_denied():
@@ -1166,9 +1159,40 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 continued_after_reload = True
             return outcome == "denied"
 
-        eventually(session_denied, "established TCP session still delivered after withdrawal", seconds=18)
-        observed_denial_ms = round((time.monotonic() - reload_requested_at) * 1000)
-        first_denial_ms = round((time.monotonic() - decision_at) * 1000)
+        if signing_fixture is not None:
+            publisher_route = ("ip", "route", "add", "unreachable", f"{publisher_address(1)}/32")
+            run(*namespace(nodes[1], *publisher_route))
+            try:
+                require(not publisher_listening(), "receiver still reached the withdrawal publisher")
+                wrong_pin = directory / "wrong-offline-publisher.cbor"
+                wrong_pin.write_bytes(signing_fixture[2].read_bytes() + b"\x00")
+                result = subprocess.run(apply(target, pin=wrong_pin), capture_output=True, timeout=12)
+                require(result.returncode != 0 and json.loads(run(*applier, "status")) == pending
+                        and ping(session) == "echo", "offline reload accepted a different publisher binding")
+                reload_requested_at = time.monotonic()
+                require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target))
+                applied = json.loads(run(*applier, "status"))
+                require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
+                        "the receiver did not acknowledge the retained target without its publisher")
+                acknowledged_at = time.monotonic()
+                eventually(session_denied, "the retained withdrawal did not end the live session offline", seconds=18)
+                denied_at = time.monotonic()
+                require(not echo_once(nodes[3]) and echo_once(nodes[4]),
+                        "offline reload failed to deny fresh withdrawn access or preserve the control")
+            finally:
+                run(*namespace(nodes[1], "ip", "route", "del", "unreachable", f"{publisher_address(1)}/32"))
+            require_rejected("withdrawal source differs from the retained publisher and deployment",
+                             *unsigned_apply, "--snapshot", target)
+        else:
+            applied = json.loads(run(*apply(target)))
+            require(applied["last_acknowledged_generation"] == 3 and not applied["reload_pending"],
+                    "target receiver acknowledgement missing")
+            acknowledged_at = time.monotonic()
+            eventually(session_denied, "established TCP session still delivered after withdrawal", seconds=18)
+            denied_at = time.monotonic()
+        first_ack_ms = round((acknowledged_at - decision_at) * 1000)
+        observed_denial_ms = round((denied_at - reload_requested_at) * 1000)
+        first_denial_ms = round((denied_at - decision_at) * 1000)
         receiver_outcomes = {1: {"acknowledged_generation": 3, "decision_to_ack_ms": first_ack_ms,
                                  "decision_to_established_denial_ms": first_denial_ms}}
         if signing_fixture is not None:
@@ -1316,6 +1340,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "signed_authority_status_failure_isolated": authority_fixture is not None,
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
+            "pending_reload_recovered_without_publisher": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
             "inventory_recovery_checked": signing_fixture is not None,
             "clock_regression_blocked_issuance": authority_fixture is not None,
