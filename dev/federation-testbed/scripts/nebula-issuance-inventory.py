@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Record verified Nebula certificates and project receiver withdrawal state."""
+"""Issue and record Nebula certificates and project receiver withdrawal state."""
 
 import argparse
+import base64
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import ipaddress
 import json
@@ -14,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 import yaml
 
@@ -120,7 +123,18 @@ def nebula_cert(executable, arguments, data=None):
     return result.stdout
 
 
-def verify_issuance(args):
+@dataclass(frozen=True)
+class IssuancePolicy:
+    subject: str
+    vc_id: str
+    public_key: str
+    scopes: set
+    approved_networks: set
+    seconds: int
+    deadline: int
+
+
+def issuance_policy(args):
     manifest = artifact(args.manifest, {"name", "vc_id", "groups", "host_pubkey_x25519_hex",
                                         "duration_secs", "not_after_ms"})
     subject = identifier(manifest["name"], HEX32, "manifest subject")
@@ -132,11 +146,19 @@ def verify_issuance(args):
     if (type(seconds) is not int or not 0 < seconds <= MAX_DURATION_SECONDS
             or type(deadline) is not int or not 0 < deadline < 2**63):
         raise InvalidInput("invalid manifest validity")
-    executable = args.nebula_cert.resolve(strict=True)
+    return IssuancePolicy(subject, vc_id, public_key, scopes, approved_networks, seconds, deadline)
+
+
+def checked_cert_binary(path):
+    executable = path.resolve(strict=True)
     if nebula_cert(executable, ["-version"]).strip() != f"Version: {VERSION}".encode():
         raise InvalidInput(f"expected nebula-cert {VERSION}")
-    certificate = bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES)
-    ca_bundle = bounded_bytes(args.ca, MAX_CA_BYTES)
+    return executable
+
+
+def verify_issuance(executable, certificate, ca_bundle, policy):
+    if not certificate or len(certificate) > MAX_CERTIFICATE_BYTES:
+        raise InvalidInput("missing or oversized input")
     # Both invocations see exactly the same certificate bytes. The CA snapshot
     # prevents replacement of the on-disk inputs during verification.
     with tempfile.TemporaryDirectory() as directory:
@@ -150,15 +172,34 @@ def verify_issuance(args):
     details = cert["details"]
     start, expiry = epoch_ms(details["notBefore"]), epoch_ms(details["notAfter"])
     if (details["isCa"] is not False or cert["curve"] != "CURVE25519"
-            or details["name"] != subject or cert["publicKey"] != public_key
-            or groups(details["groups"]) != scopes
-            or networks(details["networks"]) != approved_networks
+            or details["name"] != policy.subject or cert["publicKey"] != policy.public_key
+            or groups(details["groups"]) != policy.scopes
+            or networks(details["networks"]) != policy.approved_networks
             or details["unsafeNetworks"] not in (None, [])
-            or not 0 < expiry - start <= seconds * 1000 or expiry > deadline):
+            or not 0 < expiry - start <= policy.seconds * 1000 or expiry > policy.deadline):
         raise InvalidInput("verified certificate does not match the Prudent manifest and endpoint networks")
     fingerprint = identifier(cert["fingerprint"], HEX32, "certificate fingerprint")
     issuer = identifier(details["issuer"], HEX32, "CA fingerprint")
-    return fingerprint, subject, issuer, vc_id, expiry
+    return fingerprint, policy.subject, issuer, policy.vc_id, expiry
+
+
+def sign_certificate(executable, args, policy):
+    seconds_left = (policy.deadline - time.time_ns() // 1_000_000) // 1000
+    seconds = min(policy.seconds, seconds_left, args.max_duration_seconds)
+    if not 0 < args.max_duration_seconds <= MAX_DURATION_SECONDS or seconds <= 0:
+        raise InvalidInput("no permitted certificate lifetime remains")
+    if any("," in scope for scope in policy.scopes):
+        raise InvalidInput("Nebula signer cannot encode a comma in a group name")
+    public_key = base64.b64encode(bytes.fromhex(policy.public_key))
+    pem = b"-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" + public_key + (
+        b"\n-----END NEBULA X25519 PUBLIC KEY-----\n"
+    )
+    return nebula_cert(executable, [
+        "sign", "-ca-crt", args.signing_ca, "-ca-key", args.signing_key,
+        "-name", policy.subject, "-duration", f"{seconds}s",
+        "-networks", ",".join(sorted(map(str, policy.approved_networks))),
+        "-groups", ",".join(sorted(policy.scopes)), "-in-pub", "-", "-out-crt", "-",
+    ], pem)
 
 
 SCHEMA = """
@@ -232,6 +273,22 @@ def read_marker(path):
     return subject
 
 
+def check_pending_withdrawal(directory, subject):
+    metadata = directory.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o022):
+        raise InvalidInput("withdrawal directory must be owned and writable only by the operator")
+    marker = directory / f"{subject}.revoked.yaml"
+    try:
+        metadata = marker.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InvalidInput("unsafe pending withdrawal marker")
+    read_marker(marker)
+    raise InvalidInput("subject already withdrawn")
+
+
 def read_spool(path):
     subjects = set()
     with os.scandir(path) as entries:
@@ -279,9 +336,16 @@ def main():
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
     register = operations.add_parser("record")
-    for path in ("manifest", "certificate", "ca", "nebula-cert"):
-        register.add_argument(f"--{path}", type=Path, required=True)
-    register.add_argument("--network", action="append", required=True)
+    register.add_argument("--certificate", type=Path, required=True)
+    issue = operations.add_parser("issue")
+    issue.add_argument("--signing-ca", type=Path, required=True)
+    issue.add_argument("--signing-key", type=Path, required=True)
+    issue.add_argument("--withdrawal-dir", type=Path, required=True)
+    issue.add_argument("--max-duration-seconds", type=int, default=MAX_DURATION_SECONDS)
+    for operation in (register, issue):
+        for path in ("manifest", "ca", "nebula-cert"):
+            operation.add_argument(f"--{path}", type=Path, required=True)
+        operation.add_argument("--network", action="append", required=True)
     withdraw = operations.add_parser("withdraw")
     withdraw.add_argument("--marker", type=Path, required=True)
     spool = operations.add_parser("withdraw-spool")
@@ -301,19 +365,31 @@ def main():
             database.commit()
             print(json.dumps(result))
             return
-        if args.operation == "record":
-            record = verify_issuance(args)
+        certificates = args.operation in {"record", "issue"}
+        if certificates:
+            policy = issuance_policy(args)
+            executable = checked_cert_binary(args.nebula_cert)
+            ca_bundle = bounded_bytes(args.ca, MAX_CA_BYTES)
+            certificate = (sign_certificate(executable, args, policy) if args.operation == "issue"
+                           else bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES))
+            record = verify_issuance(executable, certificate, ca_bundle, policy)
         elif args.operation == "withdraw":
             subjects = [read_marker(args.marker)]
         else:
             subjects = read_spool(args.directory)
         database.execute("PRAGMA synchronous = FULL")
         database.execute("BEGIN IMMEDIATE")
-        if args.operation == "record":
+        if certificates:
+            if args.operation == "issue":
+                check_pending_withdrawal(args.withdrawal_dir, policy.subject)
+                if time.time_ns() // 1_000_000 >= record[-1]:
+                    raise InvalidInput("certificate expired before it could be recorded")
             record_issuance(database, record)
         else:
             record_withdrawals(database, subjects)
         database.commit()
+        if args.operation == "issue":
+            sys.stdout.buffer.write(certificate)
 
 
 if __name__ == "__main__":

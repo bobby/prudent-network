@@ -101,10 +101,12 @@ except OSError:
 """
 
 
-def require_rejected(reason, *command):
+def require_rejected(reason, *command, empty_stdout=False):
     result = subprocess.run(command, capture_output=True, text=True, timeout=12)
     require(result.returncode != 0 and result.stderr.strip() == reason,
             f"inventory did not reject input as expected: {reason}")
+    if empty_stdout:
+        require(not result.stdout, "rejected issuer released certificate bytes")
 
 
 def config_path(directory, node):
@@ -325,6 +327,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
     run(*inventory, "init")
     fingerprints = []
     recorded_commands = []
+    reissue_command = None
     hosts = [(1, "receiver-one", "original"), (2, removed_subject, "original"),
              (3, removed_subject, "renewal"), (4, retained_subject, "renewal")]
     receiver_indices = (1,)
@@ -341,15 +344,45 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             signing_key_args = ("-in-pub", public)
         else:
             signing_key_args = ("-out-key", key_path)
-        run(certificate, "sign", "-ca-crt", directory / f"{ca}.crt", "-ca-key", directory / f"{ca}.key",
-            "-name", name, "-duration", "30m", "-networks", f"10.252.0.{index}/24",
-            "-groups", "peers", "-out-crt", output, *signing_key_args)
+        if authority_fixture is not None and name == removed_subject:
+            issue = (*inventory, "issue", "--nebula-cert", certificate,
+                     "--signing-ca", directory / f"{ca}.crt", "--signing-key", directory / f"{ca}.key",
+                     "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900")
+            if index == 2:
+                stale_manifest = directory / "expired-manifest.yaml"
+                stale_manifest.write_text(json.dumps(claims | {"not_after_ms": 1}))
+                require_rejected("no permitted certificate lifetime remains", *issue,
+                                 "--ca", directory / "trust.crt", "--manifest", stale_manifest,
+                                 "--withdrawal-dir", marker_dir, empty_stdout=True)
+                require_rejected("nebula-cert rejected the input", *issue,
+                                 "--ca", directory / "renewal.crt", "--manifest", manifest,
+                                 "--withdrawal-dir", marker_dir, empty_stdout=True)
+                require(json.loads(run(*inventory, "snapshot"))["generation"] == 0,
+                        "rejected issuance advanced the inventory")
+                saved_manifest = directory / "pre-withdrawal-manifest.yaml"
+                saved_manifest.write_bytes(manifest.read_bytes())
+                reissue_command = (*issue, "--ca", directory / "trust.crt", "--manifest", saved_manifest)
+            output.write_bytes(subprocess.check_output(
+                (*issue, "--ca", directory / "trust.crt", "--manifest", manifest,
+                 "--withdrawal-dir", marker_dir), timeout=12,
+            ))
+            require(json.loads(run(*inventory, "snapshot"))["generation"] == index - 1,
+                    "certificate was released without its inventory generation")
+        else:
+            run(certificate, "sign", "-ca-crt", directory / f"{ca}.crt", "-ca-key", directory / f"{ca}.key",
+                "-name", name, "-duration", "30m", "-networks", f"10.252.0.{index}/24",
+                "-groups", "peers", "-out-crt", output, *signing_key_args)
         if name == removed_subject:
             printed = json.loads(run(certificate, "print", "-json", "-path", output))
             require(len(printed) == 1, "expected one issued certificate")
             cert, = printed
             fingerprints.append(cert["fingerprint"])
             expiry = datetime.fromisoformat(cert["details"]["notAfter"])
+            if authority_fixture is not None:
+                start_at = datetime.fromisoformat(cert["details"]["notBefore"])
+                require(0 < (expiry - start_at).total_seconds() <= 900
+                        and int(expiry.timestamp() * 1000) <= claims["not_after_ms"],
+                        "issued certificate exceeded the approved lifetime")
             if manifest is None:
                 manifest = directory / f"prudent-manifest-{index}.yaml"
                 claims = {
@@ -444,6 +477,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "authority retained the withdrawn member's manifest")
             require((marker_dir / f"{retained_subject}.yaml").is_file(),
                     "authority removed the retained member's manifest")
+        if reissue_command is not None:
+            require_rejected("subject already withdrawn", *reissue_command,
+                             "--withdrawal-dir", marker_dir, empty_stdout=True)
         if signing_fixture is not None:
             update = json.loads(run(*normal_publish))
             require(update["published_generation"] == 3 and update["changed"],
@@ -460,6 +496,11 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         else:
             run(*inventory, "withdraw", "--marker", marker)
             run(*inventory, "withdraw", "--marker", marker)
+        if reissue_command is not None:
+            restored_spool = directory / "empty-restore-spool"
+            restored_spool.mkdir(mode=0o700)
+            require_rejected("subject already withdrawn", *reissue_command,
+                             "--withdrawal-dir", restored_spool, empty_stdout=True)
         require_rejected("subject already withdrawn", *inventory, *recorded_commands[0])
         published = json.loads(run(*inventory, "snapshot"))
         if signing_fixture is not None:

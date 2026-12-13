@@ -45,10 +45,30 @@ Authenticated multi-receiver distribution and mobile apply behavior remain
 ## Operate the local Nebula issuance inventory
 
 Use a private directory owned by the inventory operator, with mode `0700`.
-Keep the trusted CA bundle and Prudent artifact inputs under operator control.
-A cert signer should use the manifest's remaining absolute lifetime and hold
-back the certificate until `record` succeeds. Supply every approved endpoint
-address including its prefix. Repeat `--network` for a multi-address endpoint.
+Keep the signing key, trusted CA bundle, and agent manifest and withdrawal
+spool under operator control. Use the manifest emitted by the local admission
+agent. Supply every approved endpoint address including its prefix. Repeat
+`--network` for a multi-address endpoint.
+
+Use `issue` to derive the certificate's public key and groups from the
+manifest, cap its duration, verify the resulting certificate against the
+receiver CA bundle, and commit its fingerprint before emitting the certificate
+PEM. It checks both recorded withdrawals and the local marker for the member.
+The member already holds the corresponding device private key.
+
+```sh
+inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
+python3 "$inventory" --inventory "$private_dir/nebula.sqlite" issue \
+  --manifest "$manifest" --withdrawal-dir "$marker_dir" \
+  --signing-ca "$signing_ca" --signing-key "$signing_key" --ca "$ca_bundle" \
+  --nebula-cert "$nebula_cert" --network 10.252.0.5/24 \
+  --max-duration-seconds "$approved_lifetime_seconds" > "$staged_certificate"
+```
+
+Deliver the certificate only after the command succeeds. If delivery fails
+after commit, retain the inventory entry so future withdrawal still covers the
+certificate. Use `record` to import certificates signed elsewhere before
+relying on the inventory.
 
 ```sh
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
