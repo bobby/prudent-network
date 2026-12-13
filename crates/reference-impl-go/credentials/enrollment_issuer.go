@@ -33,6 +33,7 @@ var (
 	ErrEnrollmentToken     = errors.New("enrollment token is absent, expired, or redeemed")
 	ErrEnrollmentCollision = errors.New("enrollment code or token is already reserved")
 	ErrEnrollmentCapacity  = errors.New("enrollment store capacity exceeded")
+	errEnrollmentProof     = errors.New("enrollment proof verification failed")
 	ErrEnrollmentClock     = errors.New("enrollment issuer clock moved backward")
 )
 
@@ -277,7 +278,7 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 		return nil, ErrThumbprint
 	}
 	if err := VerifyEnrollmentProof(req.Proof, reservation.nonce, s.site, req.Keys.Ed25519[:]); err != nil {
-		return nil, err
+		return nil, errors.Join(errEnrollmentProof, err)
 	}
 	reservation.mu.Lock()
 	defer reservation.mu.Unlock()

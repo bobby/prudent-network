@@ -100,6 +100,11 @@ jobs:
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
+      - name: Rust wallet redeems once with the independent Go HTTPS issuer
+        working-directory: crates/reference-impl-go
+        env:
+          PRUDENT_TEST_RUST_WALLET: "1"
+        run: go test -mod=readonly ./credentials -race -count=1 -run '^TestRustWalletUsesGoEnrollmentHTTPS$'
       - name: Install pinned CDDL validator
         run: cargo install cddl --version 0.10.5 --locked
       - name: CDDL validates the actual COSE shape corpus
