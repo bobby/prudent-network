@@ -17,6 +17,9 @@ pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pr
 /// this string; the wallet echoes it in `CredentialRequest`.
 pub const SUPPORTED_CREDENTIAL_CONFIGURATION_ID: &str = "MeshMembershipCredential";
 
+/// Wire format for a logged Member VC in a credential response.
+pub const MEMBER_CREDENTIAL_FORMAT: &str = "cose_sign_admission_vc";
+
 // --- L7 size caps for JSON String / Vec<String> fields -------------------
 //
 // Every adversary-decoded String/Vec field bounds its length at

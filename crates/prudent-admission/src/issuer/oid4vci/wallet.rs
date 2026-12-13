@@ -1,0 +1,113 @@
+//! Wallet operations for one witnessed device and its selected Site.
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use prudent_core::{
+    capability::Scope,
+    clock::DecisionTime,
+    credentials::{CredentialError, DidUri, MemberVC},
+    identity::{KeySetBytes, PubkeyThumbprint, SecretKeyBundle, ThumbprintError},
+    transparency::{BundleError, LoggedEnvelope44},
+};
+use thiserror::Error;
+
+use crate::verifier::{VerifiedClaim, Verifier, VerifierError, VerifierInput};
+
+use super::{
+    issuer::build_proof,
+    types::{
+        SubjectKeysWire, MAX_OID4VCI_ENVELOPE_STRING_BYTES, SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
+    },
+    CredentialRequest, CredentialResponse, OID4VCIError,
+};
+
+#[derive(Debug, Error)]
+pub enum EnrollmentResponseError {
+    #[error("unexpected credential response format")]
+    Format,
+    #[error("invalid or oversized credential response encoding")]
+    Encoding,
+    #[error(transparent)]
+    Bundle(#[from] BundleError),
+    #[error(transparent)]
+    Claim(#[from] CredentialError),
+    #[error(transparent)]
+    Verification(#[from] VerifierError),
+    #[error("credential issuer does not match the selected enrollment Site")]
+    Issuer,
+    #[error("credential subject does not match the enrolled device keys")]
+    Device,
+}
+
+/// Client-side binding for an enrollment. The caller keeps the member keys on
+/// the device and selects the issuer using its trusted enrollment configuration.
+pub struct DeviceEnrollment<'a> {
+    issuer: &'a DidUri,
+    keys: &'a SecretKeyBundle,
+    public: KeySetBytes,
+}
+
+impl<'a> DeviceEnrollment<'a> {
+    pub fn new(issuer: &'a DidUri, keys: &'a SecretKeyBundle) -> Self {
+        Self {
+            issuer,
+            keys,
+            public: KeySetBytes::from(&keys.public_keys()),
+        }
+    }
+
+    /// Identifier to share with the enrollment witness before requesting an offer.
+    pub fn thumbprint(&self) -> Result<PubkeyThumbprint, ThumbprintError> {
+        self.public.thumbprint()
+    }
+
+    /// Build a request that presents only the public keys and their proof.
+    pub fn credential_request(&self, c_nonce: &str) -> Result<CredentialRequest, OID4VCIError> {
+        Ok(CredentialRequest {
+            credential_configuration_id: SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
+            proof: build_proof(c_nonce, self.issuer, &self.keys.ed25519)?,
+            subject_keys: SubjectKeysWire::from_keyset_bytes(&self.public),
+        })
+    }
+
+    /// Verify a returned bundle through the configured admission policy and
+    /// check its exact issuer and device keys before installation or handoff.
+    /// The caller supplies current trusted time and a verifier configured
+    /// with the approved issuer, status source and authenticated checkpoint.
+    pub async fn verify_credential(
+        &self,
+        response: &CredentialResponse,
+        verifier: &Verifier,
+        required_capability: Scope,
+        time: DecisionTime,
+    ) -> Result<(LoggedEnvelope44, VerifiedClaim), EnrollmentResponseError> {
+        if response.format != super::types::MEMBER_CREDENTIAL_FORMAT {
+            return Err(EnrollmentResponseError::Format);
+        }
+        if response.credential.len() > MAX_OID4VCI_ENVELOPE_STRING_BYTES {
+            return Err(EnrollmentResponseError::Encoding);
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(&response.credential)
+            .map_err(|_| EnrollmentResponseError::Encoding)?;
+        let credential =
+            LoggedEnvelope44::decode_with_limit(&bytes, MAX_OID4VCI_ENVELOPE_STRING_BYTES * 3 / 4)?;
+        // Reject a response for a different enrollment before looking up
+        // status or other authority state. A matching claim still needs the
+        // complete verifier; its decoded fields alone establish no authority.
+        let claim = MemberVC::decode_from_envelope(&credential.envelope)?;
+        if &claim.issuer != self.issuer {
+            return Err(EnrollmentResponseError::Issuer);
+        }
+        if claim.subject_keys != self.public {
+            return Err(EnrollmentResponseError::Device);
+        }
+        let verified = verifier
+            .verify_async(VerifierInput::new(
+                credential.clone(),
+                required_capability,
+                time,
+            ))
+            .await?;
+        Ok((credential, verified))
+    }
+}

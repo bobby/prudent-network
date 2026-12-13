@@ -395,7 +395,7 @@ impl OID4VCIIssuer {
         // Build response.
         let envelope_bytes = envelope.encode()?;
         let response = CredentialResponse {
-            format: "cose_sign_admission_vc".into(),
+            format: super::types::MEMBER_CREDENTIAL_FORMAT.into(),
             credential: B64URL.encode(&envelope_bytes),
         };
         // Only a complete, logged response consumes the single-use allowance.
