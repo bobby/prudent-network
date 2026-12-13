@@ -160,8 +160,13 @@ For `"outcome":"observed"`, include these additional fields.
 - Record `baseline_allowed` from the pre-withdrawal traffic check with that
   certificate and `control_delivered` from the unaffected client's traffic
   after denial. For live cases also observe the connection carrying traffic
-  before withdrawal. Check that the target certificate remains valid apart
-  from withdrawal during the observation.
+  before withdrawal. Record `credential_valid_for_ms`, a conservative
+  lower bound in milliseconds from the case's elapsed-time origin to the
+  earliest the tested certificate could expire at the receiver. Use the
+  certificate's expiry, the receiver's time at that origin, and the
+  approved clock uncertainty. Record zero if the certificate may already
+  have expired. Keep the underlying clock and certificate evidence in the
+  restricted record. The bound must extend beyond the end of the watch.
 - Record `applied_generation` and monotonic `apply_ms` at the receiver's
   acknowledgement or confirmed recovery of the already acknowledged
   generation. Record `fresh_denial_ms` at the first observed sustained
@@ -173,9 +178,10 @@ For `"outcome":"observed"`, include these additional fields.
   and startup of the recovered receiver for `restart` and `older-restore`.
   Keep the complete decision-to-denial timeline in restricted evidence. Test
   fresh access against the running receiver after startup.
-- Record `sustained_ms` as the measured observation window after achieving
-  all required denial outcomes. Exercise both the denied path and retained
-  control during that window.
+- Record `watch_started_ms` from the same elapsed-time origin. Start the
+  watch after all required denial outcomes and record its measured duration
+  as `sustained_ms`. Exercise both the denied path and retained control
+  throughout that window.
 
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
