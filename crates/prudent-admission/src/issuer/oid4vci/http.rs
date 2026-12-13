@@ -128,14 +128,17 @@ async fn token(
     let Some(material) = state.material.token() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     };
-    match state.issuer.handle_token_request(
-        &request,
-        material.access_token,
-        material.nonce,
-        DecisionTime::new(state.clock),
-    ) {
-        Ok(token) => response(StatusCode::OK, token),
-        Err(error_value) => issuer_error(error_value),
+    let time = DecisionTime::new(state.clock);
+    match tokio::task::spawn_blocking(move || {
+        state
+            .issuer
+            .handle_token_request(&request, material.access_token, material.nonce, time)
+    })
+    .await
+    {
+        Ok(Ok(token)) => response(StatusCode::OK, token),
+        Ok(Err(error_value)) => issuer_error(error_value),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
 }
 

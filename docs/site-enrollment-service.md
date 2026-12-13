@@ -36,18 +36,29 @@ member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
 status_capacity = 131072
+status_snapshot = "/etc/prudent/enrollment-status.cbor"
+status_history = "/var/lib/prudent-enrollment/status.sqlite"
+status_history_id = "<printed store_id>"
 log_submit_url = "https://log.example/api/v2/log/entries"
 log_tls_root_der = "/etc/prudent/log-tls-root.der"
 log_origin = "log.example/site"
 log_verifier_key = "<approved C2SP verifier key>"
 ```
 
-Configure the exact canonical URL, bucket number, and bit count from the
-Site's current signed status publication. Allocate an unused slot whose bit
-is clear. The issuer validates the configured range and remembers every slot
-it reserves for this Site, status URL, and bucket. Preserve the slot directory
-in the Site's protected backups. A reserved slot remains reserved after a
-failed offer or service restart. For a fresh offer, use another unused slot.
+Initialize the status history using the [protected history
+procedure](status-history.md#first-initialization). Save the printed store ID
+in the service configuration. Supply a current Site-signed bucket in the
+admission snapshot and update that file by atomic replacement. Configure the
+canonical URL, bucket number and capacity for the selected issuance list.
+
+Select an unused clear slot in an unfrozen bucket. The issuer verifies the
+signed bucket and checks the slot before reserving it. It checks current
+status again when exchanging the offer and before and after logging a
+credential. Missing, expired or rolled-back status stops issuance. A
+temporary status failure after logging leaves the same request available
+for retry within its existing deadlines. Preserve the slot directory and
+status history in the Site's protected backups. A reserved slot remains
+reserved after a failed offer or service restart.
 
 Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
 the Site operator account. Have the service supervisor own the socket paths
