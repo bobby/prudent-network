@@ -1,0 +1,23 @@
+# ADR-0158 — Reconcile enrollment records before signing Nebula withdrawals
+
+**Status:** Accepted for implementation
+
+**Related:** #57, #63, #71, #78, ADR-0153, ADR-0155, ADR-0157. L7, L11, L12.
+
+The publisher can scan its private enrollment record directory before consuming
+the withdrawal spool. Bounded batch reconciliation uses one configured status
+refresh and one lookup per referenced bucket identity per scan. It follows all
+recorded references for each enrollment. Multiple records for the same device
+may confirm one withdrawal marker.
+
+A malformed record or unavailable source produces a redacted failure count.
+Other authenticated withdrawals still reach the spool. If the reconciliation
+process fails entirely, publish existing confirmed markers and report failure.
+The normal signed publication and monotonic inventory rules still apply.
+An incomplete result exits unsuccessfully even if it publishes a stronger
+inventory. A scheduled publisher must surface that result to the operator.
+
+The directory holds private enrollment records, with JSON filenames selected
+for processing. Atomically written temporary files are ignored. Keep it
+separate from the served publications. The managed Linux publisher uses the
+same deployment identifier for reconciliation and publication.

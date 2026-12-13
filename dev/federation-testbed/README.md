@@ -245,6 +245,17 @@ Keep directory listing disabled. For a separate web service account, use a
 setgid publication directory with a group authorized to read the artifact.
 The publisher emits the file with mode `0640`.
 
+The publisher unit uses a `prudent-meshd` build with `nebula-enrollment`
+and the Site's issuer configuration at
+`/etc/prudent-nebula-publisher/issuer.toml`. Give the publisher a private
+`/var/lib/prudent-nebula-publisher/enrollments` directory for its verified
+`.json` records, a private `markers` spool, and an `authority` directory
+for the configured protected status history. Keep these paths out of the
+served publications directory. Each activation scans enrollment records
+once before publishing. A failed source or invalid record appears in the
+aggregate reconciliation report. Confirmed withdrawals still publish, and
+the service reports a nonzero result when reconciliation is incomplete.
+
 The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
 receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
 must use the same private `/etc/nebula` directory and operating-system account

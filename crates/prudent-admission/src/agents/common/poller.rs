@@ -134,16 +134,27 @@ impl ConfirmedWithdrawals {
     }
 }
 
-/// Check one previously verified device's recorded status dependencies.
-/// The result can only withdraw authority. Retained denials remain usable
-/// when another source is unavailable.
-pub fn confirm_subject_withdrawal(
+/// Check previously verified devices' recorded status dependencies in one
+/// scan. The result can only withdraw authority. An unavailable reference
+/// does not suppress authenticated denials from another reference.
+pub fn confirm_recorded_withdrawals(
     provider: &dyn StatusBucketProvider,
-    subject: PubkeyThumbprint,
-    references: &KnownStatusReferences,
+    targets: &[(PubkeyThumbprint, KnownStatusReferences)],
     time: DecisionTime,
 ) -> Result<ConfirmedWithdrawals, AgentError> {
-    let mut outcome = scan_withdrawals(provider, std::iter::once((subject, references)), &time)?;
+    if targets.len() > MAX_MEMBERS_PER_STATE {
+        return Err(AgentError::TooManyMembers {
+            count: targets.len(),
+            max: MAX_MEMBERS_PER_STATE,
+        });
+    }
+    let mut outcome = scan_withdrawals(
+        provider,
+        targets
+            .iter()
+            .map(|(subject, references)| (*subject, references)),
+        &time,
+    )?;
     outcome.observed_at_ms = time.now_ms()?;
     Ok(outcome)
 }

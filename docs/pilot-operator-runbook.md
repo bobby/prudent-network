@@ -73,7 +73,8 @@ Keep all original and renewal fingerprints in the inventory. Run the contact
 verification on the receiving device before recording a conversation as verified.
 [Verified enrollment](../decisions/ADR-0156-verified-nebula-enrollment.md) · [Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
 
-Keep the private withdrawal record with the corresponding issuance. Retain
+Store each private withdrawal record as a `.json` file in the publisher's
+protected enrollment directory alongside the issuance reference. Retain
 the records for overlapping certificates and include them in protected
 recovery custody. For each active issuance record, use the Site's
 configured signed status source to reconcile withdrawals into the private
@@ -91,6 +92,11 @@ those counts even when the command succeeds. A previously authenticated
 denial can still produce a marker during an outage. Publish and apply the
 resulting inventory changes using the receiver workflow below.
 [Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
+
+The scheduled publisher uses the same deployment identifier to reconcile the
+whole enrollment directory before consuming the spool. Review its aggregate
+failure report and verify any published generation after a partial result.
+[Publisher reconciliation](../decisions/ADR-0158-nebula-publisher-reconciliation.md)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and
