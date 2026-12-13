@@ -68,5 +68,8 @@ thumbprint and public keys. Repeat the locked-device and lost-storage cases,
 then verify enrollment and Nebula certificate installation using the
 [phone qualification procedure](../../docs/pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
 
+The [Android runtime test](platform/android/runtime-test/README.md) packages
+the storage lifecycle and signer checks for a disposable Android installation.
+
 Application packaging, the enrollment UI, and physical verification remain
 under [#263](https://github.com/bobby/prudent-network/issues/263).
