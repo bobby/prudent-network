@@ -41,6 +41,7 @@ enum Scenario {
     Initial,
     Withdraw(u64),
     StatusExpiry,
+    Replacement,
 }
 
 struct Site {
@@ -147,11 +148,15 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
     let issuers = [&partner, &home, &outside];
     let expiry_trial = matches!(scenario, Scenario::StatusExpiry);
     let partner_member_seed = if expiry_trial { 0x48 } else { 0x42 };
-    let members = [
+    let replacement_trial = matches!(scenario, Scenario::Replacement);
+    let mut members = vec![
         derive_keyset_from_seed([partner_member_seed; 32]),
         derive_keyset_from_seed([0x43; 32]),
         derive_keyset_from_seed([0x46; 32]),
     ];
+    if replacement_trial {
+        members.push(derive_keyset_from_seed([0x49; 32]));
+    }
     let raw = InMemoryRawStatusProvider::new();
     let claim_deadline = now + FIXTURE_VALIDITY_MS;
     let partner_status_deadline = if expiry_trial {
@@ -165,7 +170,12 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
         } else {
             claim_deadline
         };
-        publish(&raw, issuer, now, deadline, 1, 0);
+        let (generation, revocations) = if replacement_trial && issuer.did == partner.did {
+            (2, 0x80)
+        } else {
+            (1, 0)
+        };
+        publish(&raw, issuer, now, deadline, generation, revocations);
     }
     let status = Arc::new(SignedStatusProvider::new(
         raw.clone(),
@@ -177,7 +187,9 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
         ),
     ));
     let mut evidence = Vec::new();
-    for (index, ((member, _), issuer)) in members.iter().zip(issuers).enumerate() {
+    for (index, (member, _)) in members.iter().enumerate() {
+        let issuer = issuers.get(index).copied().unwrap_or(&partner);
+        let status_index = if index == issuers.len() { 2 } else { 0 };
         let claim = MemberVC {
             vc_id: [index as u8 + 1; 16],
             issuer: issuer.did.clone(),
@@ -187,7 +199,7 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
                 .expect("fixture scopes"),
             valid_from: now,
             valid_until: now + FIXTURE_VALIDITY_MS,
-            status_list_ref: StatusListRef::new(issuer.bucket_url.clone(), 0, 0)
+            status_list_ref: StatusListRef::new(issuer.bucket_url.clone(), 0, status_index)
                 .expect("fixture bucket reference"),
         };
         evidence.push(issuer.sign(CosePurpose::MemberVc, claim.encode_payload()));
@@ -252,16 +264,23 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
     partner_verifier
         .verify(input(1, "mesh.peer", Some(&links[1])))
         .expect("reverse Site delegation admits the home member");
-    assert!(matches!(
-        home_verifier.verify(input(0, "audit.read", Some(&links[0]))),
-        Err(VerifierError::CapabilityNotGranted(_))
-    ));
     let (poller, _receiver) =
         RevocationPoller::new(status, PollerConfig::default(), Arc::new(clock.clone()));
     let verify = |index: usize| {
-        home_verifier.verify(input(index, "mesh.peer", (index == 0).then_some(&links[0])))
+        let link = (index == 0 || index == issuers.len()).then_some(&links[0]);
+        home_verifier.verify(input(index, "mesh.peer", link))
     };
-    for index in 0..2 {
+    let admitted_partner = if replacement_trial {
+        assert!(matches!(verify(0), Err(VerifierError::Revoked { .. })));
+        issuers.len()
+    } else {
+        0
+    };
+    assert!(matches!(
+        home_verifier.verify(input(admitted_partner, "audit.read", Some(&links[0]))),
+        Err(VerifierError::CapabilityNotGranted(_))
+    ));
+    for index in [admitted_partner, 1] {
         let verified = verify(index).expect("fixture member admitted");
         poller
             .register_verified_member(&verified)
@@ -299,6 +318,29 @@ fn run(directory: &Path, now: u64, scenario: Scenario) {
                 "subject": subject,
                 "status_deadline_ms": partner_status_deadline,
                 "credential_deadline_ms": claim_deadline,
+            })
+        );
+        return;
+    }
+    if replacement_trial {
+        let (keys, secret) = &members[admitted_partner];
+        let subject = prudent_admission::agents::nebula::thumbprint_to_hex(&keys.thumbprint());
+        let old_subject =
+            prudent_admission::agents::nebula::thumbprint_to_hex(&members[0].0.thumbprint());
+        assert!(output
+            .manifests
+            .iter()
+            .any(|manifest| manifest.name == subject));
+        assert!(output
+            .manifests
+            .iter()
+            .all(|manifest| manifest.name != old_subject));
+        write_host_key(&directory.join("replacement.key"), secret);
+        println!(
+            "{}",
+            serde_json::json!({
+                "subject": subject,
+                "revoked_subject": old_subject,
             })
         );
         return;
@@ -398,7 +440,10 @@ fn main() {
         [command, output, start] if command == "status-expiry" => {
             run(Path::new(output), parse_ms(start), Scenario::StatusExpiry);
         }
-        _ => panic!("expected initial/status-expiry OUTPUT START_MS or withdraw OUTPUT START_MS WITHDRAWAL_MS"),
+        [command, output, start] if command == "replacement" => {
+            run(Path::new(output), parse_ms(start), Scenario::Replacement);
+        }
+        _ => panic!("expected initial/status-expiry/replacement OUTPUT START_MS or withdraw OUTPUT START_MS WITHDRAWAL_MS"),
     }
     scope_lab_artifacts(Path::new(&args[1]));
 }

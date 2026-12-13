@@ -230,6 +230,11 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             2
         );
         let replacement = &simplex["replacement_after_withdrawal"];
+        assert_eq!(replacement["fresh_admission_at_both_receivers"], true);
+        assert_eq!(
+            replacement["withdrawn_device_still_denied_at_both_receivers"],
+            true
+        );
         assert_eq!(replacement["same_display_name_separate_contact"], true);
         assert_eq!(replacement["prior_verification_inherited"], false);
         assert_eq!(replacement["prior_contact_code"], "rejected");

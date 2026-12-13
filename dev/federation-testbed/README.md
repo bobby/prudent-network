@@ -607,13 +607,16 @@ download or destination payload bytes on the withdrawn client during each
 eight-second window. This exercise covers files still on the relay at
 withdrawal time.
 
-After network withdrawal and CA retirement, a fresh app profile on a retained
-Linux endpoint uses the withdrawn profile's display name. The recipient sees
-a distinct, unverified contact. The old verification code is rejected for
-the new profile, and direct delivery works after a fresh comparison.
-A message addressed to the old contact stays out of the replacement
-conversation during the eight-second observation. The field trial still
-covers witnessed identity, device enrollment and the mobile app experience.
+After network withdrawal and CA retirement, a newly enrolled Linux device
+joins with a fresh Prudent key set and a certificate issued by the current
+Nebula CA. Both receivers grant it access while the retired device's
+renewal certificate stays blocked. The new device uses a fresh SimpleX
+profile with the old display name. The correspondent sees it as distinct
+and unverified, rejects the old verification code, and verifies the new
+one before exchanging text. A queued message addressed to the old contact
+stays out of the new conversation during the eight-second observation.
+The field trial still covers witnessed human and device enrollment and
+the mobile app workflow.
 
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'

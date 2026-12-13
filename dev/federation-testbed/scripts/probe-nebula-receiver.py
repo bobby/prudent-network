@@ -393,6 +393,34 @@ def authority_keys(program, directory):
     return subjects, keys, (program, "withdraw", authority_directory, start_ms)
 
 
+def issue_replacement_device(directory, authority, certificate, inventory, withdrawn, marker_dir, index):
+    import yaml
+
+    enrollment = directory / "replacement-authority"
+    enrollment.mkdir(mode=0o700)
+    decision = json.loads(run(authority, "replacement", enrollment, str(time.time_ns() // 1_000_000)))
+    subject = decision["subject"]
+    require(decision["revoked_subject"] == withdrawn and subject != withdrawn,
+            "replacement enrollment changed or reused the revoked subject")
+    manifest = enrollment / "markers" / f"{subject}.yaml"
+    claims = yaml.safe_load(manifest.read_text())
+    require(claims["name"] == subject and claims["groups"] == ["peers"],
+            "replacement manifest has the wrong member or group")
+    destination = directory / f"node-{index}.crt"
+    destination.with_suffix(".key").symlink_to(enrollment / "replacement.key")
+    before = json.loads(run(*inventory, "snapshot"))
+    destination.write_bytes(subprocess.check_output((
+        *inventory, "issue", "--nebula-cert", certificate,
+        "--manifest", manifest, "--withdrawal-dir", marker_dir,
+        "--ca", directory / "renewal.crt", "--signing-ca", directory / "renewal.crt",
+        "--signing-key", directory / "renewal.key",
+        "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900",
+    ), timeout=12))
+    after = json.loads(run(*inventory, "snapshot"))
+    require(after["generation"] == before["generation"] + 1 and after["pki"] == before["pki"],
+            "replacement issuance did not preserve the earlier withdrawals")
+
+
 class SimplexTrial(NamedTuple):
     alice: simplex_lab.ChatClient
     bob: simplex_lab.ChatClient
@@ -1326,18 +1354,31 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 simplex_lab.exchange(carol, alice, "Alice", "synthetic-after-ca-retirement")
                 simplex_lab.exchange(alice, carol, "Carol", "synthetic-reply-after-ca-retirement")
                 report["simplex"]["retained_messages_after_ca_retirement"] = "delivered_both_directions"
-                # The replacement profile lives on another admitted device. It
-                # starts with a fresh chat database and its own automation port.
+                replacement_index = 9
+                issue_replacement_device(directory, authority_fixture, certificate, inventory,
+                                         removed_subject, marker_dir, replacement_index)
+                replacement_node = network_node(stack, replacement_index)
+                nodes[replacement_index] = replacement_node
+                write_config(directory, replacement_index, receiver_indices, False)
+                launch_daemon(replacement_index, "replacement-device.log")
+                simplex_lab.check_disconnected([replacement_node])
+                for receiver in receiver_indices:
+                    eventually(lambda: echo_once(replacement_node, receiver),
+                               f"newly enrolled device could not reach receiver {receiver}")
+                    require(not echo_once(nodes[3], receiver),
+                            f"replacement enrollment reopened the old device at receiver {receiver}")
                 profile = directory / "simplex" / "replacement"
                 profile.mkdir(mode=0o700)
                 replacement = simplex_lab.open_chat(
-                    stack, nodes[4], profile, simplex_assets[0], "Bob",
-                    simplex.smp, simplex.xftp, api_port=simplex_lab.CHAT_API_PORT + 1,
+                    stack, replacement_node, profile, simplex_assets[0], "Bob", simplex.smp, simplex.xftp,
                 )
                 replacement.ready()
-                report["simplex"]["replacement_after_withdrawal"] = (
-                    simplex_lab.verify_replacement_contact(alice, replacement)
-                )
+                verified = simplex_lab.verify_replacement_contact(alice, replacement)
+                report["simplex"]["replacement_after_withdrawal"] = {
+                    **verified,
+                    "fresh_admission_at_both_receivers": True,
+                    "withdrawn_device_still_denied_at_both_receivers": True,
+                }
             report["cold_receiver_provisioning"] = verify_cold_receiver(
                 stack, directory, nebula, nodes, daemons, signing_fixture, initial_artifact, current,
             )
