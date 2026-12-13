@@ -33,9 +33,10 @@ type MembershipPolicy struct {
 // time. A relying protocol must verify subject possession using its own proof
 // before treating a peer as this member.
 type VerifiedMembership struct {
-	Member       MemberClaim
-	Scopes       []string
-	ValidUntilMS uint64
+	Member        MemberClaim
+	Scopes        []string
+	ValidUntilMS  uint64
+	reaffirmation memberProofBinding
 }
 
 // VerifyMembership verifies a presentation's member, ordered federation path,
@@ -97,7 +98,11 @@ func VerifyMembership(wire []byte, deltas [][]byte, policy MembershipPolicy, now
 		return VerifiedMembership{}, err
 	}
 	slices.Sort(scopes)
-	return VerifiedMembership{Member: *claim, Scopes: scopes, ValidUntilMS: decision.deadline}, nil
+	binding := memberProofBinding{
+		memberID: claim.ID, digest: memberCredentialDigest(logged.wire), key: claim.Keys.Ed25519,
+		from: nowMS, until: decision.deadline,
+	}
+	return VerifiedMembership{Member: *claim, Scopes: scopes, ValidUntilMS: decision.deadline, reaffirmation: binding}, nil
 }
 
 type membershipDecision struct {

@@ -20,12 +20,15 @@ fixtures; it does not provide a deployment key store or key-erasure contract.
 Full admission authorization and parity on every retained protocol remain
 part of #74 and the v1-freeze gate.
 
-ADR-0100 adds a test-only RAC wire/crypto witness in `cose/reaffirmation_test.go`.
-It parses the bounded flat message shapes, checks mandatory credential digests,
-verifies the hybrid member and signed challenge, recomputes tagged digests and
-regenerates byte-identical compact proofs with Go's standard Ed25519. Its public
-synthetic member seed is explicitly marked in the corpus. This is not the full
-Go membership/status/federation authorization implementation required by #74.
+The RAC wire and cryptographic witness in `cose/reaffirmation_test.go`
+independently checks the locked ADR-0100 and ADR-0144 corpus. The reusable
+credential implementation authenticates the expected Site and exact member
+envelope before signing a compact Ed25519 proof. It verifies received proofs
+against an authenticated membership decision and the signed challenge.
+The issuer must still atomically redeem the retained challenge before
+releasing a RAC. RAC possession proves the member held its Ed25519 key for
+the challenge. Hybrid transport proof and the full outage policy are separate
+protocol requirements.
 
 The ADR-0101 status oracle and the reusable Go status verifier both check
 the locked signed status corpus. The verifier binds the exact issuer and bucket
