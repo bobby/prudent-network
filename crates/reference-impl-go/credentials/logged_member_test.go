@@ -115,6 +115,43 @@ func bundleWithAuthenticatedCheckpoint(t *testing.T, envelope []byte, purpose st
 	t.Helper()
 	fixture := signedRootTransitionCheckpoint(t)
 	logID := fixture.pin.LogID()
+	wire, root := logSingleLeaf(t, envelope, purpose, issuer, logID)
+	return wire, signFixtureCheckpoint(t, fixture, 1, root)
+}
+
+func signFixtureCheckpoint(t *testing.T, fixture rootCheckpointFixture, size uint64, root [32]byte) transparency.TrustedCheckpoint {
+	t.Helper()
+	floor := transparency.CheckpointFloor{
+		Origin: fixture.floor.Origin, LogID: fixture.pin.LogID(), RootHash: root,
+		TreeSize: size, ObservedAtSeconds: loggedMemberTime/1000 - 60,
+	}
+	text := fmt.Sprintf("%s\n%d\n%s\n", floor.Origin, size, base64.StdEncoding.EncodeToString(root[:]))
+	signed, err := note.Sign(&note.Note{Text: text}, fixture.signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := fixture.pin.Restore(signed, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return checkpoint
+}
+
+func logSingleLeaf(t *testing.T, envelope []byte, purpose string, issuer KeySet, logID [32]byte) ([]byte, [32]byte) {
+	t.Helper()
+	leaf := prepareFixtureLeaf(t, envelope, purpose, issuer, logID)
+	return leaf.encode(logID, 0, 1, leaf.hash, nil), leaf.hash
+}
+
+type fixtureLogLeaf struct {
+	envelope []byte
+	opening  [32]byte
+	anchor   transparency.Anchor
+	hash     [32]byte
+}
+
+func prepareFixtureLeaf(t *testing.T, envelope []byte, purpose string, issuer KeySet, logID [32]byte) fixtureLogLeaf {
+	t.Helper()
 	context, err := cose.ExternalAAD(purpose, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -132,26 +169,22 @@ func bundleWithAuthenticatedCheckpoint(t *testing.T, envelope []byte, purpose st
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := transparency.Leaf(entry)
-	floor := transparency.CheckpointFloor{Origin: fixture.floor.Origin, LogID: logID, RootHash: root,
-		TreeSize: 1, ObservedAtSeconds: loggedMemberTime/1000 - 60}
-	text := fmt.Sprintf("%s\n1\n%s\n", floor.Origin, base64.StdEncoding.EncodeToString(root[:]))
-	signed, err := note.Sign(&note.Note{Text: text}, fixture.signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkpoint, err := fixture.pin.Restore(signed, floor)
-	if err != nil {
-		t.Fatal(err)
-	}
+	return fixtureLogLeaf{envelope, opening, anchor, transparency.Leaf(entry)}
+}
 
-	wire := appendBytes([]byte{0xa4, 0, 1, 1}, envelope)
-	wire = appendBytes(append(wire, 2), opening[:])
-	wire = appendBytes(append(wire, 3, 0xa3, 0, 1, 1, 0xa3, 0, 1, 1), anchor.Public[:])
-	wire = appendBytes(append(wire, 2), anchor.Signature[:])
+func (leaf fixtureLogLeaf) encode(logID [32]byte, index, size uint64, root [32]byte, path [][32]byte) []byte {
+	wire := appendBytes([]byte{0xa4, 0, 1, 1}, leaf.envelope)
+	wire = appendBytes(append(wire, 2), leaf.opening[:])
+	wire = appendBytes(append(wire, 3, 0xa3, 0, 1, 1, 0xa3, 0, 1, 1), leaf.anchor.Public[:])
+	wire = appendBytes(append(wire, 2), leaf.anchor.Signature[:])
 	wire = appendBytes(append(wire, 2, 0xa5, 0, 1, 1), logID[:])
-	wire = appendBytes(append(wire, 2, 0, 3, 0x80, 4, 0xa3, 0, 1, 1, 1, 2), root[:])
-	return wire, checkpoint
+	wire = appendHead(append(wire, 2), 0, index)
+	wire = appendHead(append(wire, 3), 4, uint64(len(path)))
+	for _, sibling := range path {
+		wire = appendBytes(wire, sibling[:])
+	}
+	wire = appendHead(append(wire, 4, 0xa3, 0, 1, 1), 0, size)
+	return appendBytes(append(wire, 2), root[:])
 }
 
 func TestLoggedMemberWithAuthenticatedCheckpoint(t *testing.T) {

@@ -22,11 +22,7 @@ func TestLockedLoggedDelegations(t *testing.T) {
 		{URL: "https://b.example/status/0.cbor", Index: 2},
 		{URL: "https://c.example/status/0.cbor", Index: 2},
 	}
-	var links []LoggedDelegation
-	for i, wire := range presentation.Chain {
-		status := signedStatusObservation(t, sites[i], seeds[i], 0, refs[i], nil)
-		links = append(links, LoggedDelegation{Wire: wire, Status: status})
-	}
+	links := lockedDelegationLinks(t, presentation, sites, seeds, refs)
 	logID := repeatedBytes32(0x97)
 	_, _, anchor := fixtureKeys(t, seeds[0])
 	_, _, tail := fixtureKeys(t, 0x96)
@@ -79,4 +75,14 @@ func TestDelegationWithAuthenticatedCheckpoint(t *testing.T) {
 	if err != nil || result.TailKeys != next || !slices.Equal(result.Sites, []string{issuer, "did:web:b.example"}) {
 		t.Fatalf("one-hop delegation with a trusted checkpoint failed: %v", err)
 	}
+}
+
+func lockedDelegationLinks(t *testing.T, presentation Presentation, sites []string, seeds []byte, refs []StatusReference) []LoggedDelegation {
+	t.Helper()
+	var links []LoggedDelegation
+	for i, wire := range presentation.Chain {
+		status := signedStatusObservation(t, sites[i], seeds[i], 0, refs[i], nil)
+		links = append(links, LoggedDelegation{Wire: wire, Status: status})
+	}
+	return links
 }

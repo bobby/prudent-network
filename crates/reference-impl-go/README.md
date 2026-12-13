@@ -162,3 +162,12 @@ observation under the active issuer key and a receipt against the configured
 log. The returned Sites and scope ceiling describe the authenticated path.
 Federation Group authorization and the final member decision are additional
 checks, especially for multi-hop admission.
+
+The federated member witness composes logged delegations with the tail Site's
+current member credential and all presented Federation Groups. A single
+Group issued by the anchor must list the entire multi-hop path. Applicable
+Groups intersect the effective scope. The locked Rust carrier and isolated
+C2SP test cover these checks, including denial for missing, revoked, partial
+and mismatched Group evidence. A complete application decision also needs
+device proof of possession. Capability Delta verification and composition
+remain separate.
