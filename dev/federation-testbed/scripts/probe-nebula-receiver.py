@@ -621,6 +621,7 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
 
 
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
+    os.environ["NEBULA_WITHDRAWAL_DEPLOYMENT"] = DEPLOYMENT
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
             "-out-key", directory / f"{ca}.key", "-duration", "1h")

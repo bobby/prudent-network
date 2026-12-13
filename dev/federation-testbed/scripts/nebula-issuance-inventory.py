@@ -489,7 +489,7 @@ def check_recovery(database, reference_path, deployment):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
-    parser.add_argument("--deployment", required=True)
+    parser.add_argument("--deployment", default=os.environ.get("NEBULA_WITHDRAWAL_DEPLOYMENT"))
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
     operations.add_parser("check-deployment")
