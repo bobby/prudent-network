@@ -291,7 +291,7 @@ public keys nor evidence of a valid credential.
 
 ### 4.2 Site identity is also one keypair
 
-Each admission-layer Site root generates one hybrid keypair:
+The target long-lived Site root profile uses this four-key tuple:
 
 ```
 site_ed25519_priv,  site_ed25519_pub      ← Ed25519 keygen
@@ -300,7 +300,11 @@ site_x25519_priv,   site_x25519_pub       ← X25519 keygen
 site_mlkem768_priv, site_mlkem768_pub     ← ML-KEM-768 keygen
 ```
 
-The Site root pubkey thumbprint is computed the same way as the member thumbprint (SHA-256 over concatenated pubkeys), but Sites use ML-DSA-65 (Level 3) rather than ML-DSA-44 (Level 2) for the 10-year-lifetime signing key.
+The design computes the Site root thumbprint as SHA-256 over the concatenated
+public keys. The configured verifier and ADR-0142 transitions currently
+authenticate Ed25519 and ML-DSA-44 Site keys through `KeySetBytes`. The
+10-year ML-DSA-65 profile and its migration policy remain deployment work.
+[Signing profiles](ADMISSION.md#41-signing) · [Site root transitions](decisions/ADR-0142-scoped-identity-lifecycle.md)
 
 ### 4.3 No other identity types
 

@@ -121,7 +121,9 @@ Key properties:
 
 ## 3. Crate and repository layout
 
-Per `decisions/ADR-0003-crate-consolidation.md`, prudent ships **six Rust crates** grouped by deployable artifact, plus the sibling Go workspace. The earlier per-concern 25-crate layout (one crate per protocol module) was sylvan-shaped and incurred coordination cost that did not match prudent's deployment model — see ADR-0003 §"Context" for the rationale and alternatives.
+ADR-0003 groups Rust crates by deployable artifact. The
+[workspace index](README.md#workspace) lists the current crates, including L2 and
+integration support, alongside the independently built Go module.
 
 ```
 prudent/
@@ -133,7 +135,7 @@ prudent/
 ├── spec/
 │   ├── cddl/                            (normative wire contracts)
 │   ├── vectors/                         (conformance test vectors)
-│   └── registry/                        (capability scopes, COSE codepoints)
+│   └── local/                           (local persistence schemas)
 ├── decisions/                           (ADR-NNNN.md per spec)
 └── crates/
     ├── prudent-core/                    no-I/O algorithms + wire types + identity
@@ -198,7 +200,7 @@ Per ADR-0003, Phase-0 deliverables are **modules within `prudent-core`** rather 
 
 - `prudent-core` and `prudent-sim` pass `cargo test --release` *and* `RUSTFLAGS="--cfg madsim" cargo test --release` (no protocol logic runs under madsim yet — but the build mode is wired and CI green from day one, L18).
 - `cargo test --workspace --no-default-features` green (L22), including `prudent-core --no-default-features` as the parser-only build.
-- The two-implementation gate has working harness skeleton: vector loader + byte-equality harness in `prudent-conformance`, and `reference-impl-go/codec-cbor` (or its Go-side equivalent module) parses at least one vector (L5).
+- Phase 0 requires a vector loader and byte-equality harness on the Rust side plus a bounded Go parser for at least one vector (L5). Current Go coverage and outstanding v1-freeze checks are tracked in the [readiness matrix](docs/readiness.md).
 - Zeroize feature flags audited on all PQ crates (L10).
 - `prudent-core` `no_std + alloc` migration complete (ADR-0003 §"Negative consequences").
 
@@ -225,7 +227,7 @@ Items surfaced while landing sim-actor (Phase 0.A through 0.C), the two review-f
 | **Admission-served bootstrap signature verification** | Phase 2E.3 (ADR-0057) shipped the fetch path for `MeshRoutingBootstrap2025`-served `BootstrapList`s and deferred signature verification to Phase 3. The `BootstrapList` wire format originally had no signature field. | Landed via ADR-0064 (commits `2928fe6` + `e26a116`): new `SignedBootstrapList { v, envelope, signer_credential, chain }` wire format baked into v1 (no migration — pre-release). Signer holds a `MemberVC` carrying the new `mesh.bootstrap` admission scope, delegated by the Site root. `BootstrapList` gained `valid_from`/`valid_until` for replay protection; L25 signing input is `b"prudent-bootstrap-list-v1\0" ‖ len_be ‖ payload`. Consumer reuses the admission `Verifier::verify` 8-step pipeline on the signer credential, then verifies the bootstrap envelope's hybrid signature against the verified signer's pubkeys. 8 integration tests (happy path + 7 negatives: revoked signer, missing capability, expired, not-yet-valid, wrong network GID, stripped signature, ML-DSA-only corruption per L4). Spec amendments: `ADMISSION.md §11` (capability registry row) + `MESH_ROUTING.md §5.3` (signed shape + 7-step verifier procedure). | **LANDED** |
 | **Periodic CI lane for 1k/5k/10k ring-propagation gates** | `revocation_propagates_to_all_{1000,5000,10000}_nodes` are `#[ignore]`-gated to keep PR-CI cheap; they pass locally on a 16 GB M1 (per ce08b12 baselines) but had no scheduled CI lane. Without one, the larger-scale assertions silently rot when an algorithm or fixture change breaks them in a way the 200-node test doesn't catch. | Landed in `.github/workflows/revocation-propagation-scale.yml`: weekly cron (Monday 6 AM UTC, same as `security.yml`) + `workflow_dispatch` for manual runs. Three sequential test steps captured via `/usr/bin/time -v` (Linux equivalent of L20 vmmap Physical-footprint — Maximum-RSS readout); per-scale logs uploaded as `revocation-propagation-scale-<run_id>` artifact for trend monitoring. `timeout-minutes: 30` guards against runaway; healthy run is ~10 min. Concurrency NOT cancelled-in-progress — every scheduled run completes so the archive has a complete history. | **LANDED** |
 | **AEM reconciler diff extraction (`ReconcilerStep::Done` payload)** | The `PinSketchReconciler` and `NegentropyReconciler` traits return `ReconcilerStep::Done` with no payload — the actual decoded diff (the set of `PubkeyThumbprint`s the peer holds that we don't, or vice versa) is opaque to the engine. Phase 2D.6's sim runner worked around this by sending a full `MembershipList` after each cycle — a convergence shortcut explicitly NOT ported to production per ADR-0066. Result: production AEM in Phase 3F (commits `3b33e1f` + `…3F.2`) executes the wire protocol (frames flow, engine cycles complete, counters bump) but does not actually merge memberships through the reconcilers. `peer_table` is grown only via direct `PeerAdvertisement` reception today. | v1 follow-up: extend `Reconciler::Frame` so `Done` carries `{ add: Vec<PubkeyThumbprint>, remove: Vec<PubkeyThumbprint> }` (or similar); adapt `PinSketchReconciler` (the decoded sketch's set difference) and `NegentropyReconciler` (rbsr `Have`/`Need` lists); plumb a runner-side membership-merge callback that consumes the diff. Phase 3F runs without this; the operational impact is "AEM provides no convergence redundancy above the direct-PeerAd channel" — acceptable for v1's connected-component sizes but increasingly important as fleets grow. | OPEN |
-| **Authoritative production admission sources** | Configured signed snapshots feed native admission and member-status polling. A successful poll closes the exact checked live connection (ADR-0114). | Integrate authoritative online status, checkpoints and Rekor with the verifier and daemon poller. Specify failure, recovery and retained authority evidence. Issue #14 tracks source integration. | OPEN |
+| **Authoritative production admission sources** | The native daemon supports configured signed snapshots, issuer-pinned HTTPS status and authenticated scheduled checkpoint refresh. It uses retained history for status and checkpoint continuity. [ADR-0114](decisions/ADR-0114-native-session-withdrawal.md) · [HTTPS status](decisions/ADR-0118-daemon-https-status-source.md) · [Checkpoint refresh](decisions/ADR-0125-scheduled-checkpoint-refresh.md) | Validate the deployed issuer, publishers and log together. Verify approved outage policy, continuity and recovery. [#14](https://github.com/bobby/prudent-network/issues/14) | OPEN |
 
 The OPEN rows are good entry points for first contributions; converting them to repository issues with the same descriptions is a small, useful starter task in its own right.
 
@@ -451,7 +453,7 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 - TUN + forwarder: generic `run_runtime<T: TunDevice>` + `outbound_loop`; `peer_inbound_task` routes received Data frames Local→TUN / Forward→next-hop; binary opens a real `KernelTunDevice` at the L15 IPv6. Two-daemon bidirectional `ping6` works. (3-D.3b)
 - Admission gate on the daemon path: `SiteRootPubkey` on-disk format (ADR-0071) + Site-root/member-VC/`Verifier` loaders; `TrustMode::AdmissionGated` wired into `PeerEndpoint::bind`; `vc_negotiate` runs post-handshake, **pre-PeerUp**, rejecting bad/revoked/wrong-scope VCs before registration; six per-variant `production_vc_negotiation_*` counters. (3-D.3c)
 - **Gate met:** 17 daemon integration tests (`--features daemon,admission-trust,admission-bootstrap`) green incl. two-daemon admission e2e (good-VC connects + pings; wrong-scope VC rejected at the gate, clean named-code close, no registration). 15 `production_*` counters (L11/L28, one per failure mode). Daemon runtime is `#[cfg(not(madsim))]` by construction (internal-RNG nonce mint — see ADR-0072 / L18). **Completing the track surfaced that the `Rust` workflow had been red on `main` since 2026-05-22** behind feature-gated/cfg-gated code invisible to a default-feature local `cargo test` (L22, sharpened); repaired across PRs #1 + #2 (seven lane breakages + the clippy `--all-features` gap), `main` green at `bce724d`. Close-out: ADR-0072.
-- **Follow-up (OPEN, issue #14) — authoritative source integration.** The configured file-backed status source supports initial admission and live member-status withdrawal (ADR-0114). Online authoritative status, checkpoint/Rekor freshness and the associated outage and recovery policy remain open. See §4.3.
+- **Follow-up (OPEN, issue #14) — authoritative source integration.** Configured file-backed and HTTPS status sources support initial admission and live member-status withdrawal. Scheduled, pinned log refresh and retained checkpoint ancestry are implemented. Deployment evidence for source completeness, outages, and authorized recovery remains open. See §4.3.
 
 ## 8. Phase 4: Scale validation and v2
 
@@ -531,7 +533,7 @@ Pulling these locally so we can cite paragraph-level when ADRs reference them, a
 | Risk | Mitigation | Gate |
 |------|------------|------|
 | Negentropy from-spec build needs byte-equality vs Hoyte's C++ reference | Conformance vectors pinned to a specific reference commit; spot-check against `yukibtc/rust-negentropy` for tricky bucket-split + frame-coalescing cases. See `NEGENTROPY.md`. | 2D exit |
-| OID4VCI CWT-VC adoption in mainstream wallets is partial | Ship a reference wallet alongside admission | 1B exit |
+| The Prudent COSE credential profile needs a wallet that understands its application contract | Verify the selected enrollment and wallet path before claiming interoperability | Deployment acceptance |
 | Yggdrasil's ~750-node ceiling caps routing scale | v1 100-node target is conservative; 1k is v2 stretch | 2F exit |
 | 10k-node sims overflow M1 working set | Adopt sylvan's EC2 c8g.4xlarge workflow from day one (L21) | 2F gate |
 | Per-fixture parallel-index trap in sims | Audit sim-side complexity before scale runs (L19) | Every scale-run PR |

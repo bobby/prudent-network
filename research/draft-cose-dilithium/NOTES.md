@@ -1,3 +1,7 @@
-# draft-ietf-cose-dilithium (rev -11)
+# Archived ML-DSA COSE draft
 
-COSE WG draft registering algorithm identifiers and key/serialization rules for ML-DSA (Dilithium) signatures within the CBOR Object Signing and Encryption framework. Supports Prudent `PROTOCOLS.md §3.1`, where all PQ signature COSE envelopes use the algorithm IDs from this draft. Active draft — algorithm IDs have been negotiated late in the cycle so expect possible final renumber, but encoding shape (`alg` parameter, key thumbprint, sign1/sign payloads) is stable.
+This directory holds revision 11 of the draft. RFC 9964 defines the current
+serialization and registers the COSE algorithm identifiers `-48`, `-49`, and
+`-50` for ML-DSA-44, ML-DSA-65, and ML-DSA-87 respectively. Prudent's hybrid
+envelopes use `-48` and `-49` in the applicable profiles.
+[RFC 9964 §8](https://www.rfc-editor.org/rfc/rfc9964.html#section-8) · [IANA COSE Algorithms](https://www.iana.org/assignments/cose/cose.xhtml#algorithms) · [Prudent Protocols §3.1](../../PROTOCOLS.md#31-signing-algorithms-and-envelope-profile)
