@@ -131,3 +131,10 @@ returned floor separately before exposing the successor or handling another
 transition. An old floor, including a pre-quarantine floor, fails closed. The
 local record keeps up to 1,024 accepted claims and authenticates its history
 against the retained event ID on every decision.
+
+The OID4VCI challenge witness verifies the expected issuer and nonce in the
+strict COSE_Sign1 profile using the independently witnessed device signing key.
+Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
+framing, and encoding. The Go proof check does not implement offer redemption
+or issuer token state.
+[OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
