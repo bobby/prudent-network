@@ -63,7 +63,7 @@ func NewReaffirmationIssuer(site string, key [32]byte, capacity int,
 }
 
 // ReaffirmationMembershipVerifier verifies fresh membership evidence at
-// nowMS. Calling VerifyMembership with the exact retained floors is the
+// nowMS. Calling MembershipVerifier.Verify with the exact retained floors is the
 // expected implementation. An older decision is rejected.
 type ReaffirmationMembershipVerifier func(nowMS uint64) (VerifiedMembership, error)
 

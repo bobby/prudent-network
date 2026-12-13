@@ -69,19 +69,23 @@ func newReaffirmationFixture(t *testing.T, statusDeadline uint64) reaffirmationF
 	if err != nil {
 		t.Fatal(err)
 	}
-	policy := MembershipPolicy{TrustedRoots: map[string]KeySet{member.Issuer: siteKeys}, Log: pin,
-		Receipt: func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
+	verifier, err := NewMembershipVerifier(map[string]KeySet{member.Issuer: siteKeys}, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := NewMembershipSources(
+		func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
 			if ref != receipt.Reference() {
 				return transparency.CheckpointReceipt{}, ErrCredentialReceipt
 			}
 			return receipt, nil
 		},
-		Status: func(issuer string, ref StatusReference, nowMS uint64) (StatusObservation, error) {
+		func(issuer string, ref StatusReference, nowMS uint64) (StatusObservation, error) {
 			return VerifyStatusBucket(statusWire, issuer, ref, siteKeys.Ed25519, nowMS, nil)
-		}}
+		})
 	return reaffirmationFixture{memberWire: wire, siteKey: siteEd, memberKey: memberEd, sitePublic: siteKeys.Ed25519,
 		statusDeadline: statusDeadline, verify: func(nowMS uint64) (VerifiedMembership, error) {
-			return VerifyMembership(presentation, nil, policy, nowMS)
+			return verifier.Verify(presentation, nil, sources, nowMS)
 		}}
 }
 
