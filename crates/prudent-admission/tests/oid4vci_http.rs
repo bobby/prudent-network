@@ -17,6 +17,7 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
+    clock::FixedClock,
     codec::CosePurpose,
     credentials::{DidUri, MemberVC, StatusListRef},
     identity::{derive_keyset_from_seed, KeySetBytes},
@@ -36,7 +37,6 @@ impl RequestMaterial for FixtureMaterial {
         Some(TokenMaterial {
             access_token: [first + 1; 32],
             nonce: [first + 2; 32],
-            now_ms: NOW,
         })
     }
 
@@ -46,7 +46,6 @@ impl RequestMaterial for FixtureMaterial {
             vc_id: [first + 1; 16],
             opening: CommitmentOpening::new([first + 2; 32]),
             anchor_entropy: AnchorEntropy::new([first + 3; 32]),
-            now_ms: NOW,
         })
     }
 }
@@ -87,7 +86,11 @@ async fn witnessed_offer_redeems_over_http_once() {
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
     let base = format!("http://{}", listener.local_addr().expect("address"));
-    let router = wallet_routes(Arc::new(issuer), Arc::new(FixtureMaterial::default()));
+    let router = wallet_routes(
+        Arc::new(issuer),
+        Arc::new(FixtureMaterial::default()),
+        Arc::new(FixedClock::new(NOW)),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::new();
     let token_post = |form: String| {
@@ -264,7 +267,7 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         transparency::MemorySTHCache,
         verifier::{InMemoryStatusProvider, TrustedRoot, Verifier},
     };
-    use prudent_core::{capability::Scope, clock::FixedClock, status_list::StatusListBucket};
+    use prudent_core::{capability::Scope, status_list::StatusListBucket};
     use std::io::Write as _;
 
     let tcp = TcpListener::bind("127.0.0.1:0").await.expect("listener");
@@ -358,7 +361,11 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
     let router = axum::Router::new()
         .nest(
             "/site",
-            wallet_routes(Arc::new(issuer), Arc::new(FixtureMaterial::default())),
+            wallet_routes(
+                Arc::new(issuer),
+                Arc::new(FixtureMaterial::default()),
+                Arc::new(FixedClock::new(NOW)),
+            ),
         )
         .route(
             "/redirect/token",

@@ -132,7 +132,7 @@ async fn full_flow_round_trip_with_no_pin() {
             [0xAA; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS + 200,
+            prudent_core::clock::FixedClock::new(NOW_MS + 200).decision(),
         )
         .await
         .expect("/credential");
@@ -391,7 +391,7 @@ async fn rejects_unknown_access_token() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -446,7 +446,7 @@ async fn rejects_wrong_credential_configuration_id() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -505,7 +505,7 @@ async fn rejects_l15_thumbprint_mismatch() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -562,7 +562,7 @@ async fn rejects_wrong_c_nonce_in_proof() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -621,7 +621,7 @@ async fn rejects_bad_proof_signature() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -674,7 +674,7 @@ async fn rejects_unsupported_proof_type() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await
         .unwrap_err();
@@ -741,7 +741,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS + 10,
+            prudent_core::clock::FixedClock::new(NOW_MS + 10).decision(),
         )
         .await
         .unwrap_err();
@@ -769,7 +769,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0xAA; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS + 20,
+            prudent_core::clock::FixedClock::new(NOW_MS + 20).decision(),
         )
         .await
         .expect("retry against same token succeeds");
@@ -783,7 +783,7 @@ async fn access_token_survives_failed_validation_for_retry() {
             [0xBB; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS + 30,
+            prudent_core::clock::FixedClock::new(NOW_MS + 30).decision(),
         )
         .await
         .unwrap_err();
@@ -872,7 +872,7 @@ async fn rejects_cross_issuer_proof_transplant() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            NOW_MS + 5,
+            prudent_core::clock::FixedClock::new(NOW_MS + 5).decision(),
         )
         .await
         .unwrap_err();
@@ -937,7 +937,7 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
             [0; 16],
             prudent_core::transparency::CommitmentOpening::new([0x31; 32]),
             prudent_core::transparency::AnchorEntropy::new([0x32; 32]),
-            well_past,
+            prudent_core::clock::FixedClock::new(well_past).decision(),
         )
         .await
         .unwrap_err();
@@ -1107,7 +1107,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xaa; 16],
             CommitmentOpening::new([0x31; 32]),
             AnchorEntropy::new([0x32; 32]),
-            NOW_MS,
+            prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         )
         .await;
     assert!(matches!(
@@ -1123,7 +1123,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xbb; 16],
             CommitmentOpening::new([0x41; 32]),
             AnchorEntropy::new([0x42; 32]),
-            NOW_MS + 1,
+            prudent_core::clock::FixedClock::new(NOW_MS + 1).decision(),
         )
         .await
         .expect("retry");
@@ -1143,7 +1143,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
             [0xcc; 16],
             CommitmentOpening::new([0x51; 32]),
             AnchorEntropy::new([0x52; 32]),
-            NOW_MS + 2,
+            prudent_core::clock::FixedClock::new(NOW_MS + 2).decision(),
         )
         .await;
     assert!(matches!(replay, Err(OID4VCIError::AccessTokenNotFound)));
@@ -1189,4 +1189,109 @@ fn invalid_pin_does_not_consume_offer_and_oversize_codes_are_explicit_errors() {
             .handle_token_request(&request, [0x81; 32], [0x82; 32], NOW_MS),
         Err(OID4VCIError::TokenInputTooLarge)
     ));
+}
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn transparency_completion_cannot_release_an_expired_enrollment() {
+    use prudent_admission::{
+        issuer::oid4vci::{TokenRequest, PRE_AUTHORIZED_CODE_GRANT},
+        transparency::{ContentLogSubmitter, SubmitFuture},
+    };
+    use prudent_core::{
+        clock::FixedClock,
+        transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening},
+    };
+
+    struct CompletionClockLog {
+        inner: MemoryContentLog,
+        clock: Arc<FixedClock>,
+        completed_at_ms: u64,
+    }
+
+    impl ContentLogSubmitter for CompletionClockLog {
+        fn log_id(&self) -> LogId {
+            self.inner.log_id()
+        }
+
+        fn submit<'a>(&'a self, request: &'a AnchorRequest, now_secs: u64) -> SubmitFuture<'a> {
+            Box::pin(async move {
+                let receipt = self.inner.submit(request, now_secs).await?;
+                self.clock.set(self.completed_at_ms);
+                Ok(receipt)
+            })
+        }
+    }
+
+    let token_deadline = NOW_MS + 360_001;
+    let vc_deadline = NOW_MS + 1_000;
+    for (credential_expiry, completed_at_ms) in [
+        (VC_VALID_UNTIL, token_deadline),
+        (vc_deadline, vc_deadline),
+        (VC_VALID_UNTIL, NOW_MS - 1),
+    ] {
+        let did = DidUri::new("did:web:test-issuer.example").unwrap();
+        let clock = Arc::new(FixedClock::new(NOW_MS));
+        let log = Arc::new(CompletionClockLog {
+            inner: MemoryContentLog::new(LogId([LOG_BYTE; 32])),
+            clock: clock.clone(),
+            completed_at_ms,
+        });
+        let (_, site_keys) = derive_keyset_from_seed([0x61; 32]);
+        let (_, device_keys) = derive_keyset_from_seed([0x62; 32]);
+        let enrollment = DeviceEnrollment::new(&did, &device_keys);
+        let issuer = OID4VCIIssuerBuilder::new(
+            did.clone(),
+            site_keys,
+            Arc::new(InMemoryPreAuthCodeStore::new()),
+            Arc::new(InMemoryAccessTokenStore::new()),
+            log.clone(),
+        )
+        .build();
+        let offer = issuer.generate_offer(
+            [0x63; 32],
+            enrollment.thumbprint().unwrap(),
+            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            StatusListRef::new("https://test-issuer.example/status/0.cbor", 0, 5).unwrap(),
+            NOW_MS,
+            credential_expiry,
+            None,
+            NOW_MS,
+        );
+        let token = issuer
+            .handle_token_request(
+                &TokenRequest {
+                    grant_type: PRE_AUTHORIZED_CODE_GRANT.into(),
+                    pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+                    tx_code: None,
+                },
+                [0x64; 32],
+                [0x65; 32],
+                NOW_MS,
+            )
+            .expect("token");
+        let request = enrollment
+            .credential_request(&token.c_nonce)
+            .expect("proof");
+        let outcome = issuer
+            .handle_credential_request(
+                &token.access_token,
+                &request,
+                [0x66; 16],
+                CommitmentOpening::new([0x67; 32]),
+                AnchorEntropy::new([0x68; 32]),
+                clock.decision(),
+            )
+            .await;
+        // Logging completed, but the detached artifact must never reach the wallet.
+        assert_eq!(log.inner.len().unwrap(), 1);
+        let error = outcome.expect_err("release must be refused");
+        if completed_at_ms == token_deadline {
+            assert!(matches!(error, OID4VCIError::AccessTokenExpired));
+        } else if completed_at_ms == vc_deadline {
+            assert!(matches!(error, OID4VCIError::CredentialWindowElapsed));
+        } else {
+            assert!(matches!(error, OID4VCIError::Clock(_)));
+        }
+    }
 }

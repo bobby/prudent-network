@@ -11,7 +11,10 @@ use axum::{
     routing::post,
     Form, Json, Router,
 };
-use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
+use prudent_core::{
+    clock::{Clock, DecisionTime, RegressionCheckedClock},
+    transparency::{AnchorEntropy, CommitmentOpening},
+};
 use zeroize::ZeroizeOnDrop;
 
 use super::{
@@ -25,18 +28,16 @@ const MAX_CREDENTIAL_BODY_BYTES: usize = 64 * 1024;
 pub struct TokenMaterial {
     pub access_token: [u8; 32],
     pub nonce: [u8; 32],
-    pub now_ms: u64,
 }
 
 pub struct CredentialMaterial {
     pub vc_id: [u8; 16],
     pub opening: CommitmentOpening,
     pub anchor_entropy: AnchorEntropy,
-    pub now_ms: u64,
 }
 
-/// Supply checked current time and fresh cryptographic material per request.
-/// Return `None` when a clock or entropy source is unavailable. Implementations
+/// Supply fresh cryptographic material per request.
+/// Return `None` when the source is unavailable. Implementations
 /// keep any shared entropy state synchronized and must never reuse material.
 pub trait RequestMaterial: Send + Sync {
     fn token(&self) -> Option<TokenMaterial>;
@@ -47,11 +48,16 @@ pub trait RequestMaterial: Send + Sync {
 struct IssuerState {
     issuer: Arc<OID4VCIIssuer>,
     material: Arc<dyn RequestMaterial>,
+    clock: Arc<RegressionCheckedClock>,
 }
 
 /// Construct the two Prudent wallet endpoints. The deployment owns TLS,
 /// listener policy, and the privileged witness workflow that creates offers.
-pub fn wallet_routes(issuer: Arc<OID4VCIIssuer>, material: Arc<dyn RequestMaterial>) -> Router {
+pub fn wallet_routes(
+    issuer: Arc<OID4VCIIssuer>,
+    material: Arc<dyn RequestMaterial>,
+    clock: Arc<dyn Clock>,
+) -> Router {
     Router::new()
         .route(
             "/token",
@@ -61,7 +67,11 @@ pub fn wallet_routes(issuer: Arc<OID4VCIIssuer>, material: Arc<dyn RequestMateri
             "/credential",
             post(credential).layer(DefaultBodyLimit::max(MAX_CREDENTIAL_BODY_BYTES)),
         )
-        .with_state(IssuerState { issuer, material })
+        .with_state(IssuerState {
+            issuer,
+            material,
+            clock: Arc::new(RegressionCheckedClock::new(clock)),
+        })
 }
 
 fn response(status: StatusCode, body: impl serde::Serialize) -> Response {
@@ -101,6 +111,7 @@ fn issuer_error(error_value: super::OID4VCIError) -> Response {
     let status = match code {
         "invalid_token" => StatusCode::UNAUTHORIZED,
         "server_error" => StatusCode::INTERNAL_SERVER_ERROR,
+        "temporarily_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     };
     error(status, code)
@@ -117,12 +128,14 @@ async fn token(
     let Some(material) = state.material.token() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     };
-    match state.issuer.handle_token_request(
-        &request,
-        material.access_token,
-        material.nonce,
-        material.now_ms,
-    ) {
+    let now_ms = match state.clock.checked_now_ms() {
+        Ok(now_ms) => now_ms,
+        Err(error_value) => return issuer_error(error_value.into()),
+    };
+    match state
+        .issuer
+        .handle_token_request(&request, material.access_token, material.nonce, now_ms)
+    {
         Ok(token) => response(StatusCode::OK, token),
         Err(error_value) => issuer_error(error_value),
     }
@@ -168,7 +181,7 @@ async fn credential(
             material.vc_id,
             material.opening,
             material.anchor_entropy,
-            material.now_ms,
+            DecisionTime::new(state.clock),
         )
         .await
     {

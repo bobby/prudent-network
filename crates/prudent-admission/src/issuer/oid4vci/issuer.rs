@@ -6,6 +6,7 @@ use std::sync::Arc;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
@@ -295,6 +296,8 @@ impl OID4VCIIssuer {
     /// `Authorization` header (HTTP wrapper extracts it; the state
     /// machine takes it directly). `vc_id` is the UUIDv7 the
     /// credential will carry — caller supplies deterministically.
+    /// The live decision clock rechecks the token and issuance deadlines
+    /// after waiting on the reservation or transparency service.
     pub async fn handle_credential_request(
         &self,
         access_token: &str,
@@ -302,7 +305,7 @@ impl OID4VCIIssuer {
         vc_id: [u8; 16],
         opening: CommitmentOpening,
         anchor_entropy: AnchorEntropy,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<IssuedCredential, OID4VCIError> {
         check_token_input(access_token)?;
         // VALIDATE-BEFORE-TAKE. Peek at the access token first and
@@ -316,13 +319,21 @@ impl OID4VCIIssuer {
             .access_token_store
             .get(access_token)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
-        if now_ms
-            > token_entry
-                .expires_at_ms
-                .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
-        {
-            return Err(OID4VCIError::AccessTokenExpired);
-        }
+        let check_time = || {
+            let now = time.now_ms()?;
+            if now
+                > token_entry
+                    .expires_at_ms
+                    .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+            {
+                return Err(OID4VCIError::AccessTokenExpired);
+            }
+            if now >= token_entry.pre_auth.vc_valid_until_ms {
+                return Err(OID4VCIError::CredentialWindowElapsed);
+            }
+            Ok::<u64, OID4VCIError>(now)
+        };
+        check_time()?;
         if req.credential_configuration_id != SUPPORTED_CREDENTIAL_CONFIGURATION_ID {
             return Err(OID4VCIError::UnsupportedConfiguration(
                 req.credential_configuration_id.clone(),
@@ -370,6 +381,7 @@ impl OID4VCIIssuer {
         if self.access_token_store.get(access_token).is_none() {
             return Err(OID4VCIError::AccessTokenNotFound);
         }
+        check_time()?;
         if state.is_none() {
             let vc = MemberVC {
                 vc_id,
@@ -401,7 +413,7 @@ impl OID4VCIIssuer {
         let prepared = state.as_ref().ok_or(OID4VCIError::PendingIssuanceMissing)?;
         let envelope = prepared
             .pending
-            .submit(self.rekor_submitter.as_ref(), now_ms / 1000)
+            .submit(self.rekor_submitter.as_ref(), check_time()? / 1000)
             .await?;
         let final_vc = prepared.vc.clone();
         // Build response.
@@ -410,6 +422,7 @@ impl OID4VCIIssuer {
             format: super::types::MEMBER_CREDENTIAL_FORMAT.into(),
             credential: B64URL.encode(&envelope_bytes),
         };
+        check_time()?;
         // Only a complete, logged response consumes the single-use allowance.
         self.access_token_store
             .take(access_token)
