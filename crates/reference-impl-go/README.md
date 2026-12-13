@@ -187,8 +187,12 @@ and signs and logs the Member VC. It uses a bounded local store and injected
 time, entropy and log submission. It checks exclusive local deadlines,
 preserves the prepared log request on failure, and serializes redemption for
 each token. Rust and Go reproduce the same token response and detached logged
-credential. HTTP transport, production log configuration, and physical
-mobile enrollment remain separate checks.
+credential. The production Rust wallet additionally redeems a witnessed
+offer through the independent Go issuer over pinned loopback HTTPS. It
+rejects a wrong PIN, checks the received credential against provisioned
+synthetic status and checkpoint state, and rejects replay of the offer.
+Production log configuration and physical mobile enrollment remain
+separate checks.
 [Stateful enrollment fixtures](../../spec/vectors/oid4vci-enrollment/README.md)
 
 The direct Nebula enrollment check uses the shared membership verifier to
@@ -220,6 +224,8 @@ and independent format witnesses with:
 export GOTOOLCHAIN=local
 cargo test --locked -p prudent-conformance
 go -C crates/reference-impl-go test -mod=readonly ./... -count=1 -race
+PRUDENT_TEST_RUST_WALLET=1 go -C crates/reference-impl-go test -mod=readonly \
+  ./credentials -race -count=1 -run '^TestRustWalletUsesGoEnrollmentHTTPS$'
 go -C dev/format-oracle run -mod=readonly . check-checkpoints ../../spec/vectors/checkpoint
 go -C dev/format-oracle run -mod=readonly . check-keyfiles ../../spec/vectors/keyfile
 go -C dev/rekor-oracle run -mod=readonly . ../../spec/vectors/transparency
