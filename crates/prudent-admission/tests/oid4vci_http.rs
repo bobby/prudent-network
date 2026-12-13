@@ -78,7 +78,7 @@ async fn witnessed_offer_redeems_over_http_once() {
         NOW,
         NOW + 60_000,
         Some("184475".into()),
-        NOW,
+        FixedClock::new(NOW).decision(),
     );
     let offer = offer.expect("witnessed offer");
     let witness_code = offer.grants.pre_authorized_code.pre_authorized_code;
@@ -128,6 +128,8 @@ async fn witnessed_offer_redeems_over_http_once() {
     assert_eq!(token.headers()[header::CACHE_CONTROL], "no-store");
     let token: TokenResponse =
         serde_json::from_slice(&token.bytes().await.expect("token body")).expect("token response");
+    assert_eq!(token.expires_in, 60);
+    assert_eq!(token.c_nonce_expires_in, 60);
 
     let credential_post = |body: Vec<u8>| {
         client
@@ -341,7 +343,7 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         NOW,
         NOW + 60_000,
         None,
-        NOW,
+        FixedClock::new(NOW).decision(),
     );
     let offer = offer.expect("witnessed offer");
     let destination = issuer_url.join("/site/token").expect("token URL");

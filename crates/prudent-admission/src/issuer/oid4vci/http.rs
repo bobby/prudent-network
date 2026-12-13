@@ -128,14 +128,12 @@ async fn token(
     let Some(material) = state.material.token() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     };
-    let now_ms = match state.clock.checked_now_ms() {
-        Ok(now_ms) => now_ms,
-        Err(error_value) => return issuer_error(error_value.into()),
-    };
-    match state
-        .issuer
-        .handle_token_request(&request, material.access_token, material.nonce, now_ms)
-    {
+    match state.issuer.handle_token_request(
+        &request,
+        material.access_token,
+        material.nonce,
+        DecisionTime::new(state.clock),
+    ) {
         Ok(token) => response(StatusCode::OK, token),
         Err(error_value) => issuer_error(error_value),
     }

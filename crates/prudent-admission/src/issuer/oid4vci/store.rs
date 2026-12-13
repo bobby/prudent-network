@@ -111,7 +111,7 @@ pub trait PreAuthCodeStore: Send + Sync {
     fn get(&self, code: &str) -> Option<PreAuthCodeEntry>;
     /// Atomically lookup + remove. `None` on miss / replay.
     fn take(&self, code: &str) -> Option<PreAuthCodeEntry>;
-    /// Evict entries past their TTL. Optional periodic call.
+    /// Evict entries at or past their expiry. Optional periodic call.
     fn evict_expired(&self, now_ms: u64);
     /// Count — operator visibility (L11).
     fn len(&self) -> usize;
@@ -181,7 +181,7 @@ impl PreAuthCodeStore for InMemoryPreAuthCodeStore {
         self.inner
             .lock()
             .expect("pre-auth code store mutex poisoned")
-            .retain(|_, e| e.expires_at_ms >= now_ms);
+            .retain(|_, e| e.expires_at_ms > now_ms);
     }
 
     fn len(&self) -> usize {
@@ -305,7 +305,7 @@ impl AccessTokenStore for InMemoryAccessTokenStore {
         self.inner
             .lock()
             .expect("access token store mutex poisoned")
-            .retain(|_, e| e.expires_at_ms >= now_ms);
+            .retain(|_, e| e.expires_at_ms > now_ms);
     }
 
     fn len(&self) -> usize {
