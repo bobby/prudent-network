@@ -186,6 +186,17 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(expiry[name]["new_access_after_restart"], "denied");
         assert_eq!(expiry[name]["unexpired_control"], "allowed");
     }
+    let expiry_projection = &report["expiry_projected_from_signed_status"];
+    assert!(
+        expiry_projection["certificate_cutoff_lead_ms"]
+            .as_u64()
+            .unwrap()
+            < 2000
+    );
+    assert_eq!(
+        expiry_projection["same_manifest_after_cutoff"],
+        "issuance_denied"
+    );
     let rotation = report["ca_retirement"].as_object().unwrap();
     assert_eq!(rotation.len(), 2);
     for name in ["1", "5"] {
