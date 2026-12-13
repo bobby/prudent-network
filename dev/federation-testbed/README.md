@@ -552,9 +552,18 @@ PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
 PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/debug/examples/prudent-nebula-lab-authority" \
 PRUDENT_NEBULA_LAB_PYTHON=/path/to/simplex-pilot-venv/bin/python \
 PRUDENT_SIMPLEX_LAB_BIN_DIR=/path/to/simplex-pilot-assets \
-  cargo test -p prudent-mesh --features daemon --test nebula_withdrawals_cli \
+  cargo test -p prudent-mesh --features nebula-enrollment \
+    --test nebula_withdrawals_cli --test nebula_enrollment_cli \
     -- --include-ignored --nocapture
 ```
+
+The enrollment CLI test also sends an actual projected manifest directly to
+the inventory signer. The pinned Nebula binary verifies the resulting host
+certificate and reports the same device key, groups and approved address.
+The certificate expires by the manifest's signed-status deadline. The test
+records a withdrawal in the inventory, checks the actual certificate
+fingerprint in the deny list, and verifies that the signer refuses the
+same manifest while its original validity window is open.
 
 The signed authority fixture uses three independent synthetic Site roots.
 The two participating Sites sign reciprocal grants limited to `mesh.peer`.

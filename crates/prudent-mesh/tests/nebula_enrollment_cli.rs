@@ -4,7 +4,13 @@
 #[path = "../../prudent-admission/tests/support/content.rs"]
 mod content;
 
-use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Command};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use flate2::{write::GzEncoder, Compression};
@@ -27,8 +33,19 @@ use prudent_mesh::trust::{SiteRootPubkey, VcPresentation};
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
+    exercise_enrollment(|_, _, _| {});
+}
+
+#[test]
+#[ignore = "requires pinned nebula-cert and the consumer Python environment"]
+fn signed_prudent_enrollment_drives_upstream_nebula_issuance() {
+    exercise_enrollment(verify_issuance);
+}
+
+fn exercise_enrollment(after_projection: impl FnOnce(&Path, &Path, &serde_json::Value)) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let config = root.join("issuer.toml");
     let presentation = root.join("presentation.cbor");
     let output = root.join("manifest.yaml");
@@ -185,9 +202,153 @@ fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline(
     assert!(!invoke(member_keys.thumbprint().0).status.success());
     assert_eq!(fs::read(&output).unwrap(), manifest_bytes);
 
+    after_projection(root, &output, &manifest);
+
     write_status(2, now + 1, 0x80);
     fs::remove_file(&output).unwrap();
     let revoked = invoke(member_keys.thumbprint().0);
     assert!(!revoked.status.success() && !output.exists());
     assert!(String::from_utf8_lossy(&revoked.stderr).contains("membership was not authorized"));
+}
+
+fn checked(output: Output) -> Vec<u8> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn verify_issuance(root: &Path, manifest_path: &Path, manifest: &serde_json::Value) {
+    let nebula_cert =
+        PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap()).join("nebula-cert");
+    let python = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap());
+    let inventory_script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../dev/federation-testbed/scripts/nebula-issuance-inventory.py");
+    let ca = root.join("nebula-ca.crt");
+    let ca_key = root.join("nebula-ca.key");
+    checked(
+        Command::new(&nebula_cert)
+            .args([
+                "ca",
+                "-name",
+                "synthetic-pilot-ca",
+                "-duration",
+                "1h",
+                "-out-crt",
+            ])
+            .arg(&ca)
+            .arg("-out-key")
+            .arg(&ca_key)
+            .output()
+            .unwrap(),
+    );
+
+    let inventory = || {
+        let mut command = Command::new(&python);
+        command
+            .args(["-B"])
+            .arg(&inventory_script)
+            .arg("--inventory")
+            .arg(root.join("inventory.sqlite"));
+        command
+    };
+    checked(inventory().arg("init").output().unwrap());
+    let sign = || {
+        inventory()
+            .args(["issue", "--manifest"])
+            .arg(manifest_path)
+            .arg("--ca")
+            .arg(&ca)
+            .arg("--signing-ca")
+            .arg(&ca)
+            .arg("--signing-key")
+            .arg(&ca_key)
+            .arg("--nebula-cert")
+            .arg(&nebula_cert)
+            .arg("--withdrawal-dir")
+            .arg(root)
+            .args([
+                "--network",
+                "10.252.0.9/24",
+                "--max-duration-seconds",
+                "900",
+            ])
+            .output()
+            .unwrap()
+    };
+    let certificate = root.join("device.crt");
+    fs::write(&certificate, checked(sign())).unwrap();
+    checked(
+        Command::new(&nebula_cert)
+            .args(["verify", "-ca"])
+            .arg(&ca)
+            .arg("-crt")
+            .arg(&certificate)
+            .output()
+            .unwrap(),
+    );
+    let printed = checked(
+        Command::new(&nebula_cert)
+            .args(["print", "-json", "-path"])
+            .arg(&certificate)
+            .output()
+            .unwrap(),
+    );
+    let certs: Vec<serde_json::Value> = serde_json::from_slice(&printed).unwrap();
+    let [cert] = certs.as_slice() else {
+        panic!("expected one host certificate");
+    };
+    assert_eq!(cert["publicKey"], manifest["host_pubkey_x25519_hex"]);
+    assert_eq!(cert["details"]["name"], manifest["name"]);
+    assert_eq!(cert["details"]["groups"], manifest["groups"]);
+    assert_eq!(
+        cert["details"]["networks"],
+        serde_json::json!(["10.252.0.9/24"])
+    );
+    let expiry = checked(Command::new(&python).args(["-B", "-c",
+        "import sys; from datetime import datetime; print(round(datetime.fromisoformat(sys.argv[1]).timestamp() * 1000))",
+    ]).arg(cert["details"]["notAfter"].as_str().unwrap()).output().unwrap());
+    let expiry: u64 = std::str::from_utf8(&expiry)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = manifest["not_after_ms"].as_u64().unwrap();
+    assert!((deadline - 1_999..=deadline).contains(&expiry));
+
+    let snapshot = || -> serde_json::Value {
+        serde_json::from_slice(&checked(inventory().arg("snapshot").output().unwrap())).unwrap()
+    };
+    assert_eq!(snapshot()["generation"], 1);
+    let subject = manifest["name"].as_str().unwrap();
+    let marker = root.join(format!("{subject}.revoked.yaml"));
+    fs::write(
+        &marker,
+        serde_json::to_vec(&serde_json::json!({
+            "name": subject,
+            "revoked_at_ms": SystemClock.now_ms(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    checked(
+        inventory()
+            .args(["withdraw", "--marker"])
+            .arg(&marker)
+            .output()
+            .unwrap(),
+    );
+    let denied = sign();
+    assert!(SystemClock.now_ms() < expiry);
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("subject already withdrawn"));
+    let after = snapshot();
+    assert_eq!(after["generation"], 2);
+    assert_eq!(
+        after["pki"]["blocklist"],
+        serde_json::json!([cert["fingerprint"]])
+    );
+    assert_eq!(after["withdrawn_subjects_without_records"], 0);
 }
