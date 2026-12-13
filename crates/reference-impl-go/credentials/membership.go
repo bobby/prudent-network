@@ -4,13 +4,17 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
-const maxPresentedDeltas = 32
+const (
+	maxPresentedDeltas = 32
+	maxMembershipRoots = 1024
+)
 
 var (
 	ErrMembershipPolicy  = errors.New("invalid membership verification policy")
@@ -19,14 +23,42 @@ var (
 	ErrMembershipRevoked = errors.New("membership evidence is revoked")
 )
 
-// MembershipPolicy supplies caller-configured roots and access to authenticated
-// local state. The sources should hold one exact retained floor per decision.
-// A status observation is also checked against the chain's full Ed25519 key.
-type MembershipPolicy struct {
-	TrustedRoots map[string]KeySet
-	Log          CredentialLogPin
-	Receipt      func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
-	Status       func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
+// MembershipSources supplies authenticated local state for one decision.
+// Use the same independently retained checkpoint and status floors throughout
+// each decision.
+type MembershipSources struct {
+	receipt       func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
+	status        func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
+	statusStoreID [32]byte
+}
+
+// NewMembershipSources provides caller-supplied authenticated sources for a
+// fresh decision. Use StatusHistory.MembershipSources if the decision must
+// later support local-only RAC verification.
+func NewMembershipSources(
+	receipt func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error),
+	status func(string, StatusReference, uint64) (StatusObservation, error),
+) MembershipSources {
+	return MembershipSources{receipt: receipt, status: status}
+}
+
+// MembershipVerifier retains a private copy of the trust policy. Keep the
+// same instance when verifying a RAC against an earlier membership decision.
+type MembershipVerifier struct {
+	roots map[string]KeySet
+	log   CredentialLogPin
+}
+
+func NewMembershipVerifier(roots map[string]KeySet, log CredentialLogPin) (*MembershipVerifier, error) {
+	if len(roots) == 0 || len(roots) > maxMembershipRoots || log.Origin == "" {
+		return nil, ErrMembershipPolicy
+	}
+	for did := range roots {
+		if !validDID(did) {
+			return nil, ErrMembershipPolicy
+		}
+	}
+	return &MembershipVerifier{roots: maps.Clone(roots), log: log}, nil
 }
 
 // VerifiedMembership describes credential authority at the supplied decision
@@ -37,17 +69,20 @@ type VerifiedMembership struct {
 	Scopes        []string
 	ValidUntilMS  uint64
 	reaffirmation memberProofBinding
+	verifier      *MembershipVerifier
+	status        []membershipStatusReference
+	statusStoreID [32]byte
 }
 
-// VerifyMembership verifies a presentation's member, ordered federation path,
+// Verify verifies a presentation's member, ordered federation path,
 // groups and optional logged capability deltas. Every supplied item must have
 // fresh status and a content-bound receipt under its authenticated issuer.
-func VerifyMembership(wire []byte, deltas [][]byte, policy MembershipPolicy, nowMS uint64) (VerifiedMembership, error) {
+func (v *MembershipVerifier) Verify(wire []byte, deltas [][]byte, sources MembershipSources, nowMS uint64) (VerifiedMembership, error) {
 	presentation, err := DecodePresentation(wire)
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
-	if policy.Receipt == nil || policy.Status == nil || policy.Log.Origin == "" {
+	if v == nil || len(v.roots) == 0 || sources.receipt == nil || sources.status == nil {
 		return VerifiedMembership{}, ErrMembershipPolicy
 	}
 	if len(deltas) > maxPresentedDeltas {
@@ -73,7 +108,7 @@ func VerifyMembership(wire []byte, deltas [][]byte, policy MembershipPolicy, now
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
-	decision := membershipDecision{policy: policy, now: nowMS, deadline: math.MaxUint64}
+	decision := membershipDecision{verifier: v, sources: sources, now: nowMS, deadline: math.MaxUint64}
 	authority, err := decision.walk(claim.Issuer, presentation.Chain)
 	if err != nil {
 		return VerifiedMembership{}, err
@@ -102,11 +137,20 @@ func VerifyMembership(wire []byte, deltas [][]byte, policy MembershipPolicy, now
 		memberID: claim.ID, digest: memberCredentialDigest(logged.wire), thumbprint: claim.Thumbprint, key: claim.Keys.Ed25519,
 		from: nowMS, until: decision.deadline,
 	}
-	return VerifiedMembership{Member: *claim, Scopes: scopes, ValidUntilMS: decision.deadline, reaffirmation: binding}, nil
+	return VerifiedMembership{Member: *claim, Scopes: scopes, ValidUntilMS: decision.deadline,
+		reaffirmation: binding, verifier: v, status: decision.status, statusStoreID: sources.statusStoreID}, nil
+}
+
+type membershipStatusReference struct {
+	issuer string
+	key    [32]byte
+	ref    StatusReference
 }
 
 type membershipDecision struct {
-	policy        MembershipPolicy
+	verifier      *MembershipVerifier
+	sources       MembershipSources
+	status        []membershipStatusReference
 	now, deadline uint64
 	head          transparency.CheckpointFloor
 	haveHead      bool
@@ -114,11 +158,11 @@ type membershipDecision struct {
 
 func (d *membershipDecision) check(logged loggedHybrid44, purpose, issuer string, keys KeySet,
 	ref StatusReference, expires uint64) error {
-	receipt, err := d.policy.Receipt(logged.reference())
+	receipt, err := d.sources.receipt(logged.reference())
 	if err != nil {
 		return err
 	}
-	if err := logged.verifyReceipt(purpose, keys, d.policy.Log, receipt, d.now); err != nil {
+	if err := logged.verifyReceipt(purpose, keys, d.verifier.log, receipt, d.now); err != nil {
 		return err
 	}
 	if head := receipt.HeadFloor(); d.haveHead && head != d.head {
@@ -126,7 +170,7 @@ func (d *membershipDecision) check(logged loggedHybrid44, purpose, issuer string
 	} else {
 		d.head, d.haveHead = head, true
 	}
-	status, err := d.policy.Status(issuer, ref, d.now)
+	status, err := d.sources.status(issuer, ref, d.now)
 	if err != nil {
 		return err
 	}
@@ -145,6 +189,7 @@ func (d *membershipDecision) check(logged loggedHybrid44, purpose, issuer string
 		return ErrTime
 	}
 	d.deadline = min(d.deadline, deadline)
+	d.status = append(d.status, membershipStatusReference{issuer: issuer, key: keys.Ed25519, ref: ref})
 	return nil
 }
 
@@ -155,7 +200,7 @@ type membershipAuthority struct {
 }
 
 func (d *membershipDecision) walk(issuer string, chain [][]byte) (membershipAuthority, error) {
-	if keys, direct := d.policy.TrustedRoots[issuer]; direct {
+	if keys, direct := d.verifier.roots[issuer]; direct {
 		if len(chain) != 0 {
 			return membershipAuthority{}, ErrMembershipChain
 		}
@@ -175,7 +220,7 @@ func (d *membershipDecision) walk(issuer string, chain [][]byte) (membershipAuth
 			return membershipAuthority{}, fmt.Errorf("link %d: %w", hop, err)
 		}
 		if hop == 0 {
-			keys, trusted := d.policy.TrustedRoots[link.Issuer]
+			keys, trusted := d.verifier.roots[link.Issuer]
 			if !trusted {
 				return membershipAuthority{}, ErrMembershipChain
 			}
@@ -251,7 +296,7 @@ func (d *membershipDecision) applyGroups(path []string, issuer string, scopes []
 		if err != nil {
 			return nil, fmt.Errorf("group %d: %w", i, err)
 		}
-		keys, trusted := d.policy.TrustedRoots[group.Issuer]
+		keys, trusted := d.verifier.roots[group.Issuer]
 		if !trusted {
 			return nil, fmt.Errorf("group %d: %w", i, ErrMembershipGroup)
 		}

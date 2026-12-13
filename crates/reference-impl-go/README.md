@@ -31,8 +31,12 @@ once, and suppresses responses that expire before release. It uses a bounded
 in-memory store scoped to one issuer process. Restarts discard outstanding
 challenges. The caller supplies trusted time, fresh nonce material, and the
 Site signing key per operation. The proof checks Ed25519 possession for this
-challenge. Hybrid transport proof and the full outage policy are separate
-protocol requirements.
+challenge. The Linux and Darwin liveness verifier checks a RAC against
+the same membership verifier and status namespace, using the current retained
+snapshot without a remote source. It rechecks every authority dependency and
+can only shorten the original membership deadline. A liveness result carries
+a deadline and the signed claim. Hybrid transport proof and the full outage
+policy are separate protocol requirements.
 
 The ADR-0101 status oracle and the reusable Go status verifier both check
 the locked signed status corpus. The verifier binds the exact issuer and bucket

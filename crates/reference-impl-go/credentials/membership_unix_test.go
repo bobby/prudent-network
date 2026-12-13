@@ -5,6 +5,7 @@ package credentials
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
@@ -209,54 +210,33 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				if c.wrongStatusKey && source.issuer == siteB {
 					secret = aEd
 				}
-				bits := []byte{0}
+				var bits byte
 				if c.revokedIssuer == source.issuer && c.revokedIndex == source.revokedIndex {
-					bits[0] = 0x80 >> source.revokedIndex
-				}
-				var compressed bytes.Buffer
-				w := gzip.NewWriter(&compressed)
-				if _, err := w.Write(bits); err != nil {
-					t.Fatal(err)
-				}
-				if err := w.Close(); err != nil {
-					t.Fatal(err)
+					bits = 0x80 >> source.revokedIndex
 				}
 				claim := StatusBucketClaim{Issuer: source.issuer, URL: source.url, Size: 8,
-					IssuedAtMS: now, ValidUntilMS: now + 10_000, Compressed: compressed.Bytes()}
-				payload, err := claim.Encode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				signed, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, secret, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				bucket, err := signed.Encode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				floor, err = status.Observe(floor, bucket, source.issuer, StatusReference{URL: source.url}, now)
-				if err != nil {
-					t.Fatal(err)
-				}
+					IssuedAtMS: now, ValidUntilMS: now + 10_000}
+				floor = publishMembershipStatus(t, status, floor, claim, secret, bits)
+
 			}
-			policy := MembershipPolicy{TrustedRoots: map[string]KeySet{anchor: aKeys}, Log: log,
-				Receipt: func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
+			verifier, err := NewMembershipVerifier(map[string]KeySet{anchor: aKeys}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sources := status.MembershipSources(floor,
+				func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
 					if ref != receipt.Reference() {
 						return transparency.CheckpointReceipt{}, ErrCredentialReceipt
 					}
 					return receipt, nil
-				},
-				Status: func(issuer string, ref StatusReference, time uint64) (StatusObservation, error) {
-					return status.CurrentObservation(floor, issuer, ref, time)
-				}}
+				})
 			deltas := [][]byte{loggedFixtureBytes(logged[4])}
 			wantScopes := []string{"mesh.peer"}
 			if c.direct {
 				deltas = nil
 				wantScopes = []string{"mesh.bootstrap", "mesh.peer"}
 			}
-			result, err := VerifyMembership(wire, deltas, policy, now)
+			result, err := verifier.Verify(wire, deltas, sources, now)
 			if c.want != nil {
 				if !errors.Is(err, c.want) {
 					t.Fatalf("wanted %v, got %v", c.want, err)
@@ -266,7 +246,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if err != nil || !slices.Equal(result.Scopes, wantScopes) || result.ValidUntilMS != now+10_000 {
 				t.Fatalf("membership = %+v, %v", result.Scopes, err)
 			}
-			if _, err := VerifyMembership(wire, deltas, policy, now+10_000); !errors.Is(err, ErrTime) {
+			if _, err := verifier.Verify(wire, deltas, sources, now+10_000); !errors.Is(err, ErrTime) {
 				t.Fatalf("membership survived status expiry: %v", err)
 			}
 			memberKey, _, _ := fixtureKeys(t, 0x94)
@@ -306,6 +286,108 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrTime) {
 				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
 			}
+			if c.direct {
+				return
+			}
+			rac := ReaffirmationClaim{MemberID: result.Member.ID, CredentialDigest: challenge.Digest,
+				Issuer: anchor, IssuedAt: now, ValidUntil: now + 20_000}
+			token := signMembershipRAC(t, rac, aEd)
+			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); err != nil || live.ValidUntilMS != now+10_000 {
+				t.Fatalf("cached liveness inherited the wrong authority deadline: %v", err)
+			}
+			independentVerifier, err := NewMembershipVerifier(map[string]KeySet{anchor: aKeys}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := independentVerifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); !errors.Is(err, ErrMembershipContext) {
+				t.Fatalf("cached membership transferred to a different verifier: %v", err)
+			}
+			otherFloor := floor
+			otherFloor.StoreID[0] ^= 1
+			if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, otherFloor, now); !errors.Is(err, ErrMembershipContext) {
+				t.Fatalf("cached membership accepted another store namespace: %v", err)
+			}
+			rac.CredentialDigest[0] ^= 1
+			if _, err := verifier.VerifyReaffirmationLiveness(signMembershipRAC(t, rac, aEd), result, anchor, status, floor, now); !errors.Is(err, ErrCredentialReference) {
+				t.Fatalf("cached membership accepted a different signed RAC digest: %v", err)
+			}
+			refresh := StatusBucketClaim{Issuer: siteB, URL: "https://b.example/status/0.cbor", Size: 8,
+				IssuedAtMS: now + 1, ValidUntilMS: now + 20_000, Generation: 1}
+			newFloor := publishMembershipStatus(t, status, floor, refresh, bEd, 0)
+			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, newFloor, now+1); err != nil || live.ValidUntilMS != now+10_000 {
+				t.Fatalf("refreshed status extended cached authority: %v", err)
+			}
+			shorter := refresh
+			shorter.IssuedAtMS++
+			shorter.ValidUntilMS = now + 5000
+			shorter.Generation++
+			newFloor = publishMembershipStatus(t, status, newFloor, shorter, bEd, 0)
+			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, newFloor, now+2); err != nil || live.ValidUntilMS != shorter.ValidUntilMS {
+				t.Fatalf("cached liveness ignored a shorter status publication: %v", err)
+			}
+			if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, newFloor, now+1); !errors.Is(err, ErrStatusRollback) {
+				t.Fatalf("cached liveness did not enforce the retained clock floor: %v", err)
+			}
+			if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, newFloor, now+5000); !errors.Is(err, ErrTime) {
+				t.Fatalf("cached liveness survived the shorter status expiry: %v", err)
+			}
+			shorter.IssuedAtMS++
+			shorter.Generation++
+			newFloor = publishMembershipStatus(t, status, newFloor, shorter, bEd, 0x80>>2)
+			if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, newFloor, now+3); !errors.Is(err, ErrStatusKnownRevoked) {
+				t.Fatalf("cached liveness survived a retained intermediate revocation: %v", err)
+			}
+			if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now+3); !errors.Is(err, ErrStatusHistoryContinuity) {
+				t.Fatalf("cached liveness accepted a stale retained floor: %v", err)
+			}
 		})
 	}
+}
+
+func publishMembershipStatus(t *testing.T, store *StatusHistory, floor StatusHistoryFloor, claim StatusBucketClaim,
+	secret ed25519.PrivateKey, bits byte) StatusHistoryFloor {
+	t.Helper()
+	var compressed bytes.Buffer
+	w := gzip.NewWriter(&compressed)
+	if _, err := w.Write([]byte{bits}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	claim.Compressed = compressed.Bytes()
+	payload, err := claim.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, secret, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := signed.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.Observe(floor, wire, claim.Issuer, StatusReference{URL: claim.URL, Bucket: claim.Bucket}, claim.IssuedAtMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return next
+}
+
+func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.PrivateKey) []byte {
+	t.Helper()
+	payload, err := claim.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := cose.Sign(cose.Sign1, payload, "reaffirmation", nil, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := env.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
 }
