@@ -269,6 +269,43 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if _, err := VerifyMembership(wire, deltas, policy, now+10_000); !errors.Is(err, ErrTime) {
 				t.Fatalf("membership survived status expiry: %v", err)
 			}
+			memberKey, _, _ := fixtureKeys(t, 0x94)
+			challenge := ReaffirmationChallenge{ID: [16]byte{1}, Nonce: [16]byte{2}, MemberID: result.Member.ID,
+				Digest: memberCredentialDigest(logged[0].wire), Site: anchor, SiteTimestamp: now,
+				ValidUntil: now + 5_000, AuthorityValidUntil: result.ValidUntilMS}
+			signChallenge := func(c ReaffirmationChallenge) []byte {
+				t.Helper()
+				payload, err := c.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				env, err := cose.Sign(cose.Sign1, payload, "reaffirmation-challenge", nil, aEd, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				signed, err := env.Encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				return signed
+			}
+			signed := signChallenge(challenge)
+			proof, err := SignReaffirmationProof(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, result, now); err != nil {
+				t.Fatal(err)
+			}
+			changed := challenge
+			changed.Nonce[0] ^= 1
+			if err := VerifyReaffirmationProof(proof, signChallenge(changed), anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrReaffirmationProof) {
+				t.Fatalf("proof transferred to a different signed challenge: %v", err)
+			}
+			forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
+			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrTime) {
+				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+			}
 		})
 	}
 }
