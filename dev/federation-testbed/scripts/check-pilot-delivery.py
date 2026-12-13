@@ -3,60 +3,20 @@
 
 import argparse
 from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 import re
 import sys
 
-from measure import InputError, invalid_constant, unique_object
+from pilot_evidence import (
+    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
+)
 
-MAX_BYTES = 4 * 1024 * 1024
 MAX_ENDPOINTS = 128
 MAX_ROUTES = 4096
-MAX_MS = 2**64 - 1
 PLATFORMS = {"ios": 5, "android": 5, "linux": 2}
 MODES = ("nebula-online", "plain-lan", "outage-restarted")
 ENDPOINT = re.compile(r"([ab])-(ios|android|linux)-[0-9]{2}")
-SHA256 = re.compile(r"[0-9a-f]{64}")
-EVIDENCE = re.compile(r"ev-[0-9]{4,6}")
-
-
-def read_json(path):
-    try:
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
-            raise InputError("file exceeds the byte limit")
-        return raw, json.loads(
-            raw, object_pairs_hook=unique_object, parse_constant=invalid_constant
-        )
-    except (OSError, ValueError, RecursionError) as error:
-        # Keep input paths and document values out of routine diagnostics.
-        raise InputError("unable to read bounded JSON input") from error
-
-
-def object_fields(value, fields, description):
-    if not isinstance(value, dict) or value.keys() != fields:
-        raise InputError(f"invalid {description} fields")
-
-
-def bounded_list(value, maximum, description):
-    if not isinstance(value, list) or len(value) > maximum:
-        raise InputError(f"invalid {description} count")
-    return value
-
-
-def text_pattern(value, pattern):
-    return isinstance(value, str) and pattern.fullmatch(value) is not None
-
-
-def duration(value, minimum=0):
-    return type(value) is int and minimum <= value <= MAX_MS
-
-
-def version_one(value):
-    return type(value) is int and value == 1
 
 
 def roster_from(value):
@@ -98,8 +58,6 @@ def route_key(row, roster):
 
 def plan_from(plan):
     object_fields(plan, {"version", "endpoints", "deadlines_ms", "routes"}, "plan")
-    if not version_one(plan["version"]):
-        raise InputError("unsupported plan version")
     roster = roster_from(plan["endpoints"])
     deadlines = plan["deadlines_ms"]
     object_fields(deadlines, set(MODES), "deadline")
@@ -159,16 +117,8 @@ def delivery_result(row, deadlines):
 
 
 def summarize(approved, observed, approved_digest):
-    if not text_pattern(approved_digest, SHA256):
-        raise InputError("invalid approved plan digest")
-    raw, plan = read_json(approved)
-    if hashlib.sha256(raw).hexdigest() != approved_digest:
-        raise InputError("input does not match the approved plan")
+    plan, results = approved_inputs(approved, observed, approved_digest)
     roster, deadlines, routes = plan_from(plan)
-    _, results = read_json(observed)
-    object_fields(results, {"version", "plan_sha256", "observations"}, "results")
-    if not version_one(results["version"]) or results["plan_sha256"] != approved_digest:
-        raise InputError("results do not refer to the approved plan")
     outcomes = {}
     for row in bounded_list(results["observations"], MAX_ROUTES, "observed route"):
         if not isinstance(row, dict) or not {"mode", "sender", "receiver", "outcome"} <= row.keys():
