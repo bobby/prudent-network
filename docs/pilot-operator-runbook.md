@@ -113,8 +113,12 @@ and status authority changes in the field acceptance record.
 2. Use an unexpired certificate as a control against a certificate that expires
    during publisher loss. Measure authorization and traffic outcomes against
    the approved time policy. Publish a withdrawal while one site is isolated.
-   On reconnect, measure when the receiver applies it and when live access
-   actually stops.
+   Keep the Site's local application path available when isolating its
+   publisher link. Attempt a pull and record the fetch result, last applied
+   generation, and observed access within the approved offline window.
+   On reconnect, measure time to apply and time until established and fresh
+   access are denied. Confirm unaffected local traffic at each stage.
+   [Isolated receiver rehearsal](../dev/federation-testbed/README.md#verify-snapshots-distributed-between-hosts)
 3. If delivery, effective denial, or correspondent verification fails, stop
    expanding the trial and preserve the last applied receiver blocklists.
    Keep observations for the second operator and reviewer in restricted

@@ -26,6 +26,10 @@ INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
 PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
 PUBLISHER_PORT = 24568
+PUBLISHER_ADDRESS = "192.0.2.6"
+PARTITIONED_PUBLISHER_ADDRESS = "203.0.113.2"
+PARTITIONED_RECEIVER_ADDRESS = "203.0.113.1"
+PARTITIONED_RECEIVER = 5
 SMP_PORT = 5223
 XFTP_PORT = 5443
 ROUTED_MEMBER = 2
@@ -305,6 +309,21 @@ def check_ca_retirement(stack, nebula, certificate, directory, nodes, receivers,
     return outcomes
 
 
+def publisher_address(receiver):
+    return PARTITIONED_PUBLISHER_ADDRESS if receiver == PARTITIONED_RECEIVER else PUBLISHER_ADDRESS
+
+
+def attach_publisher_link(receiver, publisher):
+    run(*namespace(receiver, "ip", "link", "add", "publication", "type", "veth",
+                   "peer", "name", "publication", "netns", str(publisher.pid)))
+    for node, address in ((receiver, PARTITIONED_RECEIVER_ADDRESS),
+                          (publisher, PARTITIONED_PUBLISHER_ADDRESS)):
+        run(*namespace(node, "ip", "addr", "add", f"{address}/30", "dev", "publication"))
+        run(*namespace(node, "ip", "link", "set", "publication", "up"))
+    # The second receiver's publication link is its only path to the publisher.
+    run(*namespace(receiver, "ip", "route", "add", "unreachable", f"{PUBLISHER_ADDRESS}/32"))
+
+
 def publisher_credentials(directory):
     credentials = directory / "transport"
     credentials.mkdir(mode=0o700)
@@ -334,7 +353,8 @@ def publisher_credentials(directory):
 
     trusted = authority("fixture-withdrawal-ca")
     untrusted = authority("fixture-untrusted-ca")
-    publisher = certificate("fixture-publisher", trusted, "serverAuth", "IP:192.0.2.6")
+    publisher = certificate("fixture-publisher", trusted, "serverAuth",
+                            f"IP:{PUBLISHER_ADDRESS},IP:{PARTITIONED_PUBLISHER_ADDRESS}")
     receivers = {index: certificate(f"fixture-receiver-{index}", trusted, "clientAuth") for index in (1, 5)}
     other_client = certificate("fixture-denied-client", untrusted, "clientAuth")
     return trusted[0], publisher, receivers, untrusted[0], other_client
@@ -632,6 +652,66 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             initial_artifact = publication_dir / "published-2.cose"
             shutil.copyfile(current, initial_artifact)
             publications[json.dumps(previous, sort_keys=True)] = initial_artifact
+        receiver_dir = config_path(directory, 1)
+        socket_path = receiver_dir / "ctl.sock"
+        eventually(socket_path.is_socket, "receiver did not open its local control socket")
+        def applier_for(receiver):
+            return (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config_path(directory, receiver))
+
+        applier = applier_for(1)
+        unsigned_apply = (*applier, "apply", "--nebula", nebula)
+        fixture_number = count()
+        if signing_fixture is not None:
+            publisher_node = network_node(stack, 6)
+            attach_publisher_link(nodes[PARTITIONED_RECEIVER], publisher_node)
+            ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
+            publisher_process = start(
+                stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
+                                  "0.0.0.0", str(PUBLISHER_PORT), publication_dir,
+                                  server[0], server[1], ca),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+            def publisher_listening(receiver=1):
+                command = (sys.executable, "-c",
+                           "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), .2).close()",
+                           publisher_address(receiver), str(PUBLISHER_PORT))
+                check = subprocess.run(namespace(nodes[receiver], *command), capture_output=True, timeout=3)
+                return check.returncode == 0
+
+            for receiver in receiver_indices:
+                eventually(lambda: publisher_listening(receiver),
+                           f"isolated publisher not reachable from receiver {receiver}")
+
+        def apply(path, receiver=1, *, route=None, authority=None, credentials=None):
+            if signing_fixture is None:
+                return (*unsigned_apply, "--snapshot", path)
+            prudent_meshd, keys_dir, publisher = signing_fixture
+            deployment = "21" * 32
+            content = json.dumps(json.loads(path.read_bytes()), sort_keys=True)
+            if content not in publications:
+                signed = publication_dir / f"inventory-{next(fixture_number)}.cose"
+                run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
+                    "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
+                publications[content] = signed
+            artifact = publications[content]
+            route = route or artifact.name
+            url = f"https://{publisher_address(receiver)}:{PUBLISHER_PORT}/{route}"
+            cert, key = credentials or client_credentials[receiver]
+            return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
+                             "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
+                             "--publisher", publisher, "--transport-ca", authority or ca,
+                             "--client-cert", cert, "--client-key", key)
+        previous = directory / "previous-inventory.json"
+        previous.write_text(run(*inventory, "snapshot"), encoding="utf-8")
+        for receiver in receiver_indices:
+            initial = json.loads(run(*apply(previous, receiver)))
+            require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
+        if signing_fixture is not None:
+            partitioned_node = nodes[PARTITIONED_RECEIVER]
+            run(*namespace(partitioned_node, "ip", "link", "set", "publication", "down"))
+            require(not publisher_listening(PARTITIONED_RECEIVER) and publisher_listening(),
+                    "publisher partition did not isolate exactly the second receiver")
         decision_at = time.monotonic()
         if authority_fixture is None:
             marker.write_text(json.dumps({"name": removed_subject, "revoked_at_ms": round(time.time() * 1000)}))
@@ -698,60 +778,6 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 "inventory omitted or changed a recorded fingerprint")
         require(published["generation"] == 3 and published["withdrawn_subjects_without_records"] == 0,
                 "inventory produced an incomplete withdrawal")
-        receiver_dir = config_path(directory, 1)
-        socket_path = receiver_dir / "ctl.sock"
-        eventually(socket_path.is_socket, "receiver did not open its local control socket")
-        def applier_for(receiver):
-            return (sys.executable, RECEIVER_APPLY_SCRIPT, "--config-dir", config_path(directory, receiver))
-
-        applier = applier_for(1)
-        unsigned_apply = (*applier, "apply", "--nebula", nebula)
-        fixture_number = count()
-        requested_downloads = set()
-        if signing_fixture is not None:
-            publisher_node = network_node(stack, 6)
-            ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
-            publisher_process = start(
-                stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
-                                  "192.0.2.6", str(PUBLISHER_PORT), publication_dir,
-                                  server[0], server[1], ca),
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-
-            def publisher_listening():
-                command = (sys.executable, "-c",
-                           "import socket, sys; socket.create_connection((sys.argv[1], int(sys.argv[2])), .2).close()",
-                           "192.0.2.6", str(PUBLISHER_PORT))
-                check = subprocess.run(namespace(nodes[1], *command), capture_output=True, timeout=3)
-                return check.returncode == 0
-
-            eventually(publisher_listening, "isolated publisher did not begin listening")
-
-        def apply(path, receiver=1, *, route=None, authority=None, credentials=None):
-            if signing_fixture is None:
-                return (*unsigned_apply, "--snapshot", path)
-            prudent_meshd, keys_dir, publisher = signing_fixture
-            deployment = "21" * 32
-            content = json.dumps(json.loads(path.read_bytes()), sort_keys=True)
-            if content not in publications:
-                signed = publication_dir / f"inventory-{next(fixture_number)}.cose"
-                run(prudent_meshd, "sign-nebula-withdrawals", "--snapshot", path,
-                    "--deployment", deployment, "--publisher", publisher, "--keys-dir", keys_dir, "--out", signed)
-                publications[content] = signed
-            artifact = publications[content]
-            route = route or artifact.name
-            requested_downloads.add((artifact, receiver))
-            url = f"https://192.0.2.6:{PUBLISHER_PORT}/{route}"
-            cert, key = credentials or client_credentials[receiver]
-            return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
-                             "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
-                             "--publisher", publisher, "--transport-ca", authority or ca,
-                             "--client-cert", cert, "--client-key", key)
-        previous = directory / "previous-inventory.json"
-        previous.write_text(json.dumps({**published, "generation": 2, "pki": {"blocklist": []}}))
-        for receiver in receiver_indices:
-            initial = json.loads(run(*apply(previous, receiver)))
-            require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
         target = directory / "target-inventory.json"
         target.write_text(json.dumps(published))
         if signing_fixture is not None:
@@ -802,18 +828,39 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         receiver_outcomes = {1: {"acknowledged_generation": 3, "decision_to_ack_ms": first_ack_ms,
                                  "decision_to_established_denial_ms": first_denial_ms}}
         if signing_fixture is not None:
-            delayed = json.loads(run(*applier_for(5), "status"))
-            require(delayed["last_acknowledged_generation"] == 2 and ping(sessions[5]) == "echo",
-                    "delayed receiver failed to demonstrate retained access before delivery")
-            require((publications[json.dumps(published, sort_keys=True)], 5) not in requested_downloads,
-                    "the delayed receiver downloaded its snapshot prematurely")
-            delayed = json.loads(run(*apply(target, 5)))
+            receiver = PARTITIONED_RECEIVER
+            isolated_state = json.loads(run(*applier_for(receiver), "status"))
+            require_rejected("HTTPS withdrawal publisher transfer failed", *apply(target, receiver))
+            require(json.loads(run(*applier_for(receiver), "status")) == isolated_state
+                    and isolated_state["target_generation"] == 2
+                    and isolated_state["last_acknowledged_generation"] == 2
+                    and not isolated_state["reload_pending"],
+                    "an isolated receiver changed its acknowledged or pending generation")
+            require(ping(sessions[receiver]) == "echo" and echo_once(nodes[3], receiver),
+                    "isolated receiver lost previously admitted application access")
+            healed_at = time.monotonic()
+            run(*namespace(partitioned_node, "ip", "link", "set", "publication", "up"))
+            eventually(lambda: publisher_listening(receiver), "receiver did not regain its publisher link")
+            delayed = json.loads(run(*apply(target, receiver)))
             require(delayed["last_acknowledged_generation"] == 3 and not delayed["reload_pending"],
-                    "delayed receiver did not acknowledge the published generation")
-            delayed_ack_ms = round((time.monotonic() - decision_at) * 1000)
-            eventually(lambda: ping(sessions[5]) == "denied", "delayed receiver kept established traffic", seconds=18)
-            receiver_outcomes[5] = {"acknowledged_generation": 3, "decision_to_ack_ms": delayed_ack_ms,
-                                    "decision_to_established_denial_ms": round((time.monotonic() - decision_at) * 1000)}
+                    "receiver did not acknowledge the new generation after link recovery")
+            acknowledged_at = time.monotonic()
+            eventually(lambda: ping(sessions[receiver]) == "denied",
+                       "receiver kept established traffic after publisher link recovery", seconds=18)
+            denied_at = time.monotonic()
+            require(not echo_once(nodes[3], receiver) and echo_once(nodes[4], receiver),
+                    "receiver did not deny fresh withdrawn access and preserve the control after recovery")
+            receiver_outcomes[receiver] = {
+                "acknowledged_generation": 3,
+                "decision_to_ack_ms": round((acknowledged_at - decision_at) * 1000),
+                "decision_to_established_denial_ms": round((denied_at - decision_at) * 1000),
+                "publisher_fetch_during_partition": "failed",
+                "last_acknowledged_during_partition": 2,
+                "established_and_new_access_during_partition": "allowed",
+                "reconnect_to_ack_ms": round((acknowledged_at - healed_at) * 1000),
+                "reconnect_to_established_denial_ms": round((denied_at - healed_at) * 1000),
+                "new_access_after_reconnect": "denied",
+            }
         for index in (2, 3):
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
@@ -927,7 +974,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                         f"short-lived client had no established traffic at receiver {receiver}")
                 expiry_sessions[receiver] = connection
             stop(publisher_process)
-            require(not publisher_listening(), "publisher remained reachable during expiry check")
+            require(all(not publisher_listening(receiver) for receiver in receiver_indices),
+                    "publisher remained reachable during expiry check")
             for receiver, connection in expiry_sessions.items():
                 require(ping(connection) == "echo",
                         f"publisher loss interrupted valid traffic at receiver {receiver}")
