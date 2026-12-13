@@ -12,11 +12,11 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 EVIDENCE = re.compile(r"ev-[0-9]{4,6}")
 
 
-def read_json(path):
+def read_json(path, *, max_bytes=MAX_BYTES):
     try:
         with path.open("rb") as stream:
-            raw = stream.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
+            raw = stream.read(max_bytes + 1)
+        if len(raw) > max_bytes:
             raise InputError("file exceeds the byte limit")
         return raw, json.loads(
             raw, object_pairs_hook=unique_object, parse_constant=invalid_constant
@@ -49,7 +49,7 @@ def version_one(value):
     return type(value) is int and value == 1
 
 
-def approved_inputs(approved, observed, approved_digest, extra_result_fields=()):
+def approved_inputs(approved, observed, approved_digest, extra_result_fields=(), *, max_results_bytes=MAX_BYTES):
     if not text_pattern(approved_digest, SHA256):
         raise InputError("invalid approved plan digest")
     raw, plan = read_json(approved)
@@ -57,7 +57,7 @@ def approved_inputs(approved, observed, approved_digest, extra_result_fields=())
         raise InputError("input does not match the approved plan")
     if not isinstance(plan, dict) or not version_one(plan.get("version")):
         raise InputError("unsupported plan version")
-    _, results = read_json(observed)
+    _, results = read_json(observed, max_bytes=max_results_bytes)
     object_fields(results, {"version", "plan_sha256", "observations", *extra_result_fields}, "results")
     if not version_one(results["version"]) or results["plan_sha256"] != approved_digest:
         raise InputError("results do not refer to the approved plan")

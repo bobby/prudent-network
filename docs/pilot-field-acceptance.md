@@ -203,18 +203,22 @@ The withdrawal plan contains the following fields.
 | Field | Content |
 | --- | --- |
 | `version` | `1` |
-| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id` and the approved array of `cases`. Include `ordinary` for every receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
+| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id`, the approved array of `cases`, and a nonempty array of `paths`. Each path is one enabled IPv4/IPv6 and transport combination, using `ipv4-tcp`, `ipv4-udp`, `ipv6-tcp` or `ipv6-udp`. Include every combination that can reach the protected services being tested. Include `ordinary` for each receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
 | `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
 | `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
 | `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
 | `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
 
-Record one result for every receiver, case and credential in the plan. Use
+Record one result for every receiver, case, credential and path in the plan.
+Use literal overlay addresses for the probes so each records the intended
+address family. Record the observed transport and family in restricted
+evidence. Repeat the baseline and retained-device control on that same path.
+Use
 a JSON object with `version: 1`, `plan_sha256`, the publication's
 `withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
 and an `observations` array. Each row has
-`receiver`, `case`, `credential`, `outcome`, and an opaque `evidence`
+`receiver`, `case`, `credential`, `path`, `outcome`, and an opaque `evidence`
 reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
 A missing probe may be omitted or recorded with `"outcome":"missing"` and
 either an evidence reference or `null`.
@@ -223,8 +227,8 @@ For `"outcome":"observed"`, include these additional fields.
 
 - Record `baseline_allowed` from the pre-withdrawal traffic check with that
   certificate and `control_delivered` from the unaffected client's traffic
-  after denial. For live cases also observe the connection carrying traffic
-  before withdrawal. Record `credential_valid_for_ms`, a conservative
+  after denial. For TCP in live cases also observe the connection carrying
+  traffic before withdrawal. Record `credential_valid_for_ms`, a conservative
   lower bound in milliseconds from the case's elapsed-time origin to the
   earliest the tested certificate could expire at the receiver. Use the
   certificate's expiry, the receiver's time at that origin, and the
@@ -234,10 +238,11 @@ For `"outcome":"observed"`, include these additional fields.
 - Record `applied_generation` and monotonic `apply_ms` at the receiver's
   acknowledgement or confirmed recovery of the already acknowledged
   generation. The acknowledgement must be recorded by the end of the watch.
-  Record `fresh_denial_ms` at the first observed sustained
-  rejection of fresh access. For `ordinary`, `delayed-apply` and
+  Record `fresh_denial_ms` at the first observed sustained rejection of fresh
+  access on that path. For TCP in `ordinary`, `delayed-apply` and
   `failed-apply`, also record `established_denial_ms` for the connection
-  that was already carrying traffic.
+  that was already carrying traffic. For UDP, use fresh datagrams with a
+  successful response as the positive control and observe their denial.
 - Use the issuer decision as the elapsed-time origin for `ordinary`, restored
   publisher reachability for `delayed-apply`, the retry for `failed-apply`,
   and startup of the recovered receiver for `restart` and `older-restore`.
@@ -248,8 +253,9 @@ For `"outcome":"observed"`, include these additional fields.
   as `sustained_ms`. Exercise both the denied path and retained control
   throughout that window.
 
-Capture a receipt for each receiver and case after the receiver acknowledges
-the publication and by the end of the watch. Use the ID approved for that
+Capture one receipt for each receiver and case, shared by all its paths and
+credentials. Capture it after the receiver acknowledges the publication and
+by the end of each applicable watch. Use the ID approved for that
 case and the receiver's independently retained state.
 
 ```sh
@@ -277,8 +283,8 @@ fingerprint, all traffic observations pass, and all receipts acknowledge the
 verified inventory with no pending reload. It returns 1 for failed or
 incomplete evidence, including withdrawals with missing issuance records,
 and 2 for an invalid plan, observations document or publication. The summary
-counts receipt outcomes and reports maximum application and denial times for
-complete passing cases. Receiver and credential labels, fingerprints,
+counts receipts and expected and passing observations for each planned path.
+It reports maximum application and denial times for complete passing cases. Receiver and credential labels, fingerprints,
 collection IDs, raw receipts and evidence references stay in restricted
 storage. The reviewer checks receipt provenance, field captures, group
 removal and outage limits.
