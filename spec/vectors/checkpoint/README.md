@@ -21,5 +21,10 @@ Generic signed-note parsing does not enforce checkpoint body semantics,
 Prudent's input budgets, lowercase vkey hints or the checkpoint rule prohibiting
 duplicate signer pairs. These deliberate distinctions are tested, not hidden by
 claiming that the generic oracle rejects every profile violation. `want_pin`
-separately records configuration validation. This is not the full Go credential
-peer or the every-vector freeze gate (#74).
+separately records configuration validation.
+
+The Go reference checkpoint implementation checks both sets through its
+pinned profile and uses verified checkpoints for Site root transitions.
+Its additional continuity tests compare append-only proofs with the Go
+log oracle and exercise replay and floor restoration. Online acquisition,
+protected storage, and complete v1 conformance remain open (#74).

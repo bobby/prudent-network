@@ -241,6 +241,7 @@ func decodeRootApproval(wire []byte) (*cose.Envelope, error) {
 }
 
 type SiteRootAuthority struct {
+	LogOrigin                string
 	Issuer                   string
 	Scope, PriorEvent, LogID [32]byte
 	Epoch                    uint64
@@ -249,11 +250,9 @@ type SiteRootAuthority struct {
 	Threshold                int
 }
 
-// TrustedRootCheckpoint is supplied by the relying Site from authenticated
-// checkpoint state. The bundle's own checkpoint cannot populate this input.
-type TrustedRootCheckpoint struct {
-	LogID, RootHash                      [32]byte
-	TreeSize, ObservedAtMS, ValidUntilMS uint64
+type rootCheckpointReference struct {
+	LogID, RootHash [32]byte
+	TreeSize        uint64
 }
 
 func sharesRootSigningKey(left, right KeySet) bool {
@@ -285,9 +284,22 @@ func (state SiteRootAuthority) recoveryPolicyID(successor KeySet) ([32]byte, err
 }
 
 // VerifySiteRootProofs authenticates a transition against a pinned predecessor,
-// recovery policy and exact trusted checkpoint. The caller owns the durable
-// commit, clock floor and compare-and-swap with other transitions.
-func VerifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint TrustedRootCheckpoint, nowMS uint64) (SiteRootTransition, error) {
+// recovery policy and checkpoint. The caller owns the durable commit, clock
+// floor and compare-and-swap with other transitions.
+func VerifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint transparency.TrustedCheckpoint, nowMS uint64) (SiteRootTransition, error) {
+	if !checkpoint.ValidAt(nowMS) {
+		return SiteRootTransition{}, ErrTime
+	}
+	floor := checkpoint.Floor()
+	if state.LogOrigin != floor.Origin {
+		return SiteRootTransition{}, errRootTransition
+	}
+	return verifySiteRootProofs(wire, state, rootCheckpointReference{
+		LogID: floor.LogID, RootHash: floor.RootHash, TreeSize: floor.TreeSize,
+	}, nowMS)
+}
+
+func verifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint rootCheckpointReference, nowMS uint64) (SiteRootTransition, error) {
 	decoded, err := decodeSiteRootProofs(wire)
 	if err != nil {
 		return SiteRootTransition{}, err
@@ -299,8 +311,7 @@ func VerifySiteRootProofs(wire []byte, state SiteRootAuthority, checkpoint Trust
 		claim.PolicyID != policy || len(proofs.Recovery) < state.Threshold {
 		return SiteRootTransition{}, errRootTransition
 	}
-	if nowMS < claim.CutoverMS || nowMS >= claim.ValidUntilMS ||
-		nowMS < checkpoint.ObservedAtMS || nowMS >= checkpoint.ValidUntilMS {
+	if nowMS < claim.CutoverMS || nowMS >= claim.ValidUntilMS {
 		return SiteRootTransition{}, ErrTime
 	}
 	event := rootEvent(logged.envelope.Payload)
