@@ -108,7 +108,8 @@ jobs:
           export PRUDENT_NEBULA_LAB_PYTHON="$RUNNER_TEMP/consumer-evidence-python/bin/python"
           # The signed probe checks the SimpleX asset hashes before running them.
           aa-exec -p prudent-consumer-lab -- cargo test --locked --release -p prudent-mesh \
-            --features daemon --test nebula_withdrawals_cli -- --include-ignored --nocapture
+            --features nebula-enrollment --test nebula_withdrawals_cli --test nebula_enrollment_cli \
+            -- --include-ignored --nocapture
 
       - name: Verify SimpleX restart recovery on an isolated LAN
         run: |
