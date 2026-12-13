@@ -690,26 +690,72 @@ def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
         state = json.loads(run(*staged))
         require(state["target_generation"] == 3 and state["last_acknowledged_generation"] is None
                 and state["reload_pending"], "offline staging invented a live acknowledgement")
-    run(*applier, "prepare-start")
-    log_path = directory / "cold-receiver.log"
-    log = stack.enter_context(log_path.open("w"))
-    process = start(stack, *namespace(node, nebula, "-config", config),
-                    stdout=log, stderr=subprocess.STDOUT)
-    eventually(lambda: process.poll() is None and echo_once(nodes[4], receiver),
-               "retained peer did not reach the freshly provisioned receiver")
-    require(not echo_once(nodes[3], receiver),
-            "a withdrawn certificate reached the freshly provisioned receiver")
-    eventually(lambda: "verify cert: certificate is in the block list" in log_path.read_text(),
-               "fresh receiver did not report withdrawal enforcement")
-    state = json.loads(run(*applier, "status"))
-    require(state["target_generation"] == 3 and state["last_acknowledged_generation"] is None
-            and state["reload_pending"], "startup preparation claimed a live reload acknowledgement")
+    def start_receiver(log_path):
+        run(*applier, "prepare-start")
+        log = stack.enter_context(log_path.open("w"))
+        process = start(stack, *namespace(node, nebula, "-config", config),
+                        stdout=log, stderr=subprocess.STDOUT)
+        eventually(lambda: process.poll() is None and echo_once(nodes[4], receiver),
+                   "retained peer did not reach the provisioned receiver")
+        require(not echo_once(nodes[3], receiver),
+                "a withdrawn certificate reached the provisioned receiver")
+        eventually(lambda: "verify cert: certificate is in the block list" in log_path.read_text(),
+                   "provisioned receiver did not report withdrawal enforcement")
+        state = json.loads(run(*applier, "status"))
+        require(state["target_generation"] == 3 and state["last_acknowledged_generation"] is None
+                and state["reload_pending"], "startup preparation claimed a live reload acknowledgement")
+        return process
+
+    process = start_receiver(directory / "cold-receiver.log")
+    stop(process)
+    state_path = continuity / ".prudent-withdrawals.json"
+    state_path.unlink()
+    fragment_path = config / "90-prudent-withdrawals.yaml"
+    fragment = fragment_path.read_bytes()
+    require_rejected("independent Nebula withdrawal state is missing", *applier, "prepare-start")
+
+    recovery = stage_command(applier, signing_fixture, approved, digest, operation="recover-signed")
+    require_rejected("independent Nebula withdrawal state is missing", *recovery)
+    stale_recovery = stage_command(applier, signing_fixture, previous,
+                                   sha256(previous.read_bytes()).hexdigest(), operation="recover-signed")
+    require_rejected("managed Nebula fragment conflicts with the approved recovery snapshot",
+                     *stale_recovery, "--state-lost")
+    require(not state_path.exists() and fragment_path.read_bytes() == fragment,
+            "rejected lost-state recovery changed the surviving fragment or recreated the state")
+
+    publisher_route = ("unreachable", f"{publisher_address(receiver)}/32")
+    run(*namespace(node, "ip", "route", "add", *publisher_route))
+    try:
+        staged_recovery = json.loads(run(*recovery, "--state-lost"))
+        require(staged_recovery["target_generation"] == 3
+                and staged_recovery["last_acknowledged_generation"] is None
+                and staged_recovery["reload_pending"], "lost-state recovery invented an acknowledgement")
+        require(fragment_path.read_bytes() == fragment,
+                "offline staging changed the managed fragment before startup")
+        require_rejected("independent Nebula withdrawal state already exists", *recovery, "--state-lost")
+        start_receiver(directory / "lost-continuity-receiver.log")
+        check_ipv6_withdrawal(nodes, receiver)
+        prudent_meshd, _, publisher = signing_fixture
+        ack = json.loads(run(*namespace(
+            node, *applier, "apply-signed", "--nebula", nebula, "--snapshot", approved,
+            "--prudent-meshd", prudent_meshd, "--publisher", publisher, "--deployment", DEPLOYMENT,
+        )))
+        require(ack["last_acknowledged_generation"] == 3 and not ack["reload_pending"],
+                "recovered receiver did not acknowledge its target after live reload")
+    finally:
+        run(*namespace(node, "ip", "route", "del", *publisher_route))
+
     return {
         "stale_snapshot": "rejected",
-        "generation_staged_before_start": state["target_generation"],
+        "generation_staged_before_start": 3,
         "withdrawn_client_at_first_start": "denied",
         "retained_client_at_first_start": "allowed",
         "live_reload_acknowledged": False,
+        "lost_state_recovery": {
+            "surviving_fragment_preserved": True,
+            "fresh_access_after_recovery": "withdrawn_denied_retained_allowed",
+            "live_reload_acknowledged": True,
+        },
     }
 
 
