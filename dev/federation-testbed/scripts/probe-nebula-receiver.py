@@ -464,7 +464,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             prudent_meshd, keys_dir, publisher = signing_fixture
             current = publication_dir / "current.cose"
             archived = directory / "old-issuance.sqlite"
-            shutil.copy2(directory / "issuance.sqlite", archived)
+            require(json.loads(run(*inventory, "backup", "--out", archived))["generation"] == 2,
+                    "pre-withdrawal backup lost the recorded certificate generation")
             previous = json.loads(run(*inventory, "snapshot"))
             publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
                        "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
@@ -502,6 +503,30 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require_rejected("inventory generation regressed", *publish, "--inventory", archived,
                              "--withdrawal-dir", empty_spool)
             require(current.read_bytes() == prior_bytes, "restored inventory replaced the published artifact")
+            reference_inventory = directory / "reference-issuance.sqlite"
+            require(json.loads(run(*inventory, "backup", "--out", reference_inventory))["generation"] == 3,
+                    "reference backup omitted the recorded withdrawal")
+            require_rejected("inventory backup already exists", *inventory, "backup", "--out", reference_inventory)
+            old_inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory", archived)
+            require_rejected("recovered inventory generation regressed", *old_inventory,
+                             "check-recovery", "--reference", reference_inventory)
+            alternate_marker = directory / f"{'c3' * 32}.revoked.yaml"
+            alternate_marker.write_text(json.dumps({"name": "c3" * 32, "revoked_at_ms": 0}))
+            run(*old_inventory, "withdraw", "--marker", alternate_marker)
+            require_rejected("recovered inventory lost a recorded withdrawal", *old_inventory,
+                             "check-recovery", "--reference", reference_inventory)
+            restored_inventory = directory / "restored-issuance.sqlite"
+            run(*inventory, "backup", "--out", restored_inventory)
+            restored = (sys.executable, INVENTORY_SCRIPT, "--inventory", restored_inventory)
+            recovery = json.loads(run(*restored, "check-recovery", "--reference", reference_inventory))
+            require(recovery == {"generation": 3, "reference_generation": 3}
+                    and json.loads(run(*restored, "snapshot")) == json.loads(run(*inventory, "snapshot")),
+                    "restored issuance inventory did not retain both blocked certificates")
+            restored_publish = json.loads(run(*publish, "--inventory", restored_inventory,
+                                              "--withdrawal-dir", marker_dir))
+            require(restored_publish["published_generation"] == 3 and not restored_publish["changed"]
+                    and current.read_bytes() == prior_bytes,
+                    "restored issuance inventory changed the retained signed withdrawal publication")
         else:
             run(*inventory, "withdraw", "--marker", marker)
             run(*inventory, "withdraw", "--marker", marker)
@@ -711,6 +736,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
+            "inventory_recovery_checked": signing_fixture is not None,
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,
             "new_access_after_restart": "denied",
