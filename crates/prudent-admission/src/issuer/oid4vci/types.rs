@@ -50,6 +50,24 @@ pub const MAX_OID4VCI_ENVELOPE_STRING_BYTES: usize = 16 * 1024;
 /// generous cap against array-flood attacks.
 pub const MAX_OID4VCI_CONFIG_IDS: usize = 16;
 
+/// Validate the operator-approved HTTPS base used in the offer and transport.
+pub(crate) fn issuer_base(mut url: url::Url) -> Option<url::Url> {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() >= MAX_OID4VCI_SHORT_STRING_BYTES
+    {
+        return None;
+    }
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Some(url)
+}
+
 /// Internal helper: deserialize a `String` and reject if it exceeds
 /// `cap` bytes. Used via `#[serde(deserialize_with = …)]` per field.
 fn deserialize_bounded_string<'de, D>(d: D, cap: usize) -> Result<String, D::Error>

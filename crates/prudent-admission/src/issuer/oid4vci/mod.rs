@@ -59,6 +59,8 @@ pub mod issuer;
 pub mod store;
 pub mod types;
 pub mod wallet;
+#[cfg(not(madsim))]
+pub mod wallet_https;
 
 pub use error::OID4VCIError;
 pub use issuer::{IssuedCredential, OID4VCIIssuer, OID4VCIIssuerBuilder};

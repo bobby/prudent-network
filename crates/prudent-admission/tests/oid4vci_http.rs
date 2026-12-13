@@ -196,3 +196,245 @@ async fn witnessed_offer_redeems_over_http_once() {
     assert_eq!(log.len().expect("entry count"), 1);
     server.abort();
 }
+
+struct LocalTls {
+    tcp: TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl axum::serve::Listener for LocalTls {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (tcp, addr) = self.tcp.accept().await.expect("fixture connection");
+            if let Ok(tls) = self.acceptor.accept(tcp).await {
+                return (tls, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+struct TestLog {
+    log: MemoryContentLog,
+    cache: Arc<prudent_admission::transparency::MemorySTHCache>,
+}
+
+impl prudent_admission::transparency::ContentLogSubmitter for TestLog {
+    fn log_id(&self) -> LogId {
+        self.log.log_id()
+    }
+
+    fn submit<'a>(
+        &'a self,
+        request: &'a prudent_core::transparency::AnchorRequest,
+        now_secs: u64,
+    ) -> prudent_admission::transparency::SubmitFuture<'a> {
+        use prudent_admission::transparency::{STHCache, SignedCheckpoint};
+        Box::pin(async move {
+            let receipt = self.log.submit(request, now_secs).await?;
+            let checkpoint = &receipt.inclusion.checkpoint;
+            self.cache
+                .advance(
+                    &self.log_id(),
+                    SignedCheckpoint {
+                        origin: "synthetic".into(),
+                        tree_size: checkpoint.tree_size,
+                        root_hash: checkpoint.root_hash,
+                        note_bytes: Vec::new(),
+                        observed_at: now_secs,
+                    },
+                )
+                .expect("advance synthetic checkpoint");
+            Ok(receipt)
+        })
+    }
+}
+
+#[tokio::test]
+async fn wallet_redeems_only_over_the_approved_https_endpoint() {
+    use axum::{body::Body, response::Redirect, routing::post};
+    use prudent_admission::{
+        issuer::oid4vci::wallet_https::{WalletHttps, WalletHttpsError},
+        transparency::MemorySTHCache,
+        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier},
+    };
+    use prudent_core::{capability::Scope, clock::FixedClock, status_list::StatusListBucket};
+    use std::io::Write as _;
+
+    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = tcp.local_addr().expect("address");
+    let tls_key =
+        rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).expect("TLS fixture");
+    let root = reqwest::Certificate::from_der(tls_key.cert.der()).expect("pinned TLS root");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![tls_key.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(tls_key.signing_key.serialize_der()).into(),
+    )
+    .expect("server certificate");
+    let listener = LocalTls {
+        tcp,
+        acceptor: Arc::new(tls).into(),
+    };
+    let issuer_url = url::Url::parse(&format!("https://{address}/site")).expect("HTTPS URL");
+    assert!(matches!(
+        WalletHttps::new(
+            url::Url::parse(&format!("http://{address}/site")).unwrap(),
+            root.clone()
+        ),
+        Err(WalletHttpsError::IssuerUrl)
+    ));
+
+    let did = DidUri::new("did:web:issuer.example").expect("DID");
+    let (issuer_public, issuer_keys) = derive_keyset_from_seed([0xb1; 32]);
+    let (_, device_keys) = derive_keyset_from_seed([0xb2; 32]);
+    let enrollment = DeviceEnrollment::new(&did, &device_keys);
+    let log_id = LogId([0xb3; 32]);
+    let cache = Arc::new(MemorySTHCache::new());
+    let log = Arc::new(TestLog {
+        log: MemoryContentLog::new(log_id),
+        cache: cache.clone(),
+    });
+    let issuer = OID4VCIIssuerBuilder::new(
+        did.clone(),
+        issuer_keys,
+        Arc::new(InMemoryPreAuthCodeStore::new()),
+        Arc::new(InMemoryAccessTokenStore::new()),
+        log.clone(),
+    )
+    .credential_issuer(issuer_url.clone())
+    .expect("issuer configuration")
+    .build();
+    let status_url = "https://issuer.example/status/0.cbor";
+    let mut status_bytes =
+        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    status_bytes.write_all(&[0]).expect("fixture status bits");
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(
+        status_url,
+        StatusListBucket {
+            bucket: 0,
+            bucket_url: status_url.into(),
+            issuer_did: did.clone(),
+            size: 8,
+            frozen: false,
+            issued_at: NOW,
+            valid_until: NOW + 60_000,
+            generation: 0,
+            bitstring: status_bytes.finish().expect("fixture bitstring"),
+        },
+    );
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: did.clone(),
+            root_pubkeys: KeySetBytes::from(&issuer_public),
+        }],
+        status,
+        cache,
+        log_id,
+    );
+    let offer = issuer.generate_offer(
+        [0xb4; 32],
+        enrollment.thumbprint().expect("witnessed device"),
+        ScopeSet::from_strings(["mesh.peer"]).expect("scope"),
+        StatusListRef::new(status_url, 0, 5).expect("status"),
+        NOW,
+        NOW + 60_000,
+        None,
+        NOW,
+    );
+    let destination = issuer_url.join("/site/token").expect("token URL");
+    let router = axum::Router::new()
+        .nest(
+            "/site",
+            wallet_routes(Arc::new(issuer), Arc::new(FixtureMaterial::default())),
+        )
+        .route(
+            "/redirect/token",
+            post(move || async move { Redirect::temporary(destination.as_str()) }),
+        )
+        .route(
+            "/large/token",
+            post(|| async {
+                Body::from_stream(futures_util::stream::iter([
+                    Ok::<_, std::io::Error>(vec![b'x'; 16384]),
+                    Ok(vec![b'x'; 16384]),
+                    Ok(vec![b'x'; 1]),
+                ]))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = WalletHttps::new(issuer_url.clone(), root.clone()).expect("wallet client");
+    let scope = || Scope::admission("mesh.peer").expect("scope");
+    let clock = FixedClock::new(NOW);
+    let mut wrong_site = offer.clone();
+    wrong_site.credential_issuer = format!("https://{address}/unexpected");
+    assert!(matches!(
+        client
+            .redeem(
+                &enrollment,
+                &wrong_site,
+                None,
+                &verifier,
+                scope(),
+                clock.decision()
+            )
+            .await,
+        Err(WalletHttpsError::Offer)
+    ));
+
+    for (base, expected_status) in [
+        ("redirect/", Some(StatusCode::TEMPORARY_REDIRECT)),
+        ("large/", None),
+    ] {
+        let base = url::Url::parse(&format!("https://{address}/{base}")).expect("fixture base");
+        let client = WalletHttps::new(base.clone(), root.clone()).expect("fixture wallet");
+        let mut routed_offer = offer.clone();
+        routed_offer.credential_issuer = base.into();
+        let outcome = client
+            .redeem(
+                &enrollment,
+                &routed_offer,
+                None,
+                &verifier,
+                scope(),
+                clock.decision(),
+            )
+            .await;
+        match expected_status {
+            Some(status) => assert!(
+                matches!(outcome, Err(WalletHttpsError::Status(actual)) if actual == status)
+            ),
+            None => assert!(matches!(outcome, Err(WalletHttpsError::ResponseTooLarge))),
+        }
+    }
+    assert!(log.log.is_empty().expect("no issuance on rejected routes"));
+    let (_, verified) = client
+        .redeem(
+            &enrollment,
+            &offer,
+            None,
+            &verifier,
+            scope(),
+            clock.decision(),
+        )
+        .await
+        .expect("verified HTTPS enrollment");
+    assert_eq!(
+        verified.claim.subject_pubkey_thumbprint,
+        enrollment.thumbprint().expect("device")
+    );
+    assert_eq!(log.log.len().expect("entry count"), 1);
+    server.abort();
+}
