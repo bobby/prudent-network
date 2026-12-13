@@ -1,6 +1,6 @@
 //! Bounded serialization of Site root transition evidence from ADR-0142.
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 use dcbor::{ByteString, CBORCase, Map, CBOR};
 
 use super::{CredentialError, SiteRootTransition, SiteRootTransitionKind};
