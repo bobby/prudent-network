@@ -180,9 +180,8 @@ Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
 with the two Site operators. Use restricted evidence storage for the plan,
 results, certificate and receiver mappings, signed publication and receipts.
 The evidence checker verifies the exact signed publication under the approved
-publisher and deployment. Keep the separate
-[receiver acknowledgement check](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
-with the observations for each traffic run and recovery case.
+publisher and deployment, and checks a receiver acknowledgement for every
+approved receiver in each traffic run and recovery case.
 
 Use the publisher pin provisioned for the deployment when computing the
 binding recorded in the plan.
@@ -208,6 +207,7 @@ The withdrawal plan contains the following fields.
 | `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
 | `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
+| `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
 | `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
 
 Record one result for every receiver, case and credential in the plan. Use
@@ -248,22 +248,40 @@ For `"outcome":"observed"`, include these additional fields.
   as `sustained_ms`. Exercise both the denied path and retained control
   throughout that window.
 
+Capture a receipt for each receiver and case after the receiver acknowledges
+the publication and by the end of the watch. Use the ID approved for that
+case and the receiver's independently retained state.
+
+```sh
+python3 -B dev/federation-testbed/scripts/nebula-receiver-apply.py \
+  --config-dir "$receiver_config" --continuity-dir "$receiver_state" \
+  status --receipt "$receiver" --collection-id "$case_id"
+```
+
+Collect through the authenticated
+receiver console or operator channel and retain the original receipt as
+`<case>-<receiver>.json` in the restricted receipt directory. The receipt is
+an operator-collected record. Keep its origin and capture time with the
+restricted evidence for review.
+
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
   --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
   --results "$private_withdrawal_observations" \
   --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
-  --prudent-meshd "$prudent_meshd" > withdrawal-summary.json
+  --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" > withdrawal-summary.json
 ```
 
 The checker returns 0 when the verified publication covers every approved
-fingerprint and all observations pass. It returns 1 for failed or incomplete
-coverage, including withdrawals with missing issuance records, and 2 for
-invalid records or a mismatched publication. Its summary contains counts
-and the maximum observed application and denial times for complete passing
-cases. Receiver and credential labels, fingerprints, raw receipts and
-evidence references stay in restricted storage. The reviewer still checks
-field captures, receiver receipts, group removal and outage limits.
+fingerprint, all traffic observations pass, and all receipts acknowledge the
+verified inventory with no pending reload. It returns 1 for failed or
+incomplete evidence, including withdrawals with missing issuance records,
+and 2 for an invalid plan, observations document or publication. The summary
+counts receipt outcomes and reports maximum application and denial times for
+complete passing cases. Receiver and credential labels, fingerprints,
+collection IDs, raw receipts and evidence references stay in restricted
+storage. The reviewer checks receipt provenance, field captures, group
+removal and outage limits.
 
 ## Return to baseline and sign off
 

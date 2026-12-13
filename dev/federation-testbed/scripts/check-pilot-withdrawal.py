@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Check observed traffic denial against the approved two-Site withdrawal plan."""
+"""Check observed traffic denial and receiver receipts against the approved withdrawal plan."""
 
 import argparse
 from collections import Counter
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 
-from nebula_withdrawal_io import verified_snapshot
+from nebula_withdrawal_io import fields, inventory_digest, load, verified_snapshot
 from pilot_evidence import (
     EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
 )
@@ -21,15 +22,27 @@ RECEIVER = re.compile(r"[ab]-r[0-9]{2}")
 CREDENTIAL = re.compile(r"cred-[0-9]{2}")
 MAX_RECEIVERS = 64
 MAX_CREDENTIALS = 16
+MAX_RECEIPT_BYTES = 4096
 ROW_FIELDS = {"receiver", "credential", "case", "outcome"}
+
+RECEIPT_FIELDS = {
+    "receiver", "collection_id", "target_generation", "last_acknowledged_generation",
+    "reload_pending", "withdrawn_subjects_without_records", "inventory_sha256",
+    "publisher_deployment_sha256",
+}
 
 
 def expected_checks(plan):
     object_fields(plan, {"version", "receivers", "credentials", "limits", "deployment",
-                         "publisher_deployment_sha256"}, "withdrawal plan")
+                         "publisher_deployment_sha256", "receipt_collections"}, "withdrawal plan")
     if (not all(text_pattern(plan[key], SHA256) for key in ("deployment", "publisher_deployment_sha256"))
             or plan["deployment"] == "00" * 32):
         raise InputError("invalid approved deployment or publisher binding")
+    collections = plan["receipt_collections"]
+    object_fields(collections, set(CASES), "receipt collections")
+    if (not all(text_pattern(value, SHA256) for value in collections.values())
+            or len(set(collections.values())) != len(CASES)):
+        raise InputError("approve a distinct receipt collection ID for each case")
     credentials = {}
     for row in bounded_list(plan["credentials"], MAX_CREDENTIALS, "credential"):
         object_fields(row, {"id", "fingerprint"}, "credential")
@@ -68,10 +81,10 @@ def expected_checks(plan):
         for credential in credentials
         for case in cases
     }
-    return checks, fingerprints
+    return checks, fingerprints, receivers
 
 
-def verify_publication(args, plan, results, fingerprints):
+def verify_publication(args, plan, results):
     digest = results["withdrawal_snapshot_sha256"]
     generation = results["withdrawal_generation"]
     if not text_pattern(digest, SHA256) or not duration(generation, minimum=1):
@@ -87,10 +100,36 @@ def verify_publication(args, plan, results, fingerprints):
         raise InputError("withdrawal publication differs from the approved publisher binding")
     if target["generation"] != generation:
         raise InputError("observations refer to a different withdrawal generation")
-    return {
-        "missing_fingerprints": len(fingerprints.difference(target["pki"]["blocklist"])),
-        "withdrawn_subjects_without_records": target["withdrawn_subjects_without_records"],
-    }
+    return target
+
+
+def receipt_outcome(path, receiver, collection, expected):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return "invalid"
+        receipt = fields(load(path, MAX_RECEIPT_BYTES), RECEIPT_FIELDS)
+    except FileNotFoundError:
+        return "missing"
+    except (OSError, ValueError, RecursionError):
+        return "invalid"
+    if (
+        not text_pattern(receipt["receiver"], RECEIVER)
+        or not text_pattern(receipt["collection_id"], SHA256)
+        or type(receipt["reload_pending"]) is not bool
+        or not duration(receipt["withdrawn_subjects_without_records"])
+        or any(receipt[key] is not None and not duration(receipt[key])
+               for key in ("target_generation", "last_acknowledged_generation"))
+        or any(receipt[key] is not None and not text_pattern(receipt[key], SHA256)
+               for key in ("inventory_sha256", "publisher_deployment_sha256"))
+    ):
+        return "invalid"
+    if receipt["collection_id"] != collection:
+        return "wrong-collection"
+    if receipt["receiver"] != receiver or any(receipt[key] != value for key, value in expected.items()):
+        return "mismatch"
+    if receipt["reload_pending"] or receipt["last_acknowledged_generation"] != expected["target_generation"]:
+        return "unconfirmed"
+    return "acknowledged"
 
 
 def observation(row, case, limit, generation):
@@ -142,9 +181,20 @@ def summarize(args):
         args.plan, args.results, args.approved_plan_sha256,
         {"withdrawal_generation", "withdrawal_snapshot_sha256"},
     )
-    expected, fingerprints = expected_checks(plan)
-    publication = verify_publication(args, plan, results, fingerprints)
-    generation = results["withdrawal_generation"]
+    expected, fingerprints, receivers = expected_checks(plan)
+    target = verify_publication(args, plan, results)
+    generation = target["generation"]
+    missing_records = target["withdrawn_subjects_without_records"]
+    publication = {
+        "missing_fingerprints": len(fingerprints.difference(target["pki"]["blocklist"])),
+        "withdrawn_subjects_without_records": missing_records,
+    }
+    expected_receipt = {
+        "target_generation": generation,
+        "withdrawn_subjects_without_records": missing_records,
+        "inventory_sha256": inventory_digest(target),
+        "publisher_deployment_sha256": plan["publisher_deployment_sha256"],
+    }
     outcomes = {}
     for row in bounded_list(results["observations"], len(expected), "withdrawal observation"):
         if not isinstance(row, dict) or not ROW_FIELDS <= row.keys():
@@ -158,13 +208,25 @@ def summarize(args):
     for case in CASES:
         findings = [outcomes.get(key, ("missing", None)) for key in expected if key[2] == case]
         counts = Counter(outcome for outcome, _ in findings)
-        complete = counts["pass"] == len(findings)
+        labels = [label for label, planned_cases in receivers.items() if case in planned_cases]
+        receipts = Counter(
+            receipt_outcome(args.receipt_directory / f"{case}-{label}.json", label,
+                            plan["receipt_collections"][case], expected_receipt)
+            for label in labels
+        )
+        complete = counts["pass"] == len(findings) and receipts["acknowledged"] == len(labels)
         cases[case] = {
             "expected": len(findings),
             **{name: counts[name] for name in (
                 "pass", "missing", "failed", "wrong-generation", "baseline-failed", "control-failed",
                 "short-watch", "early-watch", "credential-expiry", "apply-after-watch", "late",
             )},
+            "receipts": {
+                "expected": len(labels),
+                **{name: receipts[name] for name in (
+                    "acknowledged", "missing", "wrong-collection", "mismatch", "invalid", "unconfirmed",
+                )},
+            },
             "max_denial_ms": max(times[0] for _, times in findings) if complete else None,
             "max_apply_ms": max(times[1] for _, times in findings) if complete else None,
         }
@@ -175,7 +237,11 @@ def summarize(args):
         "cases": cases,
         "withdrawal_checks_pass": (
             not any(publication.values())
-            and all(case["pass"] == case["expected"] for case in cases.values())
+            and all(
+                case["pass"] == case["expected"]
+                and case["receipts"]["acknowledged"] == case["receipts"]["expected"]
+                for case in cases.values()
+            )
         ),
     }
 
@@ -188,6 +254,7 @@ def main():
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--publisher", type=Path, required=True)
     parser.add_argument("--prudent-meshd", type=Path, required=True)
+    parser.add_argument("--receipt-directory", type=Path, required=True)
     args = parser.parse_args()
     try:
         report = summarize(args)
