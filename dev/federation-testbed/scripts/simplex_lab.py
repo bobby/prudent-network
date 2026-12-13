@@ -241,6 +241,15 @@ def open_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_
     return ChatClient(stack, node, command, api_port)
 
 
+def restart_chat(stack, node, directory, binary, name, smp, xftp):
+    stack.close()
+    listeners = run(*namespace(node, "ss", "-H", "-lnt"))
+    require(f":{CHAT_API_PORT} " not in listeners, "the original SimpleX client is still listening")
+    client = open_chat(stack, node, directory, binary, name, smp, xftp)
+    client.ready()
+    return client
+
+
 def invite_contact(inviting, joining):
     invitation = inviting.command("/c")
     require(invitation["type"] == "invitation", "SimpleX did not create an invitation")
@@ -266,7 +275,7 @@ def exchange(sender, recipient, peer, message):
     recipient.event("newChatItems", lambda event: has_message(event, message))
 
 
-def verify_replacement_contact(alice, replacement):
+def verify_replacement_contact(alice, replacement, restart_clients):
     old = alice.command("/code Bob")
     old_contact = old["contact"]
     require("connectionCode" in old_contact["activeConn"],
@@ -276,7 +285,7 @@ def verify_replacement_contact(alice, replacement):
     require(sent["type"] == "newChatItems" and has_message(sent, queued),
             "the old conversation did not accept the outgoing test item")
 
-    _, contact = invite_contact(replacement, alice)
+    owner_contact, contact = invite_contact(replacement, alice)
     alias = contact["localDisplayName"]
     require(contact["profile"]["displayName"] == old_contact["profile"]["displayName"]
             and contact["contactId"] != old_contact["contactId"] and alias != "Bob",
@@ -300,6 +309,27 @@ def verify_replacement_contact(alice, replacement):
     require(replacement.observe(
         "newChatItems", lambda event: has_message(event, queued), seconds=8,
     ) is None, "the old conversation's queued item reached the replacement profile")
+    alice, replacement = restart_clients()
+    for client, peer, expected_id, expected_code in (
+        (alice, "Bob", old_contact["contactId"], old["connectionCode"]),
+        (alice, alias, confirmed["contactId"], current["connectionCode"]),
+        (replacement, "Alice", owner_contact["contactId"], current["connectionCode"]),
+    ):
+        reopened = client.command(f"/code {peer}")
+        saved = reopened["contact"]
+        require(reopened["connectionCode"] == expected_code and "connectionCode" in saved["activeConn"]
+                and saved["contactId"] == expected_id,
+                "the verified correspondent changed or lost verification after restart")
+    queued_after_restart = "synthetic-message-addressed-to-retired-device-after-restart"
+    sent = alice.command(f"@Bob {queued_after_restart}")
+    require(sent["type"] == "newChatItems" and has_message(sent, queued_after_restart),
+            "the retired conversation did not accept the post-restart test item")
+    exchange(alice, replacement, alias, "synthetic-replacement-message-after-restart")
+    exchange(replacement, alice, "Alice", "synthetic-replacement-reply-after-restart")
+    require(replacement.observe(
+        "newChatItems", lambda event: any(has_message(event, text) for text in (queued, queued_after_restart)),
+        seconds=8,
+    ) is None, "a retired conversation item reached the reopened replacement profile")
     return {
         "same_display_name_separate_contact": True,
         "prior_verification_inherited": False,
@@ -307,6 +337,9 @@ def verify_replacement_contact(alice, replacement):
         "replacement_contact_code": "verified_on_both_endpoints",
         "replacement_direct_delivery": "delivered_both_directions",
         "old_contact_delivery_to_replacement": "not_observed_for_8_seconds",
+        "verification_preserved_after_client_restart": True,
+        "replacement_delivery_after_client_restart": "delivered_both_directions",
+        "old_contact_delivery_after_client_restart": "not_observed_for_8_seconds",
     }
 
 

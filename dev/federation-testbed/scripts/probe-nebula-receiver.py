@@ -425,6 +425,7 @@ class SimplexTrial(NamedTuple):
     alice: simplex_lab.ChatClient
     bob: simplex_lab.ChatClient
     carol: simplex_lab.ChatClient
+    alice_stack: ExitStack
     smp: str
     xftp: str
     evidence: dict
@@ -466,7 +467,8 @@ table inet prudent_lab {{
             )
             require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
                     "SimpleX relay TCP port reachable through the underlay")
-    alice = simplex_lab.open_chat(stack, nodes[1], application, chat, "Alice", smp, xftp)
+    alice_stack = stack.enter_context(ExitStack())
+    alice = simplex_lab.open_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp)
     bob_stack = stack.enter_context(ExitStack())
     bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
     carol = simplex_lab.open_chat(stack, nodes[4], application, chat, "Carol", smp, xftp)
@@ -492,12 +494,7 @@ table inet prudent_lab {{
 
     def restart_bob():
         nonlocal bob
-        bob_stack.close()
-        listeners = run(*namespace(nodes[2], "ss", "-H", "-lnt"))
-        require(f":{simplex_lab.CHAT_API_PORT} " not in listeners,
-                "the removed member's original client is still listening")
-        bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
-        bob.ready()
+        bob = simplex_lab.restart_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
         return bob
 
     group_during_outage = simplex_lab.verify_group_removal(
@@ -513,7 +510,7 @@ table inet prudent_lab {{
         )
         namesake.ready()
         sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
-    return SimplexTrial(alice, bob, carol, smp, xftp, {
+    return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, {
         "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
         "group_sender_attribution": sender_attribution,
@@ -1371,11 +1368,23 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                             f"replacement enrollment reopened the old device at receiver {receiver}")
                 profile = directory / "simplex" / "replacement"
                 profile.mkdir(mode=0o700)
-                replacement = simplex_lab.open_chat(
-                    stack, replacement_node, profile, simplex_assets[0], "Bob", simplex.smp, simplex.xftp,
-                )
-                replacement.ready()
-                verified = simplex_lab.verify_replacement_contact(alice, replacement)
+                with ExitStack() as replacement_stack:
+                    chat = simplex_assets[0]
+                    replacement = simplex_lab.open_chat(
+                        replacement_stack, replacement_node, profile, chat, "Bob", simplex.smp, simplex.xftp,
+                    )
+                    replacement.ready()
+
+                    def restart_correspondents():
+                        retained = simplex_lab.restart_chat(
+                            simplex.alice_stack, nodes[1], profile.parent, chat, "Alice", simplex.smp, simplex.xftp,
+                        )
+                        replacement = simplex_lab.restart_chat(
+                            replacement_stack, replacement_node, profile, chat, "Bob", simplex.smp, simplex.xftp,
+                        )
+                        return retained, replacement
+
+                    verified = simplex_lab.verify_replacement_contact(alice, replacement, restart_correspondents)
                 report["simplex"]["replacement_after_withdrawal"] = {
                     **verified,
                     "fresh_admission_at_both_receivers": True,
