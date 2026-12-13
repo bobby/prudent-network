@@ -67,8 +67,20 @@ def verify_snapshot(args):
     with tempfile.TemporaryDirectory() as directory:
         pin_path = Path(directory) / "publisher.cbor"
         pin_path.write_bytes(pin)
+        snapshot = args.snapshot
+        if args.operation == "stage-signed":
+            if not FINGERPRINT.fullmatch(args.expected_sha256):
+                raise ApplyError("invalid expected withdrawal snapshot digest")
+            with snapshot.open("rb") as artifact:
+                data = artifact.read(MAX_SIGNED_SNAPSHOT_BYTES + 1)
+            if not 0 < len(data) <= MAX_SIGNED_SNAPSHOT_BYTES:
+                raise ApplyError("withdrawal snapshot exceeds size limit or is empty")
+            if hashlib.sha256(data).hexdigest() != args.expected_sha256:
+                raise ApplyError("withdrawal snapshot differs from the independently approved digest")
+            snapshot = Path(directory) / "withdrawals.cose"
+            snapshot.write_bytes(data)
         result = subprocess.run((args.prudent_meshd, "verify-nebula-withdrawals", "--snapshot",
-                                 args.snapshot, "--deployment", args.deployment, "--publisher", pin_path),
+                                 snapshot, "--deployment", args.deployment, "--publisher", pin_path),
                                 capture_output=True, timeout=12)
     if result.returncode != 0 or len(result.stdout) > MAX_FILE_BYTES:
         raise ApplyError("Nebula withdrawal signature or publisher binding failed")
@@ -150,13 +162,21 @@ def initialize_continuity(config_dir, state_path):
                               "reload_pending": pending, "source": source})
 
 
+def stage_snapshot(state_path, target, source):
+    previous, acknowledged, pending, previous_source = read_state(state_path, required=True)
+    if previous is not None:
+        if previous != target or source != previous_source or acknowledged is not None or not pending:
+            raise ApplyError("receiver already has independent withdrawal state")
+        return
+    atomic_write(state_path, {"target": target, "last_acknowledged_generation": None,
+                              "reload_pending": True, "source": source})
+
+
 def prepare_start(config_dir, target):
+    if target is None:
+        raise ApplyError("stage an approved signed withdrawal snapshot before starting Nebula")
     fragment_path = config_dir / FRAGMENT_NAME
     current = retained_fragment(fragment_path)
-    if target is None:
-        if current is not None:
-            raise ApplyError("managed Nebula fragment exists without independent receiver state")
-        return
     blocklist = target["pki"]["blocklist"]
     if current is not None and not set(current).issubset(blocklist):
         raise ApplyError("managed Nebula fragment conflicts with independent receiver state")
@@ -181,6 +201,8 @@ def apply_snapshot(args, state_path, target, source):
     previous, acknowledged, _, previous_source = read_state(
         state_path, required=args.continuity_dir is not None,
     )
+    if args.continuity_dir is not None and previous is None:
+        raise ApplyError("stage an approved signed withdrawal snapshot before applying updates")
     if previous_source not in (None, "local", source):
         raise ApplyError("withdrawal source differs from the retained publisher and deployment")
     validate_transition(previous, target)
@@ -210,20 +232,25 @@ def main():
     apply.add_argument("--nebula", type=Path, required=True)
     apply.add_argument("--snapshot", type=Path, required=True)
     signed = commands.add_parser("apply-signed")
-    signed.add_argument("--snapshot", type=Path, required=True)
+    stage = commands.add_parser("stage-signed")
+    stage.add_argument("--expected-sha256", required=True)
+    for operation in (signed, stage):
+        operation.add_argument("--snapshot", type=Path, required=True)
     sync = commands.add_parser("sync-signed")
     sync.add_argument("--url", required=True)
     for name in ("transport-ca", "client-cert", "client-key"):
         sync.add_argument(f"--{name}", type=Path, required=True)
     for operation in (signed, sync):
-        for name in ("nebula", "prudent-meshd", "publisher"):
+        operation.add_argument("--nebula", type=Path, required=True)
+    for operation in (signed, sync, stage):
+        for name in ("prudent-meshd", "publisher"):
             operation.add_argument(f"--{name}", type=Path, required=True)
         operation.add_argument("--deployment", required=True)
     commands.add_parser("status")
     commands.add_parser("init-continuity")
     commands.add_parser("prepare-start")
     args = parser.parse_args()
-    if args.operation in ("init-continuity", "prepare-start") and args.continuity_dir is None:
+    if args.operation in ("init-continuity", "prepare-start", "stage-signed") and args.continuity_dir is None:
         parser.error(f"{args.operation} requires --continuity-dir")
     state_dir = args.config_dir
     if args.continuity_dir is not None:
@@ -235,7 +262,7 @@ def main():
             args.snapshot = Path(directory) / "withdrawals.cose"
             fetch_snapshot(args, args.snapshot)
             target, source = verify_snapshot(args)
-    elif args.operation in ("apply", "apply-signed"):
+    elif args.operation in ("apply", "apply-signed", "stage-signed"):
         target, source = verify_snapshot(args)
     with ExitStack() as locks:
         for path in sorted({state_dir, args.config_dir}, key=lambda path: path.resolve()):
@@ -254,6 +281,9 @@ def main():
             if target is not None and args.continuity_dir is not None:
                 fragment = retained_fragment(args.config_dir / FRAGMENT_NAME)
                 pending = pending or fragment != target["pki"]["blocklist"]
+        elif args.operation == "stage-signed":
+            stage_snapshot(state_path, target, source)
+            acknowledged, pending = None, True
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
         missing = target["withdrawn_subjects_without_records"] if target else 0

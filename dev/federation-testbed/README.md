@@ -250,17 +250,28 @@ from restores of `/etc/nebula`. Initialize a new receiver, or move the
 local floor of an existing receiver after its current reload is acknowledged:
 
 ```sh
-sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals init-continuity
+sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals init-continuity
 ```
 
-Before exposing a fresh receiver to members of an existing deployment,
-confirm it has applied the current signed withdrawal publication. Keep
-member ingress closed during its first sync. Use the same
-`--continuity-dir` in subsequent apply, sync, and status commands. Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
-before starting or restarting the receiver. It reconstructs the managed
-deny fragment from the retained target before Nebula begins listening. A
-missing independent state stops startup. Keep a trusted recovery copy of
-the latest independent state in separate custody.
+For a fresh receiver, obtain the current signed publication and its approved
+SHA-256 digest through independent operator custody. The receiver can stage
+it with the publisher pin over an offline transfer:
+
+```sh
+sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals stage-signed \
+  --snapshot "$approved_snapshot" --expected-sha256 "$approved_snapshot_sha256" \
+  --deployment "$deployment_id" --publisher /etc/prudent-nebula/publisher.cbor \
+  --prudent-meshd /usr/local/bin/prudent-meshd
+```
+
+Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
+before starting or restarting the receiver. It installs the retained denies
+before Nebula begins listening. A missing or unstaged independent state stops
+startup. The first online sync records a live reload acknowledgement. Use the
+same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
+recovery copy of the latest independent state in separate custody.
 [Receiver restore design](../../decisions/ADR-0154-nebula-receiver-restore-continuity.md)
 
 Publisher and receiver failures are visible in their systemd service results.

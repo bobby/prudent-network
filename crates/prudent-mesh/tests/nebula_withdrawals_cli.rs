@@ -161,6 +161,12 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             >= partitioned["reconnect_to_ack_ms"].as_u64().unwrap()
     );
     assert_eq!(partitioned["new_access_after_reconnect"], "denied");
+    let cold = &report["cold_receiver_provisioning"];
+    assert_eq!(cold["stale_snapshot"], "rejected");
+    assert_eq!(cold["generation_staged_before_start"], 3);
+    assert_eq!(cold["withdrawn_client_at_first_start"], "denied");
+    assert_eq!(cold["retained_client_at_first_start"], "allowed");
+    assert_eq!(cold["live_reload_acknowledged"], false);
     let expiry = report["expiry_with_publisher_offline"].as_object().unwrap();
     assert_eq!(expiry.len(), 2);
     for name in ["1", "5"] {

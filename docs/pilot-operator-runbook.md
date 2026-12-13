@@ -61,7 +61,8 @@ verification on the receiving device before recording a conversation as verified
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and
 service accounts. Initialize the independent receiver state and install the
-Nebula startup drop-in before starting the receiver. The publisher HTTPS endpoint serves the signed artifact
+Nebula startup drop-in. On a fresh receiver, stage the current signed
+publication using the independently approved digest before first start. The publisher HTTPS endpoint serves the signed artifact
 to authorized receivers. The receiver uses the same Nebula directory and
 account as its running daemon.
 [Publisher and receiver setup](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
