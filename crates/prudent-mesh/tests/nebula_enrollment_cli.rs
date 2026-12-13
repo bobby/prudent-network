@@ -305,12 +305,29 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     }
 
     let confirm = || {
+        let original_catalogue = if online {
+            let bytes = fs::read(&catalogue).unwrap();
+            write_partial_catalogue(&catalogue, &bytes);
+            let offered = root.join("blocked-manifest.yaml");
+            fs::rename(&output, &offered).unwrap();
+            let blocked = invoke(member_keys.thumbprint().0);
+            assert!(!blocked.status.success() && !output.exists());
+            fs::rename(offered, &output).unwrap();
+            Some(bytes)
+        } else {
+            None
+        };
         write_status(2, now + 1, 0x80);
         let withdrawn: serde_json::Value =
             serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
         assert_eq!(withdrawn["withdrawal_confirmed"], true);
         assert_eq!(withdrawn["unavailable_buckets"], 0);
+        assert_eq!(withdrawn["https_catalogue_unavailable"], false);
+        assert_eq!(withdrawn["invalid_catalogue_entries"], usize::from(online));
         assert!(marker.is_file());
+        if let Some(bytes) = original_catalogue {
+            fs::write(&catalogue, bytes).unwrap();
+        }
         fs::remove_file(&output).unwrap();
         let revoked = invoke(member_keys.thumbprint().0);
         assert!(!revoked.status.success() && !output.exists());
@@ -423,6 +440,15 @@ impl Drop for HttpsAuthority {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+fn write_partial_catalogue(path: &Path, clean: &[u8]) {
+    let mut partial = AdmissionSnapshot::decode(clean).unwrap();
+    partial.buckets.push(SnapshotBucket {
+        url: partial.buckets[0].url.replace("0.cbor", "invalid.cbor"),
+        envelope_bytes: vec![0xff],
+    });
+    fs::write(path, partial.encode()).unwrap();
 }
 
 fn checked(output: Output) -> Vec<u8> {
@@ -646,6 +672,8 @@ fn publish_reconciled_inventory(
     assert_eq!(initial["published_generation"], 1);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
 
+    let catalogue = root.join("snapshot.cbor");
+    let initial_catalogue = fs::read(&catalogue).unwrap();
     confirm();
     fs::copy(
         records.join("withdrawal.json"),
@@ -694,6 +722,20 @@ fn publish_reconciled_inventory(
     assert_eq!(second["published_generation"], 2);
     assert_eq!(second["changed"], true);
     assert_eq!(fs::read(&recovered).unwrap(), signed);
+
+    write_partial_catalogue(&catalogue, &initial_catalogue);
+    fs::remove_file(root.join("https/status-offline")).unwrap();
+    let partial = publish_degraded(&records, &publication);
+    assert_eq!(partial["reconciliation"]["invalid_catalogue_entries"], 1);
+    assert_eq!(partial["reconciliation"]["invalid_records"], 0);
+    assert_eq!(partial["reconciliation"]["unavailable_buckets"], 0);
+    assert_eq!(partial["reconciliation"]["unavailable_refreshes"], 0);
+    assert_eq!(
+        partial["reconciliation"]["https_catalogue_unavailable"],
+        false
+    );
+    assert_eq!(partial["changed"], false);
+    assert_eq!(fs::read(&publication).unwrap(), signed);
 
     let verified = checked(
         Command::new(daemon)

@@ -57,6 +57,7 @@ pub struct Reconciliation {
     pub invalid_references: usize,
     pub unavailable_refreshes: usize,
     pub https_catalogue_unavailable: bool,
+    pub invalid_catalogue_entries: usize,
     pub records_checked: usize,
     pub invalid_records: usize,
     pub withdrawn_subjects: usize,
@@ -262,8 +263,9 @@ pub async fn reconcile(
                 .ok_or(DaemonError::NebulaEnrollment(
                     "configure an admission source",
                 ))?;
-        let (provider, refresh, https_catalogue_unavailable): (
+        let (provider, refresh, https_catalogue_unavailable, invalid_catalogue_entries): (
             Arc<dyn StatusBucketProvider>,
+            _,
             _,
             _,
         ) = match config.status_source {
@@ -271,18 +273,23 @@ pub async fn reconcile(
                 let source = trust_anchors::load_admission_snapshot(snapshot_path)
                     .ok()
                     .and_then(|snapshot| {
-                        HttpsStatusProvider::new(&snapshot.buckets, history.clone(), source_clock)
-                            .ok()
+                        HttpsStatusProvider::for_withdrawal_reconciliation(
+                            &snapshot.buckets,
+                            history.clone(),
+                            source_clock,
+                        )
+                        .ok()
                     });
                 match source {
-                    Some(source) => {
+                    Some((source, invalid)) => {
                         let source = Arc::new(source);
-                        (source.clone(), Some(source), false)
+                        (source.clone(), Some(source), false, invalid)
                     }
                     None => (
                         Arc::new(SignedStatusProvider::new(UnavailableCatalogue, history)),
                         None,
                         true,
+                        0,
                     ),
                 }
             }
@@ -295,7 +302,7 @@ pub async fn reconcile(
                     path: snapshot_path.to_path_buf(),
                     source,
                 })?;
-                (provider, None, false)
+                (provider, None, false, 0)
             }
         };
         Ok::<_, DaemonError>((
@@ -304,11 +311,19 @@ pub async fn reconcile(
             provider,
             refresh,
             https_catalogue_unavailable,
+            invalid_catalogue_entries,
         ))
     })
     .await
     .map_err(|_| DaemonError::BlockingStartup("load Nebula withdrawal record"))??;
-    let (targets, invalid_records, provider, refresh, https_catalogue_unavailable) = inputs;
+    let (
+        targets,
+        invalid_records,
+        provider,
+        refresh,
+        https_catalogue_unavailable,
+        invalid_catalogue_entries,
+    ) = inputs;
     let unavailable_refreshes = match refresh {
         Some(source) => source.refresh().await.unavailable,
         None => 0,
@@ -339,6 +354,7 @@ pub async fn reconcile(
             invalid_references: outcome.invalid_references,
             unavailable_refreshes,
             https_catalogue_unavailable,
+            invalid_catalogue_entries,
             records_checked: targets.len(),
             invalid_records,
             withdrawn_subjects: outcome.revoked.len(),
