@@ -54,7 +54,8 @@ pub mod member_vc;
 pub mod meshcore_psk;
 pub mod offline_offer;
 pub mod rac;
-pub mod x_site_tc;
+pub mod site_root_transition;
+mod x_site_tc;
 pub mod x_site_trust_bundle;
 
 pub use capability_delta::CapabilityDelta;
@@ -66,6 +67,7 @@ pub use meshcore_psk::{
 };
 pub use offline_offer::OfflineCredentialOffer;
 pub use rac::Rac;
+pub use site_root_transition::{SiteRootTransition, SiteRootTransitionKind};
 pub use x_site_tc::XSiteTC;
 pub use x_site_trust_bundle::XSiteTrustBundle;
 

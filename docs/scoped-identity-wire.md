@@ -59,6 +59,26 @@ authority, distinguish genesis from rotation, reject overflow, and cap
 transition and proof chain length before decoding or iterating. Do not
 truncate the identifiers when authorizing an operation.
 
+## Site root transition claim
+
+The [version 1 CDDL](../spec/cddl/credentials/site-root-transition.cddl)
+fixes the issuer, scope, prior authority epoch and exact event, successor epoch
+and full key set, recovery policy reference, transition kind, cutover, and
+exclusive deadline. The successor epoch advances by exactly one. The event ID
+is SHA-256 over the literal bytes `prudent-site-root-transition-event-v1\0`,
+the canonical payload's eight-byte big-endian length, and the canonical payload.
+The transition kind is part of those bytes.
+
+The Rust codec and independent Go witness check the
+[locked scheduled and recovery claims](../spec/vectors/site-root-transition/).
+Before accepting an event, a relying party must compare the issuer, scope,
+prior event and recovery policy with its trusted state. The successor must
+prove possession. A scheduled transition also requires the still-trusted
+predecessor's approval. Both kinds require the independently pinned recovery
+authority and the content-bound log receipt specified in ADR-0142. Proof
+validation, persistent conflict and rollback handling, and applying the
+cutover to issuer, federation and consumer state remain implementation work.
+
 ## Signed scope inventory
 
 The expected binding for an operation comes from the verified request,
