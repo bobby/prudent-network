@@ -9,6 +9,7 @@ import json
 from itertools import count
 import os
 from pathlib import Path
+from typing import NamedTuple
 import selectors
 import shutil
 import subprocess
@@ -386,6 +387,15 @@ def authority_keys(program, directory):
     return subjects, keys, (program, "withdraw", authority_directory, start_ms)
 
 
+class SimplexTrial(NamedTuple):
+    alice: simplex_lab.ChatClient
+    bob: simplex_lab.ChatClient
+    carol: simplex_lab.ChatClient
+    smp: str
+    xftp: str
+    evidence: dict
+
+
 def start_simplex(stack, directory, router, nodes, assets):
     chat, smp_binary, xftp_binary = assets
     application = directory / "simplex"
@@ -445,7 +455,7 @@ table inet prudent_lab {{
     group_during_outage = simplex_lab.verify_group_removal(
         alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
     )
-    return alice, bob, carol, {
+    return SimplexTrial(alice, bob, carol, smp, xftp, {
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,
@@ -454,7 +464,7 @@ table inet prudent_lab {{
         "routed_member_cut_observation_seconds": ROUTED_OUTAGE_OBSERVATION_SECONDS,
         "pre_withdrawal_xftp_bytes_verified": transferred,
         "relay_files_without_fixture_plaintext": relay_files,
-    }
+    })
 
 
 @contextmanager
@@ -486,7 +496,7 @@ def check_routed_member_outage(router, alice, bob, carol):
 
 
 def check_simplex_withdrawal(simplex, phase):
-    alice, bob, carol, _ = simplex
+    alice, bob, carol = simplex.alice, simplex.bob, simplex.carol
     message = f"synthetic-withdrawn-device-{phase}"
     result = bob.command(f"@Alice {message}")
     require(result["type"] == "newChatItems" and simplex_lab.has_message(result, message),
@@ -922,7 +932,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             simplex_outcome = {
                 "previously_verified_contact": True,
                 "pre_withdrawal_direct_text": "delivered",
-                **simplex[3],
+                **simplex.evidence,
                 "other_contact_code": "rejected_before_withdrawal",
                 "withdrawn_sends": "accepted_locally_delivery_not_observed",
                 "retained_messages_after_withdrawal": "delivered_both_directions",
@@ -1016,10 +1026,22 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 stack, nebula, certificate, directory, nodes, receiver_indices, launch_daemon,
             )
             if simplex is not None:
-                alice, _, carol, _ = simplex
+                alice, carol = simplex.alice, simplex.carol
                 simplex_lab.exchange(carol, alice, "Alice", "synthetic-after-ca-retirement")
                 simplex_lab.exchange(alice, carol, "Carol", "synthetic-reply-after-ca-retirement")
                 report["simplex"]["retained_messages_after_ca_retirement"] = "delivered_both_directions"
+                # The replacement profile lives on another admitted device. It
+                # starts with a fresh chat database and its own automation port.
+                profile = directory / "simplex" / "replacement"
+                profile.mkdir(mode=0o700)
+                replacement = simplex_lab.open_chat(
+                    stack, nodes[4], profile, simplex_assets[0], "Bob",
+                    simplex.smp, simplex.xftp, api_port=simplex_lab.CHAT_API_PORT + 1,
+                )
+                replacement.ready()
+                report["simplex"]["replacement_after_withdrawal"] = (
+                    simplex_lab.verify_replacement_contact(alice, replacement)
+                )
         print(json.dumps(report))
 
 

@@ -43,12 +43,12 @@ def checked_assets(directory):
     return result
 
 
-def chat_api_pipe():
+def chat_api_pipe(port):
     # The released client exposes its automation socket on this node's own
     # loopback. Stdin/stdout connect the lab driver to that namespace.
     import websocket
 
-    api = eventually(lambda: connect_api(websocket), "SimpleX client API did not start", seconds=35)
+    api = eventually(lambda: connect_api(websocket, port), "SimpleX client API did not start", seconds=35)
     print("ready", flush=True)
     with closing(api):
         for line in sys.stdin:
@@ -62,21 +62,22 @@ def chat_api_pipe():
                 print("null", flush=True)
 
 
-def connect_api(websocket):
+def connect_api(websocket, port):
     try:
-        return websocket.create_connection(f"ws://127.0.0.1:{CHAT_API_PORT}",
+        return websocket.create_connection(f"ws://127.0.0.1:{port}",
                                            timeout=25, http_no_proxy=["127.0.0.1"])
     except ConnectionRefusedError:
         return None
 
 
 class ChatClient:
-    def __init__(self, stack, node, command):
+    def __init__(self, stack, node, command, api_port):
         self.counter = 0
         self.events = []
         start(stack, *command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
               stderr=subprocess.DEVNULL)
-        self.pipe = start(stack, *namespace(node, sys.executable, "-B", Path(__file__).resolve()),
+        self.pipe = start(stack, *namespace(node, sys.executable, "-B",
+                                             Path(__file__).resolve(), str(api_port)),
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
     def ready(self):
@@ -209,22 +210,27 @@ def reject_other_contact_code(client, expected_contact, other_contact):
             "SimpleX accepted a different contact's verification code")
 
 
-def open_chat(stack, node, directory, binary, name, smp, xftp):
+def open_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_API_PORT):
     command = namespace(node, binary, "--database", directory / name,
                         "--server", smp, "--xftp-server", xftp,
                         "--user-display-name", name, "--smp-proxy", "never",
-                        "--chat-server-port", str(CHAT_API_PORT), "--yes-migrate", *RTS)
-    return ChatClient(stack, node, command)
+                        "--chat-server-port", str(api_port), "--yes-migrate", *RTS)
+    return ChatClient(stack, node, command, api_port)
 
 
-def connect_contacts(inviting, joining, inviter_name, joining_name):
+def invite_contact(inviting, joining):
     invitation = inviting.command("/c")
     require(invitation["type"] == "invitation", "SimpleX did not create an invitation")
     link = invitation["connLinkInvitation"]["connFullLink"]
     confirmation = joining.command(f"/c {link}")
     require(confirmation["type"] == "sentConfirmation", "SimpleX did not accept the invitation")
-    inviting.event("contactConnected")
-    joining.event("contactConnected")
+    first = inviting.event("contactConnected")["contact"]
+    second = joining.event("contactConnected")["contact"]
+    return first, second
+
+
+def connect_contacts(inviting, joining, inviter_name, joining_name):
+    invite_contact(inviting, joining)
     verify_contact(inviting, joining, inviter_name, joining_name)
 
 
@@ -235,6 +241,50 @@ def has_message(event, message):
 def exchange(sender, recipient, peer, message):
     sender.command(f"@{peer} {message}")
     recipient.event("newChatItems", lambda event: has_message(event, message))
+
+
+def verify_replacement_contact(alice, replacement):
+    old = alice.command("/code Bob")
+    old_contact = old["contact"]
+    require("connectionCode" in old_contact["activeConn"],
+            "the retired contact was no longer marked verified")
+    queued = "synthetic-message-addressed-to-retired-device"
+    sent = alice.command(f"@Bob {queued}")
+    require(sent["type"] == "newChatItems" and has_message(sent, queued),
+            "the old conversation did not accept the outgoing test item")
+
+    _, contact = invite_contact(replacement, alice)
+    alias = contact["localDisplayName"]
+    require(contact["profile"]["displayName"] == old_contact["profile"]["displayName"]
+            and contact["contactId"] != old_contact["contactId"] and alias != "Bob",
+            "a same-named profile did not appear as a distinct contact")
+    current = alice.command(f"/code {alias}")
+    require("connectionCode" not in current["contact"]["activeConn"]
+            and current["connectionCode"] != old["connectionCode"],
+            "the new profile inherited the prior contact verification")
+    rejected = alice.command(f"/verify {alias} {old['connectionCode']}")
+    require(rejected["type"] == "connectionVerified" and rejected["verified"] is False,
+            "the replacement accepted the old correspondent code")
+    verify_contact(alice, replacement, "Alice", alias)
+    confirmed = alice.command(f"/code {alias}")["contact"]
+    prior = alice.command("/code Bob")["contact"]
+    require("connectionCode" in confirmed["activeConn"]
+            and "connectionCode" in prior["activeConn"]
+            and prior["contactId"] == old_contact["contactId"],
+            "independent verification did not preserve both distinct contacts")
+    exchange(alice, replacement, alias, "synthetic-replacement-direct-message")
+    exchange(replacement, alice, "Alice", "synthetic-replacement-direct-reply")
+    require(replacement.observe(
+        "newChatItems", lambda event: has_message(event, queued), seconds=8,
+    ) is None, "the old conversation's queued item reached the replacement profile")
+    return {
+        "same_display_name_separate_contact": True,
+        "prior_verification_inherited": False,
+        "prior_contact_code": "rejected",
+        "replacement_contact_code": "verified_on_both_endpoints",
+        "replacement_direct_delivery": "delivered_both_directions",
+        "old_contact_delivery_to_replacement": "not_observed_for_8_seconds",
+    }
 
 
 def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
@@ -342,4 +392,4 @@ def verify_relay_storage(directory, messages, file_sample):
 
 
 if __name__ == "__main__":
-    chat_api_pipe()
+    chat_api_pipe(int(sys.argv[1]))
