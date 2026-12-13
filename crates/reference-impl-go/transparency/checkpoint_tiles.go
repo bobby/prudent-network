@@ -66,8 +66,9 @@ func NewCheckpointTileSource(prefix string, pin CheckpointPin, roots *x509.CertP
 // CheckpointRefresh contains the authenticated head and the exact signed note
 // for independent retention. A failed refresh leaves the caller's floor intact.
 type CheckpointRefresh struct {
-	Head TrustedCheckpoint
-	Note []byte
+	Head  TrustedCheckpoint
+	Note  []byte
+	proof [][32]byte
 }
 
 // Refresh rechecks the caller's clock around the fetch. The clock returns
@@ -128,7 +129,7 @@ func (s *CheckpointTileSource) Refresh(ctx context.Context, previous TrustedChec
 	if err != nil {
 		return CheckpointRefresh{}, err
 	}
-	return CheckpointRefresh{head, wire}, nil
+	return CheckpointRefresh{head, wire, proof}, nil
 }
 
 func (s *CheckpointTileSource) get(ctx context.Context, resource string, limit int) ([]byte, int, error) {

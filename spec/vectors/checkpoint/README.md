@@ -28,5 +28,7 @@ pinned profile and uses verified checkpoints for Site root transitions.
 Its additional continuity tests compare append-only proofs with the Go
 log oracle and exercise replay and floor restoration. The HTTPS tile fixture
 uses the Go log oracle to construct the hash tiles for an append-only advance.
-Protected storage and complete v1 conformance remain open (#74).
+The protected Go store exercises HTTPS refresh, restart, concurrent
+predecessor checks, and rejection of older restored state against an
+independently retained floor. Complete v1 conformance remains open (#74).
 [C2SP tiled transparency logs](https://c2sp.org/tlog-tiles@v1.0.0)

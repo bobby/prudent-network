@@ -90,6 +90,17 @@ then reconstructs its consistency proof from bounded hash tiles. It verifies
 the head before requesting partial tiles. The caller supplies the accepted
 head and trusted clock, then retains the returned floor and signed note.
 The HTTPS fixture exercises tile boundaries, partial-tile fallback,
-truncation, tampering, redirects and retained-floor checks. Protected storage
-and durable root commits remain open.
+truncation, tampering, redirects and retained-floor checks.
 [C2SP tiled transparency logs](https://c2sp.org/tlog-tiles@v1.0.0)
+
+
+The Linux and Darwin checkpoint store retains the signed head and observation
+time in an operator-owned directory with mode `0700`. Startup
+reauthenticates the note against an independently retained floor. Updates hold a local file lock, check the exact
+predecessor, and sync the file and directory before reporting success. The
+caller must retain the returned floor separately before using the new head.
+A crash or restore that leaves the two floors out of agreement requires
+reconciliation with the independently held state.
+
+The store authenticates the current head. Retaining proofs for earlier
+checkpoints and durable Site root transition commits remain open.
