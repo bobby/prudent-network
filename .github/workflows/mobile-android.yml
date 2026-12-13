@@ -37,8 +37,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      - name: Install the Android target for the active workspace toolchain
+        env:
+          RUST_TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$RUST_TARGET"
+          target_libdir=$(rustc --print target-libdir --target "$RUST_TARGET")
+          compgen -G "$target_libdir/libcore-*" >/dev/null
       - name: Prepare pinned Kotlin compiler and JNA library
         shell: bash
         run: |
