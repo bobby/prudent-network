@@ -226,3 +226,57 @@ links, duplicate issuances and receipt changes. Go also reproduces the
 recovery fingerprints emitted by the protected SQLite log and checks the
 retained signed prefix before accepting a recovered suffix.
 [Disaster reconciliation fixtures](../../spec/vectors/disaster-batch/README.md)
+
+## Reproduce the current conformance checks
+
+Use the checkout revision under review and a clean worktree for regeneration.
+The [Conformance workflow](../../.github/workflows/conformance.yml) lists the
+complete job in execution order, including each step's working directory and
+environment. It currently uses Ubuntu 24.04, Rust 1.89.0, Go 1.27.5,
+Ruby 3.4.13, Bundler 4.1.2, and Rust CDDL 0.10.5. The
+[Ruby lockfile](../../dev/cddl-oracle/Gemfile.lock) pins its independent CDDL
+validator to 0.12.14. Run `BUNDLE_FROZEN=true bundle install` from `dev/cddl-oracle`
+before running the Ruby-backed CDDL checks. Use the checked-in Cargo and Go
+dependency files. The Go race detector requires a C toolchain.
+
+From the repository root, with those tools on the path, run the core suites
+and independent format witnesses with:
+
+```sh
+export GOTOOLCHAIN=local
+cargo test --locked -p prudent-conformance
+go -C crates/reference-impl-go test -mod=readonly ./... -count=1 -race
+PRUDENT_TEST_RUST_WALLET=1 go -C crates/reference-impl-go test -mod=readonly \
+  ./credentials -race -count=1 -run '^TestRustWalletUsesGoEnrollmentHTTPS$'
+go -C dev/format-oracle run -mod=readonly . check-checkpoints ../../spec/vectors/checkpoint
+go -C dev/format-oracle run -mod=readonly . check-keyfiles ../../spec/vectors/keyfile
+go -C dev/rekor-oracle run -mod=readonly . ../../spec/vectors/transparency
+cargo build --locked -p prudent-mesh --example check-go-tls-peer
+PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
+  go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
+```
+
+Follow the remaining workflow steps for schema checks, production verifier
+tests, the deterministic runtime, and fixture regeneration. The final step
+compares the fixture bytes, fixture file set, and tracked dependency locks
+with the checkout.
+
+## Protocol freeze scope
+
+[ADR-0085](../../decisions/ADR-0085-trusted-community-pilot-scope.md) selects
+Prudent Admission with Nebula and SimpleX for the first messaging trial.
+Admission's retained wire contracts and the Prudent enrollment and
+withdrawal artifacts used by the selected path still need complete
+independent semantics, matching positive bytes, and matching rejection
+decisions on negative fixtures before their v1 freeze. The workflow's passing
+checks establish coverage for the fixtures it runs.
+
+The [native Mesh freeze](../../MESH_ROUTING.md#103-two-implementation-gate)
+remains separate. The pilot uses native Mesh as a lab comparison. The
+native routing, anti-entropy, and complete transport contracts still need
+their own independent implementation and conformance evidence before they
+can be frozen, including contracts outside this workflow's current coverage.
+The independent ATAK/HaLow comparison and conditional selection of Prudent L2
+remain governed by ADR-0085. A freeze of any selected Prudent L2 wire
+contract also requires Rust and Go parity. The same requirement applies to
+Prudent MLS wire contracts if that implementation is selected.
