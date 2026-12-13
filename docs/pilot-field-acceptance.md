@@ -79,6 +79,56 @@ monotonic elapsed timer for measurements during clock-change exercises.
 | Authority and recovery | Exercise the single-root topology first, then the scoped two-root topology and refusal of an unapproved third authority. Rotate an issuer key, revoke a lost device, and have the second operator restore authority and relay state. Recheck the withdrawal and the current app key after recovery. |
 | Privacy and operability | Check logs, stored state and emitted destinations for unexpected content or identifiers. Use synthetic traffic to test whether issuers, relays, operators and unrelated enrolled devices can read conversations or change the verified correspondent. Inspect who can access restricted audit records. Have the second operator repeat deployment, rollback and restore using the pinned instructions. |
 
+## Check foreground delivery coverage
+
+The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)
+compares operator-recorded text and file results against the approved route
+plan. Before the drill, save the plan and retain its exact SHA-256 separately
+with the operators' approval. Keep the plan and observations in restricted
+storage. Use the same plan for all results from that run.
+
+The plan is a JSON object with these four fields.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `endpoints` | Objects such as `{"id":"a-ios-01","behind_router":false}`. Use `a` or `b` for Site, `ios`, `android` or `linux` for platform, and two digits for the synthetic endpoint number. |
+| `deadlines_ms` | One object for each mode, with approved positive integer `text` and `file` limits in milliseconds. |
+| `routes` | Objects such as `{"mode":"nebula-online","sender":"a-ios-01","receiver":"b-ios-01"}`. Include every device as a sender and receiver in every mode. |
+
+Use `nebula-online` for online Nebula, `plain-lan` for the same-Site LAN
+control, and `outage-restarted` for same-Site delivery after both uplinks and
+cellular fallback are disconnected and the client and relay have restarted.
+Include online Nebula routes in both directions between the Sites.
+
+Save observations in a JSON object with `version: 1`, the approved digest in
+`plan_sha256`, and an `observations` array. Each observation includes the exact
+planned `mode`, `sender`, and `receiver`, plus the following fields.
+
+- For a completed observation use `"outcome":"observed"`, an opaque
+  `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
+  elapsed `text_ms` and `file_ms`. Record `sent_sha256` and `received_sha256` as
+  lowercase SHA-256 hex strings of the synthetic file.
+- For an observed failure use `"outcome":"failed"` and the evidence reference.
+  For a missing observation use `"outcome":"missing"` and an evidence reference
+  or `null`. Omitted planned routes also count as missing.
+
+```sh
+python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+  --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+  --results "$private_observations" > delivery-summary.json
+```
+
+The command returns 0 when every planned delivery passes, 1 for incomplete
+or failing delivery, and 2 for invalid input. The summary contains counts
+and, for complete passing modes, the maximum text and file delivery times.
+It omits endpoint labels, file hashes and restricted evidence references.
+Continue recording cross-site pending or failed delivery, correspondent
+verification, effective withdrawal, authority recovery, privacy and operator
+sign-off using the field cases above.
+
+## Return to baseline and sign off
+
 Return each site to its approved baseline after testing. Verify the retained
 device can still communicate, the withdrawn device remains denied, and the
 restored relay configuration uses only the approved destinations. Record any
