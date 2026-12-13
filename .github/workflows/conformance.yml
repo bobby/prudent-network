@@ -223,6 +223,11 @@ jobs:
         run: |
           cargo test -p prudent-mesh --test tls_certificate_vectors --test tls_authentication
           cargo run -p prudent-mesh --example gen-tls-cert-vectors
+      - name: Live Go and Rust mutual TLS profile
+        run: |
+          cargo build --locked -p prudent-mesh --example check-go-tls-peer
+          PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
+            go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
       - name: Rust transparency fixture regeneration is deterministic
         run: cargo run -p prudent-core --example gen-transparency-vectors
       - name: Go transparency fixture regeneration is deterministic
