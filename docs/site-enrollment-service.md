@@ -98,5 +98,20 @@ The offer is a one-time secret with a ten-minute lifetime. Send it through
 the approved private channel and import it into the phone's enrollment app.
 After independent verification, the phone exports the logged member
 credential and the separate Nebula host authorization for the normal operator
-issuance flow. Record device replacement and actual network acceptance using
+issuance flow. Convert the exported member bundle to the stock operator
+presentation before projecting it.
+
+```sh
+prudent-meshd build-credential-presentation --member "$phone_credential" \
+  --out "$new_private_presentation"
+prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
+  --presentation "$new_private_presentation" --witnessed-device "$full_device_thumbprint" \
+  --deployment "$deployment_id" --withdrawal-record "$private_withdrawal_record" \
+  --host-key-authorization "$phone_host_authorization" --out "$new_private_manifest"
+```
+
+For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
+the operator can prove an older issuance receipt against the current signed
+log head using public tiles from its configured mirror. The existing
+status, capability, and host authorization checks still apply. Record device replacement and actual network acceptance using
 the [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).

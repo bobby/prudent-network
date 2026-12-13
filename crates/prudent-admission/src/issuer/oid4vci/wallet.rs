@@ -74,30 +74,7 @@ impl PendingEnrollment {
         log: LogId,
         time: DecisionTime,
     ) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
-        use prudent_core::codec::CosePurpose;
-
-        let member = MemberVC::decode_from_envelope(&self.credential.envelope)
-            .map_err(|_| EnrollmentCheckpointError::Binding)?;
-        if member.issuer != issuer.site {
-            return Err(EnrollmentCheckpointError::Binding);
-        }
-        self.credential
-            .envelope
-            .verify_bytes(
-                CosePurpose::MemberVc,
-                &issuer.root_pubkeys.ed25519,
-                &issuer.root_pubkeys.mldsa,
-            )
-            .map_err(|_| EnrollmentCheckpointError::Binding)?;
-        let inclusion = &self.credential.receipt.inclusion;
-        let leaf = self
-            .credential
-            .expected_leaf(CosePurpose::MemberVc, &issuer.root_pubkeys, &log.0)
-            .map_err(|_| EnrollmentCheckpointError::Binding)?;
-        verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)?;
-        Ok(source
-            .refresh_for_receipt(log, &inclusion.checkpoint, time)
-            .await?)
+        refresh_direct_member_receipt(&self.credential, source, issuer, log, time).await
     }
 
     /// Verify against the current status and checkpoint state. A failed
@@ -117,6 +94,39 @@ impl PendingEnrollment {
             .await?;
         Ok((self.credential.clone(), verified))
     }
+}
+
+#[cfg(all(feature = "durable-status", not(madsim)))]
+pub(crate) async fn refresh_direct_member_receipt(
+    credential: &LoggedEnvelope44,
+    source: &CheckpointTileSource,
+    issuer: &TrustedRoot,
+    log: LogId,
+    time: DecisionTime,
+) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
+    use prudent_core::codec::CosePurpose;
+
+    let member = MemberVC::decode_from_envelope(&credential.envelope)
+        .map_err(|_| EnrollmentCheckpointError::Binding)?;
+    if member.issuer != issuer.site {
+        return Err(EnrollmentCheckpointError::Binding);
+    }
+    credential
+        .envelope
+        .verify_bytes(
+            CosePurpose::MemberVc,
+            &issuer.root_pubkeys.ed25519,
+            &issuer.root_pubkeys.mldsa,
+        )
+        .map_err(|_| EnrollmentCheckpointError::Binding)?;
+    let inclusion = &credential.receipt.inclusion;
+    let leaf = credential
+        .expected_leaf(CosePurpose::MemberVc, &issuer.root_pubkeys, &log.0)
+        .map_err(|_| EnrollmentCheckpointError::Binding)?;
+    verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)?;
+    Ok(source
+        .refresh_for_receipt(log, &inclusion.checkpoint, time)
+        .await?)
 }
 
 /// Client-side binding for an enrollment. The caller keeps the member keys on
