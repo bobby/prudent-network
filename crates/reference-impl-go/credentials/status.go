@@ -233,3 +233,12 @@ func (s StatusObservation) Revoked(issuer string, reference StatusReference, now
 	}
 	return s.bits[reference.Index/8]&(0x80>>(reference.Index%8)) != 0, nil
 }
+
+// revokedWithKey requires the authenticated observation to have used the
+// same active signing key as independently selected for this issuer.
+func (s StatusObservation) revokedWithKey(issuer string, reference StatusReference, key [32]byte, nowMS uint64) (bool, error) {
+	if s.key != key {
+		return false, ErrStatusReference
+	}
+	return s.Revoked(issuer, reference, nowMS)
+}

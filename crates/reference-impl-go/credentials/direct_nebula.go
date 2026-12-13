@@ -37,10 +37,7 @@ func (p DirectNebulaPolicy) Verify(member, hostAuthorization []byte, status Stat
 	if claim.Thumbprint != p.WitnessedDevice || !slices.Contains(claim.Capabilities, p.RequiredScope) {
 		return empty, ErrDirectNebulaPolicy
 	}
-	if status.key != p.IssuerKeys.Ed25519 {
-		return empty, ErrStatusReference
-	}
-	revoked, err := status.Revoked(p.Issuer, claim.Status, nowMS)
+	revoked, err := status.revokedWithKey(p.Issuer, claim.Status, p.IssuerKeys.Ed25519, nowMS)
 	if err != nil {
 		return empty, err
 	}

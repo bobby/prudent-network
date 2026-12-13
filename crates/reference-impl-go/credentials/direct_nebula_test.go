@@ -30,14 +30,16 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clear := directEnrollmentStatus(t, 0x96, 0, "https://d.example/status/0.cbor", 0, nil)
+	statusRef := StatusReference{URL: "https://d.example/status/0.cbor", Index: 1}
+	clear := signedStatusObservation(t, loggedMemberIssuer, 0x96, 0, statusRef, nil)
 	got, err := policy.Verify(member, authorization, clear, checkpoint, loggedMemberTime)
 	if err != nil || got != host {
 		t.Fatalf("authorized host differs from the exported key: %x, %v", got, err)
 	}
-	revoked := directEnrollmentStatus(t, 0x96, 0x40, "https://d.example/status/0.cbor", 0, &clear)
-	wrongKey := directEnrollmentStatus(t, 0x50, 0, "https://d.example/status/0.cbor", 0, nil)
-	wrongBucket := directEnrollmentStatus(t, 0x96, 0, "https://d.example/status/0.cbor", 1, nil)
+	revoked := signedStatusObservation(t, loggedMemberIssuer, 0x96, 0x40, statusRef, &clear)
+	wrongKey := signedStatusObservation(t, loggedMemberIssuer, 0x50, 0, statusRef, nil)
+	statusRef.Bucket++
+	wrongBucket := signedStatusObservation(t, loggedMemberIssuer, 0x96, 0, statusRef, nil)
 	for _, test := range []struct {
 		name   string
 		status StatusObservation
@@ -75,7 +77,7 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	}
 }
 
-func directEnrollmentStatus(t *testing.T, seed, bits byte, url string, bucket uint32, previous *StatusObservation) StatusObservation {
+func signedStatusObservation(t *testing.T, issuer string, seed, bits byte, reference StatusReference, previous *StatusObservation) StatusObservation {
 	t.Helper()
 	var compressed bytes.Buffer
 	gzipper := gzip.NewWriter(&compressed)
@@ -89,7 +91,7 @@ func directEnrollmentStatus(t *testing.T, seed, bits byte, url string, bucket ui
 	if previous != nil {
 		generation = previous.claim.Generation + 1
 	}
-	claim := StatusBucketClaim{Issuer: loggedMemberIssuer, URL: url, Bucket: bucket, Size: 8,
+	claim := StatusBucketClaim{Issuer: issuer, URL: reference.URL, Bucket: reference.Bucket, Size: 8,
 		IssuedAtMS: loggedMemberTime - 1_000, ValidUntilMS: loggedMemberTime + 1_000,
 		Generation: generation, Compressed: compressed.Bytes()}
 	payload, err := claim.Encode()
@@ -105,8 +107,7 @@ func directEnrollmentStatus(t *testing.T, seed, bits byte, url string, bucket ui
 	if err != nil {
 		t.Fatal(err)
 	}
-	reference := StatusReference{URL: url, Bucket: bucket, Index: 1}
-	observation, err := VerifyStatusBucket(wire, loggedMemberIssuer, reference, keys.Ed25519, loggedMemberTime, previous)
+	observation, err := VerifyStatusBucket(wire, issuer, reference, keys.Ed25519, loggedMemberTime, previous)
 	if err != nil {
 		t.Fatal(err)
 	}

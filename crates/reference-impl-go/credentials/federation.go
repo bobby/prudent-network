@@ -92,6 +92,10 @@ func VerifyXSite(wire []byte, issuer string, edPublic, mlPublic []byte, now uint
 	if err != nil {
 		return nil, err
 	}
+	return verifyXSiteEnvelope(env, issuer, edPublic, mlPublic, now)
+}
+
+func verifyXSiteEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, now uint64) (*XSiteClaim, error) {
 	claim, err := DecodeXSiteClaim(env.Payload)
 	if err != nil {
 		return nil, err

@@ -18,7 +18,7 @@ import (
 const loggedMemberTime = 1_750_000_000_000
 const loggedMemberIssuer = "did:web:d.example"
 
-func lockedMemberBundle(t *testing.T) []byte {
+func lockedPresentation(t *testing.T) Presentation {
 	t.Helper()
 	wire, err := os.ReadFile(filepath.Join(carrierCorpus, "positive", "vc-presentation-multihop.cbor"))
 	if err != nil {
@@ -28,19 +28,24 @@ func lockedMemberBundle(t *testing.T) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return presentation.Member
+	return presentation
 }
 
-func TestLockedLoggedMember(t *testing.T) {
-	wire := lockedMemberBundle(t)
-	logID := repeatedBytes32(0x97)
+func lockedCarrierCheckpoint(t *testing.T) transparency.CheckpointReference {
+	t.Helper()
 	// Pin the synthetic Rust generator's six-leaf checkpoint independently
 	// of the bundle under test.
 	root, err := hex.DecodeString("a2e39ff82076cdf6758922ded22135238472f6e556570e6c0677a28ee0a5d08f")
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkpoint := transparency.CheckpointReference{TreeSize: 6, RootHash: [32]byte(root)}
+	return transparency.CheckpointReference{TreeSize: 6, RootHash: [32]byte(root)}
+}
+
+func TestLockedLoggedMember(t *testing.T) {
+	wire := lockedPresentation(t).Member
+	logID := repeatedBytes32(0x97)
+	checkpoint := lockedCarrierCheckpoint(t)
 	ed, ml, issuer := fixtureKeys(t, 0x96)
 	_, _, subject := fixtureKeys(t, 0x94)
 	claim, err := verifyLoggedMember(wire, loggedMemberIssuer, issuer, logID, checkpoint, loggedMemberTime)
@@ -98,19 +103,24 @@ func TestLockedLoggedMember(t *testing.T) {
 
 func memberWithAuthenticatedCheckpoint(t *testing.T) ([]byte, transparency.TrustedCheckpoint) {
 	t.Helper()
-	logged, err := decodeLoggedHybrid44(lockedMemberBundle(t), maxCarrierCredential)
+	logged, err := decodeLoggedHybrid44(lockedPresentation(t).Member, maxCarrierCredential)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _, issuer := fixtureKeys(t, 0x96)
+	return bundleWithAuthenticatedCheckpoint(t, logged.wire, "member-vc", issuer)
+}
+
+func bundleWithAuthenticatedCheckpoint(t *testing.T, envelope []byte, purpose string, issuer KeySet) ([]byte, transparency.TrustedCheckpoint) {
+	t.Helper()
 	fixture := signedRootTransitionCheckpoint(t)
 	logID := fixture.pin.LogID()
-	context, err := cose.ExternalAAD("member-vc", nil)
+	context, err := cose.ExternalAAD(purpose, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	opening := repeatedBytes32(0x49)
-	digest, err := transparency.Digest(context, issuer.Thumbprint(), logID, opening, logged.wire)
+	digest, err := transparency.Digest(context, issuer.Thumbprint(), logID, opening, envelope)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +145,7 @@ func memberWithAuthenticatedCheckpoint(t *testing.T) ([]byte, transparency.Trust
 		t.Fatal(err)
 	}
 
-	wire := appendBytes([]byte{0xa4, 0, 1, 1}, logged.wire)
+	wire := appendBytes([]byte{0xa4, 0, 1, 1}, envelope)
 	wire = appendBytes(append(wire, 2), opening[:])
 	wire = appendBytes(append(wire, 3, 0xa3, 0, 1, 1, 0xa3, 0, 1, 1), anchor.Public[:])
 	wire = appendBytes(append(wire, 2), anchor.Signature[:])

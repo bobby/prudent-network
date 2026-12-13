@@ -155,3 +155,10 @@ uses the locked Rust credential and independently signs the checkpoint,
 status and host authorization. The witness makes a point-in-time decision.
 Certificate expiry projection, durable deployment state, federation and
 enforcement by the Nebula process require their own evidence.
+
+The logged delegation witness verifies each ordered Cross-Site Trust
+Credential from the configured anchor. Every link needs a current status
+observation under the active issuer key and a receipt against the configured
+log. The returned Sites and scope ceiling describe the authenticated path.
+Federation Group authorization and the final member decision are additional
+checks, especially for multi-hop admission.
