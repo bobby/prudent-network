@@ -46,10 +46,21 @@ with an earlier ID cannot satisfy a subsequent check for the same generation.
 Receipts are gathered over an authenticated operator channel or at the
 receiver console. The collection ID associates each file with that request.
 
-The restore guarantee covers an older receiver configuration restored
-while the independent state remains current. Joint storage loss or
-rollback requires an independently authenticated copy of the latest
-receiver state. The Linux systemd example provides the startup and timer
-hooks. Field operators still verify that their mounts and backups have
-the required independence and that their chosen receiver platform runs
-the equivalent startup check.
+Ordinary startup repairs an older receiver configuration using the retained
+state. If both were restored, the operator keeps the daemon and sync timer
+stopped and stages the latest complete signed publication with
+`recover-signed`. The operator obtains that publication and its approved SHA-256
+digest from independent custody. Recovery verifies the pinned publisher
+and deployment, checks the candidate against both restored deny records,
+and refuses generation rollback or same-generation conflicts. It stages
+a pending target and clears the restored acknowledgement. The existing
+startup hook installs that target before Nebula listens. A live reload
+must acknowledge it afterward.
+
+Recovery depends on operators recognizing a joint restore and obtaining the
+current publication independently. The restored host cannot establish that
+a digest from the same backup is current. For loss of the independent
+state, follow the initial provisioning procedure using the separately
+approved publication. The Linux systemd example provides the startup and
+timer hooks. Field operators verify the independence of their storage and
+whether their receiver platform runs the equivalent startup check.
