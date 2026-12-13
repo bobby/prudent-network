@@ -153,6 +153,12 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(simplex["previously_verified_contact"], true);
         assert_eq!(simplex["pre_withdrawal_direct_text"], "delivered");
         assert_eq!(simplex["pre_withdrawal_xftp_bytes_verified"], 131_072);
+        assert!(
+            simplex["relay_files_without_fixture_plaintext"]
+                .as_u64()
+                .unwrap()
+                > 2
+        );
         assert_eq!(simplex["other_contact_code"], "rejected_before_withdrawal");
         assert_eq!(
             simplex["withdrawn_sends"],

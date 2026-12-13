@@ -38,9 +38,10 @@ def conduct(directory, assets, group_check):
         alice.ready()
         bob.ready()
         connect_contacts(alice, bob, "Alice", "Bob")
-        exchange(alice, bob, "Bob", "synthetic-local-text-alpha")
-        exchange(bob, alice, "Alice", "synthetic-local-text-beta")
-        size = verify_transfer(directory, alice, bob, "Bob")
+        alpha, beta = "synthetic-local-text-alpha", "synthetic-local-text-beta"
+        exchange(alice, bob, "Bob", alpha)
+        exchange(bob, alice, "Alice", beta)
+        size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
         group = None
         if group_check:
@@ -58,6 +59,7 @@ def conduct(directory, assets, group_check):
             "direct_chat_code": "matched_and_verified_on_both_clients",
             "direct_messages_received": 2,
             "xftp_bytes_verified": size,
+            "relay_files_without_fixture_plaintext": relay_files,
             "application_path": "SMP_and_XFTP_on_isolated_LAN",
         }
         if group is not None:

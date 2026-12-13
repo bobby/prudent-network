@@ -282,11 +282,19 @@ table inet prudent_lab {{
     simplex_lab.connect_contacts(alice, carol, "Alice", "Carol")
     simplex_lab.reject_other_contact_code(alice, "Bob", "Carol")
     simplex_lab.verify_contact(alice, bob, "Alice", "Bob")
-    simplex_lab.exchange(alice, bob, "Bob", "synthetic-before-withdrawal-alpha")
-    simplex_lab.exchange(bob, alice, "Alice", "synthetic-before-withdrawal-beta")
-    simplex_lab.exchange(carol, alice, "Alice", "synthetic-retained-before-withdrawal")
-    transferred = simplex_lab.verify_transfer(application, alice, bob, "Bob")
-    return alice, bob, carol, transferred
+    alpha = "synthetic-before-withdrawal-alpha"
+    beta = "synthetic-before-withdrawal-beta"
+    retained = "synthetic-retained-before-withdrawal"
+    simplex_lab.exchange(alice, bob, "Bob", alpha)
+    simplex_lab.exchange(bob, alice, "Alice", beta)
+    simplex_lab.exchange(carol, alice, "Alice", retained)
+    transferred, relay_files = simplex_lab.verify_transfer(
+        application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
+    )
+    return alice, bob, carol, {
+        "pre_withdrawal_xftp_bytes_verified": transferred,
+        "relay_files_without_fixture_plaintext": relay_files,
+    }
 
 
 def check_simplex_withdrawal(simplex, phase):
@@ -674,7 +682,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             simplex_outcome = {
                 "previously_verified_contact": True,
                 "pre_withdrawal_direct_text": "delivered",
-                "pre_withdrawal_xftp_bytes_verified": simplex[3],
+                **simplex[3],
                 "other_contact_code": "rejected_before_withdrawal",
                 "withdrawn_sends": "accepted_locally_delivery_not_observed",
                 "retained_messages_after_withdrawal": "delivered_both_directions",

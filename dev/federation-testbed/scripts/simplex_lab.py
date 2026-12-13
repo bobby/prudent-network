@@ -289,7 +289,7 @@ def verify_group_removal(alice, bob, carol):
     }
 
 
-def verify_transfer(directory, sender, recipient, peer):
+def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
     source = directory / "synthetic-transfer.bin"
     destination = directory / "received-transfer.bin"
     source.write_bytes(hashlib.shake_256(b"Prudent local synthetic file").digest(131072))
@@ -303,11 +303,37 @@ def verify_transfer(directory, sender, recipient, peer):
     ))["chatItems"]
     file_item = next(item for item in items if has_transfer(item))
     file_id = file_item["chatItem"]["file"]["fileId"]
+    source_data = source.read_bytes()
+    verified_relay_files = 0
+    if relay_messages:
+        verified_relay_files = verify_relay_storage(directory, relay_messages, source_data)
     accepted = recipient.command(f"/fr {file_id} {destination}")
     require(accepted["type"] == "rcvFileAccepted", "SimpleX did not accept the file")
     recipient.event("rcvFileComplete")
-    require(destination.read_bytes() == source.read_bytes(), "downloaded file differed")
-    return source.stat().st_size
+    require(destination.read_bytes() == source_data, "downloaded file differed")
+    return len(source_data), verified_relay_files
+
+
+def verify_relay_storage(directory, messages, file_sample):
+    # Inspect only server-owned paths. The test user's client databases and
+    # transfer files share a temporary parent with the servers.
+    markers = [message.encode("utf-8") for message in messages]
+    markers.extend((file_sample[:32], file_sample[-32:]))
+    relay_directories = ("smp-config", "smp-state", "xftp-config", "xftp-state", "queued-files")
+    queued_files = directory / "queued-files"
+    eventually(lambda: sum(file.stat().st_size for file in queued_files.rglob("*")
+                           if file.is_file()) >= len(file_sample),
+               "XFTP did not queue the transferred file for inspection")
+    files = [directory / "smp.log", directory / "xftp.log"]
+    for relay_directory in relay_directories:
+        files.extend(path for path in (directory / relay_directory).rglob("*") if path.is_file())
+    for file in files:
+        with file.open("rb") as handle:
+            data = handle.read(25 * 1024 * 1024 + 1)
+        require(len(data) <= 25 * 1024 * 1024, "relay file exceeded the lab inspection limit")
+        require(all(marker not in data for marker in markers),
+                "a synthetic message or file marker appeared in relay storage")
+    return len(files)
 
 
 if __name__ == "__main__":
