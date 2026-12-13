@@ -77,6 +77,7 @@ use std::path::{Path, PathBuf};
 
 use prudent_core::capability::Scope;
 use prudent_core::identity::PubkeyThumbprint;
+use sha2::{Digest, Sha256};
 
 use super::common::{
     hex_lower, write_atomic, Agent, AgentError, AgentState, ConfirmedWithdrawals, MemberView,
@@ -154,11 +155,52 @@ pub struct SkipCounters {
 #[derive(Clone, Debug)]
 pub struct NebulaAgent {
     config: NebulaAgentConfig,
+    deployment: Option<[u8; 32]>,
 }
 
 impl NebulaAgent {
     pub fn new(config: NebulaAgentConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            deployment: None,
+        }
+    }
+
+    /// Give certificate names and inventory markers the same deployment scope.
+    pub fn for_deployment(config: NebulaAgentConfig, deployment: [u8; 32]) -> Self {
+        Self {
+            config,
+            deployment: Some(deployment),
+        }
+    }
+
+    fn certificate_name(&self, thumbprint: &PubkeyThumbprint) -> String {
+        match self.deployment {
+            Some(deployment) => {
+                let mut digest = Sha256::new();
+                digest.update(b"prudent-nebula-certificate-name-v1\0");
+                digest.update(deployment);
+                digest.update(thumbprint.0);
+                hex_lower(&digest.finalize())
+            }
+            None => thumbprint_to_hex(thumbprint),
+        }
+    }
+
+    fn removal_markers(
+        &self,
+        revoked: &HashSet<PubkeyThumbprint>,
+        now_ms: u64,
+    ) -> Vec<NebulaRemovalMarker> {
+        let mut removals: Vec<_> = revoked
+            .iter()
+            .map(|thumbprint| NebulaRemovalMarker {
+                name: self.certificate_name(thumbprint),
+                revoked_at_ms: now_ms,
+            })
+            .collect();
+        removals.sort_by(|a, b| a.name.cmp(&b.name));
+        removals
     }
 
     /// Project a single `MemberView` to a manifest. `pub` so tests
@@ -179,7 +221,7 @@ impl NebulaAgent {
         let duration_secs = compute_duration(view, now_ms, self.config.max_duration_secs)?;
         let groups = project_groups(&view.capabilities);
         let host_pubkey_x25519_hex = hex_lower(&view.subject_keys.x25519);
-        let name = thumbprint_to_hex(&view.subject_pubkey_thumbprint);
+        let name = self.certificate_name(&view.subject_pubkey_thumbprint);
         let vc_id = hex_lower(&view.vc_id);
         Ok(NebulaCertManifest {
             name,
@@ -231,7 +273,7 @@ impl NebulaAgent {
             }
             .into());
         }
-        let removals = removal_markers(&withdrawals.revoked, withdrawals.observed_at_ms());
+        let removals = self.removal_markers(&withdrawals.revoked, withdrawals.observed_at_ms());
         let dir = &self.config.output_dir;
         ensure_output_dir(dir)?;
         write_removals(dir, &removals)?;
@@ -253,7 +295,7 @@ impl NebulaAgent {
     /// - Current members with less than one whole second left are
     ///   counted in `insufficient_lifetime`.
     ///
-    /// Manifests are sorted by `name` (thumbprint hex) so byte-emission
+    /// Manifests are sorted by certificate name so byte-emission
     /// is deterministic at the agent boundary independent of upstream
     /// poller iteration order.
     pub fn project(&self, state: &AgentState) -> Result<NebulaAgentOutput, NebulaError> {
@@ -280,7 +322,7 @@ impl NebulaAgent {
                 Ok(manifest) => manifest,
                 Err(NebulaError::InsufficientLifetime) => {
                     skipped.insufficient_lifetime += 1;
-                    short_lived.insert(thumbprint_to_hex(&view.subject_pubkey_thumbprint));
+                    short_lived.insert(self.certificate_name(&view.subject_pubkey_thumbprint));
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -292,7 +334,7 @@ impl NebulaAgent {
             manifests_by_name.insert(manifest.name.clone(), manifest);
         }
         let manifests: Vec<NebulaCertManifest> = manifests_by_name.into_values().collect();
-        let removals = removal_markers(revoked, state.now_ms);
+        let removals = self.removal_markers(revoked, state.now_ms);
         Ok((
             NebulaAgentOutput {
                 manifests,
@@ -380,15 +422,6 @@ fn compute_duration(view: &MemberView, now_ms: u64, max_secs: u64) -> Result<u64
         return Err(NebulaError::InsufficientLifetime);
     }
     Ok(remaining_secs.min(max_secs))
-}
-
-fn removal_markers(revoked: &HashSet<PubkeyThumbprint>, now_ms: u64) -> Vec<NebulaRemovalMarker> {
-    let mut removals: Vec<_> = revoked
-        .iter()
-        .map(|thumbprint| NebulaRemovalMarker::for_thumbprint(thumbprint, now_ms))
-        .collect();
-    removals.sort_by(|a, b| a.name.cmp(&b.name));
-    removals
 }
 
 fn ensure_output_dir(dir: &Path) -> Result<(), NebulaError> {

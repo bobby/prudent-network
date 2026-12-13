@@ -201,7 +201,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .unwrap();
     };
     write_status(1, now, 0);
-    let invoke = |device| {
+    let project = |device, deployment_id: &str, retained: &Path, manifest_path: &Path| {
         mesh_command()
             .args(["project-nebula-enrollment", "--config"])
             .arg(&config)
@@ -209,14 +209,15 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             .arg(&presentation)
             .arg("--witnessed-device")
             .arg(hex::encode(device))
-            .args(["--deployment", &deployment])
+            .args(["--deployment", deployment_id])
             .arg("--withdrawal-record")
-            .arg(&record)
+            .arg(retained)
             .arg("--out")
-            .arg(&output)
+            .arg(manifest_path)
             .output()
             .unwrap()
     };
+    let invoke = |device| project(device, &deployment, &record, &output);
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
     let mismatch = invoke(other_device);
@@ -250,7 +251,35 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     );
     let manifest_bytes = fs::read(&output).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
-    assert_eq!(manifest["name"], hex::encode(member_keys.thumbprint().0));
+    let name = manifest["name"].as_str().unwrap();
+    let mut expected = [0; 32];
+    hex::decode_to_slice(name, &mut expected).unwrap();
+    assert_ne!(expected, member_keys.thumbprint().0);
+
+    let renewed_out = root.join("renewed-manifest.yaml");
+    checked(project(
+        member_keys.thumbprint().0,
+        &deployment,
+        &record,
+        &renewed_out,
+    ));
+    let renewed: serde_json::Value =
+        serde_json::from_slice(&fs::read(renewed_out).unwrap()).unwrap();
+    assert_eq!(renewed["name"], name);
+
+    let other_out = root.join("other-manifest.yaml");
+    checked(project(
+        member_keys.thumbprint().0,
+        &"22".repeat(32),
+        &root.join("other-record.json"),
+        &other_out,
+    ));
+    let other: serde_json::Value = serde_json::from_slice(&fs::read(other_out).unwrap()).unwrap();
+    assert_ne!(other["name"], name);
+    assert_eq!(
+        other["host_pubkey_x25519_hex"],
+        manifest["host_pubkey_x25519_hex"]
+    );
     assert_eq!(manifest["groups"], serde_json::json!(["peers"]));
     assert_eq!(
         manifest["host_pubkey_x25519_hex"],
@@ -273,19 +302,29 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         "{}.revoked.yaml",
         manifest["name"].as_str().unwrap()
     ));
-    let reconcile = |expected: &str| {
+    let reconcile_record = |expected: &str, retained: &Path| {
         mesh_command()
             .args(["reconcile-nebula-withdrawal", "--config"])
             .arg(&config)
             .args(["--deployment", expected])
             .arg("--withdrawal-record")
-            .arg(&record)
+            .arg(retained)
             .arg("--spool")
             .arg(root)
             .output()
             .unwrap()
     };
+    let reconcile = |expected: &str| reconcile_record(expected, &record);
     assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
+    let mut old_record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(old_record["version"], 2);
+    old_record["version"] = 1.into();
+    let old_path = root.join("unscoped-record.json");
+    fs::write(&old_path, serde_json::to_vec(&old_record).unwrap()).unwrap();
+    fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!reconcile_record(&deployment, &old_path).status.success());
+    assert!(!marker.exists());
     let clear: serde_json::Value =
         serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
     assert_eq!(clear["withdrawal_confirmed"], false);

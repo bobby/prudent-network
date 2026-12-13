@@ -28,3 +28,20 @@ publication and receivers still enact the withdrawal.
 The protected operator store and deployment configuration are the local
 trust boundary. Restore and custody of enrollment records are part of the
 operator's inventory recovery procedure.
+
+For the selected witnessed enrollment commands the certificate name and
+removal marker use the same deployment-scoped inventory subject. Its
+encoding is the lowercase hex of SHA-256 over the literal bytes
+`prudent-nebula-certificate-name-v1\0` followed by the 32-byte deployment ID
+and the full 32-byte admitted device thumbprint. A renewal in the same
+deployment retains that subject. An issuer keeps the raw thumbprint in the
+private withdrawal record. Authority decisions still use the full
+verified device key and status references.
+
+This removes the raw Prudent thumbprint from the Nebula certificate name.
+A peer can still correlate deployments if a device reuses its X25519 key
+or if the peer already knows the thumbprint and deployment IDs. Use fresh
+device keys in distinct deployments as described by ADR-0142. The new
+private records use version 2. A test site with pre-release unscoped
+certificates must retire that CA trust and reprovision enrollment and
+withdrawal records before using this profile.

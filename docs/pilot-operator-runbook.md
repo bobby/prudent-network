@@ -69,7 +69,10 @@ prudent-meshd project-nebula-enrollment --config "$issuer_config" \
 Use the operator's private inventory and the resulting issuance manifest
 for each witnessed device. Issue with the approved lifetime and address
 assignment and install the certificate only after the issuing command succeeds.
-Keep all original and renewal fingerprints in the inventory. Run the contact
+Keep all original and renewal fingerprints in the inventory. Use the same
+deployment ID for enrollment and reconciliation. For a pre-release trial
+that used unscoped certificate names, retire that CA trust and reprovision
+the enrollment and withdrawal records before using this profile. Run the contact
 verification on the receiving device before recording a conversation as verified.
 [Verified enrollment](../decisions/ADR-0156-verified-nebula-enrollment.md) · [Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
 
