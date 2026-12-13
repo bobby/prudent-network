@@ -85,6 +85,183 @@ pub fn load_site_root_pubkey(path: &Path) -> Result<SiteRootPubkey, DaemonError>
     })
 }
 
+#[cfg(feature = "admission-trust")]
+struct LoadedLineage {
+    store: Arc<std::sync::Mutex<prudent_admission::verifier::root_lineage::SiteRootLineage>>,
+    floor: prudent_admission::verifier::root_lineage::SiteRootLineageFloor,
+}
+
+pub(crate) struct SiteAuthority {
+    pub(crate) root: SiteRootPubkey,
+    #[cfg(feature = "admission-trust")]
+    lineage: Option<LoadedLineage>,
+}
+
+impl SiteAuthority {
+    fn pinned(root: SiteRootPubkey) -> Self {
+        Self {
+            root,
+            #[cfg(feature = "admission-trust")]
+            lineage: None,
+        }
+    }
+}
+
+#[cfg(feature = "admission-trust")]
+fn lineage_inputs(
+    cfg: &super::DaemonConfig,
+    genesis_root: SiteRootPubkey,
+    config: &super::config::SiteRootLineageConfig,
+) -> Result<
+    (
+        prudent_admission::verifier::root_transition::SiteRootTransitionState,
+        prudent_admission::verifier::root_lineage::SiteRootLineageFloor,
+    ),
+    DaemonError,
+> {
+    use prudent_admission::verifier::{
+        root_lineage::SiteRootLineageFloor,
+        root_transition::{SiteRootRecoveryPolicy, SiteRootTransitionState},
+    };
+    let checkpoint = cfg
+        .checkpoint_history
+        .as_ref()
+        .ok_or(super::config::ConfigError::MissingCheckpointHistory)?;
+    let keys = config
+        .recovery_key_paths
+        .iter()
+        .map(|path| load_site_root_pubkey(path).map(|root| root.root_keyset))
+        .collect::<Result<_, _>>()?;
+    let recovery =
+        SiteRootRecoveryPolicy::new(config.recovery_threshold, keys).map_err(|source| {
+            DaemonError::SiteRootLineage {
+                path: config.path.clone(),
+                source: Box::new(source.into()),
+            }
+        })?;
+    Ok((
+        SiteRootTransitionState {
+            issuer: genesis_root.site_did,
+            root: genesis_root.root_keyset,
+            scope: config.scope,
+            epoch: config.genesis_epoch,
+            event_id: config.genesis_event,
+            recovery,
+            log: checkpoint.pin()?.id(),
+        },
+        SiteRootLineageFloor {
+            epoch: config.active_epoch,
+            event_id: config.active_event,
+            time_floor_ms: config.time_floor_ms,
+            conflicting_event: None,
+        },
+    ))
+}
+
+pub(crate) fn load_site_authority(
+    cfg: &super::DaemonConfig,
+    time: &DecisionTime,
+) -> Result<SiteAuthority, DaemonError> {
+    let genesis = load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
+    #[cfg(feature = "admission-trust")]
+    if let Some(config) = &cfg.site_root_lineage {
+        use prudent_admission::verifier::root_lineage::{SiteRootLineage, SiteRootLineageError};
+        let (genesis, floor) = lineage_inputs(cfg, genesis, config)?;
+        let map_error = |source| DaemonError::SiteRootLineage {
+            path: config.path.clone(),
+            source: Box::new(source),
+        };
+        let mut store =
+            SiteRootLineage::open_existing(&config.path, genesis, &floor).map_err(map_error)?;
+        let active = store.active_state(&floor).map_err(map_error)?;
+        if time.now_ms()? < floor.time_floor_ms {
+            return Err(map_error(SiteRootLineageError::ClockRollback));
+        }
+        return Ok(SiteAuthority {
+            root: SiteRootPubkey::new(active.issuer, active.root),
+            lineage: Some(LoadedLineage {
+                store: Arc::new(std::sync::Mutex::new(store)),
+                floor,
+            }),
+        });
+    }
+    let _ = time;
+    Ok(SiteAuthority::pinned(genesis))
+}
+
+/// Provision the configured genesis. Normal startup only opens existing state.
+#[cfg(feature = "admission-trust")]
+pub fn initialize_site_root_lineage(cfg: &super::DaemonConfig) -> Result<(), DaemonError> {
+    use prudent_admission::verifier::root_lineage::{SiteRootLineage, SiteRootLineageError};
+
+    let config = cfg
+        .site_root_lineage
+        .as_ref()
+        .ok_or(super::config::ConfigError::MissingSiteRootLineage)?;
+    let genesis_root = load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
+    let (genesis, floor) = lineage_inputs(cfg, genesis_root, config)?;
+    let map_error = |source| DaemonError::SiteRootLineage {
+        path: config.path.clone(),
+        source: Box::new(source),
+    };
+    if floor.epoch != genesis.epoch
+        || floor.event_id != genesis.event_id
+        || floor.time_floor_ms != 0
+    {
+        return Err(map_error(SiteRootLineageError::Continuity));
+    }
+    SiteRootLineage::initialize(&config.path, &genesis).map_err(map_error)
+}
+
+/// Commit a verified proof to the configured lineage and return its new floor.
+/// The caller must retain the result independently before activating the new root.
+#[cfg(feature = "admission-trust")]
+pub fn apply_site_root_transition(
+    cfg: &super::DaemonConfig,
+    proof_path: &Path,
+    time: DecisionTime,
+) -> Result<prudent_admission::verifier::root_lineage::SiteRootLineageFloor, DaemonError> {
+    use prudent_admission::verifier::root_lineage::{SiteRootLineageCommit, SiteRootLineageError};
+    use prudent_core::credentials::MAX_SITE_ROOT_TRANSITION_BUNDLE_BYTES;
+
+    let config = cfg
+        .site_root_lineage
+        .as_ref()
+        .ok_or(super::config::ConfigError::MissingSiteRootLineage)?;
+    let checkpoint = super::checkpoint::configured_history(cfg)?;
+    let checkpoints = super::checkpoint::open(checkpoint)?;
+    let authority = load_site_authority(cfg, &time)?;
+    let lineage = authority
+        .lineage
+        .ok_or(super::config::ConfigError::MissingSiteRootLineage)?;
+    let io_error = |source| DaemonError::SiteRootProofIo {
+        path: proof_path.to_path_buf(),
+        source,
+    };
+    let mut bytes = Vec::new();
+    File::open(proof_path)
+        .map_err(io_error)?
+        .take(MAX_SITE_ROOT_TRANSITION_BUNDLE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    let map_error = |source| DaemonError::SiteRootLineage {
+        path: config.path.clone(),
+        source: Box::new(source),
+    };
+    let mut store = lineage
+        .store
+        .lock()
+        .map_err(|_| map_error(SiteRootLineageError::Format("lineage lock unavailable")))?;
+    let outcome = store
+        .verify_and_commit_bundle(&bytes, &checkpoints, time)
+        .map_err(map_error)?;
+    let floor = store.floor().map_err(map_error)?;
+    if outcome == SiteRootLineageCommit::Quarantined || floor.conflicting_event.is_some() {
+        return Err(map_error(SiteRootLineageError::Quarantined));
+    }
+    Ok(floor)
+}
+
 /// Validate-only variant: load + decode + discard. Used by
 /// `handle_sighup_reload` to surface a corrupted file as a `warn!`
 /// without disturbing the running runtime's already-loaded copy.
@@ -371,15 +548,18 @@ pub fn open_status_history(
 /// Build and validate one status provider for admission and session polling.
 #[cfg(feature = "admission-trust")]
 fn build_admission(
-    site_root: &SiteRootPubkey,
+    authority: &SiteAuthority,
     snapshot_path: Option<&Path>,
     status_history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     time: DecisionTime,
     https: Option<Arc<dyn Clock>>,
 ) -> Result<StartupTrust, DaemonError> {
-    use prudent_admission::verifier::{HttpsStatusProvider, StatusBucketProvider};
-
+    use prudent_admission::{
+        transparency::{LogId, STHCache},
+        verifier::{HttpsStatusProvider, StatusBucketProvider, Verifier},
+    };
+    let site_root = &authority.root;
     let Some(path) = snapshot_path else {
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
@@ -431,8 +611,7 @@ fn build_admission(
                 .map(|source| (source, checkpoint_config.refresh_interval()))
         })
         .transpose()?;
-    let trusted_roots = vec![site_root.to_trusted_root()];
-    let (verifier, provider, status_refresh): (_, Arc<dyn StatusBucketProvider>, _) = match https {
+    let (provider, status_refresh): (Arc<dyn StatusBucketProvider>, _) = match https {
         Some(clock) => {
             let source = Arc::new(
                 HttpsStatusProvider::new(&snapshot.buckets, history, clock).map_err(|source| {
@@ -441,35 +620,41 @@ fn build_admission(
                     }
                 })?,
             );
-            // HTTPS catalogue entries configure identity only. Cold boot does
-            // not require connectivity. Missing observations deny admission.
-            let verifier = Arc::new(prudent_admission::verifier::Verifier::new(
-                trusted_roots,
-                source.clone(),
-                checkpoints,
-                prudent_admission::transparency::LogId(snapshot.log_id),
-            ));
-            (verifier, source.clone(), Some(source))
+            // A cold boot may lack connectivity. Missing observations deny admission.
+            (source.clone(), Some(source))
         }
         None => {
+            let snapshot_error = |source| DaemonError::AdmissionSnapshotLoad {
+                path: path.to_path_buf(),
+                source,
+            };
             let provider =
                 crate::trust::admission_snapshot::build_file_status_provider(path, history)
-                    .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-                        path: path.to_path_buf(),
-                        source,
-                    })?;
-            let verifier = snapshot
-                .build_verifier(trusted_roots, provider.clone(), checkpoints, now_ms)
-                .map_err(|source| DaemonError::AdmissionSnapshotLoad {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            (verifier, provider, None)
+                    .map_err(snapshot_error)?;
+            snapshot
+                .validate_status_seeds(provider.as_ref(), now_ms)
+                .map_err(snapshot_error)?;
+            (provider, None)
         }
+    };
+    let verifier = match &authority.lineage {
+        Some(lineage) => Verifier::from_site_root_lineage(
+            lineage.store.clone(),
+            lineage.floor.clone(),
+            provider.clone(),
+            checkpoints as Arc<dyn STHCache>,
+        )
+        .map_err(|source| DaemonError::RootAdmission(Box::new(source)))?,
+        None => Verifier::new(
+            vec![site_root.to_trusted_root()],
+            provider.clone(),
+            checkpoints,
+            LogId(snapshot.log_id),
+        ),
     };
     time.now_ms()?;
     Ok(StartupTrust {
-        mode: admission_mode(verifier),
+        mode: admission_mode(Arc::new(verifier)),
         status_provider: Some(provider),
         checkpoint_refresh,
         status_refresh,
@@ -538,7 +723,7 @@ fn build_stub_verifier(
 
 /// Build the startup trust state on the blocking I/O pool.
 pub(crate) async fn build_trust_mode_async(
-    site_root: SiteRootPubkey,
+    authority: SiteAuthority,
     snapshot: Option<std::path::PathBuf>,
     history: Option<StatusHistoryConfig>,
     checkpoint_history: Option<CheckpointHistoryConfig>,
@@ -549,7 +734,7 @@ pub(crate) async fn build_trust_mode_async(
     let https = (source == StatusSourceKind::Https).then_some(clock);
     tokio::task::spawn_blocking(move || {
         build_trust_mode(
-            &site_root,
+            &authority,
             snapshot.as_deref(),
             history.as_ref(),
             checkpoint_history.as_ref(),
@@ -563,7 +748,7 @@ pub(crate) async fn build_trust_mode_async(
 
 /// Select Cargo-feature trust mode and validate its configured source.
 fn build_trust_mode(
-    site_root: &SiteRootPubkey,
+    authority: &SiteAuthority,
     snapshot: Option<&Path>,
     history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
@@ -573,7 +758,7 @@ fn build_trust_mode(
     #[cfg(feature = "admission-trust")]
     {
         build_admission(
-            site_root,
+            authority,
             snapshot,
             history,
             checkpoint_history,
@@ -583,7 +768,7 @@ fn build_trust_mode(
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (site_root, snapshot, history, checkpoint_history, time);
+        let _ = (authority, snapshot, history, checkpoint_history, time);
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
@@ -639,7 +824,7 @@ mod tests {
             .clone()
             .unwrap_or_else(|| Arc::new(prudent_core::clock::FixedClock::new(now_ms)));
         build_trust_mode(
-            site_root,
+            &SiteAuthority::pinned(site_root.clone()),
             snapshot,
             history,
             checkpoint_history,
@@ -1016,6 +1201,175 @@ mod tests {
 
     #[cfg(feature = "admission-trust")]
     #[test]
+    fn daemon_activates_only_the_independently_retained_successor() {
+        use crate::trust::admission_snapshot::{content_log, test_support};
+        use prudent_admission::verifier::{
+            root_lineage::SiteRootLineageError, root_transition::SiteRootRecoveryPolicy,
+            StatusHistory, StatusHistoryId, VerifierInput,
+        };
+        use prudent_core::{
+            capability::Scope,
+            clock::FixedClock,
+            codec::{cose::HybridEnvelope44, CoseContext, CosePurpose},
+            credentials::{
+                SiteRootRecoveryApproval, SiteRootTransition, SiteRootTransitionKind,
+                SiteRootTransitionProofs,
+            },
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut snapshot, member, successor, now) = test_support::legit_member_setup();
+        let (_, successor_secret) = derive_keyset_from_seed([0x40; 32]);
+        let (genesis_keys, _) = derive_keyset_from_seed([0x46; 32]);
+        let (officer_keys, officer_secret) = derive_keyset_from_seed([0x47; 32]);
+        let officer_keyset = KeySetBytes::from(&officer_keys);
+        let policy = SiteRootRecoveryPolicy::new(1, vec![officer_keyset.clone()]).unwrap();
+        let genesis =
+            SiteRootPubkey::new(successor.site_did.clone(), KeySetBytes::from(&genesis_keys));
+        let scope = [0x18; 32];
+        let genesis_event = [0x19; 32];
+        let claim = SiteRootTransition {
+            issuer: genesis.site_did.clone(),
+            scope,
+            prior_epoch: 1,
+            prior_event: genesis_event,
+            successor_epoch: 2,
+            successor_keys: successor.root_keyset.clone(),
+            recovery_policy: policy.id(),
+            kind: SiteRootTransitionKind::Recovery,
+            cutover_ms: now,
+            valid_until_ms: now + 120_000,
+        };
+        let binding = |purpose| CoseContext::with_binding(purpose, &scope).unwrap();
+        let (checkpoint, (proof, member)) =
+            provision_checkpoint_with(dir.path(), &mut snapshot, now / 1000, |log| {
+                let mut member = content_log::logged(
+                    member.envelope,
+                    CosePurpose::MemberVc,
+                    &successor.root_keyset,
+                    log,
+                );
+                let context = binding(CosePurpose::SiteRootSuccessor);
+                let successor_proof = HybridEnvelope44::sign(
+                    claim.encode_payload().unwrap(),
+                    context,
+                    &successor_secret.ed25519,
+                    &successor_secret.mldsa,
+                )
+                .unwrap();
+                let mut logged =
+                    content_log::logged(successor_proof, context, &successor.root_keyset, log);
+                let checkpoint = content_log::checkpoint(&mut [&mut logged, &mut member]);
+                (checkpoint, (logged, member))
+            });
+        let event = claim.event_id().unwrap();
+        let proof = SiteRootTransitionProofs {
+            successor: proof,
+            predecessor: None,
+            recovery: vec![SiteRootRecoveryApproval {
+                approver_index: 1,
+                envelope: HybridEnvelope44::sign(
+                    SiteRootTransition::approval_payload(&event),
+                    binding(CosePurpose::SiteRootRecovery),
+                    &officer_secret.ed25519,
+                    &officer_secret.mldsa,
+                )
+                .unwrap(),
+            }],
+        };
+        let mut cfg = super::super::config::parse_config_str(
+            "site_root_pubkey_path='/genesis.cbor'\nbootstrap_list_path='/bootstrap.cbor'\nmember_vc_paths=[]",
+        ).unwrap();
+        cfg.site_root_pubkey_path = dir.path().join("genesis.cbor");
+        let officer_path = dir.path().join("officer.cbor");
+        std::fs::write(&cfg.site_root_pubkey_path, genesis.encode()).unwrap();
+        std::fs::write(
+            &officer_path,
+            SiteRootPubkey::new(
+                DidUri::new("did:web:officer.example").unwrap(),
+                officer_keyset,
+            )
+            .encode(),
+        )
+        .unwrap();
+        let snapshot_path = dir.path().join("snapshot.cbor");
+        std::fs::write(&snapshot_path, snapshot.encode()).unwrap();
+        let id = StatusHistoryId::new([0x25; 32]).unwrap();
+        let status_path = dir.path().join("status.sqlite");
+        StatusHistory::initialize(&status_path, id).unwrap();
+        let proof_path = dir.path().join("transition.cbor");
+        std::fs::write(&proof_path, proof.encode().unwrap()).unwrap();
+        cfg.admission_snapshot_path = Some(snapshot_path.clone());
+        cfg.status_history = Some(StatusHistoryConfig {
+            path: status_path,
+            id: id.to_string(),
+            issuer_key_paths: Vec::new(),
+        });
+        cfg.checkpoint_history = Some(checkpoint);
+        cfg.site_root_lineage = Some(super::super::config::SiteRootLineageConfig {
+            path: dir.path().join("lineage.sqlite"),
+            scope,
+            genesis_epoch: 1,
+            genesis_event,
+            recovery_threshold: 1,
+            recovery_key_paths: vec![officer_path],
+            active_epoch: 1,
+            active_event: genesis_event,
+            time_floor_ms: 0,
+        });
+        let clock = Arc::new(FixedClock::new(now));
+        let decision = clock.decision();
+        assert!(load_site_authority(&cfg, &decision).is_err());
+        initialize_site_root_lineage(&cfg).unwrap();
+        assert!(initialize_site_root_lineage(&cfg).is_err());
+        assert_eq!(load_site_authority(&cfg, &decision).unwrap().root, genesis);
+        let floor = apply_site_root_transition(&cfg, &proof_path, clock.decision()).unwrap();
+        assert_eq!(floor.epoch, 2);
+        assert_eq!(floor.event_id, event);
+        assert!(matches!(
+            load_site_authority(&cfg, &decision),
+            Err(DaemonError::SiteRootLineage { source, .. })
+                if matches!(*source, SiteRootLineageError::Continuity)
+        ));
+        let lineage = cfg.site_root_lineage.as_mut().unwrap();
+        lineage.active_epoch = floor.epoch;
+        lineage.active_event = floor.event_id;
+        lineage.time_floor_ms = floor.time_floor_ms;
+        assert!(load_site_authority(&cfg, &FixedClock::new(now - 1).decision()).is_err());
+
+        // The file-backed boot commits the new status observation. HTTPS boot
+        // can then use the same observation locally without a network refresh.
+        for https in [None, Some(clock.clone() as Arc<dyn Clock>)] {
+            let authority = load_site_authority(&cfg, &decision).unwrap();
+            assert_eq!(authority.root, successor);
+            let trust = build_trust_mode(
+                &authority,
+                Some(&snapshot_path),
+                cfg.status_history.as_ref(),
+                cfg.checkpoint_history.as_ref(),
+                clock.decision(),
+                https,
+            )
+            .unwrap();
+            let TrustMode::AdmissionGated { verifier, .. } = trust.mode else {
+                panic!("expected admission-gated trust");
+            };
+            assert_eq!(
+                verifier.trusted_roots()[0].root_pubkeys,
+                successor.root_keyset
+            );
+            verifier
+                .verify(VerifierInput::new(
+                    member.clone(),
+                    Scope::admission("mesh.peer").unwrap(),
+                    clock.decision(),
+                ))
+                .unwrap();
+        }
+    }
+
+    #[cfg(feature = "admission-trust")]
+    #[test]
     fn daemon_status_pin_preserves_federation_chain_requirement() {
         use crate::trust::admission_snapshot::{content_log, SnapshotBucket};
         use prudent_admission::verifier::{
@@ -1178,7 +1532,7 @@ mod tests {
         let history_path = dir.path().join("history.sqlite");
         prudent_admission::verifier::StatusHistory::initialize(&history_path, id).unwrap();
         let result = build_trust_mode_async(
-            site_root,
+            SiteAuthority::pinned(site_root),
             Some(snapshot_path),
             Some(StatusHistoryConfig {
                 path: history_path,
@@ -1217,7 +1571,7 @@ mod tests {
 
         let start = || {
             build_trust_mode_async(
-                root.clone(),
+                SiteAuthority::pinned(root.clone()),
                 Some(snapshot_path.clone()),
                 Some(history.clone()),
                 Some(checkpoint.clone()),

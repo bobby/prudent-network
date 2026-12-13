@@ -59,6 +59,21 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Cmd {
+    /// Initialize the configured protected Site root lineage from its genesis pin.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    InitSiteRootLineage {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+    },
+    /// Verify and commit a Site root proof. Prints the new independent floor.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    ApplySiteRootTransition {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "PROOF_BUNDLE")]
+        proof: PathBuf,
+    },
+
     /// Explicitly initialize a new protected status history. Refuses overwrite.
     #[cfg(feature = "admission-trust")]
     InitStatusHistory {
@@ -246,6 +261,31 @@ fn init_tracing() {
 
 fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.cmd {
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::InitSiteRootLineage { config } => {
+            let config = validate_config(&config)?;
+            prudent_mesh::daemon::trust_anchors::initialize_site_root_lineage(&config)?;
+            println!("initialized Site root lineage");
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::ApplySiteRootTransition { config, proof } => {
+            use prudent_core::clock::{DecisionTime, SystemClock};
+
+            let config = validate_config(&config)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let floor = prudent_mesh::daemon::trust_anchors::apply_site_root_transition(
+                &config, &proof, time,
+            )?;
+            println!(
+                "active_epoch = {}\nactive_event = \"{}\"\ntime_floor_ms = {}",
+                floor.epoch,
+                hex::encode(floor.event_id),
+                floor.time_floor_ms,
+            );
+            Ok(())
+        }
+
         #[cfg(feature = "admission-trust")]
         Cmd::InitStatusHistory { out } => {
             let mut bytes = [0; 32];

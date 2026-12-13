@@ -184,6 +184,11 @@ impl HttpsStatusProvider {
 }
 
 impl StatusBucketProvider for HttpsStatusProvider {
+    #[cfg(feature = "durable-status")]
+    fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
+        self.history.pinned_signing_key(issuer)
+    }
+
     fn retained_withdrawals(
         &self,
         issuer: &DidUri,

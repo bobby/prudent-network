@@ -248,6 +248,23 @@ pub enum DaemonError {
         #[source]
         source: crate::trust::SiteRootError,
     },
+    #[cfg(feature = "admission-trust")]
+    #[error("Site root lineage at {path}: {source}")]
+    SiteRootLineage {
+        path: PathBuf,
+        #[source]
+        source: Box<prudent_admission::verifier::root_lineage::SiteRootLineageError>,
+    },
+    #[cfg(feature = "admission-trust")]
+    #[error("admission state rejected the active Site root: {0}")]
+    RootAdmission(#[source] Box<prudent_admission::verifier::VerifierError>),
+    #[cfg(feature = "admission-trust")]
+    #[error("Site root transition proof at {path}: {source}")]
+    SiteRootProofIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     /// 3-D.3c.0c: reading or decoding a Member VC envelope file
     /// at one of `cfg.member_vc_paths` failed. Per ADR-0068 §4
     /// the daemon refuses to start. Structural decode only — the
@@ -393,11 +410,18 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     let secrets = load_keyset(&cfg.keys_dir)?;
     let keyset = keyset_from_secrets(&secrets);
 
-    let site_root = trust_anchors::load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
-    use prudent_core::clock::{Clock, RegressionCheckedClock, SystemClock};
+    use prudent_core::clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock};
 
     let clock: Arc<dyn Clock> = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
-    let (bootstrap, bootstrap_validity) = load_daemon_bootstrap(&cfg, &site_root, clock.clone())?;
+    let authority = {
+        let cfg = cfg.clone();
+        let time = DecisionTime::new(clock.clone());
+        tokio::task::spawn_blocking(move || trust_anchors::load_site_authority(&cfg, &time))
+            .await
+            .map_err(|_| DaemonError::BlockingStartup("load Site authority"))??
+    };
+    let site_root = &authority.root;
+    let (bootstrap, bootstrap_validity) = load_daemon_bootstrap(&cfg, site_root, clock.clone())?;
     let gid = bootstrap.network_gid;
     tracing::info!(
         network_gid = %hex::encode(gid.as_bytes()),
@@ -448,7 +472,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
     };
 
     let startup_trust = trust_anchors::build_trust_mode_async(
-        site_root.clone(),
+        authority,
         cfg.admission_snapshot_path.clone(),
         cfg.status_history.clone(),
         cfg.checkpoint_history.clone(),
@@ -918,7 +942,8 @@ fn handle_sighup_reload(
         tracing::warn!("reload: credential recipients changed. Restart to apply");
     }
 
-    if probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history
+    if probe_cfg.site_root_lineage != in_memory_cfg.site_root_lineage
+        || probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history
         || probe_cfg.status_source != in_memory_cfg.status_source
         || probe_cfg.admission_snapshot_path != in_memory_cfg.admission_snapshot_path
     {
@@ -937,7 +962,11 @@ fn handle_sighup_reload(
     }
 
     // Probe the Site pin and verify any signed bootstrap directory with it.
-    let site_root = trust_anchors::load_site_root_pubkey(&probe_cfg.site_root_pubkey_path);
+    let site_root = trust_anchors::load_site_authority(
+        probe_cfg,
+        &prudent_core::clock::DecisionTime::new(clock.clone()),
+    )
+    .map(|authority| authority.root);
     match &site_root {
         Ok(_) => tracing::info!(
             site_root_path = %probe_cfg.site_root_pubkey_path.display(),
