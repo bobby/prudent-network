@@ -232,6 +232,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(cold["withdrawn_client_at_first_start"], "denied");
     assert_eq!(cold["retained_client_at_first_start"], "allowed");
     assert_eq!(cold["live_reload_acknowledged"], false);
+    let recovered = &cold["lost_state_recovery"];
+    assert_eq!(recovered["surviving_fragment_preserved"], true);
+    assert_eq!(
+        recovered["fresh_access_after_recovery"],
+        "withdrawn_denied_retained_allowed"
+    );
+    assert_eq!(recovered["live_reload_acknowledged"], true);
     let fleet = &report["fleet_acknowledgements"];
     assert_eq!(fleet["partitioned_receiver"], "different_inventory");
     assert_eq!(fleet["missing_receiver"], "missing");

@@ -46,7 +46,7 @@ class ReceiverContinuityTest(unittest.TestCase):
         (self.config / FRAGMENT).write_text(json.dumps(self.fragment([DENIED])))
         return state
 
-    def recover(self, target, pin):
+    def recover(self, target, pin, *options):
         directory = self.config.parent
         snapshot = directory / "snapshot.cose"
         snapshot.write_text(json.dumps(target))
@@ -60,7 +60,7 @@ class ReceiverContinuityTest(unittest.TestCase):
         verifier.chmod(0o700)
         return self.call("recover-signed", "--snapshot", snapshot, "--publisher", publisher,
                          "--prudent-meshd", verifier, "--deployment", "12" * 32,
-                         "--expected-sha256", sha256(snapshot.read_bytes()).hexdigest())
+                         "--expected-sha256", sha256(snapshot.read_bytes()).hexdigest(), *options)
 
     def test_offline_recovery_preserves_existing_denies_and_publisher(self):
         state = self.seed_legacy()
@@ -91,6 +91,51 @@ class ReceiverContinuityTest(unittest.TestCase):
         self.assertIn("fragment conflicts", recovered.stderr)
         self.assertEqual(state_path.read_bytes(), saved_state)
         self.assertEqual(fragment_path.read_bytes(), conflicting_fragment)
+
+    def test_lost_state_requires_an_explicit_complete_recovery(self):
+        pin = b"synthetic publisher"
+        state_path = self.continuity / STATE
+        fragment_path = self.config / FRAGMENT
+        fragment_path.write_text(json.dumps(self.fragment([DENIED])))
+        surviving_fragment = fragment_path.read_bytes()
+        target = {"generation": 4, "withdrawn_subjects_without_records": 0,
+                  "pki": {"blocklist": [DENIED]}}
+
+        missing = self.recover(target, pin)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("independent Nebula withdrawal state is missing", missing.stderr)
+
+        for rejected_target, reason in (
+            ({**target, "withdrawn_subjects_without_records": 1}, "complete approved withdrawal snapshot"),
+            ({**target, "pki": {"blocklist": []}}, "fragment conflicts"),
+        ):
+            rejected = self.recover(rejected_target, pin, "--state-lost")
+            self.assertEqual(rejected.returncode, 1)
+            self.assertIn(reason, rejected.stderr)
+            self.assertFalse(state_path.exists())
+            self.assertEqual(fragment_path.read_bytes(), surviving_fragment)
+
+        staged = self.recover(target, pin, "--state-lost")
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        self.assertTrue(json.loads(staged.stdout)["reload_pending"])
+        self.assertIsNone(json.loads(staged.stdout)["last_acknowledged_generation"])
+        saved_state = state_path.read_bytes()
+        duplicate = self.recover(target, pin, "--state-lost")
+        self.assertEqual(duplicate.returncode, 1)
+        self.assertIn("state already exists", duplicate.stderr)
+        self.assertEqual(state_path.read_bytes(), saved_state)
+        self.assertEqual(fragment_path.read_bytes(), surviving_fragment)
+        self.assertEqual(self.call("prepare-start").returncode, 0)
+
+    def test_lost_state_recovery_cannot_replace_a_broken_symlink(self):
+        target = {"generation": 4, "pki": {"blocklist": []},
+                  "withdrawn_subjects_without_records": 0}
+        state_path = self.continuity / STATE
+        state_path.symlink_to("missing-backup")
+        result = self.recover(target, b"synthetic publisher", "--state-lost")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("state already exists", result.stderr)
+        self.assertEqual(state_path.readlink(), Path("missing-backup"))
 
     def test_initialization_alone_refuses_start(self):
         self.assertEqual(self.call("init-continuity").returncode, 0)

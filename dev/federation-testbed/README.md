@@ -378,6 +378,12 @@ python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
   --prudent-meshd "$prudent_meshd" --publisher "$publisher_pin" --deployment "$deployment_id"
 ```
 
+If the independent state file is absent, provision its private directory if
+needed and add `--state-lost` to the same command. This option requires a
+complete signed publication and refuses to replace any existing state file.
+Preserve the surviving configuration fragment. Recovery checks that the
+approved publication includes every deny that still appears there.
+
 A successful command stages the target with reload pending and clears the
 restored acknowledgement. It leaves the configuration fragment for
 `prepare-start` to install before Nebula listens. Start through the configured
