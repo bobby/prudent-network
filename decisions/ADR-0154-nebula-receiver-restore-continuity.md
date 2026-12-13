@@ -1,0 +1,35 @@
+# ADR-0154 — Retain Nebula receiver state outside configuration backups
+
+**Status:** Accepted for implementation
+**Related:** #63, #71, #72, #78, ADR-0150 through ADR-0153. L11, L12, L23.
+
+The receiver stores its last target, publisher binding, and reload
+acknowledgement in an operator-provisioned directory outside its Nebula
+configuration. Keep that directory on storage with independent recovery
+custody. Initialize it explicitly, either on a receiver with no managed
+state or from a locally acknowledged generation whose managed fragment
+matches the target. Initialization refuses replacement of an existing
+retained state.
+
+When a signed update is applied, the receiver locks both directories and
+persists the accepted target to the independent directory before replacing
+the managed config and asking Nebula to reload. The same state records the
+acknowledgement after the live reload. A process failure between writes
+keeps the stronger target available. Offline startup opens the retained
+state and reinstalls its complete deny list into an absent or older
+managed fragment before Nebula listens. Missing retained state and a
+managed fragment with additional, unexplained fingerprints stop startup.
+Operator deny entries remain in the operator config files.
+
+Status reports the last live acknowledgement and indicates pending work
+when the current fragment differs from the retained target. Startup
+preparation leaves live acknowledgement to the running Nebula instance and
+the receiver sync operation.
+
+The restore guarantee covers an older receiver configuration restored
+while the independent state remains current. Joint storage loss or
+rollback requires an independently authenticated copy of the latest
+receiver state. The Linux systemd example provides the startup and timer
+hooks. Field operators still verify that their mounts and backups have
+the required independence and that their chosen receiver platform runs
+the equivalent startup check.

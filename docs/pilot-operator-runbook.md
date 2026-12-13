@@ -60,7 +60,8 @@ verification on the receiving device before recording a conversation as verified
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and
-service accounts. The publisher HTTPS endpoint serves the signed artifact
+service accounts. Initialize the independent receiver state and install the
+Nebula startup drop-in before starting the receiver. The publisher HTTPS endpoint serves the signed artifact
 to authorized receivers. The receiver uses the same Nebula directory and
 account as its running daemon.
 [Publisher and receiver setup](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
@@ -78,7 +79,7 @@ sudo systemctl show prudent-nebula-withdrawals-publish.service -p Result -p Exec
 sudo systemctl start prudent-nebula-withdrawals-sync.service
 sudo systemctl show prudent-nebula-withdrawals-sync.service -p Result -p ExecMainStatus
 sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
-  --config-dir /etc/nebula status
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals status
 ```
 
 Record one timed result per expected receiver. Exercise both a fresh connection
@@ -128,8 +129,11 @@ and status authority changes in the field acceptance record.
 
 Stop the issuing workflow and publication timer while evaluating a candidate
 restore. Preserve the existing signed publication, each receiver's deny
-state, and all current device and relay identity files. Compare the restored
-inventory with the independently held reference and reconcile later issuances
+state, and all current device and relay identity files. Keep the independent
+receiver state outside the receiver configuration restore. Before bringing
+Nebula up, its startup check must rebuild the managed fragment from that
+current state. Record the retained generation and retest a withdrawn
+device's fresh access. Compare the restored inventory with the independently held reference and reconcile later issuances
 and withdrawals before returning it to service.
 [Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)
 

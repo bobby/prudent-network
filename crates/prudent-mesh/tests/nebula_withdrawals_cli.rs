@@ -130,6 +130,10 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(receiver["acknowledged_generation"], 3);
         assert_eq!(receiver["new_access_after_restart"], "denied");
         assert_eq!(receiver["retained_control"], "allowed");
+        assert_eq!(
+            receiver["older_receiver_config_restore"],
+            "denies_preserved"
+        );
         assert!(
             receiver["decision_to_established_denial_ms"]
                 .as_u64()
