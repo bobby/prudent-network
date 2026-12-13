@@ -12,12 +12,20 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 EVIDENCE = re.compile(r"ev-[0-9]{4,6}")
 
 
-def read_json(path, *, max_bytes=MAX_BYTES):
+def read_bounded(path, *, max_bytes=MAX_BYTES):
     try:
         with path.open("rb") as stream:
             raw = stream.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise InputError("file exceeds the byte limit")
+    except (OSError, ValueError) as error:
+        raise InputError("unable to read bounded input") from error
+    if len(raw) > max_bytes:
+        raise InputError("file exceeds the byte limit")
+    return raw
+
+
+def read_json(path, *, max_bytes=MAX_BYTES):
+    try:
+        raw = read_bounded(path, max_bytes=max_bytes)
         return raw, json.loads(
             raw, object_pairs_hook=unique_object, parse_constant=invalid_constant
         )
