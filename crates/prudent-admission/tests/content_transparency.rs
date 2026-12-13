@@ -393,6 +393,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         None,
         now,
     );
+    let offer = offer.expect("witnessed offer");
     let token = issuer
         .handle_token_request(
             &oid4vci::TokenRequest {
