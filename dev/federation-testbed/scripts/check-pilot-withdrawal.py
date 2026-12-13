@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -11,8 +12,10 @@ import subprocess
 import sys
 
 from nebula_withdrawal_io import fields, inventory_digest, load, verified_snapshot
+from nebula_withdrawal_io import fingerprints as validated_fingerprints
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
+    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, read_json,
+    text_pattern, version_one,
 )
 
 LIVE = ("ordinary", "delayed-apply", "failed-apply")
@@ -37,7 +40,8 @@ RECEIPT_FIELDS = {
 
 def expected_checks(plan):
     object_fields(plan, {"version", "receivers", "credentials", "limits", "deployment",
-                         "publisher_deployment_sha256", "receipt_collections"}, "withdrawal plan")
+                         "publisher_deployment_sha256", "receipt_collections", "issuance_baseline"},
+                  "withdrawal plan")
     if (not all(text_pattern(plan[key], SHA256) for key in ("deployment", "publisher_deployment_sha256"))
             or plan["deployment"] == "00" * 32):
         raise InputError("invalid approved deployment or publisher binding")
@@ -96,7 +100,35 @@ def expected_checks(plan):
     return checks, fingerprints, receipt_roster
 
 
-def verify_publication(args, plan, results):
+def verify_issuance_roster(path, plan, planned_fingerprints):
+    baseline = plan["issuance_baseline"]
+    object_fields(baseline, {"roster_sha256", "subject", "earliest_baseline_ms"}, "issuance baseline")
+    cutoff = baseline["earliest_baseline_ms"]
+    if (not all(text_pattern(baseline[key], SHA256) for key in ("roster_sha256", "subject"))
+            or not duration(cutoff, minimum=1) or cutoff >= 2**63):
+        raise InputError("invalid approved issuance baseline")
+    raw, roster = read_json(path, max_bytes=MAX_RECEIPT_BYTES)
+    if hashlib.sha256(raw).hexdigest() != baseline["roster_sha256"]:
+        raise InputError("credential roster differs from the approved digest")
+    object_fields(roster, {"version", "deployment", "subject", "earliest_baseline_ms",
+                          "inventory_sha256", "generation", "fingerprints"}, "credential roster")
+    if (not version_one(roster["version"])
+            or roster["deployment"] != plan["deployment"] or roster["subject"] != baseline["subject"]
+            or type(roster["earliest_baseline_ms"]) is not int or roster["earliest_baseline_ms"] != cutoff
+            or not text_pattern(roster["inventory_sha256"], SHA256)
+            or not duration(roster["generation"]) or roster["generation"] >= 2**63):
+        raise InputError("credential roster differs from the approved issuance scope")
+    try:
+        values = bounded_list(roster["fingerprints"], MAX_CREDENTIALS, "roster credential")
+        fingerprints = validated_fingerprints(values)
+    except ValueError as error:
+        raise InputError("invalid credential roster fingerprints") from error
+    if set(fingerprints) != planned_fingerprints:
+        raise InputError("planned credentials differ from the approved issuance roster")
+    return roster["generation"]
+
+
+def verify_publication(args, plan, results, baseline_generation):
     digest = results["withdrawal_snapshot_sha256"]
     generation = results["withdrawal_generation"]
     if not text_pattern(digest, SHA256) or not duration(generation, minimum=1):
@@ -112,6 +144,8 @@ def verify_publication(args, plan, results):
         raise InputError("withdrawal publication differs from the approved publisher binding")
     if target["generation"] != generation:
         raise InputError("observations refer to a different withdrawal generation")
+    if generation <= baseline_generation:
+        raise InputError("withdrawal publication does not advance the approved issuance baseline")
     return target
 
 
@@ -199,7 +233,8 @@ def summarize(args):
         max_results_bytes=MAX_RESULTS_BYTES,
     )
     expected, fingerprints, receipt_roster = expected_checks(plan)
-    target = verify_publication(args, plan, results)
+    baseline_generation = verify_issuance_roster(args.issuance_roster, plan, fingerprints)
+    target = verify_publication(args, plan, results, baseline_generation)
     generation = target["generation"]
     missing_records = target["withdrawn_subjects_without_records"]
     publication = {
@@ -276,6 +311,7 @@ def main():
     parser.add_argument("--approved-plan-sha256", required=True)
     parser.add_argument("--approval-sha256", required=True)
     parser.add_argument("--results", type=Path, required=True)
+    parser.add_argument("--issuance-roster", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--publisher", type=Path, required=True)
     parser.add_argument("--prudent-meshd", type=Path, required=True)
