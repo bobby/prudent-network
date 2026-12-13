@@ -438,7 +438,6 @@ def check_scope(database, deployment):
 
 def recovery_state(database, deployment):
     database.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
-    database.execute("BEGIN")
     check_scope(database, deployment)
     if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
         raise InvalidInput("inventory integrity check failed")
@@ -467,7 +466,6 @@ def recovery_state(database, deployment):
             or not retired.issubset(issued_keys)
             or generation != len(issued) + len(withdrawn) + len(retired)):
         raise InvalidInput("inventory generation does not match issuance, withdrawal and retirement records")
-    database.commit()
     return generation, issued, withdrawn, retired, floor_ms
 
 
@@ -484,6 +482,7 @@ def backup_inventory(database, destination, deployment):
         try:
             with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
                 database.backup(copy, pages=256, progress=backup_progress)
+                copy.execute("BEGIN")
                 generation, _, _, _, _ = recovery_state(copy, deployment)
             os.fsync(file.fileno())
             try:
@@ -496,8 +495,11 @@ def backup_inventory(database, destination, deployment):
     print(json.dumps({"generation": generation}))
 
 
-def check_recovery(database, reference_path, deployment):
+def check_recovery(database, inventory_path, reference_path, deployment):
+    if inventory_path.resolve() == reference_path.resolve():
+        raise InvalidInput("use a separately retained reference inventory")
     with closing(private_inventory(reference_path, read_only=True)) as reference:
+        reference.execute("BEGIN")
         reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference, deployment)
     generation, issued, withdrawn, retired, floor_ms = recovery_state(database, deployment)
     if generation < reference_generation:
@@ -510,7 +512,7 @@ def check_recovery(database, reference_path, deployment):
         raise InvalidInput("recovered inventory lost a recorded host key retirement")
     if floor_ms < reference_floor:
         raise InvalidInput("recovered inventory signer time floor regressed")
-    print(json.dumps({"generation": generation, "reference_generation": reference_generation}))
+    return {"generation": generation, "reference_generation": reference_generation}
 
 
 def main():
@@ -537,7 +539,8 @@ def main():
     withdraw.add_argument("--marker", type=Path, required=True)
     spool = operations.add_parser("withdraw-spool")
     spool.add_argument("--directory", type=Path, required=True)
-    operations.add_parser("snapshot")
+    snapshot_operation = operations.add_parser("snapshot")
+    snapshot_operation.add_argument("--reference", type=Path, help="verify recovery history in the snapshot transaction")
     operations.add_parser("reconciliation-roster")
     backup = operations.add_parser("backup")
     backup.add_argument("--out", type=Path, required=True)
@@ -559,14 +562,13 @@ def main():
         if args.operation == "backup":
             backup_inventory(database, args.out, deployment)
             return
-        if args.operation == "check-recovery":
-            if args.inventory.resolve() == args.reference.resolve():
-                raise InvalidInput("use a separately retained reference inventory")
-            check_recovery(database, args.reference, deployment)
-            return
-        if args.operation in {"snapshot", "reconciliation-roster"}:
+        if args.operation in {"check-recovery", "snapshot", "reconciliation-roster"}:
             database.execute("BEGIN")
-            if args.operation == "snapshot":
+            if args.operation == "check-recovery":
+                result = check_recovery(database, args.inventory, args.reference, deployment)
+            elif args.operation == "snapshot":
+                if args.reference is not None:
+                    check_recovery(database, args.inventory, args.reference, deployment)
                 result = snapshot(database)
             else:
                 result = reconciliation_roster(database)
