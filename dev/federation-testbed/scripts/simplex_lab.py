@@ -141,13 +141,7 @@ def check_disconnected(nodes):
                     "lab node can route outside its isolated LAN")
 
 
-def relay(stack, node, binary, directory, protocol, host, port):
-    config_dir = directory / f"{protocol}-config"
-    prefix = protocol.upper()
-    env = os.environ | {
-        f"{prefix}_SERVER_CFG_PATH": str(config_dir),
-        f"{prefix}_SERVER_LOG_PATH": str(directory / f"{protocol}-state"),
-    }
+def prepare_relay(node, binary, directory, protocol, host, port, env):
     if protocol == "smp":
         options = ("--password", "synthetic-lab", "--disable-web", "--yes")
         settings_file = "smp-server.ini"
@@ -168,15 +162,26 @@ def relay(stack, node, binary, directory, protocol, host, port):
         host_flag = "--ip"
     subprocess.run(namespace(node, binary, "init", host_flag, host, *options, *RTS),
                    env=env, capture_output=True, timeout=25, check=True)
-    fingerprint = (config_dir / "fingerprint").read_text().strip()
-    require(re.fullmatch(r"[a-zA-Z0-9_-]{43}=", fingerprint), f"invalid {protocol} fingerprint")
-    auth = ":synthetic-lab" if protocol == "smp" else ""
-    settings = config_dir / settings_file
+    settings = directory / f"{protocol}-config" / settings_file
     text = settings.read_text()
     changed, count = re.subn(rf"(?m)^port = {default_ports}$", f"port = {port}", text)
     require(count == 1, f"unexpected {protocol} default port")
     settings.write_text(changed)
-    log = stack.enter_context((directory / f"{protocol}.log").open("wb"))
+
+
+def relay(stack, node, binary, directory, protocol, host, port, *, restart=False):
+    config_dir = directory / f"{protocol}-config"
+    prefix = protocol.upper()
+    env = os.environ | {
+        f"{prefix}_SERVER_CFG_PATH": str(config_dir),
+        f"{prefix}_SERVER_LOG_PATH": str(directory / f"{protocol}-state"),
+    }
+    if not restart:
+        prepare_relay(node, binary, directory, protocol, host, port, env)
+    fingerprint = (config_dir / "fingerprint").read_text().strip()
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{43}=", fingerprint), f"invalid {protocol} fingerprint")
+    auth = ":synthetic-lab" if protocol == "smp" else ""
+    log = stack.enter_context((directory / f"{protocol}.log").open("ab"))
     process = start(stack, *namespace(node, binary, "start", *RTS), env=env,
                     stdout=log, stderr=log)
     eventually(lambda: process.poll() is None and f":{port} " in

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from lab_network import network_node, run
+from lab_network import namespace, network_node, run
 
 from simplex_lab import (
     check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
@@ -17,7 +17,7 @@ from simplex_lab import (
 )
 
 
-def conduct(directory, assets, group_check):
+def conduct(directory, assets, group_check, restart_check):
     chat, smp_binary, xftp_binary = assets
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
@@ -28,10 +28,12 @@ def conduct(directory, assets, group_check):
             carol_node = network_node(stack, 4)
             nodes.append(carol_node)
         check_disconnected(nodes)
-        smp = relay(stack, relay_node, smp_binary, directory, "smp", "192.0.2.1", 5223)
-        xftp = relay(stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
+        relay_stack = stack.enter_context(ExitStack())
+        bob_stack = stack.enter_context(ExitStack())
+        smp = relay(relay_stack, relay_node, smp_binary, directory, "smp", "192.0.2.1", 5223)
+        xftp = relay(relay_stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
         alice = open_chat(stack, alice_node, directory, chat, "Alice", smp, xftp)
-        bob = open_chat(stack, bob_node, directory, chat, "Bob", smp, xftp)
+        bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
         if group_check:
             carol = open_chat(stack, carol_node, directory, chat, "Carol", smp, xftp)
             carol.ready()
@@ -64,6 +66,36 @@ def conduct(directory, assets, group_check):
         }
         if group is not None:
             report["group"] = group
+        if restart_check:
+            prior_code = alice.command("/code Bob")["connectionCode"]
+            bob_stack.close()
+            relay_stack.close()
+            listeners = run(*namespace(relay_node, "ss", "-H", "-lnt"))
+            require(not any(f":{port} " in listeners for port in (5223, 5443)),
+                    "a relay was still listening after shutdown")
+            check_disconnected(nodes)
+            resumed_smp = relay(relay_stack, relay_node, smp_binary, directory,
+                                "smp", "192.0.2.1", 5223, restart=True)
+            resumed_xftp = relay(relay_stack, relay_node, xftp_binary, directory,
+                                 "xftp", "192.0.2.1", 5443, restart=True)
+            require((smp, xftp) == (resumed_smp, resumed_xftp), "relay identities changed on restart")
+            restarted_bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
+            restarted_bob.ready()
+            require(alice.command("/code Bob")["connectionCode"] == prior_code
+                    and restarted_bob.command("/code Alice")["connectionCode"] == prior_code,
+                    "the existing contact changed on restart")
+            exchange(alice, restarted_bob, "Bob", "synthetic-text-after-restart-alpha")
+            exchange(restarted_bob, alice, "Alice", "synthetic-text-after-restart-beta")
+            for name in ("synthetic-transfer.bin", "received-transfer.bin"):
+                (directory / name).unlink()
+            resumed_bytes, _ = verify_transfer(directory, alice, restarted_bob, "Bob")
+            check_disconnected(nodes)
+            report["restart_recovery"] = {
+                "existing_contact_code_preserved": True,
+                "relay_identities_preserved": True,
+                "direct_messages_received": 2,
+                "xftp_bytes_verified": resumed_bytes,
+            }
         return report
 
 
@@ -71,6 +103,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--group-check", action="store_true")
+    parser.add_argument("--restart-check", action="store_true")
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_netns_fd is None:
@@ -82,6 +115,8 @@ def main():
                              "--parent-netns-fd", str(parent))
         if args.group_check:
             command += ("--group-check",)
+        if args.restart_check:
+            command += ("--restart-check",)
         os.execvp("unshare", command)
     parent = os.readlink(f"/proc/self/fd/{args.parent_netns_fd}")
     require(parent.startswith("net:[") and parent != os.readlink("/proc/self/ns/net"),
@@ -89,7 +124,7 @@ def main():
     os.close(args.parent_netns_fd)
     assets = checked_assets(args.bin_dir)
     with tempfile.TemporaryDirectory(prefix="prudent-simplex-local-") as temporary:
-        print(json.dumps(conduct(Path(temporary), assets, args.group_check), sort_keys=True))
+        print(json.dumps(conduct(Path(temporary), assets, args.group_check, args.restart_check), sort_keys=True))
 
 
 if __name__ == "__main__":
