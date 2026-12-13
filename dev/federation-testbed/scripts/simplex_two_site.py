@@ -9,6 +9,7 @@ from simplex_lab import (
     check_disconnected, connect_contacts, exchange, has_message, open_chat, receive_transfer,
     offer_transfer, relay, require, transfer_file_id, verify_relay_storage, verify_transfer,
 )
+from simplex_link import impaired_link, link_counters, observe_impaired_link
 
 ISOLATION_OBSERVATION_SECONDS = 8
 RECOVERY_SECONDS = 90
@@ -105,6 +106,32 @@ def verify_attachment_integrity(directory, relay_directory, sender, receiver, pe
     return files
 
 
+def verify_impaired_delivery(directory, first_relay, second_relay, alice, carol):
+    with impaired_link():
+        controls = {
+            "a_to_b": observe_impaired_link(first_relay, second_relay, "192.0.2.24"),
+            "b_to_a": observe_impaired_link(second_relay, first_relay, "192.0.2.21"),
+        }
+        before = link_counters()
+        require(all(drops > 0 for _, drops in before), "the impairment queues did not record packet drops")
+        transfers = {}
+        for direction, sender, receiver, peer in (
+            ("a_to_b", alice, carol, "Carol"), ("b_to_a", carol, alice, "Alice"),
+        ):
+            exchange(sender, receiver, peer, f"synthetic-impaired-link-{direction}")
+            path = directory / direction
+            path.mkdir(parents=True)
+            transfers[direction], _ = verify_transfer(path, sender, receiver, peer)
+        after = link_counters()
+        require(all(finished > started for (started, _), (finished, _) in zip(before, after, strict=True)),
+                "the app exchange did not exercise both impairment queues")
+    return {
+        "link_controls": controls,
+        "text_delivered_both_directions": True,
+        "xftp_bytes_verified": transfers,
+    }
+
+
 def verify_two_site_partition(directory, assets):
     for bridge in ("site-a", "site-b"):
         run("ip", "link", "add", bridge, "type", "bridge")
@@ -141,6 +168,9 @@ def verify_two_site_partition(directory, assets):
         integrity_files = verify_attachment_integrity(
             directory / "attachment-integrity", first_site, alice, carol, "Carol",
         )
+
+        degraded = verify_impaired_delivery(directory / "impaired-delivery", first_nodes[0], second_nodes[0],
+                                            alice, carol)
 
         run("ip", "link", "set", "site-link-a", "down")
         pending = {}
@@ -184,6 +214,7 @@ def verify_two_site_partition(directory, assets):
                 "cross-site correspondent code changed after heal")
         check_disconnected(first_nodes + second_nodes)
         return {
+            "impaired_link": degraded,
             "local_text_both_directions_during_cut": True,
             "xftp_bytes_verified_during_cut": {"site_a": bytes_a, "site_b": bytes_b},
             "cross_site_delivery_during_cut": "not_observed",
