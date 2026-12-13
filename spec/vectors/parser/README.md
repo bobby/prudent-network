@@ -11,7 +11,9 @@ apply to any actual artifact.
 | `negative/map-entries-16385.cbor` | Reject advertised map count before attempting allocation or consuming its missing children |
 
 `dev/check-cbor-resource-vectors.py` independently verifies the exact bytes using
-only Python's standard library. Core integration tests load these locked files;
-the independent Go implementation must enforce the same profile before v1 freeze.
+only Python's standard library. Rust's production decoder and the independent
+[Go test witness](../../../crates/reference-impl-go/cose/parser_resources_test.go)
+load these files and check the expected structural result in Conformance CI.
+Go's fixed-shape codecs separately enforce their artifact and field limits.
 Additional item-count, tag/map-depth, truncation, overflow, protected-header, and
 arbitrary-input checks live in `prudent-core/tests/cbor_resource_limits.rs`.

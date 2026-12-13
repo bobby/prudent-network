@@ -12,7 +12,8 @@ const (
 	nebulaPurpose         = "nebula-withdrawals"
 	MaxNebulaFingerprints = 65536
 	maxNebulaPayload      = MaxNebulaFingerprints*32 + 128
-	maxNebulaEnvelope     = maxNebulaPayload + 4096
+	// MaxNebulaWithdrawalBytes bounds the complete signed envelope.
+	MaxNebulaWithdrawalBytes = maxNebulaPayload + 4096
 )
 
 var errNebulaWithdrawals = errors.New("invalid Nebula withdrawal snapshot")
@@ -129,7 +130,7 @@ func SignNebulaWithdrawals(snapshot NebulaWithdrawals, ed ed25519.PrivateKey, ml
 
 // VerifyNebulaWithdrawals requires both configured publisher keys and the deployment pin.
 func VerifyNebulaWithdrawals(wire []byte, deployment [32]byte, ed, ml []byte) (NebulaWithdrawals, error) {
-	envelope, err := Decode(wire, Hybrid44, maxNebulaEnvelope)
+	envelope, err := Decode(wire, Hybrid44, MaxNebulaWithdrawalBytes)
 	if err != nil {
 		return NebulaWithdrawals{}, err
 	}

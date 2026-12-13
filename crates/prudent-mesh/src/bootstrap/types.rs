@@ -30,6 +30,9 @@ pub const MAX_ADDRESSES_PER_PEER: usize = 8;
 /// Maximum length of the operator comment field.
 pub const MAX_COMMENT_LEN: usize = 256;
 
+/// Maximum length of a numeric socket address in the bootstrap list.
+pub const MAX_BOOTSTRAP_ADDRESS_LEN: usize = 64;
+
 /// Maximum size of an encoded `BootstrapList` in bytes.
 pub const MAX_BOOTSTRAP_LIST_BYTES: usize = 64 * 1024;
 
@@ -167,6 +170,9 @@ impl BootstrapPeer {
             return Err(BootstrapError::TooManyAddresses(self.addresses.len()));
         }
         if let Some(ref c) = self.comment {
+            if c.is_empty() {
+                return Err(BootstrapError::Decode("comment must be nonempty".into()));
+            }
             if c.len() > MAX_COMMENT_LEN {
                 return Err(BootstrapError::CommentTooLong(c.len()));
             }

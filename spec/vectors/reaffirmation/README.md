@@ -9,6 +9,8 @@ exact inner hybrid `member-vc-001` envelope copied as `positive/member.cbor`.
 The digest excludes detachable transparency metadata. The Go standard crypto
 oracle independently verifies the member/challenge signatures, recomputes the credential digest and literal member signing input with the
 pinned Site key, and regenerates byte-identical proof and signature bytes.
+The reusable Go credential implementation reproduces the locked request,
+signed challenge and proof, and rejects the malformed flow messages.
 
 The ten negative files contain old/extra-field maps or invalid RAC lifetimes.
 Every signed negative has a valid Site signature under the correct COSE purpose;

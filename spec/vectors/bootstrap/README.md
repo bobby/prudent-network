@@ -42,6 +42,10 @@ What it does NOT lock: the admission-Verifier 8-step pipeline on the signer cred
 
 Future vectors that exercise the full Verifier path can be added alongside this one as `signed-bootstrap-list-002.cbor` etc.
 
-## Cross-language plan
+## Cross-language verification
 
-This vector is the byte-equality input for the future Go implementation's `SignedBootstrapList` decoder (`reference-impl-go/bootstrap`). Once Go lands, the bytes here must round-trip byte-identically through both implementations and the L25 signing input must produce the same digest on both sides.
+The Go credential suite decodes the typed inner list, reproduces the real
+Ed25519 and ML-DSA signatures from the fixture keys, and compares the full
+envelope byte for byte. The Go membership integration uses authenticated
+signer evidence and verifies the required scope, network GID, validity and
+both signature legs through the signed-bootstrap API.
