@@ -1,6 +1,6 @@
 # Independent review of the trusted-community pilot
 
-The review supports the deployment decision in issue #77. The proposed first
+The review supports the deployment decision in issue #77. The selected first
 path uses Prudent Admission with Nebula for network access and SimpleX for
 conversation privacy. The native Prudent Mesh comparison remains a separate
 candidate. The review mandate follows the approved scope in #60, including
@@ -38,7 +38,7 @@ against the earlier review and retested where it changes the result.
 | Time, partitions and restore | Examine the source of trusted time, wall-clock uncertainty, persisted observation floors, stale authorization windows, and behavior after restoring old files or losing an authoritative source. Verify how bounded connectivity loss and status decisions interact with ongoing sessions. Review emergency issuance and round closure if the pilot enables them. | [Authorization time](authorization-time.md), [status history](status-history.md), [outage policy](../decisions/ADR-0141-bounded-outage-policy.md), [lab outage cases](../dev/federation-testbed/README.md) |
 | Actual application access | Observe sender and recipient outcomes on the upstream binaries. Confirm renewal overlap, existing access and fresh denial after restart, and continued access for unaffected participants. Exercise group authorization while the removed device retains normal connectivity, and check pending messages when access returns. | [Nebula and native application probes](../dev/federation-testbed/README.md), [evidence in #78](https://github.com/bobby/prudent-network/issues/78) |
 | Endpoint and administrator privacy | Review content access and metadata visible to issuers, federation administrators, routers, relays, application peers, operators and backups. Check whether operators can infer group or peer relationships from state or routine logs, and whether participant-directed verification or recovery exposes contact keys. Verify device/key recovery and application group sender authentication. | [Threat model](../THREAT_MODEL.md), [privacy requirements in #61](https://github.com/bobby/prudent-network/issues/61), [pilot procedure](../decisions/ADR-0085-trusted-community-pilot-scope.md) |
-| Release and operating controls | Review the origin of binaries and configuration, key rotation, update and rollback behavior, operator privileges, retention and report redaction. Retest the exact approved operations with a second operator and representative devices. | [CI checks](../.github/workflows/README.md), [dependency policy](../security/README.md), [physical pilot #78](https://github.com/bobby/prudent-network/issues/78) |
+| Release and operating controls | Review the origin of binaries and configuration, key rotation, update and rollback behavior, operator privileges, retention and report redaction. Retest the exact approved operations with a second operator and representative devices. | [CI checks](../.github/workflows/README.md), [dependency policy](../security/README.md), [operator runbook](pilot-operator-runbook.md), [physical pilot #78](https://github.com/bobby/prudent-network/issues/78) |
 
 For each retained provider and construction, record the expected property,
 the observer or adversary, the trusted inputs, and what signals a failure.
