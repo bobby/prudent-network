@@ -11,7 +11,7 @@ below apply to this checkout. Pending integration work is tracked in the
 | Surface | Available evidence | Required before relying on it in the pilot |
 | --- | --- | --- |
 | Credential encoding and cryptography | Rust implements bounded dCBOR, standard COSE signing with a Prudent application profile, and shared identity and addressing primitives. The Rust conformance suite checks locked artifacts and independent primitive oracles. | Complete independent semantics and byte equality for every retained wire type before v1 freeze. See [Go coverage](../crates/reference-impl-go/README.md) and [#74](https://github.com/bobby/prudent-network/issues/74). |
-| Independent conformance | The merged Go peer independently exercises bounded COSE, the primary signed credential corpus, admission carriers, Site root transition proofs, retained status and authenticated C2SP checkpoints. These are component-level witnesses. | Prove every retained protocol contract with reciprocal positive/negative vectors and independent standards checks before v1 freeze. See the [Go coverage inventory](../crates/reference-impl-go/README.md), [Conformance workflow](../.github/workflows/conformance.yml), and [#74](https://github.com/bobby/prudent-network/issues/74). |
+| Independent conformance | The Go peer in current main exercises bounded COSE, signed credentials, member and federation decisions, content receipts, Site root transition proofs, retained status, logged status mutations and authenticated C2SP checkpoints. The live TLS witness exercises both Rust and Go peers against the pinned mutual authentication profile. [Membership](https://github.com/bobby/prudent-network/pull/220) · [Logged status changes](https://github.com/bobby/prudent-network/pull/250) | Prove every retained protocol contract with reciprocal positive/negative vectors and independent standards checks before v1 freeze. See the [Go coverage inventory](../crates/reference-impl-go/README.md), [Conformance workflow](../.github/workflows/conformance.yml), and [#74](https://github.com/bobby/prudent-network/issues/74). |
 | Admission, enrollment and federation | Rust exercises the verifier, issuance, local disaster issuance and federation with prepared credentials, trusted sources and controlled time. Cross-Site links carry their own scope, status and receipt checks. Multi-hop trust requires explicit Group authorization. | Deployment evidence for enrollment and recovery, issuer governance, source completeness, root/key rotation, prolonged partition and reconciliation. See [#62](https://github.com/bobby/prudent-network/issues/62), [#63](https://github.com/bobby/prudent-network/issues/63) and [#80](https://github.com/bobby/prudent-network/issues/80). |
 | Native mesh daemon and admission | The daemon can authenticate independently provisioned trust inputs, admit peers over real QUIC, persist status and checkpoint observations, and evict sessions on confirmed revocation or expiry. Configured HTTPS status and scheduled authenticated checkpoint refresh supplement file-backed provisioning. IPv6 packet tests cover memory TUNs and real Linux kernel TUNs. Synthetic SimpleX drills exercise direct mesh members and clients behind gateways. [Status source](../decisions/ADR-0118-daemon-https-status-source.md) · [Checkpoint refresh](../decisions/ADR-0125-scheduled-checkpoint-refresh.md) | Measure effective denial and recovery on the selected topology. Review host time and restore assumptions, publisher and log operations, and stable-root partition heal if the native mesh is retained. See [#14](https://github.com/bobby/prudent-network/issues/14), [#7](https://github.com/bobby/prudent-network/issues/7) and [#78](https://github.com/bobby/prudent-network/issues/78). |
 | Adjacent-link authentication and privacy | Native QUIC requires mutual ML-DSA-44 live proofs, hybrid identity delegation and the hybrid X25519MLKEM768 key agreement. Relay processes can read forwarded IPv6 payloads. Admission and relay eligibility are separate from conversation participation. | Independent authentication review, per-consumer algorithm profiles and application end-to-end protection. See [#65](https://github.com/bobby/prudent-network/issues/65), [#77](https://github.com/bobby/prudent-network/issues/77), [#79](https://github.com/bobby/prudent-network/issues/79) and [#64](https://github.com/bobby/prudent-network/issues/64). |
@@ -22,14 +22,34 @@ below apply to this checkout. Pending integration work is tracked in the
 
 The selected messaging stack is Prudent Admission with self-managed Nebula and
 self-hosted SimpleX. Plain LAN is the control and native Mesh is a lab
-comparison. Review branches add lab observations for group separation,
-same-name sender attribution and queued file withdrawal. Physical devices
-and independent operator observations remain the field checks.
+comparison. The lab observations cover group separation, same-name sender
+attribution and queued file withdrawal. Physical devices and independent
+operator observations remain the field checks.
 [Approved scope](../decisions/ADR-0085-trusted-community-pilot-scope.md)
 · [SimpleX and Nebula lab](../dev/federation-testbed/README.md)
 · [Group separation #226](https://github.com/bobby/prudent-network/pull/226)
 · [Sender attribution #227](https://github.com/bobby/prudent-network/pull/227)
 · [Queued files #229](https://github.com/bobby/prudent-network/pull/229)
+
+## Mobile enrollment candidate
+
+- The approved Site enrollment service supports an in-person witness and
+  logged device credential. The stock Linux Nebula drill issued the
+  certificate for the separately authorized host key, observed permitted
+  traffic, and verified withdrawal on the receiving side. These tests use
+  synthetic members and pinned upstream Nebula binaries.
+  [Site issuer](https://github.com/bobby/prudent-network/pull/281) · [Nebula enrollment drill](https://github.com/bobby/prudent-network/pull/283)
+- The hosted iPhoneOS build produced the ARM64 executable. The iOS simulator
+  verified first creation, duplicate rejection, both signing operations,
+  continuity after a process restart, and rejection of damaged Keychain
+  state. Device signing and stock Mobile Nebula certificate installation
+  still require the field exercise.
+  [iPhoneOS build](https://github.com/bobby/prudent-network/actions/runs/49085158424/job/150988795323) · [Simulator run](https://github.com/bobby/prudent-network/actions/runs/49085153031)
+- Android hosted builds verified both signed test APKs. The x86-64 APK
+  passed the three storage and signing phases on an offline Android 9 VM.
+  ARM64 execution, enrollment with stock Mobile Nebula, and effective
+  withdrawal on phones remain field work.
+  [Android evidence](https://github.com/bobby/prudent-network/pull/287) · [Mobile acceptance](https://github.com/bobby/prudent-network/issues/263)
 
 ## Reproduce the software evidence
 
