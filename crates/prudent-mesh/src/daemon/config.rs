@@ -122,6 +122,67 @@ impl StatusHistoryConfig {
         Ok(())
     }
 }
+/// Local Site root lineage with an independently retained continuity floor.
+#[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRootLineageConfig {
+    #[serde(deserialize_with = "de_capped_path_req")]
+    pub(super) path: PathBuf,
+    #[serde(deserialize_with = "de_root_lineage_hex")]
+    pub(super) scope: [u8; 32],
+    pub(super) genesis_epoch: u64,
+    #[serde(deserialize_with = "de_root_lineage_hex")]
+    pub(super) genesis_event: [u8; 32],
+    pub(super) recovery_threshold: usize,
+    #[serde(deserialize_with = "de_root_recovery_paths")]
+    pub(super) recovery_key_paths: Vec<PathBuf>,
+    pub(super) active_epoch: u64,
+    #[serde(deserialize_with = "de_root_lineage_hex")]
+    pub(super) active_event: [u8; 32],
+    pub(super) time_floor_ms: u64,
+}
+
+impl SiteRootLineageConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !self.path.is_absolute()
+            || self
+                .recovery_key_paths
+                .iter()
+                .any(|path| !path.is_absolute())
+            || self.recovery_threshold == 0
+            || self.recovery_threshold > self.recovery_key_paths.len()
+            || self.genesis_epoch == 0
+            || self.active_epoch < self.genesis_epoch
+            || (self.active_epoch == self.genesis_epoch
+                && (self.active_event != self.genesis_event || self.time_floor_ms != 0))
+        {
+            return Err(ConfigError::SiteRootLineage);
+        }
+        Ok(())
+    }
+}
+
+fn de_root_lineage_hex<'de, D: serde::Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
+    struct Hex;
+    impl serde::de::Visitor<'_> for Hex {
+        type Value = [u8; 32];
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("64 lowercase hexadecimal digits")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<[u8; 32], E> {
+            let mut bytes = [0; 32];
+            if value.len() != 64 || value.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err(E::invalid_value(serde::de::Unexpected::Str(value), &self));
+            }
+            hex::decode_to_slice(value, &mut bytes).map_err(E::custom)?;
+            Ok(bytes)
+        }
+    }
+    de.deserialize_str(Hex)
+}
+
 const MIN_CHECKPOINT_REFRESH_SECONDS: u64 = 60;
 const DEFAULT_CHECKPOINT_REFRESH_SECONDS: u64 = 3600;
 
@@ -266,6 +327,14 @@ fn de_status_history_id<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Strin
 /// Errors surfaced by [`load_config`] / [`validate_config`](super::validate_config).
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("configure site_root_lineage before managing the lineage store")]
+    MissingSiteRootLineage,
+
+    #[error("site_root_lineage requires an admission-trust build and a configured admission_snapshot_path")]
+    SiteRootLineageNeedsSnapshot,
+    #[error("site_root_lineage has an invalid path, recovery threshold or continuity floor")]
+    SiteRootLineage,
+
     #[error("seeded admission requires explicit status_history.path and status_history.id")]
     MissingStatusHistory,
     #[error("seeded admission requires a configured checkpoint_history table")]
@@ -358,6 +427,8 @@ struct DaemonConfigRaw {
     /// CBOR file: signed Site root pubkey envelope.
     #[serde(deserialize_with = "de_capped_path_req")]
     site_root_pubkey_path: PathBuf,
+    #[serde(default)]
+    site_root_lineage: Option<SiteRootLineageConfig>,
 
     /// Operator-provisioned bootstrap file. With a configured network pin
     /// it is a signed public directory.
@@ -453,6 +524,7 @@ pub struct DaemonConfig {
     pub listen: SocketAddr,
     pub keys_dir: PathBuf,
     pub site_root_pubkey_path: PathBuf,
+    pub site_root_lineage: Option<SiteRootLineageConfig>,
     pub bootstrap_list_path: PathBuf,
     pub bootstrap_network_gid: Option<prudent_core::address::NetworkGid>,
     pub member_vc_paths: Vec<PathBuf>,
@@ -532,6 +604,12 @@ impl DaemonConfigRaw {
         {
             return Err(ConfigError::HttpsStatusNeedsAdmissionSnapshot);
         }
+        if let Some(lineage) = &self.site_root_lineage {
+            if !cfg!(feature = "admission-trust") || self.admission_snapshot_path.is_none() {
+                return Err(ConfigError::SiteRootLineageNeedsSnapshot);
+            }
+            lineage.validate()?;
+        }
         let listen_str = self
             .listen
             .unwrap_or_else(|| format!("[::]:{DEFAULT_LISTEN_PORT}"));
@@ -555,6 +633,7 @@ impl DaemonConfigRaw {
             listen,
             keys_dir,
             site_root_pubkey_path: self.site_root_pubkey_path,
+            site_root_lineage: self.site_root_lineage,
             bootstrap_list_path: self.bootstrap_list_path,
             bootstrap_network_gid: self.bootstrap_network_gid,
             member_vc_paths: self.member_vc_paths,
@@ -765,18 +844,27 @@ fn de_credential_recipients<'de, D: serde::Deserializer<'de>>(
 fn de_status_issuer_key_paths<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> Result<Vec<PathBuf>, D::Error> {
+    de_bounded_paths::<D, MAX_STATUS_ISSUER_KEY_PATHS>(de)
+}
+
+fn de_root_recovery_paths<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<PathBuf>, D::Error> {
+    de_bounded_paths::<D, { prudent_core::credentials::MAX_RECOVERY_APPROVERS }>(de)
+}
+
+fn de_bounded_paths<'de, D: serde::Deserializer<'de>, const MAX: usize>(
+    de: D,
+) -> Result<Vec<PathBuf>, D::Error> {
     #[derive(Deserialize)]
     struct BoundedPath(#[serde(deserialize_with = "de_capped_path_req")] PathBuf);
 
-    struct Paths;
-    impl<'de> serde::de::Visitor<'de> for Paths {
+    struct Paths<const MAX: usize>;
+    impl<'de, const MAX: usize> serde::de::Visitor<'de> for Paths<MAX> {
         type Value = Vec<PathBuf>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "at most {MAX_STATUS_ISSUER_KEY_PATHS} status issuer paths"
-            )
+            write!(f, "at most {MAX} paths")
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -784,20 +872,20 @@ fn de_status_issuer_key_paths<'de, D: serde::Deserializer<'de>>(
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut paths = Vec::new();
-            while paths.len() < MAX_STATUS_ISSUER_KEY_PATHS {
+            while paths.len() < MAX {
                 match seq.next_element::<BoundedPath>()? {
                     Some(BoundedPath(path)) => paths.push(path),
                     None => return Ok(paths),
                 }
             }
             if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(serde::de::Error::custom("too many status issuer paths"));
+                return Err(serde::de::Error::invalid_length(MAX + 1, &self));
             }
             Ok(paths)
         }
     }
 
-    de.deserialize_seq(Paths)
+    de.deserialize_seq(Paths::<MAX>)
 }
 
 fn de_capped_path_vec<'de, D>(de: D) -> Result<Vec<PathBuf>, D::Error>
@@ -970,6 +1058,35 @@ mod tests {
                 Err(ConfigError::Toml(_))
             ));
         }
+    }
+
+    #[test]
+    fn root_lineage_config_bounds_recovery_keys_and_rejects_an_unseeded_daemon() {
+        let table = |paths: &str, event: &str| {
+            format!(
+            "path='/var/lib/lineage.sqlite'\nscope='{event}'\ngenesis_epoch=1\n             genesis_event='{event}'\nrecovery_threshold=1\nrecovery_key_paths=[{paths}]\n             active_epoch=1\nactive_event='{event}'\ntime_floor_ms=0"
+        )
+        };
+        let event = "ab".repeat(32);
+        let key = "'/etc/prudent/officer.cbor'";
+        let lineage: SiteRootLineageConfig = toml::from_str(&table(key, &event)).unwrap();
+        assert!(lineage.validate().is_ok());
+        let relative: SiteRootLineageConfig =
+            toml::from_str(&table("'officer.cbor'", &event)).unwrap();
+        assert!(matches!(
+            relative.validate(),
+            Err(ConfigError::SiteRootLineage)
+        ));
+        let input = format!("{MINIMAL}\n[site_root_lineage]\n{}", table(key, &event));
+        assert!(matches!(
+            parse_config_str(&input),
+            Err(ConfigError::SiteRootLineageNeedsSnapshot)
+        ));
+        let too_many = vec![key; prudent_core::credentials::MAX_RECOVERY_APPROVERS + 1].join(",");
+        assert!(toml::from_str::<SiteRootLineageConfig>(&table(&too_many, &event)).is_err());
+        assert!(
+            toml::from_str::<SiteRootLineageConfig>(&table(key, &event.to_uppercase())).is_err()
+        );
     }
 
     #[test]

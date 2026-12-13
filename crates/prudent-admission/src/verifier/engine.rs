@@ -27,12 +27,9 @@ use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
 use super::known_status::KnownStatusReferences;
-use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 #[cfg(feature = "durable-status")]
-use super::{
-    root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor},
-    status::{RawStatusBucketProvider, SignedStatusProvider},
-};
+use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
+use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
@@ -412,10 +409,10 @@ impl Verifier {
     /// The signed status source must pin the same active Site key. Rebuild this
     /// verifier with the updated floor and status source after a cutover.
     #[cfg(feature = "durable-status")]
-    pub fn from_site_root_lineage<R: RawStatusBucketProvider + 'static>(
+    pub fn from_site_root_lineage(
         lineage: Arc<Mutex<SiteRootLineage>>,
         floor: SiteRootLineageFloor,
-        status_provider: Arc<SignedStatusProvider<R>>,
+        status_provider: Arc<dyn StatusBucketProvider>,
         sth_cache: Arc<dyn STHCache>,
     ) -> Result<Self, VerifierError> {
         let active = lineage

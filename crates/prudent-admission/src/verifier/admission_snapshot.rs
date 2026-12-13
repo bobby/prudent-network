@@ -355,6 +355,20 @@ impl AdmissionSnapshot {
         sth_cache: Arc<dyn STHCache>,
         now_ms: u64,
     ) -> Result<Arc<Verifier>, AdmissionSnapshotError> {
+        self.validate_status_seeds(status_provider.as_ref(), now_ms)?;
+        Ok(Arc::new(Verifier::new(
+            trusted_roots,
+            status_provider,
+            sth_cache,
+            LogId(self.log_id),
+        )))
+    }
+    /// Authenticate every configured seed before activating file-backed admission.
+    pub fn validate_status_seeds(
+        &self,
+        status_provider: &dyn StatusBucketProvider,
+        now_ms: u64,
+    ) -> Result<(), AdmissionSnapshotError> {
         // Eager fatal-on-boot verification via the provider. A file-backed
         // provider re-reads the live file here, so a bad seed is caught now.
         for b in &self.buckets {
@@ -383,12 +397,7 @@ impl AdmissionSnapshot {
                 })?;
         }
 
-        Ok(Arc::new(Verifier::new(
-            trusted_roots,
-            status_provider,
-            sth_cache,
-            LogId(self.log_id),
-        )))
+        Ok(())
     }
 }
 

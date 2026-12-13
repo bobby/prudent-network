@@ -129,6 +129,13 @@ pub enum StatusError {
 /// reject known revoked bits/missing state, and return an expiry ceiling without
 /// contacting a source. It never renews the original authentication (ADR-0106).
 pub trait StatusBucketProvider: Send + Sync {
+    /// The pinned key that authenticates this issuer's status publications.
+    /// A provider without a matching pin cannot serve lineage-backed admission.
+    #[cfg(feature = "durable-status")]
+    fn pinned_signing_key(&self, _issuer: &DidUri) -> Option<[u8; 32]> {
+        None
+    }
+
     /// Resolve the expected issuer and complete reference at current caller time.
     /// Authenticate, bind, check signed freshness and reject rollback before
     /// returning. Re-reading an envelope never renews its signed validity.
@@ -492,17 +499,17 @@ impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
     pub fn new(inner: R, history: StatusHistory) -> Self {
         Self { inner, history }
     }
-    #[cfg(feature = "durable-status")]
-    pub(super) fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
-        self.history.pinned_signing_key(issuer)
-    }
-
     pub fn pinned_issuer_count(&self) -> usize {
         self.history.pinned_issuer_count()
     }
 }
 
 impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R> {
+    #[cfg(feature = "durable-status")]
+    fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
+        self.history.pinned_signing_key(issuer)
+    }
+
     fn retained_withdrawals(
         &self,
         issuer: &DidUri,

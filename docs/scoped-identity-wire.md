@@ -140,8 +140,53 @@ previous root's evidence. Native Mesh retains the admission authority checks on 
 established connection. Its connection monitor schedules local authority
 checks at intervals of up to one second, including when idle, and retires the
 connection when a check fails. Packet dispatch checks the deadline directly.
-Configuring deployed daemons to use the lineage-backed verifier, provisioning
-other consumers, and authorized recovery from quarantine remain open.
+Provisioning other consumers and authorized recovery from quarantine
+remain open.
+
+### Native Mesh daemon provisioning
+
+Use an admission-enabled daemon with a configured admission snapshot and
+protected checkpoint and status histories. In lineage mode,
+`site_root_pubkey_path` pins the genesis key set permanently. The daemon
+uses the accepted active key set for signed bootstrap directories and
+admission, including file-backed and HTTPS status.
+
+```toml
+[site_root_lineage]
+path = "/var/lib/prudent-mesh/site-root-lineage.sqlite"
+scope = "1111111111111111111111111111111111111111111111111111111111111111"
+genesis_epoch = 1
+genesis_event = "2222222222222222222222222222222222222222222222222222222222222222"
+recovery_threshold = 2
+recovery_key_paths = ["/etc/prudent-mesh/officer-a.cbor", "/etc/prudent-mesh/officer-b.cbor"]
+active_epoch = 1
+active_event = "2222222222222222222222222222222222222222222222222222222222222222"
+time_floor_ms = 0
+```
+
+- Set the scope, genesis event, and ordered recovery keys from independently
+  authenticated Site policy. The example uses placeholder digests. Store the
+  configuration floor independently of the lineage database and its backups.
+  Provision the initial database with `prudent-meshd init-site-root-lineage
+  --config <file>`. Normal startup opens existing state and rejects an
+  absent database, a different floor, quarantine, or a clock below the floor.
+- Stage successor-signed bootstrap and admission artifacts. Advance the
+  configured private-log checkpoint so it covers the successor receipt,
+  then run `prudent-meshd apply-site-root-transition --config <file>
+  --proof <bundle>` while the proof is current. The command commits the
+  verified transition, then prints the three new floor fields. Protect and
+  retain those fields before putting the new configuration into service.
+  A failed command or incomplete cutover leaves startup subject to the exact
+  independently retained floor. SIGHUP probes the files. Restart applies
+  changes to the trust and status sources.
+- The new status source must pin the successor's signing key. Retained bucket
+  rows signed by the predecessor are authenticated with their configured pins
+  on open, so repointing an old database at a new signing key can fail. Stage
+  separately provisioned successor state and its fresh signed publications.
+  Preserve independently retained status continuity for any unchanged
+  federated issuers across the cutover. Migration of their retained status
+  between stores remains open.
+
 
 ## Signed scope inventory
 
