@@ -184,6 +184,9 @@ enum Cmd {
         withdrawal_record: Option<PathBuf>,
         #[arg(long)]
         records_dir: Option<PathBuf>,
+        /// Compare valid directory records against a private JSON roster on stdin.
+        #[arg(long, requires = "records_dir")]
+        check_inventory_roster: bool,
         #[arg(long)]
         spool: PathBuf,
     },
@@ -478,6 +481,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             deployment,
             withdrawal_record,
             records_dir,
+            check_inventory_roster,
             spool,
         } => {
             use prudent_mesh::daemon::nebula_reconcile::RecordSource;
@@ -490,7 +494,13 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                     ))
                 }
             };
-            cmd_reconcile_nebula_withdrawal(&config, &deployment, records, spool)
+            cmd_reconcile_nebula_withdrawal(
+                &config,
+                &deployment,
+                records,
+                check_inventory_roster,
+                spool,
+            )
         }
         #[cfg(all(unix, not(madsim)))]
         Cmd::SignNebulaWithdrawals {
@@ -644,10 +654,16 @@ fn cmd_reconcile_nebula_withdrawal(
     config: &std::path::Path,
     deployment: &str,
     records: prudent_mesh::daemon::nebula_reconcile::RecordSource,
+    check_inventory_roster: bool,
     spool: PathBuf,
 ) -> Result<(), DaemonError> {
     use prudent_core::clock::{RegressionCheckedClock, SystemClock};
+    use prudent_mesh::daemon::nebula_reconcile::EnrollmentRoster;
     use std::sync::Arc;
+
+    let roster = check_inventory_roster
+        .then(|| EnrollmentRoster::read(std::io::stdin().lock()))
+        .transpose()?;
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -657,6 +673,7 @@ fn cmd_reconcile_nebula_withdrawal(
         validate_config(config)?,
         nebula_deployment(deployment)?,
         records,
+        roster,
         spool,
         Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))),
     ))?;

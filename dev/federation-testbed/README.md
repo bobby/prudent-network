@@ -302,9 +302,16 @@ and the Site's issuer configuration at
 `.json` records, a private `markers` spool, and an `authority` directory
 for the configured protected status history. Keep these paths out of the
 served publications directory. Each activation scans enrollment records
-once before publishing. A failed source or invalid record appears in the
-aggregate reconciliation report. Confirmed withdrawals still publish, and
-the service reports a nonzero result when reconciliation is incomplete.
+once before publishing. It compares valid records with the device and
+credential pairs with unexpired certificates in the issuance inventory,
+excluding recorded device withdrawals and host-key retirements. Check the aggregate report for missing credentials, invalid
+records, unavailable sources, and new issuances that arrived during the
+scan. Confirmed withdrawals still publish. The service returns a nonzero
+result when reconciliation is incomplete, including when it cannot read the
+issuance roster. Previous records without a credential identifier must be
+recreated from verified enrollment evidence. Preserve the existing receiver
+blocklists while doing so.
+[Reconciliation coverage](../../decisions/ADR-0162-nebula-reconciliation-coverage.md)
 
 The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
 receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
