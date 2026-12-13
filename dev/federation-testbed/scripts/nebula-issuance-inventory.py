@@ -576,6 +576,8 @@ def main():
             record_withdrawals(database, subjects)
         database.commit()
         if args.operation == "issue":
+            if checked_signer_time(now_ms) >= record[-1]:
+                raise InvalidInput("certificate expired before release")
             sys.stdout.buffer.write(certificate)
         if args.operation == "withdraw-spool":
             print(json.dumps({"valid_markers": len(subjects), "invalid_markers": invalid_markers}))
