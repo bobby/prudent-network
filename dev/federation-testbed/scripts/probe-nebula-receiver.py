@@ -32,7 +32,10 @@ INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
 RECEIVER_APPLY_SCRIPT = Path(__file__).with_name("nebula-receiver-apply.py")
 CHECK_ACKNOWLEDGEMENTS = Path(__file__).with_name("nebula-check-acknowledgements.py")
 PUBLISH_SCRIPT = Path(__file__).with_name("nebula-publish-withdrawals.py")
+CADDYFILE = Path(__file__).resolve().parent.parent / "caddy" / "withdrawals.Caddyfile"
 PUBLISHER_PORT = 24568
+ORIGIN_PORT = 24569
+ORIGIN_HOST = "withdrawals.test"
 PUBLISHER_ADDRESS = "192.0.2.6"
 PARTITIONED_PUBLISHER_ADDRESS = "203.0.113.2"
 PARTITIONED_RECEIVER_ADDRESS = "203.0.113.1"
@@ -416,10 +419,62 @@ def publisher_credentials(directory):
     trusted = authority("fixture-withdrawal-ca")
     untrusted = authority("fixture-untrusted-ca")
     publisher = certificate("fixture-publisher", trusted, "serverAuth",
-                            f"IP:{PUBLISHER_ADDRESS},IP:{PARTITIONED_PUBLISHER_ADDRESS}")
+                            f"IP:{PUBLISHER_ADDRESS},IP:{PARTITIONED_PUBLISHER_ADDRESS},DNS:{ORIGIN_HOST}")
     receivers = {index: certificate(f"fixture-receiver-{index}", trusted, "clientAuth") for index in (1, 5)}
     other_client = certificate("fixture-denied-client", untrusted, "clientAuth")
-    return trusted[0], publisher, receivers, untrusted[0], other_client
+    unlisted = certificate("fixture-unlisted-client", trusted, "clientAuth")
+    return trusted[0], publisher, receivers, untrusted[0], other_client, unlisted
+
+
+def stage_from_caddy(caddy, publisher_node, receiver, publication_dir, ca, server,
+                     receivers, foreign_client, unlisted_client, signed_pull):
+    transport = ca.parent
+    approved = transport / "approved-receivers.pem"
+    # Deliberately list the foreign leaf to exercise CA validation independently.
+    approved.write_bytes(b"".join(pair[0].read_bytes() for pair in (*receivers.values(), foreign_client)))
+    sibling = publication_dir / "private-fixture.txt"
+    sibling.write_text("synthetic file outside the publication route", encoding="utf-8")
+    hosts = transport / "origin-hosts"
+    hosts.write_text(f"{PUBLISHER_ADDRESS} {ORIGIN_HOST}\n", encoding="utf-8")
+    url = f"https://{ORIGIN_HOST}:{ORIGIN_PORT}/withdrawals.cose"
+    settings = {
+        "HOST": ORIGIN_HOST,
+        "PORT": ORIGIN_PORT,
+        "BIND": PUBLISHER_ADDRESS,
+        "CERT": server[0],
+        "KEY": server[1],
+        "CLIENT_CA": ca,
+        "RECEIVERS": approved,
+        "DIRECTORY": publication_dir,
+    }
+    environment = {**os.environ, **{f"PRUDENT_NEBULA_ORIGIN_{name}": str(value)
+                                   for name, value in settings.items()}}
+    curl = namespace(receiver, "curl", "--noproxy", "*", "--silent", "--max-time", "2",
+                     "--cacert", ca, "--resolve", f"{ORIGIN_HOST}:{ORIGIN_PORT}:{PUBLISHER_ADDRESS}",
+                     "--output", os.devnull, "--write-out", "%{http_code}")
+
+    def request(url, credentials=None, *options):
+        args = () if credentials is None else ("--cert", credentials[0], "--key", credentials[1])
+        return subprocess.run((*curl, *args, *options, url), capture_output=True, text=True, timeout=4)
+
+    with ExitStack() as stack:
+        start(stack, *namespace(publisher_node, caddy, "run", "--config", CADDYFILE, "--adapter", "caddyfile"),
+              env=environment, stdout=subprocess.DEVNULL)
+        eventually(lambda: request(url, receivers[1]).stdout == "200",
+                   "approved receiver could not fetch from the Caddy origin")
+        require(request(url, receivers[5]).stdout == "200", "second approved receiver was refused")
+        for credentials in (None, unlisted_client, foreign_client):
+            result = request(url, credentials)
+            require(result.returncode != 0 and result.stdout == "000", "unapproved client reached HTTP")
+        base = url.removesuffix("withdrawals.cose")
+        for other_url in (base, base + sibling.name):
+            require(request(other_url, receivers[1]).stdout == "404", "origin exposed another path")
+        require(request(url, receivers[1], "--request", "POST").stdout == "404",
+                "origin accepted an unsupported method")
+        # Give only the real receiver invocation the pilot hostname mapping.
+        pull = ("unshare", "--mount", "--propagation", "private", "--", "sh", "-ec",
+                'mount --bind "$1" /etc/hosts; shift; exec "$@"', "origin-hosts", hosts)
+        require_rejected("Nebula reload was not acknowledged", *pull, *signed_pull(url))
 
 
 def authority_keys(program, directory):
@@ -947,7 +1002,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 "release check lost the committed certificate record or deny")
 
 
-def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
+def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets, caddy):
     os.environ["NEBULA_WITHDRAWAL_DEPLOYMENT"] = DEPLOYMENT
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
@@ -1071,7 +1126,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
     publications = {}
     if signing_fixture is not None:
         prudent_meshd, keys_dir, publisher = signing_fixture
-        current = publication_dir / "current.cose"
+        current = publication_dir / "withdrawals.cose"
         archived = directory / "old-issuance.sqlite"
         require(json.loads(run(*inventory, "backup", "--out", archived))["generation"] == 2,
                 "pre-withdrawal backup lost the recorded certificate generation")
@@ -1166,7 +1221,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         if signing_fixture is not None:
             publisher_node = network_node(stack, 6)
             attach_publisher_link(nodes[PARTITIONED_RECEIVER], publisher_node)
-            ca, server, client_credentials, rejected_ca, rejected_client = publisher_credentials(directory)
+            ca, server, client_credentials, rejected_ca, rejected_client, unlisted = publisher_credentials(directory)
             publisher_process = start(
                 stack, *namespace(publisher_node, sys.executable, "-c", PUBLISHER,
                                   "0.0.0.0", str(PUBLISHER_PORT), publication_dir,
@@ -1185,7 +1240,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 eventually(lambda: publisher_listening(receiver),
                            f"isolated publisher not reachable from receiver {receiver}")
 
-        def apply(path, receiver=1, *, route=None, authority=None, credentials=None, pin=None):
+        def apply(path, receiver=1, *, route=None, authority=None, credentials=None, pin=None, url=None):
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
@@ -1198,7 +1253,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 publications[content] = signed
             artifact = publications[content]
             route = route or artifact.name
-            url = f"https://{publisher_address(receiver)}:{PUBLISHER_PORT}/{route}"
+            url = url or f"https://{publisher_address(receiver)}:{PUBLISHER_PORT}/{route}"
             cert, key = credentials or client_credentials[receiver]
             return namespace(nodes[receiver], *applier_for(receiver), "sync-signed", "--nebula", nebula,
                              "--prudent-meshd", prudent_meshd, "--url", url, "--deployment", deployment,
@@ -1362,7 +1417,11 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         moved_socket = socket_path.with_suffix(".offline")
         socket_path.rename(moved_socket)
         try:
-            require_rejected("Nebula reload was not acknowledged", *apply(target))
+            if caddy is None:
+                require_rejected("Nebula reload was not acknowledged", *apply(target))
+            else:
+                stage_from_caddy(caddy, publisher_node, nodes[1], publication_dir, ca, server,
+                                 client_credentials, rejected_client, unlisted, lambda url: apply(target, url=url))
         finally:
             moved_socket.rename(socket_path)
         pending = json.loads(run(*applier, "status"))
@@ -1642,6 +1701,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "signed_authority_status_failure_isolated": authority_fixture is not None,
             "signed_delivery": signing_fixture is not None,
             "mutual_tls_delivery": signing_fixture is not None,
+            "approved_origin_staged_withdrawal": caddy is not None,
             "pending_reload_recovered_without_publisher": signing_fixture is not None,
             "atomic_publication": signing_fixture is not None,
             "inventory_recovery_checked": signing_fixture is not None,
@@ -1929,10 +1989,13 @@ def main():
                         metavar=("ARTIFACTS_DIR", "PRUDENT_MESHD"))
     parser.add_argument("--authority-fixture", type=Path)
     parser.add_argument("--simplex-bin-dir", type=Path)
+    parser.add_argument("--caddy", type=Path)
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.simplex_bin_dir is not None and (args.signing_fixture is None or args.authority_fixture is None):
         parser.error("--simplex-bin-dir requires both signed lab fixtures")
+    if args.caddy is not None and (args.signing_fixture is None or args.production_issuance_fixture is not None):
+        parser.error("--caddy requires the signed withdrawal drill")
     nebula, certificate = (args.bin_dir.resolve() / binary for binary in ("nebula", "nebula-cert"))
     if args.parent_netns_fd is None:
         expected = f"Version: {VERSION}"
@@ -1941,6 +2004,8 @@ def main():
         required_tools = ("ip", "unshare", "nsenter", "sysctl")
         if args.simplex_bin_dir is not None:
             required_tools += ("nft",)
+        if args.caddy is not None:
+            required_tools += ("curl", "mount")
         for name in required_tools:
             require(shutil.which(name), f"missing prerequisite: {name}")
         parent = os.open("/proc/self/ns/net", os.O_RDONLY)
@@ -1954,6 +2019,8 @@ def main():
             command += ("--authority-fixture", str(args.authority_fixture.resolve(strict=True)))
         if args.simplex_bin_dir is not None:
             command += ("--simplex-bin-dir", str(args.simplex_bin_dir.resolve(strict=True)))
+        if args.caddy is not None:
+            command += ("--caddy", str(args.caddy.resolve(strict=True)))
         if args.production_issuance_fixture is not None:
             command += ("--production-issuance-fixture",
                         *(str(path.resolve(strict=True)) for path in args.production_issuance_fixture))
@@ -1970,7 +2037,8 @@ def main():
             if args.production_issuance_fixture is not None:
                 probe_production_issuance(nebula, certificate, directory, *args.production_issuance_fixture)
             else:
-                probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture, simplex_assets)
+                probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture,
+                      simplex_assets, args.caddy)
         except Exception:
             for log in sorted(directory.glob("node-*.log")):
                 print(f"{log.name}:\n{log.read_text()[-5000:]}", file=sys.stderr)
