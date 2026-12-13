@@ -1232,12 +1232,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
 def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_meshd):
     receivers = (1, 5)
     control = 4
-    enrolled = 9
-    indices = (*receivers, control, enrolled)
+    enrolled = (9, 10)
+    indices = (*receivers, control, *enrolled)
     ca = fixture / "nebula-ca.crt"
-    shutil.copyfile(ca, directory / "trust.crt")
-    shutil.copyfile(fixture / "device.crt", directory / f"node-{enrolled}.crt")
-    shutil.copy(fixture / f"node-{enrolled}.key", directory / f"node-{enrolled}.key")
+    shutil.copyfile(fixture / "nebula-trust.crt", directory / "trust.crt")
+    for index in enrolled:
+        for extension in ("crt", "key"):
+            name = f"node-{index}.{extension}"
+            shutil.copy(fixture / name, directory / name)
     for index in (*receivers, control):
         run(nebula_cert, "sign", "-ca-crt", ca, "-ca-key", fixture / "nebula-ca.key",
             "-name", f"synthetic-node-{index}", "-duration", "30m",
@@ -1290,29 +1292,32 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
         for receiver in receivers:
             socket = config_path(directory, receiver) / "ctl.sock"
             eventually(socket.is_socket, f"receiver {receiver} did not open its control socket")
-            apply(receiver, initial, 1)
+            apply(receiver, initial, 2)
             start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
                                     f"10.252.0.{receiver}", str(SERVICE_PORT)))
             eventually(lambda: echo_once(nodes[control], receiver),
                        f"control could not reach receiver {receiver}")
-            eventually(lambda: echo_once(nodes[enrolled], receiver),
-                       f"enrolled endpoint could not reach receiver {receiver}")
-            session = open_client(stack, nodes[enrolled], receiver)
-            require(read_line(session) == "connected" and ping(session) == "echo",
-                    f"enrolled endpoint could not establish a session at receiver {receiver}")
-            sessions[receiver] = session
+            for index in enrolled:
+                eventually(lambda: echo_once(nodes[index], receiver),
+                           f"enrolled endpoint {index} could not reach receiver {receiver}")
+                session = open_client(stack, nodes[index], receiver)
+                require(read_line(session) == "connected" and ping(session) == "echo",
+                        f"enrolled endpoint {index} could not establish a session at receiver {receiver}")
+                sessions[receiver, index] = session
 
         for receiver in receivers:
-            apply(receiver, withdrawn, 2)
-            eventually(lambda: ping(sessions[receiver]) == "denied",
-                       f"receiver {receiver} continued a withdrawn session", seconds=18)
-            with ExitStack() as fresh:
-                client = open_client(fresh, nodes[enrolled], receiver)
-                require(read_line(client) == "denied",
-                        f"receiver {receiver} accepted a new withdrawn connection")
+            apply(receiver, withdrawn, 3)
+            for index in enrolled:
+                eventually(lambda: ping(sessions[receiver, index]) == "denied",
+                           f"receiver {receiver} continued a withdrawn session for {index}", seconds=18)
+                with ExitStack() as fresh:
+                    client = open_client(fresh, nodes[index], receiver)
+                    require(read_line(client) == "denied",
+                            f"receiver {receiver} accepted a new withdrawn connection for {index}")
             require(echo_once(nodes[control], receiver),
                     f"receiver {receiver} lost access for the unaffected control")
-    print(json.dumps({"receivers_confirmed": len(receivers)}))
+    print(json.dumps({"receivers_confirmed": len(receivers),
+                      "certificates_withdrawn_per_receiver": len(enrolled)}))
 
 
 def main():
