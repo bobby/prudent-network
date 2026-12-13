@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{config::StatusSourceKind, trust_anchors, DaemonConfig, DaemonError};
 
+const WITHDRAWAL_RECORD_VERSION: u8 = 2;
 const MAX_RECORD_BYTES: usize = 256 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 4_096;
 const MAX_BATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -79,7 +80,7 @@ pub fn encode_record(
     verified: &prudent_admission::verifier::VerifiedClaim,
 ) -> Result<Vec<u8>, DaemonError> {
     let record = WithdrawalRecord {
-        version: 1,
+        version: WITHDRAWAL_RECORD_VERSION,
         deployment,
         status_history_id: history_id(config)?.to_owned(),
         subject: verified.claim.subject_pubkey_thumbprint.0,
@@ -135,7 +136,7 @@ fn decode_record(
 ) -> Result<Target, DaemonError> {
     let record: WithdrawalRecord = serde_json::from_slice(bytes)
         .map_err(|_| DaemonError::NebulaEnrollment("invalid withdrawal record"))?;
-    if record.version != 1
+    if record.version != WITHDRAWAL_RECORD_VERSION
         || record.deployment != deployment
         || record.status_history_id != expected_history
     {
@@ -342,7 +343,7 @@ pub async fn reconcile(
                     "configure a private withdrawal spool directory",
                 ));
             }
-            NebulaAgent::new(NebulaAgentConfig::new(spool))
+            NebulaAgent::for_deployment(NebulaAgentConfig::new(spool), deployment)
                 .apply_confirmed_withdrawals(&outcome)
                 .map_err(|_| {
                     DaemonError::NebulaEnrollment("could not write the withdrawal marker")

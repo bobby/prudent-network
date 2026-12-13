@@ -34,10 +34,7 @@ use super::super::common::hex_lower;
 /// inputs changed).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NebulaCertManifest {
-    /// Nebula cert `Name` field — set to the hex of the member's
-    /// `subject_pubkey_thumbprint` so each cert's subject is the
-    /// stable identity from `ADMISSION.md §3` rather than an
-    /// allocated hostname.
+    /// Nebula certificate name and issuance inventory subject.
     pub name: String,
     /// Hex of the underlying VC's UUIDv7. Lets the operator trace a
     /// cert back to its issuance event.
@@ -67,15 +64,14 @@ pub struct NebulaCertManifest {
 /// acknowledge distribution, reload or effective traffic denial (ADR-0104).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NebulaRemovalMarker {
-    /// Hex of the revoked member's `subject_pubkey_thumbprint`.
+    /// The inventory subject used in the revoked member's certificates.
     pub name: String,
     /// Wall-clock time (epoch ms) the revocation was observed.
     pub revoked_at_ms: u64,
 }
 
 impl NebulaCertManifest {
-    /// Filename slug for the manifest: lowercased hex of the
-    /// thumbprint plus the `.yaml` extension.
+    /// Lowercase hexadecimal inventory subject with a `.yaml` extension.
     pub fn filename(&self) -> String {
         format!("{}.yaml", self.name)
     }
@@ -95,8 +91,7 @@ impl NebulaRemovalMarker {
     }
 }
 
-/// Lowercase hex of a 32-byte thumbprint. Stable encoding used as
-/// the Nebula cert Name AND the manifest filename slug. Delegates to
+/// Lowercase hex of an unscoped 32-byte thumbprint. Delegates to
 /// the shared [`super::super::common::hex_lower`] so the encoding is
 /// byte-identical across every Phase 1C agent.
 pub fn thumbprint_to_hex(thumbprint: &PubkeyThumbprint) -> String {

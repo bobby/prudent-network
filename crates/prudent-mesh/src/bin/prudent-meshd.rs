@@ -560,7 +560,7 @@ fn cmd_project_nebula_enrollment(
     let now = verified
         .check_time()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;
-    let manifest = NebulaAgent::new(NebulaAgentConfig::new("."))
+    let manifest = NebulaAgent::for_deployment(NebulaAgentConfig::new("."), deployment)
         .manifest_for(&MemberView::from_verified(&verified), now)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
     let bytes = serde_json::to_vec(&manifest)
