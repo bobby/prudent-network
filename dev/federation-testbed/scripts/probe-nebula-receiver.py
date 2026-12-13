@@ -439,7 +439,8 @@ table inet prudent_lab {{
             require(direct.returncode == 1 and b"ConnectionRefusedError" in direct.stderr,
                     "SimpleX relay TCP port reachable through the underlay")
     alice = simplex_lab.open_chat(stack, nodes[1], application, chat, "Alice", smp, xftp)
-    bob = simplex_lab.open_chat(stack, nodes[2], application, chat, "Bob", smp, xftp)
+    bob_stack = stack.enter_context(ExitStack())
+    bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
     carol = simplex_lab.open_chat(stack, nodes[4], application, chat, "Carol", smp, xftp)
     for client in (alice, bob, carol):
         client.ready()
@@ -459,8 +460,20 @@ table inet prudent_lab {{
     check_routed_member_outage(router, alice, bob, carol)
     separate_group = simplex_lab.verify_group_separation(alice, bob, carol)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol)
+
+    def restart_bob():
+        nonlocal bob
+        bob_stack.close()
+        listeners = run(*namespace(nodes[2], "ss", "-H", "-lnt"))
+        require(f":{simplex_lab.CHAT_API_PORT} " not in listeners,
+                "the removed member's original client is still listening")
+        bob = simplex_lab.open_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
+        bob.ready()
+        return bob
+
     group_during_outage = simplex_lab.verify_group_removal(
         alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
+        restart_removed_client=restart_bob,
     )
     profile = application / "same-name-group-sender"
     profile.mkdir(mode=0o700)

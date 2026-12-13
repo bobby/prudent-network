@@ -390,7 +390,8 @@ def verify_group_sender_attribution(owner, first, second):
         "identical_messages_attributed_to_distinct_group_members": len(seen),
     }
 
-def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
+def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None,
+                         restart_removed_client=None):
     group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
 
     all_members = f"synthetic-{name}-before-removal"
@@ -426,13 +427,43 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
         seconds=8,
     )
     require(arrival is None, "removed contact received a new group message")
-    return {
+    report = {
         "all_members_received_before_removal": True,
         "removed_member_group_send": "rejected",
         "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
         "remaining_members_group_delivery": "delivered_both_directions",
         "removed_member_direct_delivery": "delivered_both_directions",
     }
+    if restart_removed_client is not None:
+        prior_code = bob.command("/code Alice")["connectionCode"]
+        bob = restart_removed_client()
+        require(bob.command("/code Alice")["connectionCode"] == prior_code
+                and alice.command("/code Bob")["connectionCode"] == prior_code,
+                "the removed member's direct contact changed on restart")
+        bob.command(f"{bob_send} synthetic-{name}-removed-after-restart", expect_rejection=True)
+
+        restarted = f"synthetic-{name}-retained-after-restart"
+        alice.command(f"{group} {restarted}")
+        carol.event("newChatItems", lambda event: has_message(event, restarted))
+        restarted_reply = f"synthetic-{name}-retained-after-restart-reply"
+        carol.command(f"{group} {restarted_reply}")
+        alice.event("newChatItems", lambda event: has_message(event, restarted_reply))
+        exchange(alice, bob, "Bob", f"synthetic-{name}-direct-after-restart")
+        exchange(bob, alice, "Alice", f"synthetic-{name}-direct-after-restart-reply")
+        require(bob.observe(
+            "newChatItems",
+            lambda event: any(has_message(event, marker)
+                              for marker in (after, reply, restarted, restarted_reply)),
+            seconds=8,
+        ) is None, "the removed member received protected group content after restart")
+        report["removed_client_restart"] = {
+            "direct_contact_code_preserved": True,
+            "removed_member_group_send": "rejected",
+            "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
+            "remaining_members_group_delivery": "delivered_both_directions",
+            "removed_member_direct_delivery": "delivered_both_directions",
+        }
+    return report
 
 
 def offer_transfer(sender, recipient, peer, source):
