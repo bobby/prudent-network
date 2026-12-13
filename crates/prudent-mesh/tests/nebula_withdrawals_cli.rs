@@ -213,6 +213,12 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             receiver["older_receiver_config_restore"],
             "denies_preserved"
         );
+        let ipv6 = &receiver["ipv6"];
+        assert_eq!(ipv6["tcp_and_udp_before_withdrawal"], "delivered");
+        assert_eq!(ipv6["established_tcp_after_withdrawal"], "denied");
+        assert_eq!(ipv6["fresh_tcp_and_udp_after_withdrawal"], "denied");
+        assert_eq!(ipv6["fresh_tcp_and_udp_after_restart"], "denied");
+        assert_eq!(ipv6["retained_tcp_and_udp"], "delivered");
         assert!(
             receiver["decision_to_established_denial_ms"]
                 .as_u64()
