@@ -282,13 +282,20 @@ def assert_space(database, table):
         raise InvalidInput("inventory capacity reached")
 
 
+def check_inventory_denials(database, subject, host_key, *, issuing):
+    withdrawn, retired = database.execute("""
+        SELECT EXISTS(SELECT 1 FROM withdrawn WHERE subject = ?),
+               EXISTS(SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?)
+    """, (subject, subject, host_key)).fetchone()
+    if withdrawn:
+        raise InvalidInput("subject already withdrawn")
+    if issuing and retired:
+        raise InvalidInput("host key already retired")
+
+
 def record_issuance(database, record, *, issuing):
     fingerprint, member, host_key, ca, vc_id, expiry = record
-    if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
-        raise InvalidInput("subject already withdrawn")
-    if issuing and database.execute("SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?",
-                                    (member, host_key)).fetchone():
-        raise InvalidInput("host key already retired")
+    check_inventory_denials(database, member, host_key, issuing=issuing)
     previous = database.execute("SELECT subject, host_key, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
                                 (fingerprint,)).fetchone()
     if previous is not None:
@@ -576,6 +583,8 @@ def main():
             record_withdrawals(database, subjects)
         database.commit()
         if args.operation == "issue":
+            check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
+            check_inventory_denials(database, policy.subject, policy.public_key, issuing=True)
             if checked_signer_time(now_ms) >= record[-1]:
                 raise InvalidInput("certificate expired before release")
             sys.stdout.buffer.write(certificate)

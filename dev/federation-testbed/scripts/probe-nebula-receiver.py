@@ -707,48 +707,85 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
     marker.unlink()
 
 
-def check_signer_time_at_release(directory, inventory, issue, manifest, marker_dir, deadline_ms):
-    # The signer and inventory transaction stay real. Only wall time changes
-    # when the test connection returns from its durable SQLite commit.
-    signer_with_clock_change = """
+def check_signer_release_boundary(directory, inventory, issue, manifest, claims):
+    # Run the real signer and SQLite commit. Change one fixture input after
+    # that commit, before the signer returns its certificate to the caller.
+    signer_with_commit_hook = """
+import json
+from pathlib import Path
 import runpy
 import sqlite3
+import subprocess
 import sys
 import time
 
+case = json.loads(sys.argv[1])
+sys.argv = sys.argv[2:]
 release_ns = None
 clock = time.time_ns
 connect = sqlite3.connect
-sample_ms = int(sys.argv[1])
+inventory = (sys.executable, "-B", sys.argv[0], "--inventory", case["inventory"],
+             "--deployment", case["deployment"])
 
-class CommitClock(sqlite3.Connection):
+class CommitHook(sqlite3.Connection):
     def commit(self):
         global release_ns
         super().commit()
-        release_ns = sample_ms * 1_000_000
+        action = case["action"]
+        if action == "clock":
+            release_ns = case["time_ms"] * 1_000_000
+        elif action == "pending":
+            Path(case["spool_marker"]).write_text(json.dumps(case["marker"]))
+        elif action == "withdraw":
+            subprocess.run((*inventory, "withdraw", "--marker", case["record_marker"]),
+                           capture_output=True, check=True, timeout=5)
+        elif action == "retire":
+            fingerprint, = self.execute("SELECT fingerprint FROM issued").fetchone()
+            subprocess.run((*inventory, "retire-host-key", "--fingerprint", fingerprint),
+                           capture_output=True, check=True, timeout=5)
 
-sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=CommitClock, **kwargs)
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=CommitHook, **kwargs)
 time.time_ns = lambda: clock() if release_ns is None else release_ns
-sys.argv = sys.argv[2:]
 runpy.run_path(sys.argv[0], run_name="__main__")
 """
-    for case, sample_ms, reason in (
-        ("expired", deadline_ms, "certificate expired before release"),
-        ("regressed", 1, "signer clock is below the retained issuance time floor or invalid"),
+    for label, action, time_ms, reason in (
+        ("expired", "clock", claims["not_after_ms"], "certificate expired before release"),
+        ("regressed", "clock", 1, "signer clock is below the retained issuance time floor or invalid"),
+        ("pending-withdrawal", "pending", 0, "subject already withdrawn"),
+        ("recorded-withdrawal", "withdraw", 0, "subject already withdrawn"),
+        ("retired", "retire", 0, "host key already retired"),
     ):
-        path = directory / f"release-{case}.sqlite"
+        trial = directory / f"release-{label}"
+        trial.mkdir(mode=0o700)
+        spool = trial / "spool"
+        spool.mkdir(mode=0o700)
+        path = trial / "inventory.sqlite"
         run(*inventory, "backup", "--out", path)
         candidate = inventory_at(path)
+        subject = claims["name"]
+        marker = {"name": subject, "deployment": DEPLOYMENT, "revoked_at_ms": 0}
+        record_marker = trial / "record.yaml"
+        record_marker.write_text(json.dumps(marker))
+        case = {"action": action, "time_ms": time_ms, "inventory": str(path), "deployment": DEPLOYMENT,
+                "marker": marker, "record_marker": str(record_marker),
+                "spool_marker": str(spool / f"{subject}.revoked.yaml")}
         result = subprocess.run(
-            (sys.executable, "-B", "-c", signer_with_clock_change, str(sample_ms), *candidate[1:],
+            (sys.executable, "-B", "-c", signer_with_commit_hook, json.dumps(case), *candidate[1:],
              *issue[len(inventory):], "--ca", directory / "trust.crt", "--manifest", manifest,
-             "--withdrawal-dir", marker_dir),
-            capture_output=True, timeout=12, check=False,
+             "--withdrawal-dir", spool),
+            capture_output=True, timeout=20, check=False,
         )
         require(result.returncode != 0 and result.stderr.strip() == reason.encode() and not result.stdout,
-                f"issuer did not suppress output for {case} time after commit")
-        require(json.loads(run(*candidate, "snapshot"))["generation"] == 1,
-                "the release check lost the committed certificate record")
+                f"issuer did not suppress output for {label} after commit (exit {result.returncode}, "
+                f"certificate bytes present: {bool(result.stdout)})")
+        if action == "pending":
+            run(*candidate, "withdraw-spool", "--directory", spool)
+        snapshot = json.loads(run(*candidate, "snapshot"))
+        expected_denies = 0 if action == "clock" else 1
+        require(snapshot["generation"] == 1 + expected_denies and
+                len(snapshot["pki"]["blocklist"]) == expected_denies and
+                snapshot["withdrawn_subjects_without_records"] == 0,
+                "release check lost the committed certificate record or deny")
 
 
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
@@ -799,7 +836,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                      "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900")
             if index == 2:
                 check_regressed_signer(directory, inventory, issue, manifest, marker_dir, name)
-                check_signer_time_at_release(directory, inventory, issue, manifest, marker_dir, claims["not_after_ms"])
+                check_signer_release_boundary(directory, inventory, issue, manifest, claims)
                 stale_manifest = directory / "expired-manifest.yaml"
                 stale_manifest.write_text(json.dumps(claims | {"not_after_ms": 1}))
                 require_rejected("no permitted certificate lifetime remains", *issue,
@@ -1285,6 +1322,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "clock_regression_permitted_withdrawal": authority_fixture is not None,
             "expired_certificate_suppressed_at_release": authority_fixture is not None,
             "regressed_clock_suppressed_certificate_at_release": authority_fixture is not None,
+            "withdrawal_suppressed_certificate_at_release": authority_fixture is not None,
+            "retirement_suppressed_certificate_at_release": authority_fixture is not None,
             "recovery_checked_signer_floor": signing_fixture is not None,
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,
