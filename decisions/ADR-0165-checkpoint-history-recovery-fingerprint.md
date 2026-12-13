@@ -7,8 +7,8 @@ consistency links. A complete earlier copy can pass those checks under the
 same log pin. Operators need a value held independently of the database and
 its backup to verify an exact restoration.
 
-The Rust daemon exports a SHA-256 fingerprint of the logical history. The
-input is the ASCII tag `prudent-checkpoint-history-fingerprint-v1` followed by
+The Rust daemon and Go reference store export a SHA-256 fingerprint of the
+logical history. The input is the ASCII tag `prudent-checkpoint-history-fingerprint-v1` followed by
 a zero byte, the 32-byte configured log ID, the original observation time
 as an unsigned 64-bit integer, the note byte length as an unsigned 32-bit
 integer, and the original signed note bytes. Append one record for each

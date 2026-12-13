@@ -238,6 +238,12 @@ A mismatch exits with an error. The check covers the signed note, original
 observation time and every retained consistency link under the configured
 log pin. Checkpoint freshness is evaluated separately during operation.
 
+The Go reference checkpoint store exports the same digest through
+`DurableFingerprint`. Use `VerifyRecovery` with the independently retained
+checkpoint floor and digest. The fingerprint describes authenticated
+history across the two implementations. Their database files use different
+storage formats.
+
 ## Operation and failure handling
 
 Normal startup only opens the existing store. Missing/empty/corrupt state,
