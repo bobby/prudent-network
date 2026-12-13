@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.prudent.mobile.runtimetest">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <application android:allowBackup="false" android:label="Prudent enrollment runtime test" />
+    <instrumentation
+        android:name=".EnrollmentRuntimeTest"
+        android:targetPackage="org.prudent.mobile.runtimetest" />
+</manifest>
