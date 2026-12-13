@@ -707,6 +707,50 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
     marker.unlink()
 
 
+def check_signer_time_at_release(directory, inventory, issue, manifest, marker_dir, deadline_ms):
+    # The signer and inventory transaction stay real. Only wall time changes
+    # when the test connection returns from its durable SQLite commit.
+    signer_with_clock_change = """
+import runpy
+import sqlite3
+import sys
+import time
+
+release_ns = None
+clock = time.time_ns
+connect = sqlite3.connect
+sample_ms = int(sys.argv[1])
+
+class CommitClock(sqlite3.Connection):
+    def commit(self):
+        global release_ns
+        super().commit()
+        release_ns = sample_ms * 1_000_000
+
+sqlite3.connect = lambda *args, **kwargs: connect(*args, factory=CommitClock, **kwargs)
+time.time_ns = lambda: clock() if release_ns is None else release_ns
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+    for case, sample_ms, reason in (
+        ("expired", deadline_ms, "certificate expired before release"),
+        ("regressed", 1, "signer clock is below the retained issuance time floor or invalid"),
+    ):
+        path = directory / f"release-{case}.sqlite"
+        run(*inventory, "backup", "--out", path)
+        candidate = inventory_at(path)
+        result = subprocess.run(
+            (sys.executable, "-B", "-c", signer_with_clock_change, str(sample_ms), *candidate[1:],
+             *issue[len(inventory):], "--ca", directory / "trust.crt", "--manifest", manifest,
+             "--withdrawal-dir", marker_dir),
+            capture_output=True, timeout=12, check=False,
+        )
+        require(result.returncode != 0 and result.stderr.strip() == reason.encode() and not result.stdout,
+                f"issuer did not suppress output for {case} time after commit")
+        require(json.loads(run(*candidate, "snapshot"))["generation"] == 1,
+                "the release check lost the committed certificate record")
+
+
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
     os.environ["NEBULA_WITHDRAWAL_DEPLOYMENT"] = DEPLOYMENT
     for ca in ("original", "renewal"):
@@ -755,6 +799,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                      "--network", f"10.252.0.{index}/24", "--max-duration-seconds", "900")
             if index == 2:
                 check_regressed_signer(directory, inventory, issue, manifest, marker_dir, name)
+                check_signer_time_at_release(directory, inventory, issue, manifest, marker_dir, claims["not_after_ms"])
                 stale_manifest = directory / "expired-manifest.yaml"
                 stale_manifest.write_text(json.dumps(claims | {"not_after_ms": 1}))
                 require_rejected("no permitted certificate lifetime remains", *issue,
@@ -1238,6 +1283,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "inventory_recovery_checked": signing_fixture is not None,
             "clock_regression_blocked_issuance": authority_fixture is not None,
             "clock_regression_permitted_withdrawal": authority_fixture is not None,
+            "expired_certificate_suppressed_at_release": authority_fixture is not None,
+            "regressed_clock_suppressed_certificate_at_release": authority_fixture is not None,
             "recovery_checked_signer_floor": signing_fixture is not None,
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,

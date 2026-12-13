@@ -77,10 +77,12 @@ The ID must match the value used when projecting manifests and markers and
 when signing publications. A mismatched inventory refuses the operation
 before the publisher reconciles records or signs a snapshot.
 
-Verify the signer's clock before initializing its inventory. The issuer
-blocks certificate release when its clock falls below the retained floor.
-Local withdrawal remains available. The revised inventory schema records
-each certificate's public host key. Earlier pre-release inventories lack
+Verify the signer's clock before initializing its inventory. The issuer checks
+time both before and after the inventory commit. If the clock regresses
+or the certificate expires across that commit, the issuer withholds the
+certificate bytes and keeps the committed fingerprint available for
+withdrawal. Local withdrawal remains available. The revised inventory schema
+records each certificate's public host key. Earlier pre-release inventories lack
 that information and cannot be opened by the new signer. Retain them as
 restricted evidence and retire the earlier deployment's CA trust before
 reprovisioning a fresh inventory and receiver baseline.
