@@ -8,6 +8,9 @@ import sys
 import tempfile
 import unittest
 
+import test_pilot_delivery as delivery_fixture
+import test_pilot_withdrawal as withdrawal_fixture
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/pilot-candidate-approval.py"
 
 
@@ -109,3 +112,74 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
             self.assertNotIn(str(self.directory), result.stderr)
+
+    def prepare_review(self):
+        delivery = delivery_fixture.PilotDeliveryTests()
+        withdrawal = withdrawal_fixture.PilotWithdrawalTests()
+        for evidence in (delivery, withdrawal):
+            self.addCleanup(evidence.doCleanups)
+            evidence.setUp()
+            result, _ = evidence.invoke()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.files.update({"delivery-plan": delivery.plan_file, "withdrawal-plan": withdrawal.plan_file})
+        approval = self.prepare()["approval_sha256"]
+        for evidence in (delivery, withdrawal):
+            result = json.loads(evidence.results_file.read_bytes())
+            evidence.results_file.write_text(json.dumps(result | {"approval_sha256": approval}))
+        options = (
+            "--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval,
+            "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
+            "--issuance-roster", withdrawal.roster_file, "--snapshot", withdrawal.snapshot,
+            "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
+            "--receipt-directory", withdrawal.receipt_dir,
+        )
+        return options, delivery, withdrawal
+
+    def test_review_checks_both_artifacts_and_preserves_redaction(self):
+        options, delivery, withdrawal = self.prepare_review()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertTrue(summary["delivery"]["delivery_checks_pass"])
+        self.assertTrue(summary["delivery"]["isolation_checks_pass"])
+        self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+        approval = self.prepare()["approval_sha256"]
+        for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
+                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
+            self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_review_reports_both_checks_for_incomplete_observations(self):
+        options, delivery, withdrawal = self.prepare_review()
+        results = json.loads(delivery.results_file.read_bytes())
+        missing = results["observations"].pop()
+        delivery.results_file.write_text(json.dumps(results))
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertFalse(summary["delivery"]["isolation_checks_pass"])
+        self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+        results["observations"].append(missing)
+        delivery.results_file.write_text(json.dumps(results))
+        (withdrawal.receipt_dir / "ordinary-a-r01.json").unlink()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["delivery_and_withdrawal_checks_pass"])
+        self.assertTrue(summary["delivery"]["isolation_checks_pass"])
+        self.assertFalse(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_rejects_mixed_approvals_and_mixed_run_observations(self):
+        options, _, withdrawal = self.prepare_review()
+        result = self.invoke("review", *options, "--site-b-approved-sha256", "55" * 32)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("the two recorded Site approvals differ", result.stderr)
+        old = json.loads(withdrawal.results_file.read_bytes())
+        withdrawal.results_file.write_text(json.dumps(old | {"approval_sha256": "54" * 32}))
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unable to check withdrawal evidence", result.stderr)
