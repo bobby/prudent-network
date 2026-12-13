@@ -401,7 +401,7 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
             [0xaa; 16],
             CommitmentOpening::new([0x31; 32]),
             AnchorEntropy::new([0x32; 32]),
-            now,
+            prudent_core::clock::FixedClock::new(now).decision(),
         )
         .await
         .expect("logged issuance");
