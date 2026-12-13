@@ -114,6 +114,9 @@ standard network tool without importing its identity keys into Prudent.
   Preserve the Rust–Go byte-equality gate for frozen protocol contracts. Keep
   test inputs and findings scoped to the claims actually exercised.
 
-The proposal leaves the application and transport selection open. The pilot
-operator must accept an explicit deployment profile before exercising real
-sensitive traffic.
+ADR-0085 records the subsequent selection of self-hosted SimpleX over
+Nebula with a plain-LAN control. The
+[SimpleX cryptographic inventory](../docs/consumer-cryptography.md#simplex-on-the-selected-pilot-path)
+ties the synthetic profile observations to the pinned Linux binaries.
+Both Site operators must approve the concrete deployment profile, and the
+independent review and field acceptance gates apply before sensitive use.

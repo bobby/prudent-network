@@ -201,6 +201,28 @@ def verify_contact(first, second, first_name, second_name):
                 "SimpleX did not confirm contact verification")
 
 
+def reported_pq_ratchet(first_connection, second_connection):
+    # In the pinned client, these are the active send and receive states.
+    # The separate pqSupport field only indicates capability.
+    states = [connection.get(direction)
+              for connection in (first_connection, second_connection)
+              for direction in ("pqSndEnabled", "pqRcvEnabled")]
+    if all(state is True for state in states):
+        return "enabled_in_both_directions_at_both_endpoints"
+    if all(state is False for state in states):
+        return "disabled_in_both_directions_at_both_endpoints"
+    return "mixed_or_unreported"
+
+
+def verify_direct_pq_ratchet(first, second, first_name, second_name):
+    first_connection = first.command(f"/code {second_name}")["contact"]["activeConn"]
+    second_connection = second.command(f"/code {first_name}")["contact"]["activeConn"]
+    observed = reported_pq_ratchet(first_connection, second_connection)
+    require(observed == "enabled_in_both_directions_at_both_endpoints",
+            f"pinned direct chat did not report bidirectional PQ ratcheting: {observed}")
+    return observed
+
+
 def reject_other_contact_code(client, expected_contact, other_contact):
     expected_code = client.command(f"/code {expected_contact}")["connectionCode"]
     other_code = client.command(f"/code {other_contact}")["connectionCode"]
@@ -319,6 +341,12 @@ def verify_group_separation(alice, bob, carol):
     carol.command(f"/_send #{private_ids['Carol']} text {reply}")
     alice.event("newChatItems", lambda event: has_message(event, reply))
 
+    private_connections = (
+        alice.command(f"/info {private} @Carol")["member"]["activeConn"],
+        carol.command(f"/info {private} @Alice")["member"]["activeConn"],
+    )
+    private_ratchet = reported_pq_ratchet(*private_connections)
+
     # The direct connection and a different private group both remain live.
     bob.command(f"/j {private}", expect_rejection=True)
     control_message = "synthetic-separate-group-control"
@@ -332,6 +360,7 @@ def verify_group_separation(alice, bob, carol):
     return {
         "uninvited_join": "rejected",
         "private_delivery": "delivered_both_directions",
+        "sampled_group_pair_reported_pq_ratchet": private_ratchet,
         "private_delivery_to_uninvited_contact": "not_observed_for_8_seconds",
         "other_group_delivery_to_contact": "delivered",
         "direct_contact_delivery": "delivered",

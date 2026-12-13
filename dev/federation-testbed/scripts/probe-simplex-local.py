@@ -15,7 +15,7 @@ from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
     CHAT_API_PORT, check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
-    reject_other_contact_code, verify_contact, verify_group_removal, verify_group_separation,
+    reject_other_contact_code, verify_contact, verify_direct_pq_ratchet, verify_group_removal, verify_group_separation,
     verify_group_sender_attribution, verify_transfer,
 )
 
@@ -46,6 +46,7 @@ def conduct(directory, assets, group_check, restart_check):
         alpha, beta = "synthetic-local-text-alpha", "synthetic-local-text-beta"
         exchange(alice, bob, "Bob", alpha)
         exchange(bob, alice, "Alice", beta)
+        direct_ratchet = verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
         size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
         group = None
@@ -73,6 +74,7 @@ def conduct(directory, assets, group_check, restart_check):
             "internet_route": "absent_ipv4_and_ipv6",
             "direct_chat_code": "matched_and_verified_on_both_clients",
             "direct_messages_received": 2,
+            "direct_reported_pq_ratchet": direct_ratchet,
             "xftp_bytes_verified": size,
             "relay_files_without_fixture_plaintext": relay_files,
             "application_path": "SMP_and_XFTP_on_isolated_LAN",
