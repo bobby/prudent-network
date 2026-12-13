@@ -30,11 +30,12 @@ class EnrollmentIdentityStore(context: Context) {
     }
 
     /** Create a fresh identity as an explicit enrollment operation. */
-    fun create(): EnrollmentSigner = withIdentityLock {
+    fun create(prepareEnrollment: () -> Unit = {}): EnrollmentSigner = withIdentityLock {
         val keystore = openKeystore()
         check(!enrollment.exists() && !keystore.containsAlias(KEY_ALIAS)) {
             "Prudent identity already exists or needs recovery"
         }
+        prepareEnrollment()
         val seed = ByteArray(SEED_SIZE)
         try {
             SecureRandom().nextBytes(seed)

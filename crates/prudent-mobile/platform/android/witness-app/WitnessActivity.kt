@@ -5,28 +5,40 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.text.InputFilter
+import android.text.InputType
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import java.io.IOException
-import java.io.InputStream
 import org.prudent.mobile.EnrollmentIdentityStore
+import uniffi.prudent_mobile.PendingMobileEnrollment
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
     private lateinit var deployment: ByteArray
     private lateinit var store: EnrollmentIdentityStore
+    private lateinit var profile: WalletProfile
     private lateinit var status: TextView
     private lateinit var identity: TextView
     private lateinit var openIdentity: Button
     private lateinit var createIdentity: Button
     private lateinit var importKey: Button
+    private lateinit var importOffer: Button
+    private lateinit var verifyOffer: Button
+    private lateinit var discardOffer: Button
+    private lateinit var exportCredential: Button
+    private var pendingOffer: PendingMobileEnrollment? = null
     private var thumbprint: String? = null
     private var pendingAuthorization: ByteArray? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val padding = (20 * resources.displayMetrics.density).toInt()
@@ -42,6 +54,7 @@ class WitnessActivity : Activity() {
             deployment = assets.open("deployment-id").use { it.readBounded(DEPLOYMENT_BYTES) }
             check(deployment.size == DEPLOYMENT_BYTES)
             store = EnrollmentIdentityStore(this)
+            profile = WalletProfile(this)
         } catch (_: Exception) {
             status.text = "The approved deployment configuration could not be loaded. Contact your Site operator."
             content.addView(status)
@@ -62,10 +75,29 @@ class WitnessActivity : Activity() {
                 .setPositiveButton("Create identity") { _, _ -> loadIdentity(create = true) }
                 .show()
         }
+        importOffer = content.button("Redeem witnessed offer") {
+            launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_OFFER)
+        }
+        verifyOffer = content.button("Verify credential") { verifyPending() }
+        discardOffer = content.button("Discard pending credential") {
+            AlertDialog.Builder(this)
+                .setTitle("Discard this pending credential?")
+                .setMessage("Ask the witness for a new offer before trying again.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Discard") { _, _ ->
+                    closePending()
+                    updateButtons()
+                    status.text = "Pending credential discarded."
+                }
+                .show()
+        }
+        exportCredential = content.button("Save verified member credential") {
+            launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_CREDENTIAL)
+        }
         importKey = content.button("Authorize Mobile Nebula public key") {
             launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_KEY)
         }
-        importKey.isEnabled = false
+        updateButtons()
         status.text = "Open your existing identity or create one with your witness present."
         content.addView(status)
     }
@@ -74,20 +106,26 @@ class WitnessActivity : Activity() {
         thumbprint = null
         identity.text = ""
         runOperation("The identity could not be opened or created. Ask the Site operator about recovery.", {
-            val signer = if (create) store.create() else store.open()
-            signer.use { it.thumbprint().hex() }
+            val signer = if (create) store.create(profile::prepareFirstEnrollment) else store.open()
+            signer.use { signer ->
+                profile.open().close()
+                signer.thumbprint().hex()
+            }
         }) { value ->
             thumbprint = value
             identity.text = "Device identity to compare in person\n$value"
-            status.text = "Save the public key from Mobile Nebula, then select that file to authorize it for this deployment."
+            status.text = "Compare the full identity with your witness before redeeming an offer."
         }
     }
 
     @Suppress("DEPRECATION")
     private fun launchPicker(action: String, request: Int) {
         val picker = Intent(action).addCategory(Intent.CATEGORY_OPENABLE)
-            .setType(if (request == PICK_KEY) "*/*" else "application/octet-stream")
-        if (request == SAVE_AUTHORIZATION) picker.putExtra(Intent.EXTRA_TITLE, "nebula-host-authorization.cbor")
+            .setType(if (action == Intent.ACTION_OPEN_DOCUMENT) "*/*" else "application/octet-stream")
+        when (request) {
+            SAVE_AUTHORIZATION -> picker.putExtra(Intent.EXTRA_TITLE, "nebula-host-authorization.cbor")
+            SAVE_CREDENTIAL -> picker.putExtra(Intent.EXTRA_TITLE, "member-credential.cbor")
+        }
         try {
             startActivityForResult(picker, request)
         } catch (_: android.content.ActivityNotFoundException) {
@@ -102,14 +140,20 @@ class WitnessActivity : Activity() {
         val uri = data?.data
         when (request) {
             PICK_KEY -> if (result == RESULT_OK && uri != null) authorize(uri)
+            PICK_OFFER -> if (result == RESULT_OK && uri != null) enterPin(uri)
+            SAVE_CREDENTIAL -> if (result == RESULT_OK && uri != null && thumbprint != null) {
+                runOperation("The credential could not be saved. Try saving it again.", {
+                    saveOutput(uri, profile.readCredential())
+                }) {
+                    status.text = "Verified credential saved. Give it to your witness through the approved private channel."
+                }
+            }
             SAVE_AUTHORIZATION -> {
                 val authorization = pendingAuthorization
                 pendingAuthorization = null
                 if (result == RESULT_OK && uri != null && authorization != null) {
                     runOperation("Could not save the authorization. Select the public key to try again.", {
-                        val output = contentResolver.openOutputStream(uri, "wt")
-                            ?: throw IOException("Could not open selected output")
-                        output.use { it.write(authorization) }
+                        saveOutput(uri, authorization)
                     }) {
                         status.text = "Authorization saved. Give this file to your witness through the approved private channel."
                     }
@@ -118,6 +162,72 @@ class WitnessActivity : Activity() {
                 }
             }
         }
+    }
+
+    private fun enterPin(uri: Uri) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            filters = arrayOf(InputFilter.LengthFilter(MAX_PIN_CHARACTERS))
+            hint = "Offer PIN, if supplied"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Redeem the approved Site offer")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Redeem") { _, _ ->
+                val pin = input.text.toString().takeIf { it.isNotEmpty() }
+                input.text.clear()
+                redeem(uri, pin)
+            }
+            .setOnDismissListener { input.text.clear() }
+            .show()
+    }
+
+    private fun redeem(uri: Uri, pin: String?) {
+        val expected = thumbprint ?: return
+        if (pendingOffer != null) return
+        runOperation("The offer could not be redeemed. Check with your witness before using a new offer.", {
+            val offer = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_OFFER_BYTES) }
+                ?: throw IOException("Could not open the selected offer")
+            try {
+                store.open().use { signer ->
+                    check(signer.thumbprint().hex() == expected)
+                    profile.open().use { wallet -> wallet.redeemOffer(signer, offer, pin) }
+                }
+            } finally {
+                offer.fill(0)
+            }
+        }) { pending ->
+            pendingOffer = pending
+            status.text = "The offer was redeemed. Verify the credential against the current Site status and log."
+        }
+    }
+
+    private fun verifyPending() {
+        val pending = pendingOffer ?: return
+        runOperation("Verification did not finish. Check your approved Site connection, then retry verification or ask your witness for help.", {
+            profile.open().use { wallet -> profile.saveCredential(wallet.verifyPending(pending)) }
+        }) {
+            closePending()
+            status.text = "Credential verified. Save it and authorize the public key from the original Mobile Nebula setup."
+        }
+    }
+
+    private fun closePending() {
+        pendingOffer?.close()
+        pendingOffer = null
+    }
+
+    override fun onDestroy() {
+        closePending()
+        super.onDestroy()
+    }
+
+    private fun saveOutput(uri: Uri, bytes: ByteArray) {
+        val output = contentResolver.openOutputStream(uri, "wt")
+            ?: throw IOException("Could not open selected output")
+        output.use { it.write(bytes) }
     }
 
     private fun authorize(uri: Uri) {
@@ -136,19 +246,31 @@ class WitnessActivity : Activity() {
     }
 
     private fun <T> runOperation(failure: String, operation: () -> T, success: (T) -> Unit) {
-        openIdentity.isEnabled = false
-        createIdentity.isEnabled = false
-        importKey.isEnabled = false
+        updateButtons(busy = true)
+        status.text = "Working…"
         Thread {
             val outcome = runCatching(operation)
             runOnUiThread {
-                if (isDestroyed || isFinishing) return@runOnUiThread
-                openIdentity.isEnabled = true
-                createIdentity.isEnabled = true
+                if (isDestroyed || isFinishing) {
+                    (outcome.getOrNull() as? PendingMobileEnrollment)?.close()
+                    return@runOnUiThread
+                }
                 outcome.fold(success) { status.text = failure }
-                importKey.isEnabled = thumbprint != null
+                updateButtons()
             }
         }.start()
+    }
+
+    private fun updateButtons(busy: Boolean = false) {
+        val ready = !busy && thumbprint != null
+        val pending = pendingOffer != null
+        openIdentity.isEnabled = !busy && !pending
+        createIdentity.isEnabled = !busy && !pending
+        importOffer.isEnabled = ready && !pending
+        verifyOffer.isEnabled = ready && pending
+        discardOffer.isEnabled = ready && pending
+        exportCredential.isEnabled = ready && profile.hasCredential()
+        importKey.isEnabled = ready
     }
 
     private fun LinearLayout.button(label: String, action: () -> Unit): Button =
@@ -158,23 +280,15 @@ class WitnessActivity : Activity() {
             addView(button)
         }
 
-    private fun InputStream.readBounded(limit: Int): ByteArray {
-        val bytes = ByteArray(limit + 1)
-        var count = 0
-        while (count < bytes.size) {
-            val read = read(bytes, count, bytes.size - count)
-            if (read == -1) return bytes.copyOf(count)
-            if (read == 0) throw IOException("Could not read selected file")
-            count += read
-        }
-        throw IOException("Selected file is too large")
-    }
-
     private fun ByteArray.hex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
     private companion object {
         const val PICK_KEY = 1
         const val SAVE_AUTHORIZATION = 2
+        const val PICK_OFFER = 3
+        const val SAVE_CREDENTIAL = 4
+        const val MAX_OFFER_BYTES = 8192
+        const val MAX_PIN_CHARACTERS = 1024
         const val DEPLOYMENT_BYTES = 32
         const val MAX_IMPORT_BYTES = 512
     }
