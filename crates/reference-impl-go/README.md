@@ -116,6 +116,14 @@ earliest credential, status or checkpoint deadline. The relying protocol still
 verifies proof of possession before using a membership result for a peer.
 
 
+The logged status-mutation witness independently regenerates the complete
+COSE Sign1 and private inclusion bundle. It verifies the expected Site
+binding even when two Sites share signing keys, the 24-hour event window,
+the monotonic revocation value, and inclusion against a pinned signed
+checkpoint. The feed consumer still owns per-Site sequencing, gap handling
+and bucket applicability.
+[Mutation fixture](../../spec/vectors/status-mutation/README.md)
+
 The Site root transition witness implements the bounded claim and proof bundle
 from ADR-0142. Go independently regenerates the scheduled and recovery bundles
 and verifies both signature legs of each approval, quorum and lineage

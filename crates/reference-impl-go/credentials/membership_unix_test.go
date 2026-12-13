@@ -44,7 +44,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 		}
 		// A synthetic entry starts with an empty inclusion path. The
 		// independent tlog oracle replaces its log identity and proof below.
-		return loggedFixtureBytes(loggedHybrid44{wire: wire, size: 1})
+		return loggedFixtureBytes(loggedEnvelope{wire: wire, size: 1})
 	}
 	group := func(capabilities, sites []string) loggedTestArtifact {
 		t.Helper()

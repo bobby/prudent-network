@@ -29,7 +29,7 @@ func LoggedReceiptReference(wire []byte) (transparency.CheckpointReference, erro
 	return logged.reference(), nil
 }
 
-func (l loggedHybrid44) reference() transparency.CheckpointReference {
+func (l loggedEnvelope) reference() transparency.CheckpointReference {
 	return transparency.CheckpointReference{TreeSize: l.size, RootHash: l.root}
 }
 
@@ -46,7 +46,7 @@ func VerifyLoggedMember(wire []byte, issuer string, keys KeySet, log CredentialL
 	if err != nil {
 		return nil, err
 	}
-	if err := logged.verifyReceipt("member-vc", keys, log, receipt, nowMS); err != nil {
+	if err := logged.verifyReceipt("member-vc", nil, keys, log, receipt, nowMS); err != nil {
 		return nil, err
 	}
 	return claim, nil
@@ -64,7 +64,7 @@ func VerifyLoggedXSite(wire []byte, issuer string, keys KeySet, log CredentialLo
 	if err != nil {
 		return nil, err
 	}
-	if err := logged.verifyReceipt("x-site-trust", keys, log, receipt, nowMS); err != nil {
+	if err := logged.verifyReceipt("x-site-trust", nil, keys, log, receipt, nowMS); err != nil {
 		return nil, err
 	}
 	return claim, nil
@@ -82,13 +82,13 @@ func VerifyLoggedFederationGroup(wire []byte, issuer string, keys KeySet, log Cr
 	if err != nil {
 		return nil, err
 	}
-	if err := logged.verifyReceipt("federation-group", keys, log, receipt, nowMS); err != nil {
+	if err := logged.verifyReceipt("federation-group", nil, keys, log, receipt, nowMS); err != nil {
 		return nil, err
 	}
 	return claim, nil
 }
 
-func (l loggedHybrid44) verifyReceipt(purpose string, issuer KeySet, log CredentialLogPin,
+func (l loggedEnvelope) verifyReceipt(purpose string, binding []byte, issuer KeySet, log CredentialLogPin,
 	receipt transparency.CheckpointReceipt, nowMS uint64) error {
 	if !receipt.ValidAt(nowMS) {
 		return ErrTime
@@ -97,10 +97,10 @@ func (l loggedHybrid44) verifyReceipt(purpose string, issuer KeySet, log Credent
 	if log.Origin != floor.Origin || log.ID != floor.LogID {
 		return ErrCredentialReceipt
 	}
-	return l.verifyInclusion(purpose, nil, issuer, log.ID, receipt.Reference())
+	return l.verifyInclusion(purpose, binding, issuer, log.ID, receipt.Reference())
 }
 
-func (l loggedHybrid44) verifyInclusion(purpose string, binding []byte, issuer KeySet,
+func (l loggedEnvelope) verifyInclusion(purpose string, binding []byte, issuer KeySet,
 	logID [32]byte, reference transparency.CheckpointReference) error {
 	if l.log != logID || l.reference() != reference {
 		return ErrCredentialReceipt
