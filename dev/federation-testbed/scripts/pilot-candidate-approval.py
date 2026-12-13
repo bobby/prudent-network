@@ -16,16 +16,19 @@ MAX_CHECK_REPORT_BYTES = 64 * 1024
 def candidate_binding(args):
     if not text_pattern(args.run_id, SHA256) or args.run_id == "0" * 64:
         raise InputError("invalid pilot run identifier")
-    binding = {"version": 1, "purpose": "two-site-pilot-candidate-approval", "run_id": args.run_id}
-    for name, path in (
-        ("candidate_record", args.candidate_record),
-        ("delivery_plan", args.delivery_plan),
-        ("withdrawal_plan", args.withdrawal_plan),
-    ):
-        raw = read_bounded(path)
-        if not raw:
-            raise InputError("candidate record and plans must be nonempty")
-        binding[f"{name}_sha256"] = hashlib.sha256(raw).hexdigest()
+    candidate = read_bounded(args.candidate_record)
+    if not candidate:
+        raise InputError("candidate record must be nonempty")
+    binding = {
+        "version": 1,
+        "purpose": "two-site-pilot-candidate-approval",
+        "run_id": args.run_id,
+        "candidate_record_sha256": hashlib.sha256(candidate).hexdigest(),
+        "delivery_plan_sha256": validated_plan_digest("delivery", args.delivery_plan),
+        "withdrawal_plan_sha256": validated_plan_digest(
+            "withdrawal", args.withdrawal_plan, "--issuance-roster", args.issuance_roster,
+        ),
+    }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
     binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
     return binding
@@ -41,7 +44,7 @@ def verify_site_digests(args, binding):
         raise InputError("run, candidate record or plan differs from the jointly approved version")
 
 
-def check_report(kind, measurement, *arguments):
+def check_report(kind, measurement, *arguments, description=None):
     script = Path(__file__).with_name(f"check-pilot-{kind}.py")
     try:
         result = subprocess.run(
@@ -53,8 +56,20 @@ def check_report(kind, measurement, *arguments):
         if not isinstance(report, dict) or report.get("measurement") != measurement:
             raise InputError("unexpected checker report")
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
-        raise InputError(f"unable to check {kind} evidence with the approved files") from error
+        subject = description or f"{kind} evidence with the approved files"
+        raise InputError(f"unable to check {subject}") from error
     return result.returncode == 0, report
+
+
+def validated_plan_digest(kind, path, *arguments):
+    valid, report = check_report(
+        kind, f"pilot-{kind}-plan", "--plan", path, "--validate-plan", *arguments,
+        description=f"{kind} plan",
+    )
+    digest = report.get("plan_sha256")
+    if not valid or not text_pattern(digest, SHA256):
+        raise InputError(f"invalid {kind} plan validation result")
+    return digest
 
 
 def review_evidence(args, binding):
@@ -90,6 +105,7 @@ def main(argv=None):
     files.add_argument("--candidate-record", type=Path, required=True)
     files.add_argument("--delivery-plan", type=Path, required=True)
     files.add_argument("--withdrawal-plan", type=Path, required=True)
+    files.add_argument("--issuance-roster", type=Path, required=True)
     commands.add_parser("prepare", parents=[files], help="compute the digest to review at both Sites")
     approvals = argparse.ArgumentParser(add_help=False)
     approvals.add_argument("--site-a-approved-sha256", required=True)
@@ -97,7 +113,7 @@ def main(argv=None):
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
     review = commands.add_parser("review", parents=[files, approvals],
                                  help="check delivery and withdrawal evidence for the approved run")
-    for name in ("delivery-results", "withdrawal-results", "issuance-roster", "snapshot", "publisher",
+    for name in ("delivery-results", "withdrawal-results", "snapshot", "publisher",
                  "prudent-meshd", "receipt-directory"):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)

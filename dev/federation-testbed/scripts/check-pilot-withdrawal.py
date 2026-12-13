@@ -42,6 +42,8 @@ def expected_checks(plan):
     object_fields(plan, {"version", "receivers", "credentials", "limits", "deployment",
                          "publisher_deployment_sha256", "receipt_collections", "issuance_baseline"},
                   "withdrawal plan")
+    if not version_one(plan["version"]):
+        raise InputError("unsupported withdrawal plan version")
     if (not all(text_pattern(plan[key], SHA256) for key in ("deployment", "publisher_deployment_sha256"))
             or plan["deployment"] == "00" * 32):
         raise InputError("invalid approved deployment or publisher binding")
@@ -320,10 +322,11 @@ def worksheet(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--approved-plan-sha256", required=True)
-    parser.add_argument("--approval-sha256", required=True)
+    parser.add_argument("--approved-plan-sha256")
+    parser.add_argument("--approval-sha256")
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--results", type=Path)
+    output.add_argument("--validate-plan", action="store_true", help="validate a plan before approval")
     output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     parser.add_argument("--issuance-roster", type=Path, required=True)
     parser.add_argument("--snapshot", type=Path)
@@ -332,11 +335,24 @@ def main():
     parser.add_argument("--receipt-directory", type=Path)
     args = parser.parse_args()
     verification = (args.snapshot, args.publisher, args.prudent_meshd, args.receipt_directory)
+    approvals = (args.approved_plan_sha256, args.approval_sha256)
+    if args.validate_plan:
+        if any(option is not None for option in (*verification, *approvals)):
+            parser.error("--validate-plan uses the plan and issuance roster")
+    elif any(option is None for option in approvals):
+        parser.error("--worksheet and --results require both approval digests")
     if args.worksheet and any(option is not None for option in verification):
         parser.error("--worksheet uses the approved plan and issuance roster")
     if args.results is not None and any(option is None for option in verification):
         parser.error("--results requires --snapshot, --publisher, --prudent-meshd and --receipt-directory")
     try:
+        if args.validate_plan:
+            raw, plan = read_json(args.plan)
+            _, fingerprints, _ = expected_checks(plan)
+            verify_issuance_roster(args.issuance_roster, plan, fingerprints)
+            print(json.dumps({"measurement": "pilot-withdrawal-plan",
+                              "plan_sha256": hashlib.sha256(raw).hexdigest()}))
+            return 0
         if args.worksheet:
             print(json.dumps(worksheet(args), indent=2))
             return 0

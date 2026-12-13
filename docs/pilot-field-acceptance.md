@@ -23,20 +23,23 @@ inventory and configuration in restricted operator storage. Use labels such as
 | Recovery baseline | Candidate and fallback binaries, backup references, restore verification steps, and access to the local consoles during an uplink outage. Document any signing-key operation independently from the application relay restore. |
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
-and the [withdrawal plan](#check-effective-nebula-withdrawal) in restricted
-storage. Generate a fresh run identifier for each drill, including reruns with
-identical files. Keep it with the restricted approval record and compute a
-single approval digest for that run and the three exact files.
+and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
+in restricted storage. Generate a fresh run identifier for each drill,
+including reruns with identical files. The approval digest binds that run,
+the candidate record and both plans. The withdrawal plan binds the exact
+issuance roster digest.
 
 ```sh
 pilot_run_id=$(openssl rand -hex 32)
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" \
-  --withdrawal-plan "$private_withdrawal_plan"
+  --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster"
 ```
 
-Each Site operator reviews all three files and retains the same
+Preflight checks the planned delivery routes, receiver coverage and exact issuance
+roster before producing an approval digest. Each Site operator reviews the
+candidate record, plans and roster and retains the same
 `approval_sha256` with their confirmation through the agreed authenticated
 channel. Keep each operator's confirmation and its digest in the restricted
 approval record. Before the drill, compare the independently retained approvals
@@ -46,7 +49,7 @@ with the exact files the Sites intend to use.
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" \
-  --withdrawal-plan "$private_withdrawal_plan" \
+  --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
 ```
 
@@ -54,6 +57,9 @@ A successful verification supplies the approval digest and both plan digests
 for the evidence checkers. Keep the output with the restricted approval record.
 If any candidate details, roster, route or limit changes, have both operators
 review and approve the updated files before collecting evidence for the new run.
+If preflight rejects a plan, run the corresponding checker with
+`--plan FILE --validate-plan` to see the specific reason. Include
+`--issuance-roster FILE` for the withdrawal checker.
 
 First validate the existing [federation testbed](../dev/federation-testbed/README.md)
 on the pinned candidate. On each physical device, provision only the pilot

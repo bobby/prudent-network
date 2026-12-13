@@ -20,19 +20,25 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.run_id = "52" * 32
+        self.delivery = delivery_fixture.PilotDeliveryTests()
+        self.withdrawal = withdrawal_fixture.PilotWithdrawalTests()
+        for fixture in (self.delivery, self.withdrawal):
+            self.addCleanup(fixture.doCleanups)
+            fixture.setUp()
         self.files = {
             "candidate-record": self.directory / "candidate-private.txt",
-            "delivery-plan": self.directory / "delivery-plan.json",
-            "withdrawal-plan": self.directory / "withdrawal-plan.json",
+            "delivery-plan": self.delivery.plan_file,
+            "withdrawal-plan": self.withdrawal.plan_file,
         }
         self.files["candidate-record"].write_bytes(b"synthetic-private-topology\n")
-        self.files["delivery-plan"].write_bytes(b'{"version":1,"routes":[]}\n')
-        self.files["withdrawal-plan"].write_bytes(b'{"version":1,"receivers":[]}\n')
+        self.files["delivery-plan"].write_text(json.dumps(self.delivery.plan))
+        self.files["withdrawal-plan"].write_text(json.dumps(self.withdrawal.plan))
 
     def invoke(self, command, *options):
         files = [argument for name, path in self.files.items() for argument in (f"--{name}", str(path))]
         return subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), command, "--run-id", self.run_id, *files, *options],
+            [sys.executable, "-B", str(SCRIPT), command, "--run-id", self.run_id, *files,
+             "--issuance-roster", str(self.withdrawal.roster_file), *options],
             check=False, capture_output=True, text=True, timeout=10,
         )
 
@@ -113,15 +119,36 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             self.assertNotIn(str(self.directory), result.stderr)
 
+    def test_prepare_rejects_invalid_plan_coverage_before_issuing_a_digest(self):
+        for kind, field in (("delivery", "routes"), ("withdrawal", "receivers")):
+            with self.subTest(kind=kind):
+                path = self.files[f"{kind}-plan"]
+                original = path.read_bytes()
+                plan = json.loads(original)
+                plan[field].pop()
+                path.write_text(json.dumps(plan))
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f"unable to check {kind} plan", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(str(path), result.stderr)
+                path.write_bytes(original)
+
+    def test_prepare_and_verify_reject_a_changed_issuance_roster(self):
+        approval = self.prepare()["approval_sha256"]
+        roster = self.withdrawal.roster_file
+        roster.write_bytes(roster.read_bytes() + b"\n")
+        for result in (self.invoke("prepare"), self.verify(approval, approval)):
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("unable to check withdrawal plan", result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn(str(roster), result.stderr)
+
     def prepare_review(self):
-        delivery = delivery_fixture.PilotDeliveryTests()
-        withdrawal = withdrawal_fixture.PilotWithdrawalTests()
+        delivery, withdrawal = self.delivery, self.withdrawal
         for evidence in (delivery, withdrawal):
-            self.addCleanup(evidence.doCleanups)
-            evidence.setUp()
             result, _ = evidence.invoke()
             self.assertEqual(result.returncode, 0, result.stderr)
-        self.files.update({"delivery-plan": delivery.plan_file, "withdrawal-plan": withdrawal.plan_file})
         approval = self.prepare()["approval_sha256"]
         for evidence in (delivery, withdrawal):
             result = json.loads(evidence.results_file.read_bytes())
@@ -129,7 +156,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         options = (
             "--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval,
             "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
-            "--issuance-roster", withdrawal.roster_file, "--snapshot", withdrawal.snapshot,
+            "--snapshot", withdrawal.snapshot,
             "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
             "--receipt-directory", withdrawal.receipt_dir,
         )
