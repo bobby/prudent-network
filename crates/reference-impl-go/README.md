@@ -82,6 +82,14 @@ checkpoint profile. Site root verification accepts a checkpoint restored
 against the Site's independently retained floor or advanced through an
 append-only proof. Replaying an unchanged head preserves its observation
 time. The reciprocal corpus covers origin and full-key binding, duplicate
-signers, noncanonical fields, and parser budgets. Go still needs online
-acquisition, a protected store and durable root commits.
+signers, noncanonical fields, and parser budgets.
 [Checkpoint fixtures](../../spec/vectors/checkpoint/README.md)
+
+The Go HTTPS tile source fetches a signed head from one configured log prefix,
+then reconstructs its consistency proof from bounded hash tiles. It verifies
+the head before requesting partial tiles. The caller supplies the accepted
+head and trusted clock, then retains the returned floor and signed note.
+The HTTPS fixture exercises tile boundaries, partial-tile fallback,
+truncation, tampering, redirects and retained-floor checks. Protected storage
+and durable root commits remain open.
+[C2SP tiled transparency logs](https://c2sp.org/tlog-tiles@v1.0.0)
