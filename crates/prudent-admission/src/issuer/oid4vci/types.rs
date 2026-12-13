@@ -17,6 +17,9 @@ pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pr
 /// this string; the wallet echoes it in `CredentialRequest`.
 pub const SUPPORTED_CREDENTIAL_CONFIGURATION_ID: &str = "MeshMembershipCredential";
 
+/// Wire format for a logged Member VC in a credential response.
+pub const MEMBER_CREDENTIAL_FORMAT: &str = "cose_sign_admission_vc";
+
 // --- L7 size caps for JSON String / Vec<String> fields -------------------
 //
 // Every adversary-decoded String/Vec field bounds its length at
@@ -35,7 +38,7 @@ pub const MAX_OID4VCI_SHORT_STRING_BYTES: usize = 1024;
 /// `c_nonce`) and individual pubkey base64 strings inside
 /// `SubjectKeysWire`. ML-DSA-44 pubkey base64 is ~1750 bytes; 4 KiB
 /// leaves headroom for any future PQ pubkey-size bump.
-pub const MAX_OID4VCI_TOKEN_STRING_BYTES: usize = 4 * 1024;
+pub use prudent_core::oid4vci::MAX_OID4VCI_TOKEN_STRING_BYTES;
 
 /// 16 KiB — the full credential envelope (`CredentialResponse.credential`)
 /// and the proof envelope (`ProofOfPossession.cose_sign1`).
@@ -46,6 +49,24 @@ pub const MAX_OID4VCI_ENVELOPE_STRING_BYTES: usize = 16 * 1024;
 /// offer. Realistic deployments cite one configuration; 16 is a
 /// generous cap against array-flood attacks.
 pub const MAX_OID4VCI_CONFIG_IDS: usize = 16;
+
+/// Validate the operator-approved HTTPS base used in the offer and transport.
+pub(crate) fn issuer_base(mut url: url::Url) -> Option<url::Url> {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() >= MAX_OID4VCI_SHORT_STRING_BYTES
+    {
+        return None;
+    }
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Some(url)
+}
 
 /// Internal helper: deserialize a `String` and reject if it exceeds
 /// `cap` bytes. Used via `#[serde(deserialize_with = …)]` per field.

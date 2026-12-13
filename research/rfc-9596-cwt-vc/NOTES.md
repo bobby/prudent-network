@@ -1,3 +1,9 @@
-# RFC 9596 — CBOR Web Token (CWT) Claim Set as a Verifiable Credential Format
+# RFC 9596 — COSE type header
 
-Defines a `vc` claim and supporting structure that lets a CWT carry a W3C Verifiable Credential payload, giving CBOR/COSE-native systems an alternative to the JSON-LD VC encoding. Supports Prudent `ADMISSION.md §3.2`, where admission credentials are issued as CWT-format VCs so they share the same CBOR pipeline as the rest of the wire format (CDDL-checked, deterministic, COSE-signed). Stable RFC.
+RFC 9596 registers the optional protected `typ` header at label 16 for the
+complete COSE object. RFC 8392 separately defines the CWT claim model. Prudent
+uses its own deterministic member claim carried in standard COSE, with the
+purpose authenticated as external AAD.
+[RFC 9596](https://www.rfc-editor.org/rfc/rfc9596.html#section-2) · [RFC 8392](https://www.rfc-editor.org/rfc/rfc8392.html) · [Prudent Admission §3.2](../../ADMISSION.md#32-membership-verifiable-credentials)
+
+The directory name identifies the original archive entry.

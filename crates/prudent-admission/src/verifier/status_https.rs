@@ -11,7 +11,7 @@ use prudent_core::clock::Clock;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::status_list::StatusListBucket;
-use reqwest::{Client, Url};
+use reqwest::{Certificate, Client, Url};
 use tokio::sync::Mutex;
 
 use super::{
@@ -54,6 +54,25 @@ impl HttpsStatusProvider {
         history: StatusHistory,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, StatusError> {
+        Self::for_catalogue(seeds, history, clock, None)
+    }
+
+    /// Use only the supplied TLS root for catalogue requests.
+    pub fn new_with_tls_root(
+        seeds: &[SnapshotBucket],
+        history: StatusHistory,
+        clock: Arc<dyn Clock>,
+        root: Certificate,
+    ) -> Result<Self, StatusError> {
+        Self::for_catalogue(seeds, history, clock, Some(root))
+    }
+
+    fn for_catalogue(
+        seeds: &[SnapshotBucket],
+        history: StatusHistory,
+        clock: Arc<dyn Clock>,
+        root: Option<Certificate>,
+    ) -> Result<Self, StatusError> {
         check_catalogue_size(seeds)?;
         let mut catalogue = BTreeMap::new();
         for seed in seeds {
@@ -62,7 +81,7 @@ impl HttpsStatusProvider {
                 return Err(transport("duplicate configured status URL"));
             }
         }
-        Self::with_catalogue(catalogue, history, clock, false)
+        Self::with_catalogue(catalogue, history, clock, false, root)
     }
 
     /// Build a provider for negative-only reconciliation of previously verified
@@ -90,7 +109,7 @@ impl HttpsStatusProvider {
         }
         let rejected = seeds.len() - catalogue.len();
         Ok((
-            Self::with_catalogue(catalogue, history, clock, true)?,
+            Self::with_catalogue(catalogue, history, clock, true, None)?,
             rejected,
         ))
     }
@@ -100,9 +119,14 @@ impl HttpsStatusProvider {
         history: StatusHistory,
         clock: Arc<dyn Clock>,
         retain_uncatalogued_denials: bool,
+        root: Option<Certificate>,
     ) -> Result<Self, StatusError> {
-        let client = client_builder()
-            .https_only(true)
+        let builder = client_builder().https_only(true);
+        let builder = match root {
+            Some(root) => builder.tls_certs_only([root]),
+            None => builder,
+        };
+        let client = builder
             .build()
             .map_err(|_| transport("status client construction failed"))?;
         Ok(Self {
@@ -544,20 +568,16 @@ mod tests {
                 stream.shutdown().await.unwrap();
             }
         });
-        let mut provider = HttpsStatusProvider::new(
+        let provider = HttpsStatusProvider::new_with_tls_root(
             &[SnapshotBucket {
                 url: url.clone(),
                 envelope_bytes: signed_bucket(&url, &issuer, &key, 0),
             }],
             StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())])),
             clock.clone(),
+            test_root,
         )
         .unwrap();
-        provider.client = client_builder()
-            .https_only(true)
-            .tls_certs_only([test_root])
-            .build()
-            .unwrap();
         let reference = StatusListRef::new(url, 0, 0).unwrap();
         let entry = provider.catalogue.get(&reference.bucket_url).unwrap();
         assert!(matches!(

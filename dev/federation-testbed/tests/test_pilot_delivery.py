@@ -1,0 +1,205 @@
+"""Exercise frozen field-route coverage and redacted output through the CLI."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check-pilot-delivery.py"
+MODES = ("nebula-online", "plain-lan", "outage-restarted")
+FILE_HASH = "a" * 64
+
+
+class PilotDeliveryTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="private-pilot-delivery-")
+        self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.plan_file = self.directory / "approved.json"
+        self.results_file = self.directory / "restricted.json"
+        sites = [
+            [
+                f"{site}-{platform}-{i + 1:02}"
+                for platform, count in (("ios", 5), ("android", 5), ("linux", 2))
+                for i in range(count)
+            ]
+            for site in ("a", "b")
+        ]
+        self.plan = {
+            "version": 1,
+            "endpoints": [
+                {"id": label, "behind_router": label.endswith("linux-01")}
+                for site in sites for label in site
+            ],
+            "deadlines_ms": {mode: {"text": 500, "file": 1000} for mode in MODES},
+            "routes": [
+                {"mode": mode, "sender": sender, "receiver": receiver}
+                for mode in MODES
+                for i, site in enumerate(sites)
+                for sender, receiver in zip(site, sites[1 - i] if mode == "nebula-online" else site[1:] + site[:1])
+            ],
+        }
+        self.observations = [
+            {**route, "outcome": "observed", "text_matches": True, "text_ms": 500, "file_ms": 1000,
+             "sent_sha256": FILE_HASH, "received_sha256": FILE_HASH, "evidence": f"ev-{i:04}"}
+            for i, route in enumerate(self.plan["routes"], start=1)
+        ]
+
+    def invoke(self, *, digest_override=None, result_digest_override=None, results_override=None):
+        encoded = json.dumps(self.plan).encode()
+        self.plan_file.write_bytes(encoded)
+        digest = hashlib.sha256(encoded).hexdigest()
+        if results_override is None:
+            results = {
+                "version": 1, "plan_sha256": result_digest_override or digest,
+                "observations": self.observations,
+            }
+            self.results_file.write_text(json.dumps(results))
+        else:
+            self.results_file.write_text(results_override)
+        process = subprocess.run([
+            sys.executable, "-B", str(SCRIPT),
+            "--plan", str(self.plan_file), "--approved-plan-sha256", digest_override or digest,
+            "--results", str(self.results_file),
+        ], check=False, capture_output=True, text=True, timeout=10)
+        return process, json.loads(process.stdout) if process.stdout else None
+
+    def test_complete_results_are_aggregated_and_redacted(self):
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(result["delivery_checks_pass"])
+        self.assertEqual(result["endpoint_count"], 24)
+        for entry in result["modes"].values():
+            self.assertEqual(entry["pass"], 24)
+            self.assertEqual(entry["max_text_ms"], 500)
+            self.assertEqual(entry["max_file_ms"], 1000)
+        for restricted in ("a-ios-01", "b-android-05", "ev-0001", FILE_HASH, str(self.directory)):
+            self.assertNotIn(restricted, process.stdout + process.stderr)
+
+    def test_missing_receiver_cannot_disappear_from_denominator(self):
+        dropped = self.observations.pop(0)
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertFalse(result["delivery_checks_pass"])
+        mode = result["modes"][dropped["mode"]]
+        self.assertEqual((mode["expected"], mode["pass"], mode["missing"]), (24, 23, 1))
+        self.assertIsNone(mode["max_file_ms"])
+
+    def test_late_and_bad_content_are_counted_as_distinct_failures(self):
+        self.observations[0]["text_ms"] = 501
+        self.observations[1]["received_sha256"] = "b" * 64
+        self.observations[2]["text_matches"] = False
+        self.observations[3] = {**self.plan["routes"][3], "outcome": "failed", "evidence": "ev-9999"}
+        self.observations[4] = {**self.plan["routes"][4], "outcome": "missing", "evidence": None}
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        mode = result["modes"]["nebula-online"]
+        self.assertEqual(
+            (mode["pass"], mode["late"], mode["content-mismatch"], mode["failed"], mode["missing"]),
+            (19, 1, 2, 1, 1),
+        )
+        self.assertIsNone(mode["max_text_ms"])
+
+    def test_plan_cannot_shrink_to_a_passing_sample(self):
+        self.plan["routes"].pop()
+        self.observations.pop()
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("every sender and receiver", process.stderr)
+
+    def test_roster_requires_approved_endpoint_mix(self):
+        self.plan["endpoints"].pop()
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("approved platform roster", process.stderr)
+
+    def test_roster_requires_client_behind_router(self):
+        for endpoint in self.plan["endpoints"]:
+            endpoint["behind_router"] = False
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("client-behind-router", process.stderr)
+
+    def test_behind_router_endpoint_requires_inbound_and_outbound_cross_site_routes(self):
+        online_routes = {
+            route["sender"]: index for index, route in enumerate(self.plan["routes"])
+            if route["mode"] == "nebula-online"
+        }
+
+        def swap_receivers(one, another):
+            first, second = online_routes[one], online_routes[another]
+            for records in (self.plan["routes"], self.observations):
+                records[first]["receiver"], records[second]["receiver"] = (
+                    records[second]["receiver"], records[first]["receiver"]
+                )
+
+        # Use distinct routed and non-routed cross-Site endpoints so each
+        # subtest removes only one required direction.
+        swap_receivers("a-linux-01", "a-linux-02")
+        swap_receivers("b-linux-01", "b-linux-02")
+        for first, second in (("a-linux-01", "b-ios-01"), ("b-linux-02", "a-ios-01")):
+            with self.subTest(replaced_route=first):
+                swap_receivers(first, second)
+                try:
+                    process, result = self.invoke()
+                    self.assertEqual(process.returncode, 2, process.stderr)
+                    self.assertIsNone(result)
+                    self.assertIn("client-behind-router", process.stderr)
+                finally:
+                    swap_receivers(first, second)
+
+    def test_cross_site_lan_routes_are_rejected(self):
+        route = next(route for route in self.plan["routes"] if route["mode"] == "plain-lan")
+        route["receiver"] = "b-ios-01"
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("within one Site", process.stderr)
+
+    def test_duplicate_and_unplanned_observations_are_rejected(self):
+        original = self.observations[0]
+        self.observations.append(dict(original))
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.observations[-1]["receiver"] = "b-ios-03"
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("unplanned or duplicate", process.stderr)
+
+    def test_plan_and_results_must_match_the_independent_digest(self):
+        for options in ({"digest_override": FILE_HASH}, {"result_digest_override": FILE_HASH}):
+            process, result = self.invoke(**options)
+            self.assertEqual(process.returncode, 2, process.stderr)
+            self.assertIsNone(result)
+            self.assertIn("approved plan", process.stderr)
+
+    def test_malformed_inputs_do_not_echo_private_data(self):
+        restricted = "smp://restricted.example/a/slot"
+        self.observations[0]["queue_url"] = restricted
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertNotIn(restricted, process.stdout + process.stderr)
+        self.assertNotIn(str(self.directory), process.stdout + process.stderr)
+        process, result = self.invoke(results_override='{"version": 1, "version": 1}')
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+
+    def test_boolean_durations_are_not_integers(self):
+        self.observations[0]["text_ms"] = True
+        process, result = self.invoke()
+        self.assertEqual(process.returncode, 2, process.stderr)
+        self.assertIsNone(result)
+        self.assertIn("monotonic elapsed time", process.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

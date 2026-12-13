@@ -1,0 +1,44 @@
+name: iOS enrollment app
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/mobile-ios.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/prudent-admission/**'
+      - 'crates/prudent-core/**'
+      - 'crates/prudent-mobile/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    name: Build the iOS simulator enrollment app
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the simulator target
+        run: |
+          case "$(uname -m)" in
+            arm64) rustup target add aarch64-apple-ios-sim ;;
+            x86_64) rustup target add x86_64-apple-ios ;;
+            *) exit 1 ;;
+          esac
+      - name: Build and verify the simulator bundle
+        shell: bash
+        run: |
+          python3 -B crates/prudent-mobile/platform/packaging-fixture.py "$RUNNER_TEMP/ios-build-fixture"
+          export PRUDENT_IOS_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222
+          export PRUDENT_IOS_WALLET_PROFILE="$RUNNER_TEMP/ios-build-fixture"
+          export PRUDENT_IOS_BUNDLE_ID=org.prudent.enrollment.buildfixture
+          crates/prudent-mobile/platform/ios/build-app.sh simulator "$RUNNER_TEMP/ios-enrollment"
+          app="$RUNNER_TEMP/ios-enrollment/PrudentEnrollment.app"
+          /usr/bin/plutil -lint "$app/Info.plist"
+          xcrun vtool -show-build "$app/PrudentEnrollment" |
+            awk '$1 == "platform" && $2 == "IOSSIMULATOR" { found = 1 } END { exit !found }'

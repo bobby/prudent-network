@@ -7,6 +7,11 @@ license      = "Apache-2.0"
 publish      = false
 description  = "Prudent admission-layer control plane: credential verifier state machine, OID4VCI issuer, Rekor v2 transparency-log client, did:web resolver, and consumer-agent drivers (Nebula / Yggdrasil / MeshCore / Tor). Phase 1A lands the verifier core + transparency client + did:web resolver per ROADMAP §5.1; issuer (Phase 1B), agents (Phase 1C), and federation (Phase 1D) modules land in later batches."
 
+[[bin]]
+name = "prudent-enrollmentd"
+path = "src/bin/prudent-enrollmentd.rs"
+required-features = ["enrollment-service"]
+
 [lib]
 name = "prudent_admission"
 path = "src/lib.rs"
@@ -48,6 +53,8 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []
+issuer-http = ["dep:axum"]
+enrollment-service = ["issuer-http", "dep:clap", "dep:getrandom", "dep:hex", "dep:tempfile", "dep:toml"]
 # Persistent status, checkpoint and offline offer state. Memory-only callers need no SQLite.
 durable-status = ["dep:rusqlite"]
 # Phase 1C consumer-agent features. Each per-agent module under
@@ -66,6 +73,11 @@ agent-tor        = ["dep:base32"]
 agent-l2-shim    = ["dep:hkdf", "dep:chacha20poly1305", "dep:ml-kem", "dep:rand_core"]
 
 [dependencies]
+clap = { workspace = true, optional = true }
+getrandom = { version = "0.3", optional = true }
+hex = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 # Algorithms + wire types + identity primitives — all the L4/L7/L11/L15
 # discipline from Phase 0 flows in through here.
@@ -138,6 +150,7 @@ base32          = { workspace = true, optional = true }
 # seed coverage (ADR-0009) then exercises every async test path 20
 # times per CI run.
 [target.'cfg(not(madsim))'.dependencies]
+axum = { version = "=0.8.9", default-features = false, features = ["form", "http1", "json", "tokio"], optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 
 [target.'cfg(madsim)'.dependencies]

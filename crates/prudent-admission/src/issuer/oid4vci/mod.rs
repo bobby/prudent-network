@@ -23,19 +23,19 @@
 //!    `tx_code` PIN, returns an `access_token` + `c_nonce`.
 //! 4. **Wallet posts a proof of possession** via
 //!    [`OID4VCIIssuer::handle_credential_request`]: the access token
-//!    plus an `Ed25519Envelope` over `SHA-256(c_nonce ‖ issuer_did)`
+//!    plus an `Ed25519Envelope` over the framed nonce and issuer DID
 //!    signed by the member's Ed25519 signing key, plus the member's
 //!    full four-key bundle. Server verifies the L15 thumbprint, the
 //!    proof signature, builds + signs the `MemberVC`, submits to
 //!    Rekor via the injected content-log submitter, returns the
 //!    `LoggedEnvelope44` bytes wrapped in a `CredentialResponse`.
 //!
-//! # Out of scope for 1B.2 (deferred to 1B.5)
+//! The optional `issuer-http` feature provides the Prudent wallet token and
+//! credential routes. The deployment supplies an HTTPS listener, issuer
+//! and request material source, and provisions witnessed offers separately.
 //!
-//! - **axum HTTP route wrapper.** The state machine ships as
-//!   typed state-machine methods (async for content logging); the HTTP shim
-//!   lands with the walt.id interop gate where we'll see the exact
-//!   header / framing expectations a third-party wallet sends.
+//! # Deferred issuer features
+//!
 //! - **`/.well-known/openid-credential-issuer` discovery doc.** The
 //!   [`IssuerMetadata`] struct is defined here so 1B.5 only adds the
 //!   route handler.
@@ -53,9 +53,14 @@
 //!   `&[u8]`).
 
 pub mod error;
+#[cfg(all(feature = "issuer-http", not(madsim)))]
+pub mod http;
 pub mod issuer;
 pub mod store;
 pub mod types;
+pub mod wallet;
+#[cfg(not(madsim))]
+pub mod wallet_https;
 
 pub use error::OID4VCIError;
 pub use issuer::{IssuedCredential, OID4VCIIssuer, OID4VCIIssuerBuilder};

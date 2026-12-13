@@ -6,19 +6,22 @@ Federated, partition-tolerant, post-quantum-aware admission control for sovereig
 
 ## What this is
 
-Prudent is three documents and a set of Rust crates that together address one specific gap in the sovereign-mesh ecosystem: **federated admission and revocation across organisational boundaries, with disaster-mode liveness under partition, designed for the post-quantum cryptographic horizon**. The data-plane work composes with existing overlays rather than replacing them.
+Prudent is three documents and a set of Rust crates that together address one specific gap in the sovereign-mesh ecosystem: **federated admission and revocation across organisational boundaries, with a design for bounded operation during partitions and migration to post-quantum cryptography**. The data-plane work composes with existing overlays rather than replacing them.
 
 - **[Prudent Admission](ADMISSION.md)** (v0.2) — the federated, PQ-aware admission and key-rotation control plane. Issues Prudent-profile membership credentials over standard COSE, manages revocation using a Prudent profile of compressed status bitstrings and supports bounded Re-Affirmation Credentials, anchors mis-issuance detection in Sigstore Rekor v2, and supports Disaster Mode local-quorum emergency issuance with retroactive transparency-log reconciliation. Each Site is a [W3C DID](https://www.w3.org/TR/did-1.1/); federation is by mutual Cross-Site Trust Credentials with no global root. This is the genuinely novel artefact in the design.
 
 - **[Prudent Mesh](MESH_ROUTING.md)** (v0.2) — a single-tier IP overlay mesh routing protocol that exercises Prudent Admission end-to-end. Yggdrasil-class tree routing with snake fallback. PinSketch + Negentropy anti-entropy for membership reconciliation. QUIC with TLS 1.3, hybrid X25519 + ML-KEM-768 key exchange, mutual ML-DSA-44 live authentication and Ed25519 + ML-DSA-44 identity delegation. RFC 4193 ULA addressing with key-derived interface IDs. Forwarded traffic is visible at native mesh relays after link decryption.
 
-- **[Prudent Protocols](PROTOCOLS.md)** (v0.2) — the shared algorithm registry and phasing roadmap both specs reference. Establishes the load-bearing cross-protocol identity binding: one hybrid keypair set per member (Ed25519 + ML-DSA-44 + X25519 + ML-KEM-768), with `pubkey_thumbprint = SHA-256` over the canonical four-pubkey concatenation feeding both the admission VC subject and the mesh-routing IPv6 interface ID. A verifier holding a member's VC can derive the expected IPv6 address; the converse is true at TLS handshake time.
+- **[Prudent Protocols](PROTOCOLS.md)** (v0.2) — the shared algorithm registry and phasing roadmap. Each member has one four-key identity (Ed25519, ML-DSA-44, X25519 and ML-KEM-768). SHA-256 over the canonical public-key tuple identifies the admission credential subject and the mesh-routing peer. Address derivation uses HKDF over the same tuple and the configured network GID. A verifier can check the resulting IPv6 address against the member identity authenticated by the credential and TLS handshake.
 
 ## Why this exists
 
 Communities can use existing overlays for transport while requiring their own
 membership attestations, revocation and federation policies. Prudent Admission
-provides those controls. Prudent Mesh exercises them in a reference data plane.
+provides those controls. The approved messaging pilot uses self-managed Nebula
+with self-hosted SimpleX and a plain-LAN control. Prudent Mesh remains a reference
+data plane and a lab comparison. [Pilot scope](decisions/ADR-0085-trusted-community-pilot-scope.md)
+
 Applications that need private conversations must protect content end to end
 and authenticate the people or devices participating in those conversations.
 

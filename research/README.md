@@ -18,12 +18,12 @@ All 38 items downloaded successfully. No outstanding manual-fetch items.
 | `rfc-9221-quic-datagrams` | RFC 9221 — Unreliable QUIC Datagrams | rfc-editor.org (txt) | MESH_ROUTING §4.3 |
 | `rfc-9420-mls` | RFC 9420 — Messaging Layer Security | rfc-editor.org (txt) | MESH_ROUTING §12 (deferred) |
 | `rfc-9200-ace-oauth` | RFC 9200 — ACE-OAuth | rfc-editor.org (txt) | ADMISSION §11 |
-| `rfc-9596-cwt-vc` | RFC 9596 — CWT-format VC | rfc-editor.org (txt) | ADMISSION §3.2 |
+| [`rfc-9596-cwt-vc`](rfc-9596-cwt-vc/NOTES.md) | RFC 9596 — COSE `typ` header | RFC Editor archive | PROTOCOLS §3.1 |
 | `rfc-8949-cbor` | RFC 8949 — CBOR | rfc-editor.org (txt) | PROTOCOLS §2 |
 | `rfc-8610-cddl` | RFC 8610 — CDDL | rfc-editor.org (txt) | ROADMAP §3 |
-| `draft-tls-ecdhe-mlkem` | draft-ietf-tls-ecdhe-mlkem-04 | ietf.org/archive/id (txt) | PROTOCOLS §3.2 |
+| `draft-tls-ecdhe-mlkem` | Archived draft revision 04. [Current TLS hybrid KEX specification](https://www.rfc-editor.org/rfc/rfc10024.html) | IETF archive | PROTOCOLS §3.2 |
 | `draft-pquip-hybrid-sigs` | draft-ietf-pquip-hybrid-signature-spectrums-07 | ietf.org/archive/id (txt) | PROTOCOLS §3.1 |
-| `draft-cose-dilithium` | draft-ietf-cose-dilithium-11 | ietf.org/archive/id (txt) | PROTOCOLS §3.1 |
+| [`draft-cose-dilithium`](draft-cose-dilithium/NOTES.md) | Archived draft revision 11. [Current COSE ML-DSA specification](https://www.rfc-editor.org/rfc/rfc9964.html) | IETF archive | PROTOCOLS §3.1 |
 | `draft-cose-kyber` | draft-steele-cose-kyber-00 (individual; no WG doc) | ietf.org/archive/id (txt) | PROTOCOLS §3.2 |
 | `draft-ntp-roughtime` | draft-ietf-ntp-roughtime-19 | ietf.org/archive/id (txt) | ADMISSION §8.2 |
 | `draft-dcbor` | draft-mcnally-deterministic-cbor-17 | ietf.org/archive/id (txt) | PROTOCOLS §2 |
@@ -51,7 +51,7 @@ All 38 items downloaded successfully. No outstanding manual-fetch items.
 ## Notes on substitutions / caveats
 
 - `draft-cose-kyber` — there is **no** WG-adopted `draft-ietf-cose-kyber`. The closest standing reference is the individual submission `draft-steele-cose-kyber-00`; WG-side ML-KEM activity has migrated to LAMPS / CMS drafts. Expect codepoint churn.
-- `draft-tls-ecdhe-mlkem-04` is the highest published archive revision; -05 does not exist on the IETF archive at fetch time.
+- The TLS hybrid key-agreement archive preserves revision 04. The current protocol registry in [Prudent Protocols §3.2](../PROTOCOLS.md#32-kem-key-encapsulation-algorithms) cites RFC 10024.
 - `sigstore-rekor-v2` is a composite: the docs.sigstore.dev landing page plus the `rekor-tiles` repo README (which is the v2 implementation spec) — the v2 work has no single canonical IETF/W3C-style document yet.
 - Items marked HTML are captured as rendered HTML, not Markdown; the substantive content is preserved but navigation chrome is included.
 - `haven-manet-ip-mesh-radio` is the **only live `git submodule`** here (every other item is a frozen snapshot). It is a competitor/interop reference rather than a cited spec — it backs the competitive-landscape and ATAK-integration analyses in `dev/hardware-bench/`, not a normative spec section. Update with `git submodule update --remote research/haven-manet-ip-mesh-radio`. Being a submodule, its directory cannot carry our per-item `NOTES.md`; this row is its provenance record.

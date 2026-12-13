@@ -14,6 +14,10 @@ RELAY_HOST = "192.0.2.1"
 SMP_PORT = 5223
 XFTP_PORT = 5443
 WATCH_SECONDS = 8
+# The pinned SimpleX client allows 45 s for a background connect and 30 s
+# for a background request. Leave room for both and short retry backoff.
+# https://github.com/simplex-chat/simplexmq/blob/30d3edf0e272c2da0af64f83dce9b7d53a5f1eb2/src/Simplex/Messaging/Client.hs#L423-L435
+RECOVERY_SECONDS = 90
 TABLE = "prudent_egress"
 
 
@@ -103,7 +107,10 @@ def verify_approved_egress(directory, assets):
         resumed_smp = relay(relay_stack, relay_node, smp_binary, directory, "smp", RELAY_HOST, SMP_PORT, restart=True)
         resumed_xftp = relay(relay_stack, relay_node, xftp_binary, directory, "xftp", RELAY_HOST, XFTP_PORT, restart=True)
         require((resumed_smp, resumed_xftp) == (smp, xftp), "relay identities changed during recovery")
-        bob.event("newChatItems", lambda event: has_message(event, marker))
+        recovered = bob.observe("newChatItems", lambda event: has_message(event, marker),
+                                seconds=RECOVERY_SECONDS)
+        require(recovered is not None,
+                f"the queued message did not arrive within {RECOVERY_SECONDS}s of relay recovery")
         exchange(bob, alice, "Alice", "synthetic-egress-after-relay-recovery")
         denied_after = [packet_count(node, "denied") for node in nodes]
         require(denied_after == denied_before, "an unapproved TCP or UDP packet reached the egress guard")

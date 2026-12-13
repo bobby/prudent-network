@@ -12,6 +12,16 @@ use thiserror::Error;
 pub enum OID4VCIError {
     #[error("token/code input exceeds the bounded request profile")]
     TokenInputTooLarge,
+    #[error("invalid approved HTTPS issuer URL")]
+    IssuerUrl,
+    #[error(transparent)]
+    Clock(#[from] prudent_core::clock::DecisionTimeError),
+    #[error("the witnessed credential validity window elapsed")]
+    CredentialWindowElapsed,
+    #[error(transparent)]
+    Store(#[from] super::store::StoreError),
+    #[error("enrollment token exchange unavailable")]
+    TokenExchangeUnavailable,
     #[error("content-bound logging failed: {0}")]
     ContentLog(#[from] crate::transparency::ContentLogError),
     #[error("logged credential encoding failed: {0}")]
@@ -154,7 +164,11 @@ impl OID4VCIError {
             PreAuthCodeNotFound | PreAuthCodeExpired => "invalid_grant",
             TxCodeRequired | TxCodeMismatch | TxCodeUnexpected => "invalid_grant",
             // Credential-endpoint failures.
-            MissingAccessToken | AccessTokenNotFound | AccessTokenExpired => "invalid_token",
+            MissingAccessToken
+            | AccessTokenNotFound
+            | AccessTokenExpired
+            | CredentialWindowElapsed => "invalid_token",
+            Clock(_) | Store(_) | TokenExchangeUnavailable => "temporarily_unavailable",
             UnsupportedConfiguration(_) => "unsupported_credential_format",
             UnsupportedProofType(_) => "invalid_proof",
             ProofBase64(_)
@@ -164,7 +178,8 @@ impl OID4VCIError {
             | ProofSignatureFailed => "invalid_proof",
             SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
             // Server-side issuance failures — not the client's fault.
-            ContentLog(_)
+            IssuerUrl
+            | ContentLog(_)
             | Bundle(_)
             | HybridSig(_)
             | CredentialBuild(_)

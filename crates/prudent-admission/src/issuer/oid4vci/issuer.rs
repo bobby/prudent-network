@@ -1,15 +1,17 @@
 //! `OID4VCIIssuer` — sync state machine driving the three-step
 //! Pre-Authorized Code Flow.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
+use prudent_core::oid4vci;
 use subtle::ConstantTimeEq;
 
 use super::error::OID4VCIError;
@@ -23,13 +25,7 @@ use crate::transparency::{ContentLogSubmitter, PendingLogged44};
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44};
 
-/// Domain-separation tag for the Pre-Authorized Code Flow proof-of-
-/// possession payload. Prefixed inside the COSE_Sign1 payload so the
-/// member's Ed25519 signature cannot collide with any other Prudent
-/// protocol that signs an unrelated structure under the same Ed25519
-/// key (RAC Message 3, Member VC, peer handshake — the Ed25519 key is
-/// reused across the L15-bound four-key identity).
-pub const POP_PAYLOAD_TAG: &[u8] = b"prudent-oid4vci-pop-v1\0";
+pub use prudent_core::oid4vci::POP_PAYLOAD_TAG;
 
 /// Default pre-authorized-code TTL: 10 minutes.
 pub const DEFAULT_PRE_AUTH_CODE_TTL_MS: u64 = 10 * 60 * 1000;
@@ -66,6 +62,7 @@ pub struct IssuedCredential {
 /// crate (`derive_keyset_from_seed` returns one).
 pub struct OID4VCIIssuerBuilder {
     issuer_did: DidUri,
+    credential_issuer: String,
     site_secret: SecretKeyBundle,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
@@ -83,8 +80,16 @@ impl OID4VCIIssuerBuilder {
         access_token_store: Arc<dyn AccessTokenStore>,
         rekor_submitter: Arc<dyn ContentLogSubmitter>,
     ) -> Self {
+        let credential_issuer = format!(
+            "https://{}",
+            issuer_did
+                .as_str()
+                .strip_prefix("did:web:")
+                .unwrap_or(issuer_did.as_str()),
+        );
         Self {
             issuer_did,
+            credential_issuer,
             site_secret,
             pre_auth_store,
             access_token_store,
@@ -92,6 +97,13 @@ impl OID4VCIIssuerBuilder {
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
+    }
+
+    /// Set the approved HTTPS base advertised in witnessed offers.
+    pub fn credential_issuer(mut self, url: url::Url) -> Result<Self, OID4VCIError> {
+        let url = super::types::issuer_base(url).ok_or(OID4VCIError::IssuerUrl)?;
+        self.credential_issuer = url.into();
+        Ok(self)
     }
 
     /// Override the pre-authorized-code TTL (default 10 min).
@@ -110,12 +122,14 @@ impl OID4VCIIssuerBuilder {
     pub fn build(self) -> OID4VCIIssuer {
         OID4VCIIssuer {
             issuer_did: self.issuer_did,
+            credential_issuer: self.credential_issuer,
             site_secret: Arc::new(self.site_secret),
             pre_auth_store: self.pre_auth_store,
             access_token_store: self.access_token_store,
             rekor_submitter: self.rekor_submitter,
             pre_auth_code_ttl_ms: self.pre_auth_code_ttl_ms,
             access_token_ttl_ms: self.access_token_ttl_ms,
+            token_exchange: Arc::new(Mutex::new(())),
         }
     }
 }
@@ -137,12 +151,14 @@ impl std::fmt::Debug for PreparedCredential {
 #[derive(Clone)]
 pub struct OID4VCIIssuer {
     issuer_did: DidUri,
+    credential_issuer: String,
     site_secret: Arc<SecretKeyBundle>,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
+    token_exchange: Arc<Mutex<()>>,
 }
 
 impl OID4VCIIssuer {
@@ -170,7 +186,12 @@ impl OID4VCIIssuer {
         vc_valid_until_ms: u64,
         tx_code_pin: Option<String>,
         now_ms: u64,
-    ) -> CredentialOffer {
+    ) -> Result<CredentialOffer, OID4VCIError> {
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
+        self.pre_auth_store.evict_expired(retention_cutoff(now_ms));
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
             subject_pubkey_thumbprint,
@@ -181,15 +202,9 @@ impl OID4VCIIssuer {
             vc_valid_from_ms,
             vc_valid_until_ms,
         };
-        self.pre_auth_store.insert(code.clone(), entry);
-        CredentialOffer {
-            credential_issuer: format!(
-                "https://{}",
-                self.issuer_did
-                    .as_str()
-                    .strip_prefix("did:web:")
-                    .unwrap_or(self.issuer_did.as_str())
-            ),
+        self.pre_auth_store.insert(&code, entry)?;
+        Ok(CredentialOffer {
+            credential_issuer: self.credential_issuer.clone(),
             credential_configuration_ids: vec![SUPPORTED_CREDENTIAL_CONFIGURATION_ID.to_string()],
             grants: GrantConfig {
                 pre_authorized_code: GrantParams {
@@ -205,7 +220,7 @@ impl OID4VCIIssuer {
                     }),
                 },
             },
-        }
+        })
     }
 
     /// Handle a /token request — wallet redeems the pre-authorized
@@ -225,6 +240,10 @@ impl OID4VCIIssuer {
         if req.grant_type != PRE_AUTHORIZED_CODE_GRANT {
             return Err(OID4VCIError::UnsupportedGrant(req.grant_type.clone()));
         }
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
         let pre_auth = self
             .pre_auth_store
             .get(&req.pre_authorized_code)
@@ -256,21 +275,25 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        self.pre_auth_store
-            .take(&req.pre_authorized_code)
-            .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
+        self.access_token_store
+            .evict_expired(retention_cutoff(now_ms));
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
-        self.access_token_store.insert(
-            access_token.clone(),
-            AccessTokenEntry {
-                pending: Default::default(),
-                c_nonce: c_nonce.clone(),
-                expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
-                issuer_did: self.issuer_did.clone(),
-                pre_auth,
-            },
-        );
+        let entry = AccessTokenEntry {
+            pending: Default::default(),
+            c_nonce: c_nonce.clone(),
+            expires_at_ms: now_ms.saturating_add(self.access_token_ttl_ms),
+            issuer_did: self.issuer_did.clone(),
+            pre_auth,
+        };
+        // Reserve capacity before taking the offer. A full store or collision
+        // must leave the witnessed offer redeemable.
+        self.access_token_store
+            .insert(&access_token, entry.clone())?;
+        if self.pre_auth_store.take(&req.pre_authorized_code).is_none() {
+            self.access_token_store.take_current(&access_token, &entry);
+            return Err(OID4VCIError::PreAuthCodeNotFound);
+        }
         Ok(TokenResponse {
             access_token,
             token_type: "Bearer".into(),
@@ -288,6 +311,8 @@ impl OID4VCIIssuer {
     /// `Authorization` header (HTTP wrapper extracts it; the state
     /// machine takes it directly). `vc_id` is the UUIDv7 the
     /// credential will carry — caller supplies deterministically.
+    /// The live decision clock rechecks the token and issuance deadlines
+    /// after waiting on the reservation or transparency service.
     pub async fn handle_credential_request(
         &self,
         access_token: &str,
@@ -295,7 +320,7 @@ impl OID4VCIIssuer {
         vc_id: [u8; 16],
         opening: CommitmentOpening,
         anchor_entropy: AnchorEntropy,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<IssuedCredential, OID4VCIError> {
         check_token_input(access_token)?;
         // VALIDATE-BEFORE-TAKE. Peek at the access token first and
@@ -309,13 +334,21 @@ impl OID4VCIIssuer {
             .access_token_store
             .get(access_token)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
-        if now_ms
-            > token_entry
-                .expires_at_ms
-                .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
-        {
-            return Err(OID4VCIError::AccessTokenExpired);
-        }
+        let check_time = || {
+            let now = time.now_ms()?;
+            if now
+                > token_entry
+                    .expires_at_ms
+                    .saturating_add(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+            {
+                return Err(OID4VCIError::AccessTokenExpired);
+            }
+            if now >= token_entry.pre_auth.vc_valid_until_ms {
+                return Err(OID4VCIError::CredentialWindowElapsed);
+            }
+            Ok::<u64, OID4VCIError>(now)
+        };
+        check_time()?;
         if req.credential_configuration_id != SUPPORTED_CREDENTIAL_CONFIGURATION_ID {
             return Err(OID4VCIError::UnsupportedConfiguration(
                 req.credential_configuration_id.clone(),
@@ -342,7 +375,7 @@ impl OID4VCIIssuer {
             .decode(&req.proof.cose_sign1)
             .map_err(|e| OID4VCIError::ProofBase64(e.to_string()))?;
         let proof_env = Ed25519Envelope::decode(&proof_bytes)?;
-        let expected_payload = expected_proof_payload(&token_entry.c_nonce, &self.issuer_did)?;
+        let expected_payload = proof_payload(&token_entry.c_nonce, &self.issuer_did)?;
         if !bool::from(subtle::ConstantTimeEq::ct_eq(
             proof_env.payload.as_slice(),
             expected_payload.as_slice(),
@@ -360,9 +393,14 @@ impl OID4VCIIssuer {
         // retains the identical signed artifact/opening/anchor for the retry.
         // No lock or token is consumed before proof validation completes.
         let mut state = token_entry.pending.lock().await;
-        if self.access_token_store.get(access_token).is_none() {
+        if !self
+            .access_token_store
+            .get(access_token)
+            .is_some_and(|current| current.same_reservation(&token_entry))
+        {
             return Err(OID4VCIError::AccessTokenNotFound);
         }
+        check_time()?;
         if state.is_none() {
             let vc = MemberVC {
                 vc_id,
@@ -394,18 +432,19 @@ impl OID4VCIIssuer {
         let prepared = state.as_ref().ok_or(OID4VCIError::PendingIssuanceMissing)?;
         let envelope = prepared
             .pending
-            .submit(self.rekor_submitter.as_ref(), now_ms / 1000)
+            .submit(self.rekor_submitter.as_ref(), check_time()? / 1000)
             .await?;
         let final_vc = prepared.vc.clone();
         // Build response.
         let envelope_bytes = envelope.encode()?;
         let response = CredentialResponse {
-            format: "cose_sign_admission_vc".into(),
+            format: super::types::MEMBER_CREDENTIAL_FORMAT.into(),
             credential: B64URL.encode(&envelope_bytes),
         };
+        check_time()?;
         // Only a complete, logged response consumes the single-use allowance.
         self.access_token_store
-            .take(access_token)
+            .take_current(access_token, &token_entry)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         *state = None;
         Ok(IssuedCredential {
@@ -418,9 +457,15 @@ impl OID4VCIIssuer {
     /// Periodic eviction call — drives both stores' TTL cleanup.
     /// Correctness doesn't depend on it because `handle_*` methods
     /// check `now > expires_at` regardless; this is for memory hygiene.
-    pub fn tick_evict(&self, now_ms: u64) {
-        self.pre_auth_store.evict_expired(now_ms);
-        self.access_token_store.evict_expired(now_ms);
+    pub fn tick_evict(&self, now_ms: u64) -> Result<(), OID4VCIError> {
+        let _transaction = self
+            .token_exchange
+            .lock()
+            .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
+        let cutoff = retention_cutoff(now_ms);
+        self.pre_auth_store.evict_expired(cutoff);
+        self.access_token_store.evict_expired(cutoff);
+        Ok(())
     }
 
     /// The issuer's DID — wallets see this in the credential's
@@ -430,6 +475,10 @@ impl OID4VCIIssuer {
     }
 }
 
+fn retention_cutoff(now_ms: u64) -> u64 {
+    now_ms.saturating_sub(DEFAULT_CLOCK_SKEW_TOLERANCE_MS)
+}
+
 fn check_token_input(input: &str) -> Result<(), OID4VCIError> {
     if input.len() > super::types::MAX_OID4VCI_TOKEN_STRING_BYTES {
         return Err(OID4VCIError::TokenInputTooLarge);
@@ -437,43 +486,16 @@ fn check_token_input(input: &str) -> Result<(), OID4VCIError> {
     Ok(())
 }
 
-/// Compute the canonical proof payload that the wallet's
-/// COSE_Sign1 Ed25519 signature covers.
-///
-/// Encoding (binary, sign-then-verify input):
-///
-/// ```text
-///   POP_PAYLOAD_TAG
-///     ‖ 4-byte-be-len(c_nonce_utf8) ‖ c_nonce_utf8
-///     ‖ 4-byte-be-len(issuer_did_utf8) ‖ issuer_did_utf8
-/// ```
-///
-/// The binary payload frames the bounded nonce and expected issuer DID with
-/// lengths. The signature authenticates the RFC COSE structure with the
-/// `Oid4vciProof` purpose; the payload tag is additional framing only.
-fn expected_proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Result<Vec<u8>, OID4VCIError> {
-    if c_nonce.len() > super::types::MAX_OID4VCI_TOKEN_STRING_BYTES {
-        return Err(OID4VCIError::ProofInputTooLarge {
-            actual: c_nonce.len(),
-            limit: super::types::MAX_OID4VCI_TOKEN_STRING_BYTES,
-        });
-    }
-    let c_nonce_bytes = c_nonce.as_bytes();
-    let issuer_bytes = issuer_did.as_str().as_bytes();
-    let mut buf = Vec::with_capacity(
-        POP_PAYLOAD_TAG.len() + 4 + c_nonce_bytes.len() + 4 + issuer_bytes.len(),
-    );
-    buf.extend_from_slice(POP_PAYLOAD_TAG);
-    buf.extend_from_slice(&(c_nonce_bytes.len() as u32).to_be_bytes());
-    buf.extend_from_slice(c_nonce_bytes);
-    buf.extend_from_slice(&(issuer_bytes.len() as u32).to_be_bytes());
-    buf.extend_from_slice(issuer_bytes);
-    Ok(buf)
-}
-
 /// Construct the bounded proof payload for wallets and the HTTP wrapper.
 pub fn proof_payload(c_nonce: &str, issuer_did: &DidUri) -> Result<Vec<u8>, OID4VCIError> {
-    expected_proof_payload(c_nonce, issuer_did)
+    oid4vci::proof_payload(c_nonce, issuer_did).map_err(proof_input_too_large)
+}
+
+fn proof_input_too_large(error: oid4vci::ProofNonceTooLarge) -> OID4VCIError {
+    OID4VCIError::ProofInputTooLarge {
+        actual: error.actual,
+        limit: error.limit,
+    }
 }
 
 /// Build a `ProofOfPossession` envelope from raw c_nonce + member
@@ -483,15 +505,16 @@ pub fn build_proof(
     issuer_did: &DidUri,
     member_ed25519_sk: &ed25519_dalek::SigningKey,
 ) -> Result<ProofOfPossession, OID4VCIError> {
-    let payload = expected_proof_payload(c_nonce, issuer_did)?;
-    let env = Ed25519Envelope::sign(
-        payload,
-        prudent_core::codec::CosePurpose::Oid4vciProof,
-        member_ed25519_sk,
-    )?;
+    let proof =
+        oid4vci::sign_proof(c_nonce, issuer_did, member_ed25519_sk).map_err(
+            |error| match error {
+                oid4vci::ProofError::Nonce(error) => proof_input_too_large(error),
+                oid4vci::ProofError::Envelope(error) => OID4VCIError::from(error),
+            },
+        )?;
     Ok(ProofOfPossession {
         proof_type: "cose_sign1_admission_vc".into(),
-        cose_sign1: B64URL.encode(env.encode()?),
+        cose_sign1: B64URL.encode(proof),
     })
 }
 
@@ -519,16 +542,18 @@ mod tests {
     #[test]
     fn generate_offer_stamps_pre_auth_code_into_store() {
         let (issuer, _) = build_issuer(0x10);
-        let offer = issuer.generate_offer(
-            [0x42; 32],
-            PubkeyThumbprint([0x11; 32]),
-            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
-            StatusListRef::new("https://x/0.cbor", 0, 0).unwrap(),
-            1_700_000_000_000,
-            1_800_000_000_000,
-            None,
-            1_700_000_000_000,
-        );
+        let offer = issuer
+            .generate_offer(
+                [0x42; 32],
+                PubkeyThumbprint([0x11; 32]),
+                ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+                StatusListRef::new("https://x/0.cbor", 0, 0).unwrap(),
+                1_700_000_000_000,
+                1_800_000_000_000,
+                None,
+                1_700_000_000_000,
+            )
+            .expect("witnessed offer");
         assert_eq!(offer.credential_configuration_ids.len(), 1);
         assert!(!offer
             .grants
@@ -536,15 +561,6 @@ mod tests {
             .pre_authorized_code
             .is_empty());
         assert!(offer.grants.pre_authorized_code.tx_code.is_none());
-    }
-
-    #[test]
-    fn proof_payload_helper_matches_internal() {
-        let did = DidUri::new("did:web:p.example").unwrap();
-        let nonce = "test-nonce-abc";
-        let public = proof_payload(nonce, &did).expect("build test artifact");
-        let internal = expected_proof_payload(nonce, &did).expect("proof payload");
-        assert_eq!(public, internal);
     }
 
     #[test]

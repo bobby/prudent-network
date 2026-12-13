@@ -174,21 +174,32 @@ impl HttpContentLog {
         pinned: PinnedContentLog,
         cache: Arc<dyn STHCache>,
     ) -> Result<Self, ContentLogError> {
-        Self::build(endpoint, pinned, cache, false)
+        Self::build(endpoint, pinned, cache, false, None)
     }
+    /// Use only the configured TLS root for the log's submission endpoint.
+    pub fn new_with_tls_root(
+        endpoint: Url,
+        pinned: PinnedContentLog,
+        cache: Arc<dyn STHCache>,
+        root: reqwest::Certificate,
+    ) -> Result<Self, ContentLogError> {
+        Self::build(endpoint, pinned, cache, false, Some(root))
+    }
+
     /// Explicit local fixture/reverse-proxy endpoint; no DNS or non-loopback HTTP.
     pub fn loopback(
         endpoint: Url,
         pinned: PinnedContentLog,
         cache: Arc<dyn STHCache>,
     ) -> Result<Self, ContentLogError> {
-        Self::build(endpoint, pinned, cache, true)
+        Self::build(endpoint, pinned, cache, true, None)
     }
     fn build(
         endpoint: Url,
         pinned: PinnedContentLog,
         cache: Arc<dyn STHCache>,
         loopback: bool,
+        root: Option<reqwest::Certificate>,
     ) -> Result<Self, ContentLogError> {
         let local = matches!(endpoint.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
             || matches!(endpoint.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback());
@@ -205,10 +216,15 @@ impl HttpContentLog {
                 "unsupported log endpoint credentials/fragment",
             ));
         }
-        let http = reqwest::Client::builder()
+        let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(CONTENT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(CONTENT_TIMEOUT_SECS));
+        let client = match root {
+            Some(root) => client.tls_certs_only([root]).no_proxy(),
+            None => client,
+        };
+        let http = client
             .build()
             .map_err(|_| ContentLogError::Response("HTTP client construction"))?;
         Ok(Self {

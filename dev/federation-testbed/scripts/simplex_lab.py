@@ -83,8 +83,8 @@ class ChatClient:
     def ready(self):
         require(self.read() == b"ready", "SimpleX client API did not start")
 
-    def read(self):
-        require(select.select([self.pipe.stdout], [], [], 38)[0], "SimpleX API response timed out")
+    def read(self, *, timeout=38):
+        require(select.select([self.pipe.stdout], [], [], timeout)[0], "SimpleX API response timed out")
         response = self.pipe.stdout.readline(256 * 1024)
         require(response.endswith(b"\n"), "SimpleX API pipe closed or returned an oversized response")
         return response.rstrip(b"\n")
@@ -93,7 +93,8 @@ class ChatClient:
         command = {"request": request, "timeout": timeout}
         self.pipe.stdin.write(json.dumps(command).encode() + b"\n")
         self.pipe.stdin.flush()
-        return json.loads(self.read())
+        # Let the child report its WebSocket timeout before timing out the pipe.
+        return json.loads(self.read(timeout=max(38, timeout + 5)))
 
     def command(self, text, *, expect_rejection=False):
         self.counter += 1
