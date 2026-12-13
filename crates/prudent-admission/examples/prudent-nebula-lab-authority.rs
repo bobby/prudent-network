@@ -17,37 +17,78 @@ use prudent_admission::{
     },
     transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint},
     verifier::{
-        InMemoryRawStatusProvider, SignedStatusProvider, StatusHistory, TrustedRoot, Verifier,
-        VerifierError, VerifierInput,
+        ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusHistory, TrustedRoot,
+        Verifier, VerifierError, VerifierInput,
     },
 };
 use prudent_core::{
     capability::{Scope, ScopeSet},
     clock::FixedClock,
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC, StatusListRef},
-    identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
+    credentials::{DidUri, MemberVC, StatusListRef, XSiteTC},
+    identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, SecretKeyBundle},
     status_list::StatusListBucket,
+    transparency::LoggedEnvelope44,
 };
 use zeroize::Zeroizing;
 
-const BUCKET_URL: &str = "https://nebula-fixture.example/status/0.cbor";
 const LOG_ID: LogId = LogId([0x61; 32]);
 
-fn publish(
-    raw: &InMemoryRawStatusProvider,
-    issuer: &DidUri,
-    keys: &SecretKeyBundle,
-    now: u64,
-    generation: u64,
-    bits: u8,
-) {
+struct Site {
+    did: DidUri,
+    public: KeySetTyped,
+    keys: SecretKeyBundle,
+    bucket_url: String,
+}
+
+impl Site {
+    fn new(name: &str, seed: u8) -> Self {
+        let (public, keys) = derive_keyset_from_seed([seed; 32]);
+        Self {
+            did: DidUri::new(format!("did:web:{name}.example")).expect("fixture issuer"),
+            public,
+            keys,
+            bucket_url: format!("https://{name}.example/status/0.cbor"),
+        }
+    }
+
+    fn root(&self) -> TrustedRoot {
+        TrustedRoot {
+            site: self.did.clone(),
+            root_pubkeys: KeySetBytes::from(&self.public),
+        }
+    }
+
+    fn sign(&self, purpose: CosePurpose, payload: Vec<u8>) -> LoggedEnvelope44 {
+        let envelope =
+            HybridEnvelope44::sign(payload, purpose, &self.keys.ed25519, &self.keys.mldsa)
+                .expect("sign fixture claim");
+        content_log::logged(envelope, purpose, &KeySetBytes::from(&self.public), LOG_ID)
+    }
+
+    fn trusts_peer_scope(&self, partner: &Site, id: u8, now: u64) -> ChainLink {
+        let claim = XSiteTC {
+            tc_id: [id; 16],
+            issuer: self.did.clone(),
+            subject: partner.did.clone(),
+            subject_root_pubkeys: KeySetBytes::from(&partner.public),
+            recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).expect("fixture scope"),
+            valid_from: now,
+            valid_until: now + 3_600_000,
+            status_list_ref: StatusListRef::new(self.bucket_url.clone(), 0, 1)
+                .expect("fixture delegation bucket reference"),
+        };
+        ChainLink::new(self.sign(CosePurpose::XSiteTrust, claim.encode_payload()))
+    }
+}
+
+fn publish(raw: &InMemoryRawStatusProvider, issuer: &Site, now: u64, generation: u64, bits: u8) {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(&[bits]).expect("fixture gzip input");
     let bucket = StatusListBucket {
         bucket: 0,
-        bucket_url: BUCKET_URL.into(),
-        issuer_did: issuer.clone(),
+        bucket_url: issuer.bucket_url.clone(),
+        issuer_did: issuer.did.clone(),
         size: 8,
         frozen: false,
         issued_at: now,
@@ -58,10 +99,10 @@ fn publish(
     let signed = Ed25519Envelope::sign(
         bucket.encode_payload(),
         CosePurpose::StatusBucket,
-        &keys.ed25519,
+        &issuer.keys.ed25519,
     )
     .expect("sign fixture status");
-    raw.insert(BUCKET_URL, signed);
+    raw.insert(&issuer.bucket_url, signed);
 }
 
 #[cfg(unix)]
@@ -84,47 +125,54 @@ fn write_host_key(path: &Path, keys: &SecretKeyBundle) {
 
 #[cfg(unix)]
 fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
-    let issuer = DidUri::new("did:web:nebula-fixture.example").expect("fixture issuer");
-    let (issuer_public, issuer_keys) = derive_keyset_from_seed([0x41; 32]);
-    let issuer_public_bytes = KeySetBytes::from(&issuer_public);
+    let home = Site::new("nebula-home", 0x41);
+    let partner = Site::new("nebula-partner", 0x44);
+    let outside = Site::new("nebula-outside", 0x45);
+    let issuers = [&partner, &home, &outside];
     let members = [
         derive_keyset_from_seed([0x42; 32]),
         derive_keyset_from_seed([0x43; 32]),
+        derive_keyset_from_seed([0x46; 32]),
     ];
     let raw = InMemoryRawStatusProvider::new();
-    publish(&raw, &issuer, &issuer_keys, now, 1, 0);
+    for issuer in issuers {
+        publish(&raw, issuer, now, 1, 0);
+    }
     let status = Arc::new(SignedStatusProvider::new(
         raw.clone(),
-        StatusHistory::in_memory(HashMap::from([(issuer.clone(), issuer_public.ed25519)])),
+        StatusHistory::in_memory(
+            issuers
+                .iter()
+                .map(|issuer| (issuer.did.clone(), issuer.public.ed25519))
+                .collect::<HashMap<_, _>>(),
+        ),
     ));
     let mut evidence = Vec::new();
-    for (index, (member, _)) in members.iter().enumerate() {
+    for (index, ((member, _), issuer)) in members.iter().zip(issuers).enumerate() {
         let claim = MemberVC {
             vc_id: [index as u8 + 1; 16],
-            issuer: issuer.clone(),
+            issuer: issuer.did.clone(),
             subject_pubkey_thumbprint: member.thumbprint(),
             subject_keys: KeySetBytes::from(member),
-            capabilities: ScopeSet::from_strings(["mesh.peer"]).expect("fixture scopes"),
+            capabilities: ScopeSet::from_strings(["mesh.peer", "audit.read"])
+                .expect("fixture scopes"),
             valid_from: now,
             valid_until: now + 3_600_000,
-            status_list_ref: StatusListRef::new(BUCKET_URL.to_owned(), 0, index as u32)
+            status_list_ref: StatusListRef::new(issuer.bucket_url.clone(), 0, 0)
                 .expect("fixture bucket reference"),
         };
-        let envelope = HybridEnvelope44::sign(
-            claim.encode_payload(),
-            CosePurpose::MemberVc,
-            &issuer_keys.ed25519,
-            &issuer_keys.mldsa,
-        )
-        .expect("sign fixture credential");
-        evidence.push(content_log::logged(
-            envelope,
-            CosePurpose::MemberVc,
-            &issuer_public_bytes,
-            LOG_ID,
-        ));
+        evidence.push(issuer.sign(CosePurpose::MemberVc, claim.encode_payload()));
     }
-    let checkpoint = content_log::checkpoint(&mut evidence.iter_mut().collect::<Vec<_>>());
+    let mut links = [
+        home.trusts_peer_scope(&partner, 10, now),
+        partner.trusts_peer_scope(&home, 11, now),
+    ];
+    let checkpoint = content_log::checkpoint(
+        &mut evidence
+            .iter_mut()
+            .chain(links.iter_mut().map(|link| &mut link.envelope))
+            .collect::<Vec<_>>(),
+    );
     let history = Arc::new(MemorySTHCache::new());
     history
         .advance(
@@ -138,26 +186,52 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
             },
         )
         .expect("warm model checkpoint");
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: issuer.clone(),
-            root_pubkeys: issuer_public_bytes,
-        }],
+    let home_verifier = Verifier::new(vec![home.root()], status.clone(), history.clone(), LOG_ID);
+    let partner_verifier = Verifier::new(
+        vec![partner.root()],
         status.clone(),
-        history,
+        history.clone(),
         LOG_ID,
     );
+    let outside_verifier = Verifier::new(vec![outside.root()], status.clone(), history, LOG_ID);
     let clock = FixedClock::new(now);
+    let input = |index: usize, scope: &str, link: Option<&ChainLink>| {
+        let mut input = VerifierInput::new(
+            evidence[index].clone(),
+            Scope::admission(scope).expect("fixture scope"),
+            clock.decision(),
+        );
+        input.evidence.chain.extend(link.cloned());
+        input
+    };
+    assert!(matches!(
+        home_verifier.verify(input(0, "mesh.peer", None)),
+        Err(VerifierError::ChainBreak(_))
+    ));
+    assert!(matches!(
+        home_verifier.verify(input(2, "mesh.peer", None)),
+        Err(VerifierError::ChainBreak(_))
+    ));
+    assert!(matches!(
+        home_verifier.verify(input(2, "mesh.peer", Some(&links[0]))),
+        Err(VerifierError::ChainBreak(_))
+    ));
+    outside_verifier
+        .verify(input(2, "mesh.peer", None))
+        .expect("third-Site member is valid at its own Site");
+    partner_verifier
+        .verify(input(1, "mesh.peer", Some(&links[1])))
+        .expect("reverse Site delegation admits the home member");
+    assert!(matches!(
+        home_verifier.verify(input(0, "audit.read", Some(&links[0]))),
+        Err(VerifierError::CapabilityNotGranted(_))
+    ));
     let (poller, _receiver) =
         RevocationPoller::new(status, PollerConfig::default(), Arc::new(clock.clone()));
     let verify = |index: usize| {
-        verifier.verify(VerifierInput::new(
-            evidence[index].clone(),
-            Scope::Admission("mesh.peer".to_owned()),
-            clock.decision(),
-        ))
+        home_verifier.verify(input(index, "mesh.peer", (index == 0).then_some(&links[0])))
     };
-    for index in 0..members.len() {
+    for index in 0..2 {
         let verified = verify(index).expect("fixture member admitted");
         let valid_until = verified.valid_until();
         let claim = verified.claim;
@@ -186,7 +260,7 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
     if let Some(updated) = withdrawal_at {
         assert!(updated > now && updated < now + 3_600_000);
         clock.set(updated);
-        publish(&raw, &issuer, &issuer_keys, updated, 2, 0x80);
+        publish(&raw, &partner, updated, 2, 0x80);
         assert!(matches!(verify(0), Err(VerifierError::Revoked { .. })));
         verify(1).expect("retained member still admitted");
         let output = agent
@@ -212,6 +286,7 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
             "removed": prudent_admission::agents::nebula::thumbprint_to_hex(&members[0].0.thumbprint()),
             "retained": prudent_admission::agents::nebula::thumbprint_to_hex(&members[1].0.thumbprint()),
             "marker_dir": output_dir,
+            "federated_admission": true,
         })
     );
 }
