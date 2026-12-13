@@ -5,6 +5,7 @@ import (
 	"math"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
 const (
@@ -154,43 +155,68 @@ func (b SignedBootstrap) checkNestedWire() error {
 // checkLoggedHybrid44 checks the receipt's fixed shape and index range.
 // Trust in the receipt requires an authenticated checkpoint and a leaf proof.
 func checkLoggedHybrid44(wire []byte) error {
+	_, err := decodeLoggedHybrid44(wire, maxCarrierCredential)
+	return err
+}
+
+type loggedHybrid44 struct {
+	envelope           *cose.Envelope
+	wire               []byte
+	opening, log, root [32]byte
+	anchor             transparency.Anchor
+	index, size        uint64
+	path               [][32]byte
+}
+
+func decodeLoggedHybrid44(wire []byte, limit int) (loggedHybrid44, error) {
+	if len(wire) > limit {
+		return loggedHybrid44{}, errCarrierBounds
+	}
+	var out loggedHybrid44
 	r := claimReader{wire: wire}
 	r.versionedMap(4, "logged envelope")
 	r.exact(0, 1, "COSE")
-	envelope := r.byteString(maxCarrierCredential, "COSE")
-	r.keyFixedBytes(2, 32, "opening")
+	out.wire = r.byteString(limit, "COSE")
+	r.exact(0, 2, "opening")
+	r.fixedBytes(out.opening[:], "opening")
 	r.exact(0, 3, "receipt")
 
 	r.versionedMap(3, "receipt")
 	r.exact(0, 1, "anchor")
 	r.versionedMap(3, "anchor")
-	r.keyFixedBytes(1, 32, "anchor key")
-	r.keyFixedBytes(2, 64, "anchor signature")
+	r.exact(0, 1, "anchor key")
+	r.fixedBytes(out.anchor.Public[:], "anchor key")
+	r.exact(0, 2, "anchor signature")
+	r.fixedBytes(out.anchor.Signature[:], "anchor signature")
 
 	r.exact(0, 2, "inclusion")
 	r.versionedMap(5, "inclusion")
-	r.keyFixedBytes(1, 32, "log ID")
+	r.exact(0, 1, "log ID")
+	r.fixedBytes(out.log[:], "log ID")
 	r.exact(0, 2, "log index")
-	index := r.head(0, math.MaxUint64, "log index")
+	out.index = r.head(0, math.MaxUint64, "log index")
 	r.exact(0, 3, "proof path")
 	count := r.head(4, maxProofHashes, "proof path")
 	for range count {
-		r.exact(2, 32, "proof sibling")
-		r.take(32, "proof sibling")
+		var sibling [32]byte
+		r.fixedBytes(sibling[:], "proof sibling")
+		out.path = append(out.path, sibling)
 	}
 	r.exact(0, 4, "checkpoint")
 	r.versionedMap(3, "checkpoint")
 	r.exact(0, 1, "tree size")
-	size := r.head(0, math.MaxUint64, "tree size")
-	r.keyFixedBytes(2, 32, "root hash")
-	if index >= size {
+	out.size = r.head(0, math.MaxUint64, "tree size")
+	r.exact(0, 2, "root hash")
+	r.fixedBytes(out.root[:], "root hash")
+	if out.index >= out.size {
 		r.fail("log index outside tree")
 	}
 	if err := r.finish(); err != nil {
-		return err
+		return loggedHybrid44{}, err
 	}
-	_, err := cose.Decode(envelope, cose.Hybrid44, maxCarrierCredential)
-	return err
+	envelope, err := cose.Decode(out.wire, cose.Hybrid44, limit)
+	out.envelope = envelope
+	return out, err
 }
 
 func (r *claimReader) versionedMap(count uint64, field string) {
@@ -202,12 +228,6 @@ func (r *claimReader) versionedMap(count uint64, field string) {
 func (r *claimReader) byteString(limit int, field string) []byte {
 	n := r.head(2, uint64(limit), field)
 	return r.take(int(n), field)
-}
-
-func (r *claimReader) keyFixedBytes(key uint64, size int, field string) {
-	r.exact(0, key, field)
-	r.exact(2, uint64(size), field)
-	r.take(size, field)
 }
 
 func (r *claimReader) byteStringArray(limit int, field string) [][]byte {
