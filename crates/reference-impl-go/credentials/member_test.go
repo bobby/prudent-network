@@ -22,7 +22,12 @@ const credentialCorpus = "../../../spec/vectors/credentials"
 // These seed bytes identify public deterministic test vectors only.
 func fixtureKeys(t *testing.T, seed byte) (ed25519.PrivateKey, *mldsa.PrivateKey, KeySet) {
 	t.Helper()
-	cipher, err := chacha20.NewUnauthenticatedCipher(bytes.Repeat([]byte{seed}, 32), make([]byte, 12))
+	return fixtureKeysFromSeed(t, bytes.Repeat([]byte{seed}, 32))
+}
+
+func fixtureKeysFromSeed(t *testing.T, seed []byte) (ed25519.PrivateKey, *mldsa.PrivateKey, KeySet) {
+	t.Helper()
+	cipher, err := chacha20.NewUnauthenticatedCipher(seed, make([]byte, 12))
 	if err != nil {
 		t.Fatal(err)
 	}
