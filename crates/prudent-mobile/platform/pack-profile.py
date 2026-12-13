@@ -1,4 +1,4 @@
-"""Copy the approved Android wallet profile into the APK asset staging directory."""
+"""Copy the approved mobile wallet profile into the APK asset staging directory."""
 
 import json
 from pathlib import Path

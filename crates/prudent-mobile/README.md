@@ -71,9 +71,10 @@ then verify enrollment and Nebula certificate installation using the
 The [Android runtime test](platform/android/runtime-test/README.md) packages
 the storage lifecycle and signer checks for a disposable Android installation.
 
-The [Android enrollment app](platform/android/witness-app/README.md) provides
-the in-person witness, offer redemption, and Nebula public-key authorization
-workflow. iOS app packaging and physical verification remain under [#263](https://github.com/bobby/prudent-network/issues/263).
+The [Android enrollment app](platform/android/witness-app/README.md) and
+[iOS enrollment app](platform/ios/witness-app/README.md) provide the witness,
+offer redemption, and Nebula public-key authorization workflow. Physical
+verification remains under [#263](https://github.com/bobby/prudent-network/issues/263).
 
 ## Native offer redemption
 
@@ -104,5 +105,5 @@ proof from public hash tiles at the configured log mirror. The mirror sees
 ordinary tile coordinates, which can reveal a range of log sizes. The wallet
 sends no credential bytes, receipt root, or entry index to the mirror.
 
-The Android app provisions these histories from its signed bundle. The iOS
-app still needs this integration. Physical acceptance is tracked in [#263](https://github.com/bobby/prudent-network/issues/263).
+The two phone apps provision these histories from their signed bundles.
+Physical acceptance is tracked in [#263](https://github.com/bobby/prudent-network/issues/263).

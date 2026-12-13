@@ -1,0 +1,271 @@
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+@main
+@MainActor
+struct EnrollmentApp: App {
+    @StateObject private var enrollment = EnrollmentModel()
+
+    var body: some Scene {
+        WindowGroup { EnrollmentView(model: enrollment) }
+    }
+}
+
+@MainActor
+private struct EnrollmentView: View {
+    @ObservedObject var model: EnrollmentModel
+    @State private var confirmCreation = false
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if !model.deployment.isEmpty {
+                    Section("Approved deployment") {
+                        Text(model.deployment.hexString).monospaced().textSelection(.enabled)
+                    }
+                }
+                Section("Device identity") {
+                    if let identity = model.identity {
+                        Text(identity).monospaced().textSelection(.enabled)
+                            .accessibilityLabel("Full device thumbprint \(identity)")
+                    }
+                    Button("Open existing identity") { model.loadIdentity(create: false) }
+                        .disabled(!model.canOpen)
+                    Button("Create identity with witness") { confirmCreation = true }
+                        .disabled(!model.canOpen)
+                }
+                Section("Site enrollment") {
+                    Button("Redeem witnessed offer") { model.select(.offer) }.disabled(!model.canRedeem)
+                    if model.hasPending {
+                        Button("Verify credential") { model.verify() }.disabled(model.busy)
+                        Button("Discard pending credential", role: .destructive) { confirmDiscard = true }
+                            .disabled(model.busy)
+                    }
+                    Button("Save verified member credential") { model.exportCredential() }
+                        .disabled(!model.ready || !model.hasCredential)
+                }
+                Section("Mobile Nebula") {
+                    Button("Authorize Mobile Nebula public key") { model.select(.nebula) }
+                        .disabled(!model.ready)
+                }
+                Section {
+                    if model.busy { ProgressView() }
+                    Text(model.status)
+                }
+            }
+            .navigationTitle("Prudent Enrollment")
+        }
+        .fileImporter(isPresented: $model.importing, allowedContentTypes: [.data]) { model.receive($0) }
+        .fileExporter(
+            isPresented: $model.exporting, document: model.document,
+            contentType: .data, defaultFilename: model.exportName
+        ) { model.finishExport($0) }
+        .alert("Create a device identity?", isPresented: $confirmCreation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Create identity") { model.loadIdentity(create: true) }
+        } message: {
+            Text("Compare the full device thumbprint with your witness in person.")
+        }
+        .alert("Redeem the approved Site offer", isPresented: $model.enteringPin) {
+            SecureField("Offer PIN, if supplied", text: $model.pin)
+                .keyboardType(.numberPad)
+            Button("Cancel", role: .cancel) { model.cancelOffer() }
+            Button("Redeem") { model.redeem() }
+        }
+        .alert("Discard pending credential?", isPresented: $confirmDiscard) {
+            Button("Cancel", role: .cancel) {}
+            Button("Discard", role: .destructive) { model.discard() }
+        } message: {
+            Text("Ask your witness for a fresh offer before trying again.")
+        }
+    }
+}
+
+@MainActor
+private final class EnrollmentModel: ObservableObject {
+    enum Input { case offer, nebula }
+
+    @Published private(set) var deployment = Data()
+    @Published private(set) var identity: String?
+    @Published private(set) var status = "Open your existing identity or create one with your witness present."
+    @Published private(set) var busy = false
+    @Published private(set) var hasCredential = false
+    @Published private var pending: PendingMobileEnrollment?
+    @Published var importing = false
+    @Published var enteringPin = false
+    @Published var pin = ""
+    @Published var exporting = false
+    @Published private(set) var document: EnrollmentDocument?
+    @Published private(set) var exportName = ""
+
+    private let profile: WalletProfile?
+    private var selected: Input?
+    private var offerURL: URL?
+    var hasPending: Bool { pending != nil }
+    var ready: Bool { !busy && identity != nil }
+    var canOpen: Bool { !busy && !hasPending && profile != nil }
+    var canRedeem: Bool { ready && !hasPending }
+
+    init() {
+        do {
+            let profile = try WalletProfile()
+            let deployment = try profile.approvedDeployment()
+            self.profile = profile
+            self.deployment = deployment
+        } catch {
+            profile = nil
+            status = "The approved Site profile could not be loaded. Contact your Site operator."
+        }
+    }
+
+    func loadIdentity(create: Bool) {
+        guard let profile, canOpen else { return }
+        identity = nil
+        hasCredential = false
+        run(failure: "The identity or its history could not be opened. Ask your Site operator about recovery.", work: {
+            let store = EnrollmentIdentityStore()
+            let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
+            _ = try profile.open()
+            return (signer.thumbprint().hexString, profile.hasCredential)
+        }) { value in
+            self.identity = value.0
+            self.hasCredential = value.1
+            self.status = "Compare the full identity with your witness before redeeming an offer."
+        }
+    }
+
+    func select(_ input: Input) {
+        guard ready else { return }
+        selected = input
+        importing = true
+    }
+
+    func receive(_ result: Result<URL, Error>) {
+        defer { selected = nil }
+        guard let selected, case let .success(url) = result else { return }
+        switch selected {
+        case .offer:
+            offerURL = url
+            enteringPin = true
+        case .nebula:
+            authorizeNebula(url)
+        }
+    }
+
+    func cancelOffer() {
+        pin = ""
+        offerURL = nil
+    }
+
+    func redeem() {
+        guard let profile, let identity, let url = offerURL, canRedeem else { return }
+        let suppliedPin = pin.isEmpty ? nil : pin
+        cancelOffer()
+        guard (suppliedPin?.utf8.count ?? 0) <= 64 else {
+            status = "The offer PIN exceeds the permitted length."
+            return
+        }
+        run(failure: "The offer could not be redeemed. Check with your witness before using a new offer.", work: {
+            var offer = try Self.readSelected(url, limit: 8192)
+            defer { offer.resetBytes(in: offer.startIndex..<offer.endIndex) }
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            return try profile.open().redeemOffer(signer: signer, offerJson: offer, pin: suppliedPin)
+        }) { issued in
+            self.pending = issued
+            self.status = "The offer was redeemed. Verify the credential against current Site status and log."
+        }
+    }
+
+    func verify() {
+        guard let profile, let pending, ready else { return }
+        run(failure: "Verification did not finish. Check your Site connection and retry or ask your witness for help.", work: {
+            let verified = try profile.open().verifyPending(pending: pending)
+            try profile.saveVerified(verified)
+        }) { _ in
+            self.pending = nil
+            self.hasCredential = true
+            self.status = "Credential verified. Save it and authorize the original Mobile Nebula public key."
+        }
+    }
+
+    func discard() {
+        guard ready else { return }
+        pending = nil
+        status = "Pending credential discarded."
+    }
+
+    func exportCredential() {
+        guard let profile, ready else { return }
+        run(failure: "The saved credential could not be opened.", work: profile.readVerified) { data in
+            self.export(data, name: "member-credential.cbor")
+        }
+    }
+
+    private func authorizeNebula(_ url: URL) {
+        guard let identity, ready else { return }
+        let deployment = self.deployment
+        run(failure: "Could not authorize the selected file. Export the original Mobile Nebula public key.", work: {
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            return try signer.authorizeNebulaHost(deployment: deployment, publicPem: Self.readSelected(url, limit: 512))
+        }) { data in
+            self.export(data, name: "nebula-host-authorization.cbor")
+        }
+    }
+
+    private func export(_ data: Data, name: String) {
+        document = EnrollmentDocument(data: data)
+        exportName = name
+        exporting = true
+    }
+
+    func finishExport(_ result: Result<URL, Error>) {
+        document = nil
+        switch result {
+        case .success:
+            status = "File saved. Give it to your witness through the approved private channel."
+        case .failure:
+            status = "The file was not saved. Try the export again."
+        }
+    }
+
+    private func run<Value: Sendable>(
+        failure: String,
+        work: @escaping @Sendable () throws -> Value,
+        apply: @escaping (Value) -> Void
+    ) {
+        busy = true
+        status = "Working…"
+        Task {
+            let outcome = await Task.detached(priority: .userInitiated) { Result(catching: work) }.value
+            busy = false
+            switch outcome {
+            case .success(let value): apply(value)
+            case .failure: status = failure
+            }
+        }
+    }
+
+    nonisolated private static func readSelected(_ url: URL, limit: Int) throws -> Data {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        return try WalletProfile.read(url, limit: limit)
+    }
+
+
+}
+
+private struct EnrollmentDocument: FileDocument {
+    let data: Data
+    static var readableContentTypes: [UTType] { [.data] }
+
+    init(data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        self.data = data
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
