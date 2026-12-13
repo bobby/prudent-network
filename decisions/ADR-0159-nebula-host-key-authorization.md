@@ -50,3 +50,11 @@ separate device-wide withdrawal applies to all of the device's host keys.
 The inventory schema changes because earlier pre-release rows did not
 retain host keys. Reprovision the new schema after retiring the earlier
 deployment's CA trust. Receiver snapshots keep the same wire shape.
+
+The pilot inventory is initialized with its deployment ID. Every command
+checks that ID, including backup and recovery. Issuance manifests and
+withdrawal markers carry the same deployment ID. An issuance command
+rejects a foreign manifest. Spool processing excludes foreign markers
+with the other invalid entries. The publisher checks the inventory
+scope before reconciling records and before consuming the spool or
+signing a snapshot. The same guard applies when reconciliation is disabled.

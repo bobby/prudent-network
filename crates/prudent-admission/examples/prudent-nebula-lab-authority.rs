@@ -293,6 +293,26 @@ fn run(directory: &Path, now: u64, withdrawal_at: Option<u64>) {
 }
 
 #[cfg(unix)]
+fn scope_lab_artifacts(directory: &Path) {
+    // The lab authority uses the generic adapter projection. Its synthetic
+    // manifests and marker files go to one explicitly scoped pilot inventory.
+    for entry in fs::read_dir(directory.join("markers")).expect("list lab artifacts") {
+        let path = entry.expect("read lab artifact entry").path();
+        if path.extension().and_then(|extension| extension.to_str()) == Some("yaml") {
+            let mut artifact: serde_json::Value =
+                serde_saphyr::from_str(&fs::read_to_string(&path).expect("read lab artifact"))
+                    .expect("decode lab artifact");
+            artifact["deployment"] = "21".repeat(32).into();
+            fs::write(
+                path,
+                serde_json::to_vec(&artifact).expect("encode lab artifact"),
+            )
+            .expect("save lab deployment scope");
+        }
+    }
+}
+
+#[cfg(unix)]
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let parse_ms = |value: &std::ffi::OsStr| {
@@ -315,6 +335,7 @@ fn main() {
         }
         _ => panic!("expected initial OUTPUT START_MS or withdraw OUTPUT START_MS WITHDRAWAL_MS"),
     }
+    scope_lab_artifacts(Path::new(&args[1]));
 }
 
 #[cfg(not(unix))]

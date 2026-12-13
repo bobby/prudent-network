@@ -23,6 +23,7 @@ from lab_network import eventually, isolated_node, namespace, network_node, run,
 import simplex_lab
 
 VERSION = "1.12.0"
+DEPLOYMENT = "21" * 32
 SERVICE_PORT = 24567
 REMOVED_SUBJECT = "ab" * 32
 INVENTORY_SCRIPT = Path(__file__).with_name("nebula-issuance-inventory.py")
@@ -517,7 +518,7 @@ def check_simplex_withdrawal(simplex, phase):
 def stage_command(applier, signing_fixture, snapshot, expected_digest):
     prudent_meshd, _, publisher = signing_fixture
     return (*applier, "stage-signed", "--snapshot", snapshot,
-            "--expected-sha256", expected_digest, "--deployment", "21" * 32,
+            "--expected-sha256", expected_digest, "--deployment", DEPLOYMENT,
             "--publisher", publisher, "--prudent-meshd", prudent_meshd)
 
 
@@ -573,7 +574,7 @@ def check_fleet(applier_for, directory, signing_fixture, snapshot, expected, col
     prudent_meshd, _, publisher = signing_fixture
     command = (sys.executable, CHECK_ACKNOWLEDGEMENTS, "--snapshot", snapshot,
                "--prudent-meshd", prudent_meshd, "--publisher", publisher,
-               "--deployment", "21" * 32)
+               "--deployment", DEPLOYMENT)
     for receiver in expected:
         command += ("--expect-receiver", f"receiver-{receiver}")
     for receiver in collected:
@@ -594,10 +595,14 @@ def lower_copied_signer_floor(path):
         database.execute("UPDATE inventory SET signer_time_floor_ms = signer_time_floor_ms - 1 WHERE id = 1")
 
 
+def inventory_at(path):
+    return (sys.executable, INVENTORY_SCRIPT, "--inventory", path, "--deployment", DEPLOYMENT)
+
+
 def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, subject):
     database_path = directory / "clock-regression.sqlite"
     run(*inventory, "backup", "--out", database_path)
-    candidate = (sys.executable, INVENTORY_SCRIPT, "--inventory", database_path)
+    candidate = inventory_at(database_path)
     with sqlite3.connect(database_path) as database:
         database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1",
                          (time.time_ns() // 1_000_000 + 60_000,))
@@ -607,7 +612,7 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
     require(json.loads(run(*candidate, "snapshot"))["generation"] == 0,
             "a regressed signer advanced the issued-certificate inventory")
     marker = directory / f"{subject}.revoked.yaml"
-    marker.write_text(json.dumps({"name": subject, "revoked_at_ms": 0}), encoding="utf-8")
+    marker.write_text(json.dumps({"name": subject, "deployment": DEPLOYMENT, "revoked_at_ms": 0}), encoding="utf-8")
     run(*candidate, "withdraw", "--marker", marker)
     snapshot = json.loads(run(*candidate, "snapshot"))
     require(snapshot["generation"] == 1 and snapshot["withdrawn_subjects_without_records"] == 1,
@@ -616,6 +621,7 @@ def check_regressed_signer(directory, inventory, issue, manifest, marker_dir, su
 
 
 def probe(nebula, certificate, directory, signing_fixture, authority_fixture, simplex_assets):
+    os.environ["NEBULA_WITHDRAWAL_DEPLOYMENT"] = DEPLOYMENT
     for ca in ("original", "renewal"):
         run(certificate, "ca", "-name", ca, "-out-crt", directory / f"{ca}.crt",
             "-out-key", directory / f"{ca}.key", "-duration", "1h")
@@ -635,7 +641,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         removed_subject, retained_subject = subjects["removed"], subjects["retained"]
         marker_dir = Path(subjects["marker_dir"])
 
-    inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory", directory / "issuance.sqlite")
+    inventory = inventory_at(directory / "issuance.sqlite")
     run(*inventory, "init")
     fingerprints = []
     recorded_commands = []
@@ -700,6 +706,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 manifest = directory / f"prudent-manifest-{index}.yaml"
                 claims = {
                     "name": removed_subject,
+                    "deployment": DEPLOYMENT,
                     "host_pubkey_x25519_hex": cert["publicKey"],
                     "groups": ["peers"],
                     "vc_id": f"{index:032x}",
@@ -741,7 +748,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         previous = json.loads(run(*inventory, "snapshot"))
         publish = (sys.executable, "-B", PUBLISH_SCRIPT, "--prudent-meshd", prudent_meshd,
                    "--publisher", publisher, "--keys-dir", keys_dir, "--out", current,
-                   "--deployment", "21" * 32)
+                   "--deployment", DEPLOYMENT)
         normal_publish = (*publish, "--inventory", directory / "issuance.sqlite",
                           "--withdrawal-dir", marker_dir)
         require(json.loads(run(*normal_publish))["published_generation"] == 2,
@@ -840,7 +847,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             if signing_fixture is None:
                 return (*unsigned_apply, "--snapshot", path)
             prudent_meshd, keys_dir, publisher = signing_fixture
-            deployment = "21" * 32
+            deployment = DEPLOYMENT
             content = json.dumps(json.loads(path.read_bytes()), sort_keys=True)
             if content not in publications:
                 signed = publication_dir / f"inventory-{next(fixture_number)}.cose"
@@ -871,7 +878,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "publisher partition did not isolate exactly the second receiver")
         decision_at = time.monotonic()
         if authority_fixture is None:
-            marker.write_text(json.dumps({"name": removed_subject, "revoked_at_ms": round(time.time() * 1000)}))
+            marker.write_text(json.dumps({"name": removed_subject, "deployment": DEPLOYMENT, "revoked_at_ms": round(time.time() * 1000)}))
         else:
             updated = json.loads(run(*withdraw, str(round(time.time() * 1000))))
             require(updated.pop("isolated_status_failure", False) is True,
@@ -901,17 +908,17 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             require(json.loads(run(*inventory, "backup", "--out", reference_inventory))["generation"] == 3,
                     "reference backup omitted the recorded withdrawal")
             require_rejected("inventory backup already exists", *inventory, "backup", "--out", reference_inventory)
-            old_inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory", archived)
+            old_inventory = inventory_at(archived)
             require_rejected("recovered inventory generation regressed", *old_inventory,
                              "check-recovery", "--reference", reference_inventory)
             alternate_marker = directory / f"{'c3' * 32}.revoked.yaml"
-            alternate_marker.write_text(json.dumps({"name": "c3" * 32, "revoked_at_ms": 0}))
+            alternate_marker.write_text(json.dumps({"name": "c3" * 32, "deployment": DEPLOYMENT, "revoked_at_ms": 0}))
             run(*old_inventory, "withdraw", "--marker", alternate_marker)
             require_rejected("recovered inventory lost a recorded withdrawal", *old_inventory,
                              "check-recovery", "--reference", reference_inventory)
             restored_inventory = directory / "restored-issuance.sqlite"
             run(*inventory, "backup", "--out", restored_inventory)
-            restored = (sys.executable, INVENTORY_SCRIPT, "--inventory", restored_inventory)
+            restored = inventory_at(restored_inventory)
             recovery = json.loads(run(*restored, "check-recovery", "--reference", reference_inventory))
             require(recovery == {"generation": 3, "reference_generation": 3}
                     and json.loads(run(*restored, "snapshot")) == json.loads(run(*inventory, "snapshot")),
@@ -920,7 +927,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             run(*inventory, "backup", "--out", regressed_floor)
             lower_copied_signer_floor(regressed_floor)
             require_rejected("recovered inventory signer time floor regressed",
-                             sys.executable, INVENTORY_SCRIPT, "--inventory", regressed_floor,
+                             *inventory_at(regressed_floor),
                              "check-recovery", "--reference", reference_inventory)
             restored_publish = json.loads(run(*publish, "--inventory", restored_inventory,
                                               "--withdrawal-dir", marker_dir))
@@ -1253,7 +1260,7 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
     rotation = fixture / "publications/rotation.cose"
     withdrawn = fixture / "publications/withdrawals.cose"
     digest = sha256(initial.read_bytes()).hexdigest()
-    authority = ("--deployment", "21" * 32, "--publisher", fixture / "publisher.cbor",
+    authority = ("--deployment", DEPLOYMENT, "--publisher", fixture / "publisher.cbor",
                  "--prudent-meshd", prudent_meshd)
     appliers = {}
     for receiver in receivers:

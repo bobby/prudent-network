@@ -29,7 +29,7 @@ MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
 MAX_DURATION_SECONDS = 7 * 86400
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 APPLICATION_ID = 0x504E4231
 HEX32 = re.compile(r"[0-9a-f]{64}\Z")
 MARKER_NAME = re.compile(r"([0-9a-f]{64})\.revoked\.yaml\Z")
@@ -136,8 +136,10 @@ class IssuancePolicy:
 
 
 def issuance_policy(args):
-    manifest = artifact(args.manifest, {"name", "vc_id", "groups", "host_pubkey_x25519_hex",
-                                        "duration_secs", "not_after_ms"})
+    manifest = artifact(args.manifest, {"name", "deployment", "vc_id", "groups",
+                                        "host_pubkey_x25519_hex", "duration_secs", "not_after_ms"})
+    if manifest["deployment"] != args.deployment:
+        raise InvalidInput("manifest belongs to a different deployment")
     subject = identifier(manifest["name"], HEX32, "manifest subject")
     vc_id = identifier(manifest["vc_id"], HEX16, "VC identifier")
     public_key = identifier(manifest["host_pubkey_x25519_hex"], HEX32, "X25519 key")
@@ -222,9 +224,9 @@ CREATE TABLE retired_host_keys (
 CREATE TABLE withdrawn (subject TEXT PRIMARY KEY) STRICT;
 CREATE TABLE inventory (
     id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL,
+    deployment TEXT NOT NULL,
     signer_time_floor_ms INTEGER NOT NULL CHECK (signer_time_floor_ms >= 0)
 ) STRICT;
-INSERT INTO inventory VALUES (1, 0, 0);
 """
 
 
@@ -248,13 +250,13 @@ def private_inventory(path, initialize=False, *, read_only=False):
                            isolation_level=None)
 
 
-def initialize(path):
+def initialize(path, deployment):
     floor_ms = checked_signer_time(0)
     with closing(private_inventory(path, initialize=True)) as database:
         database.execute("PRAGMA synchronous = FULL")
         database.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; "
                                f"PRAGMA application_id = {APPLICATION_ID};")
-        database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (floor_ms,))
+        database.execute("INSERT INTO inventory VALUES (1, 0, ?, ?)", (deployment, floor_ms))
         database.commit()
     sync_inventory_directory(path.parent)
 
@@ -312,8 +314,10 @@ def retire_host_key(database, fingerprint):
     database.execute("UPDATE inventory SET generation = generation + 1 WHERE id = 1")
 
 
-def read_marker(path):
-    marker = artifact(path, {"name", "revoked_at_ms"})
+def read_marker(path, deployment):
+    marker = artifact(path, {"name", "deployment", "revoked_at_ms"})
+    if marker["deployment"] != deployment:
+        raise InvalidInput("withdrawal marker belongs to a different deployment")
     subject = identifier(marker["name"], HEX32, "withdrawn subject")
     named = MARKER_NAME.fullmatch(path.name)
     if named is not None and named[1] != subject:
@@ -330,7 +334,7 @@ def check_withdrawal_directory(directory):
         raise InvalidInput("withdrawal directory must be owned and writable only by the operator")
 
 
-def check_pending_withdrawal(directory, subject):
+def check_pending_withdrawal(directory, subject, deployment):
     check_withdrawal_directory(directory)
     marker = directory / f"{subject}.revoked.yaml"
     try:
@@ -339,11 +343,11 @@ def check_pending_withdrawal(directory, subject):
         return
     if not stat.S_ISREG(metadata.st_mode):
         raise InvalidInput("unsafe pending withdrawal marker")
-    read_marker(marker)
+    read_marker(marker, deployment)
     raise InvalidInput("subject already withdrawn")
 
 
-def read_spool(path):
+def read_spool(path, deployment):
     check_withdrawal_directory(path)
     subjects = set()
     invalid = 0
@@ -358,7 +362,7 @@ def read_spool(path):
             try:
                 if not entry.is_file(follow_symlinks=False):
                     raise InvalidInput("withdrawal marker must be a regular file")
-                subjects.add(read_marker(Path(entry.path)))
+                subjects.add(read_marker(Path(entry.path), deployment))
             except (InvalidInput, OSError):
                 invalid += 1
     return subjects, invalid
@@ -397,16 +401,18 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
-def check_schema(database):
+def check_scope(database, deployment):
     if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
         raise InvalidInput("unexpected inventory schema")
+    if database.execute("SELECT deployment FROM inventory WHERE id = 1").fetchone() != (deployment,):
+        raise InvalidInput("inventory belongs to a different deployment")
 
 
-def recovery_state(database):
+def recovery_state(database, deployment):
     database.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
     database.execute("BEGIN")
-    check_schema(database)
+    check_scope(database, deployment)
     if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
         raise InvalidInput("inventory integrity check failed")
     generation, = database.execute("SELECT generation FROM inventory WHERE id = 1").fetchone()
@@ -438,7 +444,7 @@ def recovery_state(database):
     return generation, issued, withdrawn, retired, floor_ms
 
 
-def backup_inventory(database, destination):
+def backup_inventory(database, destination, deployment):
     check_inventory_directory(destination.parent)
     deadline = time.monotonic() + 30
 
@@ -451,7 +457,7 @@ def backup_inventory(database, destination):
         try:
             with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
                 database.backup(copy, pages=256, progress=backup_progress)
-                generation, _, _, _, _ = recovery_state(copy)
+                generation, _, _, _, _ = recovery_state(copy, deployment)
             os.fsync(file.fileno())
             try:
                 os.link(temporary, destination)
@@ -463,10 +469,10 @@ def backup_inventory(database, destination):
     print(json.dumps({"generation": generation}))
 
 
-def check_recovery(database, reference_path):
+def check_recovery(database, reference_path, deployment):
     with closing(private_inventory(reference_path, read_only=True)) as reference:
-        reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference)
-    generation, issued, withdrawn, retired, floor_ms = recovery_state(database)
+        reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference, deployment)
+    generation, issued, withdrawn, retired, floor_ms = recovery_state(database, deployment)
     if generation < reference_generation:
         raise InvalidInput("recovered inventory generation regressed")
     if not reference_issued.issubset(issued):
@@ -483,8 +489,10 @@ def check_recovery(database, reference_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
+    parser.add_argument("--deployment", default=os.environ.get("NEBULA_WITHDRAWAL_DEPLOYMENT"))
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
+    operations.add_parser("check-deployment")
     register = operations.add_parser("record")
     register.add_argument("--certificate", type=Path, required=True)
     issue = operations.add_parser("issue")
@@ -508,19 +516,24 @@ def main():
     recovery = operations.add_parser("check-recovery")
     recovery.add_argument("--reference", type=Path, required=True)
     args = parser.parse_args()
+    deployment = identifier(args.deployment, HEX32, "deployment identifier")
+    if deployment == "00" * 32:
+        raise InvalidInput("deployment identifier cannot be zero")
     if args.operation == "init":
-        initialize(args.inventory)
+        initialize(args.inventory, deployment)
         return
-    read_only = args.operation in {"backup", "check-recovery", "snapshot"}
+    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
-        check_schema(database)
+        check_scope(database, deployment)
+        if args.operation == "check-deployment":
+            return
         if args.operation == "backup":
-            backup_inventory(database, args.out)
+            backup_inventory(database, args.out, deployment)
             return
         if args.operation == "check-recovery":
             if args.inventory.resolve() == args.reference.resolve():
                 raise InvalidInput("use a separately retained reference inventory")
-            check_recovery(database, args.reference)
+            check_recovery(database, args.reference, deployment)
             return
         if args.operation == "snapshot":
             database.execute("BEGIN")
@@ -542,14 +555,14 @@ def main():
         elif args.operation == "retire-host-key":
             retiring = identifier(args.fingerprint, HEX32, "issued certificate fingerprint")
         elif args.operation == "withdraw":
-            subjects = [read_marker(args.marker)]
+            subjects = [read_marker(args.marker, deployment)]
         else:
-            subjects, invalid_markers = read_spool(args.directory)
+            subjects, invalid_markers = read_spool(args.directory, deployment)
         database.execute("PRAGMA synchronous = FULL")
         database.execute("BEGIN IMMEDIATE")
         if certificates:
             if args.operation == "issue":
-                check_pending_withdrawal(args.withdrawal_dir, policy.subject)
+                check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
                 now_ms = checked_signer_time(max(signing_started_ms, read_signer_floor(database)))
                 if now_ms >= record[-1]:
                     raise InvalidInput("certificate expired before it could be recorded")
