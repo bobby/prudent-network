@@ -13,9 +13,18 @@ The project name and branding were chosen via the clearance analysis in `BRAND.m
 
 ## Status
 
-**Implementation underway — Phases 0–3 complete.** As of 2026-05-29, Phases 0 through 3 have landed, including Phase 3F (AEM production integration) and the `prudent-meshd` daemon track (3-D.0 → 3-D.3c, ADR-0072). Real code lives under `crates/`: `prudent-core`, `prudent-sim`, `prudent-mesh` (incl. the `prudent-meshd` daemon binary), `prudent-admission`, `prudent-conformance`, plus the `rbsr` (Negentropy) and `minisketch` (PinSketch) anti-entropy crates. CDDL schemas live under `spec/cddl/`, conformance vectors under `spec/vectors/`. `cargo build` / `cargo test` work today and the `Rust` CI workflow is green on `main`. Phase 4 (scale validation + v2) is gated per `ROADMAP §8` and not yet started. The four design documents remain the normative source of truth (v0.2).
+Prudent is pre-release. The workspace contains the native mesh and L2 daemons,
+admission libraries, experimental upstream integrations and an independent
+Go conformance peer. The approved pilot uses Prudent Admission, Nebula and
+self-hosted SimpleX. Native Mesh is a lab comparison. The
+[readiness matrix](docs/readiness.md) links reproducible software evidence and
+the remaining deployment gates. Phase advancement remains governed by
+[ROADMAP §8](ROADMAP.md#8-phase-4-scale-validation-and-v2).
 
-**Still outstanding:** the full Go credential implementation and every-vector two-implementation byte-equality gate required for v1 freeze. `crates/reference-impl-go` currently provides only independent COSE conformance (ADR-0090).
+The Go workspace independently covers selected COSE, credential, status,
+checkpoint and Site root contracts. Full coverage and every-vector Rust–Go
+agreement remain required before v1 freeze.
+[Go coverage](crates/reference-impl-go/README.md)
 
 The companion **sylvan** project (`../sylvan/`) is the prior-art implementation whose Phase 1–5.3 work surfaced the lessons distilled in `ROADMAP §2`. Sylvan is **the source of lessons**, not the source of code: do not copy sylvan code into prudent without re-deriving it against the prudent specs. (Cross-binding identity, addressing semantics, and the strict-subset CBOR discipline differ in non-obvious ways between the two projects.)
 
@@ -119,17 +128,18 @@ must have valid notBefore dates; pure verification runs under madsim too. See
 **The two protocols share one identity.** Per `PROTOCOLS.md §4.1`, each member generates one hybrid keypair set (Ed25519 + ML-DSA-44 signing, X25519 + ML-KEM-768 KEM); the SHA-256 over the four pubkeys is the `pubkey_thumbprint`. This thumbprint is:
 
 - The VC subject identifier in Prudent Admission
-- The HKDF input that produces the Prudent Mesh IPv6 interface ID
 - The root-election identifier
 - The peer-advertisement identifier
 
-**A verifier holding a member's VC can derive the member's expected IPv6 address** without further information. This binding is load-bearing (lesson L15); any drift between admission and mesh on the four-pubkey concatenation order, the HKDF salt, or the thumbprint hash function breaks cross-protocol verification.
+**A verifier can derive a member's expected IPv6 address from the credential's four public keys and the configured network GID.** This binding is load-bearing (lesson L15). Any drift between admission and mesh on the four-pubkey concatenation order, the HKDF salt, or the thumbprint hash function breaks cross-protocol verification.
 
 This is why `prudent-core` is one crate, not three (ADR-0003): every type that participates in the L15 binding — `identity::PubkeyThumbprint`, `address::Ipv6Iid`, `credentials::VcSubject`, `codec::cose::HybridEnvelope` — lives in the same crate, so the binding is enforced by module structure rather than by cross-crate coordination.
 
 ## Crate layout
 
-Per `ROADMAP §3` and `decisions/ADR-0003-crate-consolidation.md`. The repository root is `prudent/`; crates live under `crates/`. Rust crates grouped by **deployable artifact** + the sibling Go conformance workspace. The diagram below is the ADR-0003 target; what has landed today is `prudent-core`, `prudent-sim`, `prudent-mesh`, `prudent-admission`, `prudent-conformance`, `rbsr`, and `minisketch` (the PinSketch backend) — `reference-impl-go` currently implements independent COSE conformance only.
+The workspace groups Rust crates by deployable artifact and builds the Go
+conformance module independently under `crates/reference-impl-go`.
+See the [workspace layout](README.md#workspace) and [ROADMAP §3](ROADMAP.md#3-crate-and-repository-layout).
 
 ```
 prudent/
@@ -184,7 +194,9 @@ prudent/
 
 ## Build & Run
 
-**Phases 0–3 have landed; these commands work today** under the pinned stable toolchain (1.89 via `rust-toolchain.toml`). The `Rust` CI workflow mirrors them — a sub-phase is not "gate met" until the full lane set is green locally, not just a default-feature `cargo test` (lesson L22; a week of red CI was the cost).
+Use pinned Rust 1.89 and the Go version in `crates/reference-impl-go/go.mod`.
+The [CI workflow index](.github/workflows/README.md) identifies the full lane set
+for a phase gate (L22).
 
 ```bash
 # Standard test (parallel tokio), all features
@@ -206,11 +218,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- run --config /etc/prudent-mesh/config.toml
 cargo run -p prudent-mesh --features daemon --bin prudent-meshd -- check-config /etc/prudent-mesh/config.toml
 
-# Rust conformance vectors; Go COSE checks run separately in crates/reference-impl-go
+# Rust and independent Go conformance suites
 cargo test -p prudent-conformance
+(cd crates/reference-impl-go && go test ./... -count=1 -race)
 
-# CDDL schema validation + parse-check
-cddl spec/cddl/credentials/member-vc.cddl validate spec/vectors/positive/member-vc-001.cbor
+# CDDL schema compilation
+cddl compile-cddl --cddl spec/cddl/credentials/member-vc.cddl
 cddl compile-cddl --cddl spec/cddl/routing/datagram.cddl
 ```
 
@@ -280,7 +293,7 @@ When in doubt, walk the security-review checklist before pushing: `/Users/bobby/
 - **Pubkey thumbprint:** `SHA-256(ed25519_pub ‖ mldsa_pub ‖ x25519_pub ‖ mlkem_pub)`. Concatenation order is fixed and load-bearing.
 - **IPv6 IID derivation:** `HKDF-SHA256(salt = network_GID ‖ "mesh-routing-v1-iid", ikm = same four-pubkey concatenation, info = b"", L = 80 bits)`.
 - **Member VC validity:** typically 1 year.
-- **Site root validity:** 10 years (ML-DSA-65 + Ed25519 hybrid; Level 3).
+- **Site root profile:** The long-lived design targets a 10-year ML-DSA-65 and Ed25519 root. Current provisioned verification and Site root rotation use ML-DSA-44 and Ed25519. See [Prudent Admission §4.1](ADMISSION.md#41-signing).
 - **Re-Affirmation Credential validity:** 1 hour default (Ed25519 only — short validity bounds the PQ risk).
 - **Disaster Mode threshold:** 72 hours of Rekor mirror unreachability triggers declaration.
 - **Disaster-issued credential validity:** ≤ 30 days, no renewal until normal operation.
@@ -353,7 +366,7 @@ When a sylvan pattern *is* worth reusing (e.g., the tier-aware peer selection tr
 
 Known stale-reference caveats already captured in NOTES:
 - `draft-cose-kyber` saved as `draft-steele-cose-kyber-00`; the WG draft doesn't exist (work migrated to LAMPS/CMS). Expect codepoint churn.
-- `draft-tls-ecdhe-mlkem-04` is the highest archive revision currently.
+- `draft-tls-ecdhe-mlkem-04` is the archived draft in the reference directory. The current TLS hybrid key-agreement specification is [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html).
 - Stainton "KEM-Sphinx 2023" resolved to IACR ePrint 2023/1960 ("Post Quantum Sphinx") — saved as a "do not implement" reference for `MESH_ROUTING §9.4`.
 - `sigstore-rekor-v2` is a composite (Sigstore docs + `rekor-tiles` README); no single canonical Rekor v2 spec exists yet.
 

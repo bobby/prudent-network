@@ -17,8 +17,8 @@ The Conformance workflow runs these checks and checks regeneration for drift.
 The decoder borrows slices from its input; keep that input immutable until
 verification and use are complete. The signer is for public conformance
 fixtures; it does not provide a deployment key store or key-erasure contract.
-Full admission authorization and parity on every retained protocol remain
-part of #74 and the v1-freeze gate.
+Admission witness coverage is described below. Parity on every retained
+protocol remains part of #74 and the v1-freeze gate.
 
 The RAC wire and cryptographic witness in `cose/reaffirmation_test.go`
 independently checks the locked ADR-0100 and ADR-0144 corpus. The reusable
@@ -46,8 +46,8 @@ against the previous accepted observation, rejecting an earlier observation
 or publication time, a generation rollback or conflict, a size change,
 unfreezing, and cleared revocation bits. The Go encoder independently signs
 and reproduces all three positive Rust envelopes using the locked gzip
-representations. Full Go membership and federation authorization remain open
-under #74.
+representations. The Go membership verifier uses this status verifier for
+member and federation authority decisions.
 
 The Linux and Darwin status history store atomically commits authenticated
 status observations in an operator-owned directory. The Go snapshot uses the
