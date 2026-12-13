@@ -13,12 +13,12 @@ use std::sync::Arc;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use prudent_admission::issuer::oid4vci::{
-    InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError, OID4VCIIssuer,
-    OID4VCIIssuerBuilder,
+    wallet::DeviceEnrollment, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
+    OID4VCIIssuer, OID4VCIIssuerBuilder,
 };
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 use prudent_admission::verifier::{
-    InMemoryStatusProvider, StatusBucketProvider, TrustedRoot, Verifier, VerifierInput,
+    InMemoryStatusProvider, StatusBucketProvider, TrustedRoot, Verifier,
 };
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::credentials::{DidUri, StatusListRef};
@@ -93,10 +93,11 @@ fn fixture(site_seed: u8, member_seed: u8) -> Fixture {
 #[cfg_attr(not(madsim), tokio::test)]
 async fn full_flow_round_trip_with_no_pin() {
     let fx = fixture(0x10, 0x20);
+    let wallet = DeviceEnrollment::new(&fx.issuer_did, &fx.member_secrets);
     // Step 1: issuer generates offer.
     let offer = fx.issuer.generate_offer(
         [0x42; 32],
-        fx.member_typed.thumbprint(),
+        wallet.thumbprint().expect("witnessed thumbprint"),
         ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap(),
         StatusListRef::new("https://test-issuer.example/status/0.cbor", 0, 5).unwrap(),
         VC_VALID_FROM,
@@ -120,20 +121,9 @@ async fn full_flow_round_trip_with_no_pin() {
     assert_eq!(token_resp.expires_in, 300);
 
     // Step 3: wallet posts proof at /credential.
-    let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
-        &token_resp.c_nonce,
-        &fx.issuer_did,
-        &fx.member_secrets.ed25519,
-    )
-    .expect("build test artifact");
-    let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
-        credential_configuration_id:
-            prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
-        proof,
-        subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
-            &fx.member_bytes,
-        ),
-    };
+    let cred_req = wallet
+        .credential_request(&token_resp.c_nonce)
+        .expect("wallet credential request");
     let issued = fx
         .issuer
         .handle_credential_request(
@@ -197,13 +187,16 @@ async fn full_flow_round_trip_with_no_pin() {
         log_id,
     );
     let req = Scope::admission("mesh.peer").unwrap();
-    let verified = verifier
-        .verify(VerifierInput::new(
-            issued.envelope.clone(),
+    let (logged, verified) = wallet
+        .verify_credential(
+            &issued.response,
+            &verifier,
             req.clone(),
             prudent_core::clock::FixedClock::new(NOW_MS + 1000).decision(),
-        ))
-        .expect("verifier accepts the issued credential");
+        )
+        .await
+        .expect("wallet accepts the issued credential");
+    assert_eq!(logged, issued.envelope);
     assert!(verified.effective_capabilities.contains(&req));
 }
 
