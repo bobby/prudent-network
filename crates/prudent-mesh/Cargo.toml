@@ -241,6 +241,7 @@ tokio  = { version = "0.2.30", package = "madsim-tokio", default-features = fals
 madsim = { workspace = true }
 
 [target.'cfg(not(madsim))'.dev-dependencies]
+prudent-mobile = { path = "../prudent-mobile", default-features = false }
 tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros", "sync", "time"] }
 
 [dev-dependencies]
