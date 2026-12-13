@@ -179,7 +179,10 @@ to one hour. With the URL set, `refresh_interval_seconds` accepts 60 to
 3600 seconds. The first attempt waits one interval, and each later
 interval starts when the preceding attempt finishes. The daemon keeps the
 last committed head during failures and applies its original deadline.
-The manual command remains available for immediate recovery. A source
+A scheduled failure logs a fixed reason, such as source failure or
+checkpoint rejection. Scheduled logs omit publisher URLs, returned origin
+strings, and raw error details. The manual command remains available for
+immediate recovery and gives the operator the validation error. A source
 configuration change takes effect on restart.
 
 The refresh requests depend on tree sizes. They carry no member
