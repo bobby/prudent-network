@@ -26,6 +26,10 @@ use prudent_core::{
 use reqwest::{header, StatusCode};
 use tokio::net::TcpListener;
 
+#[path = "support/local_tls.rs"]
+mod local_tls;
+use local_tls::LocalTls;
+
 const NOW: u64 = 1_750_000_000_000;
 
 #[derive(Default)]
@@ -199,29 +203,6 @@ async fn witnessed_offer_redeems_over_http_once() {
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(log.len().expect("entry count"), 1);
     server.abort();
-}
-
-struct LocalTls {
-    tcp: TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-}
-
-impl axum::serve::Listener for LocalTls {
-    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-    type Addr = std::net::SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (tcp, addr) = self.tcp.accept().await.expect("fixture connection");
-            if let Ok(tls) = self.acceptor.accept(tcp).await {
-                return (tls, addr);
-            }
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.tcp.local_addr()
-    }
 }
 
 struct TestLog {

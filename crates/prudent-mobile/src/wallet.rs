@@ -432,3 +432,7 @@ mod tests {
         open(site().0, NOW).expect("open pinned Site wallet");
     }
 }
+
+#[cfg(test)]
+#[path = "wallet_test.rs"]
+mod live_test;
