@@ -22,6 +22,49 @@ fn publisher(directory: &std::path::Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn go_publisher_pin_interoperates_with_production_verification() {
+    const PIN: &[u8] = include_bytes!("../../../spec/vectors/nebula-withdrawals/publisher.cbor");
+    const OVERLAP: &[u8] =
+        include_bytes!("../../../spec/vectors/nebula-withdrawals/positive/overlap.cbor");
+    assert_eq!(SiteRootPubkey::decode(PIN).unwrap().encode(), PIN);
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = directory.path().join("withdrawals.cose");
+    let publisher = directory.path().join("publisher.cbor");
+    fs::write(&snapshot, OVERLAP).unwrap();
+    fs::write(&publisher, PIN).unwrap();
+    let verify = || {
+        Command::new(DAEMON)
+            .arg("verify-nebula-withdrawals")
+            .arg("--snapshot")
+            .arg(&snapshot)
+            .args(["--deployment", &"21".repeat(32)])
+            .arg("--publisher")
+            .arg(&publisher)
+            .output()
+            .unwrap()
+    };
+    let verified = verify();
+    assert!(verified.status.success());
+    let expected = serde_json::json!({
+        "generation": 4_294_967_297u64,
+        "pki": {"blocklist": ["31".repeat(32), "32".repeat(32)]},
+        "withdrawn_subjects_without_records": 2,
+    });
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&verified.stdout).unwrap(),
+        expected
+    );
+
+    let mut extra_pin_field = vec![0xa7];
+    extra_pin_field.extend_from_slice(&PIN[1..4]);
+    extra_pin_field.extend_from_slice(b"\x64xtra\x00");
+    extra_pin_field.extend_from_slice(&PIN[4..]);
+    fs::write(&publisher, extra_pin_field).unwrap();
+    let denied = verify();
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+}
+
+#[test]
 fn signed_inventory_is_released_only_for_the_configured_deployment() {
     let directory = tempfile::tempdir().unwrap();
     let (keys_dir, pin) = publisher(directory.path());
