@@ -18,6 +18,7 @@ on:
       - "spec/local/**"
       - "spec/vectors/**"
       - "dev/check-*-cddl.py"
+      - "dev/check-cbor-resource-vectors.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
@@ -38,6 +39,7 @@ on:
       - "spec/local/**"
       - "spec/vectors/**"
       - "dev/check-*-cddl.py"
+      - "dev/check-cbor-resource-vectors.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
@@ -73,7 +75,9 @@ jobs:
       - name: Verify the full Rust conformance crate and independent primitive witnesses
         run: cargo test --locked -p prudent-conformance
       - name: Verify Rust CBOR limits and Site root transition claims
-        run: cargo test --locked -p prudent-core --test cbor_resource_limits --test site_root_transition_vectors
+        run: |
+          cargo test --locked -p prudent-core --test cbor_resource_limits --test site_root_transition_vectors
+          python3 dev/check-cbor-resource-vectors.py
       - name: Verify the mobile Nebula host authorization witness
         run: cargo test --locked -p prudent-mobile --test native_enrollment
       - name: Rust verifies content commitments and detached bundle corpus
