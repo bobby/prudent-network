@@ -125,9 +125,19 @@ bytes to the lineage store. It selects the retained predecessor, authenticates
 the proofs, and commits or quarantines under the same predecessor checks.
 The independently retained floor still gates activation.
 
-Integrating cutover into member and federation verification and consumer
-enforcement, and authorized recovery from quarantine remain implementation
-work.
+The admission verifier can load one Site anchor from the independently
+retained floor through `Verifier::from_site_root_lineage`. Its signed status
+provider must pin the active root's Ed25519 key. Member, delegation and RAC
+decisions under a retired floor fail when checked. The lineage read uses
+protected local storage. Asynchronous callers should use the blocking
+verification entry points and run subsequent lineage checks on blocking
+workers.
+
+After committing a transition and retaining its new floor, rebuild the
+verifier with the matching signed status provider. The cutover regression
+uses new member and federation credentials and confirms rejection of the
+previous root's evidence. Consumer provisioning, established-session
+handling and authorized recovery from quarantine remain implementation work.
 
 ## Signed scope inventory
 

@@ -488,3 +488,252 @@ mod durable {
         ));
     }
 }
+
+#[cfg(all(feature = "durable-status", unix))]
+mod admission_cutover {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    use flate2::{write::GzEncoder, Compression};
+    use prudent_admission::verifier::{
+        root_lineage::{SiteRootLineage, SiteRootLineageCommit, SiteRootLineageFloor},
+        ChainLink, InMemoryRawStatusProvider, MembershipEvidence, SignedStatusProvider,
+        StatusHistory, Verifier, VerifierError, VerifierInput,
+    };
+    use prudent_core::{
+        capability::{Scope, ScopeSet},
+        codec::cose_sign1::Ed25519Envelope,
+        credentials::{MemberVC, StatusListRef, XSiteTC},
+        identity::KeySetTyped,
+        status_list::StatusListBucket,
+        transparency::LoggedEnvelope44,
+    };
+
+    const LOCAL_STATUS: &str = "https://site.example/status/0";
+    const PARTNER_STATUS: &str = "https://partner.example/status/0";
+
+    fn peer() -> ScopeSet {
+        ScopeSet::from_strings(["mesh.peer"]).unwrap()
+    }
+
+    fn logged_claim(
+        payload: Vec<u8>,
+        purpose: CosePurpose,
+        keys: &KeySetTyped,
+        secret: &SecretKeyBundle,
+        log: LogId,
+    ) -> LoggedEnvelope44 {
+        let envelope =
+            HybridEnvelope44::sign(payload, purpose, &secret.ed25519, &secret.mldsa).unwrap();
+        content::logged(envelope, purpose, &KeySetBytes::from(keys), log)
+    }
+
+    fn status(
+        local: (&DidUri, &KeySetTyped, &SecretKeyBundle),
+        partner: (&DidUri, &KeySetTyped, &SecretKeyBundle),
+    ) -> Arc<SignedStatusProvider<InMemoryRawStatusProvider>> {
+        let raw = InMemoryRawStatusProvider::new();
+        for ((issuer, _, keys), url) in [(local, LOCAL_STATUS), (partner, PARTNER_STATUS)] {
+            let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+            gzip.write_all(&[0]).unwrap();
+            let bucket = StatusListBucket {
+                bucket: 0,
+                bucket_url: url.to_owned(),
+                issuer_did: issuer.clone(),
+                size: 8,
+                frozen: false,
+                issued_at: CUTOVER - 100,
+                valid_until: DEADLINE,
+                generation: 1,
+                bitstring: gzip.finish().unwrap(),
+            };
+            let envelope = Ed25519Envelope::sign(
+                bucket.encode_payload(),
+                CosePurpose::StatusBucket,
+                &keys.ed25519,
+            )
+            .unwrap();
+            raw.insert(url, envelope);
+        }
+        Arc::new(SignedStatusProvider::new(
+            raw,
+            StatusHistory::in_memory(HashMap::from([
+                (local.0.clone(), local.1.ed25519),
+                (partner.0.clone(), partner.1.ed25519),
+            ])),
+        ))
+    }
+
+    #[test]
+    fn committed_root_replaces_live_membership_and_federation_authority() {
+        let mut fixture = fixture(SiteRootTransitionKind::Scheduled);
+        let (old, old_secret) = derive_keyset_from_seed([1; 32]);
+        let (new, new_secret) = derive_keyset_from_seed([2; 32]);
+        let (partner, partner_secret) = derive_keyset_from_seed([11; 32]);
+        let (device, _) = derive_keyset_from_seed([12; 32]);
+        let partner_did = DidUri::new("did:web:partner.example").unwrap();
+        let issuer = &fixture.state.issuer;
+        let issue_member = |id, did: &DidUri, url: &str, keys, secret| {
+            logged_claim(
+                MemberVC {
+                    vc_id: [id; 16],
+                    issuer: did.clone(),
+                    subject_pubkey_thumbprint: device.thumbprint(),
+                    subject_keys: KeySetBytes::from(&device),
+                    capabilities: peer(),
+                    valid_from: CUTOVER - 100,
+                    valid_until: DEADLINE,
+                    status_list_ref: StatusListRef::new(url.to_owned(), 0, 0).unwrap(),
+                }
+                .encode_payload(),
+                CosePurpose::MemberVc,
+                keys,
+                secret,
+                fixture.state.log,
+            )
+        };
+        let link_partner = |id, keys, secret| {
+            logged_claim(
+                XSiteTC {
+                    tc_id: [id; 16],
+                    issuer: issuer.clone(),
+                    subject: partner_did.clone(),
+                    subject_root_pubkeys: KeySetBytes::from(&partner),
+                    recognised_capabilities: peer(),
+                    valid_from: CUTOVER - 100,
+                    valid_until: DEADLINE,
+                    status_list_ref: StatusListRef::new(LOCAL_STATUS.to_owned(), 0, 1).unwrap(),
+                }
+                .encode_payload(),
+                CosePurpose::XSiteTrust,
+                keys,
+                secret,
+                fixture.state.log,
+            )
+        };
+        let mut old_member = issue_member(20, issuer, LOCAL_STATUS, &old, &old_secret);
+        let mut new_member = issue_member(21, issuer, LOCAL_STATUS, &new, &new_secret);
+        let mut partner_member =
+            issue_member(22, &partner_did, PARTNER_STATUS, &partner, &partner_secret);
+        let mut old_link = link_partner(23, &old, &old_secret);
+        let mut new_link = link_partner(24, &new, &new_secret);
+        let checkpoint = content::checkpoint(&mut [
+            &mut old_member,
+            &mut new_member,
+            &mut partner_member,
+            &mut old_link,
+            &mut new_link,
+            &mut fixture.proofs.successor,
+        ]);
+        let cache = Arc::new(MemorySTHCache::new());
+        cache
+            .advance(
+                &fixture.state.log,
+                SignedCheckpoint {
+                    origin: "synthetic-cutover".into(),
+                    tree_size: checkpoint.tree_size,
+                    root_hash: checkpoint.root_hash,
+                    note_bytes: vec![],
+                    observed_at: CUTOVER / 1000,
+                },
+            )
+            .unwrap();
+        let before = SiteRootLineageFloor {
+            epoch: fixture.state.epoch,
+            event_id: fixture.state.event_id,
+            time_floor_ms: 0,
+            conflicting_event: None,
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("root.sqlite");
+        SiteRootLineage::initialize(&path, &fixture.state).unwrap();
+        let lineage = Arc::new(Mutex::new(
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap(),
+        ));
+        let original_status = status(
+            (issuer, &old, &old_secret),
+            (&partner_did, &partner, &partner_secret),
+        );
+        let verifier = Verifier::from_site_root_lineage(
+            lineage.clone(),
+            before,
+            original_status.clone(),
+            cache.clone(),
+        )
+        .unwrap();
+        let direct = |envelope| {
+            VerifierInput::new(
+                envelope,
+                Scope::admission("mesh.peer").unwrap(),
+                fixture.clock.decision(),
+            )
+        };
+        let delegated = |link| {
+            let mut input = direct(partner_member.clone());
+            input.evidence.chain.push(ChainLink::new(link));
+            input
+        };
+        let earlier = verifier.verify(direct(old_member.clone())).unwrap();
+        let earlier_membership = verifier
+            .authenticate_member(
+                &MembershipEvidence::new(old_member.clone()),
+                fixture.clock.decision(),
+            )
+            .unwrap();
+        assert!(verifier.verify(delegated(old_link.clone())).is_ok());
+
+        let mut store = lineage.lock().unwrap();
+        assert_eq!(
+            store
+                .verify_and_commit_bundle(
+                    &fixture.proofs.encode().unwrap(),
+                    cache.as_ref(),
+                    fixture.clock.decision()
+                )
+                .unwrap(),
+            SiteRootLineageCommit::Accepted,
+        );
+        let after = store.floor().unwrap();
+        drop(store);
+        assert!(matches!(
+            verifier.verify(direct(old_member.clone())),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
+            earlier.check_time(),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
+            earlier_membership.check_time(),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
+            Verifier::from_site_root_lineage(
+                lineage.clone(),
+                after.clone(),
+                original_status,
+                cache.clone()
+            ),
+            Err(VerifierError::RootStatusPin)
+        ));
+
+        let replacement = Verifier::from_site_root_lineage(
+            lineage,
+            after,
+            status(
+                (issuer, &new, &new_secret),
+                (&partner_did, &partner, &partner_secret),
+            ),
+            cache,
+        )
+        .unwrap();
+        assert!(replacement.verify(direct(new_member)).is_ok());
+        assert!(replacement.verify(delegated(new_link)).is_ok());
+        assert!(replacement.verify(direct(old_member)).is_err());
+        assert!(replacement.verify(delegated(old_link)).is_err());
+    }
+}

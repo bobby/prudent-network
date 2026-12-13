@@ -29,6 +29,15 @@ pub enum VerifierError {
     KnownStatusRejected(#[source] StatusError),
     #[error("authorization time rejected: {0}")]
     DecisionTime(#[from] prudent_core::clock::DecisionTimeError),
+    #[cfg(feature = "durable-status")]
+    #[error("Site root lineage rejected the active authority: {0}")]
+    RootLineage(#[from] super::root_lineage::SiteRootLineageError),
+    #[cfg(feature = "durable-status")]
+    #[error("Site root lineage lock is unavailable")]
+    RootLineageUnavailable,
+    #[cfg(feature = "durable-status")]
+    #[error("the status signing key pin differs from the retained Site root")]
+    RootStatusPin,
     #[error("verification worker panicked")]
     WorkerPanicked,
     #[error("verification worker was cancelled")]

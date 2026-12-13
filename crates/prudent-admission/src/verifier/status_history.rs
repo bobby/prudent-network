@@ -163,6 +163,11 @@ impl StatusHistory {
             backend: Backend::Sqlite(Mutex::new(store)),
         })))
     }
+    #[cfg(feature = "durable-status")]
+    pub(super) fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
+        self.0.pins.get(issuer).map(VerifyingKey::to_bytes)
+    }
+
     pub fn pinned_issuer_count(&self) -> usize {
         self.0.pins.len()
     }
