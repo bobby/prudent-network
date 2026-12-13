@@ -4,7 +4,7 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
-use reqwest::{Client, StatusCode};
+use reqwest::{Certificate, Client, ClientBuilder, StatusCode};
 use sigstore_merkle::tree::hash_children;
 use sigstore_types::Sha256Hash;
 use url::Url;
@@ -57,11 +57,35 @@ impl CheckpointTileSource {
         pin: PinnedContentLog,
         history: Arc<CheckpointHistory>,
     ) -> Result<Self, CheckpointTileError> {
+        Self::with_client_builder(base, pin, history, checkpoint_client_builder())
+    }
+
+    /// Use only the supplied TLS root for the independent log source.
+    pub fn new_with_tls_root(
+        base: &str,
+        pin: PinnedContentLog,
+        history: Arc<CheckpointHistory>,
+        root: Certificate,
+    ) -> Result<Self, CheckpointTileError> {
+        Self::with_client_builder(
+            base,
+            pin,
+            history,
+            checkpoint_client_builder().tls_certs_only([root]),
+        )
+    }
+
+    fn with_client_builder(
+        base: &str,
+        pin: PinnedContentLog,
+        history: Arc<CheckpointHistory>,
+        builder: ClientBuilder,
+    ) -> Result<Self, CheckpointTileError> {
         let base = parse_prefix(base)?;
         if history.log_id() != pin.id() || history.origin() != pin.origin() {
             return Err(CheckpointHistoryError::LogMismatch.into());
         }
-        let http = checkpoint_client_builder()
+        let http = builder
             .build()
             .map_err(|error| RekorError::ClientBuildFailed(error.to_string()))?;
         Ok(Self {
@@ -418,16 +442,13 @@ mod tests {
                 io.shutdown().await.unwrap();
             }
         });
-        let http = checkpoint_client_builder()
-            .add_root_certificate(root)
-            .build()
-            .unwrap();
-        let source = CheckpointTileSource {
-            base: Url::parse(&format!("https://{host}/log/")).unwrap(),
-            http,
+        let source = CheckpointTileSource::new_with_tls_root(
+            &format!("https://{host}/log/"),
             pin,
-            history: Arc::clone(&history),
-        };
+            Arc::clone(&history),
+            root,
+        )
+        .unwrap();
         let clock = FixedClock::new(2_000_000);
         assert!(matches!(
             source.refresh(clock.decision()).await,

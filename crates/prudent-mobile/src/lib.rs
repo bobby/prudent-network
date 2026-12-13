@@ -10,6 +10,9 @@ use zeroize::Zeroizing;
 
 uniffi::setup_scaffolding!();
 
+#[cfg(all(feature = "wallet-https", not(madsim)))]
+mod wallet;
+
 /// Public keys in the Prudent member identity. The network encoding is the
 /// caller's responsibility. These fields contain raw public key bytes.
 #[derive(uniffi::Record)]
