@@ -455,7 +455,7 @@ def verify_group_sender_attribution(owner, first, second):
         "identical_messages_attributed_to_distinct_group_members": len(seen),
     }
 
-def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None,
+def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", member_outage=None,
                          restart_removed_client=None):
     group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
 
@@ -470,6 +470,9 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
     require(sent["type"] == "newChatItems", "Bob could not send to the group before removal")
     alice.event("newChatItems", lambda event: has_message(event, before))
 
+    verified_attachment(directory, alice, group, f"{name}-before-removal",
+                     (("departing", bob), ("retained", carol)))
+
     after = f"synthetic-{name}-after-removal"
     reply = f"synthetic-{name}-retained-group-reply"
     with member_outage if member_outage is not None else nullcontext():
@@ -480,6 +483,9 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
         carol.event("newChatItems", lambda event: has_message(event, after))
         carol.command(f"{group} {reply}")
         alice.event("newChatItems", lambda event: has_message(event, reply))
+        after_file, verified_bytes = verified_attachment(
+            directory, alice, group, f"{name}-after-removal", (("retained", carol),),
+        )
 
     bob.event("deletedMemberUser")
     bob.command(f"{bob_send} synthetic-{name}-removed-group-send", expect_rejection=True)
@@ -487,17 +493,20 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
     # Direct contact remains a live transport control after group removal.
     exchange(alice, bob, "Bob", f"synthetic-{name}-direct-still-online")
     exchange(bob, alice, "Alice", f"synthetic-{name}-direct-still-online-reply")
-    arrival = bob.observe(
-        "newChatItems", lambda event: has_message(event, after) or has_message(event, reply),
-        seconds=8,
+    _, direct_bytes = verified_attachment(
+        directory, alice, "@Bob", f"{name}-direct-after-removal", (("departing", bob),),
     )
-    require(arrival is None, "removed contact received a new group message")
+    require_no_group_delivery(bob, (after, reply), (after_file,))
     report = {
         "all_members_received_before_removal": True,
+        "all_members_downloaded_attachment_before_removal": True,
+        "retained_group_attachment_bytes_verified": verified_bytes,
+        "new_group_attachment_offer_to_removed_member": "not_observed_for_8_seconds",
         "removed_member_group_send": "rejected",
         "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
         "remaining_members_group_delivery": "delivered_both_directions",
         "removed_member_direct_delivery": "delivered_both_directions",
+        "removed_member_direct_attachment_bytes_verified": direct_bytes,
     }
     if restart_removed_client is not None:
         prior_code = bob.command("/code Alice")["connectionCode"]
@@ -513,22 +522,49 @@ def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=
         restarted_reply = f"synthetic-{name}-retained-after-restart-reply"
         carol.command(f"{group} {restarted_reply}")
         alice.event("newChatItems", lambda event: has_message(event, restarted_reply))
+        restarted_file, restarted_bytes = verified_attachment(
+            directory, alice, group, f"{name}-after-restart", (("retained", carol),),
+        )
         exchange(alice, bob, "Bob", f"synthetic-{name}-direct-after-restart")
         exchange(bob, alice, "Alice", f"synthetic-{name}-direct-after-restart-reply")
-        require(bob.observe(
-            "newChatItems",
-            lambda event: any(has_message(event, marker)
-                              for marker in (after, reply, restarted, restarted_reply)),
-            seconds=8,
-        ) is None, "the removed member received protected group content after restart")
+        _, restarted_direct_bytes = verified_attachment(
+            directory, alice, "@Bob", f"{name}-direct-after-restart", (("departing", bob),),
+        )
+        require_no_group_delivery(
+            bob, (after, reply, restarted, restarted_reply), (after_file, restarted_file),
+        )
         report["removed_client_restart"] = {
             "direct_contact_code_preserved": True,
+            "retained_group_attachment_bytes_verified": restarted_bytes,
+            "new_group_attachment_offer_to_removed_member": "not_observed_for_8_seconds",
             "removed_member_group_send": "rejected",
             "new_group_delivery_to_removed_member": "not_observed_for_8_seconds",
             "remaining_members_group_delivery": "delivered_both_directions",
             "removed_member_direct_delivery": "delivered_both_directions",
+            "removed_member_direct_attachment_bytes_verified": restarted_direct_bytes,
         }
     return report
+
+
+def require_no_group_delivery(client, markers, attachments):
+    def matches(event):
+        return (any(has_message(event, marker) for marker in markers)
+                or any(transfer_file_id(event, filename) is not None for filename in attachments))
+
+    require(client.observe("newChatItems", matches, seconds=8) is None,
+            "removed contact received a new group message or attachment offer")
+
+
+def verified_attachment(directory, sender, chat, fixture, recipients):
+    source = directory / f"synthetic-{fixture}.bin"
+    data = hashlib.shake_256(fixture.encode("ascii")).digest(131072)
+    source.write_bytes(data)
+    sender.command(f"/f {chat} {source}")
+    for label, recipient in recipients:
+        event = recipient.event("newChatItems", lambda update: transfer_file_id(update, source.name) is not None)
+        destination = directory / f"received-{label}-{source.name}"
+        receive_transfer(recipient, transfer_file_id(event, source.name), destination, data)
+    return source.name, len(data)
 
 
 def transfer_file_id(event, name):

@@ -344,8 +344,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         let online = &simplex["group_removal_online"];
         let routed_outage = &simplex["group_removal_during_routed_outage"];
         let restarted_client = &routed_outage["removed_client_restart"];
-        assert_eq!(online["all_members_received_before_removal"], true);
-        assert_eq!(routed_outage["all_members_received_before_removal"], true);
+        for group in [online, routed_outage] {
+            assert_eq!(group["all_members_received_before_removal"], true);
+            assert_eq!(
+                group["all_members_downloaded_attachment_before_removal"],
+                true
+            );
+        }
         assert_eq!(restarted_client["direct_contact_code_preserved"], true);
         for (case, group) in [
             ("online", online),
@@ -354,7 +359,19 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         ] {
             assert_eq!(group["removed_member_group_send"], "rejected", "{case}");
             assert_eq!(
+                group["retained_group_attachment_bytes_verified"], 131_072,
+                "{case}"
+            );
+            assert_eq!(
+                group["removed_member_direct_attachment_bytes_verified"], 131_072,
+                "{case}"
+            );
+            assert_eq!(
                 group["new_group_delivery_to_removed_member"], "not_observed_for_8_seconds",
+                "{case}"
+            );
+            assert_eq!(
+                group["new_group_attachment_offer_to_removed_member"], "not_observed_for_8_seconds",
                 "{case}"
             );
             for field in [

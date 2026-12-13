@@ -647,8 +647,14 @@ notice. The probe stops that client, reopens its original database, and checks
 that fresh group sends are still rejected and that no post-removal messages
 arrive during the eight-second observation. The original direct contact code
 and delivery are preserved, and the remaining members still exchange group
-messages. The drill also verifies sender attribution for the same-named
-profiles. The additional profile runs on a retained Nebula endpoint.
+messages. Both recipients download the same synthetic attachment before
+removal. A retained member then verifies a fresh 128 KiB attachment byte
+for byte after online removal, during the routed link cut, and after the
+removed client restarts. The removed client receives no matching attachment
+offer during the eight-second watches after removal, reconnection, and
+restart. The removed client still verifies a direct attachment of the
+same size in each phase. The drill also verifies sender attribution for
+the same-named profiles. The additional profile runs on a retained Nebula endpoint.
 
 The signed Nebula drill queues two attachments on the XFTP relay while the
 departing client is still admitted. It attempts one download after withdrawal
@@ -782,13 +788,15 @@ while leaving its shared LAN connected still needs a device-level control.
 
 Add `--group-check` to either the plain-LAN or native SimpleX command. The
 drill creates a three-member group and verifies delivery to every
-member before the owner removes one member. The removed client's group
-send must be rejected. The two retained members then exchange fresh group
-messages, and the removed client is observed for eight seconds for new
-group delivery.
+member before the owner removes one member. Both recipients download and
+verify a group attachment before removal. The removed client's group send
+must then be rejected, and the retained members must exchange fresh group
+messages and verify a new 128 KiB group attachment. The probe watches for
+either a fresh message or an attachment offer on the removed client for
+eight seconds.
 
-A direct exchange with the removed client uses the same relay after removal
-and verifies that the device is still connected. The probe uses synthetic
+The removed client still exchanges direct messages and downloads a verified
+direct attachment through the same relays after removal. The probe uses synthetic
 profiles and records outcomes without message bodies or contact codes. The
 native probe checks group removal before its separate signed-network
 withdrawal. The group check does not measure removal of previously delivered
