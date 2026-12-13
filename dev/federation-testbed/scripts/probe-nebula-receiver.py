@@ -1229,11 +1229,99 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         print(json.dumps(report))
 
 
+def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_meshd):
+    receivers = (1, 5)
+    control = 4
+    enrolled = 9
+    indices = (*receivers, control, enrolled)
+    ca = fixture / "nebula-ca.crt"
+    shutil.copyfile(ca, directory / "trust.crt")
+    shutil.copyfile(fixture / "device.crt", directory / f"node-{enrolled}.crt")
+    shutil.copy(fixture / f"node-{enrolled}.key", directory / f"node-{enrolled}.key")
+    for index in (*receivers, control):
+        run(nebula_cert, "sign", "-ca-crt", ca, "-ca-key", fixture / "nebula-ca.key",
+            "-name", f"synthetic-node-{index}", "-duration", "30m",
+            "-networks", f"10.252.0.{index}/24", "-groups", "peers",
+            "-out-crt", directory / f"node-{index}.crt",
+            "-out-key", directory / f"node-{index}.key")
+    for index in indices:
+        write_config(directory, index, indices, False)
+
+    initial = fixture / "publications/initial.cose"
+    withdrawn = fixture / "publications/withdrawals.cose"
+    digest = sha256(initial.read_bytes()).hexdigest()
+    authority = ("--deployment", "21" * 32, "--publisher", fixture / "publisher.cbor",
+                 "--prudent-meshd", prudent_meshd)
+    appliers = {}
+    for receiver in receivers:
+        continuity = directory / f"continuity-{receiver}"
+        continuity.mkdir(mode=0o700)
+        applier = (sys.executable, "-B", RECEIVER_APPLY_SCRIPT,
+                   "--config-dir", config_path(directory, receiver), "--continuity-dir", continuity)
+        appliers[receiver] = applier
+        run(*applier, "init-continuity")
+        run(*applier, "stage-signed", "--snapshot", initial, "--expected-sha256", digest, *authority)
+        run(*applier, "prepare-start")
+
+    run("ip", "link", "add", "lab", "type", "bridge")
+    run("ip", "link", "set", "lab", "up")
+    with ExitStack() as stack:
+        nodes = {index: network_node(stack, index) for index in indices}
+        simplex_lab.check_disconnected(nodes.values())
+        for index in indices:
+            log = stack.enter_context((directory / f"node-{index}.log").open("w"))
+            process = start(stack, *namespace(nodes[index], nebula, "-config",
+                                             config_path(directory, index)),
+                            stdout=log, stderr=subprocess.STDOUT)
+            eventually(lambda: process.poll() is None and "nebula0" in
+                       run(*namespace(nodes[index], "ip", "-brief", "addr", "show")),
+                       f"Nebula TUN did not start for node {index}")
+
+        def apply(receiver, snapshot, generation):
+            receipt = json.loads(run(*namespace(nodes[receiver], *appliers[receiver],
+                                               "apply-signed", "--snapshot", snapshot,
+                                               "--nebula", nebula, *authority)))
+            require(receipt["target_generation"] == generation
+                    and receipt["last_acknowledged_generation"] == generation
+                    and not receipt["reload_pending"],
+                    f"receiver {receiver} did not acknowledge generation {generation}")
+
+        sessions = {}
+        for receiver in receivers:
+            socket = config_path(directory, receiver) / "ctl.sock"
+            eventually(socket.is_socket, f"receiver {receiver} did not open its control socket")
+            apply(receiver, initial, 1)
+            start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
+                                    f"10.252.0.{receiver}", str(SERVICE_PORT)))
+            eventually(lambda: echo_once(nodes[control], receiver),
+                       f"control could not reach receiver {receiver}")
+            eventually(lambda: echo_once(nodes[enrolled], receiver),
+                       f"enrolled endpoint could not reach receiver {receiver}")
+            session = open_client(stack, nodes[enrolled], receiver)
+            require(read_line(session) == "connected" and ping(session) == "echo",
+                    f"enrolled endpoint could not establish a session at receiver {receiver}")
+            sessions[receiver] = session
+
+        for receiver in receivers:
+            apply(receiver, withdrawn, 2)
+            eventually(lambda: ping(sessions[receiver]) == "denied",
+                       f"receiver {receiver} continued a withdrawn session", seconds=18)
+            with ExitStack() as fresh:
+                client = open_client(fresh, nodes[enrolled], receiver)
+                require(read_line(client) == "denied",
+                        f"receiver {receiver} accepted a new withdrawn connection")
+            require(echo_once(nodes[control], receiver),
+                    f"receiver {receiver} lost access for the unaffected control")
+    print(json.dumps({"receivers_confirmed": len(receivers)}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
     parser.add_argument("--signing-fixture", nargs=3, type=Path,
                         metavar=("PRUDENT_MESHD", "KEYS_DIR", "PUBLISHER"))
+    parser.add_argument("--production-issuance-fixture", nargs=2, type=Path,
+                        metavar=("ARTIFACTS_DIR", "PRUDENT_MESHD"))
     parser.add_argument("--authority-fixture", type=Path)
     parser.add_argument("--simplex-bin-dir", type=Path)
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
@@ -1261,6 +1349,9 @@ def main():
             command += ("--authority-fixture", str(args.authority_fixture.resolve(strict=True)))
         if args.simplex_bin_dir is not None:
             command += ("--simplex-bin-dir", str(args.simplex_bin_dir.resolve(strict=True)))
+        if args.production_issuance_fixture is not None:
+            command += ("--production-issuance-fixture",
+                        *(str(path.resolve(strict=True)) for path in args.production_issuance_fixture))
         os.execvp("unshare", command)
     parent_path = f"/proc/self/fd/{args.parent_netns_fd}"
     require(os.readlink(parent_path).startswith("net:[")
@@ -1271,7 +1362,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="prudent-nebula-receiver-") as temporary:
         directory = Path(temporary)
         try:
-            probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture, simplex_assets)
+            if args.production_issuance_fixture is not None:
+                probe_production_issuance(nebula, certificate, directory, *args.production_issuance_fixture)
+            else:
+                probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture, simplex_assets)
         except Exception:
             for log in sorted(directory.glob("node-*.log")):
                 print(f"{log.name}:\n{log.read_text()[-5000:]}", file=sys.stderr)

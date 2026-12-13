@@ -7,7 +7,7 @@ mod content;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -29,7 +29,11 @@ use prudent_core::{
     identity::derive_keyset_from_seed,
     status_list::StatusListBucket,
 };
-use prudent_mesh::trust::{SiteRootPubkey, VcPresentation};
+use prudent_mesh::{
+    daemon::write_keyset,
+    trust::{SiteRootPubkey, VcPresentation},
+};
+use zeroize::Zeroizing;
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
@@ -37,8 +41,8 @@ fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline(
 }
 
 #[test]
-#[ignore = "requires pinned nebula-cert and the consumer Python environment"]
-fn signed_prudent_enrollment_drives_upstream_nebula_issuance() {
+#[ignore = "requires pinned Nebula binaries, consumer Python and Linux network namespaces"]
+fn signed_prudent_enrollment_and_withdrawal_control_live_nebula_access() {
     exercise_enrollment(true);
 }
 
@@ -55,11 +59,11 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let record = records.join("withdrawal.json");
     let deployment = "21".repeat(32);
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
-    let (member_keys, _) = derive_keyset_from_seed([0x32; 32]);
+    let (member_keys, member_secrets) = derive_keyset_from_seed([0x32; 32]);
     let issuer = DidUri::new("did:web:issuer.example").unwrap();
     let url = "https://issuer.example/status/0";
     let now = SystemClock.now_ms() - 1_000;
-    let status_deadline = now + 60_000;
+    let status_deadline = now + 180_000;
     fs::write(
         root.join("root.cbor"),
         SiteRootPubkey::new(issuer.clone(), (&issuer_keys).into()).encode(),
@@ -257,6 +261,19 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(marker.is_file());
     };
     if with_upstream_signer {
+        let encoded = Zeroizing::new(STANDARD.encode(member_secrets.x25519.as_bytes()));
+        let mut key = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("node-9.key"))
+            .unwrap();
+        writeln!(
+            key,
+            "-----BEGIN NEBULA X25519 PRIVATE KEY-----\n{}\n-----END NEBULA X25519 PRIVATE KEY-----",
+            encoded.as_str()
+        )
+        .unwrap();
         verify_issuance(root, &output, &manifest, &marker, confirm);
     } else {
         confirm();
@@ -279,8 +296,8 @@ fn verify_issuance(
     marker: &Path,
     confirm: impl FnOnce(),
 ) {
-    let nebula_cert =
-        PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap()).join("nebula-cert");
+    let bin_dir = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap());
+    let nebula_cert = bin_dir.join("nebula-cert");
     let python = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap());
     let inventory_script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/nebula-issuance-inventory.py");
@@ -381,9 +398,16 @@ fn verify_issuance(
     };
     assert_eq!(snapshot()["generation"], 1);
     let retained_manifest = fs::read(manifest_path).unwrap();
-    confirm();
-    fs::write(manifest_path, retained_manifest).unwrap();
-    publish_reconciled_inventory(root, &python, marker, cert["fingerprint"].as_str().unwrap());
+    publish_reconciled_inventory(
+        root,
+        &python,
+        marker,
+        cert["fingerprint"].as_str().unwrap(),
+        || {
+            confirm();
+            fs::write(manifest_path, retained_manifest).unwrap();
+        },
+    );
     let denied = sign();
     assert!(SystemClock.now_ms() < expiry);
     assert!(!denied.status.success() && denied.stdout.is_empty());
@@ -395,19 +419,37 @@ fn verify_issuance(
         serde_json::json!([cert["fingerprint"]])
     );
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
+
+    let receiver_probe = inventory_script.with_file_name("probe-nebula-receiver.py");
+    let live = checked(
+        Command::new(&python)
+            .arg("-B")
+            .arg(receiver_probe)
+            .arg("--bin-dir")
+            .arg(bin_dir)
+            .arg("--production-issuance-fixture")
+            .arg(root)
+            .arg(env!("CARGO_BIN_EXE_prudent-meshd"))
+            .output()
+            .unwrap(),
+    );
+    let result: serde_json::Value = serde_json::from_slice(&live).unwrap();
+    assert_eq!(result["receivers_confirmed"], 2);
+    assert!(
+        SystemClock.now_ms() < expiry,
+        "certificate expired during the traffic test"
+    );
 }
 
-fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, fingerprint: &str) {
-    use prudent_mesh::daemon::write_keyset;
-
+fn publish_reconciled_inventory(
+    root: &Path,
+    python: &Path,
+    marker: &Path,
+    fingerprint: &str,
+    confirm: impl FnOnce(),
+) {
     let deployment = "21".repeat(32);
     let records = root.join("enrollments");
-    fs::copy(
-        records.join("withdrawal.json"),
-        records.join("overlap.json"),
-    )
-    .unwrap();
-    fs::write(records.join("damaged.json"), b"{").unwrap();
     let script = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/nebula-publish-withdrawals.py");
     let (public, secrets) = derive_keyset_from_seed([0x87; 32]);
@@ -429,7 +471,8 @@ fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, finge
     let publication = publications.join("withdrawals.cose");
     let daemon = env!("CARGO_BIN_EXE_prudent-meshd");
     let publish = |directory: &Path, destination: &Path| {
-        let output = Command::new(python)
+        let mut command = Command::new(python);
+        command
             .args(["-B"])
             .arg(&script)
             .arg("--inventory")
@@ -446,9 +489,23 @@ fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, finge
             .arg("--enrollment-config")
             .arg(root.join("issuer.toml"))
             .arg("--enrollment-records-dir")
-            .arg(directory)
-            .output()
-            .unwrap();
+            .arg(directory);
+        command.output().unwrap()
+    };
+    let initial: serde_json::Value =
+        serde_json::from_slice(&checked(publish(&records, &publication))).unwrap();
+    assert_eq!(initial["published_generation"], 1);
+    fs::copy(&publication, publications.join("initial.cose")).unwrap();
+
+    confirm();
+    fs::copy(
+        records.join("withdrawal.json"),
+        records.join("overlap.json"),
+    )
+    .unwrap();
+    fs::write(records.join("damaged.json"), b"{").unwrap();
+    let publish_degraded = |directory: &Path, destination: &Path| {
+        let output = publish(directory, destination);
         assert_eq!(
             output.status.code(),
             Some(1),
@@ -460,7 +517,7 @@ fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, finge
     // The status source was removed by the fixture. Retained evidence
     // recreates the marker independently of any damaged sibling record.
     fs::remove_file(marker).unwrap();
-    let first = publish(&records, &publication);
+    let first = publish_degraded(&records, &publication);
     assert_eq!(first["published_generation"], 2);
     assert_eq!(first["changed"], true);
     assert_eq!(first["reconciliation"]["records_checked"], 2);
@@ -471,7 +528,7 @@ fn publish_reconciled_inventory(root: &Path, python: &Path, marker: &Path, finge
 
     let signed = fs::read(&publication).unwrap();
     let recovered = publications.join("recovered.cose");
-    let second = publish(&root.join("missing-enrollments"), &recovered);
+    let second = publish_degraded(&root.join("missing-enrollments"), &recovered);
     assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");
     assert_eq!(second["published_generation"], 2);
     assert_eq!(second["changed"], true);
