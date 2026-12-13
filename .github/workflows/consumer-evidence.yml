@@ -113,6 +113,11 @@ jobs:
           PROFILE
           aa-exec -p prudent-consumer-lab -- unshare --user --map-root-user --net -- \
             ip tuntap add dev test-tun mode tun
+          unit_bins=$(mktemp -d)
+          ln -s "$RUNNER_TEMP/caddy-v2.11.9/caddy" "$unit_bins/caddy"
+          aa-exec -p prudent-consumer-lab -- unshare --user --map-root-user --mount --propagation private -- \
+            sh -ec 'mount --bind "$1" /usr/local/bin; shift; systemd-analyze verify --man=no "$@"' verify \
+            "$unit_bins" dev/federation-testbed/systemd/prudent-nebula-withdrawals-{origin,publish}.service
           cargo build --locked --release -p prudent-admission --features agent-nebula \
             --example prudent-nebula-lab-authority
           export PRUDENT_NEBULA_LAB_BIN_DIR="$RUNNER_TEMP/nebula-v1.12.0"

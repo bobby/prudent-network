@@ -237,7 +237,8 @@ with standard Caddy v2.11.9, serves `GET` and `HEAD` on `/withdrawals.cose`.
 It requires both a trusted client certificate chain and an explicitly approved
 receiver leaf certificate. The listener omits HTTP request logs, including
 request error records, and disables the admin API. Set these environment
-variables for the dedicated service.
+variables for a standalone Caddy invocation. For Linux service deployment,
+use the [publisher and origin units below](#schedule-publication-and-receiver-pulls-on-linux).
 
 | Variable | Value |
 | --- | --- |
@@ -346,13 +347,30 @@ Site resumes normal service.
 
 The [systemd examples](systemd/) use `/usr/local/lib/prudent-nebula` for the
 Python tools, including `nebula_withdrawal_io.py`, and `/usr/local/bin` for
-both Nebula and `prudent-meshd`. Set the publisher account and paths to match
-the deployment. The publisher account needs read access to the protected agent
-output, publisher keys and pin, and write access to its issuance and publication
-directories. The HTTPS server needs read access only to the signed artifact.
-Keep directory listing disabled. For a separate web service account, use a
-setgid publication directory with a group authorized to read the artifact.
-The publisher emits the file with mode `0640`.
+Nebula, `prudent-meshd` and Caddy. Set up the dedicated system accounts
+`prudent-nebula-publisher` and `prudent-nebula-origin`. The publisher needs
+its protected agent output, keys and pin, and write access to inventory and
+publication state. The origin only needs access to its transport credentials
+and the published artifact. The supplied units use a separate setgid
+publication directory so every replacement artifact inherits the origin's
+group. The publisher writes the artifact with mode `0640`.
+
+```sh
+sudo install -d -o prudent-nebula-publisher -g prudent-nebula-origin -m 2750 /srv/prudent-nebula-withdrawals
+sudo install -d -o root -g prudent-nebula-origin -m 0750 /etc/prudent-nebula-origin
+sudo install -o root -g prudent-nebula-origin -m 0640 \
+  dev/federation-testbed/caddy/withdrawals.Caddyfile /etc/prudent-nebula-origin/withdrawals.Caddyfile
+```
+
+Install `server.pem`, `server.key`, `receiver-ca.pem` and `receivers.pem`
+in `/etc/prudent-nebula-origin` with ownership `root:prudent-nebula-origin`
+and mode `0640`. Put only the private DNS name, bind address and unprivileged
+port in the root-owned `/etc/prudent-nebula-origin/origin.env`. Supply
+`PRUDENT_NEBULA_ORIGIN_HOST`, `PRUDENT_NEBULA_ORIGIN_BIND` and
+`PRUDENT_NEBULA_ORIGIN_PORT`. Keep the name resolvable from each receiver
+when its upstream DNS is unavailable. The service validates the Caddyfile
+under the origin account before starting. Restart the service to apply
+changes to the allowlist or the server certificate.
 
 The publisher unit uses a `prudent-meshd` build with `nebula-enrollment`
 and the Site's issuer configuration at
@@ -376,8 +394,9 @@ The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
 receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
 must use the same private `/etc/nebula` directory and operating-system account
 as the running Nebula daemon. Configure its TLS files and publisher pin as in
-the HTTPS example above. Start each service manually on its assigned host to
-verify the setup before enabling the corresponding timer. Adjust the example
+the HTTPS example above. Start the origin and verify the receiver can fetch
+the generation produced by the publisher. Start each service manually on
+its assigned host before enabling startup or timers. Adjust the example
 cadence to the pilot's measured withdrawal budget.
 
 Provision `/var/lib/prudent-nebula/withdrawals` as a private directory
