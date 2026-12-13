@@ -290,16 +290,22 @@ scheduled command requires a retained publication. If the publication was
 lost or the publisher storage was restored, stop the publication timer
 and verify the restored private inventory against its independent reference
 as in the [issuance inventory restore](#rehearse-an-issuance-inventory-restore).
-Then use the regular publisher command with these two additional options.
+Then use the regular publisher command with the approved signed publication,
+its digest, and the separately retained private inventory.
 
 ```sh
---recover-from "$independently_retained_publication" --expected-sha256 "$approved_publication_digest"
+--recover-from "$independently_retained_publication" --expected-sha256 "$approved_publication_digest" \
+  --reference-inventory "$independently_retained_inventory"
 ```
 
 The command verifies the exact recovery publication under the configured
 publisher and deployment. The new inventory must preserve the generation
 and denies from both the recovery publication and any existing publication.
-Keep the approved recovery copy and digest outside the publisher backup.
+It also checks the issuance, withdrawal, host-key retirement and signer
+time history against the reference inventory in the same SQLite read
+transaction that produces the snapshot for signing. Keep both references
+and the approved digest outside the publisher backup and keep the inventory
+reference in private storage outside the served directory.
 Continue checking reconciliation and receiver acknowledgements before the
 Site resumes normal service.
 
