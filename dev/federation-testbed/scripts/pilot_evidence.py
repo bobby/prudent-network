@@ -57,8 +57,7 @@ def version_one(value):
     return type(value) is int and value == 1
 
 
-def approved_inputs(approved, observed, approved_digest, approval_digest, extra_result_fields=(),
-                    *, max_results_bytes=MAX_BYTES):
+def approved_plan(approved, approved_digest, approval_digest):
     if not text_pattern(approved_digest, SHA256):
         raise InputError("invalid approved plan digest")
     if not text_pattern(approval_digest, SHA256):
@@ -68,6 +67,21 @@ def approved_inputs(approved, observed, approved_digest, approval_digest, extra_
         raise InputError("input does not match the approved plan")
     if not isinstance(plan, dict) or not version_one(plan.get("version")):
         raise InputError("unsupported plan version")
+    return plan
+
+
+def observation_worksheet(approved_digest, approval_digest, rows):
+    return {
+        "version": 1,
+        "plan_sha256": approved_digest,
+        "approval_sha256": approval_digest,
+        "observations": [row | {"outcome": "missing", "evidence": None} for row in rows],
+    }
+
+
+def approved_inputs(approved, observed, approved_digest, approval_digest, extra_result_fields=(),
+                    *, max_results_bytes=MAX_BYTES):
+    plan = approved_plan(approved, approved_digest, approval_digest)
     _, results = read_json(observed, max_bytes=max_results_bytes)
     object_fields(results, {"version", "plan_sha256", "approval_sha256", "observations",
                             *extra_result_fields}, "results")

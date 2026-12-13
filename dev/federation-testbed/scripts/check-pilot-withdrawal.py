@@ -14,8 +14,8 @@ import sys
 from nebula_withdrawal_io import fields, inventory_digest, load, verified_snapshot
 from nebula_withdrawal_io import fingerprints as validated_fingerprints
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, read_json,
-    text_pattern, version_one,
+    EVIDENCE, SHA256, InputError, approved_inputs, approved_plan, bounded_list, duration,
+    object_fields, observation_worksheet, read_json, text_pattern, version_one,
 )
 
 LIVE = ("ordinary", "delayed-apply", "failed-apply")
@@ -305,19 +305,41 @@ def summarize(args):
     }
 
 
+def worksheet(args):
+    plan = approved_plan(args.plan, args.approved_plan_sha256, args.approval_sha256)
+    checks, fingerprints, _ = expected_checks(plan)
+    verify_issuance_roster(args.issuance_roster, plan, fingerprints)
+    by_case = sorted((case, receiver, credential, path) for receiver, credential, case, path in checks)
+    rows = ({"receiver": receiver, "credential": credential, "case": case, "path": path}
+            for case, receiver, credential, path in by_case)
+    return observation_worksheet(args.approved_plan_sha256, args.approval_sha256, rows) | {
+        "withdrawal_generation": None, "withdrawal_snapshot_sha256": None,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--approved-plan-sha256", required=True)
     parser.add_argument("--approval-sha256", required=True)
-    parser.add_argument("--results", type=Path, required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--results", type=Path)
+    output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     parser.add_argument("--issuance-roster", type=Path, required=True)
-    parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--publisher", type=Path, required=True)
-    parser.add_argument("--prudent-meshd", type=Path, required=True)
-    parser.add_argument("--receipt-directory", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--publisher", type=Path)
+    parser.add_argument("--prudent-meshd", type=Path)
+    parser.add_argument("--receipt-directory", type=Path)
     args = parser.parse_args()
+    verification = (args.snapshot, args.publisher, args.prudent_meshd, args.receipt_directory)
+    if args.worksheet and any(option is not None for option in verification):
+        parser.error("--worksheet uses the approved plan and issuance roster")
+    if args.results is not None and any(option is None for option in verification):
+        parser.error("--results requires --snapshot, --publisher, --prudent-meshd and --receipt-directory")
     try:
+        if args.worksheet:
+            print(json.dumps(worksheet(args), indent=2))
+            return 0
         report = summarize(args)
     except InputError as error:
         print(f"invalid pilot withdrawal record: {error}", file=sys.stderr)

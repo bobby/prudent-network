@@ -200,10 +200,21 @@ non-delivery during complete isolation. Use the planned window to observe both
 the sender and receiver before restoring connectivity or enabling an alternate
 path. Record the alternate path and recovery separately.
 
-Save observations in a JSON object with `version: 1`, the verified digests in
-`plan_sha256` and `approval_sha256`, and an `observations` array. Each
-observation includes the exact planned `mode`, `sender`, and `receiver`,
-plus the following fields.
+Create a private worksheet from the approved plan and run digests.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+    --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+    --approval-sha256 "$approved_run_digest" --worksheet > "$private_observations"
+)
+```
+
+The worksheet starts every planned route with `"outcome":"missing"`.
+Update each row as the observation is collected. Keep the planned `mode`,
+`sender` and `receiver` and the verified digests from the worksheet.
 
 - For a completed observation use `"outcome":"observed"`, an opaque
   `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
@@ -284,13 +295,24 @@ Record one result for every receiver, case, credential and path in the plan.
 Use literal overlay addresses for the probes so each records the intended
 address family. Record the observed transport and family in restricted
 evidence. Repeat the baseline and retained-device control on that same path.
-Use
-a JSON object with `version: 1`, the verified `plan_sha256` and
-`approval_sha256`, the publication's
-`withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
-and an `observations` array. Each row has
-`receiver`, `case`, `credential`, `path`, `outcome`, and an opaque `evidence`
-reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
+    --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+    --approval-sha256 "$approved_run_digest" --issuance-roster "$private_credential_roster" \
+    --worksheet > "$private_withdrawal_observations"
+)
+```
+
+Each row starts as missing. When the issuer publishes the withdrawal, replace
+the worksheet's two blank publication fields with its `withdrawal_generation`
+and exact file digest in `withdrawal_snapshot_sha256`. Record the probes in
+the existing rows and retain the worksheet's plan and approval digests.
+Each row has `receiver`, `case`, `credential`, `path`, `outcome`, and an
+opaque `evidence` reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
 A missing probe may be omitted or recorded with `"outcome":"missing"` and
 either an evidence reference or `null`.
 
