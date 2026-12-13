@@ -76,8 +76,16 @@ receiver acknowledgements. [Witness corpus](../../spec/vectors/nebula-withdrawal
 The admission carrier codec checks the versioned peer presentation, decision
 and signed bootstrap formats from ADR-0097. It reproduces all four positive
 carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
-decoder checks the nested COSE and detached receipt shapes. Full verification
-still requires the signer, expected network and authenticated log checkpoint.
+decoder checks the nested COSE and detached receipt shapes. The signed
+bootstrap list itself still requires signer, network and freshness checks.
+
+Go verifies a logged member, cross-Site trust link or Federation Group using
+the expected issuer keys and a receipt backed by an authenticated checkpoint.
+The receipt binds the exact envelope, all four issuer keys, the log identity,
+the role, and the indexed Merkle path. Tests cover the nested receipts in
+Rust's locked carrier and public verifier calls against an independently signed
+checkpoint. Full admission still requires status, member proof of possession,
+and federation policy.
 [Carrier fixtures](../../spec/vectors/admission-carriers/README.md)
 
 

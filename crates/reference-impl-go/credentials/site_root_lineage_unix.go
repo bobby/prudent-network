@@ -221,7 +221,7 @@ func (s *SiteRootLineage) VerifyAndCommit(expected SiteRootLineageFloor, wire []
 		return 0, SiteRootLineageFloor{}, err
 	}
 	claim := decoded.claim
-	reference := transparency.CheckpointReference{TreeSize: decoded.successor.size, RootHash: decoded.successor.root}
+	reference := decoded.successor.reference()
 	var outcome SiteRootCommitOutcome
 	var floor SiteRootLineageFloor
 	err = s.file.WithLock(true, func(file *protectedfile.Record) error {
