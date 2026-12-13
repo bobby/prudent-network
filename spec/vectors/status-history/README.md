@@ -9,4 +9,6 @@ Regenerate with `cargo run -p prudent-admission --features durable-status --exam
 gen-status-history-vectors`. `dev/check-status-history-cddl.py` independently
 checks three positive shapes and six invalid shapes with Ruby CDDL. Signature,
 namespace/pin provenance, accounting and transition semantics are checked by the
-real-store production-provider tests, rather than by CDDL.
+real-store production-provider tests. The Go history tests reproduce the three
+canonical records, reject all six malformed shapes, and exercise authenticated
+reopen and rollback through the Go snapshot store.

@@ -1,0 +1,166 @@
+//go:build linux || darwin
+
+package credentials
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+)
+
+func readStatusFixture(t *testing.T, dir, name string) []byte {
+	t.Helper()
+	wire, err := os.ReadFile(filepath.Join("../../../spec/vectors", dir, name+".cbor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire
+}
+
+func TestStatusHistoryRustRecords(t *testing.T) {
+	const dir = "status-history"
+	_, _, keys := fixtureKeys(t, 0x50)
+	issuer := "did:web:site-a.example"
+	ref := StatusReference{URL: "https://site-a.example/opaque-status", Bucket: 7}
+	meta := statusHistoryMetadata{id: repeatedBytes32(0xc2), timeFloor: 1_700_000_000_000, count: 1, inflated: 1}
+	envelope := readStatusFixture(t, "status-list", "positive/bucket-valid")
+	identity := readStatusFixture(t, dir, "positive/identity")
+	metadata := readStatusFixture(t, dir, "positive/metadata")
+	record := readStatusFixture(t, dir, "positive/observation")
+	if !bytes.Equal(statusHistoryIdentity(issuer, ref), identity) ||
+		!bytes.Equal(meta.encode(), metadata) ||
+		!bytes.Equal(encodeStatusHistoryRecord(keys.Ed25519, meta.timeFloor, envelope), record) {
+		t.Fatal("Go local records differ from Rust's exported production records")
+	}
+	if got, err := decodeStatusHistoryMetadata(metadata); err != nil || got != meta {
+		t.Fatalf("metadata = %+v, %v", got, err)
+	}
+	if got, gotRef, err := decodeStatusHistoryIdentity(identity); err != nil || got != issuer || gotRef != ref {
+		t.Fatalf("identity = %q, %+v, %v", got, gotRef, err)
+	}
+	if got, err := decodeStatusHistoryRecord(record); err != nil || got.key != keys.Ed25519 ||
+		got.observedAt != meta.timeFloor || !bytes.Equal(got.envelope, envelope) {
+		t.Fatalf("observation = %v", err)
+	}
+	for _, name := range []string{"count-width", "id-length", "unknown", "version"} {
+		if _, err := decodeStatusHistoryMetadata(readStatusFixture(t, dir, "negative/metadata-"+name)); err == nil {
+			t.Fatal("accepted invalid metadata", name)
+		}
+	}
+	if _, _, err := decodeStatusHistoryIdentity(readStatusFixture(t, dir, "negative/identity-bucket-width")); err == nil {
+		t.Fatal("accepted oversized bucket ID")
+	}
+	if _, err := decodeStatusHistoryRecord(readStatusFixture(t, dir, "negative/observation-root-length")); err == nil {
+		t.Fatal("accepted truncated observation key")
+	}
+}
+
+func TestStatusHistoryRetainsRevocationAfterRestart(t *testing.T) {
+	const issued = 1_700_000_000_000
+	const issuer = "did:web:site-a.example"
+	ref := StatusReference{URL: "https://site-a.example/opaque-status", Bucket: 7}
+	otherRef := ref
+	otherRef.Index = 1
+	_, _, keys := fixtureKeys(t, 0x50)
+	pins := map[string][32]byte{issuer: keys.Ed25519}
+	dir := filepath.Join(t.TempDir(), "private")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	genesis, err := InitializeStatusHistory(dir, repeatedBytes32(0xc2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InitializeStatusHistory(dir, genesis.StoreID); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("reinitialization: %v", err)
+	}
+	history, err := OpenStatusHistory(dir, pins, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	if _, err := history.RetainedCeiling(genesis, issuer, ref, issued); !errors.Is(err, ErrStatusHistoryMissing) {
+		t.Fatalf("missing observation: %v", err)
+	}
+	// Independently opened writers both begin with the same trusted floor.
+	other, err := OpenStatusHistory(dir, pins, genesis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	clear := readStatusFixture(t, "status-list", "positive/bucket-valid")
+	type result struct {
+		floor StatusHistoryFloor
+		err   error
+	}
+	results := make(chan result, 2)
+	var workers sync.WaitGroup
+	for _, store := range []*StatusHistory{history, other} {
+		workers.Go(func() {
+			floor, err := store.Observe(genesis, clear, issuer, ref, issued)
+			results <- result{floor, err}
+		})
+	}
+	workers.Wait()
+	a, b := <-results, <-results
+	if errors.Is(a.err, ErrStatusHistoryContinuity) {
+		a, b = b, a
+	}
+	if a.err != nil || !errors.Is(b.err, ErrStatusHistoryContinuity) {
+		t.Fatalf("concurrent observations: %v, %v", a.err, b.err)
+	}
+	revocation := readStatusFixture(t, "status-list", "positive/bucket-revoked")
+	revoked, err := history.Observe(a.floor, revocation, issuer, ref, issued+100)
+	if err != nil || revoked.TimeFloorMS != issued+100 {
+		t.Fatalf("committed revocation: %v", err)
+	}
+	if err := history.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := OpenStatusHistory(dir, pins, a.floor); !errors.Is(err, ErrStatusHistoryContinuity) {
+		if opened != nil {
+			opened.Close()
+		}
+		t.Fatalf("opened with stale floor: %v", err)
+	}
+	if opened, err := OpenStatusHistory(dir, nil, revoked); !errors.Is(err, ErrStatusHistory) {
+		if opened != nil {
+			opened.Close()
+		}
+		t.Fatalf("opened without configured key: %v", err)
+	}
+	reopened, err := OpenStatusHistory(dir, pins, revoked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RetainedCeiling(revoked, issuer, otherRef, issued+99); !errors.Is(err, ErrStatusRollback) {
+		t.Fatalf("retained clock rollback: %v", err)
+	}
+	expiry := uint64(issued + maxStatusValidityMS)
+	if _, err := reopened.RetainedCeiling(revoked, issuer, ref, expiry); !errors.Is(err, ErrStatusKnownRevoked) {
+		t.Fatalf("expired publication forgot its revocation: %v", err)
+	}
+	if ceiling, err := reopened.RetainedCeiling(revoked, issuer, otherRef, expiry+1); err != nil || ceiling != expiry {
+		t.Fatalf("clear bit extended original ceiling: %d, %v", ceiling, err)
+	}
+	cleared := readStatusFixture(t, "status-list", "negative/bucket-cleared-revocation")
+	if _, err := reopened.Observe(revoked, cleared, issuer, ref, issued+100); !errors.Is(err, ErrStatusRollback) {
+		t.Fatalf("higher generation cleared the retained revocation: %v", err)
+	}
+	path := filepath.Join(dir, statusHistoryFile)
+	wire, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire[len(wire)-1] ^= 1
+	if err := os.WriteFile(path, wire, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.RetainedCeiling(revoked, issuer, ref, expiry); !errors.Is(err, ErrStatusHistoryContinuity) {
+		t.Fatalf("read tampered history: %v", err)
+	}
+}
