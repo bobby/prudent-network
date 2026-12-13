@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   simulator:
-    name: Build the iOS simulator enrollment app
+    name: Build and test iOS enrollment on the simulator
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -37,8 +37,12 @@ jobs:
           export PRUDENT_IOS_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222
           export PRUDENT_IOS_WALLET_PROFILE="$RUNNER_TEMP/ios-build-fixture"
           export PRUDENT_IOS_BUNDLE_ID=org.prudent.enrollment.buildfixture
-          crates/prudent-mobile/platform/ios/build-app.sh simulator "$RUNNER_TEMP/ios-enrollment"
+          crates/prudent-mobile/platform/ios/build-app.sh simulator "$RUNNER_TEMP/ios-enrollment" --runtime-test
           app="$RUNNER_TEMP/ios-enrollment/PrudentEnrollment.app"
           /usr/bin/plutil -lint "$app/Info.plist"
           xcrun vtool -show-build "$app/PrudentEnrollment" |
             awk '$1 == "platform" && $2 == "IOSSIMULATOR" { found = 1 } END { exit !found }'
+      - name: Exercise the device identity through process restarts
+        run: |
+          crates/prudent-mobile/platform/ios/runtime-test/run-simulator.sh \
+            "$RUNNER_TEMP/ios-enrollment/PrudentEnrollmentRuntime.app"
