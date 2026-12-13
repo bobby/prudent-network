@@ -62,6 +62,7 @@ status and checkpoint publications before executing it.
 ```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
   --out "$new_private_manifest"
 ```
 
@@ -71,6 +72,25 @@ assignment and install the certificate only after the issuing command succeeds.
 Keep all original and renewal fingerprints in the inventory. Run the contact
 verification on the receiving device before recording a conversation as verified.
 [Verified enrollment](../decisions/ADR-0156-verified-nebula-enrollment.md) · [Issuance commands](../dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory) · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
+
+Keep the private withdrawal record with the corresponding issuance. Retain
+the records for overlapping certificates and include them in protected
+recovery custody. For each active issuance record, use the Site's
+configured signed status source to reconcile withdrawals into the private
+spool used by the inventory publisher.
+
+```sh
+prudent-meshd reconcile-nebula-withdrawal --config "$issuer_config" \
+  --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
+  --spool "$private_withdrawal_spool"
+```
+
+The command writes a marker only for an authenticated revoked reference.
+Its report counts unavailable sources and invalid references, so review
+those counts even when the command succeeds. A previously authenticated
+denial can still produce a marker during an outage. Publish and apply the
+resulting inventory changes using the receiver workflow below.
+[Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and

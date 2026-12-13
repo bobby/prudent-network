@@ -144,8 +144,24 @@ enum Cmd {
         /// Full device thumbprint obtained independently during enrollment.
         #[arg(long, value_name = "HEX32")]
         witnessed_device: String,
+        #[arg(long, value_name = "HEX32")]
+        deployment: String,
+        #[arg(long, value_name = "PRIVATE_FILE")]
+        withdrawal_record: PathBuf,
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
+    },
+    /// Check the recorded device for an authenticated withdrawal and spool its marker.
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    ReconcileNebulaWithdrawal {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        deployment: String,
+        #[arg(long)]
+        withdrawal_record: PathBuf,
+        #[arg(long)]
+        spool: PathBuf,
     },
     /// Sign a local inventory for a configured Nebula deployment.
     #[cfg(all(unix, not(madsim)))]
@@ -412,8 +428,24 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             config,
             presentation,
             witnessed_device,
+            deployment,
+            withdrawal_record,
             out,
-        } => cmd_project_nebula_enrollment(&config, presentation, &witnessed_device, &out),
+        } => cmd_project_nebula_enrollment(
+            &config,
+            presentation,
+            &witnessed_device,
+            &deployment,
+            &withdrawal_record,
+            &out,
+        ),
+        #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+        Cmd::ReconcileNebulaWithdrawal {
+            config,
+            deployment,
+            withdrawal_record,
+            spool,
+        } => cmd_reconcile_nebula_withdrawal(&config, &deployment, withdrawal_record, spool),
         #[cfg(all(unix, not(madsim)))]
         Cmd::SignNebulaWithdrawals {
             snapshot,
@@ -469,6 +501,8 @@ fn cmd_project_nebula_enrollment(
     config: &std::path::Path,
     presentation: PathBuf,
     witnessed_device: &str,
+    deployment: &str,
+    withdrawal_record: &std::path::Path,
     out: &std::path::Path,
 ) -> Result<(), DaemonError> {
     use prudent_admission::agents::{
@@ -479,7 +513,7 @@ fn cmd_project_nebula_enrollment(
         clock::{RegressionCheckedClock, SystemClock},
         identity::PubkeyThumbprint,
     };
-    use prudent_mesh::daemon::trust_anchors::verify_nebula_enrollment;
+    use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
     use std::sync::Arc;
 
     let mut device = [0u8; 32];
@@ -491,8 +525,15 @@ fn cmd_project_nebula_enrollment(
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
+    let deployment = nebula_deployment(deployment)?;
+    if withdrawal_record == out {
+        return Err(DaemonError::NebulaEnrollment(
+            "manifest and withdrawal record require different paths",
+        ));
+    }
+    let config = validate_config(config)?;
     let verified = runtime.block_on(verify_nebula_enrollment(
-        validate_config(config)?,
+        config.clone(),
         presentation,
         PubkeyThumbprint(device),
         clock,
@@ -505,10 +546,74 @@ fn cmd_project_nebula_enrollment(
         .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
     let bytes = serde_json::to_vec(&manifest)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot encode the issuance manifest"))?;
+    let record = nebula_reconcile::encode_record(&config, deployment, &verified)?;
+    match publish_new_file(withdrawal_record, &record) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let previous = nebula_reconcile::read_private_record(withdrawal_record)
+                .map_err(DaemonError::NebulaEnrollmentOutput)?;
+            if previous != record {
+                return Err(DaemonError::NebulaEnrollment(
+                    "withdrawal record conflicts with enrollment",
+                ));
+            }
+        }
+        Err(error) => return Err(DaemonError::NebulaEnrollmentOutput(error)),
+    }
+    let record_directory = withdrawal_record
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::File::open(record_directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(DaemonError::NebulaEnrollmentOutput)?;
     verified
         .check_time()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before publication"))?;
     publish_new_file(out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+fn nebula_deployment(value: &str) -> Result<[u8; 32], DaemonError> {
+    let mut deployment = [0u8; 32];
+    hex::decode_to_slice(value, &mut deployment).map_err(|_| {
+        DaemonError::NebulaEnrollment("expected a full hexadecimal deployment identifier")
+    })?;
+    if deployment == [0u8; 32] {
+        return Err(DaemonError::NebulaEnrollment(
+            "the deployment identifier cannot be zero",
+        ));
+    }
+    Ok(deployment)
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+fn cmd_reconcile_nebula_withdrawal(
+    config: &std::path::Path,
+    deployment: &str,
+    withdrawal_record: PathBuf,
+    spool: PathBuf,
+) -> Result<(), DaemonError> {
+    use prudent_core::clock::{RegressionCheckedClock, SystemClock};
+    use std::sync::Arc;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(DaemonError::Runtime)?;
+    let report = runtime.block_on(prudent_mesh::daemon::nebula_reconcile::reconcile(
+        validate_config(config)?,
+        nebula_deployment(deployment)?,
+        withdrawal_record,
+        spool,
+        Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))),
+    ))?;
+    println!(
+        "{}",
+        serde_json::to_string(&report)
+            .map_err(|_| DaemonError::NebulaEnrollment("cannot encode withdrawal result"))?
+    );
+    Ok(())
 }
 
 #[cfg(all(unix, not(madsim)))]

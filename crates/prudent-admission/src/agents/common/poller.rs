@@ -134,6 +134,81 @@ impl ConfirmedWithdrawals {
     }
 }
 
+/// Check one previously verified device's recorded status dependencies.
+/// The result can only withdraw authority. Retained denials remain usable
+/// when another source is unavailable.
+pub fn confirm_subject_withdrawal(
+    provider: &dyn StatusBucketProvider,
+    subject: PubkeyThumbprint,
+    references: &KnownStatusReferences,
+    time: DecisionTime,
+) -> Result<ConfirmedWithdrawals, AgentError> {
+    let mut outcome = scan_withdrawals(provider, std::iter::once((subject, references)), &time)?;
+    outcome.observed_at_ms = time.now_ms()?;
+    Ok(outcome)
+}
+
+fn scan_withdrawals<'a>(
+    provider: &dyn StatusBucketProvider,
+    targets: impl Iterator<Item = (PubkeyThumbprint, &'a KnownStatusReferences)>,
+    time: &DecisionTime,
+) -> Result<ConfirmedWithdrawals, AgentError> {
+    let mut outcome = ConfirmedWithdrawals::default();
+    let mut buckets = HashMap::new();
+
+    for (subject, references) in targets {
+        for query in references.as_slice() {
+            let identity = (
+                &query.issuer,
+                query.reference.bucket_url.as_str(),
+                query.reference.bucket,
+            );
+            let observation = match buckets.entry(identity) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let value = match CheckedStatusBucket::fetch(
+                        provider,
+                        &query.issuer,
+                        &query.reference,
+                        time,
+                        time.now_ms()?,
+                    ) {
+                        Ok(bucket) => Some(bucket.into_withdrawals()),
+                        Err(StatusCheckError::Time(
+                            error @ DecisionTimeError::Regression { .. },
+                        )) => {
+                            return Err(error.into());
+                        }
+                        Err(_) => {
+                            outcome.unavailable_buckets += 1;
+                            provider
+                                .retained_withdrawals(
+                                    &query.issuer,
+                                    &query.reference,
+                                    time.now_ms()?,
+                                )
+                                .ok()
+                                .flatten()
+                        }
+                    };
+                    entry.insert(value)
+                }
+            };
+
+            let Some(bucket) = observation else { continue };
+            match bucket.has_revocation(query.reference.bucket_index) {
+                Ok(true) => {
+                    outcome.revoked.insert(subject);
+                }
+                Ok(false) => {}
+                Err(_) => outcome.invalid_references += 1,
+            }
+        }
+    }
+
+    Ok(outcome)
+}
+
 struct Publication {
     active: HashSet<PubkeyThumbprint>,
     generation: u64,
@@ -381,62 +456,13 @@ impl RevocationPoller {
             .values()
             .cloned()
             .collect();
-        let mut outcome = ConfirmedWithdrawals::default();
-        let mut buckets = HashMap::new();
-
-        for member in &members {
-            for query in member.references.as_slice() {
-                let identity = (
-                    &query.issuer,
-                    query.reference.bucket_url.as_str(),
-                    query.reference.bucket,
-                );
-                let observation = match buckets.entry(identity) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let value = match CheckedStatusBucket::fetch(
-                            inner.provider.as_ref(),
-                            &query.issuer,
-                            &query.reference,
-                            &time,
-                            time.now_ms()?,
-                        ) {
-                            Ok(bucket) => Some(bucket.into_withdrawals()),
-                            Err(StatusCheckError::Time(
-                                error @ DecisionTimeError::Regression { .. },
-                            )) => {
-                                return Err(error.into());
-                            }
-                            Err(_) => {
-                                outcome.unavailable_buckets += 1;
-                                inner
-                                    .provider
-                                    .retained_withdrawals(
-                                        &query.issuer,
-                                        &query.reference,
-                                        time.now_ms()?,
-                                    )
-                                    .ok()
-                                    .flatten()
-                            }
-                        };
-                        entry.insert(value)
-                    }
-                };
-
-                let Some(bucket) = observation else { continue };
-                match bucket.has_revocation(query.reference.bucket_index) {
-                    Ok(true) => {
-                        outcome
-                            .revoked
-                            .insert(member.view.subject_pubkey_thumbprint);
-                    }
-                    Ok(false) => {}
-                    Err(_) => outcome.invalid_references += 1,
-                }
-            }
-        }
-
+        let mut outcome = scan_withdrawals(
+            inner.provider.as_ref(),
+            members
+                .iter()
+                .map(|member| (member.view.subject_pubkey_thumbprint, &member.references)),
+            &time,
+        )?;
         let mut publication = inner
             .publication
             .lock()
