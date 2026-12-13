@@ -494,6 +494,16 @@ Nebula's local certificate expiry behavior in the Linux lab. The pilot still
 needs to set its certificate lifetime and measure cutoff with the actual
 receivers and approved time policy.
 
+A final CA rotation rehearsal renews a receiver certificate during the
+overlap. Both receivers then remove the old CA while the old test client
+certificate is still valid. The drill checks that active and fresh traffic
+from the old certificate is denied, a previously blocklisted certificate
+under the renewed CA stays denied, and an unexpired control keeps access.
+After the old client receives a renewal certificate and trusts only the
+new CA, it must establish a fresh tunnel to both receivers. The retained
+SimpleX contact exchanges fresh messages after the cutoff.
+[Nebula CA rotation](https://nebula.defined.net/docs/guides/rotating-certificate-authority/)
+
 ### SimpleX over native Prudent Mesh
 
 The native comparison starts three stock `prudent-meshd` processes with real
