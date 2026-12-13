@@ -278,6 +278,8 @@ table inet prudent_lab {{
         client.ready()
     simplex_lab.connect_contacts(alice, bob, "Alice", "Bob")
     simplex_lab.connect_contacts(alice, carol, "Alice", "Carol")
+    simplex_lab.reject_other_contact_code(alice, "Bob", "Carol")
+    simplex_lab.verify_contact(alice, bob, "Alice", "Bob")
     simplex_lab.exchange(alice, bob, "Bob", "synthetic-before-withdrawal-alpha")
     simplex_lab.exchange(bob, alice, "Alice", "synthetic-before-withdrawal-beta")
     simplex_lab.exchange(carol, alice, "Alice", "synthetic-retained-before-withdrawal")
@@ -630,6 +632,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 "previously_verified_contact": True,
                 "pre_withdrawal_direct_text": "delivered",
                 "pre_withdrawal_xftp_bytes_verified": simplex[3],
+                "other_contact_code": "rejected_before_withdrawal",
                 "withdrawn_sends": "accepted_locally_delivery_not_observed",
                 "retained_messages_after_withdrawal": "delivered_both_directions",
                 "retained_messages_after_restart": "delivered_both_directions",

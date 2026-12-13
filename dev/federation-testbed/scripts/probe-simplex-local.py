@@ -13,7 +13,7 @@ from lab_network import network_node, run
 
 from simplex_lab import (
     check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
-    verify_group_removal, verify_transfer,
+    reject_other_contact_code, verify_contact, verify_group_removal, verify_transfer,
 )
 
 
@@ -45,7 +45,10 @@ def conduct(directory, assets, group_check):
         group = None
         if group_check:
             connect_contacts(alice, carol, "Alice", "Carol")
+            reject_other_contact_code(alice, "Bob", "Carol")
+            verify_contact(alice, bob, "Alice", "Bob")
             group = verify_group_removal(alice, bob, carol)
+            group["other_contact_code"] = "rejected_before_group_trial"
         check_disconnected(nodes)
         report = {
             "client": run(chat, "--version").splitlines()[0],

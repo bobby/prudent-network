@@ -29,6 +29,27 @@ can resolve and reach local services with public discovery unavailable. Confirm
 the initial retained device can send and receive before beginning removal or
 failure drills.
 
+## Verify the correspondent at the device
+
+1. Have an enrollment witness identify the member and confirm possession of the
+   device key used for the current enrollment. Record the witnessed decision in
+   the Site's restricted enrollment record. A client behind a router completes
+   this step on its own device.
+2. Have the intended correspondents open the contact on their respective
+   enrolled devices. Compare the current SimpleX security codes in person or
+   over an already verified independent channel. Both users confirm the contact
+   in their own app. Record only the synthetic device labels, the verification
+   result, and how they confirmed it in the shared pilot evidence.
+3. Repeat with a different app profile for the same synthetic member. Require
+   users to identify the previous verification as inapplicable and verify the
+   replacement independently before using it. Record what each app actually
+   shows. Check what happens to pending messages and group access on the old
+   device separately.
+
+The [SimpleX verification guide](https://simplex.chat/docs/guide/privacy-security.html#security-code-verification)
+describes the app's code comparison. The witness step ties that comparison to
+the pilot's human and device enrollment.
+
 ## Record one result per expected receiver
 
 Record the case, synthetic actor and receiver labels, network mode, expected and

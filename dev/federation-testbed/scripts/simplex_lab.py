@@ -195,6 +195,15 @@ def verify_contact(first, second, first_name, second_name):
                 "SimpleX did not confirm contact verification")
 
 
+def reject_other_contact_code(client, expected_contact, other_contact):
+    expected_code = client.command(f"/code {expected_contact}")["connectionCode"]
+    other_code = client.command(f"/code {other_contact}")["connectionCode"]
+    require(expected_code != other_code, "distinct contacts returned the same verification code")
+    result = client.command(f"/verify {expected_contact} {other_code}")
+    require(result["type"] == "connectionVerified" and result["verified"] is False,
+            "SimpleX accepted a different contact's verification code")
+
+
 def open_chat(stack, node, directory, binary, name, smp, xftp):
     command = namespace(node, binary, "--database", directory / name,
                         "--server", smp, "--xftp-server", xftp,
