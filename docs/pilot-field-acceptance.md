@@ -91,7 +91,8 @@ The plan is a JSON object with these four fields.
 Use `nebula-online` for online Nebula, `plain-lan` for the same-Site LAN
 control, and `outage-restarted` for same-Site delivery after both uplinks and
 cellular fallback are disconnected and the client and relay have restarted.
-Include online Nebula routes in both directions between the Sites.
+Include an online Nebula route to and from the other Site for each endpoint
+marked as behind a router.
 
 Save observations in a JSON object with `version: 1`, the approved digest in
 `plan_sha256`, and an `observations` array. Each observation includes the exact
