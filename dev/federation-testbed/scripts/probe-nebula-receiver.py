@@ -1234,13 +1234,42 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             nodes[expiring_index] = network_node(stack, expiring_index)
             write_config(directory, expiring_index, node_indices, False)
             expiry_cert = directory / f"node-{expiring_index}.crt"
-            run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
-                "-ca-key", directory / "renewal.key", "-name", "expiry-control",
-                "-duration", "20s", "-networks", f"10.252.0.{expiring_index}/24",
-                "-groups", "peers", "-out-crt", expiry_cert,
-                "-out-key", expiry_cert.with_suffix(".key"))
+            if authority_fixture is not None:
+                import yaml
+
+                expiry_authority = directory / "expiry-authority"
+                expiry_authority.mkdir(mode=0o700)
+                limits = json.loads(run(authority_fixture, "status-expiry", expiry_authority,
+                                        str(time.time_ns() // 1_000_000)))
+                expiry_manifest = expiry_authority / "markers" / f"{limits['subject']}.yaml"
+                projected = yaml.safe_load(expiry_manifest.read_text())
+                require(projected["not_after_ms"] == limits["status_deadline_ms"]
+                        < limits["credential_deadline_ms"],
+                        "the manifest is not limited by the signed status deadline")
+                expiry_cert.with_suffix(".key").symlink_to(expiry_authority / "expiry.key")
+                expiry_inventory = (sys.executable, INVENTORY_SCRIPT, "--inventory",
+                                    expiry_authority / "issuance.sqlite")
+                run(*expiry_inventory, "init")
+                issue_expiring = (
+                    *expiry_inventory, "issue", "--nebula-cert", certificate,
+                    "--manifest", expiry_manifest, "--withdrawal-dir", expiry_manifest.parent,
+                    "--ca", directory / "trust.crt", "--signing-ca", directory / "renewal.crt",
+                    "--signing-key", directory / "renewal.key",
+                    "--network", f"10.252.0.{expiring_index}/24", "--max-duration-seconds", "900",
+                )
+                expiry_cert.write_bytes(subprocess.check_output(issue_expiring, timeout=12))
+            else:
+                run(certificate, "sign", "-ca-crt", directory / "renewal.crt",
+                    "-ca-key", directory / "renewal.key", "-name", "expiry-control",
+                    "-duration", "20s", "-networks", f"10.252.0.{expiring_index}/24",
+                    "-groups", "peers", "-out-crt", expiry_cert,
+                    "-out-key", expiry_cert.with_suffix(".key"))
             issued, = json.loads(run(certificate, "print", "-json", "-path", expiry_cert))
             expires_at = datetime.fromisoformat(issued["details"]["notAfter"]).timestamp()
+            if authority_fixture is not None:
+                lead_ms = limits["status_deadline_ms"] - round(expires_at * 1000)
+                require(0 <= lead_ms < 2000,
+                        "Nebula certificate expiry did not follow the verified status deadline")
             require(issued["fingerprint"] not in published["pki"]["blocklist"],
                     "expiry control was already withdrawn")
             expiring_daemon = launch_daemon(expiring_index, "expiry-control.log")
@@ -1279,6 +1308,16 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "unexpired_control": "allowed",
                 }
             report["expiry_with_publisher_offline"] = expiry_outcomes
+            if authority_fixture is not None:
+                eventually(lambda: time.time_ns() // 1_000_000 >= limits["status_deadline_ms"],
+                           "signed status deadline was not reached", seconds=4)
+                require_rejected("no permitted certificate lifetime remains", *issue_expiring, empty_stdout=True)
+                require(json.loads(run(*expiry_inventory, "snapshot"))["generation"] == 1,
+                        "rejected stale issuance advanced the inventory")
+                report["expiry_projected_from_signed_status"] = {
+                    "certificate_cutoff_lead_ms": lead_ms,
+                    "same_manifest_after_cutoff": "issuance_denied",
+                }
             report["ca_retirement"] = check_ca_retirement(
                 stack, nebula, certificate, directory, nodes, receiver_indices, launch_daemon,
             )

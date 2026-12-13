@@ -658,14 +658,16 @@ overlapping certificates at both receivers. SimpleX contact state remains
 on the devices, so restore or re-enrolment policy must account for messages
 that a client has already queued.
 
-The signed receiver drill also uses a separate 20-second lab certificate.
-It verifies established traffic at both receivers before and after making the
-publisher unreachable. Once the certificate expires, the drill checks that
-those sessions lose traffic, that fresh connections still fail after receiver
-restart, and that an unexpired client still gets through. This measures
-Nebula's local certificate expiry behavior in the Linux lab. The pilot still
-needs to set its certificate lifetime and measure cutoff with the actual
-receivers and approved time policy.
+The signed receiver drill verifies a federated member whose signed status
+bucket expires after 25 seconds. The member credential and trust grant have
+longer deadlines. Prudent projects the shorter status deadline into the
+Nebula manifest. The inventory signer issues a certificate that expires
+within two seconds before that deadline. Both receivers sustain established
+traffic while the publisher is offline and the certificate is current. After
+expiry, established traffic stops, fresh connections fail after receiver
+restart, and the unexpired control still connects. The signer also refuses
+to issue from the same manifest after the deadline. The pilot still needs to
+approve the time policy and measure cutoff using the actual receivers.
 
 A final CA rotation rehearsal renews a receiver certificate during the
 overlap. Both receivers then remove the old CA while the old test client
