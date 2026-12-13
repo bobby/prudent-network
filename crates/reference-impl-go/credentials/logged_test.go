@@ -89,12 +89,16 @@ func loggedFixtureBytes(l loggedHybrid44) []byte {
 	return appendBytes(append(wire, 2), l.root[:])
 }
 
-func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {
-	const (
-		now    = 1_750_000_000_000
-		origin = "conformance.example/credential-log"
-		name   = "conformance.example/credential-log-key"
-	)
+type loggedTestArtifact struct {
+	wire    []byte
+	purpose string
+	issuer  KeySet
+}
+
+func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedHybrid44, CredentialLogPin, transparency.CheckpointReceipt) {
+	t.Helper()
+	const origin = "conformance.example/credential-log"
+	const name = "conformance.example/credential-log-key"
 	seed := bytes.Repeat([]byte{0x71}, ed25519.SeedSize)
 	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
 	key, err := note.NewEd25519VerifierKey(name, pub)
@@ -115,25 +119,6 @@ func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := CredentialLogPin{ID: pin.LogID(), Origin: origin}
-	wire, err := os.ReadFile(filepath.Join(carrierCorpus, "positive/vc-presentation-multihop.cbor"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	presentation, err := DecodePresentation(wire)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _, siteA := fixtureKeys(t, 0x91)
-	memberEd, memberML, siteD := fixtureKeys(t, 0x96)
-	entries := []struct {
-		wire    []byte
-		purpose string
-		issuer  KeySet
-	}{
-		{presentation.Member, "member-vc", siteD},
-		{presentation.Chain[0], "x-site-trust", siteA},
-		{presentation.Groups[0], "federation-group", siteA},
-	}
 
 	var hashes []tlog.Hash
 	reader := tlog.HashReaderFunc(func(indices []int64) ([]tlog.Hash, error) {
@@ -198,7 +183,26 @@ func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt := head.Receipt()
+	return logged, policy, head.Receipt()
+}
+
+func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {
+	const now = 1_750_000_000_000
+	wire, err := os.ReadFile(filepath.Join(carrierCorpus, "positive/vc-presentation-multihop.cbor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	presentation, err := DecodePresentation(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, siteA := fixtureKeys(t, 0x91)
+	memberEd, memberML, siteD := fixtureKeys(t, 0x96)
+	logged, policy, receipt := signedLoggedTestArtifacts(t, now, []loggedTestArtifact{
+		{presentation.Member, "member-vc", siteD},
+		{presentation.Chain[0], "x-site-trust", siteA},
+		{presentation.Groups[0], "federation-group", siteA},
+	})
 	member, err := VerifyLoggedMember(loggedFixtureBytes(logged[0]), "did:web:d.example", siteD, policy, receipt, now)
 	_, _, expectedMember := fixtureKeys(t, 0x94)
 	if err != nil || member.Keys != expectedMember {
