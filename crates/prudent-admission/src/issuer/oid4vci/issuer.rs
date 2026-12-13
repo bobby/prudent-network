@@ -61,6 +61,7 @@ pub struct IssuedCredential {
 /// crate (`derive_keyset_from_seed` returns one).
 pub struct OID4VCIIssuerBuilder {
     issuer_did: DidUri,
+    credential_issuer: String,
     site_secret: SecretKeyBundle,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
@@ -78,8 +79,16 @@ impl OID4VCIIssuerBuilder {
         access_token_store: Arc<dyn AccessTokenStore>,
         rekor_submitter: Arc<dyn ContentLogSubmitter>,
     ) -> Self {
+        let credential_issuer = format!(
+            "https://{}",
+            issuer_did
+                .as_str()
+                .strip_prefix("did:web:")
+                .unwrap_or(issuer_did.as_str()),
+        );
         Self {
             issuer_did,
+            credential_issuer,
             site_secret,
             pre_auth_store,
             access_token_store,
@@ -87,6 +96,13 @@ impl OID4VCIIssuerBuilder {
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
+    }
+
+    /// Set the approved HTTPS base advertised in witnessed offers.
+    pub fn credential_issuer(mut self, url: url::Url) -> Result<Self, OID4VCIError> {
+        let url = super::types::issuer_base(url).ok_or(OID4VCIError::IssuerUrl)?;
+        self.credential_issuer = url.into();
+        Ok(self)
     }
 
     /// Override the pre-authorized-code TTL (default 10 min).
@@ -105,6 +121,7 @@ impl OID4VCIIssuerBuilder {
     pub fn build(self) -> OID4VCIIssuer {
         OID4VCIIssuer {
             issuer_did: self.issuer_did,
+            credential_issuer: self.credential_issuer,
             site_secret: Arc::new(self.site_secret),
             pre_auth_store: self.pre_auth_store,
             access_token_store: self.access_token_store,
@@ -132,6 +149,7 @@ impl std::fmt::Debug for PreparedCredential {
 #[derive(Clone)]
 pub struct OID4VCIIssuer {
     issuer_did: DidUri,
+    credential_issuer: String,
     site_secret: Arc<SecretKeyBundle>,
     pre_auth_store: Arc<dyn PreAuthCodeStore>,
     access_token_store: Arc<dyn AccessTokenStore>,
@@ -178,13 +196,7 @@ impl OID4VCIIssuer {
         };
         self.pre_auth_store.insert(code.clone(), entry);
         CredentialOffer {
-            credential_issuer: format!(
-                "https://{}",
-                self.issuer_did
-                    .as_str()
-                    .strip_prefix("did:web:")
-                    .unwrap_or(self.issuer_did.as_str())
-            ),
+            credential_issuer: self.credential_issuer.clone(),
             credential_configuration_ids: vec![SUPPORTED_CREDENTIAL_CONFIGURATION_ID.to_string()],
             grants: GrantConfig {
                 pre_authorized_code: GrantParams {

@@ -12,6 +12,8 @@ use thiserror::Error;
 pub enum OID4VCIError {
     #[error("token/code input exceeds the bounded request profile")]
     TokenInputTooLarge,
+    #[error("invalid approved HTTPS issuer URL")]
+    IssuerUrl,
     #[error("content-bound logging failed: {0}")]
     ContentLog(#[from] crate::transparency::ContentLogError),
     #[error("logged credential encoding failed: {0}")]
@@ -164,7 +166,8 @@ impl OID4VCIError {
             | ProofSignatureFailed => "invalid_proof",
             SubjectKeysDecode(_) | L15ThumbprintMismatch => "invalid_proof",
             // Server-side issuance failures — not the client's fault.
-            ContentLog(_)
+            IssuerUrl
+            | ContentLog(_)
             | Bundle(_)
             | HybridSig(_)
             | CredentialBuild(_)
