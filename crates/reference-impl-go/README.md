@@ -84,6 +84,13 @@ context binding, strict payload encoding, both signature legs, and ordered
 fingerprints. This witness says nothing about deployment-time delivery or
 receiver acknowledgements. [Witness corpus](../../spec/vectors/nebula-withdrawals/README.md)
 
+The Go receiver model checks the exact configured publisher pin, the
+approved first snapshot digest and the retained generation and deny-list
+floor. It reproduces the Python receiver's inventory digests and leaves
+known denies intact when issuance coverage is incomplete. The Rust daemon
+round-trips the locked Go publisher pin and uses it to verify the same signed
+inventory. Persistence, reload and live traffic remain receiver operations.
+
 The admission carrier codec checks the versioned peer presentation, decision
 and signed bootstrap formats from ADR-0097. It reproduces all four positive
 carrier files byte for byte and rejects all 23 locked negatives. Its bootstrap
