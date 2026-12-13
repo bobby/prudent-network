@@ -33,22 +33,24 @@ use prudent_mesh::trust::{SiteRootPubkey, VcPresentation};
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
-    exercise_enrollment(|_, _, _| {});
+    exercise_enrollment(false);
 }
 
 #[test]
 #[ignore = "requires pinned nebula-cert and the consumer Python environment"]
 fn signed_prudent_enrollment_drives_upstream_nebula_issuance() {
-    exercise_enrollment(verify_issuance);
+    exercise_enrollment(true);
 }
 
-fn exercise_enrollment(after_projection: impl FnOnce(&Path, &Path, &serde_json::Value)) {
+fn exercise_enrollment(with_upstream_signer: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let config = root.join("issuer.toml");
     let presentation = root.join("presentation.cbor");
     let output = root.join("manifest.yaml");
+    let record = root.join("withdrawal.json");
+    let deployment = "21".repeat(32);
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
     let (member_keys, _) = derive_keyset_from_seed([0x32; 32]);
     let issuer = DidUri::new("did:web:issuer.example").unwrap();
@@ -166,6 +168,9 @@ fn exercise_enrollment(after_projection: impl FnOnce(&Path, &Path, &serde_json::
             .arg(&presentation)
             .arg("--witnessed-device")
             .arg(hex::encode(device))
+            .args(["--deployment", &deployment])
+            .arg("--withdrawal-record")
+            .arg(&record)
             .arg("--out")
             .arg(&output)
             .output()
@@ -174,7 +179,7 @@ fn exercise_enrollment(after_projection: impl FnOnce(&Path, &Path, &serde_json::
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
     let mismatch = invoke(other_device);
-    assert!(!mismatch.status.success() && !output.exists());
+    assert!(!mismatch.status.success() && !output.exists() && !record.exists());
     assert!(
         String::from_utf8_lossy(&mismatch.stderr).contains("does not match the witnessed device")
     );
@@ -202,13 +207,57 @@ fn exercise_enrollment(after_projection: impl FnOnce(&Path, &Path, &serde_json::
     assert!(!invoke(member_keys.thumbprint().0).status.success());
     assert_eq!(fs::read(&output).unwrap(), manifest_bytes);
 
-    after_projection(root, &output, &manifest);
+    assert_eq!(
+        fs::metadata(&record).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let marker = root.join(format!(
+        "{}.revoked.yaml",
+        manifest["name"].as_str().unwrap()
+    ));
+    let reconcile = |expected: &str| {
+        Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+            .args(["reconcile-nebula-withdrawal", "--config"])
+            .arg(&config)
+            .args(["--deployment", expected])
+            .arg("--withdrawal-record")
+            .arg(&record)
+            .arg("--spool")
+            .arg(root)
+            .output()
+            .unwrap()
+    };
+    assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
+    let clear: serde_json::Value =
+        serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+    assert_eq!(clear["withdrawal_confirmed"], false);
+    assert!(!marker.exists());
 
-    write_status(2, now + 1, 0x80);
-    fs::remove_file(&output).unwrap();
-    let revoked = invoke(member_keys.thumbprint().0);
-    assert!(!revoked.status.success() && !output.exists());
-    assert!(String::from_utf8_lossy(&revoked.stderr).contains("membership was not authorized"));
+    let confirm = || {
+        write_status(2, now + 1, 0x80);
+        let withdrawn: serde_json::Value =
+            serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+        assert_eq!(withdrawn["withdrawal_confirmed"], true);
+        assert_eq!(withdrawn["unavailable_buckets"], 0);
+        assert!(marker.is_file());
+        fs::remove_file(&output).unwrap();
+        let revoked = invoke(member_keys.thumbprint().0);
+        assert!(!revoked.status.success() && !output.exists());
+        assert!(String::from_utf8_lossy(&revoked.stderr).contains("membership was not authorized"));
+
+        fs::remove_file(root.join("snapshot.cbor")).unwrap();
+        fs::remove_file(&marker).unwrap();
+        let retained: serde_json::Value =
+            serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+        assert_eq!(retained["withdrawal_confirmed"], true);
+        assert_eq!(retained["unavailable_buckets"], 1);
+        assert!(marker.is_file());
+    };
+    if with_upstream_signer {
+        verify_issuance(root, &output, &manifest, &marker, confirm);
+    } else {
+        confirm();
+    }
 }
 
 fn checked(output: Output) -> Vec<u8> {
@@ -220,7 +269,13 @@ fn checked(output: Output) -> Vec<u8> {
     output.stdout
 }
 
-fn verify_issuance(root: &Path, manifest_path: &Path, manifest: &serde_json::Value) {
+fn verify_issuance(
+    root: &Path,
+    manifest_path: &Path,
+    manifest: &serde_json::Value,
+    marker: &Path,
+    confirm: impl FnOnce(),
+) {
     let nebula_cert =
         PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap()).join("nebula-cert");
     let python = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap());
@@ -322,21 +377,13 @@ fn verify_issuance(root: &Path, manifest_path: &Path, manifest: &serde_json::Val
         serde_json::from_slice(&checked(inventory().arg("snapshot").output().unwrap())).unwrap()
     };
     assert_eq!(snapshot()["generation"], 1);
-    let subject = manifest["name"].as_str().unwrap();
-    let marker = root.join(format!("{subject}.revoked.yaml"));
-    fs::write(
-        &marker,
-        serde_json::to_vec(&serde_json::json!({
-            "name": subject,
-            "revoked_at_ms": SystemClock.now_ms(),
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    let retained_manifest = fs::read(manifest_path).unwrap();
+    confirm();
+    fs::write(manifest_path, retained_manifest).unwrap();
     checked(
         inventory()
             .args(["withdraw", "--marker"])
-            .arg(&marker)
+            .arg(marker)
             .output()
             .unwrap(),
     );

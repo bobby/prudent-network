@@ -330,7 +330,8 @@ impl VerifiedClaim {
     pub fn validity(&self) -> &AdmissionValidity {
         &self.validity
     }
-    pub(crate) fn status_references(&self) -> &KnownStatusReferences {
+    /// Exact status dependencies consumed by this admitted decision.
+    pub fn status_references(&self) -> &KnownStatusReferences {
         &self.known_status
     }
 
