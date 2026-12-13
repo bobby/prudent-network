@@ -157,6 +157,16 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         root.join("root.cbor").display(), root.join("snapshot.cbor").display(),
         root.join("status.sqlite").display(), root.join("checkpoint.sqlite").display(),
     )).unwrap();
+    let encode_status = |bucket: &StatusListBucket| {
+        Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &issuer_secrets.ed25519,
+        )
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
     let write_status = |generation, issued_at, bit| {
         let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
         gzip.write_all(&[bit]).unwrap();
@@ -171,13 +181,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             frozen: false,
             bitstring: gzip.finish().unwrap(),
         };
-        let signed = Ed25519Envelope::sign(
-            bucket.encode_payload(),
-            CosePurpose::StatusBucket,
-            &issuer_secrets.ed25519,
-        )
-        .unwrap();
-        let signed = signed.encode().unwrap();
+        let signed = encode_status(&bucket);
         if let Some(source) = &https {
             fs::write(source.directory.join("status.cose"), &signed).unwrap();
             if generation != 1 {
@@ -407,6 +411,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     ));
     let reconcile_record = |expected: &str, retained: &Path| {
         mesh_command()
+            .env(
+                "RUST_LOG",
+                "prudent_admission::verifier::status_https=debug",
+            )
             .args(["reconcile-nebula-withdrawal", "--config"])
             .arg(&config)
             .args(["--deployment", expected])
@@ -463,14 +471,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             sibling.bucket_url = url.replace("/0.cbor", "/1.cbor");
             let sibling = SnapshotBucket {
                 url: sibling.bucket_url.clone(),
-                envelope_bytes: Ed25519Envelope::sign(
-                    sibling.encode_payload(),
-                    CosePurpose::StatusBucket,
-                    &issuer_secrets.ed25519,
-                )
-                .unwrap()
-                .encode()
-                .unwrap(),
+                envelope_bytes: encode_status(&sibling),
             };
             partial.buckets.push(sibling.clone());
             fs::write(&catalogue, partial.encode()).unwrap();
@@ -490,12 +491,26 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(marker.is_file());
         if let (Some(source), Some((bytes, clean, sibling))) = (&https, original_catalogue) {
             assert!(source.request_log().contains("/status/1.cbor 503"));
-            fs::write(
-                source.directory.join("sibling-status.cose"),
-                sibling.envelope_bytes,
-            )
-            .unwrap();
+            let served = source.directory.join("sibling-status.cose");
+            let envelope = Ed25519Envelope::decode(&sibling.envelope_bytes).unwrap();
+            let mut mismatched = StatusListBucket::decode_payload(&envelope.payload).unwrap();
+            let private_url = "https://private-status.example/synthetic-operator-reference";
+            mismatched.bucket_url = private_url.into();
+            fs::write(&served, encode_status(&mismatched)).unwrap();
             fs::write(&catalogue, clean.encode()).unwrap();
+            let rejected = reconcile(&deployment);
+            let stderr = String::from_utf8_lossy(&rejected.stderr);
+            assert!(
+                !stderr.contains(private_url) && !stderr.contains(&sibling.url),
+                "debug refresh diagnostics disclosed a bucket URL"
+            );
+            let summary: serde_json::Value = serde_json::from_slice(&checked(rejected)).unwrap();
+            assert_eq!(summary["invalid_catalogue_entries"], 0);
+            assert_eq!(summary["unavailable_refreshes"], 1);
+            assert_eq!(summary["withdrawal_confirmed"], true);
+            assert!(marker.is_file());
+
+            fs::write(&served, sibling.envelope_bytes).unwrap();
             let recovered: serde_json::Value =
                 serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
             assert_eq!(recovered["invalid_catalogue_entries"], 0);

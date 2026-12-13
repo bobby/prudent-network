@@ -76,6 +76,13 @@ bytes supply identity only. Use `status_source = "snapshot"` to read
 authority from the separately configured local status file. Changing the
 mode or HTTPS catalogue requires a restart.
 
+Scheduled refresh logs count observed and unavailable buckets. Withdrawal
+reconciliation reports unavailable refreshes and status lookup failures
+as counts. Bucket URLs and issuer identifiers from individual refresh
+errors stay out of these diagnostics, including at debug level.
+Explicit provisioning commands can still report validation errors to the
+operator.
+
 ## Credential recipients
 
 Set the top-level `credential_recipients` array to the full, lowercase,
