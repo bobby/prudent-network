@@ -60,7 +60,10 @@ must acknowledge it afterward.
 Recovery depends on operators recognizing a joint restore and obtaining the
 current publication independently. The restored host cannot establish that
 a digest from the same backup is current. For loss of the independent
-state, follow the initial provisioning procedure using the separately
-approved publication. The Linux systemd example provides the startup and
+state, use `recover-signed --state-lost` with the separately approved complete
+publication. It requires the state file to be absent, keeps the surviving
+fragment and any local continuity record as additional constraints, and
+leaves the target pending until the new process acknowledges live reload.
+The Linux systemd example provides the startup and
 timer hooks. Field operators verify the independence of their storage and
 whether their receiver platform runs the equivalent startup check.

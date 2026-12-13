@@ -118,13 +118,17 @@ def retained_fragment(path):
     return fingerprints(pki["blocklist"])
 
 
-def initialize_continuity(config_dir, state_path):
+def require_absent_state(state_path):
     try:
         state_path.lstat()
     except FileNotFoundError:
         pass
     else:
         raise ApplyError("independent Nebula withdrawal state already exists")
+
+
+def initialize_continuity(config_dir, state_path):
+    require_absent_state(state_path)
     target, acknowledged, pending, source = read_state(config_dir / STATE_NAME)
     fragment = retained_fragment(config_dir / FRAGMENT_NAME)
     if target is None:
@@ -148,11 +152,17 @@ def stage_snapshot(state_path, target, source):
                               "reload_pending": True, "source": source})
 
 
-def stage_recovery(config_dir, state_path, target, source):
-    previous, _, _, previous_source = read_state(state_path, required=True)
-    if previous is None:
-        raise ApplyError("stage an initial signed withdrawal snapshot before recovering receiver state")
-    if previous_source != source:
+def stage_recovery(config_dir, state_path, target, source, *, state_lost):
+    if state_lost:
+        require_absent_state(state_path)
+        if target["withdrawn_subjects_without_records"]:
+            raise ApplyError("missing receiver state requires a complete approved withdrawal snapshot")
+        previous, _, _, previous_source = read_state(config_dir / STATE_NAME)
+    else:
+        previous, _, _, previous_source = read_state(state_path, required=True)
+        if previous is None:
+            raise ApplyError("stage an initial signed withdrawal snapshot before recovering receiver state")
+    if previous is not None and previous_source != source:
         raise ApplyError("withdrawal source differs from the retained publisher and deployment")
     validate_transition(previous, target)
     fragment = retained_fragment(config_dir / FRAGMENT_NAME)
@@ -239,6 +249,7 @@ def main():
     signed = commands.add_parser("apply-signed")
     stage = commands.add_parser("stage-signed")
     recover = commands.add_parser("recover-signed", help="stage approved state before restarting a restored receiver")
+    recover.add_argument("--state-lost", action="store_true", help="recover only when the independent state file is absent")
     for operation in (stage, recover):
         operation.add_argument("--expected-sha256", required=True)
     for operation in (signed, stage, recover):
@@ -312,7 +323,7 @@ def main():
             if args.operation == "stage-signed":
                 stage_snapshot(state_path, target, source)
             else:
-                stage_recovery(args.config_dir, state_path, target, source)
+                stage_recovery(args.config_dir, state_path, target, source, state_lost=args.state_lost)
             acknowledged, pending = None, True
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
