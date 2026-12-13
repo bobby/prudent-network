@@ -189,7 +189,7 @@ device can still communicate, the withdrawn device remains denied, and the
 restored relay configuration uses only the approved destinations. Record any
 exceptions and rehearse incident escalation with the Site operators.
 
-Use a separate result record for the synthetic ATAK/HaLow hardware comparison.
+Use the separate [ATAK/HaLow hardware comparison record](halow-field-comparison.md).
 Missing receiver observations fail the affected criterion. Record failed or
 missing cases against [the field acceptance issue](https://github.com/bobby/prudent-network/issues/78)
 with a restricted evidence reference. Obtain independent review and retest under
