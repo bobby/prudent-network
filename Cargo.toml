@@ -9,6 +9,7 @@ members = [
     "crates/prudent-interop",
     "crates/prudent-l2",
     "crates/prudent-mesh",
+    "crates/prudent-mobile",
     "crates/prudent-sim",
 ]
 

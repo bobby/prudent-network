@@ -1,0 +1,28 @@
+[package]
+name = "prudent-mobile"
+description = "Native bindings for device-held Prudent enrollment keys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+prudent-core = { path = "../prudent-core", default-features = false, features = ["crypto"] }
+thiserror = { workspace = true }
+uniffi = { version = "=0.31.1", default-features = false }
+zeroize = { workspace = true }
+
+[[bin]]
+name = "prudent-mobile-bindgen"
+path = "src/bin/bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[lints]
+workspace = true
