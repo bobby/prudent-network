@@ -171,6 +171,7 @@ The purpose registry is closed:
 | Peer advertisement | `peer-advertisement` |
 | Bootstrap list | `bootstrap-list` |
 | Nebula withdrawal snapshot (ADR-0151) | `nebula-withdrawals` |
+| Nebula host key authorization (ADR-0159) | `nebula-host-key` |
 | Site root transition successor proof (ADR-0142) | `site-root-successor` |
 | Site root transition predecessor approval (ADR-0142) | `site-root-predecessor` |
 | Site root transition recovery approval (ADR-0142) | `site-root-recovery` |

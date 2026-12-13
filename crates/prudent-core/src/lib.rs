@@ -87,6 +87,8 @@ pub mod identity;
 #[cfg(feature = "crypto")]
 pub mod l2;
 #[cfg(feature = "crypto")]
+pub mod nebula_host_key;
+#[cfg(feature = "crypto")]
 pub mod nebula_withdrawals;
 #[cfg(feature = "crypto")]
 pub mod reaffirmation;

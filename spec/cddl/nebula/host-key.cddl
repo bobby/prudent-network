@@ -1,0 +1,6 @@
+; ADR-0159. This deterministic payload is signed by the member's two
+; signing keys in hybrid_envelope_44 from core/cose.cddl.
+; Purpose: "nebula-host-key".
+; External binding: expected deployment ID (32 bytes) followed by
+; verified member device thumbprint (32 bytes).
+nebula_host_key = bstr .size 32

@@ -7,7 +7,7 @@ mod content;
 use std::{
     fs,
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread::sleep,
@@ -28,14 +28,13 @@ use prudent_core::{
     clock::{Clock, SystemClock},
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{DidUri, MemberVC, StatusListRef},
-    identity::derive_keyset_from_seed,
+    identity::{derive_keyset_from_seed, KeySetBytes},
     status_list::StatusListBucket,
 };
 use prudent_mesh::{
     daemon::write_keyset,
     trust::{SiteRootPubkey, VcPresentation},
 };
-use zeroize::Zeroizing;
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
@@ -201,23 +200,77 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .unwrap();
     };
     write_status(1, now, 0);
-    let project = |device, deployment_id: &str, retained: &Path, manifest_path: &Path| {
+    let host_pub = root.join("node-9.pub");
+    if online {
+        let nebula_cert = PathBuf::from(std::env::var_os("PRUDENT_NEBULA_LAB_BIN_DIR").unwrap())
+            .join("nebula-cert");
+        checked(
+            Command::new(nebula_cert)
+                .args(["keygen", "-out-pub"])
+                .arg(&host_pub)
+                .arg("-out-key")
+                .arg(root.join("node-9.key"))
+                .output()
+                .unwrap(),
+        );
+    } else {
+        let (host, _) = derive_keyset_from_seed([0x55; 32]);
+        write_nebula_public(&host_pub, &KeySetBytes::from(&host).x25519);
+    }
+    let host_key = STANDARD
+        .decode(
+            fs::read_to_string(&host_pub)
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+    let member_key_dir = root.join("member-keys");
+    write_keyset(&member_key_dir, &member_secrets).unwrap();
+    let authorize = |deployment_id: &str, public: &Path, out: &Path| {
         mesh_command()
-            .args(["project-nebula-enrollment", "--config"])
-            .arg(&config)
-            .arg("--presentation")
-            .arg(&presentation)
-            .arg("--witnessed-device")
-            .arg(hex::encode(device))
+            .arg("authorize-nebula-host-key")
             .args(["--deployment", deployment_id])
-            .arg("--withdrawal-record")
-            .arg(retained)
+            .arg("--member-keys-dir")
+            .arg(&member_key_dir)
+            .arg("--nebula-public-key")
+            .arg(public)
             .arg("--out")
-            .arg(manifest_path)
+            .arg(out)
             .output()
             .unwrap()
     };
-    let invoke = |device| project(device, &deployment, &record, &output);
+    let host_authorization = root.join("host-authorization.cbor");
+    checked(authorize(&deployment, &host_pub, &host_authorization));
+    let membership_pub = root.join("membership.pub");
+    write_nebula_public(&membership_pub, &claim.subject_keys.x25519);
+    let rejected_auth = root.join("rejected-authorization.cbor");
+    assert!(!authorize(&deployment, &membership_pub, &rejected_auth)
+        .status
+        .success());
+    assert!(!rejected_auth.exists());
+
+    let project =
+        |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
+            mesh_command()
+                .args(["project-nebula-enrollment", "--config"])
+                .arg(&config)
+                .arg("--presentation")
+                .arg(&presentation)
+                .arg("--witnessed-device")
+                .arg(hex::encode(device))
+                .args(["--deployment", deployment_id])
+                .arg("--withdrawal-record")
+                .arg(retained)
+                .arg("--host-key-authorization")
+                .arg(proof)
+                .arg("--out")
+                .arg(manifest_path)
+                .output()
+                .unwrap()
+        };
+    let invoke = |device| project(device, &deployment, &record, &host_authorization, &output);
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
     let mismatch = invoke(other_device);
@@ -261,6 +314,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         member_keys.thumbprint().0,
         &deployment,
         &record,
+        &host_authorization,
         &renewed_out,
     ));
     let renewed: serde_json::Value =
@@ -268,20 +322,45 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert_eq!(renewed["name"], name);
 
     let other_out = root.join("other-manifest.yaml");
+    let other_record = root.join("other-record.json");
+    let other_deployment = "22".repeat(32);
+    let device = member_keys.thumbprint().0;
+    let wrong_deployment = project(
+        device,
+        &other_deployment,
+        &other_record,
+        &host_authorization,
+        &other_out,
+    );
+    assert!(!wrong_deployment.status.success() && !other_out.exists() && !other_record.exists());
+    assert!(
+        String::from_utf8_lossy(&wrong_deployment.stderr).contains("host key is not authorized")
+    );
+    let other_host = root.join("other-host.pub");
+    let (other_keys, _) = derive_keyset_from_seed([0x58; 32]);
+    write_nebula_public(&other_host, &KeySetBytes::from(&other_keys).x25519);
+    let other_authorization = root.join("other-authorization.cbor");
+    checked(authorize(
+        &other_deployment,
+        &other_host,
+        &other_authorization,
+    ));
     checked(project(
-        member_keys.thumbprint().0,
-        &"22".repeat(32),
-        &root.join("other-record.json"),
+        device,
+        &other_deployment,
+        &other_record,
+        &other_authorization,
         &other_out,
     ));
     let other: serde_json::Value = serde_json::from_slice(&fs::read(other_out).unwrap()).unwrap();
     assert_ne!(other["name"], name);
-    assert_eq!(
+    assert_ne!(
         other["host_pubkey_x25519_hex"],
         manifest["host_pubkey_x25519_hex"]
     );
     assert_eq!(manifest["groups"], serde_json::json!(["peers"]));
-    assert_eq!(
+    assert_eq!(manifest["host_pubkey_x25519_hex"], hex::encode(host_key));
+    assert_ne!(
         manifest["host_pubkey_x25519_hex"],
         hex::encode(claim.subject_keys.x25519)
     );
@@ -401,19 +480,6 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         }
     };
     if let Some(source) = &https {
-        let encoded = Zeroizing::new(STANDARD.encode(member_secrets.x25519.as_bytes()));
-        let mut key = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(root.join("node-9.key"))
-            .unwrap();
-        writeln!(
-            key,
-            "-----BEGIN NEBULA X25519 PRIVATE KEY-----\n{}\n-----END NEBULA X25519 PRIVATE KEY-----",
-            encoded.as_str()
-        )
-        .unwrap();
         verify_issuance(
             root,
             &output,
@@ -479,6 +545,17 @@ impl Drop for HttpsAuthority {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+fn write_nebula_public(path: &Path, key: &[u8; 32]) {
+    fs::write(
+        path,
+        format!(
+            "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n{}\n-----END NEBULA X25519 PUBLIC KEY-----\n",
+            STANDARD.encode(key)
+        ),
+    )
+    .unwrap();
 }
 
 fn write_partial_catalogue(path: &Path, clean: &[u8]) {
