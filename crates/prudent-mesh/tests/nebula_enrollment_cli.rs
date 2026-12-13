@@ -913,7 +913,7 @@ fn publish_reconciled_inventory(
     fs::set_permissions(&publications, fs::Permissions::from_mode(0o700)).unwrap();
     let publication = publications.join("withdrawals.cose");
     let daemon = env!("CARGO_BIN_EXE_prudent-meshd");
-    let publish_in_scope = |directory: &Path, destination: &Path, scope: &str| {
+    let publish_in_scope = |directory: &Path, destination: &Path, scope: &str, options: &[&str]| {
         let mut command = Command::new(python);
         command
             .env("SSL_CERT_FILE", status_ca)
@@ -933,19 +933,21 @@ fn publish_reconciled_inventory(
             .arg("--enrollment-config")
             .arg(root.join("issuer.toml"))
             .arg("--enrollment-records-dir")
-            .arg(directory);
+            .arg(directory)
+            .args(options);
         command.output().unwrap()
     };
-    let wrong_scope = publish_in_scope(&records, &publication, &"22".repeat(32));
+    let wrong_scope = publish_in_scope(&records, &publication, &"22".repeat(32), &["--initialize"]);
     assert!(
         !wrong_scope.status.success() && wrong_scope.stdout.is_empty() && !publication.exists()
     );
     assert!(String::from_utf8_lossy(&wrong_scope.stderr)
         .contains("inventory deployment could not be verified"));
     let publish = |directory: &Path, destination: &Path| {
-        publish_in_scope(directory, destination, &deployment)
+        publish_in_scope(directory, destination, &deployment, &[])
     };
-    let initial_publication = publish(&records, &publication);
+    let initial_publication =
+        publish_in_scope(&records, &publication, &deployment, &["--initialize"]);
     assert!(
         initial_publication.status.success(),
         "initial publication failed: {} {}",
@@ -1154,6 +1156,7 @@ fn publish_reconciled_inventory(
     assert_eq!(fs::read(&publication).unwrap(), signed);
 
     let recovered = publications.join("recovered.cose");
+    fs::copy(publications.join("rotation.cose"), &recovered).unwrap();
     let second = publish_degraded(&root.join("missing-enrollments"), &recovered);
     assert_eq!(second["reconciliation"]["error"], "reconciliation_failed");
     assert_eq!(second["published_generation"], 4);
