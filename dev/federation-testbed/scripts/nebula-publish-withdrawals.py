@@ -33,7 +33,8 @@ def reconcile(args):
                     "--config", args.enrollment_config, "--deployment", args.deployment,
                     "--records-dir", args.enrollment_records_dir, "--spool", args.withdrawal_dir),
                    "could not reconcile the enrollment records", timeout=45)
-        failures = {"invalid_records", "unavailable_buckets", "invalid_references", "unavailable_refreshes"}
+        failures = {"invalid_records", "unavailable_buckets", "invalid_references",
+                    "unavailable_refreshes", "invalid_catalogue_entries"}
         counters = failures | {"records_checked", "withdrawn_subjects"}
         flags = {"withdrawal_confirmed", "https_catalogue_unavailable"}
         report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | flags)

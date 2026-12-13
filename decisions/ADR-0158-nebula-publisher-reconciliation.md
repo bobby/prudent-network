@@ -31,3 +31,12 @@ refresh failures, and publish any confirmed withdrawal before returning the
 degraded result. New enrollment still requires the configured live sources.
 The Site authority, history identity and stored signing pins must still open
 and validate before reconciliation can produce a withdrawal.
+
+A readable HTTPS catalogue can contain a damaged entry. For withdrawal
+reconciliation, authenticate entries independently and report the number
+excluded. A URL that occurs more than once excludes every occurrence of
+that URL. Refresh only the authenticated, unambiguous entries. For a
+previously verified enrollment record, retained denial is still available
+through the exact protected history even when its reference is absent
+from the refresh catalogue. Admission continues to require a complete
+valid catalogue.

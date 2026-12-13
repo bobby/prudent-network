@@ -45,6 +45,7 @@ pub struct HttpsStatusProvider {
     history: StatusHistory,
     clock: Arc<dyn Clock>,
     observed_time: Arc<AtomicU64>,
+    retain_uncatalogued_denials: bool,
 }
 
 impl HttpsStatusProvider {
@@ -53,40 +54,53 @@ impl HttpsStatusProvider {
         history: StatusHistory,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, StatusError> {
-        if seeds.is_empty() || seeds.len() > MAX_SNAPSHOT_BUCKETS {
-            return Err(transport("invalid configured status bucket count"));
-        }
+        check_catalogue_size(seeds)?;
         let mut catalogue = BTreeMap::new();
         for seed in seeds {
-            if seed.url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
-                return Err(transport("configured status URL exceeds size limit"));
-            }
-            let url = Url::parse(&seed.url).map_err(|_| transport("invalid configured URL"))?;
-            if url.scheme() != "https"
-                || !url.has_host()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || url.as_str() != seed.url
-            {
-                return Err(transport(
-                    "status URL must be canonical HTTPS without credentials, query or fragment",
-                ));
-            }
-            if seed.envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
-                return Err(transport("configured status envelope exceeds size limit"));
-            }
-            let envelope = Ed25519Envelope::decode(&seed.envelope_bytes)
-                .map_err(|_| transport("invalid configured status envelope"))?;
-            let expected = history.catalogue_entry(envelope, &seed.url)?;
-            if catalogue
-                .insert(seed.url.clone(), CatalogueEntry { url, expected })
-                .is_some()
-            {
+            let entry = parse_catalogue_entry(seed, &history)?;
+            if catalogue.insert(seed.url.clone(), entry).is_some() {
                 return Err(transport("duplicate configured status URL"));
             }
         }
+        Self::with_catalogue(catalogue, history, clock, false)
+    }
+
+    /// Build a provider for negative-only reconciliation of previously verified
+    /// references. Invalid entries and every occurrence of a duplicate URL are
+    /// excluded from network refresh. Retained denials remain exact-history
+    /// lookups even when a reference is no longer refreshable.
+    pub fn for_withdrawal_reconciliation(
+        seeds: &[SnapshotBucket],
+        history: StatusHistory,
+        clock: Arc<dyn Clock>,
+    ) -> Result<(Self, usize), StatusError> {
+        check_catalogue_size(seeds)?;
+        let mut occurrences = BTreeMap::new();
+        for seed in seeds {
+            *occurrences.entry(seed.url.as_str()).or_insert(0) += 1;
+        }
+        let mut catalogue = BTreeMap::new();
+        for seed in seeds {
+            if occurrences[seed.url.as_str()] != 1 {
+                continue;
+            }
+            if let Ok(entry) = parse_catalogue_entry(seed, &history) {
+                catalogue.insert(seed.url.clone(), entry);
+            }
+        }
+        let rejected = seeds.len() - catalogue.len();
+        Ok((
+            Self::with_catalogue(catalogue, history, clock, true)?,
+            rejected,
+        ))
+    }
+
+    fn with_catalogue(
+        catalogue: BTreeMap<String, CatalogueEntry>,
+        history: StatusHistory,
+        clock: Arc<dyn Clock>,
+        retain_uncatalogued_denials: bool,
+    ) -> Result<Self, StatusError> {
         let client = client_builder()
             .https_only(true)
             .build()
@@ -98,6 +112,7 @@ impl HttpsStatusProvider {
             history,
             clock,
             observed_time: Arc::new(AtomicU64::new(0)),
+            retain_uncatalogued_denials,
         })
     }
 
@@ -183,6 +198,42 @@ impl HttpsStatusProvider {
     }
 }
 
+fn check_catalogue_size(seeds: &[SnapshotBucket]) -> Result<(), StatusError> {
+    if seeds.is_empty() || seeds.len() > MAX_SNAPSHOT_BUCKETS {
+        return Err(transport("invalid configured status bucket count"));
+    }
+    Ok(())
+}
+
+fn parse_catalogue_entry(
+    seed: &SnapshotBucket,
+    history: &StatusHistory,
+) -> Result<CatalogueEntry, StatusError> {
+    if seed.url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
+        return Err(transport("configured status URL exceeds size limit"));
+    }
+    let url = Url::parse(&seed.url).map_err(|_| transport("invalid configured URL"))?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str() != seed.url
+    {
+        return Err(transport(
+            "status URL must be canonical HTTPS without credentials, query or fragment",
+        ));
+    }
+    if seed.envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
+        return Err(transport("configured status envelope exceeds size limit"));
+    }
+    let envelope = Ed25519Envelope::decode(&seed.envelope_bytes)
+        .map_err(|_| transport("invalid configured status envelope"))?;
+    let expected = history.catalogue_entry(envelope, &seed.url)?;
+    Ok(CatalogueEntry { url, expected })
+}
+
 impl StatusBucketProvider for HttpsStatusProvider {
     #[cfg(feature = "durable-status")]
     fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
@@ -195,7 +246,9 @@ impl StatusBucketProvider for HttpsStatusProvider {
         reference: &StatusListRef,
         now_ms: u64,
     ) -> Result<Option<WithdrawalEvidence>, StatusError> {
-        self.require_configured_identity(issuer, reference)?;
+        if !self.retain_uncatalogued_denials {
+            self.require_configured_identity(issuer, reference)?;
+        }
         let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
         self.history
             .retained_withdrawals(issuer, reference, now)
@@ -207,6 +260,11 @@ impl StatusBucketProvider for HttpsStatusProvider {
         references: &KnownStatusReferences,
         now_ms: u64,
     ) -> Result<KnownStatusCeiling, StatusError> {
+        if self.retain_uncatalogued_denials {
+            return Err(transport(
+                "withdrawal reconciliation cannot authorize admission",
+            ));
+        }
         let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
         self.history.check_known(references, now)
     }
@@ -351,6 +409,61 @@ mod tests {
             provider.fetch(&issuer, &unconfigured, NOW),
             Err(StatusError::Transport(reason)) if reason == "status URL is not configured"
         ));
+    }
+
+    #[test]
+    fn withdrawal_catalogue_excludes_both_duplicates_and_retains_exact_denials() {
+        let issuer = DidUri::new("did:web:site.example").unwrap();
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let reference = StatusListRef::new(CANONICAL_URL, 0, 0).unwrap();
+        let history =
+            StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())]));
+        let revoked = signed_bucket(CANONICAL_URL, &issuer, &key, 1);
+        history
+            .check_and_observe(
+                Ed25519Envelope::decode(&revoked).unwrap(),
+                &issuer,
+                &reference,
+                NOW,
+            )
+            .unwrap();
+        let valid = "https://status.example/healthy";
+        let seeds = [
+            SnapshotBucket {
+                url: CANONICAL_URL.into(),
+                envelope_bytes: revoked,
+            },
+            SnapshotBucket {
+                url: CANONICAL_URL.into(),
+                envelope_bytes: vec![0xff],
+            },
+            SnapshotBucket {
+                url: valid.into(),
+                envelope_bytes: signed_bucket(valid, &issuer, &key, 0),
+            },
+        ];
+        let time = Arc::new(FixedClock::new(NOW));
+        assert!(HttpsStatusProvider::new(&seeds, history.clone(), time.clone()).is_err());
+        let (provider, rejected) =
+            HttpsStatusProvider::for_withdrawal_reconciliation(&seeds, history, time).unwrap();
+        assert_eq!(rejected, 2);
+        assert_eq!(
+            provider
+                .catalogue
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [valid]
+        );
+        assert!(provider.fetch(&issuer, &reference, NOW).is_err());
+        assert!(provider
+            .retained_withdrawals(&issuer, &reference, NOW)
+            .unwrap()
+            .unwrap()
+            .has_revocation(0)
+            .unwrap());
+        let wrong = StatusListRef::new(CANONICAL_URL, 1, 0).unwrap();
+        assert!(provider.retained_withdrawals(&issuer, &wrong, NOW).is_err());
     }
 
     async fn refresh_one(
