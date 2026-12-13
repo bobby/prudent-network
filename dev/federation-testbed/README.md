@@ -411,6 +411,17 @@ Consumer evidence job runs the restart and group checks together. This
 exercise covers orderly local process restarts. The two-site drill also
 needs powered physical links and recovery from unexpected interruption.
 
+Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
+SimpleX clients and local SMP/XFTP services. There is one intersite link
+and no internet route. The probe checks cross-site messaging before
+cutting the link. While the link is down, both LANs still exchange text
+locally and verify a file transfer. The cross-site message is accepted by
+the sender without observed delivery while isolated. When the link
+returns, the recipient must receive that pending message and send a fresh
+reply using the same correspondent code. The hosted Consumer evidence job
+runs this rehearsal. Real mobile clients, independent Site authorities,
+and physical connectivity and power remain field checks.
+
 ### SimpleX over Nebula with signed withdrawal
 
 Use the same staged SimpleX assets and virtual environment for the live

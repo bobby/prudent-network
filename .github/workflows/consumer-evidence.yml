@@ -114,4 +114,4 @@ jobs:
         run: |
           aa-exec -p prudent-consumer-lab -- "$RUNNER_TEMP/consumer-evidence-python/bin/python" -B \
             dev/federation-testbed/scripts/probe-simplex-local.py \
-            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check
+            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check
