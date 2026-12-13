@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from lab_network import namespace, network_node, run
+from simplex_egress import verify_approved_egress
 from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
@@ -119,6 +120,7 @@ def main():
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
     parser.add_argument("--two-site-check", action="store_true")
+    parser.add_argument("--egress-check", action="store_true")
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.parent_netns_fd is None:
@@ -134,6 +136,8 @@ def main():
             command += ("--restart-check",)
         if args.two_site_check:
             command += ("--two-site-check",)
+        if args.egress_check:
+            command += ("--egress-check",)
         os.execvp("unshare", command)
     parent = os.readlink(f"/proc/self/fd/{args.parent_netns_fd}")
     require(parent.startswith("net:[") and parent != os.readlink("/proc/self/ns/net"),
@@ -145,6 +149,8 @@ def main():
         report = conduct(directory, assets, args.group_check, args.restart_check)
         if args.two_site_check:
             report["two_site_partition"] = verify_two_site_partition(directory, assets)
+        if args.egress_check:
+            report["approved_egress"] = verify_approved_egress(directory, assets)
         print(json.dumps(report, sort_keys=True))
 
 

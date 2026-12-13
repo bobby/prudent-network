@@ -562,6 +562,18 @@ Consumer evidence job runs the restart and group checks together. This
 exercise covers orderly local process restarts. The two-site drill also
 needs powered physical links and recovery from unexpected interruption.
 
+Use `--egress-check` on Linux with nftables to check where the pinned
+clients and local relays attempt to send traffic. A separate isolated bridge
+routes IPv4 and IPv6 through a local output guard with no uplink. The guard
+allows the lab's SMP/XFTP traffic and local automation sockets. It blocks
+other TCP and UDP traffic and records only packet counts. Synthetic IPv4
+and IPv6 probes verify the counter on every node before the apps start.
+The check observes initial connection, text and file delivery, an
+eight-second relay outage with a retry to the configured relay, and
+delivery of the queued message once the relay resumes. The count excludes
+the synthetic guard controls. The field trial still checks real device
+and OS behavior, including mobile notifications and resolver paths.
+
 Use `--two-site-check` for a two-LAN rehearsal. Each bridge has two
 SimpleX clients and local SMP/XFTP services. There is one intersite link
 and no internet route. The probe checks cross-site messaging before
