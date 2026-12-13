@@ -3,7 +3,7 @@
 
 import argparse
 from base64 import b64encode
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 import json
 from itertools import count
@@ -441,7 +441,13 @@ table inet prudent_lab {{
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
     check_routed_member_outage(router, alice, bob, carol)
+    group_online = simplex_lab.verify_group_removal(alice, bob, carol)
+    group_during_outage = simplex_lab.verify_group_removal(
+        alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
+    )
     return alice, bob, carol, {
+        "group_removal_online": group_online,
+        "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,
         "routed_member_pending_delivery_observed_during_cut": False,
         "routed_member_pending_delivered_after_heal": True,
@@ -451,11 +457,19 @@ table inet prudent_lab {{
     }
 
 
+@contextmanager
+def routed_link_outage(router):
+    run(*namespace(router, "ip", "link", "set", "downstream", "down"))
+    try:
+        yield
+    finally:
+        run(*namespace(router, "ip", "link", "set", "downstream", "up"))
+
+
 def check_routed_member_outage(router, alice, bob, carol):
     code = bob.command("/code Alice")["connectionCode"]
     pending = "synthetic-routed-member-during-cut"
-    run(*namespace(router, "ip", "link", "set", "downstream", "down"))
-    try:
+    with routed_link_outage(router):
         sent = bob.command(f"@Alice {pending}")
         require(sent["type"] == "newChatItems" and simplex_lab.has_message(sent, pending),
                 "routed member's outgoing item was not queued locally")
@@ -464,8 +478,6 @@ def check_routed_member_outage(router, alice, bob, carol):
         early = alice.observe("newChatItems", lambda event: simplex_lab.has_message(event, pending),
                               seconds=ROUTED_OUTAGE_OBSERVATION_SECONDS)
         require(early is None, "routed member's message crossed the disconnected link")
-    finally:
-        run(*namespace(router, "ip", "link", "set", "downstream", "up"))
     alice.event("newChatItems", lambda event: simplex_lab.has_message(event, pending))
     simplex_lab.exchange(alice, bob, "Bob", "synthetic-routed-member-reply-after-heal")
     require(bob.command("/code Alice")["connectionCode"] == code

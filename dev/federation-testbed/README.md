@@ -462,8 +462,14 @@ recipient does not observe delivery in five seconds, and verifies fresh
 traffic for a retained device. After healing, the pending message and a
 fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
-endpoint. This is an isolated Linux rehearsal. The physical two-site and
-mobile cases remain part of the field acceptance.
+endpoint. Before withdrawing network access, the probe exercises SimpleX
+group removal twice. The first device stays online. In the second case its
+link is down when the owner removes it and the remaining participants
+exchange group messages. After healing, the device receives the removal
+notice and confirms the new group content is absent over the observation
+window. Its group send is rejected and its direct conversation still works.
+This is an isolated Linux rehearsal. The physical two-site and mobile cases
+remain part of the field acceptance.
 
 
 ```sh
