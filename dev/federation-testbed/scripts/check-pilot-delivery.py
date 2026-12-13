@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check roster coverage and delivery observations for the two-Site pilot."""
+"""Draft delivery routes and check observations for the two-Site pilot."""
 
 import argparse
 from collections import Counter
@@ -9,7 +9,8 @@ import re
 import sys
 
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
+    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, read_json,
+    text_pattern, version_one,
 )
 
 MAX_ENDPOINTS = 128
@@ -108,6 +109,36 @@ def plan_from(plan):
     return roster, deadlines, routes
 
 
+def draft_plan(path):
+    _, inputs = read_json(path)
+    object_fields(inputs, {"version", "endpoints", "deadlines_ms"}, "draft input")
+    if not version_one(inputs["version"]):
+        raise InputError("unsupported draft input version")
+    roster, routed = roster_from(inputs["endpoints"])
+    site_a, site_b = (
+        sorted(label for label, site in roster.items() if site == expected_site)
+        for expected_site in ("a", "b")
+    )
+    routes = []
+    for index in range(max(len(site_a), len(site_b))):
+        a = site_a[index % len(site_a)]
+        b = site_b[index % len(site_b)]
+        routes.extend((("nebula-online", a, b), ("nebula-online", b, a)))
+    for site in (site_a, site_b):
+        for sender, receiver in zip(site, site[1:] + site[:1], strict=True):
+            routes.extend((("plain-lan", sender, receiver), ("outage-restarted", sender, receiver)))
+    routed_a = next(label for label in site_a if label in routed)
+    routed_b = next(label for label in site_b if label in routed)
+    routes.extend(((ISOLATION, routed_a, routed_b), (ISOLATION, routed_b, routed_a)))
+    plan = {
+        **inputs,
+        "endpoints": sorted(inputs["endpoints"], key=lambda endpoint: endpoint["id"]),
+        "routes": [{"mode": mode, "sender": sender, "receiver": receiver} for mode, sender, receiver in routes],
+    }
+    plan_from(plan)
+    return plan
+
+
 def isolation_result(row, required_window):
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "observation_ms",
@@ -202,11 +233,21 @@ def summarize(approved, observed, approved_digest):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--approved-plan-sha256", required=True)
-    parser.add_argument("--results", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--draft-plan-from", type=Path, metavar="FILE",
+                      help="write a draft from a roster and delivery limits")
+    mode.add_argument("--plan", type=Path, help="check observations against this approved plan")
+    parser.add_argument("--approved-plan-sha256")
+    parser.add_argument("--results", type=Path)
     args = parser.parse_args(argv)
+    if args.draft_plan_from is not None and (args.approved_plan_sha256 is not None or args.results is not None):
+        parser.error("--draft-plan-from uses only the draft input")
+    if args.plan is not None and (args.approved_plan_sha256 is None or args.results is None):
+        parser.error("--plan requires --approved-plan-sha256 and --results")
     try:
+        if args.draft_plan_from is not None:
+            print(json.dumps(draft_plan(args.draft_plan_from), indent=2, sort_keys=True))
+            return 0
         report = summarize(args.plan, args.results, args.approved_plan_sha256)
     except InputError as error:
         print(f"invalid pilot delivery record: {error}", file=sys.stderr)
