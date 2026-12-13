@@ -1,0 +1,337 @@
+#![cfg(all(feature = "enrollment-service", unix, not(madsim)))]
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use prudent_admission::{
+    issuer::oid4vci::{
+        wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
+        PRE_AUTHORIZED_CODE_GRANT,
+    },
+    transparency::{verify_signed_checkpoint, PinnedContentLog},
+};
+use prudent_core::{
+    codec::CosePurpose,
+    credentials::{DidUri, MemberVC},
+    identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
+    transparency::LoggedEnvelope44,
+};
+use reqwest::StatusCode;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+const ORIGIN: &str = "fixture.example/site";
+const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn start(root: &Path) -> Server {
+    let mut server = Server(
+        Command::new(BIN)
+            .args(["serve", "--config"])
+            .arg(root.join("config.toml"))
+            .stdin(Stdio::null())
+            .spawn()
+            .expect("start service"),
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.join("wallet/wallet.sock").exists() || !root.join("private/admin.sock").exists()
+        {
+            assert!(
+                server.0.try_wait().expect("service status").is_none(),
+                "issuer exited before listening"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("issuer startup");
+    server
+}
+
+fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process::Output {
+    Command::new(BIN)
+        .args(["offer", "--admin-socket"])
+        .arg(root.join("private/admin.sock"))
+        .args([
+            "--witnessed-device",
+            device,
+            "--status-index",
+            &slot.to_string(),
+            "--pin-file",
+        ])
+        .arg(root.join("private/pin"))
+        .arg("--out")
+        .arg(root.join("private").join(output))
+        .output()
+        .expect("operator command")
+}
+
+fn unix_client(path: &Path) -> reqwest::Client {
+    reqwest::Client::builder()
+        .unix_socket(path)
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("Unix client")
+}
+
+#[tokio::test]
+async fn stock_service_creates_and_issues_one_witnessed_offer() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let root = directory.path();
+    for name in ["private", "wallet", "slots", "keys"] {
+        let path = root.join(name);
+        fs::create_dir(&path).expect("private fixture directory");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("restricted directory");
+    }
+    let did = DidUri::new("did:web:site.example").expect("issuer DID");
+    let (issuer_public, issuer_keys) = derive_keyset_from_seed([0xdb; 32]);
+    let issuer_public = KeySetBytes::from(&issuer_public);
+    write_keyset(&root.join("keys"), &issuer_keys).expect("save synthetic Site keys");
+    let (_, device_keys) = derive_keyset_from_seed([0xdc; 32]);
+    let enrollment = DeviceEnrollment::new(&did, &device_keys);
+    let thumbprint = enrollment.thumbprint().expect("device thumbprint");
+    let device_hex = hex::encode(thumbprint.0);
+    fs::write(root.join("private/pin"), "174091\n").expect("fixture PIN");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("log socket");
+    let address = listener.local_addr().expect("log address");
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()])
+        .expect("log TLS certificate");
+    fs::write(root.join("log.der"), certificate.cert.der()).expect("configured TLS root");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocols")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .expect("log TLS server");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+    let log_key = ed25519_dalek::SigningKey::from_bytes(&[0xdd; 32]);
+    let name = signed_note::KeyName::new(ORIGIN.to_owned()).expect("log name");
+    let key = signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
+    let pin = PinnedContentLog::new(ORIGIN.into(), key.clone()).expect("log pin");
+    let log_id = pin.id();
+    let log_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("log connection");
+        let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
+        let mut headers = Vec::new();
+        while !headers.ends_with(b"\r\n\r\n") {
+            assert!(headers.len() < 8192);
+            headers.push(stream.read_u8().await.expect("HTTP headers"));
+        }
+        let headers = str::from_utf8(&headers).expect("header text");
+        assert!(headers.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .expect("length header")
+            .parse::<usize>()
+            .expect("length");
+        assert!(length < 4096);
+        let mut request = vec![0; length];
+        stream.read_exact(&mut request).await.expect("log request");
+        let payload: Value = serde_json::from_slice(&request).expect("public log request");
+        let anchor = &payload["hashedRekordRequestV002"];
+        assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
+        let canonical_entry = json!({
+            "apiVersion": "0.0.2",
+            "kind": "hashedrekord",
+            "spec": {"hashedRekordV002": {
+                "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
+                "signature": anchor["signature"],
+            }},
+        });
+        let mut leaf = Sha256::new();
+        leaf.update([0]);
+        leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
+        let leaf = leaf.finalize();
+        let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
+        let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
+        let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
+        note.add_sigs(&[&signer]).expect("signed checkpoint");
+        let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
+        let body = serde_json::to_vec(&json!({
+            "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
+            "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
+            "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
+        })).expect("log response JSON");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("response headers");
+        stream.write_all(&body).await.expect("log response");
+        stream.shutdown().await.expect("close log response");
+        note
+    });
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            r#"
+issuer_did = "did:web:site.example"
+issuer_url = "https://site.example/enroll/"
+site_keys = "{root}/keys"
+wallet_socket = "{root}/wallet/wallet.sock"
+admin_socket = "{root}/private/admin.sock"
+slot_directory = "{root}/slots"
+member_scope = "mesh.peer"
+member_validity_hours = 24
+status_url = "https://site.example/status/0.cbor"
+status_bucket = 0
+status_capacity = 8
+log_submit_url = "https://{address}/api/v2/log/entries"
+log_tls_root_der = "{root}/log.der"
+log_origin = "{ORIGIN}"
+log_verifier_key = "{key}"
+"#,
+            root = root.display()
+        ),
+    )
+    .expect("issuer configuration");
+
+    let service = start(root).await;
+    let wallet_path = root.join("wallet/wallet.sock");
+    let admin_path = root.join("private/admin.sock");
+    assert_eq!(
+        fs::metadata(&wallet_path).unwrap().permissions().mode() & 0o777,
+        0o660
+    );
+    assert_eq!(
+        fs::metadata(&admin_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let wallet = unix_client(&wallet_path);
+    let admin = unix_client(&admin_path);
+    assert_eq!(
+        wallet
+            .post("http://localhost/offer")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        admin
+            .post("http://localhost/token")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let rejected = run_offer(root, &device_hex, 8, "out-of-range.json");
+    assert!(!rejected.status.success());
+    assert!(!root.join("private/out-of-range.json").exists());
+    let output = run_offer(root, &device_hex, 3, "offer.json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let offer_path = root.join("private/offer.json");
+    assert_eq!(
+        fs::metadata(&offer_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let offer: CredentialOffer =
+        serde_json::from_slice(&fs::read(offer_path).unwrap()).expect("offer JSON");
+    assert_eq!(offer.credential_issuer, "https://site.example/enroll/");
+    let code = offer.grants.pre_authorized_code.pre_authorized_code;
+    let token_response = || {
+        wallet
+            .post("http://localhost/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={code}&tx_code=174091"
+            ))
+    };
+    let result = token_response().send().await.expect("token response");
+    assert_eq!(result.status(), StatusCode::OK);
+    let token: TokenResponse =
+        serde_json::from_slice(&result.bytes().await.unwrap()).expect("token JSON");
+    assert_eq!(
+        token_response().send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let proof = enrollment
+        .credential_request(&token.c_nonce)
+        .expect("device proof");
+    let result = wallet
+        .post("http://localhost/credential")
+        .bearer_auth(&token.access_token)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&proof).unwrap())
+        .send()
+        .await
+        .expect("credential response");
+    assert_eq!(result.status(), StatusCode::OK);
+    let response: CredentialResponse =
+        serde_json::from_slice(&result.bytes().await.unwrap()).expect("credential JSON");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(response.credential)
+        .unwrap();
+    let bundle = LoggedEnvelope44::decode(&bytes).expect("logged credential");
+    bundle
+        .envelope
+        .verify_bytes(
+            CosePurpose::MemberVc,
+            &issuer_public.ed25519,
+            &issuer_public.mldsa,
+        )
+        .unwrap();
+    let claim = MemberVC::decode_from_envelope(&bundle.envelope).unwrap();
+    assert_eq!(claim.subject_pubkey_thumbprint, thumbprint);
+    assert_eq!(claim.status_list_ref.bucket_index, 3);
+    let note = log_task.await.expect("synthetic log completion");
+    let checkpoint =
+        verify_signed_checkpoint(note.as_bytes(), pin.verifier_key(), Some(pin.origin()), 0)
+            .unwrap();
+    assert_eq!(
+        checkpoint.root_hash,
+        bundle.receipt.inclusion.checkpoint.root_hash
+    );
+    assert_eq!(
+        bundle
+            .expected_leaf(CosePurpose::MemberVc, &issuer_public, &log_id.0)
+            .unwrap(),
+        checkpoint.root_hash
+    );
+
+    drop(service);
+    fs::remove_file(wallet_path).expect("clear stopped fixture socket");
+    fs::remove_file(admin_path).expect("clear stopped fixture socket");
+    let _restarted = start(root).await;
+    let duplicate = run_offer(root, &device_hex, 3, "duplicate.json");
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/duplicate.json").exists());
+}

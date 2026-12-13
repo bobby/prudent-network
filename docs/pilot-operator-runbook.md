@@ -89,6 +89,10 @@ verification.
 [Pinned mobile backend](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/nebula/mobileNebula.go#L486-L521)
 · [Field acceptance](pilot-field-acceptance.md)
 
+For witnessed mobile issuance, start the
+[Site enrollment service](site-enrollment-service.md) and create the one-time
+offer only after the witness compares the full device thumbprint.
+
 ## Exercise issuance and publication
 
 Use a `prudent-meshd` build with `nebula-enrollment` and the approved
