@@ -29,8 +29,11 @@ Go membership/status/federation authorization implementation required by #74.
 
 The test-only ADR-0101 status oracle independently verifies all synthetic status
 COSE signatures, strict fields, signed lifetime/freshness boundaries and the
-revocation-preserving publication sequence. It is not durable storage or the
-complete Go membership/federation authorization implementation required by #74.
+revocation-preserving publication sequence. Go also encodes and signs all three
+positive bucket claims and compares the envelopes byte for byte against Rust.
+The equality check takes the locked gzip members as inputs. The reader
+independently checks the expanded revocation bits. Durable storage and full Go
+membership and federation authorization remain open under #74.
 
 ADR-0128 implements the bounded deterministic Member VC claim codec,
 the four-key thumbprint and claim verification with caller-pinned issuer

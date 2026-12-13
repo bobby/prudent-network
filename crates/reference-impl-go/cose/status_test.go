@@ -99,10 +99,17 @@ func TestIndependentSignedStatusFreshness(t *testing.T) {
 		return statusPayload(envelope.Payload)
 	}
 	var previous *statusClaim
-	for _, name := range []string{"bucket-valid", "bucket-revoked", "bucket-refreshed"} {
+	for generation, name := range []string{"bucket-valid", "bucket-revoked", "bucket-refreshed"} {
 		claim, err := read("positive/" + name + ".cbor")
 		if err != nil {
 			t.Fatal(name, err)
+		}
+		var wantBits byte
+		if generation > 0 {
+			wantBits = 0x80
+		}
+		if claim.generation != uint64(generation) || claim.bits[0] != wantBits {
+			t.Fatalf("%s: unexpected generation or expanded revocation bits", name)
 		}
 		if !acceptStatus(claim, previous, claim.issued) || !acceptStatus(claim, previous, claim.until-1) || acceptStatus(claim, previous, claim.issued-1) || acceptStatus(claim, previous, claim.until) {
 			t.Fatal("freshness boundary", name)
