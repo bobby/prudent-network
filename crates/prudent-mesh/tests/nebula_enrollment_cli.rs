@@ -31,10 +31,8 @@ use prudent_core::{
     identity::{derive_keyset_from_seed, KeySetBytes},
     status_list::StatusListBucket,
 };
-use prudent_mesh::{
-    daemon::write_keyset,
-    trust::{SiteRootPubkey, VcPresentation},
-};
+use prudent_mesh::{daemon::write_keyset, trust::SiteRootPubkey};
+use sha2::{Digest, Sha256};
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
@@ -112,10 +110,29 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         pin.id(),
     );
     let checkpoint = &logged.receipt.inclusion.checkpoint;
+    let (tree_size, root_hash) = if let Some(source) = &https {
+        assert_eq!(checkpoint.tree_size, 1);
+        let leaf = |byte| <[u8; 32]>::from(Sha256::digest([0u8, byte]));
+        let join = |left: [u8; 32], right: [u8; 32]| {
+            let mut hasher = Sha256::new();
+            hasher.update([1]);
+            hasher.update(left);
+            hasher.update(right);
+            <[u8; 32]>::from(hasher.finalize())
+        };
+        let tile = [checkpoint.root_hash, leaf(2), leaf(3), leaf(4)];
+        fs::write(
+            source.directory.join("checkpoint-tile.bin"),
+            tile.as_flattened(),
+        )
+        .unwrap();
+        (4, join(join(tile[0], tile[1]), join(tile[2], tile[3])))
+    } else {
+        (checkpoint.tree_size, checkpoint.root_hash)
+    };
     let body = format!(
-        "log.example/prudent\n{}\n{}\n",
-        checkpoint.tree_size,
-        STANDARD.encode(checkpoint.root_hash)
+        "log.example/prudent\n{tree_size}\n{}\n",
+        STANDARD.encode(root_hash)
     );
     let mut note = signed_note::Note::new(body.as_bytes(), &[]).unwrap();
     note.add_sigs(&[&signer]).unwrap();
@@ -131,17 +148,18 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     .unwrap();
     let status_id = StatusHistoryId::new([0x41; 32]).unwrap();
     StatusHistory::initialize(&root.join("status.sqlite"), status_id).unwrap();
-    fs::write(
-        &presentation,
-        VcPresentation {
-            vc_cbor: logged.encode().unwrap(),
-            chain_cbor: vec![],
-            federation_groups_cbor: vec![],
-        }
-        .encode()
-        .unwrap(),
-    )
-    .unwrap();
+    let phone_export = root.join("member-credential.cbor");
+    fs::write(&phone_export, logged.encode().unwrap()).unwrap();
+    checked(
+        mesh_command()
+            .arg("build-credential-presentation")
+            .arg("--member")
+            .arg(&phone_export)
+            .arg("--out")
+            .arg(&presentation)
+            .output()
+            .unwrap(),
+    );
     let (status_mode, refresh) = match &https {
         Some(source) => (
             "https",
@@ -307,6 +325,22 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+    if let Some(source) = &https {
+        assert!(source
+            .request_log()
+            .lines()
+            .any(|line| line == "/log/tile/0/000.p/4 200"));
+        let history =
+            CheckpointHistory::open_existing(&root.join("checkpoint.sqlite"), pin.clone()).unwrap();
+        assert_eq!(history.current().unwrap().tree_size, 4);
+        assert!(prudent_admission::transparency::STHCache::receipt_deadline(
+            &history,
+            &pin.id(),
+            checkpoint,
+            now / 1_000
+        )
+        .is_err());
+    }
     let manifest_bytes = fs::read(&output).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
     let name = manifest["name"].as_str().unwrap();

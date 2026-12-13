@@ -789,6 +789,7 @@ pub async fn verify_nebula_enrollment(
     clock: Arc<dyn Clock>,
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
     use crate::trust::vc_present::{verify_peer_vc, MAX_VC_PRESENTATION_BYTES};
+    use prudent_core::credentials::MemberVC;
 
     if config.admission_snapshot_path.is_none() {
         return Err(DaemonError::NebulaEnrollment(
@@ -807,6 +808,21 @@ pub async fn verify_nebula_enrollment(
     })
     .await
     .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
+    let direct_member =
+        if presentation.chain_cbor.is_empty() && presentation.federation_groups_cbor.is_empty() {
+            let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
+                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+            let member = MemberVC::decode_from_envelope(&envelope.envelope)
+                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+            if member.subject_pubkey_thumbprint != witnessed {
+                return Err(DaemonError::NebulaEnrollment(
+                    "presentation does not match the witnessed device",
+                ));
+            }
+            Some(envelope)
+        } else {
+            None
+        };
     let startup = build_trust_mode_async(
         authority,
         config.admission_snapshot_path,
@@ -816,12 +832,6 @@ pub async fn verify_nebula_enrollment(
         clock.clone(),
     )
     .await?;
-    if let Some((source, _)) = startup.checkpoint_refresh {
-        source
-            .refresh(DecisionTime::new(clock.clone()))
-            .await
-            .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
-    }
     if let Some(source) = startup.status_refresh {
         let result = source.refresh().await;
         if result.observed == 0 || result.unavailable != 0 {
@@ -838,6 +848,26 @@ pub async fn verify_nebula_enrollment(
         return Err(DaemonError::NebulaEnrollment(
             "admission verification is required",
         ));
+    };
+    let verifier = match (startup.checkpoint_refresh, direct_member) {
+        (Some((source, _)), Some(member)) => Arc::new(
+            verifier
+                .prepare_direct_enrollment(&member, &source, DecisionTime::new(clock.clone()))
+                .await
+                .map_err(|_| {
+                    DaemonError::NebulaEnrollment(
+                        "could not authenticate the member receipt checkpoint",
+                    )
+                })?,
+        ),
+        (Some((source, _)), None) => {
+            source
+                .refresh(DecisionTime::new(clock.clone()))
+                .await
+                .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
+            verifier
+        }
+        (None, _) => verifier,
     };
     let claim = verify_peer_vc(
         &presentation,
