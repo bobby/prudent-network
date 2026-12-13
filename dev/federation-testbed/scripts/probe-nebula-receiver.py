@@ -603,9 +603,9 @@ def check_simplex_withdrawal(simplex, phase, directory, pending_file):
     }
 
 
-def stage_command(applier, signing_fixture, snapshot, expected_digest):
+def stage_command(applier, signing_fixture, snapshot, expected_digest, *, operation="stage-signed"):
     prudent_meshd, _, publisher = signing_fixture
-    return (*applier, "stage-signed", "--snapshot", snapshot,
+    return (*applier, operation, "--snapshot", snapshot,
             "--expected-sha256", expected_digest, "--deployment", DEPLOYMENT,
             "--publisher", publisher, "--prudent-meshd", prudent_meshd)
 
@@ -1046,12 +1046,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         previous = directory / "previous-inventory.json"
         previous.write_text(run(*inventory, "snapshot"), encoding="utf-8")
         initial_fragments = {}
+        initial_continuity = {}
         for receiver in receiver_indices:
             initial = json.loads(run(*apply(previous, receiver)))
             require(initial["last_acknowledged_generation"] == 2, "initial receiver acknowledgement missing")
             if receiver in continuity:
                 initial_fragments[receiver] = (config_path(directory, receiver)
                                                / "90-prudent-withdrawals.yaml").read_bytes()
+                initial_continuity[receiver] = (continuity[receiver] / ".prudent-withdrawals.json").read_bytes()
         if signing_fixture is not None:
             partitioned_node = nodes[PARTITIONED_RECEIVER]
             run(*namespace(partitioned_node, "ip", "link", "set", "publication", "down"))
@@ -1282,16 +1284,42 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         # Discard tunnel state on both sides while retaining the exact certificates
         # and the applied receiver configuration. The next TCP probes require new
         # handshakes rather than depending on the old tunnel's teardown.
+        full_restore = PARTITIONED_RECEIVER if signing_fixture is not None else None
         for index, daemon in daemons.items():
             stop(daemon)
             if index in continuity:
-                # Restore only the older receiver configuration. The separately
-                # retained target must be reinstalled before the daemon starts.
+                # Both receivers get an older configuration. One also restores
+                # the older independent state and reconciles before startup.
                 fragment_path = config_path(directory, index) / "90-prudent-withdrawals.yaml"
                 fragment_path.write_bytes(initial_fragments[index])
                 restored = json.loads(run(*applier_for(index), "status"))
-                require(restored["target_generation"] == 3 and restored["reload_pending"],
-                        "status missed the older restored withdrawal fragment")
+                if index == full_restore:
+                    state_path = continuity[index] / ".prudent-withdrawals.json"
+                    state_path.write_bytes(initial_continuity[index])
+                    publisher_route = ("unreachable", f"{publisher_address(index)}/32")
+                    run(*namespace(nodes[index], "ip", "route", "add", *publisher_route))
+                    require(not publisher_listening(index), "restore receiver could still reach the publisher")
+                    approved_digest = sha256(current.read_bytes()).hexdigest()
+                    stale = stage_command(applier_for(index), signing_fixture, initial_artifact,
+                                          approved_digest, operation="recover-signed")
+                    require_rejected("withdrawal snapshot differs from the independently approved digest", *stale)
+                    require(state_path.read_bytes() == initial_continuity[index]
+                            and fragment_path.read_bytes() == initial_fragments[index],
+                            "rejected recovery changed the receiver or its configuration")
+                    recover = stage_command(applier_for(index), signing_fixture, current,
+                                             approved_digest, operation="recover-signed")
+                    for _ in range(2):
+                        restored = json.loads(run(*recover))
+                        require(restored["target_generation"] == 3
+                                and restored["last_acknowledged_generation"] is None
+                                and restored["reload_pending"],
+                                "offline recovery did not stage generation 3 without a live acknowledgement")
+                    old = stage_command(applier_for(index), signing_fixture, initial_artifact,
+                                        sha256(initial_artifact.read_bytes()).hexdigest(), operation="recover-signed")
+                    require_rejected("inventory generation regressed", *old)
+                else:
+                    require(restored["target_generation"] == 3 and restored["reload_pending"],
+                            "status missed the older restored withdrawal fragment")
             daemons[index] = launch_daemon(index, f"node-{index}-restart.log")
         if signing_fixture is not None:
             pending_fleet = check_fleet(
@@ -1305,8 +1333,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         for receiver in receiver_indices:
             if receiver in continuity:
                 restart_status = json.loads(run(*applier_for(receiver), "status"))
+                historical_ack = None if receiver == full_restore else 3
                 require(restart_status["target_generation"] == 3
-                        and restart_status["last_acknowledged_generation"] == 3
+                        and restart_status["last_acknowledged_generation"] == historical_ack
                         and restart_status["reload_pending"],
                         f"receiver {receiver} reported completion before its new process acknowledged the reload")
             for index in (2, 3):
@@ -1320,7 +1349,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     f"receiver {receiver} did not report both blocked handshakes")
             if receiver in continuity:
                 publisher_route = ("unreachable", f"{publisher_address(receiver)}/32")
-                run(*namespace(nodes[receiver], "ip", "route", "add", *publisher_route))
+                if receiver != full_restore:
+                    run(*namespace(nodes[receiver], "ip", "route", "add", *publisher_route))
                 try:
                     require(not publisher_listening(receiver),
                             f"receiver {receiver} still reached its publisher after restart")
@@ -1328,6 +1358,8 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                 finally:
                     run(*namespace(nodes[receiver], "ip", "route", "del", *publisher_route))
                 receiver_outcomes[receiver]["older_receiver_config_restore"] = "denies_preserved"
+                if receiver == full_restore:
+                    receiver_outcomes[receiver]["older_continuity_restore_offline"] = "approved_denies_restored_before_start"
             retained = json.loads(run(*applier_for(receiver), "status"))
             require(retained["last_acknowledged_generation"] == 3 and not retained["reload_pending"],
                     f"receiver {receiver} did not acknowledge generation 3 after restart")

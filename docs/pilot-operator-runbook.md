@@ -209,7 +209,11 @@ receiver state outside the receiver configuration restore. Before bringing
 Nebula up, its startup check must rebuild the managed fragment from that
 current state. After restart, run the receiver sync and verify that the
 retained generation has a live reload acknowledgement with no reload
-pending. Retest a withdrawn device's fresh access. Compare the restored
+pending. If the continuity directory was also restored, keep Nebula and
+its sync timer stopped. Use the independently retained current publication and
+its approved digest to run the [offline receiver recovery](../dev/federation-testbed/README.md#recover-a-restored-nebula-receiver-offline)
+procedure before first start. Retest a withdrawn device's fresh access and
+the retained device's delivery. Compare the restored
 inventory with the independently held reference and reconcile later
 issuances and withdrawals before returning it to service.
 [Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)

@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -44,6 +45,52 @@ class ReceiverContinuityTest(unittest.TestCase):
         (self.config / STATE).write_text(json.dumps(state))
         (self.config / FRAGMENT).write_text(json.dumps(self.fragment([DENIED])))
         return state
+
+    def recover(self, target, pin):
+        directory = self.config.parent
+        snapshot = directory / "snapshot.cose"
+        snapshot.write_text(json.dumps(target))
+        publisher = directory / "publisher.cbor"
+        publisher.write_bytes(pin)
+        verifier = directory / "verified-fixture"
+        verifier.write_text(f"#!{sys.executable}\n"
+                            "from pathlib import Path\n"
+                            "import sys\n"
+                            "print(Path(sys.argv[sys.argv.index('--snapshot') + 1]).read_text())\n")
+        verifier.chmod(0o700)
+        return self.call("recover-signed", "--snapshot", snapshot, "--publisher", publisher,
+                         "--prudent-meshd", verifier, "--deployment", "12" * 32,
+                         "--expected-sha256", sha256(snapshot.read_bytes()).hexdigest())
+
+    def test_offline_recovery_preserves_existing_denies_and_publisher(self):
+        state = self.seed_legacy()
+        pin = b"synthetic publisher"
+        state["source"] = sha256(bytes.fromhex("12" * 32) + pin).hexdigest()
+        state_path = self.continuity / STATE
+        fragment_path = self.config / FRAGMENT
+        state_path.write_text(json.dumps(state))
+        saved_state = state_path.read_bytes()
+        saved_fragment = fragment_path.read_bytes()
+        advanced = {**state["target"], "generation": 4}
+
+        for target, presented_pin, reason in (
+            (advanced, b"another publisher", "retained publisher and deployment"),
+            ({**advanced, "pki": {"blocklist": []}}, pin, "remove a retained fingerprint"),
+            ({**state["target"], "withdrawn_subjects_without_records": 1}, pin, "conflicts with the retained generation"),
+        ):
+            recovered = self.recover(target, presented_pin)
+            self.assertEqual(recovered.returncode, 1)
+            self.assertIn(reason, recovered.stderr)
+            self.assertEqual(state_path.read_bytes(), saved_state)
+            self.assertEqual(fragment_path.read_bytes(), saved_fragment)
+
+        fragment_path.write_text(json.dumps(self.fragment([DENIED, UNEXPLAINED])))
+        conflicting_fragment = fragment_path.read_bytes()
+        recovered = self.recover(advanced, pin)
+        self.assertEqual(recovered.returncode, 1)
+        self.assertIn("fragment conflicts", recovered.stderr)
+        self.assertEqual(state_path.read_bytes(), saved_state)
+        self.assertEqual(fragment_path.read_bytes(), conflicting_fragment)
 
     def test_initialization_alone_refuses_start(self):
         self.assertEqual(self.call("init-continuity").returncode, 0)

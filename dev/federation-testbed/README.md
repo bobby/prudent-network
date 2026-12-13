@@ -363,6 +363,30 @@ and publication after checking each receiver's floor. A signer and inventory
 recovered from backup still need the deployment's independent continuity
 check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
 
+## Recover a restored Nebula receiver offline
+
+If the receiver configuration and its separate continuity directory both
+came from backup, keep Nebula and its sync timer stopped. On a trusted
+console obtain the current, complete signed withdrawal publication and its
+approved SHA-256 digest independently of the backup. Use the provisioned
+deployment and publisher pin. Run the command as the receiver account.
+
+```sh
+python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
+  recover-signed --snapshot "$approved_snapshot" --expected-sha256 "$approved_digest" \
+  --prudent-meshd "$prudent_meshd" --publisher "$publisher_pin" --deployment "$deployment_id"
+```
+
+A successful command stages the target with reload pending and clears the
+restored acknowledgement. It leaves the configuration fragment for
+`prepare-start` to install before Nebula listens. Start through the configured
+startup hook, then confirm denied and retained traffic and collect a fresh live
+reload acknowledgement. A failed publisher fetch can still reload the staged
+target while reporting the fetch failure. If the approved publication or digest
+is unavailable, keep the receiver stopped and resolve the record with the
+Site operator.
+
 ## Check a complete set of Nebula receiver acknowledgements
 
 Assign each expected receiver a short synthetic label before the drill.
