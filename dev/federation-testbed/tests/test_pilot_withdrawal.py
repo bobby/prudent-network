@@ -36,6 +36,8 @@ class PilotWithdrawalTests(unittest.TestCase):
                         "receiver": row["id"], "credential": credential, "case": case, "outcome": "observed",
                         "evidence": "ev-0608", "baseline_allowed": True, "control_delivered": True,
                         "apply_ms": 700, "fresh_denial_ms": 800, "sustained_ms": 8000, "applied_generation": 3,
+                        "credential_valid_for_ms": 16000,
+                        "watch_started_ms": 1600 if case in LIVE else 900,
                     }
                     if case in LIVE:
                         observed["established_denial_ms"] = 1500
@@ -93,6 +95,30 @@ class PilotWithdrawalTests(unittest.TestCase):
         self.assertEqual(process.returncode, 1)
         for case, (_, _, reason) in failures.items():
             self.assertEqual(report["cases"][case][reason], 1)
+
+    def test_credential_must_outlast_the_measured_watch(self):
+        ordinary = self.observations[0]
+        restart = next(row for row in self.observations if row["case"] == "restart")
+        ordinary["credential_valid_for_ms"] = 9501
+        restart["credential_valid_for_ms"] = 8900
+
+        process, report = self.invoke()
+
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["credential-expiry"], 1)
+        self.assertEqual(report["cases"]["restart"]["credential-expiry"], 1)
+
+        ordinary["credential_valid_for_ms"] = 9601
+        restart["credential_valid_for_ms"] = 8901
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(report["withdrawal_checks_pass"])
+
+    def test_watch_cannot_start_before_established_denial(self):
+        self.observations[0]["watch_started_ms"] = 1499
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["early-watch"], 1)
 
     def test_duplicate_and_acknowledgement_only_records_are_invalid(self):
         duplicate = self.observations[0].copy()

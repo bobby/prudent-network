@@ -73,7 +73,7 @@ def observation(row, case, limit, generation):
     denial_times = {"fresh_denial_ms"}
     if case in LIVE:
         denial_times.add("established_denial_ms")
-    times = denial_times | {"sustained_ms", "apply_ms"}
+    times = denial_times | {"watch_started_ms", "sustained_ms", "apply_ms", "credential_valid_for_ms"}
     checks = {"baseline_allowed", "control_delivered"}
     object_fields(row, fields | times | checks | {"applied_generation"}, "withdrawal observation")
     if (not text_pattern(row["evidence"], EVIDENCE)
@@ -90,6 +90,10 @@ def observation(row, case, limit, generation):
     if row["sustained_ms"] < limit["watch_ms"]:
         return "short-watch", None
     latest = max(row[key] for key in denial_times)
+    if row["watch_started_ms"] < latest:
+        return "early-watch", None
+    if row["watch_started_ms"] + row["sustained_ms"] >= row["credential_valid_for_ms"]:
+        return "credential-expiry", None
     if latest > limit["deadline_ms"]:
         return "late", None
     return "pass", (latest, row["apply_ms"])
@@ -119,7 +123,7 @@ def summarize(approved, observed, approved_digest):
             "expected": len(findings),
             **{name: counts[name] for name in (
                 "pass", "missing", "failed", "wrong-generation", "baseline-failed", "control-failed",
-                "short-watch", "late",
+                "short-watch", "early-watch", "credential-expiry", "late",
             )},
             "max_denial_ms": max(times[0] for _, times in findings) if complete else None,
             "max_apply_ms": max(times[1] for _, times in findings) if complete else None,
