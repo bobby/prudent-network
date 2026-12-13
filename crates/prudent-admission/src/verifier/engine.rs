@@ -28,7 +28,14 @@ use super::error::VerifierError;
 use super::federation::expand_groups;
 use super::known_status::KnownStatusReferences;
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+#[cfg(feature = "durable-status")]
+use super::{
+    root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor},
+    status::{RawStatusBucketProvider, SignedStatusProvider},
+};
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
+#[cfg(feature = "durable-status")]
+use std::sync::Mutex;
 
 /// Input to a single verification call.
 ///
@@ -147,6 +154,60 @@ impl VerifierInput {
     }
 }
 
+#[cfg(feature = "durable-status")]
+#[derive(Clone)]
+struct SiteRootGuard {
+    lineage: Arc<Mutex<SiteRootLineage>>,
+    floor: SiteRootLineageFloor,
+}
+
+#[cfg(feature = "durable-status")]
+impl SiteRootGuard {
+    fn check(&self, now_ms: u64) -> Result<(), VerifierError> {
+        if now_ms < self.floor.time_floor_ms {
+            return Err(SiteRootLineageError::ClockRollback.into());
+        }
+        self.lineage
+            .lock()
+            .map_err(|_| VerifierError::RootLineageUnavailable)?
+            .active_state(&self.floor)?;
+        Ok(())
+    }
+}
+
+struct VerifierValidity {
+    time: DecisionValidity,
+    #[cfg(feature = "durable-status")]
+    root: Option<SiteRootGuard>,
+}
+
+impl core::fmt::Debug for VerifierValidity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.time.fmt(f)
+    }
+}
+
+impl VerifierValidity {
+    fn check(&self) -> Result<u64, VerifierError> {
+        let now = self.time.check()?;
+        #[cfg(feature = "durable-status")]
+        if let Some(root) = &self.root {
+            root.check(now)?;
+            return Ok(self.time.check()?);
+        }
+        Ok(now)
+    }
+
+    fn restrict(mut self, deadline: u64) -> Result<Self, VerifierError> {
+        self.time = self.time.restrict(deadline)?;
+        Ok(self)
+    }
+
+    fn valid_until(&self) -> u64 {
+        self.time.valid_until()
+    }
+}
+
 /// Authenticated membership, not an application scope grant. Private fields
 /// prevent fabricating one from a raw key/UUID. Cloned verifiers share its policy
 /// context; other verifier instances must authenticate their own evidence.
@@ -156,7 +217,7 @@ pub struct AuthenticatedMembership {
     credential_digest: MemberCredentialDigest,
     authority_valid_until: u64,
     authenticated_at: u64,
-    validity: DecisionValidity,
+    validity: VerifierValidity,
     context: Arc<()>,
     known_status: KnownStatusReferences,
 }
@@ -173,7 +234,7 @@ impl AuthenticatedMembership {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        Ok(self.validity.check()?)
+        self.validity.check()
     }
     pub fn authority_valid_until(&self) -> u64 {
         self.authority_valid_until
@@ -183,13 +244,13 @@ impl AuthenticatedMembership {
 /// Liveness evidence with a local authority ceiling, not a capability grant.
 pub struct VerifiedRac {
     claim: prudent_core::credentials::Rac,
-    validity: DecisionValidity,
+    validity: VerifierValidity,
 }
 impl VerifiedRac {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        Ok(self.validity.check()?)
+        self.validity.check()
     }
     pub fn claim(&self) -> &prudent_core::credentials::Rac {
         &self.claim
@@ -227,7 +288,7 @@ pub struct VerifiedClaim {
     /// Issuer DID — equal to `claim.issuer`.
     pub issuer: DidUri,
     known_status: KnownStatusReferences,
-    validity: DecisionValidity,
+    validity: VerifierValidity,
 }
 impl VerifiedClaim {
     /// Tighten authority for an outer policy (for example a cached snapshot).
@@ -238,11 +299,11 @@ impl VerifiedClaim {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        Ok(self.validity.check()?)
+        self.validity.check()
     }
-    /// Read the original time validity, retaining its live clock and floor.
+    /// Read the original clock validity. Use check_time to also check configured lineage.
     pub fn validity(&self) -> &DecisionValidity {
-        &self.validity
+        &self.validity.time
     }
     pub(crate) fn status_references(&self) -> &KnownStatusReferences {
         &self.known_status
@@ -261,6 +322,8 @@ pub struct Verifier {
     status_provider: Arc<dyn StatusBucketProvider>,
     sth_cache: Arc<dyn STHCache>,
     rekor_log_id: LogId,
+    #[cfg(feature = "durable-status")]
+    root_lineage: Option<SiteRootGuard>,
 }
 
 impl Verifier {
@@ -312,7 +375,66 @@ impl Verifier {
             status_provider,
             sth_cache,
             rekor_log_id,
+            #[cfg(feature = "durable-status")]
+            root_lineage: None,
         }
+    }
+
+    /// Build a Site's admission verifier from its independently retained lineage floor.
+    /// The signed status source must pin the same active Site key. Rebuild this
+    /// verifier with the updated floor and status source after a cutover.
+    #[cfg(feature = "durable-status")]
+    pub fn from_site_root_lineage<R: RawStatusBucketProvider + 'static>(
+        lineage: Arc<Mutex<SiteRootLineage>>,
+        floor: SiteRootLineageFloor,
+        status_provider: Arc<SignedStatusProvider<R>>,
+        sth_cache: Arc<dyn STHCache>,
+    ) -> Result<Self, VerifierError> {
+        let active = lineage
+            .lock()
+            .map_err(|_| VerifierError::RootLineageUnavailable)?
+            .active_state(&floor)?;
+        if status_provider.pinned_signing_key(&active.issuer) != Some(active.root.ed25519) {
+            return Err(VerifierError::RootStatusPin);
+        }
+        let mut verifier = Self::new(
+            vec![TrustedRoot {
+                site: active.issuer,
+                root_pubkeys: active.root,
+            }],
+            status_provider,
+            sth_cache,
+            active.log,
+        );
+        verifier.root_lineage = Some(SiteRootGuard { lineage, floor });
+        Ok(verifier)
+    }
+
+    pub(crate) fn check_active_root(&self, now_ms: u64) -> Result<(), VerifierError> {
+        #[cfg(feature = "durable-status")]
+        if let Some(root) = &self.root_lineage {
+            return root.check(now_ms);
+        }
+        #[cfg(not(feature = "durable-status"))]
+        let _ = now_ms;
+        Ok(())
+    }
+
+    fn admitted_validity(
+        &self,
+        time: DecisionTime,
+        deadline: u64,
+    ) -> Result<VerifierValidity, VerifierError> {
+        let validity = VerifierValidity {
+            time: DecisionValidity::new(time, deadline)?,
+            #[cfg(feature = "durable-status")]
+            root: self.root_lineage.clone(),
+        };
+        #[cfg(feature = "durable-status")]
+        if validity.root.is_some() {
+            validity.check()?;
+        }
+        Ok(validity)
     }
 
     /// Run synchronous crypto/status persistence away from production async
@@ -418,6 +540,7 @@ impl Verifier {
         time: DecisionTime,
     ) -> Result<AuthenticatedMembership, VerifierError> {
         let now_ms = time.now_ms()?;
+        self.check_active_root(now_ms)?;
         evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
         // typed value, then extract the claim. The re-encode-decode
@@ -700,7 +823,7 @@ impl Verifier {
             effective_capabilities: effective_caps,
             authority_valid_until,
             authenticated_at: time.check_until(authority_valid_until)?,
-            validity: DecisionValidity::new(time, authority_valid_until)?,
+            validity: self.admitted_validity(time, authority_valid_until)?,
             context: self.policy_context.clone(),
             known_status,
         })
@@ -821,7 +944,7 @@ impl Verifier {
         )?;
         member.check_time()?;
         Ok(VerifiedRac {
-            validity: DecisionValidity::new(time, valid_until)?,
+            validity: self.admitted_validity(time, valid_until)?,
             claim: rac,
         })
     }

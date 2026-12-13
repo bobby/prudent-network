@@ -75,6 +75,7 @@ impl Verifier {
         signed_round_open: &Ed25519Envelope,
         now_ms: u64,
     ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.check_active_root(now_ms)?;
         // Step 1: pin the trusted root for the claimed issuing Site.
         let root = self
             .trusted_roots()
@@ -129,6 +130,7 @@ impl Verifier {
         verify_officer_quorum(auth, &officer_set, now_ms)
             .map_err(VerifierError::DisasterQuorumFailed)?;
 
+        self.check_active_root(now_ms)?;
         Ok(VerifiedDisasterClaim {
             subject_pubkey_thumbprint: auth.target.subject_pubkey_thumbprint,
             effective_capabilities: auth.target.capabilities.clone(),

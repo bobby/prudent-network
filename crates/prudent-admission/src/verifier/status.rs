@@ -492,6 +492,11 @@ impl<R: RawStatusBucketProvider> SignedStatusProvider<R> {
     pub fn new(inner: R, history: StatusHistory) -> Self {
         Self { inner, history }
     }
+    #[cfg(feature = "durable-status")]
+    pub(super) fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
+        self.history.pinned_signing_key(issuer)
+    }
+
     pub fn pinned_issuer_count(&self) -> usize {
         self.history.pinned_issuer_count()
     }
