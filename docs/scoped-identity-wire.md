@@ -99,8 +99,27 @@ prior event, epoch and recovery policy. It accepts within the cutover window
 and caps the verified result by the authenticated checkpoint deadline. The
 [verifier tests](../crates/prudent-admission/tests/site_root_transition.rs)
 check both modes, wrong scope and role, duplicate recovery proof indices, and
-an unauthenticated checkpoint. Persistent conflict and rollback handling,
-transactional cutover and consumer enforcement remain implementation work.
+an unauthenticated checkpoint.
+
+The [durable lineage store](../crates/prudent-admission/src/verifier/root_lineage.rs)
+records a verified replacement under a SQLite write transaction. It compares
+the verified predecessor with the exact retained event, full root keys and
+log pin. The stored clock floor advances with the transaction. Competing
+verified successors to the same predecessor quarantine the lineage and
+preserve the previously accepted event for audit.
+
+Initialize from locally authenticated genesis configuration. Store the
+current epoch, event ID, clock floor and any conflict marker independently
+of the lineage database before activating the replacement. Opening a
+database and loading active authority both require the exact independently
+retained floor. A missing or mismatching floor requires operator recovery
+with the lineage disabled. A restored database at an earlier epoch cannot
+reactivate its keys. The operator restores databases while all writers are
+stopped.
+
+Loading serialized approval bundles, integrating cutover into member and
+federation verification and consumer enforcement, and authorized recovery
+from quarantine remain implementation work.
 
 ## Signed scope inventory
 

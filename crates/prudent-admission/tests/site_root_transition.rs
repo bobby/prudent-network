@@ -281,3 +281,134 @@ fn shared_ed25519_or_ml_dsa_key_cannot_count_as_independent_recovery() {
         Err(SiteRootTransitionError::RecoveryPolicy)
     ));
 }
+
+#[cfg(all(feature = "durable-status", unix))]
+mod durable {
+    use super::*;
+    use prudent_admission::verifier::root_lineage::{
+        SiteRootLineage, SiteRootLineageCommit, SiteRootLineageError, SiteRootLineageFloor,
+    };
+
+    fn genesis_floor(state: &SiteRootTransitionState) -> SiteRootLineageFloor {
+        SiteRootLineageFloor {
+            epoch: state.epoch,
+            event_id: state.event_id,
+            time_floor_ms: 0,
+            conflicting_event: None,
+        }
+    }
+
+    #[test]
+    fn accepted_root_survives_reopen_and_rejects_a_stale_restore() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("authority.sqlite");
+        let backup = directory.path().join("old-backup.sqlite");
+        let fixture = fixture(SiteRootTransitionKind::Scheduled);
+        let baseline = genesis_floor(&fixture.state);
+        SiteRootLineage::initialize(&path, &fixture.state).unwrap();
+        assert!(SiteRootLineage::initialize(&path, &fixture.state).is_err());
+        std::fs::copy(&path, &backup).unwrap();
+        let verified = fixture.verify().unwrap();
+
+        let mut store =
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &baseline).unwrap();
+        assert_eq!(
+            store.commit(&verified).unwrap(),
+            SiteRootLineageCommit::Accepted
+        );
+        assert_eq!(
+            store.commit(&verified).unwrap(),
+            SiteRootLineageCommit::AlreadyAccepted
+        );
+        let floor = store.floor().unwrap();
+        assert_eq!(floor.epoch, 5);
+        assert_eq!(floor.event_id, verified.event_id());
+        assert_eq!(floor.time_floor_ms, CUTOVER);
+        assert!(matches!(
+            store.active_state(&baseline),
+            Err(SiteRootLineageError::Continuity)
+        ));
+        drop(store);
+
+        assert!(matches!(
+            SiteRootLineage::open_existing(&backup, fixture.state.clone(), &floor),
+            Err(SiteRootLineageError::Continuity)
+        ));
+        assert!(matches!(
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &baseline),
+            Err(SiteRootLineageError::Continuity)
+        ));
+        let mut reopened =
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &floor).unwrap();
+        assert_eq!(
+            reopened.active_state(&floor).unwrap().root,
+            verified.claim().successor_keys
+        );
+    }
+
+    #[test]
+    fn different_valid_successors_quarantine_across_independent_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("authority.sqlite");
+        let scheduled = fixture(SiteRootTransitionKind::Scheduled);
+        let competing = fixture(SiteRootTransitionKind::Recovery);
+        let baseline = genesis_floor(&scheduled.state);
+        SiteRootLineage::initialize(&path, &scheduled.state).unwrap();
+        let mut first =
+            SiteRootLineage::open_existing(&path, scheduled.state.clone(), &baseline).unwrap();
+        let mut second =
+            SiteRootLineage::open_existing(&path, scheduled.state.clone(), &baseline).unwrap();
+
+        scheduled.clock.set(CUTOVER + 5);
+        let accepted = scheduled.verify().unwrap();
+        assert_eq!(
+            first.commit(&accepted).unwrap(),
+            SiteRootLineageCommit::Accepted
+        );
+        let accepted_floor = first.floor().unwrap();
+        let prior = second
+            .transition_predecessor(baseline.epoch, baseline.event_id)
+            .unwrap();
+        let different = verify_site_root_transition(
+            &prior,
+            &competing.proofs,
+            &competing.cache,
+            competing.clock.decision(),
+        )
+        .unwrap();
+        assert_ne!(different.event_id(), accepted.event_id());
+        assert!(matches!(
+            second.commit(&different),
+            Err(SiteRootLineageError::ClockRollback)
+        ));
+        competing.clock.set(CUTOVER + 5);
+        assert_eq!(
+            second.commit(&different).unwrap(),
+            SiteRootLineageCommit::Quarantined
+        );
+        assert!(matches!(
+            first.active_state(&accepted_floor),
+            Err(SiteRootLineageError::Quarantined)
+        ));
+        let quarantined = second.floor().unwrap();
+        assert_eq!(quarantined.event_id, accepted_floor.event_id);
+        assert_eq!(quarantined.conflicting_event, Some(different.event_id()));
+        drop(second);
+        drop(first);
+
+        assert!(matches!(
+            SiteRootLineage::open_existing(&path, scheduled.state.clone(), &accepted_floor),
+            Err(SiteRootLineageError::Continuity)
+        ));
+        let mut reopened =
+            SiteRootLineage::open_existing(&path, scheduled.state, &quarantined).unwrap();
+        assert!(matches!(
+            reopened.active_state(&quarantined),
+            Err(SiteRootLineageError::Quarantined)
+        ));
+        assert!(matches!(
+            reopened.commit(&accepted),
+            Err(SiteRootLineageError::Quarantined)
+        ));
+    }
+}
