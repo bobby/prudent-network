@@ -126,6 +126,19 @@ pub struct MemberView {
 }
 
 impl MemberView {
+    /// Project the accepted capability and time bounds into the adapter view.
+    pub fn from_verified(verified: &crate::verifier::VerifiedClaim) -> Self {
+        Self {
+            vc_id: verified.claim.vc_id,
+            issuer: verified.issuer.clone(),
+            subject_pubkey_thumbprint: verified.claim.subject_pubkey_thumbprint,
+            subject_keys: verified.claim.subject_keys.clone(),
+            capabilities: verified.effective_capabilities.clone(),
+            valid_until: verified.valid_until(),
+            status_list_ref: verified.claim.status_list_ref.clone(),
+        }
+    }
+
     /// True iff the member's capability set contains the supplied
     /// scope. Convenience wrapper; agents typically project on a
     /// fixed per-agent scope (e.g., `mesh.peer` for Yggdrasil).

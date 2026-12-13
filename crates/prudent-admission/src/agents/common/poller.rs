@@ -206,15 +206,7 @@ impl RevocationPoller {
     /// authorize it. Updates can withdraw the membership but cannot extend
     /// the decision's original deadline or grant new scopes.
     pub fn register_verified_member(&self, verified: &VerifiedClaim) -> Result<(), AgentError> {
-        let view = MemberView {
-            vc_id: verified.claim.vc_id,
-            issuer: verified.issuer.clone(),
-            subject_pubkey_thumbprint: verified.claim.subject_pubkey_thumbprint,
-            subject_keys: verified.claim.subject_keys.clone(),
-            capabilities: verified.effective_capabilities.clone(),
-            valid_until: verified.valid_until(),
-            status_list_ref: verified.claim.status_list_ref.clone(),
-        };
+        let view = MemberView::from_verified(verified);
         self.register(RegisteredMember {
             view,
             references: verified.status_references().clone(),

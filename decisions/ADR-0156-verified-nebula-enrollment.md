@@ -1,0 +1,36 @@
+# ADR-0156 — Project a witnessed enrollment through the configured verifier
+
+**Status:** Accepted for implementation
+
+**Related:** #62, #63, #71, ADR-0085, ADR-0141, ADR-0149, L7, L11, L12, L15
+
+The pilot issuer needs an operator entry point for projecting an actual
+verified member into the Nebula inventory signer. Build
+`prudent-meshd` with `nebula-enrollment` to enable
+`project-nebula-enrollment`. Use the Site's configured normal-mode
+admission authority, status history, and authenticated checkpoint history.
+Use the bounded credential presentation format and the same verifier and
+required peer scope as the daemon's admission path.
+
+The operator independently witnesses the device's possession of the
+enrollment key and passes the full device thumbprint. Require the verified
+credential's subject to match all 32 bytes of that thumbprint. Derive the
+X25519 key, scopes and absolute maximum certificate time from the verified
+decision. The command projects membership for the operator to use in the
+separate issuer and inventory workflow. The correspondent verification and
+device possession checks take place in the witnessed enrollment.
+
+Fetch a configured checkpoint refresh endpoint and, for HTTPS status mode,
+require a successful signed refresh of the catalogue before projection. An
+operator using an explicitly configured file source is responsible for
+supplying the current signed status and checkpoint publications. Missing,
+invalid, expired or revoked admission evidence denies projection. An
+unavailable configured refresh must halt issuance. The command never
+automatically enables emergency issuance or widens the signed deadlines.
+
+Publish a mode-0600 manifest at a new path, then use the inventory signer's
+absolute deadline and locally approved certificate cap when issuing. Keep
+the configuration, checkpoints, presentations and manifests in
+operator-controlled storage. Production time-source acceptance, audience
+scoping, physical enrollment and effective withdrawal are separate pilot
+criteria.
