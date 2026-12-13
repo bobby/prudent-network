@@ -272,14 +272,14 @@ impl STHCache for CheckpointHistory {
     }
 }
 
-fn reference(checkpoint: &SignedCheckpoint) -> CheckpointRef {
+pub(super) fn reference(checkpoint: &SignedCheckpoint) -> CheckpointRef {
     CheckpointRef {
         tree_size: checkpoint.tree_size,
         root_hash: checkpoint.root_hash,
     }
 }
 
-fn verify_edge(
+pub(super) fn verify_edge(
     older: &CheckpointRef,
     newer: &CheckpointRef,
     path: &[[u8; 32]],
