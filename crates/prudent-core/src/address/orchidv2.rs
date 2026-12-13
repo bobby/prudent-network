@@ -1,27 +1,10 @@
-//! ORCHIDv2 IPv6 address derivation per **RFC 7343** —
-//! `MESH_ROUTING.md §2.2`.
+//! Historical experimental hash-address derivation.
 //!
-//! ORCHIDv2 (`2001:20::/28`) gives a globally-coordinated prefix +
-//! a 100-bit hash, sized for federation-scale collision resistance.
-//! Selected when a network's threat model treats key collision under
-//! birthday bound (~2⁴⁰ at RFC 4193's 80-bit IID) as inadequate.
-//!
-//! # Construction (RFC 7343 §4)
-//!
-//! 1. `ikm` = canonical four-pubkey concat (same input as the
-//!    [`crate::identity::PubkeyThumbprint`]).
-//! 2. `hash_input` = `Context_ID (16 bytes) ‖ ikm`.
-//! 3. `digest` = `SHA-1(hash_input)`.
-//! 4. Keep the leftmost 100 bits of `digest`.
-//! 5. Prepend the ORCHIDv2 prefix `2001:20::/28` + 4-bit zero pad to
-//!    produce a 128-bit address.
-//!
-//! # SHA-1 choice
-//!
-//! RFC 7343 §4 specifies SHA-1 by reference; the 100-bit truncation
-//! is the operative collision-resistance bound (SHA-1's full output
-//! isn't load-bearing here). A modernised SHA-256 variant would be
-//! a future RFC; we match the RFC as written. See ADR-0039.
+//! The fixture format concatenates the 28-bit prefix with the first 100
+//! bits of SHA-1 over the 16-byte context and the canonical four-public-key
+//! concatenation. RFC 7343 §2 uses an explicit algorithm identifier and
+//! extracts the middle 96 bits of a context-specific hash. The daemon
+//! uses ULA addressing. See `MESH_ROUTING.md §2.2`.
 
 use alloc::vec::Vec;
 use sha1::{Digest as _, Sha1};
@@ -30,18 +13,17 @@ use super::error::AddressError;
 use super::iid::Ipv6Address;
 use crate::identity::{four_pubkey_ikm, KeySetBytes};
 
-/// First 4 bytes of the ORCHIDv2 prefix per RFC 7343 §3 (full
+/// First 4 bytes of the experimental address prefix (full
 /// prefix is `2001:20::/28` — the leftmost 28 bits MUST be
 /// `0x2001:0020` with the trailing 4 bits zero).
 pub const ORCHIDV2_PREFIX_BYTES: [u8; 4] = [0x20, 0x01, 0x00, 0x20];
 /// `2001:20::/28` — the leftmost 28 bits are the prefix.
 pub const ORCHIDV2_PREFIX_BITS: usize = 28;
-/// Bits of SHA-1 output kept in the ORCHIDv2 address.
+/// Bits of SHA-1 output kept in the experimental address.
 pub const ORCHIDV2_HASH_LEN_BITS: usize = 100;
 
-/// IANA Context Identifier per RFC 7343 §3 — 128 bits identifying
-/// the application using ORCHID. For Prudent Mesh we use a
-/// per-federation context (operator-assigned at network setup).
+/// A 128-bit input that distinguishes contexts in the experimental
+/// fixture derivation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct OrchidContextId(pub [u8; 16]);
 
@@ -55,7 +37,7 @@ impl OrchidContextId {
     }
 }
 
-/// Derive a full 128-bit ORCHIDv2 IPv6 address per RFC 7343.
+/// Derive the 128-bit address of the historical experimental fixture format.
 pub fn derive_address_orchidv2(
     context_id: OrchidContextId,
     keyset: &KeySetBytes,
@@ -73,7 +55,7 @@ pub fn derive_address_orchidv2(
 
     // Build the 128-bit address: prefix (28 bits) ‖ digest[..100 bits].
     //
-    // RFC 7343 §4 step 4: keep the leftmost 100 bits of the digest.
+    // Keep the leftmost 100 bits of the digest for the fixture format.
     // Layout in bytes:
     //   - bytes 0..3.5: prefix (`0x2001:0020`); the leftmost 28
     //     bits are `0x2001:0020`, and bits 28..32 are the high 4

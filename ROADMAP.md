@@ -141,7 +141,7 @@ prudent/
     │   ├── src/crypto/{primitives,hybrid}.rs  Ed25519 / ML-DSA / X25519 / ML-KEM
     │   │                                + 5-case hybrid cross-verify — L6, L10
     │   ├── src/identity/                KeySet + PubkeyThumbprint — L15
-    │   ├── src/address/                 RFC 4193 IID + ORCHIDv2 + CGA Sec
+    │   ├── src/address/                 RFC 4193 IID + experimental address helpers
     │   ├── src/credentials/             VC, X-Site TC, RAC, Capability Delta,
     │   │                                Federation Group wire types
     │   ├── src/status_list/             Bitstring Status List 2025 + bucket math
@@ -314,7 +314,7 @@ Goal: deployable mesh routing without admission-layer integration. Per `PROTOCOL
 ### 6.1 Sub-phases
 
 **2A — Address and identity** (modules in `prudent-core`)
-- `prudent_core::address` finalised (RFC 4193 IID, ORCHIDv2 option, CGA Sec ≥ 3 option)
+- `prudent_core::address` implements the RFC 4193 IID and library experiments for stronger collision resistance
 - Cross-binding validation: derive expected IPv6 from `KeySet`, compare with QUIC peer address (L15)
 - **Gate:** address derivation vectors round-trip; explicit cross-protocol binding test (admission VC → mesh address).
 
