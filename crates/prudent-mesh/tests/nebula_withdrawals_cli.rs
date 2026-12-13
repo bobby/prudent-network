@@ -211,6 +211,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             "delivered"
         );
         assert_eq!(separate_group["direct_contact_delivery"], "delivered");
+        let sender = &simplex["group_sender_attribution"];
+        assert_eq!(sender["same_display_name"], true);
+        assert_eq!(sender["separately_verified_contacts"], 2);
+        assert_eq!(
+            sender["identical_messages_attributed_to_distinct_group_members"],
+            2
+        );
         let replacement = &simplex["replacement_after_withdrawal"];
         assert_eq!(replacement["same_display_name_separate_contact"], true);
         assert_eq!(replacement["prior_verification_inherited"], false);

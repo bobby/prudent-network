@@ -291,7 +291,9 @@ def create_private_group(owner, name, members):
     group = f"#{name}"
     created = owner.command(f"/g {group}")
     require(created["type"] == "groupCreated", "SimpleX did not create the private group")
+    group_id = created["groupInfo"]["groupId"]
     member_group_ids = {}
+    joined_members = {}
     for member, contact in members:
         invited = owner.command(f"/a {group} @{contact}")
         require(invited["type"] == "sentGroupInvitation", f"SimpleX did not invite {contact}")
@@ -300,13 +302,16 @@ def create_private_group(owner, name, members):
         require(joined["type"] == "userAcceptedGroupSent", f"{contact} could not join the group")
         ack = member.event("userJoinedGroup")
         member_group_ids[contact] = ack["groupInfo"]["groupId"]
-        owner.event("joinedGroupMember")
-    return group, member_group_ids
+        joined_event = owner.event(
+            "joinedGroupMember", lambda event: event["groupInfo"]["groupId"] == group_id,
+        )
+        joined_members[contact] = joined_event["member"]
+    return group, member_group_ids, joined_members
 
 
 def verify_group_separation(alice, bob, carol):
-    control, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
-    private, private_ids = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
+    control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
+    private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
     outbound = "synthetic-private-group-only-outbound"
     reply = "synthetic-private-group-only-reply"
     alice.command(f"{private} {outbound}")
@@ -333,8 +338,60 @@ def verify_group_separation(alice, bob, carol):
     }
 
 
+
+def verify_group_sender_attribution(owner, first, second):
+    original = owner.command("/code Bob")["contact"]
+    newcomer, _ = invite_contact(owner, second)
+    alias = newcomer["localDisplayName"]
+    require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
+            and newcomer["contactId"] != original["contactId"] and alias != "Bob",
+            "the same-named profile did not receive a distinct contact identity")
+    reject_other_contact_code(owner, alias, "Bob")
+    verify_contact(owner, second, "Alice", alias)
+
+    _, group_ids, joined = create_private_group(
+        owner, "SenderAttributionGroup", ((first, "Bob"), (second, alias)),
+    )
+    expected = {}
+    for contact, joined_member in ((original, joined["Bob"]), (newcomer, joined[alias])):
+        require(joined_member["memberContactId"] == contact["contactId"],
+                "group membership does not link to the verified direct contact")
+        expected[joined_member["groupMemberId"]] = (
+            joined_member["groupId"], joined_member["memberId"],
+            joined_member["memberContactId"], joined_member["localDisplayName"],
+        )
+    require(len(expected) == 2 and joined["Bob"]["localDisplayName"] != joined[alias]["localDisplayName"],
+            "same-named senders did not receive distinct group identities")
+
+    # Identical text makes the receiving event's sender identity the only
+    # way to distinguish the two messages. Arrival order is irrelevant.
+    marker = "synthetic-identical-content-from-two-group-senders"
+    for client, name in ((first, "Bob"), (second, alias)):
+        client.command(f"/_send #{group_ids[name]} text {marker}")
+    items = []
+    while len(items) < len(expected):
+        event = owner.event("newChatItems", lambda update: has_message(update, marker))
+        items.extend(item for item in event["chatItems"] if item["chatItem"]["meta"]["itemText"] == marker)
+    require(len(items) == len(expected), "unexpected number of attributed group messages")
+    seen = set()
+    for item in items:
+        direction = item["chatItem"]["chatDir"]
+        require(direction["type"] == "groupRcv", "the item did not arrive as a group message")
+        member = direction["groupMember"]
+        group_id = item["chatInfo"]["groupInfo"]["groupId"]
+        member_id = member["groupMemberId"]
+        identity = (group_id, member["memberId"], member["memberContactId"], member["localDisplayName"])
+        require(identity == expected.get(member_id) and member_id not in seen,
+                "a group message was attributed to the wrong verified contact")
+        seen.add(member_id)
+    return {
+        "same_display_name": True,
+        "separately_verified_contacts": len(expected),
+        "identical_messages_attributed_to_distinct_group_members": len(seen),
+    }
+
 def verify_group_removal(alice, bob, carol, *, name="PilotGroup", member_outage=None):
-    group, member_group_ids = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
+    group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
 
     all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")

@@ -462,8 +462,18 @@ table inet prudent_lab {{
     group_during_outage = simplex_lab.verify_group_removal(
         alice, bob, carol, name="PartitionGroup", member_outage=routed_link_outage(router),
     )
+    profile = application / "same-name-group-sender"
+    profile.mkdir(mode=0o700)
+    with ExitStack() as namesake_stack:
+        namesake = simplex_lab.open_chat(
+            namesake_stack, nodes[4], profile, chat, "Bob", smp, xftp,
+            api_port=simplex_lab.CHAT_API_PORT + 1,
+        )
+        namesake.ready()
+        sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
     return SimplexTrial(alice, bob, carol, smp, xftp, {
         "separate_group": separate_group,
+        "group_sender_attribution": sender_attribution,
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,

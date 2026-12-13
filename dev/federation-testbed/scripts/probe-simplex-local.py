@@ -13,9 +13,9 @@ from lab_network import namespace, network_node, run
 from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
-    check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
+    CHAT_API_PORT, check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
     reject_other_contact_code, verify_contact, verify_group_removal, verify_group_separation,
-    verify_transfer,
+    verify_group_sender_attribution, verify_transfer,
 )
 
 
@@ -49,6 +49,7 @@ def conduct(directory, assets, group_check, restart_check):
 
         group = None
         separate_group = None
+        sender_attribution = None
         if group_check:
             connect_contacts(alice, carol, "Alice", "Carol")
             reject_other_contact_code(alice, "Bob", "Carol")
@@ -56,6 +57,13 @@ def conduct(directory, assets, group_check, restart_check):
             separate_group = verify_group_separation(alice, bob, carol)
             group = verify_group_removal(alice, bob, carol)
             group["other_contact_code"] = "rejected_before_group_trial"
+            profile = directory / "same-name-group-sender"
+            profile.mkdir(mode=0o700)
+            with ExitStack() as namesake_stack:
+                namesake = open_chat(namesake_stack, carol_node, profile, chat, "Bob", smp, xftp,
+                                     api_port=CHAT_API_PORT + 1)
+                namesake.ready()
+                sender_attribution = verify_group_sender_attribution(alice, bob, namesake)
         check_disconnected(nodes)
         report = {
             "client": run(chat, "--version").splitlines()[0],
@@ -71,6 +79,7 @@ def conduct(directory, assets, group_check, restart_check):
         if group is not None:
             report["group"] = group
             report["separate_group"] = separate_group
+            report["group_sender_attribution"] = sender_attribution
         if restart_check:
             prior_code = alice.command("/code Bob")["connectionCode"]
             bob_stack.close()
