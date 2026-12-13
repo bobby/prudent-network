@@ -82,6 +82,10 @@ func VerifyCapabilityDelta(wire []byte, issuer string, edPublic, mlPublic []byte
 	if err != nil {
 		return nil, err
 	}
+	return verifyDeltaEnvelope(env, issuer, edPublic, mlPublic, memberID, now)
+}
+
+func verifyDeltaEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, memberID [16]byte, now uint64) (*CapabilityDeltaClaim, error) {
 	claim, err := DecodeCapabilityDeltaClaim(env.Payload)
 	if err != nil {
 		return nil, err

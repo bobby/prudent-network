@@ -13,14 +13,9 @@ var (
 	ErrTransitivity           = errors.New("no authenticated Federation Group covers the delegation path")
 )
 
-// FederatedEvidence holds a logged member or Federation Group, the latest
-// authenticated status from retained history, and the authenticated log
-// reference containing its receipt.
-type FederatedEvidence struct {
-	Wire       []byte
-	Status     StatusObservation
-	Checkpoint transparency.CheckpointReceipt
-}
+// FederatedEvidence holds a logged member, Capability Delta, or Federation
+// Group and its authenticated status and log references.
+type FederatedEvidence = LoggedDelegation
 
 // FederatedMemberPolicy is independently pinned. The delegation path starts
 // at Anchor, and each Federation Group administrator must be in Roots.
@@ -31,8 +26,7 @@ type FederatedMemberPolicy struct {
 }
 
 // FederatedMember describes the verified claim and its effective scopes at
-// the supplied decision time. Proof of possession and any capability deltas
-// require separate checks.
+// the supplied decision time. Application proof of possession is separate.
 type FederatedMember struct {
 	Claim        *MemberClaim
 	Capabilities []string
@@ -40,23 +34,27 @@ type FederatedMember struct {
 
 // Verify checks a delegated member, its authority path, and all presented
 // Group evidence. A single Group administered by the anchor must cover every
-// Site in a multi-hop path. All applicable Groups restrict the final scope.
+// Site in a multi-hop path. Deltas are applied before both scope ceilings.
 func (p FederatedMemberPolicy) Verify(member FederatedEvidence, chain []LoggedDelegation,
-	groups []FederatedEvidence, nowMS uint64) (FederatedMember, error) {
-	if len(chain) == 0 || len(chain) > maxPresentationLinks || len(groups) > maxCarrierGroups {
+	deltas, groups []FederatedEvidence, nowMS uint64) (FederatedMember, error) {
+	if len(chain) == 0 || len(chain) > maxPresentationLinks ||
+		len(deltas) > maxPresentedDeltas || len(groups) > maxCarrierGroups ||
+		len(member.Wire) > maxCarrierCredential {
 		return FederatedMember{}, errCarrierBounds
 	}
-	links := make([][]byte, len(chain))
-	for i, link := range chain {
-		links[i] = link.Wire
+	total := len(member.Wire)
+	for _, collection := range [][]FederatedEvidence{chain, deltas, groups} {
+		for _, evidence := range collection {
+			if len(evidence.Wire) > maxCarrierCredential {
+				return FederatedMember{}, errCarrierBounds
+			}
+			total += len(evidence.Wire)
+		}
 	}
-	groupWires := make([][]byte, len(groups))
-	for i, group := range groups {
-		groupWires[i] = group.Wire
+	if total > maxCarrierBytes {
+		return FederatedMember{}, errCarrierBounds
 	}
-	if err := checkCarrierEvidence(member.Wire, links, groupWires, maxPresentationLinks); err != nil {
-		return FederatedMember{}, err
-	}
+
 	root, ok := p.Roots[p.Anchor]
 	if !ok {
 		return FederatedMember{}, ErrIssuer
@@ -68,6 +66,13 @@ func (p FederatedMemberPolicy) Verify(member FederatedEvidence, chain []LoggedDe
 	if !p.acceptsCheckpoint(member.Checkpoint, nowMS) {
 		return FederatedMember{}, ErrLoggedReceipt
 	}
+	deltaRefs := make([]referencedDelta, len(deltas))
+	for i, delta := range deltas {
+		if !p.acceptsCheckpoint(delta.Checkpoint, nowMS) {
+			return FederatedMember{}, fmt.Errorf("capability delta %d: %w", i, ErrLoggedReceipt)
+		}
+		deltaRefs[i] = referencedDelta{delta, delta.Checkpoint.Reference()}
+	}
 	refs := make([]transparency.CheckpointReference, len(groups))
 	for i, group := range groups {
 		if !p.acceptsCheckpoint(group.Checkpoint, nowMS) {
@@ -75,7 +80,7 @@ func (p FederatedMemberPolicy) Verify(member FederatedEvidence, chain []LoggedDe
 		}
 		refs[i] = group.Checkpoint.Reference()
 	}
-	return p.verifyEvidence(member, member.Checkpoint.Reference(), path, groups, refs, nowMS)
+	return p.verifyEvidence(member, member.Checkpoint.Reference(), path, deltaRefs, groups, refs, nowMS)
 }
 
 func (p FederatedMemberPolicy) acceptsCheckpoint(checkpoint transparency.CheckpointReceipt, nowMS uint64) bool {
@@ -83,7 +88,7 @@ func (p FederatedMemberPolicy) acceptsCheckpoint(checkpoint transparency.Checkpo
 }
 
 func (p FederatedMemberPolicy) verifyEvidence(member FederatedEvidence, ref transparency.CheckpointReference,
-	path VerifiedDelegation, groups []FederatedEvidence, groupRefs []transparency.CheckpointReference,
+	path VerifiedDelegation, deltas []referencedDelta, groups []FederatedEvidence, groupRefs []transparency.CheckpointReference,
 	nowMS uint64) (FederatedMember, error) {
 	issuer := path.Sites[len(path.Sites)-1]
 	if _, directlyTrusted := p.Roots[issuer]; directlyTrusted {
@@ -97,7 +102,12 @@ func (p FederatedMemberPolicy) verifyEvidence(member FederatedEvidence, ref tran
 		return FederatedMember{}, err
 	}
 
-	allowed := restrictScope(slices.Clone(claim.Capabilities), path.Capabilities)
+	allowed := restrictScope(slices.Clone(path.Capabilities), claim.Capabilities)
+	allowed, err = p.applyDeltas(allowed, deltas, claim, path.TailKeys, nowMS)
+	if err != nil {
+		return FederatedMember{}, err
+	}
+	allowed = restrictScope(allowed, path.Capabilities)
 	transitive := len(path.Sites) <= 2
 	for i, evidence := range groups {
 		group, err := p.verifyGroup(evidence, groupRefs[i], nowMS)

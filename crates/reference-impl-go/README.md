@@ -164,10 +164,11 @@ Federation Group authorization and the final member decision are additional
 checks, especially for multi-hop admission.
 
 The federated member witness composes logged delegations with the tail Site's
-current member credential and all presented Federation Groups. A single
-Group issued by the anchor must list the entire multi-hop path. Applicable
-Groups intersect the effective scope. The locked Rust carrier and isolated
-C2SP test cover these checks, including denial for missing, revoked, partial
-and mismatched Group evidence. A complete application decision also needs
-device proof of possession. Capability Delta verification and composition
-remain separate.
+current member credential, authenticated Capability Deltas, and all presented
+Federation Groups. A single Group issued by the anchor must list the entire
+multi-hop path. Deltas apply in order of their signed validity start, with
+equal times preserving input order. The chain and applicable Group ceilings
+apply after the updates. Tests reject foreign, revoked or unlogged Deltas,
+among other cases, and exercise the composed verifier with a signed C2SP
+checkpoint. A complete application decision also needs device proof of
+possession.
