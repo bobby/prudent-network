@@ -71,10 +71,11 @@ print(Path(__file__).with_name("verified.json").read_text())
                     observed = {
                         "receiver": row["id"], "credential": credential["id"], "case": case,
                         "path": "ipv4-tcp", "outcome": "observed",
-                        "evidence": "ev-0608", "baseline_allowed": True, "control_delivered": True,
+                        "evidence": "ev-0608", "baseline_allowed": True,
+                        "control_delivered_ms": 1500 if case in LIVE else 1000,
                         "apply_ms": 700, "fresh_denial_ms": 800, "sustained_ms": 8000, "applied_generation": 3,
                         "credential_valid_for_ms": 16000,
-                        "watch_started_ms": 1600 if case in LIVE else 900,
+                        "watch_started_ms": 1500 if case in LIVE else 900,
                     }
                     if case in LIVE:
                         observed["established_denial_ms"] = 1500
@@ -143,7 +144,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertTrue(report["withdrawal_checks_pass"])
         self.assertEqual(report["cases"]["ordinary"]["pass"], 4)
         self.assertEqual(report["cases"]["ordinary"]["max_denial_ms"], 1500)
-        self.assertEqual(report["cases"]["restart"]["max_denial_ms"], 800)
+        self.assertEqual(report["cases"]["restart"]["max_denial_ms"], 1000)
         self.assertEqual(report["cases"]["ordinary"]["max_apply_ms"], 700)
         self.assertEqual(report["publication"], {
             "missing_fingerprints": 0, "withdrawn_subjects_without_records": 0,
@@ -180,12 +181,12 @@ print(Path(__file__).with_name("verified.json").read_text())
 
         udp = next(row for row in self.observations
                    if row["path"] == "ipv6-udp" and row["case"] == "ordinary")
-        udp["control_delivered"] = False
+        udp["control_delivered_ms"] = None
         process, report = self.invoke()
         self.assertEqual(process.returncode, 1, process.stderr)
         self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv6-udp"], {"expected": 2, "pass": 1})
         self.assertEqual(report["cases"]["ordinary"]["paths"]["ipv4-tcp"], {"expected": 4, "pass": 4})
-        udp["control_delivered"] = True
+        udp["control_delivered_ms"] = 1500
 
         # A fresh denial on TCP can't substitute for the established-flow result.
         tcp = next(row for row in self.observations
@@ -253,7 +254,7 @@ print(Path(__file__).with_name("verified.json").read_text())
             row for row in self.observations
             if not (row["case"] == "older-restore" and row["credential"] == "cred-02")
         ]
-        self.observations[0]["control_delivered"] = False
+        self.observations[0]["control_delivered_ms"] = None
         process, report = self.invoke()
         self.assertEqual(process.returncode, 1)
         self.assertFalse(report["withdrawal_checks_pass"])
@@ -261,11 +262,11 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["cases"]["ordinary"]["control-failed"], 1)
         self.assertIsNone(report["cases"]["ordinary"]["max_apply_ms"])
 
-    def test_wrong_generation_short_watch_late_and_no_baseline_are_failures(self):
+    def test_wrong_generation_short_watch_early_and_no_baseline_are_failures(self):
         failures = {
             "ordinary": ("applied_generation", 2, "wrong-generation"),
             "delayed-apply": ("sustained_ms", 7999, "short-watch"),
-            "failed-apply": ("established_denial_ms", 1501, "late"),
+            "failed-apply": ("established_denial_ms", 1501, "early-watch"),
             "restart": ("baseline_allowed", False, "baseline-failed"),
         }
         for row in self.observations[:4]:
@@ -279,7 +280,7 @@ print(Path(__file__).with_name("verified.json").read_text())
     def test_credential_must_outlast_the_measured_watch(self):
         ordinary = self.observations[0]
         restart = next(row for row in self.observations if row["case"] == "restart")
-        ordinary["credential_valid_for_ms"] = 9501
+        ordinary["credential_valid_for_ms"] = 9500
         restart["credential_valid_for_ms"] = 8900
 
         process, report = self.invoke()
@@ -288,7 +289,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(report["cases"]["ordinary"]["credential-expiry"], 1)
         self.assertEqual(report["cases"]["restart"]["credential-expiry"], 1)
 
-        ordinary["credential_valid_for_ms"] = 9601
+        ordinary["credential_valid_for_ms"] = 9501
         restart["credential_valid_for_ms"] = 8901
         process, report = self.invoke()
         self.assertEqual(process.returncode, 0, process.stderr)
@@ -333,11 +334,38 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.plan["credentials"][1]["fingerprint"] = self.fingerprints[0]
         self.assertEqual(self.invoke()[0].returncode, 2)
 
-    def test_later_acknowledgement_does_not_cover_the_observation_window(self):
-        self.observations[0]["apply_ms"] = 9601
+    def test_acknowledgement_near_the_end_cannot_qualify_the_full_watch(self):
+        self.observations[0]["apply_ms"] = 9499
         process, report = self.invoke()
         self.assertEqual(process.returncode, 1, process.stderr)
-        self.assertEqual(report["cases"]["ordinary"]["apply-after-watch"], 1)
+        self.assertEqual(report["cases"]["ordinary"]["watch-before-apply"], 1)
+        self.assertFalse(report["withdrawal_checks_pass"])
+
+        self.observations[0]["apply_ms"] = 1500
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertTrue(report["withdrawal_checks_pass"])
+
+    def test_watch_started_after_deadline_cannot_qualify_earlier_denial(self):
+        self.observations[0]["watch_started_ms"] = 1501
+        self.observations[0]["control_delivered_ms"] = 1501
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["late"], 1)
+
+    def test_control_must_deliver_during_the_watch_on_the_tested_path(self):
+        for control in (1499, 9501):
+            with self.subTest(control=control):
+                self.observations[0]["control_delivered_ms"] = control
+                process, report = self.invoke()
+                self.assertEqual(process.returncode, 1, process.stderr)
+                self.assertEqual(report["cases"]["ordinary"]["control-outside-watch"], 1)
+
+    def test_control_after_the_deadline_cannot_qualify_earlier_denial(self):
+        self.observations[0]["control_delivered_ms"] = 1501
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["cases"]["ordinary"]["late"], 1)
 
     @unittest.skipUnless(os.environ.get("PRUDENT_FIELD_TEST_MESHD"), "requires the production signer")
     def test_production_snapshot(self):
