@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -65,6 +66,12 @@ func TestEnrollmentHTTP(t *testing.T) {
 	form.Set("tx_code", pin)
 
 	f.clock.Store(enrollmentNow + 100)
+	clearStatus := *f.status
+	*f.status = func(string, StatusReference, uint64) (StatusObservation, error) {
+		return StatusObservation{}, errors.New("synthetic private publisher diagnostic")
+	}
+	request("/token", formType, form.Encode(), nil, 503, "temporarily_unavailable")
+	*f.status = clearStatus
 	tokenJSON := request("/token", formType, form.Encode(), nil, 200, "")
 	assertEnrollmentFixture(t, "token.json", tokenJSON)
 	request("/token", formType, form.Encode(), nil, 400, "invalid_grant")
@@ -114,6 +121,15 @@ func TestEnrollmentHTTP(t *testing.T) {
 	}
 	assertEnrollmentFixture(t, "logged-member.cbor", wire)
 	request("/credential", "application/json", valid, auth, 401, "invalid_token")
+
+	form.Set("pre-authorized_code", f.offer(t, 0x43, &pin))
+	next := request("/token", formType, form.Encode(), nil, 200, "")
+	if err := json.Unmarshal(next, &token); err != nil {
+		t.Fatal(err)
+	}
+	*f.status = f.fixtureStatus(t, 2, enrollmentNow+1000, 0x04, false)
+	request("/credential", "application/json", credential(token.Nonce),
+		[]string{"Bearer " + token.AccessToken}, 400, "invalid_grant")
 }
 
 func TestRustWalletUsesGoEnrollmentHTTPS(t *testing.T) {

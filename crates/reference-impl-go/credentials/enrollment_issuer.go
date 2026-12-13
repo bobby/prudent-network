@@ -35,6 +35,9 @@ var (
 	ErrEnrollmentCapacity  = errors.New("enrollment store capacity exceeded")
 	errEnrollmentProof     = errors.New("enrollment proof verification failed")
 	ErrEnrollmentClock     = errors.New("enrollment issuer clock moved backward")
+	ErrEnrollmentStatus    = errors.New("current enrollment status is unavailable")
+	ErrEnrollmentRevoked   = errors.New("the selected enrollment status slot is revoked")
+	ErrEnrollmentFrozen    = errors.New("the selected enrollment status bucket is frozen")
 )
 
 // EnrollmentApproval is a Site's witnessed approval for one device.
@@ -78,6 +81,12 @@ type EnrollmentInclusion struct {
 // authenticate the checkpoint independently of the inclusion response.
 type EnrollmentLog func(logID [32]byte, digest [64]byte, anchor transparency.Anchor, nowSeconds uint64) (EnrollmentInclusion, error)
 
+// EnrollmentStatus supplies the latest authenticated observation for a Site
+// and exact reference. The caller owns monotonic retention of observations,
+// using StatusHistory for a durable source. Calls are serialized by the issuer.
+// The source must not call back into the issuer.
+type EnrollmentStatus func(site string, ref StatusReference, nowMS uint64) (StatusObservation, error)
+
 type enrollmentOffer struct {
 	approval EnrollmentApproval
 	expires  uint64
@@ -107,6 +116,7 @@ type EnrollmentIssuer struct {
 	logID     [32]byte
 	clock     func() (uint64, error)
 	submit    EnrollmentLog
+	status    EnrollmentStatus
 	capacity  int
 	timeFloor uint64
 	mu        sync.Mutex
@@ -115,14 +125,14 @@ type EnrollmentIssuer struct {
 }
 
 func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
-	clock func() (uint64, error), submit EnrollmentLog) (*EnrollmentIssuer, error) {
+	clock func() (uint64, error), status EnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
 	if capacity < 1 || capacity > maxEnrollmentState {
 		return nil, ErrEnrollmentCapacity
 	}
-	if !validDID(site) || clock == nil || submit == nil {
+	if !validDID(site) || clock == nil || status == nil || submit == nil {
 		return nil, ErrClaim
 	}
-	return &EnrollmentIssuer{site: site, keys: keys, logID: logID, capacity: capacity, clock: clock, submit: submit,
+	return &EnrollmentIssuer{site: site, keys: keys, logID: logID, capacity: capacity, clock: clock, submit: submit, status: status,
 		offers: make(map[[32]byte]enrollmentOffer), tokens: make(map[[32]byte]*enrollmentReservation)}, nil
 }
 
@@ -136,6 +146,32 @@ func (s *EnrollmentIssuer) nowLocked() (uint64, error) {
 	}
 	s.timeFloor = now
 	return now, nil
+}
+
+// statusLocked returns the sampled decision time and signed expiry.
+func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now uint64, allocating bool) (uint64, uint64, error) {
+	observation, err := s.status(s.site, ref, now)
+	if err != nil {
+		return 0, 0, errors.Join(ErrEnrollmentStatus, err)
+	}
+	now, err = s.nowLocked()
+	if err != nil {
+		return 0, 0, err
+	}
+	if observation.key != s.keys.Ed25519 {
+		return 0, 0, ErrEnrollmentStatus
+	}
+	revoked, err := observation.Revoked(s.site, ref, now)
+	if err != nil {
+		return 0, 0, errors.Join(ErrEnrollmentStatus, err)
+	}
+	if allocating && observation.claim.Frozen {
+		return 0, 0, ErrEnrollmentFrozen
+	}
+	if revoked {
+		return 0, 0, ErrEnrollmentRevoked
+	}
+	return now, observation.claim.ValidUntilMS, nil
 }
 
 func enrollmentExpiry(now, ttl, approvedUntil uint64) (uint64, error) {
@@ -165,10 +201,6 @@ func (s *EnrollmentIssuer) Offer(code [32]byte, approval EnrollmentApproval, pin
 	if err != nil {
 		return "", err
 	}
-	offer.expires, err = enrollmentExpiry(now, enrollmentOfferTTL, approval.ValidUntil)
-	if err != nil {
-		return "", err
-	}
 	for key, entry := range s.offers {
 		if now >= entry.expires {
 			delete(s.offers, key)
@@ -179,6 +211,14 @@ func (s *EnrollmentIssuer) Offer(code [32]byte, approval EnrollmentApproval, pin
 	}
 	if len(s.offers) == s.capacity {
 		return "", ErrEnrollmentCapacity
+	}
+	now, _, err = s.statusLocked(approval.Status, now, true)
+	if err != nil {
+		return "", err
+	}
+	offer.expires, err = enrollmentExpiry(now, enrollmentOfferTTL, approval.ValidUntil)
+	if err != nil {
+		return "", err
 	}
 	s.offers[key] = offer
 	return wire, nil
@@ -223,7 +263,7 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 	if len(s.tokens) == s.capacity {
 		return EnrollmentToken{}, ErrEnrollmentCapacity
 	}
-	now, err = s.nowLocked()
+	now, _, err = s.statusLocked(offer.approval.Status, now, false)
 	if err != nil {
 		return EnrollmentToken{}, err
 	}
@@ -242,10 +282,26 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 		Nonce: challenge, NonceExpiresIn: remaining}, nil
 }
 
-func (s *EnrollmentIssuer) currentEnrollment(key [32]byte, expected *enrollmentReservation) (uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.checkEnrollmentLocked(key, expected)
+func (s *EnrollmentIssuer) authorizeEnrollmentLocked(key [32]byte, reservation *enrollmentReservation,
+	ceiling uint64) (uint64, error) {
+	now, err := s.checkEnrollmentLocked(key, reservation)
+	if err != nil {
+		return 0, err
+	}
+	if now >= ceiling {
+		return 0, ErrEnrollmentStatus
+	}
+	now, deadline, err := s.statusLocked(reservation.offer.approval.Status, now, false)
+	if err != nil {
+		return 0, err
+	}
+	if now >= reservation.expires {
+		return 0, ErrEnrollmentToken
+	}
+	if now >= ceiling {
+		return 0, ErrEnrollmentStatus
+	}
+	return min(ceiling, deadline), nil
 }
 
 func (s *EnrollmentIssuer) checkEnrollmentLocked(key [32]byte, expected *enrollmentReservation) (uint64, error) {
@@ -282,7 +338,10 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 	}
 	reservation.mu.Lock()
 	defer reservation.mu.Unlock()
-	if _, err := s.currentEnrollment(key, reservation); err != nil {
+	s.mu.Lock()
+	statusDeadline, err := s.authorizeEnrollmentLocked(key, reservation, math.MaxUint64)
+	s.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	if reservation.pending == nil {
@@ -291,9 +350,14 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 			return nil, err
 		}
 	}
-	now, err := s.currentEnrollment(key, reservation)
+	s.mu.Lock()
+	now, err := s.checkEnrollmentLocked(key, reservation)
+	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if now >= statusDeadline {
+		return nil, ErrEnrollmentStatus
 	}
 	wire, err := reservation.pending.submit(s.submit, now/1000)
 	if err != nil {
@@ -301,7 +365,7 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.checkEnrollmentLocked(key, reservation); err != nil {
+	if _, err := s.authorizeEnrollmentLocked(key, reservation, statusDeadline); err != nil {
 		return nil, err
 	}
 	delete(s.tokens, key)

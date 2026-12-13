@@ -4,11 +4,14 @@ package credentials
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
 func readStatusFixture(t *testing.T, dir, name string) []byte {
@@ -162,5 +165,59 @@ func TestStatusHistoryRetainsRevocationAfterRestart(t *testing.T) {
 	}
 	if _, err := reopened.RetainedCeiling(revoked, issuer, ref, expiry); !errors.Is(err, ErrStatusHistoryContinuity) {
 		t.Fatalf("read tampered history: %v", err)
+	}
+}
+
+func TestEnrollmentDurableStatusDeniesRevocationAndRestoredHistory(t *testing.T) {
+	f := enrollmentFixtureFor(t, 2)
+	dir := filepath.Join(t.TempDir(), "issuer status")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := InitializeStatusHistory(dir, repeatedBytes32(0x46))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := map[string][32]byte{enrollmentSite: [32]byte(f.material.Ed25519.Public().(ed25519.PublicKey))}
+	history, err := OpenStatusHistory(dir, pins, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	ref := f.approval.Status
+	advance := func(generation uint64, bits byte) {
+		t.Helper()
+		wire := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, generation, enrollmentNow+1000, bits, false)
+		next, err := history.Observe(floor, wire, enrollmentSite, ref, f.clock.Load())
+		if err != nil {
+			t.Fatal(err)
+		}
+		floor = next
+	}
+	advance(1, 0)
+	path := filepath.Join(dir, statusHistoryFile)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*f.status = func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+		return history.CurrentObservation(floor, issuer, ref, now)
+	}
+	token := f.exchange(t, f.offer(t, 0x42, nil), nil)
+	proof := f.proof(t, token.Nonce)
+	*f.log = func([32]byte, [64]byte, transparency.Anchor, uint64) (EnrollmentInclusion, error) {
+		t.Fatal("an unauthorized credential reached the log")
+		return EnrollmentInclusion{}, nil
+	}
+	advance(2, 0x04)
+	if wire, err := f.issuer.Redeem(token.AccessToken, proof, f.material); wire != nil || !errors.Is(err, ErrEnrollmentRevoked) {
+		t.Fatalf("issued against a revoked bit: %v", err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if wire, err := f.issuer.Redeem(token.AccessToken, proof, f.material); wire != nil ||
+		!errors.Is(err, ErrEnrollmentStatus) || !errors.Is(err, ErrStatusHistoryContinuity) {
+		t.Fatalf("issued from before the retained history floor: %v", err)
 	}
 }
