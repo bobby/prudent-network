@@ -5,6 +5,8 @@ use thiserror::Error;
 /// Errors returned by [`super::build_federation_group`].
 #[derive(Debug, Error)]
 pub enum FederationGroupIssueError {
+    #[error("could not prepare transparency submission: {0}")]
+    Transparency(#[from] crate::transparency::ContentLogError),
     #[error("COSE signing rejected: {0}")]
     Cose(#[from] prudent_core::codec::cose::EnvelopeError),
     #[error("invalid group status reference: {0}")]

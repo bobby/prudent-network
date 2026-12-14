@@ -12,7 +12,16 @@ use std::{collections::HashMap, io::Write, sync::Arc};
 use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
     discovery::InMemoryBundleFetcher,
-    issuer::federation_group::{build_federation_group, FederationGroupIssuanceInput},
+    issuer::{
+        capability_delta::prepare_capability_delta,
+        federation_group::{
+            build_federation_group, prepare_federation_group, FederationGroupIssuanceInput,
+        },
+        x_site_tc::{
+            encode_x_site_publication, prepare_x_site_tc, XSitePublicationError,
+            XSiteTCIssuanceInput,
+        },
+    },
     transparency::{LogId, MemorySTHCache, STHCache},
     verifier::{
         walk_chain, ChainLink, InMemoryRawStatusProvider, RawStatusBucketProvider,
@@ -29,7 +38,7 @@ use prudent_core::{
     },
     identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
     status_list::{StatusListBucket, StatusListBucketError},
-    transparency::LoggedEnvelope44,
+    transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44},
 };
 
 const NOW: u64 = 1_700_500_000_000;
@@ -282,8 +291,8 @@ impl World {
     }
 }
 
-#[test]
-fn shared_issuer_keys_do_not_allow_admission_authority_to_cross_audiences() {
+#[tokio::test]
+async fn shared_issuer_keys_do_not_allow_admission_authority_to_cross_audiences() {
     let world = World::new();
     let a = AdmissionAudience::new([0x31; 32]).unwrap();
     let mut other = [0x31; 32];
@@ -319,10 +328,38 @@ fn shared_issuer_keys_do_not_allow_admission_authority_to_cross_audiences() {
     let mut scoped = unscoped.clone();
     scoped.evidence.envelope = bind(&world.member, CosePurpose::MemberVc, 3, &a);
     for (hop, link) in scoped.evidence.chain.iter_mut().enumerate() {
-        *link = ChainLink::new(bind(&link.envelope, CosePurpose::XSiteTrust, hop, &a));
+        let claim = XSiteTC::decode_from_envelope(&link.envelope.envelope).unwrap();
+        let pending = prepare_x_site_tc(
+            XSiteTCIssuanceInput {
+                tc_id: claim.tc_id,
+                issuer_did: claim.issuer,
+                subject_did: claim.subject,
+                subject_root_pubkeys: claim.subject_root_pubkeys,
+                issuer_parent_caps: claim.recognised_capabilities.clone(),
+                recognised_capabilities: claim.recognised_capabilities,
+                valid_from: claim.valid_from,
+                valid_until: claim.valid_until,
+                status_list_ref: claim.status_list_ref,
+            },
+            &world.sites[hop].secret,
+            &a,
+            world.log,
+            CommitmentOpening::new([0x73; 32]),
+            AnchorEntropy::new([0x74; 32]),
+        )
+        .unwrap();
+        *link = ChainLink::new(content_log::submit_prepared(pending, world.log));
     }
-    scoped.evidence.federation_groups[0] =
-        bind(&world.groups[0], CosePurpose::FederationGroup, 0, &a);
+    let group = prepare_federation_group(
+        world.group_input(0x45, &[0, 1, 2, 3]),
+        &world.sites[0].secret,
+        &a,
+        world.log,
+        CommitmentOpening::new([0x75; 32]),
+        AnchorEntropy::new([0x76; 32]),
+    )
+    .unwrap();
+    scoped.evidence.federation_groups[0] = content_log::submit_prepared(group, world.log);
     let claim = MemberVC::decode_from_envelope(&world.member.envelope).unwrap();
     let delta = CapabilityDelta {
         delta_id: [0x17; 16],
@@ -334,16 +371,92 @@ fn shared_issuer_keys_do_not_allow_admission_authority_to_cross_audiences() {
         valid_until: NOW + 86_400_000,
         status_list_ref: StatusListRef::new(MEMBER_URL, 0, 6).unwrap(),
     };
-    scoped.evidence.active_deltas = vec![world.sites[3].logged_to(
-        delta.encode_payload(),
-        a.context(CosePurpose::CapabilityDelta),
+    let prepared_delta = prepare_capability_delta(
+        &delta,
+        &world.sites[3].secret,
+        &a,
         world.log,
-    )];
+        CommitmentOpening::new([0x77; 32]),
+        AnchorEntropy::new([0x78; 32]),
+    )
+    .unwrap();
+    scoped.evidence.active_deltas = vec![content_log::submit_prepared(prepared_delta, world.log)];
     assert!(check(scoped.clone(), a).is_ok());
     assert!(matches!(
         check(scoped.clone(), b),
         Err(VerifierError::ChainSignature { hop: 0 })
     ));
+
+    let mut presentation = scoped.clone();
+    let checkpoints = Arc::new(MemorySTHCache::new());
+    content_log::refresh(&mut presentation, &checkpoints, NOW / 1_000);
+    let fetcher = InMemoryBundleFetcher::new();
+    for (site, link) in world.sites.iter().zip(&presentation.evidence.chain) {
+        let carriers = [link.envelope.encode().unwrap()];
+        let encode = |audience| {
+            encode_x_site_publication(
+                &site.did,
+                &site.keys,
+                audience,
+                world.log,
+                checkpoints.as_ref(),
+                NOW,
+                &carriers,
+            )
+        };
+        assert!(matches!(
+            encode(&b),
+            Err(XSitePublicationError::Authority(_))
+        ));
+        assert!(matches!(
+            encode_x_site_publication(
+                &site.did,
+                &site.keys,
+                &a,
+                world.log,
+                &MemorySTHCache::new(),
+                NOW,
+                &carriers,
+            ),
+            Err(XSitePublicationError::Authority(_))
+        ));
+        assert!(matches!(
+            encode_x_site_publication(
+                &world.sites[3].did,
+                &site.keys,
+                &a,
+                world.log,
+                checkpoints.as_ref(),
+                NOW,
+                &carriers,
+            ),
+            Err(XSitePublicationError::IssuerMismatch)
+        ));
+        let published = XSiteTrustBundle::decode_payload(&encode(&a).unwrap()).unwrap();
+        assert_eq!(published.tcs, carriers);
+        fetcher.insert(site.did.clone(), published);
+    }
+    let verifier = Verifier::new(
+        world.verifier.trusted_roots().to_vec(),
+        world.provider.clone(),
+        checkpoints,
+        world.log,
+    );
+    verifier
+        .with_admission_audience(a)
+        .verify_with_live_publication(presentation.clone(), &fetcher)
+        .await
+        .unwrap();
+    let count = fetcher.fetch_count();
+    assert_eq!(count, 3);
+    assert!(matches!(
+        verifier
+            .with_admission_audience(b)
+            .verify_with_live_publication(presentation, &fetcher)
+            .await,
+        Err(VerifierError::ChainSignature { hop: 0 })
+    ));
+    assert_eq!(fetcher.fetch_count(), count);
 
     let mut wrong_member = scoped.clone();
     wrong_member.evidence.envelope = bind(&world.member, CosePurpose::MemberVc, 3, &b);

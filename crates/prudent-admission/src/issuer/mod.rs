@@ -16,6 +16,7 @@
 //! - [`federation_group`] — Federation Group Credential issuance per
 //!   `ADMISSION.md §5.2`. **Phase 1D.2 / ADR-0032.**
 
+pub mod capability_delta;
 pub mod federation_group;
 pub mod offline_offer;
 pub mod oid4vci;

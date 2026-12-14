@@ -37,11 +37,15 @@
 //! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_core::capability::ScopeSet;
-use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, StatusListRef, XSiteTC};
+use prudent_core::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
+use prudent_core::credentials::{
+    AdmissionAudience, CredentialError, DidUri, StatusListRef, XSiteTC, MAX_BUCKET_URL_LEN,
+};
 use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 
 use super::error::XSiteTCIssueError;
+use crate::transparency::{ContentLogError, LogId, PendingLogged44};
+use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
 
 /// Inputs to [`build_x_site_tc`]. Grouped into a struct because the
 /// nine-argument signature would otherwise be a footgun (positional
@@ -92,13 +96,13 @@ impl SignedXSiteTC {
     /// credential until PendingLogged44::submit returns a detached bundle.
     pub fn prepare_logging(
         &self,
-        log: crate::transparency::LogId,
-        opening: prudent_core::transparency::CommitmentOpening,
-        entropy: prudent_core::transparency::AnchorEntropy,
-    ) -> Result<crate::transparency::PendingLogged44, crate::transparency::ContentLogError> {
-        crate::transparency::PendingLogged44::prepare(
+        log: LogId,
+        opening: CommitmentOpening,
+        entropy: AnchorEntropy,
+    ) -> Result<PendingLogged44, ContentLogError> {
+        PendingLogged44::prepare(
             self.envelope.clone(),
-            prudent_core::codec::CosePurpose::XSiteTrust,
+            CosePurpose::XSiteTrust,
             &self.signer_keys,
             log,
             opening,
@@ -125,6 +129,39 @@ impl SignedXSiteTC {
 pub fn build_x_site_tc(
     input: XSiteTCIssuanceInput,
     issuer_root_secret: &SecretKeyBundle,
+) -> Result<SignedXSiteTC, XSiteTCIssueError> {
+    sign_x_site_tc(
+        input,
+        issuer_root_secret,
+        CoseContext::new(CosePurpose::XSiteTrust),
+    )
+}
+
+/// Sign a Cross-Site Trust Credential for the configured audience and prepare its retryable log request.
+pub fn prepare_x_site_tc(
+    input: XSiteTCIssuanceInput,
+    issuer_root_secret: &SecretKeyBundle,
+    audience: &AdmissionAudience,
+    log: LogId,
+    opening: CommitmentOpening,
+    entropy: AnchorEntropy,
+) -> Result<PendingLogged44, XSiteTCIssueError> {
+    let context = audience.context(CosePurpose::XSiteTrust);
+    let draft = sign_x_site_tc(input, issuer_root_secret, context)?;
+    Ok(PendingLogged44::prepare(
+        draft.envelope,
+        context,
+        &draft.signer_keys,
+        log,
+        opening,
+        entropy,
+    )?)
+}
+
+fn sign_x_site_tc(
+    input: XSiteTCIssuanceInput,
+    issuer_root_secret: &SecretKeyBundle,
+    context: CoseContext<'_>,
 ) -> Result<SignedXSiteTC, XSiteTCIssueError> {
     // 1. No self-issued TC.
     if input.issuer_did == input.subject_did {
@@ -159,6 +196,12 @@ pub fn build_x_site_tc(
         return Err(XSiteTCIssueError::L8SubsetViolation { extra_count });
     }
 
+    if input.status_list_ref.bucket_url.len() > MAX_BUCKET_URL_LEN {
+        return Err(
+            CredentialError::BucketUrlTooLong(input.status_list_ref.bucket_url.len()).into(),
+        );
+    }
+
     // 4. Build the typed credential.
     let tc = XSiteTC {
         tc_id: input.tc_id,
@@ -171,17 +214,13 @@ pub fn build_x_site_tc(
         status_list_ref: input.status_list_ref,
     };
 
-    // 5. Sign the L25 domain-separated signing input (ADR-0033).
-    let payload = tc.encode_payload();
-
-    let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::XSiteTrust,
+    // 5. Sign with the purpose and binding selected by the issuer.
+    let envelope = HybridEnvelope44::sign(
+        tc.encode_payload(),
+        context,
         &issuer_root_secret.ed25519,
         &issuer_root_secret.mldsa,
-    )?
-    .signature;
-    let envelope = HybridEnvelope44 { payload, signature };
+    )?;
 
     Ok(SignedXSiteTC {
         signer_keys: prudent_core::identity::KeySetBytes::from(&issuer_root_secret.public_keys()),

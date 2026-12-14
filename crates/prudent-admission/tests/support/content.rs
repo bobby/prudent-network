@@ -4,7 +4,8 @@
 //! signed-checkpoint authentication is exercised by content_transparency.rs.
 use futures_util::FutureExt as _;
 use prudent_admission::transparency::{
-    ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache, STHCache, SignedCheckpoint,
+    ContentLogSubmitter, LogId, MemoryContentLog, MemorySTHCache, PendingLogged44, STHCache,
+    SignedCheckpoint,
 };
 use prudent_core::{
     codec::{cose::HybridEnvelope44, CoseContext},
@@ -13,6 +14,17 @@ use prudent_core::{
 };
 use std::cell::RefCell;
 thread_local! { static REQUESTS: RefCell<Vec<AnchorRequest>> = const {RefCell::new(Vec::new())}; }
+
+pub fn submit_prepared(pending: PendingLogged44, log: LogId) -> LoggedEnvelope44 {
+    let model = MemoryContentLog::new(log);
+    let logged = pending
+        .submit(&model, 0)
+        .now_or_never()
+        .expect("model has no I/O")
+        .expect("submit prepared credential");
+    REQUESTS.with(|r| r.borrow_mut().push(pending.public_request().clone()));
+    logged
+}
 
 pub fn logged<'a>(
     envelope: HybridEnvelope44,

@@ -228,6 +228,17 @@ wire encodings remain the same shape. Old signatures and their receipts
 cannot be reused in this profile. Use separate device keys across audiences
 to avoid correlating a device by its public keys in both deployments.
 
+For federation provisioning, use `prepare_x_site_tc`, `prepare_federation_group`
+and `prepare_capability_delta` with the audience provisioned at the issuing
+Site. Submit the pending request to the configured content log and use the
+returned detached carrier. Serve the exact carrier bytes used in presentations.
+For a Site's X-Site Trust Bundle, `encode_x_site_publication` checks each
+carrier's issuer, audience, and inclusion against the Site's configured keys
+and authenticated checkpoint history before producing the bytes for the
+existing HTTPS publication endpoint. The receiving service still checks
+publication, authority, validity and status. A Site publishes only trust
+links in this bundle. Member credentials stay on their separate delivery path.
+
 This profile covers the logged membership authority set. A selected
 deployment also needs explicit issuer, wallet, federation publication and
 verifier provisioning, plus independent Rust and Go enforcement. Enrollment
