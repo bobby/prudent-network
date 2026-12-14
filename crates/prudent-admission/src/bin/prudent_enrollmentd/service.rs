@@ -45,7 +45,7 @@ use prudent_core::{
     status_list::MAX_BUCKET_SIZE,
     transparency::{AnchorEntropy, CommitmentOpening},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use zeroize::{Zeroize, Zeroizing};
@@ -78,6 +78,16 @@ enum Command {
     Serve {
         #[arg(long)]
         config: PathBuf,
+        /// Require an independently retained status history after a supervised restore.
+        #[arg(long, value_parser = parse_fingerprint)]
+        expected_status_fingerprint: Option<[u8; 32]>,
+    },
+    /// Read or compare the authenticated status history without serving enrollment.
+    StatusHistoryFingerprint {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_parser = parse_fingerprint)]
+        expected: Option<[u8; 32]>,
     },
     /// Serve only authenticated time on a private Unix socket.
     ServeTime {
@@ -376,8 +386,44 @@ async fn serve_time(config: TimeConfig, path: PathBuf) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn serve(config: Config) -> Result<(), Failure> {
-    let issuer = DidUri::new(config.issuer_did)?;
+fn parse_fingerprint(input: &str) -> Result<[u8; 32], &'static str> {
+    let mut fingerprint = [0; 32];
+    hex::decode_to_slice(input, &mut fingerprint)
+        .map_err(|_| "expected a 32-byte status history fingerprint")?;
+    Ok(fingerprint)
+}
+
+fn open_status_history(
+    config: &Config,
+    issuer: DidUri,
+    key: ed25519_dalek::VerifyingKey,
+) -> Result<StatusHistory, Failure> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(&config.status_history_id, &mut id)
+        .map_err(|_| "invalid enrollment status history identifier")?;
+    Ok(StatusHistory::open_existing(
+        &config.status_history,
+        StatusHistoryId::new(id)?,
+        HashMap::from([(issuer, key)]),
+    )?)
+}
+
+fn checked_fingerprint(
+    history: &StatusHistory,
+    expected: Option<[u8; 32]>,
+) -> Result<[u8; 32], Failure> {
+    let fingerprint = history.durable_fingerprint()?;
+    if expected.is_some_and(|expected| fingerprint != expected) {
+        return Err("status history differs from the independently retained fingerprint".into());
+    }
+    Ok(fingerprint)
+}
+
+async fn serve(
+    config: Config,
+    expected_status_fingerprint: Option<[u8; 32]>,
+) -> Result<(), Failure> {
+    let issuer = DidUri::new(&config.issuer_did)?;
     let scope = ScopeSet::from_strings([&config.member_scope])?;
     if !(1..=MAX_VALIDITY_HOURS).contains(&config.member_validity_hours)
         || !(1..=MAX_BUCKET_SIZE).contains(&config.status_capacity)
@@ -394,14 +440,10 @@ async fn serve(config: Config) -> Result<(), Failure> {
     )?;
     require_directory(&config.site_keys, 0o077)?;
     let site_keys = load_keyset(&config.site_keys)?;
-    let mut history_id = [0; 32];
-    hex::decode_to_slice(&config.status_history_id, &mut history_id)
-        .map_err(|_| "invalid enrollment status history identifier")?;
-    let history = StatusHistory::open_existing(
-        &config.status_history,
-        StatusHistoryId::new(history_id)?,
-        HashMap::from([(issuer.clone(), site_keys.ed25519.verifying_key())]),
-    )?;
+    let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
+    if let Some(expected) = expected_status_fingerprint {
+        checked_fingerprint(&history, Some(expected))?;
+    }
     let time_poller = config
         .authenticated_time
         .map(authenticated_time::Poller::new)
@@ -614,18 +656,27 @@ async fn write_offer(
     Ok(())
 }
 
+fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
+    let bytes = read_bounded(path, MAX_CONFIG_BYTES)?;
+    Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
+}
+
 pub async fn run() -> Result<(), Failure> {
     match Cli::parse().command {
-        Command::Serve { config } => {
-            let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
-            let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
-            serve(config).await
+        Command::Serve {
+            config,
+            expected_status_fingerprint,
+        } => serve(read_config(&config)?, expected_status_fingerprint).await,
+        Command::StatusHistoryFingerprint { config, expected } => {
+            let config: Config = read_config(&config)?;
+            let issuer = DidUri::new(&config.issuer_did)?;
+            require_directory(&config.site_keys, 0o077)?;
+            let key = load_keyset(&config.site_keys)?.ed25519.verifying_key();
+            let history = open_status_history(&config, issuer, key)?;
+            println!("{}", hex::encode(checked_fingerprint(&history, expected)?));
+            Ok(())
         }
-        Command::ServeTime { config, socket } => {
-            let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
-            let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
-            serve_time(config, socket).await
-        }
+        Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
         #[cfg(target_os = "linux")]
         Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,
         Command::Offer {

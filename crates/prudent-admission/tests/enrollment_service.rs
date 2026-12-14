@@ -62,15 +62,23 @@ impl Drop for Server {
     }
 }
 
+fn launch(root: &Path, expected: Option<&str>) -> Server {
+    let mut command = Command::new(BIN);
+    command
+        .args(["serve", "--config"])
+        .arg(root.join("config.toml"));
+    if let Some(expected) = expected {
+        command.args(["--expected-status-fingerprint", expected]);
+    }
+    Server(command.stdin(Stdio::null()).spawn().expect("start service"))
+}
+
 async fn start(root: &Path) -> Server {
-    let mut server = Server(
-        Command::new(BIN)
-            .args(["serve", "--config"])
-            .arg(root.join("config.toml"))
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("start service"),
-    );
+    start_checked(root, None).await
+}
+
+async fn start_checked(root: &Path, expected: Option<&str>) -> Server {
+    let mut server = launch(root, expected);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !root.join("wallet/wallet.sock").exists() || !root.join("private/admin.sock").exists()
         {
@@ -84,6 +92,19 @@ async fn start(root: &Path) -> Server {
     .await
     .expect("issuer startup");
     server
+}
+
+fn status_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    command
+        .args(["status-history-fingerprint", "--config"])
+        .arg(root.join("config.toml"));
+    if let Some(expected) = expected {
+        command.args(["--expected", expected]);
+    }
+    command
+        .output()
+        .expect("read enrollment status history fingerprint")
 }
 
 fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process::Output {
@@ -463,6 +484,15 @@ log_verifier_key = "{key}"
     drop(service);
     fs::remove_file(wallet_path).expect("clear stopped fixture socket");
     fs::remove_file(admin_path).expect("clear stopped fixture socket");
+    let database = root.join("status.sqlite");
+    let older_database = root.join("older-status.sqlite");
+    let history = rusqlite::Connection::open(&database).unwrap();
+    let busy: i32 = history
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    drop(history);
+    fs::copy(&database, &older_database).expect("retain the older consistent history");
     let restarted = start(root).await;
     let duplicate = run_offer(root, &device_hex, 3, "duplicate.json");
     assert!(!duplicate.status.success());
@@ -484,8 +514,40 @@ log_verifier_key = "{key}"
     drop(restarted);
     fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
     fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
+    let approved = status_fingerprint(root, None);
+    assert!(approved.status.success());
+    let approved = std::str::from_utf8(&approved.stdout).unwrap().trim();
+    assert_eq!(hex::decode(approved).unwrap().len(), 32);
+    let config_path = root.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let restored = config.replace(database.to_str().unwrap(), older_database.to_str().unwrap());
+    assert_ne!(config, restored);
+    fs::write(&config_path, restored).unwrap();
+    let old = status_fingerprint(root, None);
+    assert!(old.status.success(), "the old database is valid on its own");
+    assert_ne!(std::str::from_utf8(&old.stdout).unwrap().trim(), approved);
+    let rejected = status_fingerprint(root, Some(approved));
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("independently retained fingerprint")
+    );
+
+    let mut rejected = launch(root, Some(approved));
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exit) = rejected.0.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the enrollment service must decline to start with the older history");
+    assert!(!exit.success());
+    assert!(!root.join("wallet/wallet.sock").exists() && !root.join("private/admin.sock").exists());
+    fs::write(&config_path, config).unwrap();
     fs::write(&status_path, initial_snapshot).expect("put older signed status back");
-    let _restored = start(root).await;
+    let _restored = start_checked(root, Some(approved)).await;
     let rollback = run_offer(root, &device_hex, 4, "roll-back.json");
     assert!(!rollback.status.success());
     assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));

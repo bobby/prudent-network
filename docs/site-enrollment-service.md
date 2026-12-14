@@ -130,6 +130,8 @@ the Site operator account. Have the service supervisor own the socket paths
 and clear stale sockets only after it has confirmed the process has exited.
 Outstanding offers and tokens live in process memory. A restart invalidates
 them and leaves the status-slot reservations intact.
+When bringing back a restored status database, start with the
+[independently retained status fingerprint](status-history.md#check-status-history-during-supervised-recovery).
 
 ## Publish only the wallet routes over HTTPS
 

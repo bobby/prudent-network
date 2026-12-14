@@ -296,6 +296,23 @@ prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
   --expected "$approved_status_history_fingerprint"
 ```
 
+For the stock Site enrollment service, use its own configuration and issuer
+pin to record and compare the fingerprint. During supervised recovery, pass
+the independently retained value when bringing the service back. The service
+checks the history before starting refresh or opening either enrollment socket.
+
+```bash
+prudent-enrollmentd status-history-fingerprint --config /etc/prudent/enrollment.toml
+prudent-enrollmentd status-history-fingerprint --config /etc/prudent/enrollment.toml \
+  --expected "$approved_status_history_fingerprint"
+prudent-enrollmentd serve --config /etc/prudent/enrollment.toml \
+  --expected-status-fingerprint "$approved_status_history_fingerprint"
+```
+
+Use the expected value for that restore. Ordinary refresh advances the history
+and changes its fingerprint. Retain a new value and backup from the same
+quiesced state before the next recovery drill.
+
 The command authenticates all records against the configured status pins
 and hashes one consistent snapshot. The digest covers the namespace,
 accounting, time floor and exact retained publications. Rust and Go use
