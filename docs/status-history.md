@@ -399,3 +399,8 @@ floor before using fresh admission. An error during the local commit requires
 reopening against the independently held floor or following the recovery
 procedure. Reconciliation uses the retained denial path for an earlier
 authenticated revocation. Refresh output reports aggregate counts.
+
+The [shared HTTPS status corpus](../spec/vectors/status-list/https-refresh)
+runs the Rust and Go sources against the same signed buckets and bounded
+clock intervals. It compares refresh counts, current status, retained
+revocation and the set of requested bucket URLs.

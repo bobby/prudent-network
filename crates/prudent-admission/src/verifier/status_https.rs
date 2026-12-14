@@ -748,3 +748,7 @@ mod tests {
         server.await.unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "status_https_vectors.rs"]
+mod vectors;
