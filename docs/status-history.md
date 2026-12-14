@@ -129,6 +129,18 @@ receives the local member bundle alone. The daemon checks the files at
 startup. Each file is limited to 512 KiB and the full table to 16 MiB
 of retained presentation data.
 
+## Partial status failure
+
+The active-member publication succeeds only after a complete positive check.
+When a bucket is unavailable, the current generation and its original observation
+remain in place. The independent withdrawal scan can still confirm denials
+through healthy buckets and retained authenticated withdrawals. The native
+daemon records unavailable buckets and invalid references separately. Nebula
+reconciliation reports the same aggregate categories and requires a complete
+check before producing issuance manifests. Operators should verify receiver
+application and actual traffic denial separately.
+[Failure policy](../decisions/ADR-0117-native-status-failure-isolation.md#consumer-policy)
+
 ## Pinned checkpoint history
 
 Both status modes require a separate protected checkpoint history when

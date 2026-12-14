@@ -109,6 +109,14 @@ All primitives reused from ADR-0027 / `protocol-registry.md` — no new crypto (
 
 **Pairwise (unicast).** Two-message signed KEM exchange over 0x88B6 control frames (hybrid per registry codepoints, dual-verify per existing doctrine) → per-direction session keys. Sessions are memory-only; rekey on epoch change, time, or counter thresholds. **Revocation is immediate:** on a status-list update, peers refuse and tear down sessions with the revoked identity — no RF-layer action required.
 
+**Live admission failures.** The static bench uses the provisioned roster.
+The live feed in #50 must apply confirmed withdrawals even if another status
+bucket is unavailable. Publish a new active roster only after a complete
+positive check. Existing authority retains its original deadline during a
+partial failure. Live epoch advancement and data-plane withdrawal remain
+part of #50's integration and hardware tests.
+[Status failure policy](ADR-0117-native-status-failure-isolation.md#consumer-policy)
+
 **Group (multicast/broadcast).** v1 is deliberately **not MLS**: an epoch-numbered group DEK distributed to each member via the existing KEM-then-DEM envelope (O(N) unicast fan-out per epoch bump, same cost class as a Tier A rotation — but with zero RF disruption: no SAE change, no PLINK teardown, no mesh re-formation, no multicast outage). Per-sender traffic keys are derived as `KDF(DEK_epoch, src MAC, boot-nonce)` so N senders never share a nonce space; each node announces its boot-nonce in a signed control frame on startup (also solves counter-persistence across reboots). Receivers accept epochs {e, e−1} during a propagation grace window, floored by the ADR-0083 debounce.
 
 **Insider sender-authenticity caveat (group traffic).** The per-sender traffic keys are derived from inputs every member knows (DEK, src MAC, announced boot-nonce), so a group frame authenticates its sender as *some admitted member*, not as the claimed src MAC. **Any admitted member can forge group-addressed traffic as any other member.** This is the same property as every shared-group-key scheme (Tier A SAE, MACsec group CAK, ATAK's built-in Mesh SA PSK) — but for blue-force CoT it matters: position-report *authenticity* against a compromised member requires an application-layer control (TAK client-cert signing, or per-sender keys when the group layer moves to MLS in v2). Stated here so §4's E2E claims are not over-read.

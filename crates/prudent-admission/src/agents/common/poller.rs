@@ -667,35 +667,70 @@ mod tests {
 
     #[test]
     fn confirmed_withdrawals_preserve_denial_across_unavailable_buckets() {
+        const HEALTHY: &str = "https://site.example/status/0.cbor";
+        const SIBLING: &str = "https://site.example/sibling/0.cbor";
         let provider = crate::verifier::status::InMemoryStatusProvider::new();
-        provider.insert("https://site.example/status/0.cbor", sample_bucket(&[0]));
+        provider.insert(HEALTHY, sample_bucket(&[]));
+        let mut sibling_bucket = sample_bucket(&[]);
+        sibling_bucket.bucket_url = SIBLING.into();
+        provider.insert(SIBLING, sibling_bucket);
         let clock = Arc::new(super::super::clock::FixedClock::new(1_700_000_000_000));
-        let (poller, watcher) =
-            RevocationPoller::new(Arc::new(provider), PollerConfig::default(), clock.clone());
+        let (poller, mut watcher) = RevocationPoller::new(
+            Arc::new(provider.clone()),
+            PollerConfig::default(),
+            clock.clone(),
+        );
 
         poller.register_member(sample_view(1, 0)).unwrap();
         for member in [2, 3] {
-            let mut unavailable = sample_view(member, 1);
-            unavailable.status_list_ref.bucket_url = "https://site.example/unavailable".into();
-            poller.register_member(unavailable).unwrap();
+            let mut on_sibling = sample_view(member, 1);
+            on_sibling.status_list_ref.bucket_url = SIBLING.into();
+            poller.register_member(on_sibling).unwrap();
         }
+        let first = poller.tick(clock.decision()).unwrap();
+        assert_eq!(first.members.len(), 3);
+        assert!(first.revoked_thumbprints.is_empty());
+        assert_eq!(watcher.borrow_and_update().generation, first.generation);
+
+        let sibling_bucket = provider.remove(SIBLING).unwrap();
+        provider.insert(HEALTHY, sample_bucket(&[0]));
+        clock.set(first.now_ms + 1);
+        let expected_revoked = HashSet::from([PubkeyThumbprint([1; 32])]);
         let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
-        assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
+        assert_eq!(outcome.revoked, expected_revoked);
         assert_eq!(outcome.unavailable_buckets, 1);
         assert_eq!(outcome.invalid_references, 0);
-        assert_eq!(watcher.borrow().generation, 0);
 
         assert!(matches!(
             poller.tick(clock.decision()),
             Err(AgentError::StatusFetch(_))
         ));
-        assert_eq!(watcher.borrow().generation, 0);
+        assert!(!watcher.has_changed().unwrap());
+        {
+            let retained = watcher.borrow();
+            assert_eq!(retained.generation, first.generation);
+            assert_eq!(retained.now_ms, first.now_ms);
+            assert!(Arc::ptr_eq(&retained.members, &first.members));
+            assert!(retained.revoked_thumbprints.is_empty());
+        }
 
-        poller.register_member(sample_view(4, 1024)).unwrap();
+        let invalid = sample_view(4, 1024);
+        let invalid_subject = invalid.subject_pubkey_thumbprint;
+        poller.register_member(invalid).unwrap();
         let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
-        assert_eq!(outcome.revoked, HashSet::from([PubkeyThumbprint([1; 32])]));
+        assert_eq!(outcome.revoked, expected_revoked);
         assert_eq!(outcome.unavailable_buckets, 1);
         assert_eq!(outcome.invalid_references, 1);
+        assert!(!watcher.has_changed().unwrap());
+
+        assert!(poller.unregister_member(&invalid_subject));
+        provider.insert(SIBLING, sibling_bucket);
+        clock.set(first.now_ms + 2);
+        let recovered = poller.tick(clock.decision()).unwrap();
+        assert_eq!(recovered.generation, first.generation + 1);
+        assert_eq!(recovered.members.len(), 2);
+        assert_eq!(*recovered.revoked_thumbprints, expected_revoked);
+        assert_eq!(watcher.borrow_and_update().generation, recovered.generation);
     }
 
     #[test]
