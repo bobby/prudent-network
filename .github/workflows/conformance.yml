@@ -21,6 +21,7 @@ on:
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
       - "spec/vectors/x-site-trust-bundle/**"
+      - "spec/vectors/did-document-signature/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
@@ -76,6 +77,7 @@ on:
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
       - "spec/vectors/x-site-trust-bundle/**"
+      - "spec/vectors/did-document-signature/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
@@ -166,11 +168,13 @@ jobs:
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
-      - name: Verify and regenerate the federation discovery bundle fixtures
+      - name: Verify and regenerate the signed DID document and discovery bundle fixtures
         run: |
           cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
+          cargo test --locked -p prudent-admission --test did_document_signature_vectors
           go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
-            -run '^TestXSiteTrustBundleVectors$' -args -regenerate-trust-bundle
+            -run '^Test(XSiteTrustBundle|DIDDocumentSignature)Vectors$' \
+            -args -regenerate-trust-bundle -regenerate-did-companion
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:

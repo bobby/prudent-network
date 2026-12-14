@@ -980,7 +980,7 @@ Each Site publishes its DID Document at `https://site.example/.well-known/did.js
 - The `rotation-log` service entry is v1-optional / v2-required.
 - The `disaster-officers` service entry, when present, contains the current officer set as a signed CBOR document — see §8.4.
 
-**Document signing.** The DID Document is fetched over HTTPS (carrying TLS authenticity). Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification.
+**Document signing.** The DID Document is fetched over HTTPS (carrying TLS authenticity). Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification. The companion uses the strict COSE profile with purpose `did-document` and empty external binding. Its embedded payload must exactly equal the provisioned or fetched body bytes. The verifier supplies the independently trusted Ed25519 Site root. The document parser limits the JSON body to 64 KiB and the signature verifier limits the companion to 96 KiB. The caller remains responsible for selecting the intended Site and an acceptable document revision.
 
 **DisasterOfficerSet wire format:**
 
