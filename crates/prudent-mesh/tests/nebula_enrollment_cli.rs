@@ -539,8 +539,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         "{}.revoked.yaml",
         manifest["name"].as_str().unwrap()
     ));
-    let reconcile_record = |expected: &str, retained: &Path| {
-        mesh_command()
+    let reconcile_command = |expected: &str, retained: &Path| {
+        let mut command = mesh_command();
+        command
             .env(
                 "RUST_LOG",
                 "prudent_admission::verifier::status_https=debug",
@@ -551,9 +552,19 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             .arg("--withdrawal-record")
             .arg(retained)
             .arg("--spool")
-            .arg(root)
+            .arg(root);
+        command
+    };
+    let reconcile_record =
+        |expected: &str, retained: &Path| reconcile_command(expected, retained).output().unwrap();
+    let unavailable_time_socket = root.join("unavailable-authority-time.sock");
+    let reconcile_with_time = |socket: &Path| {
+        let output = reconcile_command(&deployment, &record)
+            .arg("--authority-time-socket")
+            .arg(socket)
             .output()
-            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&checked(output)).unwrap()
     };
     let reconcile = |expected: &str| reconcile_record(expected, &record);
     assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
@@ -612,8 +623,33 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             None
         };
         write_status(2, now + 1, 0x80);
+        let previous_digest = history_fingerprint("status-history-fingerprint");
+        let previous_requests = https.as_ref().map(HttpsAuthority::request_log);
+        let no_time = reconcile_with_time(&unavailable_time_socket);
+        assert_eq!(no_time["authority_time_unavailable"], true);
+        assert_eq!(no_time["withdrawal_confirmed"], false);
+        assert!(!marker.exists());
+        assert_eq!(
+            history_fingerprint("status-history-fingerprint"),
+            previous_digest
+        );
+        assert_eq!(
+            https.as_ref().map(HttpsAuthority::request_log),
+            previous_requests
+        );
+
+        #[cfg(target_os = "linux")]
+        let withdrawn: serde_json::Value = {
+            let socket = root.join("publisher-time.sock");
+            let operator = synthetic_time_endpoint(&socket, 250);
+            let report = reconcile_with_time(&socket);
+            operator.join().unwrap();
+            report
+        };
+        #[cfg(not(target_os = "linux"))]
         let withdrawn: serde_json::Value =
             serde_json::from_slice(&checked(reconcile(&deployment))).unwrap();
+        assert_eq!(withdrawn["authority_time_unavailable"], false);
         assert_eq!(withdrawn["withdrawal_confirmed"], true);
         assert_eq!(withdrawn["unavailable_buckets"], 0);
         assert_eq!(withdrawn["https_catalogue_unavailable"], false);
@@ -669,6 +705,21 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert_eq!(retained["unavailable_buckets"], usize::from(!online));
         assert_eq!(retained["unavailable_refreshes"], usize::from(online));
         assert!(marker.is_file());
+        fs::remove_file(&marker).unwrap();
+        let previous_digest = history_fingerprint("status-history-fingerprint");
+        let previous_requests = https.as_ref().map(HttpsAuthority::request_log);
+        let after_clock_loss = reconcile_with_time(&unavailable_time_socket);
+        assert_eq!(after_clock_loss["authority_time_unavailable"], true);
+        assert_eq!(after_clock_loss["withdrawal_confirmed"], true);
+        assert!(marker.is_file());
+        assert_eq!(
+            history_fingerprint("status-history-fingerprint"),
+            previous_digest
+        );
+        assert_eq!(
+            https.as_ref().map(HttpsAuthority::request_log),
+            previous_requests
+        );
         if online {
             assert_eq!(retained["https_catalogue_unavailable"], false);
             fs::remove_file(&marker).unwrap();
@@ -1287,6 +1338,25 @@ fn publish_reconciled_inventory(
     );
     assert_eq!(initial["reconciliation_coverage"]["new_credentials"], 0);
     fs::copy(&publication, publications.join("initial.cose")).unwrap();
+
+    let unavailable_socket = root.join("unavailable-publisher-time.sock");
+    let socket = unavailable_socket.to_str().unwrap();
+    let report = publish_in_scope(
+        &records,
+        &publication,
+        &deployment,
+        &["--authority-time-socket", socket],
+    );
+    assert_eq!(
+        report.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(report["reconciliation"]["authority_time_unavailable"], true);
+    assert_eq!(report["reconciliation"]["withdrawal_confirmed"], false);
+    assert_eq!(report["changed"], false);
 
     // A missing record must be visible even though the rest of the
     // configured directory is readable and its records check out.

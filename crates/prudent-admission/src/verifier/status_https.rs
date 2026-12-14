@@ -129,7 +129,7 @@ impl HttpsStatusProvider {
     pub fn for_withdrawal_reconciliation(
         seeds: &[SnapshotBucket],
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
     ) -> Result<(Self, usize), StatusError> {
         check_catalogue_size(seeds)?;
         let mut occurrences = BTreeMap::new();
@@ -147,13 +147,7 @@ impl HttpsStatusProvider {
         }
         let rejected = seeds.len() - catalogue.len();
         Ok((
-            Self::with_catalogue(
-                catalogue,
-                history,
-                DecisionTimeSource::Point(clock),
-                true,
-                None,
-            )?,
+            Self::with_catalogue(catalogue, history, clock, true, None)?,
             rejected,
         ))
     }
@@ -527,8 +521,12 @@ mod tests {
         ];
         let time = Arc::new(FixedClock::new(NOW));
         assert!(HttpsStatusProvider::new(&seeds, history.clone(), time.clone()).is_err());
-        let (provider, rejected) =
-            HttpsStatusProvider::for_withdrawal_reconciliation(&seeds, history, time).unwrap();
+        let (provider, rejected) = HttpsStatusProvider::for_withdrawal_reconciliation(
+            &seeds,
+            history,
+            DecisionTimeSource::Point(time),
+        )
+        .unwrap();
         assert_eq!(rejected, 2);
         assert_eq!(
             provider

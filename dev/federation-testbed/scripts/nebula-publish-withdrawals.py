@@ -35,6 +35,8 @@ def reconcile(args, expected):
     command = (args.prudent_meshd, "reconcile-nebula-withdrawal",
                "--config", args.enrollment_config, "--deployment", args.deployment,
                "--records-dir", args.enrollment_records_dir, "--spool", args.withdrawal_dir)
+    if args.authority_time_socket is not None:
+        command += ("--authority-time-socket", args.authority_time_socket)
     input_bytes = None
     if expected is not None:
         command += ("--check-inventory-roster",)
@@ -47,21 +49,26 @@ def reconcile(args, expected):
         if expected is not None:
             failures.add("missing_credentials")
         counters = failures | {"records_checked", "withdrawn_subjects"}
-        flags = {"withdrawal_confirmed", "https_catalogue_unavailable"}
+        flags = {"withdrawal_confirmed", "https_catalogue_unavailable", "authority_time_unavailable"}
         report = fields(json.loads(raw, object_pairs_hook=strict_map), counters | flags)
         if any(type(report[key]) is not bool for key in flags) or any(
             type(report[key]) is not int or not 0 <= report[key] < 2**32 for key in counters
         ):
             raise ApplyError("invalid reconciliation result")
-        return report, report["https_catalogue_unavailable"] or any(report[key] > 0 for key in failures)
+        incomplete = (report["https_catalogue_unavailable"] or report["authority_time_unavailable"]
+                      or any(report[key] > 0 for key in failures))
+        return report, incomplete
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
         # A source failure does not invalidate markers already confirmed.
         return {"error": "reconciliation_failed"}, True
 
 
 def inventory_command(args):
-    return (sys.executable, "-B", INVENTORY, "--inventory", args.inventory,
-            "--deployment", args.deployment)
+    command = (sys.executable, "-B", INVENTORY, "--inventory", args.inventory,
+               "--deployment", args.deployment)
+    if args.authority_time_socket is not None:
+        command += ("--authority-time-socket", args.authority_time_socket)
+    return command
 
 
 def inventory_roster(command):
@@ -187,6 +194,8 @@ def main():
     parser.add_argument("--deployment", required=True)
     parser.add_argument("--enrollment-config", type=Path)
     parser.add_argument("--enrollment-records-dir", type=Path)
+    parser.add_argument("--authority-time-socket", type=Path,
+                        default=os.environ.get("NEBULA_AUTHORITY_TIME_SOCKET"))
     args = parser.parse_args()
     recovery_inputs = (
         args.recover_from, args.expected_sha256, args.reference_inventory, args.reference_inventory_sha256,

@@ -507,6 +507,19 @@ The gate checks the host clock used by stock Nebula. Measure the actual stop
 times, including resume from suspend where applicable, and record traffic
 outcomes in the [field worksheet](../../docs/pilot-field-acceptance.md#record-the-measured-two-site-outage).
 
+For a publisher that reconciles enrollment records under the approved time
+policy, set `NEBULA_AUTHORITY_TIME_SOCKET` to its private authenticated
+time socket in `publisher.env`. Use the same Linux time namespace as the
+publisher. A separate publishing account can run `serve-time` with the
+approved public time policy and its own private socket. Keep the issuer's
+offer-creation socket under the issuer account. The publisher passes the
+time socket to reconciliation. If usable time is unavailable, reconciliation
+consults only previously authenticated withdrawals, skips source refresh,
+and reports incomplete coverage. Publication can still carry confirmed
+withdrawal markers. Pass `--authority-time-socket` to set the socket for an
+individual publishing run.
+
+
 ## Recover a restored Nebula receiver offline
 
 If the receiver configuration and its separate continuity directory both

@@ -155,7 +155,7 @@ pub fn confirm_recorded_withdrawals(
             .map(|(subject, references)| (*subject, references)),
         &time,
     )?;
-    outcome.observed_at_ms = time.now_ms()?;
+    outcome.observed_at_ms = time.interval()?.latest_ms();
     Ok(outcome)
 }
 
@@ -196,7 +196,7 @@ fn scan_withdrawals<'a>(
                                 .retained_withdrawals(
                                     &query.issuer,
                                     &query.reference,
-                                    time.now_ms()?,
+                                    time.interval()?.earliest_ms(),
                                 )
                                 .ok()
                                 .flatten()

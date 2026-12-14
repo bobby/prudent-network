@@ -203,6 +203,9 @@ enum Cmd {
         check_inventory_roster: bool,
         #[arg(long)]
         spool: PathBuf,
+        /// Refresh only with usable authenticated time from this private socket.
+        #[arg(long, value_name = "SOCKET")]
+        authority_time_socket: Option<PathBuf>,
     },
     /// Sign a local inventory for a configured Nebula deployment.
     #[cfg(all(unix, not(madsim)))]
@@ -591,6 +594,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             records_dir,
             check_inventory_roster,
             spool,
+            authority_time_socket,
         } => {
             use prudent_mesh::daemon::nebula_reconcile::RecordSource;
             let records = match (withdrawal_record, records_dir) {
@@ -608,6 +612,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 records,
                 check_inventory_roster,
                 spool,
+                authority_time_socket,
             )
         }
         #[cfg(all(unix, not(madsim)))]
@@ -793,8 +798,9 @@ fn cmd_reconcile_nebula_withdrawal(
     records: prudent_mesh::daemon::nebula_reconcile::RecordSource,
     check_inventory_roster: bool,
     spool: PathBuf,
+    authority_time_socket: Option<PathBuf>,
 ) -> Result<(), DaemonError> {
-    use prudent_core::clock::{RegressionCheckedClock, SystemClock};
+    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
     use prudent_mesh::daemon::nebula_reconcile::EnrollmentRoster;
     use std::sync::Arc;
 
@@ -806,13 +812,21 @@ fn cmd_reconcile_nebula_withdrawal(
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
+    let clock = match authority_time_socket {
+        Some(path) => runtime
+            .block_on(prudent_admission::local_time::load_operator_time(&path))
+            .ok(),
+        None => Some(DecisionTimeSource::Point(Arc::new(
+            RegressionCheckedClock::new(Arc::new(SystemClock)),
+        ))),
+    };
     let report = runtime.block_on(prudent_mesh::daemon::nebula_reconcile::reconcile(
         validate_config(config)?,
         nebula_deployment(deployment)?,
         records,
         roster,
         spool,
-        Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))),
+        clock,
     ))?;
     println!(
         "{}",

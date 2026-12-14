@@ -160,6 +160,21 @@ pub(crate) fn load_site_authority(
     cfg: &super::DaemonConfig,
     time: &DecisionTime,
 ) -> Result<SiteAuthority, DaemonError> {
+    load_site_authority_at(cfg, Some(time))
+}
+
+/// Use the independently pinned retained authority to read denials without a live clock.
+#[cfg(feature = "nebula-enrollment")]
+pub(super) fn load_site_authority_for_retained_denials(
+    cfg: &super::DaemonConfig,
+) -> Result<SiteAuthority, DaemonError> {
+    load_site_authority_at(cfg, None)
+}
+
+fn load_site_authority_at(
+    cfg: &super::DaemonConfig,
+    time: Option<&DecisionTime>,
+) -> Result<SiteAuthority, DaemonError> {
     let genesis = load_site_root_pubkey(&cfg.site_root_pubkey_path)?;
     #[cfg(feature = "admission-trust")]
     if let Some(config) = &cfg.site_root_lineage {
@@ -172,8 +187,10 @@ pub(crate) fn load_site_authority(
         let mut store =
             SiteRootLineage::open_existing(&config.path, genesis, &floor).map_err(map_error)?;
         let active = store.active_state(&floor).map_err(map_error)?;
-        if time.interval()?.earliest_ms() < floor.time_floor_ms {
-            return Err(map_error(SiteRootLineageError::ClockRollback));
+        if let Some(time) = time {
+            if time.interval()?.earliest_ms() < floor.time_floor_ms {
+                return Err(map_error(SiteRootLineageError::ClockRollback));
+            }
         }
         return Ok(SiteAuthority {
             root: SiteRootPubkey::new(active.issuer, active.root),
