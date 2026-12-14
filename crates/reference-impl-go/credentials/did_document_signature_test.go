@@ -60,8 +60,15 @@ func TestDIDDocumentSignatureVectors(t *testing.T) {
 			t.Fatalf("%s differs from the independent Go producer", fixture.name)
 		}
 	}
-	if err := VerifyDIDDocumentSignature(read("did.json.sig"), body, pin); err != nil {
+	document, err := VerifyDIDDiscovery(read("did.json.sig"), body, "did:web:site-a.example", pin)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if endpoint, ok := document.ServiceEndpoint("XSiteTrustBundle"); !ok || endpoint != "https://site-a.example/trust.cbor" {
+		t.Fatalf("X-Site discovery endpoint = %q, %v", endpoint, ok)
+	}
+	if _, err := VerifyDIDDiscovery(positive, body, "did:web:site-b.example", pin); !errors.Is(err, ErrIssuer) {
+		t.Fatalf("signed document for another Site: %v", err)
 	}
 	for _, bad := range []string{"wrong-purpose", "bound-elsewhere", "truncated"} {
 		t.Run(bad, func(t *testing.T) {
