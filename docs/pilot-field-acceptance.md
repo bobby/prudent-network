@@ -22,6 +22,62 @@ inventory and configuration in restricted operator storage. Use labels such as
 | Approved limits | Planned outage length, foreground delivery deadlines, actual access-denial deadline, signed status expiry and stale-authorization cutoff, and maximum clock uncertainty. Agree the observation window for missing delivery and the conditions for stopping the drill. |
 | Recovery baseline | Candidate and fallback binaries, backup references, restore verification steps, and access to the local consoles during an uplink outage. Document any signing-key operation independently from the application relay restore. |
 
+Keep the candidate record as a private JSON file with the following fields.
+All durations are in integer milliseconds.
+
+| Field | Content |
+| --- | --- |
+| `version` | `1` |
+| `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the commit and separate app, device and relay artifact hashes in the private record. |
+| `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
+| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
+| `site_time_sources` | An object with strings `a` and `b`. Each operator records the approved time source and what they will check when the Site loses access to it. Use at most 512 characters per Site. |
+| `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
+
+Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
+and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
+in restricted storage. Generate a fresh run identifier for each drill,
+including reruns with identical files. The approval digest binds that run,
+the candidate record and both plans. The withdrawal plan binds the exact
+issuance roster digest.
+
+```sh
+pilot_run_id=$(openssl rand -hex 32)
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" \
+  --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster"
+```
+
+Preflight checks the candidate record, planned delivery routes, receiver
+coverage and exact issuance roster before producing an approval digest. The
+candidate and withdrawal plan must name the same deployment. The isolation
+observation window and the delivery deadlines after an outage restart must
+fit within the planned outage. At the Site, verify that the declared time
+source, actual authority bounds and running source and release artifacts
+match the approved record. Each Site operator reviews the
+candidate record, plans and roster and retains the same
+`approval_sha256` with their confirmation through the agreed authenticated
+channel. Keep each operator's confirmation and its digest in the restricted
+approval record. Before the drill, compare the independently retained approvals
+with the exact files the Sites intend to use.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" \
+  --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
+```
+
+A successful verification supplies the approval digest and both plan digests
+for the evidence checkers. Keep the output with the restricted approval record.
+If any candidate details, roster, route or limit changes, have both operators
+review and approve the updated files before collecting evidence for the new run.
+If preflight rejects a plan, run the corresponding checker with
+`--plan FILE --validate-plan` to see the specific reason. Include
+`--issuance-roster FILE` for the withdrawal checker.
+
 First validate the existing [federation testbed](../dev/federation-testbed/README.md)
 on the pinned candidate. On each physical device, provision only the pilot
 queues and file relays. Check destination restrictions, public directory and
@@ -79,6 +135,50 @@ monotonic elapsed timer for measurements during clock-change exercises.
 | Authority and recovery | Exercise the single-root topology first, then the scoped two-root topology and refusal of an unapproved third authority. Rotate an issuer key, revoke a lost device, and have the second operator restore authority and relay state. Recheck the withdrawal and the current app key after recovery. |
 | Privacy and operability | Check logs, stored state and emitted destinations for unexpected content or identifiers. Use synthetic traffic to test whether issuers, relays, operators and unrelated enrolled devices can read conversations or change the verified correspondent. Inspect who can access restricted audit records. Have the second operator repeat deployment, rollback and restore using the pinned instructions. |
 
+## Record the measured two-Site outage
+
+Before cutting any links, generate a private worksheet against the recorded
+Site approvals.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py outage-worksheet \
+    --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+    --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+    --issuance-roster "$private_credential_roster" \
+    --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+    > "$private_outage_observations"
+)
+```
+
+Use a common observer with a monotonic timer to measure the interval when
+both Sites were isolated at the same time. In `window_ms`, record the elapsed
+milliseconds from the second Site's disconnection until either Site
+regains an uplink or cellular path. Link the restricted timer evidence in
+`window_evidence` using an opaque reference such as `ev-8001`. Leave both
+fields null if the shared interval could not be established.
+
+In the `sites` entries for `a` and `b`, record each Site's observation
+during that interval. Leave an unobserved Site at `"outcome":"missing"`.
+For a complete observation, use `"outcome":"observed"`, an opaque
+`evidence` reference, and these fields.
+
+| Field | Observation |
+| --- | --- |
+| `uplinks_disconnected` | Boolean. All approved internet uplinks were unavailable during the recorded interval. |
+| `cellular_disconnected` | Boolean. No participating endpoint could fall back to cellular data during the recorded interval. |
+| `local_service_reachable` | Boolean. The local messaging and file services remained reachable from the retained control. |
+| `clock_uncertainty_ms` | Integer. The upper bound established by the approved time-source checks during this interval. Leave the Site observation missing if the bound could not be established. |
+
+The joint review compares the shared outage interval with the approved
+minimum isolation observation and planned outage cap. It rejects isolation
+route observations longer than the shared interval and requires both Site
+observations to meet the approved clock uncertainty bound. Keep the source
+measurements private. The separate expiry, clock-change and recovery drills
+still require observations of authority and traffic outcomes.
+
 ## Record privacy and retention at each Site
 
 Before testing, have both Site operators approve the expected destinations,
@@ -127,9 +227,27 @@ synthetic labels, field categories, outcomes, and opaque evidence references.
 
 The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)
 compares operator-recorded text and file results against the approved route
-plan. Before the drill, save the plan and retain its exact SHA-256 separately
-with the operators' approval. Keep the plan and observations in restricted
-storage. Use the same plan for all results from that run.
+plan. Use its digest from the [verified candidate approval](#before-the-drill).
+Keep the plan and observations in restricted storage. Use the same plan for
+all results from that run.
+
+To draft the route plan, save a private JSON file with the `version`,
+`endpoints` and `deadlines_ms` fields below. Supply the actual planned
+device roster and the timing limits the two Sites will review.
+
+```sh
+(
+  umask 077
+  python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+    --draft-plan-from "$private_delivery_inputs" > "$draft_delivery_plan"
+)
+```
+
+The draft exercises every device in both cross-Site directions over Nebula
+and as a sender and receiver in both local delivery modes. It uses one
+client behind a router at each Site for the two isolation directions. Both
+operators review the proposed pairs against the actual topology and adjust
+the routes before approval.
 
 The plan is a JSON object with these four fields.
 
@@ -149,9 +267,21 @@ non-delivery during complete isolation. Use the planned window to observe both
 the sender and receiver before restoring connectivity or enabling an alternate
 path. Record the alternate path and recovery separately.
 
-Save observations in a JSON object with `version: 1`, the approved digest in
-`plan_sha256`, and an `observations` array. Each observation includes the exact
-planned `mode`, `sender`, and `receiver`, plus the following fields.
+Create a private worksheet from the approved plan and run digests.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
+    --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+    --approval-sha256 "$approved_run_digest" --worksheet > "$private_observations"
+)
+```
+
+The worksheet starts every planned route with `"outcome":"missing"`.
+Update each row as the observation is collected. Keep the planned `mode`,
+`sender` and `receiver` and the verified digests from the worksheet.
 
 - For a completed observation use `"outcome":"observed"`, an opaque
   `"evidence":"ev-0001"` reference, a boolean `text_matches`, and monotonic
@@ -171,6 +301,7 @@ planned `mode`, `sender`, and `receiver`, plus the following fields.
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-delivery.py \
   --plan "$private_plan" --approved-plan-sha256 "$approved_plan_digest" \
+  --approval-sha256 "$approved_run_digest" \
   --results "$private_observations" > delivery-summary.json
 ```
 
@@ -184,13 +315,20 @@ privacy, and operator sign-off using the field cases above.
 
 ## Check effective Nebula withdrawal
 
-Approve a withdrawal plan alongside the delivery plan and retain its SHA-256
-with the two Site operators. Use restricted evidence storage for the plan,
-results, certificate and receiver mappings, signed publication and receipts.
+Use the withdrawal plan digest from the [verified candidate approval](#before-the-drill).
+Keep the plan, results, certificate and receiver mappings, signed publication
+and receipts in restricted evidence storage.
 The evidence checker verifies the exact signed publication under the approved
-publisher and deployment. Keep the separate
-[receiver acknowledgement check](../dev/federation-testbed/scripts/nebula-check-acknowledgements.py)
-with the observations for each traffic run and recovery case.
+publisher and deployment, and checks a receiver acknowledgement for every
+approved receiver in each traffic run and recovery case.
+
+Before approving the plan, have the issuer export the selected device's
+credential roster from the verified pre-withdrawal backup. Use the planned
+baseline time minus the approved clock uncertainty as the export cutoff.
+Include every fingerprint in that export, including the initial certificate
+and overlapping renewals. Prevent new issuance for the test device between
+the baseline backup and its recorded withdrawal. The issuer retains the
+full backup and its digest for the reviewer. [Issuance inventory procedures](../dev/federation-testbed/README.md)
 
 Use the publisher pin provisioned for the deployment when computing the
 binding recorded in the plan.
@@ -212,27 +350,46 @@ The withdrawal plan contains the following fields.
 | Field | Content |
 | --- | --- |
 | `version` | `1` |
-| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id` and the approved array of `cases`. Include `ordinary` for every receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
+| `receivers` | Every receiver where the retired device could reach protected services, using labels such as `a-r01` and `b-r01`. Each object contains an `id`, the approved array of `cases`, and a nonempty array of `paths`. Each path is one enabled IPv4/IPv6 and transport combination, using `ipv4-tcp`, `ipv4-udp`, `ipv6-tcp` or `ipv6-udp`. Include every combination that can reach the protected services being tested. Include `ordinary` for each receiver, `delayed-apply`, `failed-apply` and `restart` for at least one receiver, and `older-restore` for at least one receiver. |
 | `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
-| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each still-valid certificate of the withdrawn device. Include the original and overlapping renewal and confirm coverage against the issuance inventory. |
-| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. Set the deadline for observed denial and the observation window for sustained denial. |
+| `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each certificate in the exported roster. |
+| `issuance_baseline` | An object with the roster export's exact `roster_sha256`, the test device's `subject` thumbprint, and the approved `earliest_baseline_ms` used for the export. |
+| `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
+| `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. By the deadline the watch must start after acknowledgement and observed denial, and the retained-client probe must succeed during the watch. Set the minimum length of the sustained-denial watch. |
 
-Record one result for every receiver, case and credential in the plan. Use
-a JSON object with `version: 1`, `plan_sha256`, the publication's
-`withdrawal_generation`, its exact file digest in `withdrawal_snapshot_sha256`,
-and an `observations` array. Each row has
-`receiver`, `case`, `credential`, `outcome`, and an opaque `evidence`
-reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
+Record one result for every receiver, case, credential and path in the plan.
+Use literal overlay addresses for the probes so each records the intended
+address family. Record the observed transport and family in restricted
+evidence. Repeat the baseline and retained-device control on that same path.
+
+```sh
+(
+  umask 077
+  set -C
+  python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
+    --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+    --approval-sha256 "$approved_run_digest" --issuance-roster "$private_credential_roster" \
+    --worksheet > "$private_withdrawal_observations"
+)
+```
+
+Each row starts as missing. When the issuer publishes the withdrawal, replace
+the worksheet's two blank publication fields with its `withdrawal_generation`
+and exact file digest in `withdrawal_snapshot_sha256`. Record the probes in
+the existing rows and retain the worksheet's plan and approval digests.
+Each row has `receiver`, `case`, `credential`, `path`, `outcome`, and an
+opaque `evidence` reference such as `ev-0001`. A failed probe uses `"outcome":"failed"`.
 A missing probe may be omitted or recorded with `"outcome":"missing"` and
 either an evidence reference or `null`.
 
 For `"outcome":"observed"`, include these additional fields.
 
 - Record `baseline_allowed` from the pre-withdrawal traffic check with that
-  certificate and `control_delivered` from the unaffected client's traffic
-  after denial. For live cases also observe the connection carrying traffic
-  before withdrawal. Record `credential_valid_for_ms`, a conservative
+  certificate. Record `control_delivered_ms` from the unaffected client's
+  successful probe on the same path during the watch, or `null` if there was
+  no successful probe. For TCP in live cases also observe the connection carrying
+  traffic before withdrawal. Record `credential_valid_for_ms`, a conservative
   lower bound in milliseconds from the case's elapsed-time origin to the
   earliest the tested certificate could expire at the receiver. Use the
   certificate's expiry, the receiver's time at that origin, and the
@@ -241,37 +398,88 @@ For `"outcome":"observed"`, include these additional fields.
   restricted record. The bound must extend beyond the end of the watch.
 - Record `applied_generation` and monotonic `apply_ms` at the receiver's
   acknowledgement or confirmed recovery of the already acknowledged
-  generation. The acknowledgement must be recorded by the end of the watch.
-  Record `fresh_denial_ms` at the first observed sustained
-  rejection of fresh access. For `ordinary`, `delayed-apply` and
+  generation. Record that acknowledgement before starting the watch.
+  Record `fresh_denial_ms` at the first observed sustained rejection of fresh
+  access on that path. For TCP in `ordinary`, `delayed-apply` and
   `failed-apply`, also record `established_denial_ms` for the connection
-  that was already carrying traffic.
+  that was already carrying traffic. For UDP, use fresh datagrams with a
+  successful response as the positive control and observe their denial.
 - Use the issuer decision as the elapsed-time origin for `ordinary`, restored
   publisher reachability for `delayed-apply`, the retry for `failed-apply`,
   and startup of the recovered receiver for `restart` and `older-restore`.
   Keep the complete decision-to-denial timeline in restricted evidence. Test
   fresh access against the running receiver after startup.
 - Record `watch_started_ms` from the same elapsed-time origin. Start the
-  watch after all required denial outcomes and record its measured duration
-  as `sustained_ms`. Exercise both the denied path and retained control
-  throughout that window.
+  watch by the approved deadline, after acknowledgement and all required
+  denial outcomes. Record its measured duration as `sustained_ms`. Exercise
+  both the denied path and retained control throughout that window. Record
+  the first successful retained-client probe during the watch. It must
+  succeed by the deadline. The aggregate `max_denial_ms` reports the latest
+  time at which a successful control qualified the observed denial per
+  complete case.
+
+Capture one receipt for each receiver and case, shared by all its paths and
+credentials. Capture it after the receiver acknowledges the publication and
+by the end of each applicable watch. Use the ID approved for that
+case and the receiver's independently retained state.
+
+```sh
+python3 -B dev/federation-testbed/scripts/nebula-receiver-apply.py \
+  --config-dir "$receiver_config" --continuity-dir "$receiver_state" \
+  status --receipt "$receiver" --collection-id "$case_id"
+```
+
+Collect through the authenticated
+receiver console or operator channel and retain the original receipt as
+`<case>-<receiver>.json` in the restricted receipt directory. The receipt is
+an operator-collected record. Keep its origin and capture time with the
+restricted evidence for review.
 
 ```sh
 python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py \
   --plan "$private_withdrawal_plan" --approved-plan-sha256 "$approved_withdrawal_digest" \
+  --approval-sha256 "$approved_run_digest" \
+  --issuance-roster "$private_credential_roster" \
   --results "$private_withdrawal_observations" \
   --snapshot "$verified_signed_publication" --publisher "$publisher_pin" \
-  --prudent-meshd "$prudent_meshd" > withdrawal-summary.json
+  --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" > withdrawal-summary.json
 ```
 
-The checker returns 0 when the verified publication covers every approved
-fingerprint and all observations pass. It returns 1 for failed or incomplete
-coverage, including withdrawals with missing issuance records, and 2 for
-invalid records or a mismatched publication. Its summary contains counts
-and the maximum observed application and denial times for complete passing
-cases. Receiver and credential labels, fingerprints, raw receipts and
-evidence references stay in restricted storage. The reviewer still checks
-field captures, receiver receipts, group removal and outage limits.
+The checker returns 0 when the planned certificates match the approved
+issuance roster, the verified publication advances that baseline and covers
+every approved fingerprint, all traffic observations pass, and all receipts
+acknowledge the verified inventory with no pending reload. It returns 1 for failed or
+incomplete evidence, including withdrawals with missing issuance records,
+and 2 for an invalid plan, observations document or publication. The summary
+counts receipts and expected and passing observations for each planned path.
+It reports maximum application and denial times for complete passing cases. Receiver and credential labels, fingerprints,
+collection IDs, raw receipts and evidence references stay in restricted
+storage. The reviewer checks receipt provenance, field captures, group
+removal and outage limits.
+
+## Review both evidence sets
+
+Use the recorded Site approvals to check the measured outage, delivery and
+withdrawal together. The command verifies the candidate and both plans again
+and supplies the plan and run digests to the individual evidence checkers.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --outage-results "$private_outage_observations" \
+  --delivery-results "$private_observations" --withdrawal-results "$private_withdrawal_observations" \
+  --issuance-roster "$private_credential_roster" --snapshot "$verified_signed_publication" \
+  --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" --receipt-directory "$private_receipts" \
+  > pilot-evidence-summary.json
+```
+
+The command returns 0 if all three checks pass, 1 for incomplete or failed
+observations, and 2 for invalid approvals or inputs. For valid inputs the
+summary contains the three aggregate reports. Use the individual checkers to
+diagnose invalid evidence. The correspondent, privacy, recovery and
+independent review criteria still require their own records.
 
 ## Return to baseline and sign off
 

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Check roster coverage and delivery observations for the two-Site pilot."""
+"""Draft delivery routes and check observations for the two-Site pilot."""
 
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import re
 import sys
 
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, approved_inputs, bounded_list, duration, object_fields, text_pattern,
+    EVIDENCE, SHA256, InputError, approved_inputs, approved_plan, bounded_list, duration,
+    object_fields, observation_worksheet, read_json, text_pattern, version_one,
 )
 
 MAX_ENDPOINTS = 128
@@ -64,6 +66,8 @@ def route_key(row, roster):
 
 def plan_from(plan):
     object_fields(plan, {"version", "endpoints", "deadlines_ms", "routes"}, "plan")
+    if not version_one(plan["version"]):
+        raise InputError("unsupported delivery plan version")
     roster, routed_endpoints = roster_from(plan["endpoints"])
     deadlines = plan["deadlines_ms"]
     object_fields(deadlines, set(ALL_MODES), "deadline")
@@ -108,7 +112,37 @@ def plan_from(plan):
     return roster, deadlines, routes
 
 
-def isolation_result(row, required_window):
+def draft_plan(path):
+    _, inputs = read_json(path)
+    object_fields(inputs, {"version", "endpoints", "deadlines_ms"}, "draft input")
+    if not version_one(inputs["version"]):
+        raise InputError("unsupported draft input version")
+    roster, routed = roster_from(inputs["endpoints"])
+    site_a, site_b = (
+        sorted(label for label, site in roster.items() if site == expected_site)
+        for expected_site in ("a", "b")
+    )
+    routes = []
+    for index in range(max(len(site_a), len(site_b))):
+        a = site_a[index % len(site_a)]
+        b = site_b[index % len(site_b)]
+        routes.extend((("nebula-online", a, b), ("nebula-online", b, a)))
+    for site in (site_a, site_b):
+        for sender, receiver in zip(site, site[1:] + site[:1], strict=True):
+            routes.extend((("plain-lan", sender, receiver), ("outage-restarted", sender, receiver)))
+    routed_a = next(label for label in site_a if label in routed)
+    routed_b = next(label for label in site_b if label in routed)
+    routes.extend(((ISOLATION, routed_a, routed_b), (ISOLATION, routed_b, routed_a)))
+    plan = {
+        **inputs,
+        "endpoints": sorted(inputs["endpoints"], key=lambda endpoint: endpoint["id"]),
+        "routes": [{"mode": mode, "sender": sender, "receiver": receiver} for mode, sender, receiver in routes],
+    }
+    plan_from(plan)
+    return plan
+
+
+def isolation_result(row, required_window, maximum_window):
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "observation_ms",
         "text_received", "file_received", "text_sender_state", "file_sender_state",
@@ -124,10 +158,12 @@ def isolation_result(row, required_window):
         return "unexpected-delivery"
     if row["observation_ms"] < required_window:
         return "incomplete-window"
+    if maximum_window is not None and row["observation_ms"] > maximum_window:
+        return "outside-outage-window"
     return "pass"
 
 
-def delivery_result(row, deadlines):
+def delivery_result(row, deadlines, maximum_isolation_ms):
     outcome = row["outcome"]
     if outcome not in ("observed", "failed", "missing"):
         raise InputError("unsupported delivery outcome")
@@ -139,7 +175,7 @@ def delivery_result(row, deadlines):
             raise InputError("invalid restricted evidence reference")
         return outcome, None
     if row["mode"] == ISOLATION:
-        return isolation_result(row, deadlines["observation"]), None
+        return isolation_result(row, deadlines["observation"], maximum_isolation_ms), None
     object_fields(row, {
         "mode", "sender", "receiver", "outcome", "evidence", "text_matches",
         "text_ms", "file_ms", "sent_sha256", "received_sha256",
@@ -157,8 +193,8 @@ def delivery_result(row, deadlines):
     return "pass", (row["text_ms"], row["file_ms"])
 
 
-def summarize(approved, observed, approved_digest):
-    plan, results = approved_inputs(approved, observed, approved_digest)
+def summarize(approved, observed, approved_digest, approval_digest, maximum_isolation_ms):
+    plan, results = approved_inputs(approved, observed, approved_digest, approval_digest)
     roster, deadlines, routes = plan_from(plan)
     outcomes = {}
     for row in bounded_list(results["observations"], MAX_ROUTES, "observed route"):
@@ -167,7 +203,7 @@ def summarize(approved, observed, approved_digest):
         key = route_key(row, roster)
         if key not in routes or key in outcomes:
             raise InputError("unplanned or duplicate observation")
-        outcomes[key] = delivery_result(row, deadlines[key[0]])
+        outcomes[key] = delivery_result(row, deadlines[key[0]], maximum_isolation_ms)
 
     summary = {}
     for mode in MODES:
@@ -186,7 +222,7 @@ def summarize(approved, observed, approved_digest):
     isolation = {
         "expected": len(isolation_routes),
         **{name: isolation_counts[name] for name in (
-            "pass", "missing", "failed", "unexpected-delivery", "incomplete-window",
+            "pass", "missing", "failed", "unexpected-delivery", "incomplete-window", "outside-outage-window",
         )},
     }
     return {
@@ -200,14 +236,54 @@ def summarize(approved, observed, approved_digest):
     }
 
 
+def worksheet(args):
+    plan = approved_plan(args.plan, args.approved_plan_sha256, args.approval_sha256)
+    _, _, routes = plan_from(plan)
+    rows = ({"mode": mode, "sender": sender, "receiver": receiver}
+            for mode, sender, receiver in sorted(routes))
+    return observation_worksheet(args.approved_plan_sha256, args.approval_sha256, rows)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--plan", type=Path, required=True)
-    parser.add_argument("--approved-plan-sha256", required=True)
-    parser.add_argument("--results", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--draft-plan-from", type=Path, metavar="FILE",
+                      help="write a draft from a roster and delivery limits")
+    mode.add_argument("--plan", type=Path, help="check observations against this approved plan")
+    parser.add_argument("--approved-plan-sha256")
+    parser.add_argument("--approval-sha256")
+    parser.add_argument("--maximum-isolation-ms", type=int, help="measured overlap of both Site outages")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--results", type=Path)
+    output.add_argument("--validate-plan", action="store_true", help="validate a plan before approval")
+    output.add_argument("--worksheet", action="store_true", help="list planned observations as missing")
     args = parser.parse_args(argv)
+    if args.maximum_isolation_ms is not None and (args.results is None or not duration(args.maximum_isolation_ms)):
+        parser.error("--maximum-isolation-ms requires results and a bounded duration")
+    approvals = (args.approved_plan_sha256, args.approval_sha256)
+    if args.draft_plan_from is not None:
+        if args.validate_plan or args.worksheet or args.results is not None or any(approval is not None for approval in approvals):
+            parser.error("--draft-plan-from uses only the draft input")
+    elif args.validate_plan:
+        if any(option is not None for option in approvals):
+            parser.error("--validate-plan uses the plan alone")
+    elif any(option is None for option in approvals) or (not args.worksheet and args.results is None):
+        parser.error("--plan needs both approval digests and either --worksheet or --results")
     try:
-        report = summarize(args.plan, args.results, args.approved_plan_sha256)
+        if args.draft_plan_from is not None:
+            print(json.dumps(draft_plan(args.draft_plan_from), indent=2, sort_keys=True))
+            return 0
+        if args.validate_plan:
+            raw, plan = read_json(args.plan)
+            plan_from(plan)
+            print(json.dumps({"measurement": "pilot-delivery-plan",
+                              "plan_sha256": hashlib.sha256(raw).hexdigest()}))
+            return 0
+        if args.worksheet:
+            print(json.dumps(worksheet(args), indent=2))
+            return 0
+        report = summarize(args.plan, args.results, args.approved_plan_sha256, args.approval_sha256,
+                           args.maximum_isolation_ms)
     except InputError as error:
         print(f"invalid pilot delivery record: {error}", file=sys.stderr)
         return 2

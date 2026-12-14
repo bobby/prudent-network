@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Check both Sites' candidate approvals and review the field observations."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pilot_outage
+from pilot_evidence import (
+    SHA256, InputError, duration, invalid_constant, object_fields, read_json,
+    text_pattern, unique_object, version_one,
+)
+
+MAX_CHECK_REPORT_BYTES = 64 * 1024
+MAX_PRIVATE_RECORD_CHARS = 64 * 1024
+MAX_TIME_SOURCE_CHARS = 512
+GIT_TREE = re.compile(r"[0-9a-f]{40}")
+
+
+def candidate_from(path):
+    raw, candidate = read_json(path)
+    object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
+                              "site_time_sources", "private_record"}, "candidate record")
+    if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
+        raise InputError("invalid candidate record version or Git tree")
+    if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
+        raise InputError("invalid candidate deployment")
+    private_record = candidate["private_record"]
+    if (not isinstance(private_record, str) or len(private_record) > MAX_PRIVATE_RECORD_CHARS
+            or not private_record.strip()):
+        raise InputError("missing or overlong private candidate record")
+    sources = candidate["site_time_sources"]
+    object_fields(sources, {"a", "b"}, "Site time sources")
+    if any(not isinstance(source, str) or len(source) > MAX_TIME_SOURCE_CHARS
+           or not source.strip() for source in sources.values()):
+        raise InputError("both Sites need a bounded time source description")
+    limits = candidate["operating_limits"]
+    object_fields(limits, {"planned_outage_ms", "signed_status_max_age_ms",
+                           "retained_authority_max_age_ms", "max_clock_uncertainty_ms"}, "operating limits")
+    if any(not duration(value, minimum=1) for key, value in limits.items()
+           if key != "max_clock_uncertainty_ms") or not duration(limits["max_clock_uncertainty_ms"]):
+        raise InputError("invalid candidate operating limit")
+    if limits["retained_authority_max_age_ms"] > limits["signed_status_max_age_ms"]:
+        raise InputError("retained authority bound exceeds the signed status age bound")
+    return raw, candidate
+
+
+def candidate_binding(args):
+    if not text_pattern(args.run_id, SHA256) or args.run_id == "0" * 64:
+        raise InputError("invalid pilot run identifier")
+    candidate_bytes, candidate = candidate_from(args.candidate_record)
+    delivery_digest, delivery = validated_plan("delivery", args.delivery_plan)
+    withdrawal_digest, withdrawal = validated_plan(
+        "withdrawal", args.withdrawal_plan, "--issuance-roster", args.issuance_roster,
+    )
+    if withdrawal["deployment"] != candidate["deployment"]:
+        raise InputError("candidate deployment does not match the withdrawal plan")
+    deadlines = delivery["deadlines_ms"]
+    if max(deadlines["outage-isolated"]["observation"],
+           *deadlines["outage-restarted"].values()) > candidate["operating_limits"]["planned_outage_ms"]:
+        raise InputError("delivery observation or restart deadline exceeds the planned outage")
+    binding = {
+        "version": 1,
+        "purpose": "two-site-pilot-candidate-approval",
+        "run_id": args.run_id,
+        "candidate_record_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
+        "delivery_plan_sha256": delivery_digest,
+        "withdrawal_plan_sha256": withdrawal_digest,
+    }
+    encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
+    binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return binding, candidate["operating_limits"] | {
+        "minimum_isolation_ms": deadlines["outage-isolated"]["observation"],
+    }
+
+
+def verify_site_digests(args, binding):
+    approvals = (args.site_a_approved_sha256, args.site_b_approved_sha256)
+    if not all(text_pattern(approval, SHA256) for approval in approvals):
+        raise InputError("invalid recorded Site approval digest")
+    if approvals[0] != approvals[1]:
+        raise InputError("the two recorded Site approvals differ")
+    if approvals[0] != binding["approval_sha256"]:
+        raise InputError("run, candidate record or plan differs from the jointly approved version")
+
+
+def check_report(kind, measurement, *arguments, description=None):
+    script = Path(__file__).with_name(f"check-pilot-{kind}.py")
+    try:
+        result = subprocess.run(
+            (sys.executable, "-B", script, *arguments), capture_output=True, timeout=30,
+        )
+        if result.returncode not in (0, 1) or len(result.stdout) > MAX_CHECK_REPORT_BYTES:
+            raise InputError("invalid checker result")
+        report = json.loads(result.stdout, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        if not isinstance(report, dict) or report.get("measurement") != measurement:
+            raise InputError("unexpected checker report")
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        subject = description or f"{kind} evidence with the approved files"
+        raise InputError(f"unable to check {subject}") from error
+    return result.returncode == 0, report
+
+
+def validated_plan(kind, path, *arguments):
+    raw, plan = read_json(path)
+    valid, report = check_report(
+        kind, f"pilot-{kind}-plan", "--plan", path, "--validate-plan", *arguments,
+        description=f"{kind} plan",
+    )
+    digest = report.get("plan_sha256")
+    if not valid or digest != hashlib.sha256(raw).hexdigest():
+        raise InputError(f"invalid or changed {kind} plan")
+    return digest, plan
+
+
+def review_evidence(args, binding, limits):
+    approval = binding["approval_sha256"]
+    outage = pilot_outage.summarize(args.outage_results, approval, limits)
+    maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
+    common = ("--approval-sha256", approval)
+    delivery_pass, delivery = check_report(
+        "delivery", "foreground-pilot-delivery",
+        "--plan", args.delivery_plan, "--approved-plan-sha256", binding["delivery_plan_sha256"],
+        "--results", args.delivery_results, "--maximum-isolation-ms", str(maximum_isolation), *common,
+    )
+    withdrawal_pass, withdrawal = check_report(
+        "withdrawal", "observed-pilot-withdrawal",
+        "--plan", args.withdrawal_plan, "--approved-plan-sha256", binding["withdrawal_plan_sha256"],
+        "--results", args.withdrawal_results, *common,
+        "--issuance-roster", args.issuance_roster, "--snapshot", args.snapshot,
+        "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
+        "--receipt-directory", args.receipt_directory,
+    )
+    passed = delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
+    return (0 if passed else 1), {
+        "version": 1,
+        "measurement": "jointly-approved-pilot-evidence",
+        "review_checks_pass": passed,
+        "outage": outage,
+        "delivery": delivery,
+        "withdrawal": withdrawal,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    files = argparse.ArgumentParser(add_help=False)
+    files.add_argument("--run-id", required=True)
+    files.add_argument("--candidate-record", type=Path, required=True)
+    files.add_argument("--delivery-plan", type=Path, required=True)
+    files.add_argument("--withdrawal-plan", type=Path, required=True)
+    files.add_argument("--issuance-roster", type=Path, required=True)
+    commands.add_parser("prepare", parents=[files], help="compute the digest to review at both Sites")
+    approvals = argparse.ArgumentParser(add_help=False)
+    approvals.add_argument("--site-a-approved-sha256", required=True)
+    approvals.add_argument("--site-b-approved-sha256", required=True)
+    commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
+    commands.add_parser("outage-worksheet", parents=[files, approvals],
+                        help="list required outage observations for the approved run")
+    review = commands.add_parser("review", parents=[files, approvals],
+                                 help="check outage, delivery and withdrawal evidence for the approved run")
+    for name in ("outage-results", "delivery-results", "withdrawal-results", "snapshot", "publisher",
+                 "prudent-meshd", "receipt-directory"):
+        review.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        binding, limits = candidate_binding(args)
+        if args.command == "prepare":
+            status, report = 0, binding
+        else:
+            verify_site_digests(args, binding)
+            if args.command == "verify":
+                status, report = 0, binding | {"matching_site_digests": 2}
+            elif args.command == "outage-worksheet":
+                status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
+            else:
+                status, report = review_evidence(args, binding, limits)
+    except InputError as error:
+        print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

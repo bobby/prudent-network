@@ -1,0 +1,70 @@
+"""Cross-check the measured two-Site outage with the approved operating limits."""
+
+from pilot_evidence import (
+    EVIDENCE, InputError, duration, object_fields, read_json, text_pattern, version_one,
+)
+
+SITES = ("a", "b")
+NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
+MAX_RESULTS_BYTES = 4096
+
+
+def worksheet(approval_sha256):
+    return {
+        "version": 1,
+        "approval_sha256": approval_sha256,
+        "window_ms": None,
+        "window_evidence": None,
+        "sites": {site: {"outcome": "missing", "evidence": None} for site in SITES},
+    }
+
+
+def check_site(row, allowed_uncertainty):
+    if isinstance(row, dict) and row.get("outcome") == "missing":
+        object_fields(row, {"outcome", "evidence"}, "missing Site outage observation")
+        if row["evidence"] is not None and not text_pattern(row["evidence"], EVIDENCE):
+            raise InputError("invalid missing Site outage evidence reference")
+        return "missing"
+    object_fields(row, {"outcome", "evidence", "clock_uncertainty_ms", *NETWORK_CHECKS},
+                  "Site outage observation")
+    if (row["outcome"] != "observed" or not text_pattern(row["evidence"], EVIDENCE)
+            or not duration(row["clock_uncertainty_ms"])
+            or any(type(row[field]) is not bool for field in NETWORK_CHECKS)):
+        raise InputError("invalid Site outage observation")
+    if not all(row[field] for field in NETWORK_CHECKS):
+        return "network-mismatch"
+    if row["clock_uncertainty_ms"] > allowed_uncertainty:
+        return "clock-over-limit"
+    return "pass"
+
+
+def summarize(path, approval_sha256, limits):
+    _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
+    object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence", "sites"},
+                  "outage results")
+    if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
+        raise InputError("outage results do not refer to the jointly approved pilot run")
+    window = results["window_ms"]
+    window_evidence = results["window_evidence"]
+    if window is None and window_evidence is None:
+        window_result = "missing"
+    elif not duration(window) or not text_pattern(window_evidence, EVIDENCE):
+        raise InputError("invalid outage window or evidence reference")
+    elif window < limits["minimum_isolation_ms"]:
+        window_result = "short-window"
+    elif window > limits["planned_outage_ms"]:
+        window_result = "outside-planned-window"
+    else:
+        window_result = "pass"
+    object_fields(results["sites"], set(SITES), "Site outage observations")
+    outcomes = [check_site(results["sites"][site], limits["max_clock_uncertainty_ms"])
+                for site in SITES]
+    return {
+        "window_ms": window,
+        "window_result": window_result,
+        "sites": {
+            "expected": len(SITES),
+            **{key: outcomes.count(key) for key in ("pass", "missing", "network-mismatch", "clock-over-limit")},
+        },
+        "outage_checks_pass": window_result == "pass" and all(outcome == "pass" for outcome in outcomes),
+    }
