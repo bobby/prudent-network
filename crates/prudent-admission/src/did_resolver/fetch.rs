@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
-use reqwest::Client;
+use prudent_core::credentials::MAX_DID_URI_LEN;
+use reqwest::{Client, ClientBuilder};
 use thiserror::Error;
 
 use super::document::{DidDocument, DidParseError, MAX_DID_DOCUMENT_BYTES};
@@ -42,6 +43,10 @@ pub enum ResolverError {
     /// DID Document parse failed.
     #[error("document parse failed: {0}")]
     Parse(#[from] DidParseError),
+
+    /// The fetched document claims a different identity.
+    #[error("DID Document id does not match the requested DID")]
+    DocumentIdMismatch,
 }
 
 /// Cache entry holding the parsed document + the raw bytes (needed
@@ -101,9 +106,7 @@ impl DidResolver {
         capacity: usize,
         ttl: Duration,
     ) -> Result<Self, ResolverError> {
-        let client = Client::builder()
-            .timeout(timeout)
-            .https_only(true)
+        let client = Self::client_builder(timeout)
             .build()
             .map_err(|e| ResolverError::Http(format!("client build: {e}")))?;
         let cap = std::num::NonZeroUsize::new(capacity).unwrap_or(
@@ -115,6 +118,13 @@ impl DidResolver {
             cache: Arc::new(Mutex::new(LruCache::new(cap))),
             ttl,
         })
+    }
+
+    fn client_builder(timeout: Duration) -> ClientBuilder {
+        Client::builder()
+            .timeout(timeout)
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
     }
 
     /// Resolve `did:web:host` → `DidDocument`. Returns cached entry
@@ -151,9 +161,9 @@ impl DidResolver {
         }
 
         let url = did_web_to_url(did_uri)?;
-        let resp = self
+        let mut resp = self
             .client
-            .get(&url)
+            .get(url)
             .send()
             .await
             .map_err(|e| ResolverError::Http(format!("{e}")))?;
@@ -165,32 +175,36 @@ impl DidResolver {
         }
         // Length-cap check before consuming the body — saves bandwidth
         // on adversarial inputs (L7).
-        if let Some(content_length) = resp.content_length() {
-            if content_length as usize > MAX_DID_DOCUMENT_BYTES {
-                return Err(ResolverError::BodyTooLarge);
-            }
-        }
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| ResolverError::Http(format!("body read: {e}")))?;
-        if body.len() > MAX_DID_DOCUMENT_BYTES {
+        if resp
+            .content_length()
+            .is_some_and(|length| length > MAX_DID_DOCUMENT_BYTES as u64)
+        {
             return Err(ResolverError::BodyTooLarge);
         }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| ResolverError::Http(format!("body read: {e}")))?
+        {
+            if chunk.len() > MAX_DID_DOCUMENT_BYTES - body.len() {
+                return Err(ResolverError::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
         let document = DidDocument::parse(&body)?;
-        let body_vec = body.to_vec();
+        if document.id != did_uri {
+            return Err(ResolverError::DocumentIdMismatch);
+        }
         self.cache_put(
             did_uri.to_string(),
             CachedDocument {
                 document: document.clone(),
-                body: body_vec.clone(),
+                body: body.clone(),
                 fetched_at: Instant::now(),
             },
         );
-        Ok(ResolvedDocument {
-            document,
-            body: body_vec,
-        })
+        Ok(ResolvedDocument { document, body })
     }
 
     /// Borrow the cached raw `did.json` body bytes (for use with
@@ -290,20 +304,27 @@ impl DidResolver {
 ///
 /// Phase 1A.3 supports the host-only form. Path-based dids are a
 /// follow-up (the spec calls them out as less common in practice).
-pub(crate) fn did_web_to_url(did_uri: &str) -> Result<String, ResolverError> {
-    let rest = did_uri
-        .strip_prefix("did:web:")
-        .ok_or_else(|| ResolverError::UnsupportedDid(did_uri.to_string()))?;
-    if rest.is_empty() {
-        return Err(ResolverError::UnsupportedDid(did_uri.to_string()));
+pub(crate) fn did_web_to_url(did_uri: &str) -> Result<reqwest::Url, ResolverError> {
+    let invalid =
+        || ResolverError::UnsupportedDid("expected a host-only did:web identifier".into());
+    let rest = did_uri.strip_prefix("did:web:").ok_or_else(invalid)?;
+    if did_uri.len() > MAX_DID_URI_LEN
+        || rest.is_empty()
+        || !rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-')
+    {
+        return Err(invalid());
     }
-    if rest.contains(':') {
-        // Path-based DID — Phase 1A.3 doesn't support it.
-        return Err(ResolverError::UnsupportedDid(format!(
-            "path-based did:web not yet supported: {did_uri}"
-        )));
+    let url = reqwest::Url::parse(&format!("https://{rest}/.well-known/did.json"))
+        .map_err(|_| invalid())?;
+    if !url
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(rest))
+    {
+        return Err(invalid());
     }
-    Ok(format!("https://{rest}/.well-known/did.json"))
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -313,7 +334,7 @@ mod tests {
     #[test]
     fn did_web_to_url_host_only() {
         assert_eq!(
-            did_web_to_url("did:web:site.example").unwrap(),
+            did_web_to_url("did:web:site.example").unwrap().as_str(),
             "https://site.example/.well-known/did.json"
         );
     }
@@ -335,6 +356,112 @@ mod tests {
     fn did_web_to_url_rejects_empty_host() {
         let err = did_web_to_url("did:web:").unwrap_err();
         assert!(matches!(err, ResolverError::UnsupportedDid(_)));
+    }
+
+    #[test]
+    fn did_web_requires_a_bounded_plain_host() {
+        for did in [
+            "did:web:site.example/path".to_owned(),
+            "did:web:site.example?query".to_owned(),
+            "did:web:site.example#fragment".to_owned(),
+            "did:web:site.example%3A8443".to_owned(),
+            "did:web:127.1".to_owned(),
+            format!("did:web:{}.example", "s".repeat(MAX_DID_URI_LEN)),
+        ] {
+            assert!(matches!(
+                did_web_to_url(&did),
+                Err(ResolverError::UnsupportedDid(_))
+            ));
+        }
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn only_caches_bounded_https_documents_for_the_requested_site() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const HOST: &str = "site.example";
+        const DID: &str = "did:web:site.example";
+        const VALID_BODY: &str = r#"{"id":"did:web:site.example"}"#;
+        let key = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+        let pin = reqwest::Certificate::from_der(key.cert.der()).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![key.cert.der().to_owned()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()).into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let body_response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let oversized = format!("{VALID_BODY}{}", " ".repeat(MAX_DID_DOCUMENT_BYTES));
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{oversized}\r\n0\r\n\r\n",
+            oversized.len()
+        );
+        let server = tokio::spawn(async move {
+            for response in [
+                body_response(r#"{"id":"did:web:other.example"}"#),
+                "HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                chunked,
+                body_response(VALID_BODY),
+            ] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut stream = acceptor.accept(tcp).await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 2048);
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(b"GET /.well-known/did.json HTTP/1.1"));
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mut resolver = DidResolver::new().unwrap();
+        resolver.client = DidResolver::client_builder(DEFAULT_FETCH_TIMEOUT)
+            .no_proxy()
+            .resolve(HOST, address)
+            .tls_certs_only([pin])
+            .build()
+            .unwrap();
+        assert!(matches!(
+            resolver.resolve(DID).await,
+            Err(ResolverError::DocumentIdMismatch)
+        ));
+        assert_eq!(resolver.cache_stats().entries, 0);
+        assert!(matches!(
+            resolver.resolve(DID).await,
+            Err(ResolverError::Http(message)) if message.contains("302")
+        ));
+        assert_eq!(resolver.cache_stats().entries, 0);
+        assert!(matches!(
+            resolver.resolve(DID).await,
+            Err(ResolverError::BodyTooLarge)
+        ));
+        assert_eq!(resolver.cache_stats().entries, 0);
+        assert_eq!(resolver.resolve(DID).await.unwrap().id, DID);
+        server.await.unwrap();
+        assert_eq!(
+            resolver.resolve_with_body(DID).await.unwrap().body,
+            VALID_BODY.as_bytes()
+        );
+        assert_eq!(resolver.cache_stats().entries, 1);
     }
 
     #[test]
