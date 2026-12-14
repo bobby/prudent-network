@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::Write as _,
+    io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -363,6 +363,50 @@ log_verifier_key = "{key}"
     let service = start(root).await;
     let wallet_path = root.join("wallet/wallet.sock");
     let admin_path = root.join("private/admin.sock");
+    let in_use = state_fingerprint(root, None);
+    assert!(!in_use.status.success() && in_use.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&in_use.stderr).contains("slot namespace is already in use"));
+
+    let competing_wallet = root.join("wallet/other-wallet.sock");
+    let competing_admin = root.join("private/other-admin.sock");
+    let competing_config = root.join("other-config.toml");
+    let config = fs::read_to_string(root.join("config.toml")).unwrap();
+    fs::write(
+        &competing_config,
+        config
+            .replace("wallet/wallet.sock", "wallet/other-wallet.sock")
+            .replace("private/admin.sock", "private/other-admin.sock"),
+    )
+    .unwrap();
+    let mut competitor = Server(
+        Command::new(BIN)
+            .args(["serve", "--config"])
+            .arg(competing_config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exit) = competitor.0.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the competing service must refuse the occupied slot namespace");
+    assert!(!exit.success() && !competing_wallet.exists() && !competing_admin.exists());
+    let mut error = String::new();
+    competitor
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(error.contains("slot namespace is already in use"));
+
     assert_eq!(
         fs::metadata(&wallet_path).unwrap().permissions().mode() & 0o777,
         0o660

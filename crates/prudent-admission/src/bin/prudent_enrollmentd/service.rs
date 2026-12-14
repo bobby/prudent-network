@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     future::IntoFuture,
     io::{self, Read, Write},
     num::NonZeroU64,
@@ -206,6 +206,7 @@ struct OfferPolicy {
     clock: DecisionTimeSource,
     authenticated_clock: Option<Arc<authenticated_time::AuthenticatedClock>>,
     slot_directory: PathBuf,
+    _slot_lock: File,
     scope: ScopeSet,
     lifetime_ms: u64,
     status_url: String,
@@ -334,6 +335,21 @@ fn slot_namespace(
     }
     require_directory(&directory, 0o077)?;
     Ok((directory, namespace))
+}
+
+/// Hold the namespace lock through service startup and until all offer
+/// workers have dropped their shared policy. The inspection command takes
+/// the same lock before opening either store.
+fn lock_slot_namespace(directory: &Path) -> io::Result<File> {
+    let lock = File::open(directory)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "enrollment slot namespace is already in use",
+        )),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn require_directory(path: &Path, forbidden: u32) -> io::Result<()> {
@@ -482,6 +498,7 @@ async fn serve(
         config.status_bucket,
         expected_state_fingerprint.is_none(),
     )?;
+    let slot_lock = lock_slot_namespace(&slot_directory)?;
     require_directory(&config.site_keys, 0o077)?;
     let site_keys = load_keyset(&config.site_keys)?;
     let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
@@ -560,6 +577,7 @@ async fn serve(
         clock,
         authenticated_clock: time_poller.as_ref().map(authenticated_time::Poller::clock),
         slot_directory,
+        _slot_lock: slot_lock,
         scope,
         lifetime_ms: config.member_validity_hours * HOUR_MS,
         status_url: config.status_url,
@@ -729,6 +747,7 @@ pub async fn run() -> Result<(), Failure> {
                 config.status_bucket,
                 false,
             )?;
+            let _slot_lock = lock_slot_namespace(&directory)?;
             require_directory(&config.site_keys, 0o077)?;
             let keys = load_keyset(&config.site_keys)?;
             let history = open_status_history(&config, issuer, keys.ed25519.verifying_key())?;
