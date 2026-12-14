@@ -42,6 +42,13 @@ record and compares observations before either Site signs off.
   discovery. Apply relay port rules at every reachable ingress. Keep local
   console access while testing receiver changes.
   [Nebula PKI](https://nebula.defined.net/docs/config/pki/) · [Static host map](https://nebula.defined.net/docs/config/static-host-map/)
+- Install the authenticated time source, guard and Nebula service drop-in
+  at every Linux ingress covered by the approved receiver profile. Confirm
+  that starting Nebula loads both the time drop-in and the withdrawal
+  startup drop-in. Check the time-source, guard and receiver unit states
+  alongside live traffic. Record the measured startup and stop behavior
+  for the installed units.
+  [Receiver time procedure](../dev/federation-testbed/README.md#require-authenticated-time-on-receivers)
 - Use a fresh SimpleX test profile per device. Set the approved SMP and XFTP
   endpoints, verify the queues and file relays actually used by the test
   contacts, disable public presets and push notifications, and check attempts
@@ -63,18 +70,21 @@ and CA material. Use the manual flow and the approved local endpoints.
 · [Pinned key match check](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/lib/screens/siteConfig/add_certificate_screen.dart#L259-L268)
 
 Prudent separately requires the witnessed device's member keys to authorize
-that exact Nebula public key for the approved deployment. The current
-authorization command below is a desktop/server CLI. The pinned Mobile
-Nebula flow only supplies the Nebula key and certificate exchange. Before
-counting a phone as enrolled, demonstrate a same-device Prudent signer that
-keeps the member keys on that phone. Send the signed enrollment evidence and host authorization to the issuer
-through the approved private channel. Keep a phone with an unproven
-signer in the plain-LAN control and mark its Nebula enrollment incomplete.
+that exact Nebula public key for the approved deployment. Install the Site's
+approved Prudent enrollment app for the phone's platform. Have the witness
+compare the full device thumbprint shown on the phone before creating the
+offer. Redeem the offer, verify the credential, and import the stock Mobile
+Nebula public PEM into the same phone's signer. Keep both private key sets in
+their respective apps. Send the verified credential bundle and the signed
+host authorization to the operator through the approved private channel.
+Use the desktop host authorization command below only for desktop enrollment.
 A router's own enrollment covers its network path. Every endpoint behind it
 still needs its own witnessed identity and correspondent verification.
-[Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
+[Android enrollment app](../crates/prudent-mobile/platform/android/witness-app/README.md)
+· [iOS enrollment app](../crates/prudent-mobile/platform/ios/witness-app/README.md)
+· [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
 · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
-· [Mobile signer delivery #263](https://github.com/bobby/prudent-network/issues/263)
+· [Mobile signer evidence #263](https://github.com/bobby/prudent-network/issues/263)
 
 On each phone platform, record the installed app and embedded Nebula
 versions, witness and sign one synthetic enrollment, and verify the
@@ -96,12 +106,17 @@ offer only after the witness compares the full device thumbprint.
 ## Exercise issuance and publication
 
 Use a `prudent-meshd` build with `nebula-enrollment` and the approved
-normal-mode admission configuration. Build the presentation from the
+normal-mode admission configuration. Start the Site issuer under its
+approved authenticated time policy. Set `authority_time_socket` to its
+private operator socket on the same host and in the same Linux time
+namespace as the projection and inventory signer. Build the presentation from the
 member's logged credential and any required trust and Group bundles.
 Witness the device and record its full thumbprint independently of the
 presentation. For HTTPS sources, the command verifies current refresh
 results. For an operator-managed file source, prepare the current signed
 status and checkpoint publications before executing it.
+
+For the desktop client, generate and authorize a fresh Nebula key locally.
 
 ```sh
 nebula-cert keygen -out-key "$device_nebula_key" -out-pub "$device_nebula_public_key"
@@ -119,14 +134,19 @@ authorization again for renewal with current membership.
 
 ```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
+  --authority-time-socket "$authority_time_socket" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
   --host-key-authorization "$host_key_authorization" --out "$new_private_manifest"
 ```
 
 Use the operator's private inventory and the resulting issuance manifest
-for each witnessed device. Issue with the approved lifetime and address
+for each witnessed device. Set `NEBULA_AUTHORITY_TIME_SOCKET` to the same
+private socket for the inventory signer or pass its
+`--authority-time-socket` flag. Issue with the approved lifetime and address
 assignment and install the certificate only after the issuing command succeeds.
+If the time observation is unavailable or outside its bounds, pause new
+issuance and continue the signed withdrawal procedure.
 Keep all original and renewal fingerprints in the inventory. Use the same
 deployment ID for enrollment and reconciliation. For a pre-release trial
 that used unscoped certificate names, retire that CA trust and reprovision
@@ -240,7 +260,9 @@ and status authority changes in the field acceptance record.
    to capture the shared disconnection interval, each Site's local connectivity
    and both clock uncertainty bounds.
 2. At each Site, compare the running issuer and receiver clock configuration
-   with the approved time policy digest. Test source loss within holdover,
+   with the approved time policy digest. Check whether each Linux guard
+   stops its receiver and whether the expected guard readiness and withdrawal
+   checks run when the operator starts the receiver again. Test source loss within holdover,
    crossing each approved time bound, clock discontinuity, a restart
    without time, and recovery with a new authenticated observation. Use
    the [time cases](pilot-field-acceptance.md#verify-the-time-policy-at-each-site)
@@ -263,10 +285,43 @@ and status authority changes in the field acceptance record.
 ## Restore or roll back
 
 Stop the issuing workflow and publication timer while evaluating a candidate
-restore. When restoring Prudent Mesh authority state for the lab comparison,
-follow the [status history comparison](status-history.md#check-status-history-during-supervised-recovery)
-and [checkpoint history comparison](status-history.md#verify-a-checkpoint-history-restore)
-using the separately retained values. Preserve the existing signed
+restore. Use independently held values captured with writers quiesced. The
+Site issuer and the Nebula projector may use different status histories.
+Retain the issuer status digest separately from the projector's matching status
+and checkpoint pair.
+
+Before binding the restored issuer's sockets, start it with its approved
+status fingerprint.
+
+```sh
+prudent-enrollmentd serve --config "$enrollment_service_config" \
+  --expected-status-fingerprint "$approved_issuer_status_fingerprint"
+```
+
+Keep publication stopped while the second operator verifies the first
+witnessed projection against the projector's approved pair. Use a fresh
+private record and manifest path for the isolated recovery trial.
+
+```sh
+prudent-meshd project-nebula-enrollment --config "$issuer_config" \
+  --authority-time-socket "$authority_time_socket" \
+  --expected-status-fingerprint "$approved_projection_status_fingerprint" \
+  --expected-checkpoint-fingerprint "$approved_projection_checkpoint_fingerprint" \
+  --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --deployment "$deployment_id" --withdrawal-record "$new_recovery_trial_record" \
+  --host-key-authorization "$host_key_authorization" --out "$new_recovery_trial_manifest"
+```
+
+Quiesce other writers during each runtime check. If either history differs,
+keep the affected issuance path stopped until both operators reconcile and
+approve the current state. A successful projection can advance the history.
+For the separate native Mesh lab, use the same paired recovery flags on
+`prudent-meshd run`.
+[Status recovery](status-history.md#check-status-history-during-supervised-recovery)
+· [Checkpoint recovery](status-history.md#verify-a-checkpoint-history-restore)
+· [Operator recovery observations](pilot-field-acceptance.md#verify-retained-authority-during-restoration)
+
+Preserve the existing signed
 publication, each receiver's deny state, and all current device and relay
 identity files. Keep the independent
 receiver state outside the receiver configuration restore. Before bringing
