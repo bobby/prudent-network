@@ -31,6 +31,14 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "delivery-plan": self.delivery.plan_file,
             "withdrawal-plan": self.withdrawal.plan_file,
         }
+        targets = {
+            endpoint["id"]: ("simplex", "nebula") if "-linux-" in endpoint["id"] else ("simplex", "nebula", "witness")
+            for endpoint in self.delivery.plan["endpoints"]
+        }
+        targets.update({receiver["id"]: ("nebula", "time-guard") for receiver in self.withdrawal.plan["receivers"]})
+        for site in ("a", "b"):
+            for role, component in (("issuer", "enrollment"), ("smp", "smp"), ("xftp", "xftp")):
+                targets[f"{site}-{role}"] = (component,)
         self.candidate = {
             "version": 1,
             "candidate_tree": "41" * 20,
@@ -48,6 +56,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "site_privacy": {
                 "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
                 "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
+            },
+            "artifacts": {
+                target: {component: {"release": "private-release-tag", "runtime_version": "private running version",
+                                     "sha256": hashlib.sha256(component.encode()).hexdigest()}
+                         for component in components}
+                for target, components in targets.items()
             },
             "private_record": "synthetic-private-topology",
         }
@@ -303,8 +317,20 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                     "inspection_evidence": "ev-9904", "age_ms": limit, "deleted": True,
                 }
         self.write_privacy()
+        worksheet = self.invoke("artifact-worksheet", *approved)
+        self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
+        self.artifacts = json.loads(worksheet.stdout)
+        self.artifact_file = self.directory / "artifact-observations.json"
+        self.assertEqual(self.artifacts["approval_sha256"], approval)
+        self.assertEqual(set(self.artifacts["targets"]), set(self.candidate["artifacts"]))
+        for target, components in self.artifacts["targets"].items():
+            for component, row in components.items():
+                self.assertEqual(row, {"observed": None, "evidence": None})
+                row.update(observed=self.candidate["artifacts"][target][component].copy(), evidence="ev-9501")
+        self.write_artifacts()
         options = (
             *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
+            "--artifact-results", self.artifact_file,
             "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
             "--snapshot", withdrawal.snapshot,
             "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
@@ -318,6 +344,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def write_privacy(self):
         self.privacy_file.write_text(json.dumps(self.privacy))
 
+    def write_artifacts(self):
+        self.artifact_file.write_text(json.dumps(self.artifacts))
+
     def test_review_checks_all_evidence_and_preserves_redaction(self):
         options, delivery, withdrawal = self.prepare_review()
         result = self.invoke("review", *options)
@@ -329,6 +358,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
+        self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
+        self.assertEqual(summary["artifacts"]["pass"],
+                         sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
@@ -469,6 +501,39 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertIn("must leave both measurements null", result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertNotIn("ev-9802", result.stderr)
+
+    def test_prepare_rejects_an_omitted_approved_artifact(self):
+        del self.candidate["artifacts"]["a-smp"]
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("artifact target roster", result.stderr)
+        self.assertNotIn("a-smp", result.stderr)
+
+    def test_review_rejects_artifact_drift_and_keeps_results_private(self):
+        options, _, _ = self.prepare_review()
+        row = self.artifacts["targets"]["a-smp"]["smp"]
+        row["observed"]["runtime_version"] = "private different running version"
+        self.artifacts["targets"]["b-xftp"]["xftp"] = {"observed": None, "evidence": None}
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(report["artifacts"]["mismatch"], 1)
+        self.assertEqual(report["artifacts"]["missing"], 1)
+        for value in ("a-smp", "b-xftp", "private-release-tag", "private different running version",
+                      row["observed"]["sha256"], row["evidence"]):
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_review_rejects_mixed_run_artifact_results(self):
+        options, _, _ = self.prepare_review()
+        self.artifacts["approval_sha256"] = "99" * 32
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("artifact results do not refer to the jointly approved pilot run", result.stderr)
 
     def test_review_rejects_route_observation_longer_than_measured_overlap(self):
         options, delivery, _ = self.prepare_review()

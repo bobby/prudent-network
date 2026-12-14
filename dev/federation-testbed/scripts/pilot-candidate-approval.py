@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 
+import pilot_artifacts
 import pilot_outage
 import pilot_privacy
 import pilot_time
@@ -25,7 +26,7 @@ GIT_TREE = re.compile(r"[0-9a-f]{40}")
 def candidate_from(path):
     raw, candidate = read_json(path)
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
-                              "site_time_sources", "site_privacy", "private_record"}, "candidate record")
+                              "site_time_sources", "site_privacy", "artifacts", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
     if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
@@ -57,6 +58,7 @@ def candidate_binding(args):
     )
     if withdrawal["deployment"] != candidate["deployment"]:
         raise InputError("candidate deployment does not match the withdrawal plan")
+    pilot_artifacts.validate_roster(candidate["artifacts"], delivery, withdrawal)
     deadlines = delivery["deadlines_ms"]
     if max(deadlines["outage-isolated"]["observation"],
            *deadlines["outage-restarted"].values()) > candidate["operating_limits"]["planned_outage_ms"]:
@@ -124,6 +126,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"], receivers)
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
+    artifacts = pilot_artifacts.summarize(args.artifact_results, approval, candidate["artifacts"])
     maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
     common = ("--approval-sha256", approval)
     delivery_pass, delivery = check_report(
@@ -139,13 +142,15 @@ def review_evidence(args, binding, limits, candidate, receivers):
         "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
         "--receipt-directory", args.receipt_directory,
     )
-    passed = delivery_pass and withdrawal_pass and outage["outage_checks_pass"] and privacy["privacy_checks_pass"]
+    passed = (delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
+              and privacy["privacy_checks_pass"] and artifacts["artifact_checks_pass"])
     return (0 if passed else 1), {
         "version": 1,
         "measurement": "jointly-approved-pilot-evidence",
         "review_checks_pass": passed,
         "outage": outage,
         "privacy": privacy,
+        "artifacts": artifacts,
         "delivery": delivery,
         "withdrawal": withdrawal,
     }
@@ -169,9 +174,11 @@ def main(argv=None):
                         help="list required outage observations for the approved run")
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
                         help="list required privacy observations for the approved run")
+    commands.add_parser("artifact-worksheet", parents=[files, approvals],
+                        help="list required artifact observations for the approved run")
     review = commands.add_parser("review", parents=[files, approvals],
-                                 help="check privacy, outage, delivery and withdrawal for the approved run")
-    for name in ("privacy-results", "outage-results", "delivery-results", "withdrawal-results",
+                                 help="check deployment, privacy, outage, delivery and withdrawal for the approved run")
+    for name in ("artifact-results", "privacy-results", "outage-results", "delivery-results", "withdrawal-results",
                  "snapshot", "publisher",
                  "prudent-meshd", "receipt-directory"):
         review.add_argument(f"--{name}", type=Path, required=True)
@@ -188,6 +195,8 @@ def main(argv=None):
                 status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
             elif args.command == "privacy-worksheet":
                 status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
+            elif args.command == "artifact-worksheet":
+                status, report = 0, pilot_artifacts.worksheet(binding["approval_sha256"], candidate["artifacts"])
             else:
                 status, report = review_evidence(args, binding, limits, candidate, receivers)
     except InputError as error:

@@ -62,6 +62,7 @@ what profile is visible after restart, and how mixed versions fail. The
 selected scope permits a synthetic test of this app profile. Independent
 review and both Site approvals determine which guarantees a deployment can
 claim.
+[Field artifact verification](pilot-field-acceptance.md#verify-the-deployed-artifacts)
 [Scope decision](../decisions/ADR-0085-trusted-community-pilot-scope.md)
 · [Independent review](independent-pilot-review.md)
 

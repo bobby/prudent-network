@@ -28,11 +28,12 @@ All durations are in integer milliseconds.
 | Field | Content |
 | --- | --- |
 | `version` | `1` |
-| `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the commit and separate app, device and relay artifact hashes in the private record. |
+| `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the corresponding commit in the private record. |
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
 | `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
+| `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
 
 Each Site's private time policy identifies its approved sources and operator
@@ -566,10 +567,41 @@ collection IDs, raw receipts and evidence references stay in restricted
 storage. The reviewer checks receipt provenance, field captures, group
 removal and outage limits.
 
-## Review both evidence sets
+## Verify the deployed artifacts
 
-Use the recorded Site approvals to check privacy, the measured outage,
-delivery and withdrawal together. The command verifies the candidate and both plans again
+The candidate's `artifacts` object maps each delivery endpoint and withdrawal
+receiver label to its approved components. Use `simplex` and `nebula` on all
+delivery endpoints and add `witness` on each iOS and Android endpoint. Use
+`nebula` and `time-guard` on every receiver. Include `a-issuer` and `b-issuer`
+with the `enrollment` component, `a-smp` and `b-smp` with `smp`, and `a-xftp`
+and `b-xftp` with `xftp`. Record operating system and firmware builds,
+additional infrastructure and fallback releases in the private record.
+
+Each approved component contains `release`, `runtime_version` and `sha256`.
+Record the upstream release tag or the local build identifier as `release`.
+Record the exact version reported by the running software separately. Use the
+lowercase SHA-256 of the exact approved artifact. Check each running endpoint
+or service and tie it to the same bytes. For platforms that report a build
+identifier without exposing the installed binary, verify the installation
+record for the exact signed package and keep it with the runtime observation.
+Use the opaque evidence reference to record where the two operators can verify
+the observation. The checker compares the observations with the approved
+values. Artifact provenance, installation and the reported versions require
+operator verification.
+
+Use `artifact-worksheet` with the same approval arguments used for
+`outage-worksheet`. It lists every target and component with `observed` and
+`evidence` set to null. Replace `observed` with the measured values using the
+same three fields, and set `evidence` to the restricted `ev-` reference. Leave
+both null when the observation is missing. Sample the running software when
+qualifying the deployment, including the software used after restart. Keep
+the worksheet and version details private. The shared summary shows only the
+number of matches, mismatches and missing observations.
+
+## Review the approved field evidence
+
+Use the recorded Site approvals to check deployed artifacts, privacy, the
+measured outage, delivery and withdrawal together. The command verifies the candidate and both plans again
 and supplies the plan and run digests to the individual evidence checkers.
 
 ```sh
@@ -577,6 +609,7 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --artifact-results "$private_artifact_observations" \
   --privacy-results "$private_privacy_observations" --outage-results "$private_outage_observations" \
   --delivery-results "$private_observations" --withdrawal-results "$private_withdrawal_observations" \
   --issuance-roster "$private_credential_roster" --snapshot "$verified_signed_publication" \
@@ -584,10 +617,10 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   > pilot-evidence-summary.json
 ```
 
-The command returns 0 if privacy, outage including the time cases, delivery,
-and withdrawal pass, 1 for incomplete or failed
+The command returns 0 if deployed artifacts, privacy, outage including the time
+cases, delivery, and withdrawal pass, 1 for incomplete or failed
 observations, and 2 for invalid approvals or inputs. For valid inputs the
-summary contains four aggregate reports. Use the worksheets and individual
+summary contains five aggregate reports. Use the worksheets and individual
 checkers to diagnose invalid evidence. Recovery and independent review still
 require their own records.
 
