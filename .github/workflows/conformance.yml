@@ -13,12 +13,14 @@ on:
       - "crates/prudent-mesh/**"
       - "spec/cddl/trust/**"
       - "spec/cddl/bootstrap/**"
+      - "spec/cddl/discovery/x-site-trust-bundle.cddl"
       - "spec/cddl/admission/nebula-withdrawals.cddl"
       - "spec/cddl/admission/site-root-pubkey.cddl"
       - "spec/vectors/nebula-withdrawals/**"
       - "dev/check-nebula-withdrawals-cddl.py"
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
+      - "spec/vectors/x-site-trust-bundle/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
@@ -66,12 +68,14 @@ on:
       - "crates/prudent-mesh/**"
       - "spec/cddl/trust/**"
       - "spec/cddl/bootstrap/**"
+      - "spec/cddl/discovery/x-site-trust-bundle.cddl"
       - "spec/cddl/admission/nebula-withdrawals.cddl"
       - "spec/cddl/admission/site-root-pubkey.cddl"
       - "spec/vectors/nebula-withdrawals/**"
       - "dev/check-nebula-withdrawals-cddl.py"
       - "spec/vectors/admission-carriers/**"
       - "spec/vectors/bootstrap/**"
+      - "spec/vectors/x-site-trust-bundle/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
       - "spec/cddl/core/**"
@@ -162,6 +166,11 @@ jobs:
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
+      - name: Verify and regenerate the federation discovery bundle fixtures
+        run: |
+          cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
+          go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
+            -run '^TestXSiteTrustBundleVectors$' -args -regenerate-trust-bundle
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:
@@ -177,6 +186,16 @@ jobs:
           bundler-cache: true
           bundler: "4.1.2"
           working-directory: dev/cddl-oracle
+      - name: Validate the federation discovery bundle shapes
+        working-directory: dev/cddl-oracle
+        run: |
+          schema=../../spec/cddl/discovery/x-site-trust-bundle.cddl
+          corpus=../../spec/vectors/x-site-trust-bundle
+          bundle exec cddl "$schema" validate "$corpus/empty.cbor"
+          bundle exec cddl "$schema" validate "$corpus/issued-link.cbor"
+          if bundle exec cddl "$schema" validate "$corpus/negative/extra-field.cbor"; then
+            exit 1
+          fi
       - name: Independent CDDL oracle checks empty, nonempty and bounded paths
         run: python3 dev/check-transparency-cddl.py
       - name: Independent CDDL validates bounded admission carriers
