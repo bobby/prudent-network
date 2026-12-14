@@ -1,0 +1,387 @@
+# The per-contract evidence and open work for issue #74.
+# Paths in schemas and corpora are relative to spec/ and spec/vectors/.
+
+[[contract]]
+name = "Deterministic CBOR, COSE and public-key primitives"
+scope = "shared"
+schemas = [
+  "cddl/core/cose.cddl",
+  "cddl/core/types.cddl",
+]
+corpora = [
+  "cose",
+  "parser",
+  "keyfile",
+]
+evidence = [
+  "crates/prudent-core/tests/cose_standard_profile.rs",
+  "crates/prudent-core/tests/cbor_resource_limits.rs",
+  "crates/prudent-conformance/tests/kat_oracle.rs",
+  "crates/reference-impl-go/cose/profile_test.go",
+  "crates/reference-impl-go/cose/parser_resources_test.go",
+  "dev/format-oracle/main.go",
+]
+open = [
+  "Record the complete mapping from retained purposes to independent profile vectors and standards oracles.",
+]
+
+[[contract]]
+name = "Member, federation and capability claims"
+scope = "admission"
+schemas = [
+  "cddl/credentials/member-vc.cddl",
+  "cddl/credentials/x-site-tc.cddl",
+  "cddl/credentials/federation-group.cddl",
+  "cddl/credentials/capability-delta.cddl",
+]
+corpora = [
+  "credentials",
+]
+evidence = [
+  "crates/prudent-conformance/tests/credential_vectors.rs",
+  "crates/prudent-admission/tests/federation_revocation_e2e.rs",
+  "crates/reference-impl-go/credentials/member_test.go",
+  "crates/reference-impl-go/credentials/federation_test.go",
+  "crates/reference-impl-go/credentials/membership_unix_test.go",
+]
+open = [
+  "Account for every credential vector and demonstrate the full cross-Site lifecycle and status-dependent decisions in both implementations.",
+]
+
+[[contract]]
+name = "Transparency receipts, checkpoints and local checkpoint history"
+scope = "admission"
+schemas = [
+  "cddl/credentials/transparency-bundle.cddl",
+  "local/checkpoint-history.sql",
+]
+corpora = [
+  "transparency",
+  "checkpoint",
+]
+evidence = [
+  "crates/prudent-core/tests/transparency_commitment.rs",
+  "crates/prudent-admission/tests/checkpoint_standard_profile.rs",
+  "crates/prudent-admission/tests/content_transparency.rs",
+  "crates/reference-impl-go/transparency/commitment_test.go",
+  "crates/reference-impl-go/transparency/checkpoint_store_unix_test.go",
+  "dev/rekor-oracle/main.go",
+]
+open = [
+  "Compare the selected production checkpoint refresh and witnessed recovery outcomes across the two implementations.",
+]
+
+[[contract]]
+name = "DID and cross-Site discovery"
+scope = "admission"
+schemas = [
+  "cddl/discovery/x-site-trust-bundle.cddl",
+]
+corpora = [
+  "did-discovery",
+  "did-document-signature",
+  "x-site-trust-bundle",
+]
+evidence = [
+  "crates/prudent-admission/tests/did_discovery_vectors.rs",
+  "crates/prudent-admission/tests/did_document_signature_vectors.rs",
+  "crates/prudent-admission/src/did_resolver/fetch.rs",
+  "crates/prudent-core/tests/x_site_trust_bundle_vectors.rs",
+  "crates/reference-impl-go/credentials/did_document_test.go",
+  "crates/reference-impl-go/credentials/did_document_signature_test.go",
+  "crates/reference-impl-go/credentials/x_site_trust_bundle_test.go",
+]
+open = [
+  "Exercise the entire Go HTTPS discovery and published trust-link verification path, including wrong Site, stale discovery and conditional cache use.",
+]
+
+[[contract]]
+name = "Site root provisioning, rotation and recovery"
+scope = "admission"
+schemas = [
+  "cddl/admission/site-root-pubkey.cddl",
+  "cddl/credentials/site-root-transition.cddl",
+  "cddl/credentials/site-root-transition-approval.cddl",
+  "cddl/credentials/site-root-transition-bundle.cddl",
+  "local/site-root-lineage.sql",
+]
+corpora = [
+  "site-root-pin",
+  "site-root-transition",
+]
+evidence = [
+  "crates/prudent-admission/tests/site_root_transition.rs",
+  "crates/prudent-mesh/tests/site_root_pin_vectors.rs",
+  "crates/reference-impl-go/credentials/site_root_pin_test.go",
+  "crates/reference-impl-go/credentials/site_root_transition_test.go",
+  "crates/reference-impl-go/credentials/site_root_lineage_unix_test.go",
+]
+open = [
+  "Compare caller-level active-root acceptance after cutover, including restored state and withheld transition evidence.",
+]
+
+[[contract]]
+name = "Status publications, snapshot provisioning and retained history"
+scope = "admission"
+schemas = [
+  "cddl/status-list/bucket.cddl",
+  "cddl/status-list/mutation.cddl",
+  "cddl/status-list/snapshot.cddl",
+  "cddl/admission/admission-snapshot.cddl",
+  "cddl/local/status-history.cddl",
+  "local/status-history.sql",
+]
+corpora = [
+  "status-list",
+  "status-index",
+  "status-mutation",
+  "status-history",
+  "admission-snapshot",
+]
+evidence = [
+  "crates/prudent-admission/tests/admission_snapshot_vectors.rs",
+  "crates/prudent-admission/tests/durable_status_history.rs",
+  "crates/prudent-admission/tests/status_io_boundaries.rs",
+  "crates/prudent-admission/src/operations/snapshot_signer.rs",
+  "crates/reference-impl-go/credentials/status_test.go",
+  "crates/reference-impl-go/credentials/status_history_unix_test.go",
+  "crates/reference-impl-go/credentials/status_snapshot_test.go",
+  "crates/reference-impl-go/credentials/status_mutation_test.go",
+  "crates/reference-impl-go/credentials/admission_snapshot_test.go",
+]
+open = [
+  "Run the selected status refresh and failure-isolation sequence end to end against both implementations.",
+]
+
+[[contract]]
+name = "Online enrollment and offline offer redemption"
+scope = "admission"
+schemas = [
+  "cddl/credentials/offline-offer.cddl",
+  "local/offline-offer-redemption.sql",
+]
+corpora = [
+  "oid4vci-enrollment",
+  "oid4vci-proof",
+]
+evidence = [
+  "crates/prudent-conformance/tests/oid4vci_proof_vectors.rs",
+  "crates/prudent-admission/tests/oid4vci_e2e.rs",
+  "crates/prudent-admission/tests/offline_offer_e2e.rs",
+  "crates/reference-impl-go/credentials/enrollment_http_test.go",
+  "crates/reference-impl-go/credentials/enrollment_proof_test.go",
+  "crates/reference-impl-go/credentials/enrollment_issuer_test.go",
+  "crates/reference-impl-go/credentials/tokens_test.go",
+]
+open = [
+  "Compare durable offline-offer redemption after restart, including exactly-once consumption and the selected recovery procedure.",
+]
+
+[[contract]]
+name = "Re-affirmation credential and device proof flows"
+scope = "admission"
+schemas = [
+  "cddl/credentials/reaffirmation.cddl",
+  "cddl/credentials/reaffirmation-flow.cddl",
+]
+corpora = [
+  "reaffirmation",
+]
+evidence = [
+  "crates/prudent-conformance/tests/reaffirmation_vectors.rs",
+  "crates/prudent-admission/tests/rac_e2e.rs",
+  "crates/prudent-admission/tests/rac_challenge_state.rs",
+  "crates/reference-impl-go/credentials/reaffirmation_flow_test.go",
+  "crates/reference-impl-go/credentials/reaffirmation_issuer_test.go",
+]
+open = [
+  "Compare full lifecycle decisions across Rust and Go with the current status, rotation and bounded outage sources.",
+]
+
+[[contract]]
+name = "Bounded emergency authorization, logs and reconciliation"
+scope = "admission"
+schemas = [
+  "cddl/disaster/authorization.cddl",
+  "cddl/disaster/batch.cddl",
+  "cddl/disaster/log-entry.cddl",
+  "cddl/disaster/officer-set.cddl",
+  "local/disaster-log.sql",
+]
+corpora = [
+  "disaster-authorization",
+  "disaster-batch",
+]
+evidence = [
+  "crates/prudent-conformance/tests/disaster_vectors.rs",
+  "crates/prudent-admission/tests/disaster_e2e.rs",
+  "crates/reference-impl-go/credentials/disaster_test.go",
+  "crates/reference-impl-go/credentials/disaster_batch_test.go",
+  "crates/reference-impl-go/credentials/disaster_recovery_test.go",
+]
+open = [
+  "Demonstrate that the selected recovery and partition-heal procedures make matching authorization decisions across both implementations.",
+]
+
+[[contract]]
+name = "Authenticated time"
+scope = "admission"
+schemas = []
+corpora = [
+  "roughtime",
+]
+evidence = [
+  "crates/prudent-core/tests/roughtime_vectors.rs",
+  "crates/reference-impl-go/roughtime/roughtime_test.go",
+  "docs/authorization-time.md",
+]
+open = [
+  "Exercise actual authority time publication and consumer holdover across both implementations and the supported suspend and restart paths.",
+]
+
+[[contract]]
+name = "Nebula host possession, projection and signed withdrawal"
+scope = "nebula"
+schemas = [
+  "cddl/nebula/host-key.cddl",
+  "cddl/admission/nebula-withdrawals.cddl",
+]
+corpora = [
+  "nebula-host-key",
+  "nebula-withdrawals",
+]
+evidence = [
+  "crates/prudent-core/tests/nebula_withdrawal_vectors.rs",
+  "crates/prudent-mesh/tests/nebula_enrollment_cli.rs",
+  "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs",
+  "crates/reference-impl-go/credentials/nebula_host_key_test.go",
+  "crates/reference-impl-go/credentials/direct_nebula_test.go",
+  "crates/reference-impl-go/credentials/nebula_receiver_test.go",
+  "crates/reference-impl-go/cose/nebula_withdrawals_test.go",
+  ".github/workflows/consumer-evidence.yml",
+]
+open = [
+  "Compare the complete issuance and withdrawal inputs and outcomes across Rust and Go through the pinned upstream receiver.",
+]
+
+[[contract]]
+name = "Native Mesh addressing, bootstrap and routing"
+scope = "native mesh"
+schemas = [
+  "cddl/address/derivation-vectors.cddl",
+  "cddl/aem/pinsketch.cddl",
+  "cddl/bootstrap/bootstrap-list.cddl",
+  "cddl/bootstrap/mdns-txt.cddl",
+  "cddl/bootstrap/public-bootstrap-directory.cddl",
+  "cddl/bootstrap/signed-bootstrap-list.cddl",
+  "cddl/routing/datagram.cddl",
+  "cddl/routing/peer-advertisement.cddl",
+  "cddl/routing/root-announcement.cddl",
+  "cddl/routing/tree-coordinate.cddl",
+]
+corpora = [
+  "address",
+  "bootstrap",
+  "routing",
+]
+evidence = [
+  "crates/prudent-conformance/tests/address_vectors.rs",
+  "crates/prudent-conformance/tests/routing_vectors.rs",
+  "crates/prudent-mesh/tests/bootstrap_vectors.rs",
+  "crates/reference-impl-go/credentials/bootstrap_test.go",
+  "crates/reference-impl-go/credentials/routing_context_test.go",
+]
+open = [
+  "Complete the separate Mesh freeze, including independent routing, discovery and anti-entropy contracts.",
+]
+
+[[contract]]
+name = "Native Mesh admission carrier and transport"
+scope = "native mesh"
+schemas = [
+  "cddl/tls/key-delegation.cddl",
+  "cddl/trust/vc-presentation.cddl",
+  "cddl/trust/vc-result.cddl",
+]
+corpora = [
+  "admission-carriers",
+  "tls",
+  "tls-delegation",
+]
+evidence = [
+  "crates/prudent-mesh/tests/admission_carrier_vectors.rs",
+  "crates/prudent-mesh/tests/tls_certificate_vectors.rs",
+  "crates/prudent-mesh/tests/tls_authentication.rs",
+  "crates/reference-impl-go/credentials/carrier_test.go",
+  "crates/reference-impl-go/cose/tls_interop_test.go",
+  "crates/reference-impl-go/cose/tls_delegation_test.go",
+]
+open = [
+  "Complete the separate Mesh freeze for the retained transport and credential-carriage contracts.",
+]
+
+[[contract]]
+name = "Prudent L2 control and data plane"
+scope = "l2"
+schemas = [
+  "cddl/l2/boot-nonce.cddl",
+  "cddl/l2/control-frame.cddl",
+  "cddl/l2/data-frame.cddl",
+  "cddl/l2/group-epoch-envelope.cddl",
+  "cddl/l2/pairwise-init.cddl",
+  "cddl/l2/pairwise-resp.cddl",
+]
+corpora = [
+  "l2",
+]
+evidence = [
+  "crates/prudent-conformance/tests/l2_vectors.rs",
+  "crates/reference-impl-go/credentials/routing_context_test.go",
+  "decisions/ADR-0084-prudent-l2.md",
+]
+open = [
+  "If selected after the hardware comparison, complete independent L2 wire and state-machine evidence before that freeze.",
+]
+
+[[contract]]
+name = "Other consumer-specific credentials and adapters"
+scope = "other consumers"
+schemas = [
+  "cddl/credentials/meshcore-psk.cddl",
+]
+corpora = []
+evidence = [
+  "docs/consumer-enforcement.md",
+  "crates/prudent-admission/tests/meshcore_e2e.rs",
+  "crates/prudent-admission/tests/tor_e2e.rs",
+  "crates/prudent-admission/tests/yggdrasil_e2e.rs",
+]
+open = [
+  "Decide which additional consumer profiles to retain and complete their separate independent evidence before freezing them.",
+]
+
+[[contract]]
+name = "Prudent MLS application group transport"
+scope = "mls"
+schemas = []
+corpora = []
+evidence = [
+  "decisions/ADR-0078-group-transport-primitive.md",
+  "crates/prudent-mesh/tests/group_on_the_wire.rs",
+]
+open = [
+  "If selected, complete the independent Prudent MLS profile evidence before that freeze.",
+]
+
+[[contract]]
+name = "Deterministic simulation reproductions"
+scope = "supporting evidence"
+schemas = []
+corpora = [
+  "sim-regressions",
+]
+evidence = [
+  "crates/prudent-sim",
+  "dev/capture-madsim-regression.sh",
+]
+open = []
