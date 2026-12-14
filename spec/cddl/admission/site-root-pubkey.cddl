@@ -8,10 +8,10 @@
 ;;; admission `Verifier`.
 ;;;
 ;;; dCBOR deterministic encoding (PROTOCOLS §2). Map keys are
-;;; emitted in lexicographic order; explicit ByteString at every
+;;; emitted in lexicographic order of their encoded bytes; explicit ByteString at every
 ;;; byte-string field (L3). L7 caps: every pubkey field has an
 ;;; exact-length check (no .size ranges — the values are pinned by
-;;; ADR-0001 / `prudent_core::identity`).
+;;; ADR-0001 / `prudent_core::identity`). The encoded file is capped at 8 KiB.
 ;;;
 ;;; **No validity window. No outer signature.** See ADR-0071 for
 ;;; the rationale. Operators rotate by replacing the file; trust
@@ -23,7 +23,7 @@
 ;;; arm; clients explicitly choose which to accept.
 
 site-root-pubkey = {
-    "v"        : uint,                ; format version (= 1)
+    "v"        : 1,                   ; format version
     "site_did" : tstr .size (1..256), ; DID URI for the Site (MAX_DID_URI_LEN)
     "ed25519"  : bytes .size 32,      ; ED25519_PUBKEY_LEN
     "mldsa"    : bytes .size 1312,    ; MLDSA44_PUBKEY_LEN
