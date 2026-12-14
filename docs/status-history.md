@@ -313,6 +313,13 @@ Use the expected value for that restore. Ordinary refresh advances the history
 and changes its fingerprint. Retain a new value and backup from the same
 quiesced state before the next recovery drill.
 
+For the first witnessed Nebula projection after a restore, supply both
+`--expected-status-fingerprint` and `--expected-checkpoint-fingerprint` to
+`prudent-meshd project-nebula-enrollment`. Use the matching pair kept by the
+operator outside the restored databases. Projection compares both histories
+before refreshing either source or writing a manifest or withdrawal record.
+Other writers must stay quiesced during the recovery check.
+
 The command authenticates all records against the configured status pins
 and hashes one consistent snapshot. The digest covers the namespace,
 accounting, time floor and exact retained publications. Rust and Go use

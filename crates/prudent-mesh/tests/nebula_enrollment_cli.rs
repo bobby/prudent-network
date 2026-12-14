@@ -304,6 +304,18 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 .unwrap()
         };
     let invoke = |device| project(device, &deployment, &record, &host_authorization, &output);
+    let history_fingerprint = |operation| {
+        let digest = checked(
+            mesh_command()
+                .arg(operation)
+                .arg("--config")
+                .arg(&config)
+                .output()
+                .unwrap(),
+        );
+        String::from_utf8(digest).unwrap().trim().to_owned()
+    };
+    let older_status = history_fingerprint("status-history-fingerprint");
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
     let mismatch = invoke(other_device);
@@ -383,6 +395,42 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .is_err());
     }
     let manifest_bytes = fs::read(&output).unwrap();
+    let approved_status = history_fingerprint("status-history-fingerprint");
+    let approved_checkpoint = history_fingerprint("checkpoint-history-fingerprint");
+    assert_ne!(older_status, approved_status);
+    let recovery_record = records.join("recovery.json");
+    let recovery_manifest = root.join("recovery-manifest.yaml");
+    let project_after_restore = |status: &str, checkpoint: &str| {
+        projection_command(
+            member_keys.thumbprint().0,
+            &deployment,
+            &recovery_record,
+            &host_authorization,
+            &recovery_manifest,
+        )
+        .args([
+            "--expected-status-fingerprint",
+            status,
+            "--expected-checkpoint-fingerprint",
+            checkpoint,
+        ])
+        .output()
+        .unwrap()
+    };
+    let earlier_status = project_after_restore(&older_status, &approved_checkpoint);
+    assert!(!earlier_status.status.success());
+    assert!(String::from_utf8_lossy(&earlier_status.stderr).contains("status history differs"));
+    let incorrect_checkpoint = project_after_restore(&approved_status, &"00".repeat(32));
+    assert!(!incorrect_checkpoint.status.success());
+    assert!(String::from_utf8_lossy(&incorrect_checkpoint.stderr)
+        .contains("checkpoint history differs"));
+    assert!(!recovery_record.exists() && !recovery_manifest.exists());
+    checked(project_after_restore(
+        &approved_status,
+        &approved_checkpoint,
+    ));
+    assert!(recovery_record.exists() && recovery_manifest.exists());
+    fs::remove_file(recovery_record).unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
     let name = manifest["name"].as_str().unwrap();
     let mut expected = [0; 32];

@@ -497,6 +497,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         cfg.checkpoint_history.clone(),
         cfg.status_source,
         prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
+        None,
     )
     .await?;
 

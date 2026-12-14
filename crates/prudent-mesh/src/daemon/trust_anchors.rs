@@ -30,7 +30,7 @@ use std::{
 };
 
 #[cfg(feature = "admission-trust")]
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "admission-trust")]
 use crate::trust::VcPresentation;
@@ -41,8 +41,6 @@ use prudent_core::credentials::MAX_PRESENTED_CREDENTIAL_BYTES;
 use prudent_core::transparency::{BundleError, LoggedEnvelope44};
 
 use crate::trust::{SiteRootPubkey, TrustMode};
-
-use std::sync::Arc;
 
 #[cfg(feature = "admission-trust")]
 use prudent_core::clock::DecisionTimeError;
@@ -565,6 +563,12 @@ pub fn status_history_fingerprint(
         })
 }
 
+/// Exact admission state independently retained for one supervised restore.
+pub struct ExpectedHistoryFingerprints {
+    pub status: [u8; 32],
+    pub checkpoint: [u8; 32],
+}
+
 /// Build and validate one status provider for admission and session polling.
 #[cfg(feature = "admission-trust")]
 fn build_admission(
@@ -574,6 +578,7 @@ fn build_admission(
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     time: DecisionTime,
     https: Option<DecisionTimeSource>,
+    expected: Option<ExpectedHistoryFingerprints>,
 ) -> Result<StartupTrust, DaemonError> {
     use prudent_admission::{
         transparency::{LogId, STHCache},
@@ -605,6 +610,28 @@ fn build_admission(
         checkpoint_history.ok_or(super::config::ConfigError::MissingCheckpointHistory)?;
     super::checkpoint::check_log(checkpoint_config, snapshot.log_id)?;
     let checkpoints = Arc::new(super::checkpoint::open(checkpoint_config)?);
+    if let Some(expected) = expected {
+        let status =
+            history
+                .durable_fingerprint()
+                .map_err(|source| DaemonError::StatusHistory {
+                    path: status_config.path.clone(),
+                    source: Box::new(source),
+                })?;
+        if status != expected.status {
+            return Err(DaemonError::StatusHistoryFingerprintMismatch);
+        }
+        let checkpoint =
+            checkpoints
+                .durable_fingerprint()
+                .map_err(|source| DaemonError::CheckpointHistory {
+                    path: checkpoint_config.path.clone(),
+                    source: Box::new(source),
+                })?;
+        if checkpoint != expected.checkpoint {
+            return Err(DaemonError::CheckpointHistoryFingerprintMismatch);
+        }
+    }
     let checkpoint_floor = checkpoints
         .current()
         .map_err(|source| DaemonError::CheckpointHistory {
@@ -750,6 +777,7 @@ pub(crate) async fn build_trust_mode_async(
     checkpoint_history: Option<CheckpointHistoryConfig>,
     source: StatusSourceKind,
     clock: DecisionTimeSource,
+    expected: Option<ExpectedHistoryFingerprints>,
 ) -> Result<StartupTrust, DaemonError> {
     let time = clock.decision();
     let https = (source == StatusSourceKind::Https).then_some(clock);
@@ -761,6 +789,7 @@ pub(crate) async fn build_trust_mode_async(
             checkpoint_history.as_ref(),
             time,
             https,
+            expected,
         )
     })
     .await
@@ -775,6 +804,7 @@ fn build_trust_mode(
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     time: DecisionTime,
     https: Option<DecisionTimeSource>,
+    expected: Option<ExpectedHistoryFingerprints>,
 ) -> Result<StartupTrust, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
@@ -785,11 +815,19 @@ fn build_trust_mode(
             checkpoint_history,
             time,
             https,
+            expected,
         )
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (authority, snapshot, history, checkpoint_history, time);
+        let _ = (
+            authority,
+            snapshot,
+            history,
+            checkpoint_history,
+            time,
+            expected,
+        );
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
@@ -808,6 +846,7 @@ pub async fn verify_nebula_enrollment(
     path: std::path::PathBuf,
     witnessed: prudent_core::identity::PubkeyThumbprint,
     clock: DecisionTimeSource,
+    expected: Option<ExpectedHistoryFingerprints>,
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
     use crate::trust::vc_present::{verify_peer_vc, MAX_VC_PRESENTATION_BYTES};
     use prudent_core::credentials::MemberVC;
@@ -851,6 +890,7 @@ pub async fn verify_nebula_enrollment(
         config.checkpoint_history,
         config.status_source,
         clock.clone(),
+        expected,
     )
     .await?;
     if let Some(source) = startup.status_refresh {
@@ -953,6 +993,7 @@ mod tests {
             checkpoint_history,
             DecisionTime::new(clock),
             https.map(DecisionTimeSource::Point),
+            None,
         )
     }
 
@@ -1472,6 +1513,7 @@ mod tests {
                 cfg.checkpoint_history.as_ref(),
                 clock.decision(),
                 https,
+                None,
             )
             .unwrap();
             let TrustMode::AdmissionGated { verifier, .. } = trust.mode else {
@@ -1665,6 +1707,7 @@ mod tests {
             Some(checkpoint),
             StatusSourceKind::Https,
             DecisionTimeSource::Point(Arc::new(prudent_core::clock::FixedClock::new(now_ms))),
+            None,
         )
         .await;
         assert!(matches!(result, Err(DaemonError::HttpsStatus { .. })));
@@ -1700,6 +1743,7 @@ mod tests {
                 Some(checkpoint.clone()),
                 StatusSourceKind::Https,
                 DecisionTimeSource::Point(clock.clone()),
+                None,
             )
         };
         let input = || {

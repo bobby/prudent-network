@@ -328,6 +328,12 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
+    /// Independently retained fingerprint of the restored status history.
+    #[arg(long, value_parser = parse_history_fingerprint, requires = "expected_checkpoint_fingerprint")]
+    expected_status_fingerprint: Option<[u8; 32]>,
+    /// Independently retained fingerprint of the restored checkpoint history.
+    #[arg(long, value_parser = parse_history_fingerprint, requires = "expected_status_fingerprint")]
+    expected_checkpoint_fingerprint: Option<[u8; 32]>,
 }
 
 fn init_tracing() {
@@ -604,6 +610,8 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         host_key_authorization,
         out,
         authority_time_socket,
+        expected_status_fingerprint,
+        expected_checkpoint_fingerprint,
     } = request;
     use prudent_admission::agents::{
         nebula::{NebulaAgent, NebulaAgentConfig},
@@ -613,7 +621,10 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
         identity::PubkeyThumbprint,
     };
-    use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
+    use prudent_mesh::daemon::{
+        nebula_reconcile,
+        trust_anchors::{verify_nebula_enrollment, ExpectedHistoryFingerprints},
+    };
     use std::sync::Arc;
 
     let mut device = [0u8; 32];
@@ -639,11 +650,15 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         ));
     }
     let config = validate_config(&config)?;
+    let expected = expected_status_fingerprint
+        .zip(expected_checkpoint_fingerprint)
+        .map(|(status, checkpoint)| ExpectedHistoryFingerprints { status, checkpoint });
     let verified = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
         PubkeyThumbprint(device),
         clock,
+        expected,
     ))?;
     let host_key = nebula_host_key::verify(
         &host_key_authorization,
