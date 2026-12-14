@@ -4,7 +4,7 @@ The disposable simulator app exercises the production Keychain wrapper and
 native signer under a separate bundle identifier. It creates a synthetic
 identity, checks duplicate creation, terminates and relaunches the app to
 check the same thumbprint, and confirms that damaged Keychain data fails
-explicitly. The reopened identity must still produce challenge proofs and
+explicitly. The reopened identity must still produce deployment-scoped challenge proofs and
 Mobile Nebula host authorizations.
 
 The same phases exercise the production wallet file store with synthetic

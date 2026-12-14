@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import SwiftUI
@@ -150,9 +151,19 @@ struct EnrollmentRuntimeApp: App {
             throw Failure.invalidPublicMaterial
         }
         let issuer = "did:web:issuer.example"
-        let proof = try signer.credentialProof(issuerDid: issuer, nonce: "synthetic-challenge")
-        let otherProof = try signer.credentialProof(issuerDid: issuer, nonce: "other-challenge")
-        guard !proof.isEmpty, proof != otherProof else { throw Failure.invalidProof }
+        let issuerBase = Data(SHA256.hash(data: Data("https://issuer.example/enroll/".utf8)))
+        let audience = Data(repeating: 0x31, count: 32)
+        let proof = try signer.credentialProof(
+            issuerDid: issuer, nonce: "synthetic-challenge", deployment: audience, issuerBaseSha256: issuerBase
+        )
+        let otherProof = try signer.credentialProof(
+            issuerDid: issuer, nonce: "other-challenge", deployment: audience, issuerBaseSha256: issuerBase
+        )
+        let foreignProof = try signer.credentialProof(
+            issuerDid: issuer, nonce: "synthetic-challenge", deployment: Data(repeating: 0x33, count: 32),
+            issuerBaseSha256: issuerBase
+        )
+        guard !proof.isEmpty, proof != otherProof, proof != foreignProof else { throw Failure.invalidProof }
         let pem = Data((
             "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" +
             "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=\n" +

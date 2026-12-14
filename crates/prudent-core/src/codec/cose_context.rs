@@ -142,7 +142,7 @@ impl<'a> CoseContext<'a> {
         Self { purpose, binding }
     }
 
-    #[cfg(feature = "crypto")]
+    #[cfg(all(feature = "crypto", feature = "std"))]
     pub(crate) const fn for_status_catalogue(purpose: CosePurpose, binding: &'a [u8; 64]) -> Self {
         Self { purpose, binding }
     }

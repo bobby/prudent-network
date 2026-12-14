@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
 import org.prudent.mobile.EnrollmentDeployment
 import org.prudent.mobile.EnrollmentIdentityStore
 import org.prudent.mobile.witness.WalletCredentialFiles
@@ -108,9 +109,13 @@ class EnrollmentRuntimeTest : Instrumentation() {
         val thumbprint = signer.thumbprint()
         check(thumbprint.size == 32)
 
-        val proof = signer.credentialProof("did:web:test-issuer.example", "synthetic-challenge")
+        val issuer = "did:web:test-issuer.example"
+        val audience = ByteArray(32) { 0x31 }
+        val issuerBase = MessageDigest.getInstance("SHA-256").digest("https://test-issuer.example/enroll/".encodeToByteArray())
+        val proof = signer.credentialProof(issuer, "synthetic-challenge", audience, issuerBase)
         check(proof.isNotEmpty())
-        check(!proof.contentEquals(signer.credentialProof("did:web:test-issuer.example", "other-challenge")))
+        check(!proof.contentEquals(signer.credentialProof(issuer, "other-challenge", audience, issuerBase)))
+        check(!proof.contentEquals(signer.credentialProof(issuer, "synthetic-challenge", ByteArray(32) { 0x33 }, issuerBase)))
         val pem = (
             "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" +
                 "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=\n" +

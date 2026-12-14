@@ -407,6 +407,9 @@ and credential configuration select the issuance action. The issuer derives
 its expected binding from local policy and the witnessed keys. It verifies
 the proof before the credential request can consume the token, check current
 status, or submit an issuance to the log.
+The standalone native phone signer requires the approved deployment and
+canonical issuer-base digest. It derives the full device thumbprint from its
+local keys and produces the same proof bytes as the HTTPS wallet.
 
 The inventory covers the current closed `CosePurpose` registry. A proposed
 binding is an implementation requirement for the corresponding retained path.

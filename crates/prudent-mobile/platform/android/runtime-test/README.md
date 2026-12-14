@@ -5,7 +5,7 @@ disposable app with no network permission. It generates a synthetic identity
 inside Android Keystore-backed storage. It checks that duplicate creation
 cannot replace it, that reopening it after an Android process restart
 preserves the full thumbprint, and that damaged storage fails explicitly.
-It also requests both issuer challenge proofs and Nebula host authorizations
+It also requests both deployment-scoped issuer challenge proofs and Nebula host authorizations
 through the generated Kotlin binding.
 
 The same phases exercise the production wallet file store with synthetic
