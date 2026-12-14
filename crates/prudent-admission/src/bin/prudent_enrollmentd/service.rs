@@ -16,7 +16,7 @@ use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
@@ -27,6 +27,7 @@ use prudent_admission::{
         CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
         OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
+    local_time::OPERATOR_TIME_PATH,
     transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
     verifier::{
         admission_snapshot::build_file_status_provider, HttpsStatusProvider, StatusBucketProvider,
@@ -171,6 +172,7 @@ fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
 struct OfferPolicy {
     issuer: Arc<OID4VCIIssuer>,
     clock: DecisionTimeSource,
+    authenticated_clock: Option<Arc<authenticated_time::AuthenticatedClock>>,
     slot_directory: PathBuf,
     scope: ScopeSet,
     lifetime_ms: u64,
@@ -181,11 +183,25 @@ struct OfferPolicy {
 
 fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
     Router::new()
+        .route(OPERATOR_TIME_PATH, get(operator_time))
         .route(
             "/offer",
             post(create_offer).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
         )
         .with_state(policy)
+}
+
+async fn operator_time(State(policy): State<Arc<OfferPolicy>>) -> Response {
+    match policy
+        .authenticated_clock
+        .as_ref()
+        .and_then(|clock| clock.observation().ok())
+    {
+        Some(observation) => {
+            ([(header::CACHE_CONTROL, "no-store")], Json(observation)).into_response()
+        }
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn create_offer(
@@ -406,6 +422,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,
         clock,
+        authenticated_clock: time_poller.as_ref().map(authenticated_time::Poller::clock),
         slot_directory,
         scope,
         lifetime_ms: config.member_validity_hours * HOUR_MS,

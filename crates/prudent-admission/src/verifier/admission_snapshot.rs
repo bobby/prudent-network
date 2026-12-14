@@ -369,6 +369,18 @@ impl AdmissionSnapshot {
         status_provider: &dyn StatusBucketProvider,
         now_ms: u64,
     ) -> Result<(), AdmissionSnapshotError> {
+        self.validate_status_seeds_at_interval(
+            status_provider,
+            prudent_core::clock::TimeInterval::at(now_ms),
+        )
+    }
+
+    /// Check configured seed authority over an authenticated time interval.
+    pub fn validate_status_seeds_at_interval(
+        &self,
+        status_provider: &dyn StatusBucketProvider,
+        now: prudent_core::clock::TimeInterval,
+    ) -> Result<(), AdmissionSnapshotError> {
         // Eager fatal-on-boot verification via the provider. A file-backed
         // provider re-reads the live file here, so a bad seed is caught now.
         for b in &self.buckets {
@@ -389,12 +401,20 @@ impl AdmissionSnapshot {
                     url: b.url.clone(),
                     reason: error.to_string(),
                 })?;
-            status_provider
-                .fetch(&bucket.issuer_did, &reference, now_ms)
+            let fetched = status_provider
+                .fetch(&bucket.issuer_did, &reference, now.earliest_ms())
                 .map_err(|e| AdmissionSnapshotError::BucketVerify {
                     url: b.url.clone(),
                     reason: e.to_string(),
                 })?;
+            if now.latest_ms() != now.earliest_ms() {
+                fetched.validate_at(now.latest_ms()).map_err(|e| {
+                    AdmissionSnapshotError::BucketVerify {
+                        url: b.url.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+            }
         }
 
         Ok(())

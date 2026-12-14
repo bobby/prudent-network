@@ -691,9 +691,27 @@ log_verifier_key = "{log_pin}"
     }
 
     if use_authenticated_time {
+        use prudent_admission::local_time::{load_operator_time, OPERATOR_TIME_PATH};
+        let path = root.join("private/admin.sock");
+        let imported = load_operator_time(&path)
+            .await
+            .expect("operator time from the running service");
+        let observation = imported.sample().unwrap();
+        assert!(observation.earliest_ms() < observation.latest_ms());
+        assert_eq!(
+            unix_client(&root.join("wallet/wallet.sock"))
+                .get(format!("http://localhost{OPERATOR_TIME_PATH}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
         #[cfg(target_os = "linux")]
         time_servers.as_ref().unwrap().set_available(false);
         tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(imported.sample().is_err());
+        assert!(load_operator_time(&path).await.is_err());
         assert_eq!(
             submit(2).await.expect("offer after holdover").status(),
             StatusCode::SERVICE_UNAVAILABLE,

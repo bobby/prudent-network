@@ -278,9 +278,10 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .success());
     assert!(!rejected_auth.exists());
 
-    let project =
+    let projection_command =
         |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
-            mesh_command()
+            let mut command = mesh_command();
+            command
                 .args(["project-nebula-enrollment", "--config"])
                 .arg(&config)
                 .arg("--presentation")
@@ -293,7 +294,12 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 .arg("--host-key-authorization")
                 .arg(proof)
                 .arg("--out")
-                .arg(manifest_path)
+                .arg(manifest_path);
+            command
+        };
+    let project =
+        |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
+            projection_command(device, deployment_id, retained, proof, manifest_path)
                 .output()
                 .unwrap()
         };
@@ -321,6 +327,37 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 .any(|line| line == expected_request));
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    if !online {
+        let socket = root.join("issuer.sock");
+        let timed_out = root.join("timed-manifest.yaml");
+        let run_with_time = || {
+            projection_command(
+                member_keys.thumbprint().0,
+                &deployment,
+                &record,
+                &host_authorization,
+                &timed_out,
+            )
+            .arg("--authority-time-socket")
+            .arg(&socket)
+            .output()
+            .unwrap()
+        };
+        let rejected = run_with_time();
+        assert!(!rejected.status.success() && !timed_out.exists());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("private, absolute operator socket")
+        );
+        let operator = synthetic_time_endpoint(&socket);
+        checked(run_with_time());
+        operator.join().unwrap();
+        let timed: serde_json::Value =
+            serde_json::from_slice(&fs::read(timed_out).unwrap()).unwrap();
+        let expiry = timed["not_after_ms"].as_u64().unwrap();
+        assert!((status_deadline - 999..=status_deadline).contains(&expiry));
     }
 
     let result = invoke(member_keys.thumbprint().0);
@@ -654,6 +691,50 @@ impl Drop for HttpsAuthority {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn synthetic_time_endpoint(path: &Path) -> std::thread::JoinHandle<()> {
+    use std::{io::Read, num::NonZeroU64, os::unix::net::UnixListener};
+
+    use prudent_admission::local_time::{boot_elapsed_clock, LocalTimeObservation};
+    use prudent_core::{
+        clock::TimeInterval,
+        roughtime::{HoldoverPolicy, RoughtimeAnchor},
+    };
+
+    let listener = UnixListener::bind(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = [0; 1024];
+        let len = stream.read(&mut request).unwrap();
+        assert!(request[..len].starts_with(b"GET /authority-time HTTP/1.1"));
+        let at = boot_elapsed_clock().unwrap().elapsed_ms().unwrap();
+        let utc = SystemClock.now_ms();
+        let anchor = LocalTimeObservation::from_anchor(RoughtimeAnchor {
+            received: TimeInterval::new(utc - 250, utc + 250).unwrap(),
+            received_at_ms: at,
+            oldest_at_ms: at,
+            policy: HoldoverPolicy {
+                max_elapsed_ms: NonZeroU64::new(10_000).unwrap(),
+                max_width_ms: NonZeroU64::new(1000).unwrap(),
+                max_drift_ppm: 100,
+            },
+        })
+        .unwrap();
+        let body = serde_json::to_vec(&anchor).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len(),
+        )
+        .unwrap();
+        stream.write_all(&body).unwrap();
+    })
 }
 
 fn write_nebula_public(path: &Path, key: &[u8; 32]) {

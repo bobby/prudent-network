@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use prudent_admission::local_time::{boot_elapsed_clock, LocalTimeError, LocalTimeObservation};
 use prudent_core::{
     clock::{DecisionTimeError, ElapsedClock, IntervalClock, TimeInterval},
     roughtime::{
@@ -67,6 +68,12 @@ impl IntervalClock for AuthenticatedClock {
 }
 
 impl AuthenticatedClock {
+    pub(super) fn observation(&self) -> Result<LocalTimeObservation, LocalTimeError> {
+        let unavailable = DecisionTimeError::HoldoverUnavailable;
+        let source = self.0.read().map_err(|_| unavailable)?;
+        LocalTimeObservation::from_anchor(source.as_ref().ok_or(unavailable)?.trusted_anchor()?)
+    }
+
     fn renew(&self, holdover: RoughtimeHoldover) -> Result<(), DecisionTimeError> {
         let unavailable = DecisionTimeError::HoldoverUnavailable;
         let mut current = self.0.write().map_err(|_| unavailable)?;
@@ -136,7 +143,7 @@ impl Poller {
                 max_drift_ppm: config.max_drift_ppm,
             },
         };
-        let elapsed = elapsed_clock()?;
+        let elapsed = boot_elapsed_clock()?;
         RoughtimeMeasurement::new(servers.map(|server| server.key), elapsed.clone(), policy)?;
         Ok(Self {
             servers,
@@ -147,7 +154,7 @@ impl Poller {
         })
     }
 
-    pub(super) fn clock(&self) -> Arc<dyn IntervalClock> {
+    pub(super) fn clock(&self) -> Arc<AuthenticatedClock> {
         self.clock.clone()
     }
 
@@ -247,27 +254,4 @@ fn parse_server(config: ServerConfig) -> Result<Server, super::Failure> {
         address: config.tcp_address,
         key,
     })
-}
-
-#[cfg(target_os = "linux")]
-fn elapsed_clock() -> Result<Arc<dyn ElapsedClock>, super::Failure> {
-    #[derive(Debug)]
-    struct BootElapsed;
-
-    impl ElapsedClock for BootElapsed {
-        fn elapsed_ms(&self) -> Option<u64> {
-            use rustix::time::{clock_gettime, ClockId};
-
-            let time = clock_gettime(ClockId::Boottime);
-            let seconds = u64::try_from(time.tv_sec).ok()?.checked_mul(1000)?;
-            seconds.checked_add(u64::try_from(time.tv_nsec).ok()? / 1_000_000)
-        }
-    }
-
-    Ok(Arc::new(BootElapsed))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn elapsed_clock() -> Result<Arc<dyn ElapsedClock>, super::Failure> {
-    Err("enrollment authenticated time requires a suspend-inclusive elapsed clock".into())
 }

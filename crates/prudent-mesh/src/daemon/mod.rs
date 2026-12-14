@@ -90,6 +90,10 @@ pub enum DaemonError {
     #[cfg(feature = "nebula-enrollment")]
     #[error("Nebula enrollment: {0}")]
     NebulaEnrollment(&'static str),
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    #[error("Nebula authority time: {0}")]
+    NebulaAuthorityTime(#[source] prudent_admission::local_time::LocalTimeError),
+
     #[cfg(feature = "nebula-enrollment")]
     #[error("could not publish the Nebula issuance manifest: {0}")]
     NebulaEnrollmentOutput(#[source] std::io::Error),
@@ -486,7 +490,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         cfg.status_history.clone(),
         cfg.checkpoint_history.clone(),
         cfg.status_source,
-        clock.clone(),
+        prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
     )
     .await?;
 

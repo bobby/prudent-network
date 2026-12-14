@@ -186,6 +186,18 @@ prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
   --host-key-authorization "$phone_host_authorization" --out "$new_private_manifest"
 ```
 
+When the issuer uses authenticated time, add
+`--authority-time-socket /run/prudent-operator/admin.sock` to
+`project-nebula-enrollment`. Run the operator command in the same Linux
+time namespace as the issuer. The private socket supplies the original
+observation and its remaining authority. Projection stops if the socket is
+unavailable or the observation expires before publication. After switching
+clock sources, the earliest authenticated time must reach the retained
+status and checkpoint floors before projection resumes. The command
+does not contact the time servers. The standalone Nebula certificate signer
+and receivers still rely on their existing host clocks.
+
+
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
 the operator can prove an older issuance receipt against the current signed
 log head using public tiles from its configured mirror. The existing

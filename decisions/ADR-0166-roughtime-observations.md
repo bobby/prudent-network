@@ -86,9 +86,26 @@ bound as the durable observation-time floor. The enrollment authority clock
 and point-clock continuity mode are mutually exclusive configuration choices.
 TLS certificate verification continues to rely on the host clock.
 
+## Nebula projection
+
+The Linux operator can pass the enrollment service's private Unix socket
+to the stock Nebula projection command. A local HTTP endpoint shares the
+authenticated measurement's original receipt bounds, boot-clock readings,
+and holdover policy. The recipient verifies the time namespace and
+reconstructs the original authority. Transferring an observation cannot
+reset its age or uncertainty budget. The endpoint is absent from the
+public wallet socket and has no member-specific request or response fields.
+
+Projection applies the interval to Site history floors, signed status,
+membership, checkpoints, and the manifest's publication deadline. It
+computes the certificate lifetime cap from the earliest possible time and
+checks publication against the latest possible time. Nebula's standalone
+certificate signer and receivers continue to use their existing clock
+inputs.
+
 Site operators still select and approve the independent sources and operating
-bounds. Native Mesh and the standalone Nebula enforcement tools require their
-own integration and field evidence. See [Site enrollment service
+bounds. Native Mesh and standalone Nebula enforcement still require field evidence and
+authenticated-time integration. See [Site enrollment service
 configuration](../docs/site-enrollment-service.md).
 
 Lessons L1, L7, L9, L12, L18 and L26.

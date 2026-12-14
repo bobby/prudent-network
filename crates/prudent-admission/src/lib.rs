@@ -53,3 +53,6 @@ pub mod discovery;
 /// Operational helpers — daily snapshot signing (Phase 1D.4 / ADR-0035)
 /// and operator metrics (Phase 1D.5).
 pub mod operations;
+
+#[cfg(all(feature = "authority-time", unix, not(madsim)))]
+pub mod local_time;

@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "admission-trust")]
 use prudent_core::clock::DecisionTimeError;
-use prudent_core::clock::{Clock, DecisionTime};
+use prudent_core::clock::{DecisionTime, DecisionTimeSource};
 
 use super::config::{CheckpointHistoryConfig, StatusHistoryConfig, StatusSourceKind};
 use super::DaemonError;
@@ -174,7 +174,7 @@ pub(crate) fn load_site_authority(
         let mut store =
             SiteRootLineage::open_existing(&config.path, genesis, &floor).map_err(map_error)?;
         let active = store.active_state(&floor).map_err(map_error)?;
-        if time.now_ms()? < floor.time_floor_ms {
+        if time.interval()?.earliest_ms() < floor.time_floor_ms {
             return Err(map_error(SiteRootLineageError::ClockRollback));
         }
         return Ok(SiteAuthority {
@@ -553,7 +553,7 @@ fn build_admission(
     status_history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     time: DecisionTime,
-    https: Option<Arc<dyn Clock>>,
+    https: Option<DecisionTimeSource>,
 ) -> Result<StartupTrust, DaemonError> {
     use prudent_admission::{
         transparency::{LogId, STHCache},
@@ -592,7 +592,8 @@ fn build_admission(
             source: Box::new(source),
         })?
         .observed_at;
-    let now_ms = time.now_ms()?;
+    let interval = time.interval()?;
+    let now_ms = interval.earliest_ms();
     if now_ms / 1_000 < checkpoint_floor {
         return Err(DaemonError::CheckpointObservationInFuture);
     }
@@ -614,11 +615,11 @@ fn build_admission(
     let (provider, status_refresh): (Arc<dyn StatusBucketProvider>, _) = match https {
         Some(clock) => {
             let source = Arc::new(
-                HttpsStatusProvider::new(&snapshot.buckets, history, clock).map_err(|source| {
-                    DaemonError::HttpsStatus {
+                HttpsStatusProvider::with_time_source(&snapshot.buckets, history, clock).map_err(
+                    |source| DaemonError::HttpsStatus {
                         source: Box::new(source),
-                    }
-                })?,
+                    },
+                )?,
             );
             // A cold boot may lack connectivity. Missing observations deny admission.
             (source.clone(), Some(source))
@@ -632,7 +633,7 @@ fn build_admission(
                 crate::trust::admission_snapshot::build_file_status_provider(path, history)
                     .map_err(snapshot_error)?;
             snapshot
-                .validate_status_seeds(provider.as_ref(), now_ms)
+                .validate_status_seeds_at_interval(provider.as_ref(), interval)
                 .map_err(snapshot_error)?;
             (provider, None)
         }
@@ -652,7 +653,7 @@ fn build_admission(
             LogId(snapshot.log_id),
         ),
     };
-    time.now_ms()?;
+    time.interval()?;
     Ok(StartupTrust {
         mode: admission_mode(Arc::new(verifier)),
         status_provider: Some(provider),
@@ -728,9 +729,9 @@ pub(crate) async fn build_trust_mode_async(
     history: Option<StatusHistoryConfig>,
     checkpoint_history: Option<CheckpointHistoryConfig>,
     source: StatusSourceKind,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
 ) -> Result<StartupTrust, DaemonError> {
-    let time = DecisionTime::new(clock.clone());
+    let time = clock.decision();
     let https = (source == StatusSourceKind::Https).then_some(clock);
     tokio::task::spawn_blocking(move || {
         build_trust_mode(
@@ -753,7 +754,7 @@ fn build_trust_mode(
     history: Option<&StatusHistoryConfig>,
     checkpoint_history: Option<&CheckpointHistoryConfig>,
     time: DecisionTime,
-    https: Option<Arc<dyn Clock>>,
+    https: Option<DecisionTimeSource>,
 ) -> Result<StartupTrust, DaemonError> {
     #[cfg(feature = "admission-trust")]
     {
@@ -786,7 +787,7 @@ pub async fn verify_nebula_enrollment(
     config: super::DaemonConfig,
     path: std::path::PathBuf,
     witnessed: prudent_core::identity::PubkeyThumbprint,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
     use crate::trust::vc_present::{verify_peer_vc, MAX_VC_PRESENTATION_BYTES};
     use prudent_core::credentials::MemberVC;
@@ -796,7 +797,7 @@ pub async fn verify_nebula_enrollment(
             "configure an admission source",
         ));
     }
-    let time = DecisionTime::new(clock.clone());
+    let time = clock.decision();
     let (config, authority, presentation) = tokio::task::spawn_blocking(move || {
         let bytes = read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
             DaemonError::NebulaEnrollment("could not read the bounded presentation")
@@ -852,7 +853,7 @@ pub async fn verify_nebula_enrollment(
     let verifier = match (startup.checkpoint_refresh, direct_member) {
         (Some((source, _)), Some(member)) => Arc::new(
             verifier
-                .prepare_direct_enrollment(&member, &source, DecisionTime::new(clock.clone()))
+                .prepare_direct_enrollment(&member, &source, clock.decision())
                 .await
                 .map_err(|_| {
                     DaemonError::NebulaEnrollment(
@@ -862,21 +863,16 @@ pub async fn verify_nebula_enrollment(
         ),
         (Some((source, _)), None) => {
             source
-                .refresh(DecisionTime::new(clock.clone()))
+                .refresh(clock.decision())
                 .await
                 .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
             verifier
         }
         (None, _) => verifier,
     };
-    let claim = verify_peer_vc(
-        &presentation,
-        &verifier,
-        &required_scope,
-        DecisionTime::new(clock),
-    )
-    .await
-    .map_err(|_| DaemonError::NebulaEnrollment("membership was not authorized"))?;
+    let claim = verify_peer_vc(&presentation, &verifier, &required_scope, clock.decision())
+        .await
+        .map_err(|_| DaemonError::NebulaEnrollment("membership was not authorized"))?;
     if claim.claim.subject_pubkey_thumbprint != witnessed {
         return Err(DaemonError::NebulaEnrollment(
             "presentation does not match the witnessed device",
@@ -925,7 +921,7 @@ mod tests {
         history: Option<&StatusHistoryConfig>,
         checkpoint_history: Option<&CheckpointHistoryConfig>,
         now_ms: u64,
-        https: Option<Arc<dyn Clock>>,
+        https: Option<Arc<dyn prudent_core::clock::Clock>>,
     ) -> Result<StartupTrust, DaemonError> {
         let clock = https
             .clone()
@@ -936,7 +932,7 @@ mod tests {
             history,
             checkpoint_history,
             DecisionTime::new(clock),
-            https,
+            https.map(DecisionTimeSource::Point),
         )
     }
 
@@ -1446,7 +1442,7 @@ mod tests {
 
         // The file-backed boot commits the new status observation. HTTPS boot
         // can then use the same observation locally without a network refresh.
-        for https in [None, Some(clock.clone() as Arc<dyn Clock>)] {
+        for https in [None, Some(DecisionTimeSource::Point(clock.clone()))] {
             let authority = load_site_authority(&cfg, &decision).unwrap();
             assert_eq!(authority.root, successor);
             let trust = build_trust_mode(
@@ -1648,7 +1644,7 @@ mod tests {
             }),
             Some(checkpoint),
             StatusSourceKind::Https,
-            Arc::new(prudent_core::clock::FixedClock::new(now_ms)),
+            DecisionTimeSource::Point(Arc::new(prudent_core::clock::FixedClock::new(now_ms))),
         )
         .await;
         assert!(matches!(result, Err(DaemonError::HttpsStatus { .. })));
@@ -1683,7 +1679,7 @@ mod tests {
                 Some(history.clone()),
                 Some(checkpoint.clone()),
                 StatusSourceKind::Https,
-                clock.clone(),
+                DecisionTimeSource::Point(clock.clone()),
             )
         };
         let input = || {

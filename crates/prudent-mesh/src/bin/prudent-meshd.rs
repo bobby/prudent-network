@@ -152,23 +152,7 @@ enum Cmd {
     },
     /// Project a witnessed device's verified admission into a Nebula issuance manifest.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-    ProjectNebulaEnrollment {
-        #[arg(long, value_name = "FILE")]
-        config: PathBuf,
-        #[arg(long, value_name = "FILE")]
-        presentation: PathBuf,
-        /// Full device thumbprint obtained independently during enrollment.
-        #[arg(long, value_name = "HEX32")]
-        witnessed_device: String,
-        #[arg(long, value_name = "HEX32")]
-        deployment: String,
-        #[arg(long, value_name = "PRIVATE_FILE")]
-        withdrawal_record: PathBuf,
-        #[arg(long, value_name = "AUTHORIZATION")]
-        host_key_authorization: PathBuf,
-        #[arg(long, value_name = "NEW_FILE")]
-        out: PathBuf,
-    },
+    ProjectNebulaEnrollment(NebulaProjection),
     /// Check the recorded device for an authenticated withdrawal and spool its marker.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
     ReconcileNebulaWithdrawal {
@@ -305,6 +289,29 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
+struct NebulaProjection {
+    #[arg(long, value_name = "FILE")]
+    config: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    presentation: PathBuf,
+    /// Full device thumbprint obtained independently during enrollment.
+    #[arg(long, value_name = "HEX32")]
+    witnessed_device: String,
+    #[arg(long, value_name = "HEX32")]
+    deployment: String,
+    #[arg(long, value_name = "PRIVATE_FILE")]
+    withdrawal_record: PathBuf,
+    #[arg(long, value_name = "AUTHORIZATION")]
+    host_key_authorization: PathBuf,
+    #[arg(long, value_name = "NEW_FILE")]
+    out: PathBuf,
+    /// Private enrollment operator socket on this host for authenticated time.
+    #[arg(long, value_name = "SOCKET")]
+    authority_time_socket: Option<PathBuf>,
 }
 
 fn init_tracing() {
@@ -458,23 +465,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             out,
         } => nebula_host_key::authorize(&deployment, &member_keys_dir, &nebula_public_key, &out),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-        Cmd::ProjectNebulaEnrollment {
-            config,
-            presentation,
-            witnessed_device,
-            deployment,
-            withdrawal_record,
-            host_key_authorization,
-            out,
-        } => cmd_project_nebula_enrollment(
-            &config,
-            presentation,
-            &witnessed_device,
-            &deployment,
-            &withdrawal_record,
-            &host_key_authorization,
-            &out,
-        ),
+        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(request),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
         Cmd::ReconcileNebulaWithdrawal {
             config,
@@ -553,42 +544,51 @@ fn cmd_build_credential_presentation(
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-fn cmd_project_nebula_enrollment(
-    config: &std::path::Path,
-    presentation: PathBuf,
-    witnessed_device: &str,
-    deployment: &str,
-    withdrawal_record: &std::path::Path,
-    host_key_authorization: &std::path::Path,
-    out: &std::path::Path,
-) -> Result<(), DaemonError> {
+fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
+    let NebulaProjection {
+        config,
+        presentation,
+        witnessed_device,
+        deployment,
+        withdrawal_record,
+        host_key_authorization,
+        out,
+        authority_time_socket,
+    } = request;
     use prudent_admission::agents::{
         nebula::{NebulaAgent, NebulaAgentConfig},
         MemberView,
     };
     use prudent_core::{
-        clock::{RegressionCheckedClock, SystemClock},
+        clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
         identity::PubkeyThumbprint,
     };
     use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
     use std::sync::Arc;
 
     let mut device = [0u8; 32];
-    hex::decode_to_slice(witnessed_device, &mut device).map_err(|_| {
+    hex::decode_to_slice(&witnessed_device, &mut device).map_err(|_| {
         DaemonError::NebulaEnrollment("expected a full hexadecimal device thumbprint")
     })?;
-    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
-    let deployment = nebula_deployment(deployment)?;
+    let clock = match authority_time_socket {
+        Some(path) => runtime
+            .block_on(prudent_admission::local_time::load_operator_time(&path))
+            .map_err(DaemonError::NebulaAuthorityTime)?,
+        None => {
+            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))))
+        }
+    };
+    let deployment = nebula_deployment(&deployment)?;
     if withdrawal_record == out {
         return Err(DaemonError::NebulaEnrollment(
             "manifest and withdrawal record require different paths",
         ));
     }
-    let config = validate_config(config)?;
+    let config = validate_config(&config)?;
     let verified = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
@@ -596,23 +596,28 @@ fn cmd_project_nebula_enrollment(
         clock,
     ))?;
     let host_key = nebula_host_key::verify(
-        host_key_authorization,
+        &host_key_authorization,
         &deployment,
         &verified.claim.subject_keys,
     )?;
     let now = verified
-        .check_time()
+        .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;
+
     let manifest = NebulaAgent::for_deployment(NebulaAgentConfig::new("."), deployment)
-        .manifest_for_host_key(&MemberView::from_verified(&verified), now, &host_key)
+        .manifest_for_host_key(
+            &MemberView::from_verified(&verified),
+            now.earliest_ms(),
+            &host_key,
+        )
         .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
     let bytes = serde_json::to_vec(&manifest)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot encode the issuance manifest"))?;
     let record = nebula_reconcile::encode_record(&config, deployment, &verified)?;
-    match publish_new_file(withdrawal_record, &record) {
+    match publish_new_file(&withdrawal_record, &record) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let previous = nebula_reconcile::read_private_record(withdrawal_record)
+            let previous = nebula_reconcile::read_private_record(&withdrawal_record)
                 .map_err(DaemonError::NebulaEnrollmentOutput)?;
             if previous != record {
                 return Err(DaemonError::NebulaEnrollment(
@@ -629,10 +634,15 @@ fn cmd_project_nebula_enrollment(
     std::fs::File::open(record_directory)
         .and_then(|directory| directory.sync_all())
         .map_err(DaemonError::NebulaEnrollmentOutput)?;
-    verified
-        .check_time()
+    let release_time = verified
+        .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before publication"))?;
-    publish_new_file(out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
+    if release_time.latest_ms() >= manifest.not_after_ms {
+        return Err(DaemonError::NebulaEnrollment(
+            "manifest expired before publication",
+        ));
+    }
+    publish_new_file(&out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]

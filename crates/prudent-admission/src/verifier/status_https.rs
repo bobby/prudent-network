@@ -54,7 +54,7 @@ impl HttpsStatusProvider {
         history: StatusHistory,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, StatusError> {
-        Self::for_catalogue(seeds, history, clock, None)
+        Self::with_time_source(seeds, history, DecisionTimeSource::Point(clock))
     }
 
     /// Use only the supplied TLS root for catalogue requests.
@@ -64,7 +64,16 @@ impl HttpsStatusProvider {
         clock: Arc<dyn Clock>,
         root: Certificate,
     ) -> Result<Self, StatusError> {
-        Self::for_catalogue(seeds, history, clock, Some(root))
+        Self::for_catalogue(seeds, history, DecisionTimeSource::Point(clock), Some(root))
+    }
+
+    /// Refresh the configured catalogue under the same time source as admission.
+    pub fn with_time_source(
+        seeds: &[SnapshotBucket],
+        history: StatusHistory,
+        time: DecisionTimeSource,
+    ) -> Result<Self, StatusError> {
+        Self::for_catalogue(seeds, history, time, None)
     }
 
     /// Refresh one operator-configured bucket under the issuer's history pin.
@@ -99,7 +108,7 @@ impl HttpsStatusProvider {
     fn for_catalogue(
         seeds: &[SnapshotBucket],
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
         root: Option<Certificate>,
     ) -> Result<Self, StatusError> {
         check_catalogue_size(seeds)?;
@@ -110,13 +119,7 @@ impl HttpsStatusProvider {
                 return Err(transport("duplicate configured status URL"));
             }
         }
-        Self::with_catalogue(
-            catalogue,
-            history,
-            DecisionTimeSource::Point(clock),
-            false,
-            root,
-        )
+        Self::with_catalogue(catalogue, history, clock, false, root)
     }
 
     /// Build a provider for negative-only reconciliation of previously verified
