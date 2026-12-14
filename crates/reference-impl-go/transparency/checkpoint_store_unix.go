@@ -11,6 +11,7 @@ import (
 	"errors"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 )
 
 const (
@@ -224,6 +225,72 @@ func (s *CheckpointStore) Refresh(ctx context.Context, source *CheckpointTileSou
 		return TrustedCheckpoint{}, err
 	}
 	return s.Advance(expected, candidate.Note, candidate.proof, candidate.Head.floor.ObservedAtSeconds)
+}
+
+// RefreshForReceipt proves that the requested checkpoint belongs to the current
+// authenticated log. A reference missing from the retained chain is proved from
+// public tiles for this receipt alone. Its proof is never committed to the store.
+// The returned head must be retained if verified, even when receipt lookup fails
+// after a successful refresh.
+func (s *CheckpointStore) RefreshForReceipt(ctx context.Context, source *CheckpointTileSource, expected CheckpointFloor,
+	logID [32]byte, requested CheckpointReference, clock func() (roughtime.Interval, error)) (TrustedCheckpoint, CheckpointReceipt, error) {
+	if logID != s.pin.logID || requested.TreeSize == 0 || clock == nil {
+		return TrustedCheckpoint{}, CheckpointReceipt{}, ErrCheckpointReceipt
+	}
+	var previous roughtime.Interval
+	sample := func() (uint64, error) {
+		now, err := clock()
+		if err != nil {
+			return 0, err
+		}
+		if now.EarliestMS > now.LatestMS || now.EarliestMS < previous.EarliestMS || now.LatestMS < previous.LatestMS {
+			return 0, ErrCheckpoint
+		}
+		previous = now
+		return now.EarliestMS / 1000, nil
+	}
+	head, err := s.Refresh(ctx, source, expected, sample)
+	if err != nil {
+		return TrustedCheckpoint{}, CheckpointReceipt{}, err
+	}
+	receipt, err := s.receiptForRefreshedHead(ctx, source, head, requested)
+	if err != nil {
+		return head, CheckpointReceipt{}, err
+	}
+	if _, err := sample(); err != nil {
+		return head, CheckpointReceipt{}, err
+	}
+	if !receipt.ValidAt(previous.EarliestMS) || !receipt.ValidAt(previous.LatestMS) {
+		return head, CheckpointReceipt{}, ErrCheckpointReceipt
+	}
+	if err := ctx.Err(); err != nil {
+		return head, CheckpointReceipt{}, err
+	}
+	return head, receipt, nil
+}
+
+func (s *CheckpointStore) receiptForRefreshedHead(ctx context.Context, source *CheckpointTileSource,
+	head TrustedCheckpoint, requested CheckpointReference) (CheckpointReceipt, error) {
+	receipt, err := s.Receipt(head.floor, requested)
+	if !errors.Is(err, ErrCheckpointReceipt) || requested.TreeSize >= head.floor.TreeSize {
+		return receipt, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, checkpointRefreshTimeout)
+	defer cancel()
+	path, err := source.consistencyPath(ctx, requested.TreeSize, head.floor.TreeSize)
+	if err != nil {
+		return CheckpointReceipt{}, err
+	}
+	ancestor := head.floor
+	ancestor.TreeSize = requested.TreeSize
+	ancestor.RootHash = requested.RootHash
+	if !verifyConsistency(ancestor, head.floor, path) {
+		return CheckpointReceipt{}, ErrCheckpointReceipt
+	}
+	if _, err := s.Current(head.floor); err != nil {
+		return CheckpointReceipt{}, err
+	}
+	return CheckpointReceipt{head, requested}, nil
 }
 
 func (s *CheckpointStore) readState(file *protectedfile.Record, expected CheckpointFloor) (checkpointState, TrustedCheckpoint, error) {

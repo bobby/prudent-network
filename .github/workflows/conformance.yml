@@ -103,6 +103,11 @@ jobs:
         run: cargo test --locked -p prudent-core --all-features --test transparency_commitment
       - name: Production checkpoint profile and logged status mutations
         run: cargo test --locked -p prudent-admission --test checkpoint_standard_profile --test content_transparency
+      - name: Compare HTTPS checkpoint refresh, receipt and recovery
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --lib transparency::checkpoint_tiles::
+          go -C crates/reference-impl-go test -mod=readonly ./transparency \
+            -run '^TestHTTPSCheckpointRecoveryCorpus$' -count=1 -args -regenerate-https-checkpoint
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test --locked -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles

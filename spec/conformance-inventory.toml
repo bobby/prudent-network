@@ -63,13 +63,13 @@ evidence = [
   "crates/prudent-core/tests/transparency_commitment.rs",
   "crates/prudent-admission/tests/checkpoint_standard_profile.rs",
   "crates/prudent-admission/tests/content_transparency.rs",
+  "crates/prudent-admission/src/transparency/checkpoint_tiles.rs",
   "crates/reference-impl-go/transparency/commitment_test.go",
+  "crates/reference-impl-go/transparency/checkpoint_https_vectors_unix_test.go",
   "crates/reference-impl-go/transparency/checkpoint_store_unix_test.go",
   "dev/rekor-oracle/main.go",
 ]
-open = [
-  "Compare the selected production checkpoint refresh and witnessed recovery outcomes across the two implementations.",
-]
+open = []
 
 [[contract]]
 name = "DID and cross-Site discovery"

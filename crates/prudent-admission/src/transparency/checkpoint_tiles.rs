@@ -486,7 +486,7 @@ mod tests {
 
         let origin = "checkpoint.test/log";
         let name = signed_note::KeyName::new(origin.into()).unwrap();
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x8e; 32]);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
         let vkey =
             signed_note::new_encoded_ed25519_verifier_key(&name, &signing_key.verifying_key());
         let signer = signed_note::Ed25519NoteSigner::new(name, signing_key);
@@ -577,12 +577,13 @@ mod tests {
         });
         let source = CheckpointTileSource::new_with_tls_root(
             &format!("https://{host}/log/"),
-            pin,
+            pin.clone(),
             Arc::clone(&history),
             root,
         )
         .unwrap();
         let clock = FixedClock::new(2_000_000);
+        let before = history.durable_fingerprint().unwrap();
         assert!(matches!(
             source.refresh(clock.decision()).await,
             Err(CheckpointTileError::History(
@@ -590,6 +591,7 @@ mod tests {
             ))
         ));
         assert_eq!(history.current().unwrap().tree_size, 1);
+        assert_eq!(history.durable_fingerprint().unwrap(), before);
         let accepted = source
             .refresh(DecisionTime::from_interval_clock(Arc::new(Bounds(
                 2_000_000, 2_002_000,
@@ -663,6 +665,23 @@ mod tests {
         ));
         assert!(history.receipt_deadline(&log_id, &receipt, now).is_err());
         assert_eq!(history.current().unwrap(), accepted);
+        let digest = history.durable_fingerprint().unwrap();
+        let witness =
+            include_str!("../../../../spec/vectors/checkpoint/https-history-fingerprint.sha256");
+        assert_eq!(crate::agents::common::hex_lower(&digest), witness.trim());
+        drop(view);
+        drop(source);
+        drop(history);
+        let restored_path = dir.path().join("restored.sqlite");
+        std::fs::copy(&path, &restored_path).unwrap();
+        let restored = CheckpointHistory::open_existing(&restored_path, pin.clone()).unwrap();
+        assert_eq!(restored.durable_fingerprint().unwrap(), digest);
+        let head_only = dir.path().join("head-only.sqlite");
+        CheckpointHistory::initialize(&head_only, &pin, &accepted.note_bytes, accepted.observed_at)
+            .unwrap();
+        let incomplete = CheckpointHistory::open_existing(&head_only, pin).unwrap();
+        assert_eq!(incomplete.current().unwrap(), accepted);
+        assert_ne!(incomplete.durable_fingerprint().unwrap(), digest);
         server.await.unwrap();
     }
 }
