@@ -138,6 +138,11 @@ impl<'a> CoseContext<'a> {
         Self { purpose, binding }
     }
 
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_status_catalogue(purpose: CosePurpose, binding: &'a [u8; 64]) -> Self {
+        Self { purpose, binding }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

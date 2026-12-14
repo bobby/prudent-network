@@ -327,8 +327,8 @@ isolation.
 | `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
 | `meshcore-psk` | Verify the expected Site, full recipient and exact LoRa group. Apply the local group and generation checks before installing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
-| `status-snapshot` | Bind the pinned publisher and catalogue, and use a configured audience where the snapshot carries authorization policy. An issuer's shared snapshot may serve several authorized domains without authorizing admission to any of them. |
-| `status-mutation` | Retain the expected issuer binding. Route the mutation only through the correct authenticated publisher, reference and stream policy. Denial evidence can affect every authorized reference to that issuer object. |
+| `status-snapshot` | Bind the pinned publisher and independently provisioned status catalogue. A catalogue can supply status across authorized deployments that share the same bucket namespace. |
+| `status-mutation` | Bind the pinned publisher and status catalogue in both the signature and the log commitment. Apply revocation only to an authorized reference in that catalogue, with per-catalogue sequencing. |
 | `did-document` | Bind the configured Site DID/origin and applicable authority epoch. A document establishes issuer keys. Audience-specific admission remains a separate verifier decision. |
 | `site-root-successor` | Bind the relying Site scope and sign the full canonical transition claim with the replacement keys. |
 | `site-root-predecessor` | Bind the relying Site scope and exact transition event under the still-pinned predecessor keys. |

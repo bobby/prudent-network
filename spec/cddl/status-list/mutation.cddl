@@ -3,8 +3,8 @@
 ;
 ; Monotonically-sequenced revocation event. Each entry wrapped in
 ; COSE_Sign1 (Ed25519, site root key) in logged_sign1 (ADR-0091).
-; CosePurpose::StatusMutation external AAD binds the expected Site DID UTF-8.
-; Reject empty/different Site contexts, even when two Sites share signing keys.
+; The COSE and content log bindings are identical to status_snapshot_claim.
+; Check the expected Site and catalogue even when the signing keys are reused.
 
 epoch_ms = uint .size 8
 

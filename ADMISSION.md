@@ -357,7 +357,7 @@ StatusMutation = {
 }
 ```
 
-Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. Each signed mutation is content-committed to Rekor per §3.4, with a private `logged_sign1` bundle delivered to authorized subscribers. A public log observer sees blinded evidence rather than member/status plaintext. Status-mutation COSE external AAD MUST bind the expected issuer Site DID as its UTF-8 binding bytes, so Sites sharing keys cannot replay each other's events. Empty or different Site bindings are rejected. Single-signature authorization is bounded to 24 hours from the signed timestamp; reject future/stale events and attempts to clear a revoked bit. Consumers still enforce per-issuer sequence and gap handling; log inclusion does not establish those policies.
+Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. Each signed mutation is content-committed to Rekor per §3.4, with a private `logged_sign1` bundle delivered to authorized subscribers. A public log observer sees blinded evidence rather than member/status plaintext. The signature and its log commitment both use the status catalogue binding from §8.1. Subscribers check the expected Site and catalogue, then apply the event only to a bucket and index from a reference authorized in that catalogue. Single-signature authorization is bounded to 24 hours from the signed timestamp; reject future/stale events and attempts to clear a revoked bit. Consumers still enforce sequence and gap handling per Site and catalogue; log inclusion does not establish those policies.
 
 ## 4. Cryptography
 
@@ -783,7 +783,7 @@ operation policy and verification requirements.
 
 ### 8.1 Pre-distributed status snapshots
 
-Each Site publishes a daily-signed snapshot of every current status list bucket:
+Each Site publishes a daily-signed snapshot of every current status list bucket in the selected catalogue:
 
 ```
 StatusSnapshot = {
@@ -800,10 +800,15 @@ StatusSnapshot = {
 }
 ```
 
-The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot` and
-empty external binding. The receiver checks the configured Site key and issuer
-DID. Each bucket number occurs once at most. Admission still checks the signed
-bucket and current bounded time.
+The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot`.
+The 64-byte external binding is SHA-256 of the pinned Site DID's UTF-8 bytes,
+followed by the independently provisioned nonzero 32-byte status catalogue ID.
+The receiver checks the configured Site key, catalogue binding and issuer DID.
+Reusing a catalogue across deployments is an explicit operator decision and
+means the bucket and sequence namespace is shared in full. Use different
+catalogue IDs for independently maintained bucket or sequence namespaces.
+Each bucket number occurs once at most. Admission still checks the applicable
+signed bucket, an authorized status reference and current bounded time.
 
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains

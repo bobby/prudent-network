@@ -1,7 +1,8 @@
 ; Daily-signed status snapshot — ADMISSION.md §8.1.
 ; Phase 1A.2 landing per ADR-0012.
 ;
-; Wrapped in COSE_Sign1 with purpose status-snapshot and empty binding.
+; Wrapped in COSE_Sign1 with purpose status-snapshot.
+; Binding is SHA-256(UTF-8(configured Site DID)) || configured nonzero catalogue ID (32 B).
 ; The payload is at most 1 MiB. Bucket identifiers must be unique.
 
 status_snapshot_claim = {

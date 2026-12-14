@@ -3,7 +3,6 @@ package credentials
 import (
 	"bytes"
 	"crypto/ed25519"
-	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -26,15 +25,20 @@ func TestStatusSnapshotVectors(t *testing.T) {
 		{Bucket: 2, MerkleRoot: [32]byte{0x22}, URL: "https://site-a.example/status/2.cbor"},
 	}
 	index.RoughtimeProof = []byte{0x61, 0x62}
+	catalogue := StatusCatalogueID(repeatedBytes32(0xC1))
+	binding, err := catalogue.bind(index.Issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	payload, err := index.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyWire, err := SignStatusSnapshot(empty, key)
+	emptyWire, err := SignStatusSnapshot(empty, catalogue, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexWire, err := SignStatusSnapshot(index, key)
+	indexWire, err := SignStatusSnapshot(index, catalogue, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +51,7 @@ func TestStatusSnapshotVectors(t *testing.T) {
 	}
 	wrap := func(body []byte, purpose string) []byte {
 		t.Helper()
-		env, err := cose.Sign(cose.Sign1, body, purpose, nil, key, nil)
+		env, err := cose.Sign(cose.Sign1, body, purpose, binding[:], key, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,13 +95,13 @@ func TestStatusSnapshotVectors(t *testing.T) {
 			if fixture.name == "root-ed25519.bin" {
 				return
 			}
-			verified, err := VerifyStatusSnapshot(wire, index.Issuer, pin)
+			verified, err := VerifyStatusSnapshot(wire, index.Issuer, catalogue, pin)
 			switch fixture.name {
 			case "empty.cose", "indexed.cose":
 				if err != nil {
 					t.Fatal(err)
 				}
-				encoded, err := SignStatusSnapshot(verified, key)
+				encoded, err := SignStatusSnapshot(verified, catalogue, key)
 				if err != nil || !bytes.Equal(encoded, wire) {
 					t.Fatalf("signed index did not round-trip: %v", err)
 				}
@@ -108,11 +112,19 @@ func TestStatusSnapshotVectors(t *testing.T) {
 			}
 		})
 	}
-	if _, err := VerifyStatusSnapshot(indexWire, "did:web:other.example", pin); !errors.Is(err, ErrIssuer) {
+	if _, err := VerifyStatusSnapshot(indexWire, "did:web:other.example", catalogue, pin); err == nil {
 		t.Fatalf("unexpected result for another issuer: %v", err)
 	}
+	otherCatalogue := catalogue
+	otherCatalogue[31] ^= 1
+	if _, err := VerifyStatusSnapshot(indexWire, index.Issuer, otherCatalogue, pin); err == nil {
+		t.Fatal("accepted snapshot from a different catalogue using the same keys")
+	}
+	if _, err := VerifyStatusSnapshot(wrap(payload, statusSnapshotPurpose), index.Issuer, StatusCatalogueID{}, pin); err == nil {
+		t.Fatal("accepted an unconfigured catalogue")
+	}
 	other := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x64}, ed25519.SeedSize))
-	if _, err := VerifyStatusSnapshot(indexWire, index.Issuer, [32]byte(other.Public().(ed25519.PublicKey))); err == nil {
+	if _, err := VerifyStatusSnapshot(indexWire, index.Issuer, catalogue, [32]byte(other.Public().(ed25519.PublicKey))); err == nil {
 		t.Fatal("verified the snapshot with a different Site pin")
 	}
 }

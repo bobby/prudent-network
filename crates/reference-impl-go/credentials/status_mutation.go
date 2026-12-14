@@ -72,10 +72,11 @@ func decodeStatusMutation(wire []byte) (StatusMutationClaim, error) {
 // VerifyLoggedStatusMutation checks the exact pinned Site, signature and
 // authenticated checkpoint receipt. The result still requires the consumer's
 // sequence, gap and bucket policy before application.
-func VerifyLoggedStatusMutation(wire []byte, issuer string, keys KeySet, log CredentialLogPin,
+func VerifyLoggedStatusMutation(wire []byte, issuer string, catalogue StatusCatalogueID, keys KeySet, log CredentialLogPin,
 	receipt transparency.CheckpointReceipt, nowMS uint64) (StatusMutationClaim, error) {
-	if !validDID(issuer) {
-		return StatusMutationClaim{}, ErrClaim
+	binding, err := catalogue.bind(issuer)
+	if err != nil {
+		return StatusMutationClaim{}, err
 	}
 	logged, err := decodeLoggedEnvelope(wire, cose.Sign1, maxLoggedStatusMutationBytes)
 	if err != nil {
@@ -91,11 +92,10 @@ func VerifyLoggedStatusMutation(wire []byte, issuer string, keys KeySet, log Cre
 	if c.TimestampMS > nowMS || nowMS-c.TimestampMS > maxStatusMutationAgeMS {
 		return StatusMutationClaim{}, ErrTime
 	}
-	binding := []byte(issuer)
-	if err := logged.envelope.Verify(statusMutationPurpose, binding, keys.Ed25519[:], nil); err != nil {
+	if err := logged.envelope.Verify(statusMutationPurpose, binding[:], keys.Ed25519[:], nil); err != nil {
 		return StatusMutationClaim{}, err
 	}
-	if err := logged.verifyReceipt(statusMutationPurpose, binding, keys, log, receipt, nowMS); err != nil {
+	if err := logged.verifyReceipt(statusMutationPurpose, binding[:], keys, log, receipt, nowMS); err != nil {
 		return StatusMutationClaim{}, err
 	}
 	return c, nil
