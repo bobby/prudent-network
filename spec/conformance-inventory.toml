@@ -90,9 +90,10 @@ evidence = [
   "crates/reference-impl-go/credentials/did_document_test.go",
   "crates/reference-impl-go/credentials/did_document_signature_test.go",
   "crates/reference-impl-go/credentials/x_site_trust_bundle_test.go",
+  "crates/reference-impl-go/credentials/did_resolver_test.go",
 ]
 open = [
-  "Exercise the entire Go HTTPS discovery and published trust-link verification path, including wrong Site, stale discovery and conditional cache use.",
+  "Compare the retained federation authorization flows through live publication, signature, status, and transparency checks over the complete path.",
 ]
 
 [[contract]]
