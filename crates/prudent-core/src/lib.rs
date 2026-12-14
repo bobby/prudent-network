@@ -95,6 +95,8 @@ pub mod oid4vci;
 #[cfg(feature = "crypto")]
 pub mod reaffirmation;
 #[cfg(feature = "crypto")]
+pub mod roughtime;
+#[cfg(feature = "crypto")]
 pub mod routing;
 // `status_list` needs `std::io` via `flate2` (gzip-compressed
 // bitstring per W3C BSL 2025 + ADMISSION.md §3.3). Gate by `std` to
